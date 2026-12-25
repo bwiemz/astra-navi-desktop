@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { lazySchema } from "../../shared/lazySchema.ts";
+import { isBankPage } from "../bankingSites.ts";
 import { renameReplacing, syncFolder, tempPathBeside, writeFlushedFile } from "../durableFile.ts";
 import type { Embedder } from "../embedder.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
@@ -27,7 +28,6 @@ import type { MemoryOsStore } from "../memoryOs.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateAppName,
   isPrivateWindowTitle,
@@ -41,6 +41,7 @@ import {
 } from "../sealedColumns.ts";
 import type { HerStore } from "../store.ts";
 import { isPrivate } from "../watch.ts";
+import { goes, type Erased, type KeptWords, type WordsKept } from "../wordsKept.ts";
 import {
   scrubVisualEpisodicPii,
   scrubVisualEpisodicPiiSync,
@@ -380,6 +381,15 @@ export function hammingDistance64(a: bigint, b: bigint): number {
   return count;
 }
 
+function wordsSeen(entry: ScreenTimelineEntry | VisualEpisodicRecord): KeptWords {
+  return [
+    entry.app,
+    entry.title,
+    entry.url,
+    "redactedText" in entry ? entry.redactedText : entry.path,
+  ];
+}
+
 /** Formats a 64-bit `dHash` as 16 lowercase hex characters. */
 export function formatDHash64Hex(hash: bigint): string {
   return (hash & 0xffffffffffffffffn).toString(16).padStart(16, "0");
@@ -660,7 +670,7 @@ export class ScreenTimelineConnector {
     if (CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(title) || isPrivate({ app, title }, [])) {
       return { allowed: false, reason: "sensitive_title" };
     }
-    if (input.url && isBankingUrl(input.url)) {
+    if (input.url && isBankPage(input.url)) {
       return { allowed: false, reason: "banking_url" };
     }
     if (
@@ -1451,6 +1461,54 @@ export class ScreenTimelineConnector {
     return res.receipt;
   }
 
+  /** What was seen on the screen: windows of late, and the kept pictures with the text on them. */
+  readonly words: WordsKept = {
+    find: async (erased) => {
+      const db = this.ensureVisualDb(false);
+      return [
+        ...this.recorded.filter((entry) => goes(erased, wordsSeen(entry), entry.timestamp)),
+        ...(db ? this.episodesHolding(db, erased).map(({ record }) => record) : []),
+      ].map((entry) => wordsSeen(entry).filter(Boolean).join(" "));
+    },
+    drop: async (erased) => {
+      const kept = this.recorded.filter(
+        (entry) => !goes(erased, wordsSeen(entry), entry.timestamp),
+      );
+      const inMemory = this.recorded.length - kept.length;
+      if (inMemory > 0) this.recorded.splice(0, this.recorded.length, ...kept);
+      const db = this.ensureVisualDb(false);
+      const episodes = db ? this.episodesHolding(db, erased) : [];
+      if (!db || episodes.length === 0) return { dropped: inMemory };
+      const ids = new Set(episodes.map(({ record }) => record.id));
+      // The pictures first: their rows are how a second try finds what is left of them.
+      const ring = await this.loadThumbnailRing();
+      const pictures = ring.entries.filter((picture) => !ids.has(picture.episodeId));
+      if (pictures.length < ring.entries.length) {
+        ring.entries = pictures;
+        await this.saveThumbnailRing(ring);
+      }
+      const row = db.prepare("DELETE FROM visual_episodes WHERE entry_key = ?");
+      for (const { key } of episodes) row.run(key);
+      this.vacuumAndTruncateWal(db);
+      return { dropped: inMemory + episodes.length };
+    },
+  };
+
+  private episodesHolding(
+    db: DatabaseSync,
+    erased: Erased,
+  ): { key: string; record: VisualEpisodicRecord }[] {
+    const rows = db
+      .prepare("SELECT entry_key, epoch, payload_enc FROM visual_episodes")
+      .all() as Array<{ entry_key: string; epoch: number; payload_enc: string }>;
+    return rows.flatMap((row) => {
+      const record = this.openStoredRow(row)?.record;
+      return record && goes(erased, wordsSeen(record), record.capturedAtMs)
+        ? [{ key: row.entry_key, record }]
+        : [];
+    });
+  }
+
   /** 1-Click **"Forget last 15m"** (or N minutes): purges rows, vectors, thumbnails & RAM + VACUUM. */
   async forgetLastMinutes(
     minutes = 15,
@@ -1857,7 +1915,7 @@ export class ScreenTimelineConnector {
     if (
       !app ||
       isPrivate({ app, title }, []) ||
-      (entry.url && isBankingUrl(entry.url)) ||
+      (entry.url && isBankPage(entry.url)) ||
       this.isEntryExcluded({
         app,
         title,

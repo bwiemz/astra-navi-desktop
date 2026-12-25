@@ -1,6 +1,12 @@
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import {
+  ARCHIVED_REPLY_CHARS,
+  ARCHIVED_SAID_CHARS,
+  archivedWordsWithout,
+  turnSearchWords,
+} from "./archivedTurns.ts";
 import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import {
@@ -20,10 +26,17 @@ import {
   UNTRUSTED_DREAMING_SOURCE_KINDS,
   type TurnSourceKind,
 } from "./memory.ts";
+import type { ErasureMatcher } from "./memory/policy.ts";
 import { metaFlag, metaText, openMeta, sealMeta } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
+
+/** The time a page of past exchanges is to end before; anything else asks for the newest ones. */
+export function historyBefore(raw: unknown): string | undefined {
+  const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+}
 
 /** One exchange as it is kept: what the user said and what she answered. */
 export interface ArchivedTurn {
@@ -99,8 +112,6 @@ export interface Remembered {
   score: number;
 }
 
-const MAX_SAID_CHARS = 700;
-const MAX_REPLY_CHARS = 900;
 /** As for her notes: scores sit in a narrow band, so the bar is absolute and high. */
 const MIN_SCORE = 0.81;
 const SHARED_WORD_BONUS = 0.03;
@@ -406,12 +417,7 @@ export class ConversationArchive {
         ...(turn.sourceKind !== undefined ? { sourceKind: turn.sourceKind } : {}),
       }),
     );
-    const ftsWords = enc
-      ? tokenize(`${turn.said} ${turn.reply}`)
-          .map((t) => enc.blindToken(t))
-          .filter(Boolean)
-          .join(" ")
-      : `${turn.said} ${turn.reply} ${tokenize(`${turn.said} ${turn.reply}`).join(" ")}`.trim();
+    const ftsWords = turnSearchWords(enc, turn);
     if (ftsWords) {
       store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", id, ftsWords);
     }
@@ -632,8 +638,8 @@ export class ConversationArchive {
     const sourceKind = parseTurnSourceKind(turn.sourceKind);
     const kept: Stored = {
       at: turn.at,
-      said: clipText(turn.said, MAX_SAID_CHARS),
-      reply: clipText(turn.reply, MAX_REPLY_CHARS),
+      said: clipText(turn.said, ARCHIVED_SAID_CHARS),
+      reply: clipText(turn.reply, ARCHIVED_REPLY_CHARS),
       outside: turn.outside,
       ...turnProvenanceFields({
         tainted: turn.tainted,
@@ -700,23 +706,40 @@ export class ConversationArchive {
     await this.writeChain;
   }
 
-  /** The most recent exchanges, oldest first, as they were said: for showing, not for searching. */
-  latest(count: number): ArchivedTurn[] {
-    if (count <= 0) return [];
-    if (this.store) {
-      if (!this.store.isOpen) return [];
-      const rows = this.store.all<Omit<TurnRow, "vector">>(
-        "SELECT id, said, reply, meta FROM turns ORDER BY id DESC LIMIT ?",
-        Math.floor(count),
-      );
-      const shown: ArchivedTurn[] = [];
-      for (const row of rows.reverse()) {
-        const opened = this.openTurnRow(row);
-        if (opened) shown.push({ ...this.turnMeta(row), ...opened });
-      }
-      return shown;
+  /**
+   * The most recent exchanges, oldest first, as they were said: for showing, not for searching.
+   * With `before` (an ISO time) the most recent of those said earlier than that.
+   */
+  latest(count: number, before?: string): ArchivedTurn[] {
+    const wanted = Math.floor(count);
+    if (!(wanted > 0)) return [];
+    if (!this.store) {
+      const said =
+        before === undefined ? this.turns : this.turns.filter((turn) => turn.at < before);
+      return said.slice(-wanted).map(archivedTurn);
     }
-    return this.turns.slice(-Math.floor(count)).map(archivedTurn);
+    if (!this.store.isOpen) return [];
+    const shown: ArchivedTurn[] = [];
+    // The time may be sealed in each row, so the rows are gone through from the newest.
+    for (let below = Number.MAX_SAFE_INTEGER; shown.length < wanted; ) {
+      const rows = this.store.all<Omit<TurnRow, "vector">>(
+        "SELECT id, said, reply, meta FROM turns WHERE id < ? ORDER BY id DESC LIMIT ?",
+        below,
+        wanted,
+      );
+      for (const row of rows) {
+        // The words first: a row this store did not write is passed over, not looked into.
+        const opened = this.openTurnRow(row);
+        if (!opened || shown.length >= wanted) continue;
+        const meta = this.turnMeta(row);
+        if (before === undefined || meta.at < before) shown.push({ ...meta, ...opened });
+      }
+      const last = rows.at(-1);
+      // Without `before` this is one look, as many rows as were asked for.
+      if (before === undefined || last === undefined || rows.length < wanted) break;
+      below = last.id;
+    }
+    return shown.reverse();
   }
 
   /** The past exchanges that best match what is being asked about, best first. */
@@ -816,11 +839,25 @@ export class ConversationArchive {
 
   /** Removes and returns the newest archived turn (for Forget Last Turn / Edit & Resend). */
   async removeLast(): Promise<ArchivedTurn | null> {
+    return (await this.newest()?.remove()) ?? null;
+  }
+
+  /**
+   * The newest exchange, and how to take that very one out, whatever is kept meanwhile. `remove`
+   * may be called again after it threw, as while the file is busy: it then does what is left.
+   */
+  newest(): { readonly turn: ArchivedTurn | null; remove(): Promise<ArchivedTurn | null> } | null {
     this.assertWritable();
-    const newest = [...this.waiting].at(-1);
-    if (newest) {
-      this.waiting.delete(newest);
-      return archivedTurn(newest);
+    const waiting = [...this.waiting].at(-1);
+    if (waiting) {
+      const turn = archivedTurn(waiting);
+      return {
+        turn,
+        remove: async () => {
+          this.waiting.delete(waiting);
+          return turn;
+        },
+      };
     }
     if (this.store) {
       const store = this.store;
@@ -831,29 +868,74 @@ export class ConversationArchive {
       if (!latest) return null;
       const opened = this.openTurnRow(latest);
       const when = opened ? this.turnMeta(latest) : null;
-      store.together(() => {
-        store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
-        store.run("DELETE FROM turns WHERE id = ?", latest.id);
-      });
-      store.vacuum();
-      await this.purgeBackups();
-      return opened && when ? { ...when, ...opened } : null;
+      const turn = opened && when ? { ...when, ...opened } : null;
+      return {
+        turn,
+        remove: async () => {
+          store.together(() => {
+            store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
+            store.run("DELETE FROM turns WHERE id = ?", latest.id);
+          });
+          store.vacuum();
+          await this.purgeBackups();
+          return turn;
+        },
+      };
     }
-    await this.writeChain.catch(() => undefined);
-    const removed = this.turns.pop();
-    if (!removed) return null;
-    await this.rewrite();
-    await this.purgeBackups();
-    return archivedTurn(removed);
+    const last = this.turns.at(-1);
+    if (!last) return null;
+    const turn = archivedTurn(last);
+    return {
+      turn,
+      remove: async () => {
+        await this.writeChain.catch(() => undefined);
+        const at = this.turns.indexOf(last);
+        if (at >= 0) this.turns.splice(at, 1);
+        await this.rewrite();
+        await this.purgeBackups();
+        return turn;
+      },
+    };
   }
 
   /**
-   * Lets go of each exchange not kept yet whose words `holds` finds something in. What an erase
-   * takes out of her store would otherwise be written there a moment after it.
+   * Takes out what was said in this time (ms), of the latest exchanges. It may be called again
+   * after it threw: it then does what is left.
    */
-  dropWaiting(holds: (text: string) => boolean): void {
+  async removeBetween(since: number, until: number): Promise<void> {
+    this.assertWritable();
+    const within = ({ at }: { readonly at: string }): boolean =>
+      Date.parse(at) >= since && Date.parse(at) <= until;
+    for (const turn of this.waiting) if (within(turn)) this.waiting.delete(turn);
+    if (this.store) {
+      const store = this.store;
+      const gone = store
+        .all<{ id: number; meta: string }>("SELECT id, meta FROM turns ORDER BY id DESC LIMIT 200")
+        .filter((row) => within(this.turnMeta(row)));
+      store.together(() => {
+        for (const { id } of gone) {
+          store.run("DELETE FROM turn_words WHERE rowid = ?", id);
+          store.run("DELETE FROM turns WHERE id = ?", id);
+        }
+      });
+      store.vacuum();
+    } else {
+      await this.writeChain.catch(() => undefined);
+      this.turns = this.turns.filter((turn) => !within(turn));
+      await this.rewrite();
+    }
+    await this.purgeBackups();
+  }
+
+  /**
+   * Erases from the exchanges not kept yet. What an erase takes out of her store would otherwise
+   * be written there a moment after it.
+   */
+  eraseWaiting(matcher: ErasureMatcher): void {
     for (const turn of this.waiting) {
-      if (holds(turn.said) || holds(turn.reply)) this.waiting.delete(turn);
+      const left = archivedWordsWithout(turn, matcher);
+      if (left === null) this.waiting.delete(turn);
+      else Object.assign(turn, { said: left.said, reply: left.reply });
     }
   }
 

@@ -2,6 +2,7 @@
 import AstraStationCore
 import Combine
 import CoreBluetooth
+import CoreLocation
 import Foundation
 import Network
 #if canImport(NetworkExtension)
@@ -12,10 +13,12 @@ import UIKit
 import WidgetKit
 #endif
 
-/// Monitors Wi-Fi reachability, SHA-256-hashed home BSSID, and optional Bluetooth proximity to
-/// report Home/Away presence to the paired Station (`POST /api/phone/presence`) over pinned TLS.
+/// Works out on the phone whether it is at home (`HomeCheck`: the router it is connected to, the
+/// one chosen as home, the PC's Bluetooth) and tells the paired Station "home" or "away"
+/// (`POST /api/phone/presence`) over pinned TLS.
 ///
-/// Opt-in gated (`enabled` defaults to `false`). Raw Wi-Fi SSIDs and BSSIDs never leave iOS.
+/// Opt-in gated (`enabled` defaults to `false`). Neither the name nor the address of a Wi-Fi leaves
+/// the phone, at home or elsewhere, and no hash of one does.
 @MainActor
 public final class PresenceReporter: NSObject, ObservableObject {
     private struct StoredPrefs: Codable {
@@ -42,7 +45,7 @@ public final class PresenceReporter: NSObject, ObservableObject {
     private let credentialStore: StationCredentialStore
     private var wifiMonitor: NWPathMonitor?
     private var centralManager: CBCentralManager?
-    private var lastObservedBssidHash: String?
+    private let location = CLLocationManager()
 
     public init(
         client: PresenceClient = PresenceClient(),
@@ -110,54 +113,62 @@ public final class PresenceReporter: NSObject, ObservableObject {
         currentState = .unknown
         lastAction = "Idle"
         welcomeBackSummary = nil
+        // The next PC has not been told what this one was a moment ago.
+        Task { await client.reset() }
     }
 
-    /// Pins the current Wi-Fi router's SHA-256 BSSID hash as the home network (never stores raw BSSID).
+    /// Keeps the router the phone is connected to as the home one (its hash, never its address).
+    /// iOS names a router only to an app that may use the exact location, which is asked for here:
+    /// at the moment it is needed, and once.
     public func registerCurrentWifiAsHome() async {
         guard let hash = await currentWifiBssidHash() else {
-            lastAction = "Connect to home Wi-Fi and grant Location permission to pin home router hash."
+            location.requestWhenInUseAuthorization()
+            lastAction = "iOS didn't say which Wi-Fi this is. Connect to your home Wi-Fi, allow Astra the exact location, then press this again."
             return
         }
         homeBssidHash = hash
         persistPrefs()
-        lastAction = "Pinned home Wi-Fi hash (\(hash.prefix(8))…)."
+        lastAction = "This Wi-Fi is your home now. Only this phone knows it."
     }
 
     /// Evaluates Wi-Fi + Bluetooth signals and reports Home or Away to the paired Station.
     public func evaluateAndReport(source: PresenceSource, immediate: Bool = false) async {
         guard enabled else { return }
-        let bssidHash = isOnWifi ? await currentWifiBssidHash() : nil
-        lastObservedBssidHash = bssidHash
-
-        let wifiMatchesHome: Bool
-        if let pinned = homeBssidHash, !pinned.isEmpty {
-            wifiMatchesHome = isOnWifi && (bssidHash == pinned)
-        } else {
-            wifiMatchesHome = isOnWifi
+        let station = await credentialStore.paired
+        let state = HomeCheck.state(
+            isOnWifi: isOnWifi,
+            router: isOnWifi ? await currentWifiBssidHash() : nil,
+            home: homeBssidHash,
+            isPCNear: pcBluetoothNearby
+        )
+        guard state != .unknown else {
+            lastAction = "iOS didn't say which Wi-Fi this is, so your PC was told nothing."
+            return
         }
-
-        let computed: PresenceState = (wifiMatchesHome || pcBluetoothNearby) ? .home : .away
-        await reportNow(state: computed, source: source, bssidHash: bssidHash, immediate: immediate)
+        await report(state, source: source, immediate: immediate, to: station)
     }
 
     /// Sends an explicit Home or Away presence report (`POST /api/phone/presence`).
-    public func reportNow(
-        state: PresenceState,
+    public func reportNow(state: PresenceState, source: PresenceSource, immediate: Bool = false) async {
+        await report(state, source: source, immediate: immediate, to: await credentialStore.paired)
+    }
+
+    private func report(
+        _ state: PresenceState,
         source: PresenceSource,
-        bssidHash: String? = nil,
-        immediate: Bool = false
+        immediate: Bool,
+        to station: PairedStation
     ) async {
-        let deviceName = UIDevice.current.name
-        let pairing = await credentialStore.pairingNumber
+        // Switched off, or on for the PC before, while iOS was asked about the Wi-Fi.
+        guard enabled, await station.isCurrent else { return }
         let outcome = await client.report(
             state: state,
             source: source,
-            deviceName: deviceName,
-            bssidHash: bssidHash ?? lastObservedBssidHash,
+            deviceName: UIDevice.current.name,
             immediate: immediate ? true : nil,
-            using: credentialStore
+            using: station
         )
-        guard await credentialStore.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
 
         switch outcome {
         case let .reported(response):

@@ -24,6 +24,7 @@ import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Standing orders: "keep an eye on the render folder and tell me when it has 240
@@ -475,6 +476,8 @@ export interface OrderDeps {
     plain: string;
     reason?: "matched" | "expired" | "stopped";
   }): void;
+  /** The list is another one now, or says something new: also after every look. */
+  onChange?(): void;
   userAddress?(): string;
   now?(): Date;
 }
@@ -782,18 +785,26 @@ export class StandingOrders {
     return { alreadySo, first };
   }
 
+  /** Throws when that cannot be saved: then the order is still there, as after a restart. */
   async cancel(id: string): Promise<boolean> {
     await this.ensureLoaded();
-    const before = this.orders.length;
-    this.orders = this.orders.filter((order) => order.id !== id.trim());
-    if (this.orders.length === before) return false;
-    await this.save();
+    const at = this.orders.findIndex((order) => order.id === id.trim());
+    const order = this.orders[at];
+    if (!order) return false;
+    this.orders = this.orders.filter((entry) => entry !== order);
+    try {
+      await this.save();
+    } catch (error) {
+      this.orders = this.orders.toSpliced(at, 0, order);
+      throw error;
+    }
     return true;
   }
 
   /**
    * Puts an order on hold, or takes it up again. It keeps the end it was made with: an order
    * never outlives its week. What comes true meanwhile is told at the first look afterwards.
+   * Throws when that cannot be saved: then the order goes on as before.
    */
   async setPaused(id: string, paused: boolean): Promise<StandingOrder | null> {
     await this.ensureLoaded();
@@ -801,7 +812,12 @@ export class StandingOrders {
     if (!order) return null;
     if (order.paused !== paused) {
       order.paused = paused;
-      await this.save();
+      try {
+        await this.save();
+      } catch (error) {
+        order.paused = !paused;
+        throw error;
+      }
     }
     return { ...order };
   }
@@ -865,7 +881,12 @@ export class StandingOrders {
     }
     if (!allowed) {
       this.looking.delete(id);
-      if (await this.cancel(id)) {
+      const ended = await this.cancel(id).catch((error: unknown) => {
+        // It stays, and so does the refusal: the next look asks again before it does anything.
+        console.warn("[orders] could not save that a standing order ended:", error);
+        return false;
+      });
+      if (ended) {
         const userAddr = this.deps.userAddress?.();
         const stoppedTail = replaceInternalCaptain(
           "its check is no longer one you may make without asking Captain (what it looks at has changed). Tell Captain it is no longer being watched.",
@@ -957,6 +978,17 @@ export class StandingOrders {
     }
   }
 
+  readonly words: WordsKept = listOfWords<StandingOrder>({
+    ready: () => this.ensureLoaded(),
+    all: () => this.orders,
+    words: (order) => [order.title, order.value, order.baseline, ...textsIn(order.check)],
+    at: (order) => order.createdAt,
+    remove: (gone) => {
+      this.orders = this.orders.filter((order) => !gone.has(order));
+    },
+    save: () => this.save(),
+  });
+
   private save(): Promise<void> {
     if (this.deps.store) {
       const store = this.deps.store;
@@ -965,6 +997,7 @@ export class StandingOrders {
         store.run("DELETE FROM standing_orders");
         for (const order of this.orders) this.insertOrder(store, order);
       });
+      this.deps.onChange?.();
       return Promise.resolve();
     }
 
@@ -977,7 +1010,8 @@ export class StandingOrders {
         await mkdir(dirname(file), { recursive: true });
         await writeFileDurably(file, payload);
       })
-      .catch((error: unknown) => console.warn("[orders] could not save:", error));
+      .catch((error: unknown) => console.warn("[orders] could not save:", error))
+      .then(() => this.deps.onChange?.());
     return this.writeChain;
   }
 }

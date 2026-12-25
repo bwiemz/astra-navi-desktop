@@ -19,6 +19,7 @@ body {
   --over-her: 310px;
   --ask-room: 0px;
   --marks-room: 0px;
+  --badge-room: 0px;
   /* From the window's foot to the foot of her stage: only with her balloon below her (RB45). */
   --foot: 0px;
   font-family: var(--font-body);
@@ -128,6 +129,8 @@ body {
   font-family: var(--font-display);
   font-weight: 600;
   line-height: var(--lh-tight);
+  /* Also where the text around it can be selected: a double click marks no words of it. */
+  user-select: none;
   cursor: pointer;
   transition: background var(--fast);
 }
@@ -155,7 +158,8 @@ body {
   color: var(--text);
 }
 
-.button:disabled {
+.button:disabled,
+#failure-button[aria-disabled="true"] {
   opacity: 0.55;
   cursor: default;
 }
@@ -428,14 +432,15 @@ body[data-room="on"] .grip {
 /* What she says and the message box stand above it. Without the room for both it makes way, and
    is back when they are closed. */
 :is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):has(
-    :is(.balloon, .ask):not([hidden])
+    :is(.balloon, .window-box > .ask):not([hidden])
   )
+  .first-run,
+:is(
+    body[data-window-short="true"],
+    :root:is([data-text="130"], [data-text="150"]) body
+  )[data-fixed="true"]:has(.log:not([hidden]))
   .first-run {
   display: none;
-}
-
-body:has(.stand-in:not([hidden]) > .first-run:not([hidden])) .controls-island {
-  bottom: calc(var(--over-her) - 8px);
 }
 
 .first-run-title {
@@ -742,12 +747,9 @@ body[data-asking="true"] .live-reply {
   margin-top: 10px;
 }
 
-/* Room for the button that closes it, in its first line only. */
-.balloon .live-scroll::before {
-  content: "";
-  float: right;
-  width: 28px;
-  height: 26px;
+/* A column of its own for the button that closes it: what scrolls never runs under that. */
+.balloon .live-scroll {
+  padding-right: 38px;
 }
 
 .balloon-close {
@@ -755,8 +757,6 @@ body[data-asking="true"] .live-reply {
   top: 10px;
   right: 10px;
   z-index: 3;
-  /* What she says scrolls away under it. */
-  background: var(--glass);
 }
 
 .balloon:has(.permission:not([hidden])) .balloon-close {
@@ -854,7 +854,7 @@ body[data-asking="true"] .live-reply {
 */
 .reply.is-streaming
   :is(
-    :is(p, h3, h4, pre > code):last-child,
+    :is(p, h3, h4, .line):last-child,
     li:last-child:not(:has(> :is(p, h3, h4, ul, ol, blockquote, div, hr))),
     td:not(:empty):not(:has(~ :not(:empty)))
   ):not(.is-streaming :not(:last-child) *)::after,
@@ -1169,6 +1169,8 @@ body[data-asking="true"] .live-reply {
 /* Long lines go on below, so nothing of a command is out of sight at the side. */
 .code-box pre {
   padding: 3px 11px 9px;
+  /* Lines as far apart as those of her words, though the letters are smaller. */
+  line-height: 1.5em;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -1179,10 +1181,26 @@ body[data-asking="true"] .live-reply {
   max-width: 100%;
 }
 
+/* The same in a sentence: a dash with the letter after it. */
+.rich code .closed {
+  white-space: nowrap;
+}
+
+/* A line of large text does not hold a word this long. */
+:root:is([data-text="130"], [data-text="150"]) .rich code .long {
+  white-space: inherit;
+}
+
 .code-box code {
+  display: block;
   padding: 0;
   background: none;
   color: var(--starlight);
+}
+
+/* A box of its own for each line, so that a word that arrives lays out one line and not all. */
+.code-box .line {
+  display: block;
 }
 
 /* When what she said and what actually happened do not match. */
@@ -1870,6 +1888,17 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   overflow-wrap: anywhere;
 }
 
+/* A path of many lines would push the other two facts out of sight. All of it stands below, in
+   the text he has to see to its end. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .fact[data-fact="touches"]
+  dd {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
 /* A colour never says it alone: the words beside it do. */
 .fact[data-tone="ok"] .icon {
   color: var(--ok);
@@ -1889,6 +1918,25 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   color: var(--warn);
   font-size: var(--t-small);
   list-style: none;
+}
+
+/* What the app's own rules said. It never stands under her name. */
+.permission-reasons {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0 0;
+  padding: 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+
+.permission-reasons[data-tone="care"] {
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .permission-exact,
@@ -2086,13 +2134,14 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
 }
 
 /* On a short screen, or with large text, there is not room above her head for what he must read
-   before he answers: the question comes down over her, and the message box waits. Her window's
-   height, not the viewport's (on Linux the page is taller than her window): the page sets
-   data-window-short at 760px or less. */
+   before he answers: the question comes down over her, and over whatever stands there. Her
+   window's height, not the viewport's (on Linux the page is taller than her window): the page
+   sets data-window-short at 760px or less. */
 :is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
   .balloon:has(.permission:not([hidden])) {
-  bottom: 56px;
-  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - 72px);
+  z-index: 7;
+  bottom: calc(56px + var(--badge-room));
+  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - var(--badge-room) - 72px);
   /* It stands over her: nothing of her shows through the words. */
   background: var(--bg);
 }
@@ -2102,12 +2151,21 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   display: none;
 }
 
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):has(
-    .balloon:not([hidden]) .permission:not([hidden])
-  )
-  .window-box
-  > .ask {
+/* The message box, the running task and the buttons above her head wait until it is answered. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  > .ask,
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  :is(.mission-hud-pill, .controls-island) {
   display: none;
+}
+
+/* That her brain is not on this computer is said all the same, between the question and the plate. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  .remote-inference-badge {
+  bottom: 54px;
 }
 
 /* ---------- the conversation so far ---------- */
@@ -2630,6 +2688,12 @@ body[data-framing-open="true"] .controls-island {
   pointer-events: auto;
 }
 
+/* Large text gives it two rows. Under something open they go down, not up over that. */
+:root:is([data-text="130"], [data-text="150"]) body[data-layout="balloon"] .controls-island {
+  top: calc(100% - var(--over-her) + 4px);
+  bottom: auto;
+}
+
 body[data-click-through="true"] .controls-island,
 body[data-click-through="true"] .controls-island[data-dock-visible="true"],
 body[data-click-through="true"] .controls-island:focus-within {
@@ -2862,6 +2926,20 @@ body:has(:is(.framing-popover, .emote-popover):not([hidden])) .mini-toolbar {
   white-space: nowrap;
 }
 
+/* Large text has no room for her longer words between the two buttons: they take a second line. */
+:root:is([data-text="130"], [data-text="150"]) .status-pill {
+  border-radius: var(--r-l);
+}
+
+:root:is([data-text="130"], [data-text="150"]) .status-pill-label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.2;
+  text-align: center;
+  white-space: normal;
+}
+
 .status-stop {
   flex: none;
   min-height: 24px;
@@ -2986,6 +3064,11 @@ body[data-avatar-only="true"] :is(.balloon, .log, .ask) {
   display: none !important;
 }
 
+/* A press on it shows what she waits for. */
+body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
+  cursor: pointer;
+}
+
 /* ---------- Copy on the cards of her tools' words, attachments & chat turn actions ---------- */
 
 .code-copy-btn {
@@ -3001,6 +3084,7 @@ body[data-avatar-only="true"] :is(.balloon, .log, .ask) {
   font-family: var(--font-display);
   font-size: var(--t-meta);
   font-weight: 600;
+  line-height: var(--lh-body);
   cursor: pointer;
 }
 
@@ -3039,6 +3123,8 @@ body[data-avatar-only="true"] :is(.balloon, .log, .ask) {
   border-radius: 50%;
   background: transparent;
   color: var(--text-2);
+  font: inherit;
+  line-height: 1;
   cursor: pointer;
 }
 
@@ -3199,16 +3285,17 @@ body[data-avatar-only="true"] :is(.balloon, .log, .ask) {
   transform: translateX(50%);
   z-index: 4;
   max-width: calc(var(--stage-width) - 24px);
+  width: max-content;
   padding: 1px 12px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-full);
+  border-radius: var(--r-l);
   background: var(--glass);
   color: var(--warn);
   font-size: var(--t-meta);
   font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-align: center;
+  /* Where her words go is never cut short: a long address takes a second line. */
+  overflow-wrap: anywhere;
   box-shadow: var(--lift-small);
   pointer-events: auto;
 }
@@ -3450,6 +3537,12 @@ body[data-layout="compact"]:has(.remote-inference-badge:not([hidden])) .controls
   user-select: text;
 }
 
+/* It waits while she asks him something: nothing lies over what he must read. */
+body:not([data-avatar-only="true"]):has(:is(.balloon, .log):not([hidden]) .permission:not([hidden]))
+  .coach-overlay {
+  display: none;
+}
+
 .coach-overlay-head {
   display: flex;
   align-items: baseline;
@@ -3607,6 +3700,12 @@ body[data-balloon-below="true"] .balloon::after {
   font-size: var(--t-small);
 }
 
+/* On a line of its own: run together with the address below, neither can be read. */
+.mcp-elicit-url-banner strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
 .mcp-elicit-guard-note {
   padding: 8px 12px;
   border-radius: var(--r-m);
@@ -3644,6 +3743,10 @@ body[data-balloon-below="true"] .balloon::after {
   background: var(--field);
   color: var(--text);
   font: inherit;
+}
+
+.mcp-elicit-field input[type="checkbox"] {
+  justify-self: start;
 }
 
 .mcp-elicit-consent {

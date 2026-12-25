@@ -54,6 +54,7 @@ export class ScriptedLocalSession implements ChatSessionLike {
 /** The parts of the daemon's real `LocalEngine` a test replaces or watches. */
 export interface ScriptableEngine {
   nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+  apartLocalSession: (instructions: string) => Promise<ChatSessionLike>;
   sideQuestion: (instructions: string, text: string) => Promise<string | null>;
   isDownloaded: () => Promise<boolean>;
   hasLocalModelSync: () => boolean;
@@ -73,8 +74,10 @@ export function useScriptedLocalModel(
   const real = daemon.getEngine();
   if (!real) throw new Error("Expected the daemon's LocalEngine");
   const engine = real as unknown as ScriptableEngine;
-  engine.nativeLocalSession = (systemPrompt) =>
+  const scripted = (systemPrompt: string): Promise<ChatSessionLike> =>
     Promise.resolve(new ScriptedLocalSession(systemPrompt, script, toolResults));
+  engine.nativeLocalSession = scripted;
+  engine.apartLocalSession = scripted;
   engine.sideQuestion = () =>
     Promise.resolve(
       JSON.stringify({

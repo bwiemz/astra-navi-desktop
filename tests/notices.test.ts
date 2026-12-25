@@ -692,11 +692,11 @@ describe("the switch, from the settings page to the watch", () => {
     expect(page).toContain("She may read desktop notifications");
     expect(page).toContain("kept in memory");
     expect(page).toContain('id="noticesSkip"');
-    const script = await source("src/renderer/src/settings.ts");
-    const toggles = script.slice(script.indexOf("const toggles"), script.indexOf("] as const"));
+    const script = await source("src/renderer/src/settings/pageSafety.ts");
+    const toggles = script.slice(script.indexOf("const SWITCHES"), script.indexOf("] as const"));
     expect(toggles).toContain('"readNotices"');
-    expect(script).toContain('element<HTMLInputElement>("readNotices").checked = view.readNotices');
-    expect(script).toContain('onChange<HTMLInputElement>("noticesSkip"');
+    expect(script).toContain("element<HTMLInputElement>(name).checked = view[name]");
+    expect(script).toContain('onChange<HTMLInputElement>(page, "noticesSkip"');
   });
 
   it("is taken by the settings handler and starts or stops her listening", async () => {

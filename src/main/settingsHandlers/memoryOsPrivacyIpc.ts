@@ -19,10 +19,12 @@ import {
   type ErasureCascadeReceipt,
   type ErasureReceiptStore,
 } from "../../core/erasureCascade.ts";
+import type { LiveSurfacePurgeResult } from "../../core/erasureLiveSurfaces.ts";
 import { assertExportTargetOutsideDataDir } from "../../core/exportFiles.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import { dataDir, exportsDir } from "../../core/paths.ts";
+import { wordPlaceName } from "../../shared/erasureSurfaceSummary.ts";
 import type {
   AnlifeExportActionInput,
   AnlifeExportActionResult,
@@ -359,15 +361,16 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
         const verified = verifyErasureCascadeReceipt(result.receipt);
         const residualSurfaceSet = new Set<string>();
         const incompleteSurfaces: string[] = [];
+        let uncheckedCopies = 0;
         const checkLiveSurface = (
           name: string,
-          report: { executed: boolean; residualCount: number } | undefined,
+          report: LiveSurfacePurgeResult | undefined,
         ): void => {
           if (!report) return;
-          if (!report.executed) {
-            incompleteSurfaces.push(name);
-            residualSurfaceSet.add(name);
-          } else if (report.residualCount > 0) {
+          // Erasing again does not help with a copy that does not open: that is said apart.
+          const unchecked = report.uncheckedCopies ?? 0;
+          uncheckedCopies += unchecked;
+          if (!report.executed || report.residualCount > unchecked) {
             incompleteSurfaces.push(name);
             residualSurfaceSet.add(name);
           }
@@ -375,6 +378,13 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
         checkLiveSurface("conversation", result.receipt.surfaces.liveConversation);
         checkLiveSurface("journal", result.receipt.surfaces.journal);
         checkLiveSurface("companion_state", result.receipt.surfaces.companionState);
+        for (const { place, busy, uncheckedCopies: unchecked = 0 } of result.receipt.surfaces
+          .wordPlaces?.places ?? []) {
+          uncheckedCopies += unchecked;
+          if (busy !== true) continue;
+          incompleteSurfaces.push(wordPlaceName(place));
+          residualSurfaceSet.add(place);
+        }
 
         const canaries = [...new Set([...matchTokens, ...targetIds])].map((token, idx) => ({
           id: `canary-${idx}`,
@@ -392,7 +402,11 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           }
         }
         const residualSurfaces = residualSurfaceSet.size;
-        const complete = verified && residualSurfaces === 0 && incompleteSurfaces.length === 0;
+        const complete =
+          verified &&
+          residualSurfaces === 0 &&
+          incompleteSurfaces.length === 0 &&
+          uncheckedCopies === 0;
 
         return {
           ok: true,

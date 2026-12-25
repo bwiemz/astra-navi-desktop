@@ -62,6 +62,7 @@ const MAX_APP_CHARS = 60;
 const MAX_LINE_CHARS = 200_000;
 
 import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
+import { listOfWords, takeOut, type WordsKept } from "./wordsKept.ts";
 
 /** Programs whose notifications are never read, whatever the user's own list says. */
 export const NEVER_READ_BY_DEFAULT: readonly string[] = [
@@ -295,6 +296,13 @@ export class NoticeWatch {
   get held(): number {
     return this.kept.length;
   }
+
+  readonly words: WordsKept = listOfWords<Notice>({
+    all: () => this.kept,
+    words: ({ app, summary, body }) => [app, summary, body],
+    at: ({ at }) => at,
+    remove: (gone) => takeOut(this.kept, gone),
+  });
 
   /** The notifications held, newest first. */
   recent(): Notice[] {

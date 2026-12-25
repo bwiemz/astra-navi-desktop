@@ -434,7 +434,7 @@ describe("Phase v8.3 Track 1 Dual-Mode E2E: Mission Control Durable HTN Missions
         await wbClient.waitFor(
           `(() => {
             if (document.getElementById("dhtn-missions-list")?.textContent?.includes("READY")) return true;
-            const line = document.querySelector('.task[data-key^="goal:"]');
+            const line = document.querySelector('.task[data-id^="goal:"]');
             if (line && line.getAttribute("aria-current") !== "true") line.click();
             const btn = document.querySelector('[id^="dhtn-approve-gate-"]');
             btn?.closest(".ask")?.querySelector(".exact-end")?.scrollIntoView({ block: "end" });

@@ -587,6 +587,22 @@ export class PeerStateSyncEngine {
     return includeDeleted ? out : out.filter((r) => !r.deleted);
   }
 
+  /**
+   * Takes these out. The paired devices are told that this one's own are deleted; the copy of
+   * another's is only let go of, as that device alone says what becomes of its records.
+   */
+  letGoOf(gone: ReadonlySet<SyncRecord>): void {
+    for (const [storageKey, record] of [...this.records]) {
+      if (!gone.has(record)) continue;
+      const { key, namespace, originNodeId, updatedAtMs } = record;
+      if (originNodeId === this.nodeId) {
+        this.delete(key, namespace, Math.max(this.now(), updatedAtMs + 1));
+      } else {
+        this.records.delete(storageKey);
+      }
+    }
+  }
+
   private isSuppressedByErasureWatermark(
     rec: Pick<SyncRecord, "key" | "namespace" | "value" | "updatedAtMs">,
   ): boolean {

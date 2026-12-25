@@ -23,6 +23,7 @@ import { NpuSentinelNdjsonClient } from "../../../src/core/npuSentinelSidecar.ts
 import { Tier1SentinelPlane } from "../../../src/core/sentinelPlane.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v6.2 Track 1 Dual-Mode Live Electron E2E Proof
@@ -481,17 +482,16 @@ rl.on("line", (line) => {
       const settingsCdp = await LoopbackCdpClient.connect(settingsWsUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "engine");
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.computeAudio && document.getElementById('compute-sentinel-panel'))",
         );
 
-        // Dismiss onboarding wizard if shown and switch to Brain & Performance tab
+        // Dismiss onboarding wizard if shown
         await settingsCdp.eval(`(() => {
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const brainTab = document.getElementById('cc-tab-brain');
-          if (brainTab) brainTab.click();
         })()`);
 
         // 1. Verify initial 0 MiB VRAM Sentinel badge & Q4_K_M fail-safe

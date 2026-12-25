@@ -240,7 +240,9 @@ describe("Phase 0 Unified Companion Foundations Integration", () => {
     expect(settingsCss).toContain(".banner.banner-column");
     expect(settingsCss).toContain("flex-direction: column;");
     expect(settingsHtml).toMatch(/linux[- ]only/i);
-    expect(settingsHtml).toContain("Chat, voice &amp; tools (on ask) · watchers off");
+    expect(settingsHtml).toContain(
+      "Talk, voice and tools. She asks before she acts and watches nothing.",
+    );
   });
 
   it("Blocker 3: 32 GB auto defaults to dense 27B Large (35B-A3B stays explicit opt-in) and prefers compatible on-disk brain", async () => {

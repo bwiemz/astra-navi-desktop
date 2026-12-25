@@ -10,6 +10,7 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  ForgotLastTurn,
   IdeCanOpenAnswer,
   IdeOpenAnswer,
   LiveSubtitlesTelemetry,
@@ -71,7 +72,8 @@ const bridge: AichanBridge = {
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
-  history: (limit) => ipcRenderer.invoke("chat:history", limit) as Promise<PastExchange[]>,
+  history: (limit, before) =>
+    ipcRenderer.invoke("chat:history", limit, before) as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
   importModel: () => ipcRenderer.send("model:import"),
@@ -82,12 +84,7 @@ const bridge: AichanBridge = {
   setHandsOff: (off: boolean) => ipcRenderer.send("hands:off", off),
   handleDroppedFiles: (paths: string[]) =>
     ipcRenderer.invoke("files:drop", paths) as Promise<DropFilesResult>,
-  forgetLastTurn: () =>
-    ipcRenderer.invoke("chat:forget-last") as Promise<{
-      removed: boolean;
-      userText: string | null;
-      forgottenMemories: number;
-    }>,
+  forgetLastTurn: () => ipcRenderer.invoke("chat:forget-last") as Promise<ForgotLastTurn>,
   reportAiOutput: (input: AiReportSubmission) =>
     ipcRenderer.invoke("ai:report-output", input) as Promise<AiReportResult>,
   pathForFile: (file) => {

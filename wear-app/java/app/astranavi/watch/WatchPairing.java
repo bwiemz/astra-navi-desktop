@@ -83,6 +83,7 @@ final class WatchPairing {
                             SharedPreferences p = WatchStationClient.prefs(watch);
                             WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN);
                             WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION);
+                            WatchTalk.forget(p);
                             p.edit()
                                     .putString(WatchStationClient.KEY_ADDRESS, at)
                                     .putString(WatchStationClient.KEY_FINGERPRINT, fp)

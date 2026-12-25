@@ -52,6 +52,7 @@ import type { BootStartStatus } from "../../core/safeMode.ts";
 import { SemanticResolver } from "../../core/semanticBridge.ts";
 import { SharedAttention } from "../../core/sharedAttention.ts";
 import { Sight } from "../../core/sight.ts";
+import { bundledCharacterPictures } from "../../core/station/characterPictures.ts";
 import { tidyDeviceName } from "../../core/station.ts";
 import type { MemorySyncBridge } from "../../core/sync/memorySyncBridge.ts";
 import { forShow, type TraceKeeper } from "../../core/trace.ts";
@@ -600,6 +601,13 @@ export async function initializeCompanionAndReach(
     encryptedStore,
     ...(options.stationOptions ? { stationOptions: options.stationOptions } : {}),
     phoneAppFile: join(bundledRoot, "phone-app", "build", "astra-navi.apk"),
+    callsUser: () => config.value.character.userAddress,
+    characterPictures: () =>
+      bundledCharacterPictures({
+        bundledRoot,
+        dataDir: dataPath,
+        characterBundle: config.value.characterBundle,
+      }),
     semanticResolver,
     ...(osEventBus ? { osEventBus } : {}),
     visualGrounder,
@@ -756,6 +764,11 @@ export async function initializeCompanionAndReach(
         uiBridge.noteResetAsked?.(device) ?? `Device "${device.name}" asked to reset pairing.`;
       deps.showNotice(notice);
       uiBridge.onResetAsked?.(notice);
+    },
+    onTalkAllowed: (watch, by) => {
+      deps.showNotice(
+        `"${tidyDeviceName(watch.name)}" may talk to me now: that was allowed on "${tidyDeviceName(by.name)}". You can end it in Settings, under Phone & devices.`,
+      );
     },
     onProblem: (message) => {
       uiBridge.onError?.("reach", message);

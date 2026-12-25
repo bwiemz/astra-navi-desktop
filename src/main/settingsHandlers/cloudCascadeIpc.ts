@@ -65,6 +65,7 @@ import type {
   OfflineSettingsView,
   SettingsView,
 } from "../../shared/settings.ts";
+import type { TwoPartDownload } from "./onboardingShippingIpc.ts";
 
 /**
  * Resolves the API key to send for `settings:test-inference`: uses the typed key if given,
@@ -97,6 +98,7 @@ export interface CloudCascadeIpcDeps {
   settingsView: () => SettingsView;
   engine: () => LocalEngine | null;
   chooseBrain: (choice: string) => void;
+  twoPartDownload?: TwoPartDownload;
   allowHelperModel?: (key: HelperModelKey) => Promise<void>;
   fasterReplies?: (change?: FasterRepliesChange) => Promise<FasterRepliesView | null>;
   allowRecallModel?: () => Promise<void>;
@@ -149,6 +151,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
       ) {
         throw new Error("Choose a valid brain tier.");
       }
+      // She keeps the brain she has until this one is here, and then changes over by herself.
+      if (await deps.twoPartDownload?.joinOrMakeWay(tier)) return settingsView();
       deps.chooseBrain(tier);
       await config.update({ brain: tier });
       void deps

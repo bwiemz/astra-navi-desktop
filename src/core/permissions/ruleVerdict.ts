@@ -582,7 +582,7 @@ export async function evaluateRuleVerdict(
       return {
         decision: "ask",
         sensitive: false,
-        reason: "AI-chan has not used this tool before.",
+        reason: "She has not used this tool before.",
       };
     }
   }

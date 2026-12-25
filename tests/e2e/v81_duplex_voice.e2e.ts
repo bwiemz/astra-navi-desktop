@@ -11,6 +11,7 @@ import { floatToPcm16le } from "../../src/core/voice/pcm16.ts";
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
+import { openSettingsPages } from "./helpers/settingsPages.ts";
 
 /**
  * Phase v8.1 Track 1 Dual-Mode E2E Proof (`tests/e2e/v81_duplex_voice.e2e.ts`).
@@ -396,6 +397,7 @@ describe("Phase v8.1 Track 1 Dual-Mode E2E: Settings Full-Duplex Thinker-Talker 
       if (!wsUrl) throw new Error("CDP target missing webSocketDebuggerUrl");
       const cdp = await LoopbackCdpClient.connect(wsUrl);
       try {
+        await openSettingsPages(cdp, "hearing");
         await cdp.waitFor<boolean>(
           `Boolean(window.aichanSettings && window.aichanSettings.duplexVoice && document.getElementById("duplex-voice-root"))`,
           20_000,

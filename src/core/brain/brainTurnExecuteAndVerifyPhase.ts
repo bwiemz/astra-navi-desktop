@@ -29,7 +29,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
-import { isSmallTalk } from "../smallTalk.ts";
+import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
 import {
   buildStreamTruthEvidence,
@@ -169,6 +169,7 @@ export async function executePromptStreamPhase(
         getReplyContext: () => brain.replyText,
         spoken: message.spoken === true,
         offeredToolCount: Object.keys(functions).length,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
         compactGreeting: ctx.compactGreeting,
         maxSpokenProseSentences: MAX_SPOKEN_PROSE_SENTENCES,
         getSpokenSentencesEmitted: () => ctx.spokenProseSentencesEmitted,
@@ -209,6 +210,7 @@ export async function executePromptStreamPhase(
   const smallTalk =
     brain.pickedFor === null &&
     isSmallTalk(ctx.effectiveMessageText) &&
+    !awaitsHisWord(brain.deps.engine.getHistory()) &&
     !activeTurnOfferedTools.some((name) => HINTS[name]?.words?.test(ctx.effectiveMessageText)) &&
     !("thinkingLeadsPrompt" in session && session.thinkingLeadsPrompt?.());
   const turnHasImages =
@@ -311,29 +313,7 @@ export async function executePromptStreamPhase(
       }
     },
     functions,
-    repeatedCalls: {
-      onlyLooks: (toolName) => deps.mcp?.isReadOnlyTool(toolName) === true,
-      // The rules that judge the call read this, so that no earlier yes covers it. One call
-      // runs at a time (`maxParallelFunctionCalls`).
-      askFirst: async (reason, run) => {
-        brain.callAlreadyRan = reason;
-        try {
-          return await run();
-        } finally {
-          brain.callAlreadyRan = null;
-        }
-      },
-      watchCall: () => {
-        const before = brain.tracedCalls.length;
-        return () => {
-          const calls = brain.tracedCalls.slice(before);
-          return (
-            calls.length > 0 &&
-            calls.every((call) => call.gate === "refused" || call.gate === "ask-declined")
-          );
-        };
-      },
-    },
+    repeatedCalls: ctx.repeatedCalls,
     requestWords: brain.requestOwnWords || ctx.effectiveMessageText,
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
@@ -679,9 +659,15 @@ export async function executePromptStreamPhase(
       brain.sessionReadReceipts = brain.sessionReadReceipts.slice(-50);
     }
     brain.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts, brain.tracedCalls);
+  }
+  ctx.earlierReceipts = signal.aborted
+    ? []
+    : buildToolReceiptsFromCalls(ctx.message.earlierCalls ?? [], undefined, { dryRun: turnDryRun });
+  if (turnReceipts.length > 0 || ctx.earlierReceipts.length > 0) {
     (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
       type: "tool-receipts",
       receipts: turnReceipts,
+      ...(ctx.earlierReceipts.length > 0 ? { earlier: ctx.earlierReceipts } : {}),
     });
   }
 }
@@ -741,14 +727,14 @@ export async function verifyAndCommitReplyPhase(
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateText: `${held.escalatedSentencePrefix ?? ""}${candidateText}`,
       });
-      const earlierCalls = message.earlierCalls ?? [];
       const gateOutcome = await verifyHeldStreamCandidate({
         candidateText,
         preFlushVerifier,
         activeOnnxVerifier,
-        tracedCalls: [...earlierCalls, ...brain.tracedCalls],
+        tracedCalls: [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
         turnReceipts: [
-          ...buildToolReceiptsFromCalls(earlierCalls, undefined, { dryRun: ctx.turnDryRun }),
+          ...ctx.earlierReceipts,
+          ...buildToolReceiptsFromCalls(ctx.heldCalls, undefined, { dryRun: ctx.turnDryRun }),
           ...turnReceipts,
         ],
         priorReadReceipts: brain.sessionReadReceipts,
@@ -904,6 +890,7 @@ export async function verifyAndCommitReplyPhase(
         activeOnnxVerifier,
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;

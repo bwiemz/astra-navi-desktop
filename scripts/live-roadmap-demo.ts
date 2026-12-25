@@ -52,11 +52,8 @@ import { promisify } from "node:util";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { AttentionArbiter } from "../src/core/attention.ts";
 import { parseBuildLogOutput } from "../src/core/buildWatcher.ts";
-import {
-  foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
-  type FoldableWireMessage,
-} from "../src/core/contextFolding.ts";
+import { foldWireSubTrajectories, type FoldableWireMessage } from "../src/core/contextFolding.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import {
   CONFIDENCE_ABSTAIN_MARKER,
   ConformalCalibrationStore,

@@ -162,6 +162,7 @@ export class ApprovalDesk {
           title: step.title,
           command: step.command,
           sensitive: question.sensitive,
+          reason: question.reason,
           ...(step.where === "here" ? {} : { elsewhere: step.whereName }),
         }),
     };

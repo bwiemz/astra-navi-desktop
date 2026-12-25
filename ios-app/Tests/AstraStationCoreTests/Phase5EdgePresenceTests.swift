@@ -326,11 +326,13 @@ final class Phase5EdgePresenceTests: XCTestCase {
 
     func testWatchRelayProtocolRefusesPcOnlyEnforces64KiBCapAndRedactsLogs() throws {
         let validApprovalId = "appr_watch_safe_123456"
+        let station = try ProtocolFixture.load().certificateSha256
 
         // 1. pcOnly approval MUST be refused at encode AND decode!
         let pcOnlyApprove = WatchRelayRequest(
             requestId: "req-pc-only-1",
             action: .approve,
+            station: station,
             approvalId: validApprovalId,
             allow: true,
             pcOnly: true,
@@ -356,6 +358,7 @@ final class Phase5EdgePresenceTests: XCTestCase {
         let oversizeReq = WatchRelayRequest(
             requestId: "req-oversize",
             action: .ptt,
+            station: station,
             text: hugeText
         )
         guard case .failure(.payloadTooLarge) = WatchRelayCodec.encodeRequest(oversizeReq) else {
@@ -370,6 +373,7 @@ final class Phase5EdgePresenceTests: XCTestCase {
         let benignReq = WatchRelayRequest(
             requestId: "req-ptt-01",
             action: .ptt,
+            station: station,
             text: "How is the nightly render?",
             waitForReplyMs: 5_000
         )
@@ -403,6 +407,7 @@ final class Phase5EdgePresenceTests: XCTestCase {
             WatchRelayRequest(
                 requestId: "req-block-01",
                 action: .approve,
+                station: creds.pin.hex,
                 approvalId: "appr_watch_safe_123456",
                 allow: true,
                 pcOnly: true
@@ -446,7 +451,7 @@ final class Phase5EdgePresenceTests: XCTestCase {
         )
         StationStub.play([.http(status: 200, body: pttBody)])
         let pttResp = await executor.execute(
-            WatchRelayRequest(requestId: "req-ptt-02", action: .ptt, text: "Status?"),
+            WatchRelayRequest(requestId: "req-ptt-02", action: .ptt, station: creds.pin.hex, text: "Status?"),
             using: source,
             transport: transport
         )
@@ -459,6 +464,7 @@ final class Phase5EdgePresenceTests: XCTestCase {
             WatchRelayRequest(
                 requestId: "req-approve-01",
                 action: .approve,
+                station: creds.pin.hex,
                 approvalId: "appr_watch_safe_123456",
                 allow: true,
                 pcOnly: false

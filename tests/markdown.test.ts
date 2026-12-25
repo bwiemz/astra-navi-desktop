@@ -2,12 +2,13 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
+import { fastestBusyMs } from "./helpers/fastestRun.ts";
 
 /** A block of code as it is shown: what it is written in and Copy above it. */
 const codeBox = (label: string, code: string): string =>
   `<div class="code-box"><div class="code-head"><span class="code-label">${label}</span>` +
   '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
-  `<pre><code>${code}</code></pre></div>`;
+  `<pre><code>${code.replace(/.*\n|.+$|^$/g, '<span class="line">$&</span>')}</code></pre></div>`;
 /** A word of code in which a line may not end. */
 const word = (written: string): string => `<span class="word">${written}</span>`;
 
@@ -21,7 +22,7 @@ describe("renderMarkdown", () => {
 
   it("renders bold, code and paragraphs", () => {
     expect(renderMarkdown("**Done.** Run `ls -la`\nnext line\n\nSecond")).toBe(
-      "<p><strong>Done.</strong> Run <code>ls -la</code><br>next line</p><p>Second</p>",
+      '<p><strong>Done.</strong> Run <code>ls <span class="closed">-l</span>a</code><br>next line</p><p>Second</p>',
     );
   });
 
@@ -260,6 +261,41 @@ describe("renderMarkdown", () => {
     expect(escaped).not.toContain("\\");
   });
 
+  it("keeps every backslash of a path, and leaves out those that only guard a mark", () => {
+    const shown = (text: string): string =>
+      renderMarkdown(text)
+        .replace(/<[^>]*>/g, "")
+        .replace(/&#(\d+);/g, (_entity, code: string) => String.fromCharCode(Number(code)))
+        .replaceAll("&quot;", '"');
+    for (const path of [
+      "Delete C:\\Temp\\*.log and C:\\Users\\me\\_old\\[x]",
+      "\\\\server\\share\\_new",
+      'D:\\*.tmp and "d:\\_a"',
+      "It is in C:\\Program Files\\_x_.",
+      "%TEMP%\\*",
+      "in ..\\_old or (.\\*)",
+      "logs\\*.txt",
+      "\\_a\\b\\_c",
+    ]) {
+      expect(shown(path)).toBe(path);
+      expect(renderMarkdown(path)).not.toContain("<em>");
+    }
+    for (const [text, words] of [
+      ["snake\\_case\\_name", "snake_case_name"],
+      ["5\\*3 is 15, 10 %\\* more, and that is it.\\*", "5*3 is 15, 10 %* more, and that is it.*"],
+      ["Note:\\* see \\[1\\] and \\~5", "Note:* see [1] and ~5"],
+      ["\\# no title", "# no title"],
+    ] as const) {
+      expect(shown(text)).toBe(words);
+    }
+    // One line's path says nothing about the next line, and bold still ends after it.
+    expect(shown("C:\\a\\_b\nsnake\\_case")).toBe("C:\\a\\_bsnake_case");
+    expect(renderMarkdown("**C:\\Temp\\*** and **D:\\a\\**.")).toBe(
+      "<p><strong>C:\\Temp\\&#42;</strong> and <strong>D:\\a\\</strong>.</p>",
+    );
+    expect(shown("C:\\a\\**\\*.ts and D:\\**\\*.ts")).toBe("C:\\a\\**\\*.ts and D:\\**\\*.ts");
+  });
+
   it("puts lists inside each other, and code and further paragraphs into an item", () => {
     expect(renderMarkdown("1. a\n   - b\n   - c\n2. d")).toBe(
       "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>",
@@ -311,6 +347,77 @@ describe("renderMarkdown", () => {
         .replaceAll("&#39;", "'")
         .replaceAll("&quot;", '"'),
     ).toBe(code);
+  });
+
+  it("keeps an option whole in a sentence too, and lets a word too long for a line go on", () => {
+    const inside = (code: string): string =>
+      /<code>(.*)<\/code>/.exec(renderMarkdown(`run \`${code}\` now`))?.[1] ?? "";
+    /** The pieces of a word that a line may still end between, with `long` where text is large. */
+    const pieces = (code: string, largeText = false): string[] =>
+      inside(code)
+        .replace(/<span class="closed( long)?">([^<]*)<\/span>/g, (_match, long, dash: string) =>
+          long && largeText ? dash : dash.replace(/[-?]/g, "\u2011"),
+        )
+        .split(/(?<=[-?])(?=[^\s?-])/);
+    const letters = (code: string): string =>
+      inside(code)
+        .replace(/<[^>]*>/g, "")
+        .replaceAll("&#39;", "'")
+        .replaceAll("&quot;", '"')
+        .replaceAll("&lt;", "<")
+        .replaceAll("&amp;", "&");
+
+    for (const code of ["tar --exclude='*.raw' -x a-b plain", "what?-now x?'y'", "--b-c-d-e-f-g-h-i-j-k"]) {
+      expect(pieces(code, true)).toHaveLength(1);
+    }
+    // Dashes that no letter follows stay together too: a `--` that stands alone, or ends a word.
+    for (const code of ["npm test -- -t x", "sort file ---", "value-- > 0", "what?? now"]) {
+      for (const dashes of code.match(/[-?]{2,}/g) ?? []) {
+        expect(inside(code)).toContain(`<span class="closed">${dashes}</span>`);
+      }
+    }
+    // It is read once from its start, not again from each of its dashes.
+    for (const mark of "-?") {
+      const drawn = `x \`${mark.repeat(32_000)}\` y`;
+      expect(fastestBusyMs(() => renderMarkdown(drawn), 100)).toBeLessThan(100);
+    }
+    // A line drawn with dashes is wider than any line of hers, and goes on to the next.
+    expect(inside("-".repeat(40))).toBe("-".repeat(40));
+    // Marks that are written with several letters in the page still count as one.
+    expect(pieces(`--x=${"'".repeat(15)}-y`, true)).toHaveLength(1);
+    // Up to 30 letters stay whole while the text is not large; then their dashes let a line end.
+    for (const code of ["NODE_OPTIONS=--max-old-space-s", "--dangerously-skip-permissions"]) {
+      expect(pieces(code)).toHaveLength(1);
+      expect(pieces(code, true)).toHaveLength(code.startsWith("--") ? 3 : 4);
+      // Never after the dashes that an option begins with: `--` alone says nothing.
+      for (const piece of pieces(code, true)) expect(piece).not.toMatch(/(?:^|[=-])-$/);
+      expect(pieces(`${code}s`).length).toBeGreaterThan(1);
+    }
+    // A longer word goes on at its dashes, but not inside the name of the option it begins with.
+    const long = `--exclude-from=/srv/${"x-".repeat(30)}end`;
+    expect(pieces(long)).toHaveLength(31);
+    expect(pieces(long)[0]).toMatch(/from=\/srv\/x-$/);
+    expect(pieces(`https://a.example/${"x-".repeat(30)}y`)).toHaveLength(31);
+    for (const code of [long, "tar --exclude='*.raw' -x", 'a "b-c" && d <e-f', "--", "- a", "-"]) {
+      expect(letters(code)).toBe(code);
+    }
+    const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.rich code \.closed \{\s+white-space: nowrap;\s+\}/);
+    expect(css).toMatch(
+      /:root:is\(\[data-text="130"\], \[data-text="150"\]\) \.rich code \.long \{\s+white-space: inherit;\s+\}/,
+    );
+    // A word wider than its line would become a box of several lines, with half of its ground.
+    expect(inside(`${long} -x`)).not.toContain('class="word"');
+    expect(css).not.toMatch(/\.rich code \.word|\.rich \.word/);
+  });
+
+  it("gives each line of code an element of its own, with its line end inside", () => {
+    expect(renderMarkdown("```\na\n\n  b\n```")).toContain(
+      '<pre><code><span class="line">a\n</span><span class="line">\n</span><span class="line">  b</span></code></pre>',
+    );
+    // One is there from the start: that is where the caret stands.
+    expect(renderMarkdown("```sh")).toBe(codeBox("sh", ""));
+    expect(renderMarkdown("```sh\n")).toBe(codeBox("sh", ""));
   });
 
   it("shows a task list's boxes with a word for each", () => {

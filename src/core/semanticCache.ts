@@ -1,5 +1,6 @@
 import type { Embedder } from "./embedder.ts";
 import { TOOLS, type PolicyContext, type ToolSequenceGuard } from "./permissions.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Locked-Down Low-Latency Semantic Cache for Verified Safe Utility Queries.
@@ -469,4 +470,13 @@ export class SemanticCommandCache {
   clear(): void {
     this.entries.clear();
   }
+
+  readonly words: WordsKept = listOfWords<CachedToolDispatch>({
+    all: () => [...this.entries.values()],
+    words: (entry) => [entry.query, ...textsIn(entry.args)],
+    at: (entry) => entry.createdAtMs,
+    remove: (gone) => {
+      for (const [key, entry] of this.entries) if (gone.has(entry)) this.entries.delete(key);
+    },
+  });
 }

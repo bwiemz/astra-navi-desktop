@@ -13,9 +13,12 @@ public extension Notification.Name {
 }
 
 private enum AstraIntentStationConfig {
+    static let droppedWords = "This phone is no longer paired with that PC, so this was neither sent nor kept."
+
     /// Loads non-secret Station pairing metadata (`astra_station_url`, `astra_station_cert_sha256`)
-    /// into `StationCredentialStore.shared` before running an intent over pinned TLS.
-    static func syncAddressAndPin(into store: StationCredentialStore) async {
+    /// into `StationCredentialStore.shared` before running an intent over pinned TLS, and returns
+    /// that pairing: iOS may have started the app for this alone.
+    static func paired() async -> PairedStation {
         let shared = UserDefaults(suiteName: CompanionWidgetSnapshot.appGroupSuite)
         let address =
             shared?.string(forKey: "astra_station_url")
@@ -25,7 +28,8 @@ private enum AstraIntentStationConfig {
             shared?.string(forKey: "astra_station_cert_sha256")
             ?? UserDefaults.standard.string(forKey: "astra_station_cert_sha256")
             ?? ""
-        await store.setStation(address: address, pinHex: pinHex)
+        await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
+        return await StationCredentialStore.shared.paired
     }
 }
 
@@ -41,36 +45,40 @@ public struct AskAstraIntent: AppIntent {
         "Sends her a message over your own PC, or keeps it on this phone until Astra is open here and your PC answers."
     )
 
+    /// While the phone is locked neither the queue's file nor the way in to the PC can be read:
+    /// nothing could be kept or sent then.
+    public static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+
     @Parameter(title: "Prompt")
     public var prompt: String
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outbox = OfflineOutboxQueue.shared
-        let saved = await outbox.enqueue(prompt)
+        let station = await AstraIntentStationConfig.paired()
         // Sent only as the app itself would send it: to the paired Station's pinned
         // certificate, as the paired device, under the session of whoever signed in on the
         // Station's page while the app has been open. Without one it stays queued.
-        let store = StationCredentialStore.shared
-        await store.setStation(
-            address: UserDefaults.standard.string(forKey: "astra_station_url") ?? "",
-            pinHex: UserDefaults.standard.string(forKey: "astra_station_cert_sha256") ?? ""
-        )
-        let flushed = await outbox.flush(using: store)
+        guard let (fate, flushed) = await OfflineOutboxQueue.shared.tell(prompt, for: station) else {
+            return .result(dialog: "Say what Astra should hear.")
+        }
         // What the station refused for good is dropped from the queue, and what it held
         // back for a sign-in is still queued: both are said here.
         var said: [String] = []
-        if flushed.sent > 0 { said.append("Sent to Astra.") }
-        if let notice = flushed.notice { said.append(notice) }
-        if !said.isEmpty {
-            let message = said.joined(separator: "\n")
-            return .result(dialog: "\(message)")
+        switch fate {
+        case .sent:
+            said.append("Sent to Astra.")
+        case .waits where flushed.heldBack == nil:
+            said.append("Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
+        case .dropped:
+            said.append(AstraIntentStationConfig.droppedWords)
+        case .waits, .refused:
+            break
         }
-        if saved != nil {
-            return .result(dialog: "Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
-        }
-        return .result(dialog: "Say what Astra should hear.")
+        // Held back is what waits. Nothing does once the pairing is over.
+        if let notice = fate == .dropped ? flushed.refusalSummary : flushed.notice { said.append(notice) }
+        let message = said.joined(separator: "\n")
+        return .result(dialog: "\(message)")
     }
 }
 
@@ -79,14 +87,25 @@ public struct QuickVoiceNoteIntent: AppIntent {
     public static var title: LocalizedStringResource = "Note for Astra"
     public static var description = IntentDescription("Keeps a note on this phone until she can be told.")
 
+    /// While the phone is locked neither the queue's file nor the way in to the PC can be read:
+    /// nothing could be kept or sent then.
+    public static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+
     @Parameter(title: "Note")
     public var note: String
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        _ = await OfflineOutboxQueue.shared.enqueue("Remember note: \(note)")
-        return .result(dialog: "Kept. She hears about it when you are signed in.")
+        guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .result(dialog: "Say what Astra should remember.")
+        }
+        let station = await AstraIntentStationConfig.paired()
+        let told = await OfflineOutboxQueue.shared.tell("Remember note: \(note)", sending: false, for: station)
+        guard told?.fate == .waits else {
+            return .result(dialog: "\(AstraIntentStationConfig.droppedWords)")
+        }
+        return .result(dialog: "Kept on this phone. She hears about it when you are signed in.")
     }
 }
 
@@ -127,22 +146,20 @@ public struct QuickMissionStatusIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = StationCredentialStore.shared
-        await AstraIntentStationConfig.syncAddressAndPin(into: store)
-        let pairing = await store.pairingNumber
+        let station = await AstraIntentStationConfig.paired()
         let client = WatchApprovalClient()
-        let outcome = await client.fetchCompanionState(requireSession: false, using: store)
+        let outcome = await client.fetchCompanionState(requireSession: false, using: station)
 
         switch outcome {
         case let .ok(state):
             let pendingHandoff: PendingHandoffCard?
-            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: store) {
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: station) {
                 pendingHandoff = handoffResp.pending
             } else {
                 pendingHandoff = nil
             }
             let snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
-            if await store.pairingNumber == pairing {
+            if await station.isCurrent {
                 snapshot.save()
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
@@ -187,10 +204,8 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = StationCredentialStore.shared
-        await AstraIntentStationConfig.syncAddressAndPin(into: store)
-        let pairing = await store.pairingNumber
-        guard let credentials = await store.credentials() else {
+        let station = await AstraIntentStationConfig.paired()
+        guard let credentials = await station.credentials() else {
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         }
         guard credentials.session != nil else {
@@ -237,7 +252,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
                     presenceState: currentSnapshot.presenceState,
                     updatedAt: Date()
                 )
-                if await store.pairingNumber == pairing {
+                if await station.isCurrent {
                     updated.save()
                     #if canImport(WidgetKit)
                     WidgetCenter.shared.reloadAllTimelines()

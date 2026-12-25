@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.5 Track 2 Dual-Mode E2E Proof (`tests/e2e/opaque/v75_realtime_reflex.e2e.ts`).
@@ -439,6 +440,7 @@ describe("Phase v7.5 Track 2 Dual-Mode E2E: Settings Real-Time Reflex & Input + 
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "hearing");
         // Wait for Settings ESM hydration (preload bridge + mounted DOM panel + initial status)
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.realtimeReflex && document.getElementById('realtime-reflex-root') && document.getElementById('reflex-estop-btn'))",
@@ -448,8 +450,6 @@ describe("Phase v7.5 Track 2 Dual-Mode E2E: Settings Real-Time Reflex & Input + 
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const sensesTab = document.getElementById('cc-tab-senses');
-          if (sensesTab) sensesTab.click();
         })()`);
 
         const hydrated = await settingsCdp.waitFor<{

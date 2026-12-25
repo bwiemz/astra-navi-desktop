@@ -5,6 +5,7 @@ import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import { KeyUnavailableError, type EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument, isTransientSealedReadError } from "./sealedFile.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 const ReminderSchema = z.object({
   id: z.string(),
@@ -205,6 +206,7 @@ export class ReminderStore {
   private readonly nowMs: () => number;
   /** Saves one payload; by default the file, sealed or plain. */
   private readonly write: (payload: string) => Promise<void>;
+  private readonly onChange: () => void;
   private reminders: Reminder[] = [];
   private dailyTimes = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
@@ -226,6 +228,8 @@ export class ReminderStore {
       now?: () => number;
       /** The save seam, for tests; nothing in src passes it. */
       write?: (payload: string) => Promise<void>;
+      /** The list is another one now: one was set, moved, deleted or said. */
+      onChange?: () => void;
       /** Bounded backoff schedule for retrying transient startup lock errors. */
       loadRetryDelaysMs?: readonly number[];
     } = {},
@@ -236,6 +240,7 @@ export class ReminderStore {
     // Read Date.now at each call, not once here, so a clock faked after construction still counts.
     this.nowMs = options.now ?? (() => Date.now());
     this.write = options.write ?? ((payload) => this.writeFile(payload));
+    this.onChange = options.onChange ?? (() => undefined);
     this.loadRetryDelaysMs = options.loadRetryDelaysMs ?? LOAD_RETRY_DELAYS_MS;
   }
 
@@ -417,13 +422,27 @@ export class ReminderStore {
     return reminder;
   }
 
+  /** The time of day a daily one is set for, "HH:MM": one that was put off comes back to it. */
+  usualTime(id: string): string | undefined {
+    return this.dailyTimes.get(id);
+  }
+
+  /** Throws when that cannot be saved: then the reminder is still there, and still said. */
   async cancel(id: string): Promise<boolean> {
     await this.ensureLoaded();
-    const before = this.reminders.length;
-    this.reminders = this.reminders.filter((reminder) => reminder.id !== id);
-    if (this.reminders.length === before) return false;
+    const reminder = this.reminders.find((other) => other.id === id);
+    if (!reminder) return false;
+    const usual = this.dailyTimes.get(id);
+    this.reminders = this.reminders.filter((other) => other !== reminder);
     this.dailyTimes.delete(id);
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (error) {
+      this.reminders.push(reminder);
+      if (usual !== undefined) this.dailyTimes.set(id, usual);
+      this.schedule();
+      throw error;
+    }
     this.schedule();
     return true;
   }
@@ -543,6 +562,20 @@ export class ReminderStore {
     this.timer = setTimeout(() => this.fire(), wait);
   }
 
+  readonly words: WordsKept = listOfWords<Reminder>({
+    ready: () => this.ensureLoaded(),
+    all: () => this.reminders,
+    words: (reminder) => [reminder.text],
+    at: (reminder) => reminder.createdAt,
+    remove: (gone) => {
+      this.reminders = this.reminders.filter((reminder) => !gone.has(reminder));
+      for (const { id } of gone) this.dailyTimes.delete(id);
+      this.schedule();
+    },
+    save: () => this.persist(),
+    document: () => this.sealed,
+  });
+
   /** Saves the list as it is now, after any save already under way, whether or not that failed. */
   private persist(): Promise<void> {
     const payload = JSON.stringify(
@@ -554,8 +587,12 @@ export class ReminderStore {
       null,
       2,
     );
-    this.writeChain = this.writeChain.catch(() => undefined).then(() => this.write(payload));
-    return this.writeChain;
+    const saved = this.writeChain.catch(() => undefined).then(() => this.write(payload));
+    this.writeChain = saved;
+    // Also when it could not be saved: one that is due is gone all the same, and a change that
+    // was taken back may have been seen in between.
+    void saved.then(this.onChange, this.onChange);
+    return saved;
   }
 
   private async writeFile(payload: string): Promise<void> {

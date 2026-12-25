@@ -114,8 +114,8 @@ interface ReachRig {
   config: ConfigStore;
   problems: string[];
   taken: { text: string; device: PairedDevice }[];
-  /** Whether the next message from a device is taken. */
-  state: { taking: boolean };
+  /** Whether the next message from a device is taken, and what happens while it is. */
+  state: { taking: boolean; onTake: (() => void) | null };
   stops: number[];
   /** One entry for every time she said the station, or who is paired with it, had changed. */
   changes: number[];
@@ -126,7 +126,7 @@ function reachRig(): ReachRig {
   const config = new ConfigStore(join(dir, "config.json"));
   const problems: string[] = [];
   const taken: ReachRig["taken"] = [];
-  const state = { taking: true };
+  const state: ReachRig["state"] = { taking: true, onTake: null };
   const stops: number[] = [];
   const changes: number[] = [];
   const deps: ReachDeps = {
@@ -139,6 +139,7 @@ function reachRig(): ReachRig {
     stationDir: join(dir, "station"),
     onNotice: () => undefined,
     onAwayMessage: (text, device) => {
+      state.onTake?.();
       if (state.taking) taken.push({ text, device });
       return state.taking;
     },
@@ -303,6 +304,28 @@ describe("what the devices on the station are shown", () => {
     ).toEqual([
       ["first", "Answer one."],
       ["", "A reminder."],
+      ["second", "Answer two."],
+    ]);
+  });
+
+  it("knows which message it was although she begins with it at once, and after waiting ones were dropped", async () => {
+    const { reach, state } = reachRig();
+    await reach.setStation(true);
+    const words = (): (string | undefined)[][] =>
+      station().deps.recent?.().map(({ said, reply: hers }) => [said, hers]) ?? [];
+    const [begins, ...goesOn] = reply({ away: true }, "Answer one.");
+    // Her brain says that it thinks before it has given the message back as taken.
+    state.onTake = () => begins && reach.onBrainEvent(begins);
+    station().deps.onSay("first", PHONE);
+    state.onTake = null;
+    station().deps.onSay("never answered", PHONE);
+    // Told to stop, she drops what waited, and rests.
+    for (const event of [...goesOn, IDLE]) reach.onBrainEvent(event);
+    expect(words()).toEqual([["first", "Answer one."]]);
+    station().deps.onSay("second", PHONE);
+    for (const event of [...reply({ away: true }, "Answer two."), IDLE]) reach.onBrainEvent(event);
+    expect(words()).toEqual([
+      ["first", "Answer one."],
       ["second", "Answer two."],
     ]);
   });

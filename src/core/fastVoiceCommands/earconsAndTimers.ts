@@ -5,6 +5,7 @@ import { z } from "zod";
 import { writeFileDurably } from "../durableFile.ts";
 import { SealedDocument } from "../sealedFile.ts";
 import { floatToPcm16le } from "../voice/pcm16.ts";
+import { listOfWords, readIfBusyBefore, type WordsKept } from "../wordsKept.ts";
 import type {
   ActiveVoiceTimer,
   EarconKind,
@@ -448,7 +449,35 @@ export class FastVoiceTimerManager {
     this.nextTick.unref();
   }
 
+  readonly words: WordsKept = listOfWords<ActiveVoiceTimer>({
+    ready: () =>
+      readIfBusyBefore(this.sealed, async () => {
+        // Those set meanwhile are not in the file yet, and go on running.
+        const set = this.timers;
+        this.started = false;
+        await this.start();
+        this.timers = [...this.timers.filter((t) => !set.some(({ id }) => id === t.id)), ...set];
+        this.schedule();
+      }),
+    all: () => [...this.timers, ...this.expiredLog],
+    words: (timer) => [timer.label],
+    at: (timer) => timer.createdAt,
+    remove: (gone) => {
+      this.timers = this.timers.filter((timer) => !gone.has(timer));
+      this.expiredLog = this.expiredLog.filter((timer) => !gone.has(timer));
+      this.schedule();
+    },
+    save: () => this.save(),
+    document: () => this.sealed,
+  });
+
   private persist(): Promise<void> {
+    return this.save().catch((error: unknown) => {
+      console.warn("[fast-voice-timers] could not save timers:", error);
+    });
+  }
+
+  private save(): Promise<void> {
     const payload = `${JSON.stringify({ version: 1, timers: this.timers }, null, 2)}\n`;
     this.writeChain = this.writeChain
       .catch(() => undefined)
@@ -459,9 +488,6 @@ export class FastVoiceTimerManager {
         }
         await mkdir(dirname(this.options.file), { recursive: true, mode: 0o700 });
         await writeFileDurably(this.options.file, payload);
-      })
-      .catch((error: unknown) => {
-        console.warn("[fast-voice-timers] could not save timers:", error);
       });
     return this.writeChain;
   }

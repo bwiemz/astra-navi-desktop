@@ -3,7 +3,7 @@
  * long for it. The estimate by characters is far off for a pasted log or a table of numbers, so
  * the server's own numbers decide, and a cut stays where it is until the window is full again.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ContextCut,
   estimateWireTokens,
@@ -12,9 +12,10 @@ import {
   withoutDroppedNotice,
   type WireContextMessage,
 } from "../src/core/contextFit.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import type { ManagedLlamaSessionPromptOptions } from "../src/core/llamaServerBackend.ts";
-import { PromptTokens } from "../src/core/llamaServerBackend/promptTokens.ts";
-import type { WireMessage } from "../src/core/llamaServerBackend/types.ts";
+import { PromptTokens, promptTokensOf } from "../src/core/llamaServerBackend/promptTokens.ts";
+import type { RunningConnection, WireMessage } from "../src/core/llamaServerBackend/types.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
 
 /** Stands in for a tokenizer: a word is a token, and so is every digit and mark. */
@@ -78,6 +79,25 @@ describe("counting a request", () => {
     expect(tokens.fixed([{ role: "system", content: "Another." }], tools)).toBeNull();
   });
 
+  it("knows by its last count what instructions and tools come to when a tool is added", () => {
+    const { tokens } = counter();
+    const tool = (n: number) => ({
+      type: "function",
+      function: { name: `tool_${n}`, description: "Looks something up in the notes. ".repeat(20) },
+    });
+    const tools = Array.from({ length: 20 }, (_, n) => tool(n));
+    const estimated = estimateWireTokens([system], tools);
+    tokens.note([system, user("hi")], tools, Math.round(estimated * 0.8) + 6);
+    // Said beside a long talk, whose own estimate is off, the next number changes nothing.
+    tokens.note([system, user("0123456789".repeat(400))], tools, Math.round(estimated * 0.8) + 4_005);
+    const more = [...tools, tool(20)];
+    expect(tokens.fixed([system], more)).toBeNull();
+    const added = estimateWireTokens([system], more) - estimated;
+    expect(tokens.count([system], more)).toBeCloseTo((estimated + added) * 0.8, -1);
+    // A request without tools is another kind of text.
+    expect(tokens.count([system], [])).toBe(Math.ceil(estimateWireTokens([system], [])));
+  });
+
   it("goes by characters while the server cannot say, and learns nothing from a picture", async () => {
     const silent = new PromptTokens(async () => null);
     const messages = [system, user("hello ".repeat(200))];
@@ -88,6 +108,97 @@ describe("counting a request", () => {
     const picture: WireMessage = { role: "user", content: [{ type: "text", text: "look" }] };
     expect(silent.note([system, picture], [], 5_000)).toBe(false);
     expect(silent.fixed([system], [])).toBeNull();
+  });
+
+  it("counts the words beside a picture as it counts others", async () => {
+    const { tokens, asked } = counter();
+    const words = "what is this and that ".repeat(40);
+    const picture: WireMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: words },
+        { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } },
+      ],
+    };
+    const alone = tokens.count([system, { role: "user", content: [picture.content?.[1] as never] }], []);
+    await tokens.prepare([system, picture], [], 10);
+    expect(asked).toContain(words);
+    expect(tokens.count([system, picture], [])).toBe(alone + 200);
+  });
+
+  it("says the most a request can come to that goes on from nothing read before", async () => {
+    const { tokens, asked } = counter();
+    const words = "one two three ".repeat(200);
+    const around = 32 + 2 * 5;
+    // At a token for every byte it fits, so nobody is asked.
+    expect(await tokens.alone([system, user(words)], [], 3_000)).toBe(14 + 2_800 + around);
+    expect(asked).toEqual([]);
+    const counted = await tokens.alone([system, user(words)], [], 2_000);
+    expect(asked).toEqual([words]);
+    expect(counted).toBeGreaterThanOrEqual(600 + around);
+    expect(counted).toBeLessThan(600 + around + 14);
+    // Tools go by the estimate, which is above what they come to.
+    const tools = [{ type: "function", function: { name: "read_file" } }];
+    expect(await tokens.alone([system, user(words)], tools, 2_000)).toBeGreaterThan(counted + 300);
+    const silent = new PromptTokens(async () => null);
+    expect(await silent.alone([system, user(words)], [], 2_000)).toBeCloseTo(4 + 800 + around, -1);
+  });
+
+  it("asks a server that does not answer no more for five minutes, and then again", async () => {
+    let asked = 0;
+    let answers = false;
+    const hanging = (async (_url: unknown, init?: RequestInit) => {
+      asked += 1;
+      if (answers) return new Response(JSON.stringify({ tokens: [1, 2, 3] }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }) as typeof fetch;
+    const limit = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const waited = new AbortController();
+      setTimeout(() => waited.abort(new DOMException("too long", "TimeoutError")), 1);
+      return waited.signal;
+    });
+    let at = 1_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => at);
+    try {
+      const conn = { baseUrl: "http://127.0.0.1:19801", apiKey: "x" } as RunningConnection;
+      const tokens = promptTokensOf(conn, hanging);
+      const message = (n: number) => [system, user(`${n}: ${"and so on ".repeat(30)}`)];
+      expect(await tokens.prepare(message(1), [], 10)).toBe(false);
+      expect(asked).toBe(1);
+      at += 4 * 60_000;
+      for (const n of [2, 3, 4]) expect(await tokens.prepare(message(n), [], 10)).toBe(false);
+      expect(asked).toBe(1);
+      at += 61_000;
+      answers = true;
+      expect(await tokens.prepare(message(5), [], 10)).toBe(true);
+      expect(asked).toBe(2);
+      expect(await tokens.prepare(message(6), [], 10)).toBe(true);
+      expect(asked).toBe(3);
+    } finally {
+      limit.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("asks again at once after a question that his next message stopped", async () => {
+    let asked = 0;
+    const conn = { baseUrl: "http://127.0.0.1:19801", apiKey: "x" } as RunningConnection;
+    const tokens = promptTokensOf(conn, (async (_url: unknown, init?: RequestInit) => {
+      asked += 1;
+      if (asked > 1) return new Response(JSON.stringify({ tokens: [1, 2, 3] }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }) as typeof fetch);
+    const messages = [system, user("and so on ".repeat(30))];
+    const stop = new AbortController();
+    const waiting = tokens.prepare(messages, [], 10, stop.signal);
+    stop.abort();
+    expect(await waiting).toBe(false);
+    expect(await tokens.prepare(messages, [], 10)).toBe(true);
+    expect(asked).toBe(2);
   });
 
   it("reads how large a refused request was", () => {
@@ -145,6 +256,55 @@ describe("cutting a conversation that has grown too long", () => {
     );
   });
 
+  describe("with a page pasted that takes much of the window", () => {
+    /** A token is a character here; her instructions take 10,200 of 20,000. */
+    const count = (messages: readonly WireContextMessage[]): number =>
+      messages.reduce(
+        (tokens, { role, content }) =>
+          tokens + (role === "system" ? 10_200 : 5 + withoutDroppedNotice(String(content)).length),
+        0,
+      );
+    /** Says these many characters, one message each, and answers with 200. */
+    function pasted(sizes: readonly number[], cut?: ContextCut): WireContextMessage[][] {
+      const history: WireContextMessage[] = [{ role: "system", content: "You are Astra." }];
+      return sizes.map((size, n) => {
+        history.push({ role: "user", content: `${n}:`.padEnd(size, "w") });
+        const fit = fitWireMessagesToContext(history, [], 20_000, { count, ...(cut ? { cut } : {}) });
+        expect(fit.estimatedTokens).toBeLessThanOrEqual(20_000);
+        history.push({ role: "assistant", content: `${n}:`.padEnd(200, "a") });
+        return fit.messages;
+      });
+    }
+    const said = (messages: WireContextMessage[] | undefined): number[] =>
+      (messages ?? [])
+        .filter((message) => message.role === "user")
+        .map((message) => Number.parseInt(withoutDroppedNotice(String(message.content)), 10));
+    const small = Array<number>(14).fill(100);
+
+    it("sends as much of the talk before it as fits", () => {
+      for (const pages of [[6_500], [4_000, 4_000], [5_000, 5_000]]) {
+        const sizes = [...small, ...pages];
+        expect(said(pasted(sizes, new ContextCut()).at(-1)), String(pages)).toEqual(
+          said(pasted(sizes).at(-1)),
+        );
+      }
+    });
+
+    it("keeps the first page while there is room for both, and cuts for it once", () => {
+      const sent = pasted([...small, 4_000, 4_000, 100, 100, 100, 100], new ContextCut());
+      for (const messages of sent.slice(15)) expect(said(messages)).toContain(14);
+      expect(startedOver(sent.slice(16))).toBe(0);
+    });
+
+    it("still cuts well for a small message, and as seldom", () => {
+      const many = Array.from({ length: 200 }, (_, n) => 20 + ((n * 7_919) % 160));
+      const seldom = startedOver(pasted(many, new ContextCut()));
+      expect(seldom).toBeGreaterThan(3);
+      expect(seldom).toBeLessThanOrEqual(16);
+      expect(startedOver(pasted(many))).toBeGreaterThan(100);
+    });
+  });
+
   it("does not cut another conversation where the last one was cut", () => {
     const cut = new ContextCut();
     talk(40, cut);
@@ -191,6 +351,126 @@ describe("cutting a conversation that has grown too long", () => {
       { cut },
     ).messages;
     expect(later.slice(0, sent.length)).toEqual(sent);
+  });
+
+  it("leaves what it is told to free, and the cut then holds for the message that fills it", () => {
+    const history = [
+      { role: "system" as const, content: "You are Astra." },
+      ...Array.from({ length: 12 }, (_, n) => turn(n)).flat(),
+    ];
+    const size = estimateWireTokens(history);
+    const cut = new ContextCut();
+    const fits = fitWireMessagesToContext(history, [], size + 50, { cut });
+    expect(fits.trimmed).toBe(false);
+    const ahead = fitWireMessagesToContext(
+      [...history, { role: "user", content: "." }],
+      [],
+      size + 50,
+      { cut, spare: 200 },
+    );
+    expect(ahead.droppedTurns).toBeGreaterThan(0);
+    expect(ahead.estimatedTokens).toBeLessThanOrEqual(size + 50 - 200);
+    const his: WireContextMessage = { role: "user", content: "word ".repeat(120) };
+    const sent = fitWireMessagesToContext([...history, his], [], size + 50, { cut });
+    expect(sent.messages.slice(0, -1)).toEqual(ahead.messages.slice(0, -1));
+  });
+
+  it("folds finished tool work again that was folded once, and nothing more for one message", () => {
+    const step = (id: string, letter: string): WireContextMessage[] => [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: id, content: `${letter} `.repeat(900) },
+    ];
+    const work = (n: number): WireContextMessage[] => [
+      { role: "user", content: `Compare the files of ${n}` },
+      ...["a", "b", "c"].flatMap((letter) => step(`${letter}${n}`, letter)),
+      { role: "assistant", content: `They differ in ${n} lines.` },
+    ];
+    const history: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...[1, 2, 3].flatMap(work),
+    ];
+    const options = { enableContextFolding: true, cut: new ContextCut() };
+    const ask = (question: string, most: number) =>
+      fitWireMessagesToContext([...history, { role: "user", content: question }], [], most, options);
+    const all = estimateWireTokens(history);
+    const folded = ask("Which is longest?", Math.floor(all * 0.8));
+    expect(folded.folded).toBe(true);
+    // With room for all of it, what the server has read of it still stays as it was sent.
+    const later = ask("And which is shortest?", all * 4);
+    expect(later.messages.slice(0, -1)).toEqual(folded.messages.slice(0, -1));
+    history[1] = { role: "user", content: "Compare other files" };
+    expect(ask("And which is shortest?", all * 4).folded).toBeUndefined();
+  });
+
+  it("lets the turn he is in take more before it is cut, once nothing earlier is left", () => {
+    const page = "word ".repeat(1_300);
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...turn(1),
+      { role: "user", content: page },
+    ];
+    const strict = fitWireMessagesToContext(messages, [], 1_800);
+    expect(String(strict.messages.at(-1)?.content)).toContain("cut to fit the context window");
+    const kind = fitWireMessagesToContext(messages, [], 1_800, { mostForTurn: 2_000 });
+    expect(kind.messages.at(-1)?.content).toContain(page);
+    expect(kind.droppedTurns).toBe(1);
+    expect(kind.budget).toBe(2_000);
+    // Never for what was said earlier.
+    const short = [...messages.slice(0, 3), ...turn(2), ...turn(3), { role: "user", content: "ok" }];
+    const full = estimateWireTokens(short as WireContextMessage[]);
+    const cut = fitWireMessagesToContext(short as WireContextMessage[], [], 1_024, { mostForTurn: 9_000 });
+    expect(full).toBeLessThan(1_024);
+    expect(cut.trimmed).toBe(false);
+  });
+});
+
+describe("the order of the tools", () => {
+  const tool = (name: string) => ({ type: "function" as const, function: { name, parameters: {} } });
+  const stabilizer = () => new SessionKvPrefixStabilizer<ReturnType<typeof tool>>();
+  const names = (tools: readonly ReturnType<typeof tool>[]) => tools.map((t) => t.function.name);
+  const request = (offered: string[], text = "hi") => ({
+    messages: [system, user(text)],
+    tools: offered.map(tool),
+    allowTools: true,
+    monotonicAppendOnly: true,
+  });
+
+  it("stays when the messages are rewritten, for those still offered", () => {
+    const one = stabilizer();
+    one.stabilize(request(["b", "c", "d"]));
+    one.stabilize(request(["a", "b", "c", "d"]));
+    one.forgetMessages();
+    expect(names(one.stabilize(request(["a", "b", "c", "e"])).tools)).toEqual(["b", "c", "a", "e"]);
+    one.reset();
+    expect(names(one.stabilize(request(["a", "b", "c", "e"])).tools)).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("is not changed by a look at what would be sent", () => {
+    const one = stabilizer();
+    const clock = (time: string): WireMessage => ({
+      role: "system",
+      content: `You are Astra.\nCurrent time: ${time}`,
+    });
+    const said = [user("hi"), reply("Hello.")];
+    const first = one.stabilize({ ...request(["b"]), messages: [clock("10:00"), user("hi")] });
+    const before = one.getMetrics();
+    const look = one.preview({
+      ...request(["a", "b"]),
+      messages: [clock("10:05"), ...said, user(".")],
+    });
+    // His first message still carries the time it was sent with, as it will when he writes.
+    expect(look.messages.slice(0, 2)).toEqual(first.messages);
+    expect(one.getMetrics()).toEqual(before);
+    const next = one.stabilize({
+      ...request(["b"]),
+      messages: [clock("10:07"), ...said, user("and?")],
+    });
+    expect(next.messages.slice(0, -1)).toEqual(look.messages.slice(0, -1));
+    expect(names(next.tools)).toEqual(["b"]);
   });
 });
 

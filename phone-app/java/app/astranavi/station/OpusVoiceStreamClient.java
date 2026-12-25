@@ -130,7 +130,9 @@ final class OpusVoiceStreamClient {
 
         void onInterrupted();
 
-        void onTurnComplete(String mood);
+        /** @param heard what the PC made out; empty when that was nothing
+         *  @param reply all she said, when the PC sends it with her voice; empty otherwise */
+        void onTurnComplete(String heard, String reply);
 
         void onFallbackToHttpPtt(String reason);
 
@@ -902,8 +904,11 @@ final class OpusVoiceStreamClient {
             } else if ("reply-end".equals(type)
                     || "done".equals(type)
                     || "turn_complete".equals(type)) {
-                String mood = obj.optString("mood", "happy");
-                if (listener != null) listener.onTurnComplete(mood);
+                if (listener != null) {
+                    listener.onTurnComplete(
+                            obj.optString("transcript", "").trim(),
+                            obj.optString("reply", "").trim());
+                }
             } else if ("error".equals(type)) {
                 String code = obj.optString("code", "stream-error");
                 notifyError(code);

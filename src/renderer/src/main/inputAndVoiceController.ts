@@ -11,6 +11,7 @@ import type { Stage } from "../stage.ts";
 import type { FailureWords } from "../../../shared/plainWords.ts";
 import type { UserAttention } from "../userAttention.ts";
 import type { VoiceIO } from "../voice.ts";
+import { giveFocus } from "./giveFocus.ts";
 
 export interface InputAndDropController {
   growInput(): void;
@@ -59,6 +60,8 @@ export function createInputAndDropController(ctx: {
   closeLog: () => void;
   answerPermission: (decision: "deny", via: "escape") => void;
   updateLayout: () => void;
+  /** Takes the focus when the box closes and what had it before is gone. */
+  focusAfter: HTMLElement;
 }): InputAndDropController {
   const {
     bridge,
@@ -77,14 +80,25 @@ export function createInputAndDropController(ctx: {
   const sentBefore: string[] = [];
   let recallIndex = -1;
 
+  let measuredWidth = 0;
   function growInput(): void {
+    measuredWidth = askInput.clientWidth;
     askInput.style.height = "auto";
     askInput.style.height = `${Math.min(askInput.scrollHeight, 116)}px`;
     askForm.dataset["typing"] = String(askInput.value.trim() !== "");
     ctx.updateLayout();
   }
 
+  // Her window grows after the box opens: what took two rows may need one then.
+  new ResizeObserver(() => {
+    if (askInput.clientWidth !== measuredWidth) growInput();
+  }).observe(askInput);
+
+  /** What had the focus before he went to the message box. */
+  let openedFrom: Element | null = null;
+
   function openAsk(): void {
+    if (askForm.hidden) openedFrom = document.activeElement;
     // The examples are for a box that opens by itself, not under something he is reading.
     if (askForm.hidden) showIdeas(!ctx.isBalloonOpen());
     askForm.hidden = false;
@@ -105,8 +119,10 @@ export function createInputAndDropController(ctx: {
 
   function closeAsk(): void {
     if (ctx.isLogOpen()) return; // in the panel the box is always there
+    const hadFocus = askForm.contains(document.activeElement);
     askForm.hidden = true;
     ctx.updateLayout();
+    if (hadFocus) giveFocus(openedFrom, ctx.focusAfter);
   }
 
   function renderAttachments(): void {
@@ -210,17 +226,22 @@ export function createInputAndDropController(ctx: {
   }
   ideasToggle.addEventListener("click", () => showIdeas(chips.hidden !== false));
 
-  /** A suggestion that is sent as it stands, or (ending in a space) put in the box to be finished. */
+  /**
+   * What works as things are: the first ones always, the others once what they need is set up.
+   * Each is sent as it stands, or (ending in a space) put in the box to be finished.
+   */
   function renderChips(): void {
+    const now = ctx.getSenses();
+    const machine = now?.handsOff === false ? now.machines[0] : undefined;
     const offered = [
       "How is my PC doing?",
       "What's on my screen?",
       "Explain what I just copied",
-      "What's on my schedule today?",
       "Remind me in 20 minutes to ",
+      ...(now?.hasCalendar ? ["What's on my schedule today?"] : []),
+      ...(now?.hearingPc ? ["What did they just say?"] : []),
+      ...(machine ? [`How is ${machine} doing?`] : []),
     ];
-    const machine = ctx.getSenses()?.machines[0];
-    if (machine) offered.push(`How is ${machine} doing?`);
     chips.replaceChildren(
       ...offered.map((text) => {
         const chip = document.createElement("button");

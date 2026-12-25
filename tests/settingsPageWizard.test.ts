@@ -17,11 +17,12 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
 /**
- * The 60-second setup wizard and the brain download it starts, driven on the real page
+ * Set-up and the brain download it starts, driven on the real page
  * (`tests/helpers/rendererHarness.ts`). The download is the engine's own (`LocalEngine`,
  * resumable, checked against its pinned SHA-256): the catalog entry is the real small
  * brain's with its address pointed at a server on 127.0.0.1 serving known bytes, as in
@@ -149,8 +150,19 @@ async function openWithEngine(): Promise<{ settings: SettingsPage; modelPath: st
   return { settings, modelPath: join(modelsDir, BRAIN_MODELS.small.fileName) };
 }
 
-describe("Settings: the setup wizard on a new install", () => {
-  it("opens over the page, walks its four steps with what it found, and Finish marks setup done", async () => {
+const BRAIN_KEYWORDS = /download|warmup|two-stage-start|bootstrap|allow-helper/;
+
+/** Calls that could fetch something, other than asking how a download stands. */
+const fetches = (settings: SettingsPage): string[] =>
+  settings
+    .calls()
+    .map((call) => call.channel)
+    .filter((channel) => BRAIN_KEYWORDS.test(channel) && !/status|space/.test(channel));
+
+const step = (settings: SettingsPage): string => settings.text("wiz-step-indicator");
+
+describe("Settings: set-up on a new install", () => {
+  it("opens over the page, asks one thing per step, and Finish marks set-up done", async () => {
     let avatarShown = 0;
     let importAsked = 0;
     const settings = await open({
@@ -165,42 +177,52 @@ describe("Settings: the setup wizard on a new install", () => {
       }),
     });
     expect(settings.isShown("onboarding-wizard")).toBe(true);
-    expect(settings.text("wiz-step-indicator")).toBe("Step 1 of 4");
-    expect(settings.buttonById("wiz-prev").disabled).toBe(true);
+    expect(step(settings)).toBe("Step 1 of 4");
+    expect(settings.isShown("wiz-prev")).toBe(false);
     expect(settings.isShown("wiz-finish")).toBe(false);
 
-    // Step 1: the hardware it was given, and the room on disk for the chosen brain.
+    // Step 1: what suits this PC, how large it is, and the room on disk for it.
     expect(settings.text("wiz-hw-summary")).toBe(
-      `Detected: ${TEST_HARDWARE.gpuName ?? ""} (7/8 GB VRAM free), 16 GB RAM, 8 threads, 40 GB/s.`,
+      `I looked at your PC. With its ${TEST_HARDWARE.gpuName ?? ""}, the small brain suits it best.`,
     );
-    expect(settings.text("wiz-hw-reason")).not.toBe("");
-    settings.click("wiz-hw-refresh");
-    expect(settings.text("wiz-hw-summary")).toBe(
-      "Probing GPU VRAM, memory bandwidth, and system RAM…",
-    );
-    await settings.settle();
-    expect(settings.text("wiz-hw-summary")).toMatch(/^Detected: /);
+    expect(settings.text("wiz-size-line")).toBe("2.7 GB, downloaded once from Hugging Face");
+    expect(settings.text("wiz-disk-status")).toMatch(/^(?:Enough|Not enough) space: .+ GB free/);
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (2.7 GB)");
     expect(settings.isShown("wiz-download-box")).toBe(false);
+
+    // The numbers and the other choices wait under "More options".
+    expect(settings.isShown("wiz-brain-select")).toBe(false);
+    settings.query("#wiz-more").setAttribute("open", "");
+    expect(settings.text("wiz-hw-found")).toBe("Test GPU 8GB with 8 GB, 16 GB of main memory");
+    settings.click("wiz-hw-refresh");
+    expect(settings.text("wiz-hw-summary")).toBe("I am looking at your PC.");
+    await settings.settle();
+    expect(settings.text("wiz-hw-summary")).toMatch(/^I looked at your PC\./);
     settings.click("wiz-preview-avatar");
     await settings.until(() => avatarShown === 1, "the avatar window to be asked for");
 
-    // Step 2: the language is saved as it is chosen; the avatar import is asked of the app.
+    // Step 2: what she calls the user is saved; the avatar import is asked of the app.
     settings.click("wiz-next");
-    expect(settings.text("wiz-step-indicator")).toBe("Step 2 of 4");
+    expect(step(settings)).toBe("Step 2 of 4");
     expect(settings.isShown("wiz-step-1")).toBe(false);
     expect(settings.isShown("wiz-step-2")).toBe(true);
+    settings.fill("wiz-user-address", "Sam");
+    await settings.settle();
+    expect(settings.config.value.character.userAddress).toBe("Sam");
+    expect(settings.input("char-userAddress").value).toBe("Sam");
+    settings.click("wiz-import-avatar");
+    await settings.until(() => importAsked === 1, "the avatar import to be asked for");
+
+    // Step 3: the language is saved as it is chosen, listening is off until switched on, and
+    // the optional installs are listed.
+    settings.click("wiz-next");
+    expect(step(settings)).toBe("Step 3 of 4");
     const languages = [...settings.select("wiz-language").options].map((option) => option.value);
     const other = languages.find((code) => code !== settings.config.value.language) ?? "";
     settings.choose("wiz-language", other);
     await settings.settle();
     expect(settings.config.value.language).toBe(other);
     expect(settings.select("language").value).toBe(other);
-    settings.click("wiz-import-avatar");
-    await settings.until(() => importAsked === 1, "the avatar import to be asked for");
-
-    // Step 3: always listening is off until ticked; the optional installs are listed.
-    settings.click("wiz-next");
-    expect(settings.text("wiz-step-indicator")).toBe("Step 3 of 4");
     expect(settings.input("wiz-always-listening").checked).toBe(false);
     settings.setChecked("wiz-always-listening", true);
     await settings.settle();
@@ -208,24 +230,28 @@ describe("Settings: the setup wizard on a new install", () => {
     expect(settings.input("alwaysListening").checked).toBe(true);
     expect(settings.queryAll("#wiz-bootstrap-list .wiz-service-row")).toHaveLength(4);
 
-    // Step 4: the rules check runs, and can be run again.
+    // Step 4: whether she can answer, something to say first, and the check of her rules.
     settings.click("wiz-next");
-    expect(settings.text("wiz-step-indicator")).toBe("Step 4 of 4");
+    expect(step(settings)).toBe("Step 4 of 4");
     expect(settings.isShown("wiz-next")).toBe(false);
     expect(settings.isShown("wiz-finish")).toBe(true);
     await settings.settle();
-    expect(settings.text("wiz-audit-badge")).toMatch(
-      /^(PASS|REVIEW) \(\d+ critical, \d+ warnings\)$/,
+    expect(settings.text("wiz-ready-line")).toMatch(/^I have no brain yet, so I cannot answer\./);
+    expect(settings.text("wiz-stays-here")).toBe(
+      "What you say stays on this PC unless you turn on an online service, and I ask before I change your files.",
     );
+    expect(settings.queryAll("#wiz-first-tasks .first-task")).toHaveLength(3);
+    expect(settings.text("wiz-audit-badge")).toMatch(/^(?:Checked|Look at \d+ rules?)$/);
     expect(settings.queryAll("#wiz-audit-findings li").length).toBeGreaterThan(0);
+    settings.query("#wiz-audit-more").setAttribute("open", "");
     settings.click("wiz-audit-rerun");
-    expect(settings.text("wiz-audit-badge")).toBe("Checking…");
+    expect(settings.text("wiz-audit-badge")).toBe("Checking");
     await settings.settle();
     expect(settings.calls("settings:run-policy-audit")).toHaveLength(2);
 
     // Back and forward again, then Finish.
     settings.click("wiz-prev");
-    expect(settings.text("wiz-step-indicator")).toBe("Step 3 of 4");
+    expect(step(settings)).toBe("Step 3 of 4");
     settings.click("wiz-next");
     expect(settings.config.value.onboardingComplete).toBe(false);
     settings.click("wiz-finish");
@@ -233,17 +259,32 @@ describe("Settings: the setup wizard on a new install", () => {
     expect(settings.isShown("onboarding-wizard")).toBe(false);
     expect(settings.config.value.onboardingComplete).toBe(true);
     expect((await settings.savedConfig())["onboardingComplete"]).toBe(true);
+    expect(settings.strayErrors).toEqual([]);
+  }, testLimit(30_000));
+
+  it("downloads nothing when it is walked through without pressing a download button", async () => {
+    const settings = await open({ install: "new" });
+    for (let at = 1; at < 4; at += 1) {
+      settings.click("wiz-next");
+      await settings.settle();
+    }
+    settings.click("wiz-finish");
+    await settings.settle();
+    expect(settings.config.value.onboardingComplete).toBe(true);
+    expect(fetches(settings)).toEqual([]);
+    expect(Object.values(settings.config.value.helperModels).some(Boolean)).toBe(false);
+    expect(settings.refusedRequests).toEqual([]);
   });
 
   it("stays open and says so when Finish could not be saved, and closes once it can", async () => {
     const settings = await open({ install: "new" });
-    for (let step = 1; step < 4; step += 1) settings.click("wiz-next");
+    for (let at = 1; at < 4; at += 1) settings.click("wiz-next");
     expect(settings.text("wiz-finish-note")).toBe("");
 
     settings.failNext("settings:save", "The settings file is read-only.");
     settings.click("wiz-finish");
     await settings.settle();
-    // Not finished, and the wizard is still in front to say so, with the reason.
+    // Not finished, and the set-up is still in front to say so, with the reason.
     expect(settings.config.value.onboardingComplete).toBe(false);
     expect(settings.isShown("onboarding-wizard")).toBe(true);
     expect(settings.text("wiz-finish-note")).toContain("The settings file is read-only.");
@@ -254,13 +295,17 @@ describe("Settings: the setup wizard on a new install", () => {
     await settings.settle();
     expect(settings.isShown("onboarding-wizard")).toBe(false);
     expect(settings.config.value.onboardingComplete).toBe(true);
-    // Opened again later, the old refusal is not still written there.
+    // Opened again later, it starts at the beginning and the old refusal is gone.
     settings.click("open-wizard");
+    expect(step(settings)).toBe("Step 1 of 4");
     expect(settings.text("wiz-finish-note")).toBe("");
   });
 
-  it("closes without finishing, stays closed while the page redraws, and reopens from its button", async () => {
+  it("can be left at any step, stays closed while the page redraws, and goes on where it was left", async () => {
     const settings = await open({ install: "new" });
+    settings.click("wiz-next");
+    settings.click("wiz-next");
+    expect(step(settings)).toBe("Step 3 of 4");
     settings.click("wiz-skip");
     expect(settings.isShown("onboarding-wizard")).toBe(false);
     expect(settings.config.value.onboardingComplete).toBe(false);
@@ -272,20 +317,96 @@ describe("Settings: the setup wizard on a new install", () => {
 
     settings.click("open-wizard");
     expect(settings.isShown("onboarding-wizard")).toBe(true);
-    expect(settings.text("wiz-step-indicator")).toBe("Step 1 of 4");
-    settings.click("wiz-minimize");
+    expect(step(settings)).toBe("Step 3 of 4");
+
+    // Escape leaves it as well, and the page behind it can be used again.
+    const main = settings.query("#control-center-main").closest("body > *");
+    expect(main?.getAttribute("aria-hidden")).toBe("true");
+    settings.press("wiz-next", "Escape");
     expect(settings.isShown("onboarding-wizard")).toBe(false);
+    expect(main?.getAttribute("aria-hidden")).toBeNull();
   });
 
-  it("stays shut on an install that finished setup", async () => {
+  it("stays shut on an install that finished set-up", async () => {
     const settings = await open();
     expect(settings.isShown("onboarding-wizard")).toBe(false);
     expect(settings.isShown("download-banner")).toBe(false);
   });
+
+  it("offers a small brain first beside a larger one, with what both take, and starts it only on the button", async () => {
+    const settings = await open({
+      install: "new",
+      hardwareProfile: {
+        ...TEST_HARDWARE,
+        gpuName: "Test GPU 24GB",
+        totalVramBytes: 24 * 1024 ** 3,
+        freeVramBytes: 23 * 1024 ** 3,
+      },
+    });
+    expect(settings.text("wiz-hw-summary")).toContain("the middle brain suits it best");
+    expect(settings.isShown("wiz-early-row")).toBe(true);
+    expect(settings.input("wiz-early").checked).toBe(false);
+    expect(settings.text("wiz-early-text")).toContain("(2.7 GB more)");
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
+
+    settings.setChecked("wiz-early", true);
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (8.4 GB)");
+    expect(fetches(settings)).toEqual([]);
+
+    // Refused here, so that the test fetches nothing: what is asked for is what counts.
+    settings.failNext("onboarding:two-stage-start", "The models folder is read-only.");
+    settings.click("wiz-use-recommended");
+    await settings.settle();
+    expect(settings.calls("onboarding:two-stage-start").map((call) => call.args)).toEqual([
+      [{ primaryTier: "standard" }],
+    ]);
+    expect(settings.calls("settings:download-brain")).toEqual([]);
+    expect(settings.text("wiz-hw-reason")).toBe("The models folder is read-only.");
+
+    // The small one alone needs no smaller one before it.
+    settings.query("#wiz-more").setAttribute("open", "");
+    settings.choose("wiz-brain-select", "small");
+    await settings.settle();
+    expect(settings.isShown("wiz-early-row")).toBe(false);
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (2.7 GB)");
+  });
+
+  it("shows both parts of such a download, and says at the end that she can answer already", async () => {
+    const settings = await open({ install: "new" });
+    const part = (id: string, phase: string, received: number): Record<string, unknown> => ({
+      artifact: { id, label: id },
+      phase,
+      receivedBytes: received * 1e9,
+      totalBytes: 10e9,
+      etaSeconds: 600,
+    });
+    const push = async (state: string, first: string, received: number): Promise<void> => {
+      settings.push("onboarding:two-stage-progress", {
+        state,
+        error: null,
+        stage1: part("small", first, first === "ready" ? 10 : received),
+        stage2: part("standard", "downloading", first === "ready" ? received : 0),
+      });
+      await settings.settle();
+    };
+    await push("stage1-downloading", "downloading", 5);
+    expect(settings.text("wiz-dl-label")).toBe("Downloading her brain");
+    expect(settings.text("wiz-dl-stats")).toBe("50 %, 5.0 GB of 10 GB, about 10 minutes left");
+
+    await push("stage1-ready-stage2-downloading", "ready", 2);
+    expect(settings.text("wiz-dl-label")).toBe(
+      "She can talk already. A better brain is on its way",
+    );
+    expect(settings.text("wiz-dl-stats")).toBe("20 %, 2.0 GB of 10 GB, about 10 minutes left");
+    for (let at = 1; at < 4; at += 1) settings.click("wiz-next");
+    expect(settings.text("wiz-ready-line")).toBe(
+      "You can talk to me already. My better brain is still on its way.",
+    );
+  });
 });
 
-describe("Settings: the brain download, with Pause and Resume", () => {
-  it("starts from the wizard, pauses and resumes from its buttons, and is ready only once the file matches its checksum", async () => {
+describe("Settings: the brain download, with Pause and Go on", () => {
+  it("starts from the set-up, pauses and goes on from its buttons, and is ready only once the file matches its checksum", async () => {
     const payload = randomBytes(512 * 1024);
     const stallAt = 200 * 1024;
     const server = await serveModel(payload, stallAt);
@@ -295,27 +416,29 @@ describe("Settings: the brain download, with Pause and Resume", () => {
       sizeBytes: payload.length,
     };
     const { settings, modelPath } = await openWithEngine();
-    const label = BRAIN_MODELS.small.label;
     expect(settings.isShown("wiz-download-box")).toBe(false);
     expect(settings.isShown("download-banner")).toBe(false);
 
     // The room on disk is checked for the brain chosen in the list.
+    settings.query("#wiz-more").setAttribute("open", "");
     settings.choose("wiz-brain-select", "small");
     await settings.settle();
-    expect(settings.text("wiz-disk-status")).toMatch(/^Disk space: .+ free \(need .+ — OK\)\.$/);
+    expect(settings.text("wiz-disk-status")).toMatch(/^Enough space: .+ free$/);
 
     settings.click("wiz-use-recommended");
     await settings.until(
-      () => /^\d+% · /.test(settings.text("wiz-dl-stats")) && server.ranges.length === 1,
+      () => /^\d+ %, /.test(settings.text("wiz-dl-stats")) && server.ranges.length === 1,
       "the download to be under way",
       20_000,
     );
     expect(settings.config.value.brain).toBe("small");
-    expect(settings.text("wiz-hw-reason")).toContain('Downloading "small" in the background');
-    expect(settings.text("wiz-dl-label")).toBe(label);
+    expect(settings.text("wiz-hw-reason")).toBe(
+      "It goes on by itself. Let's do the rest meanwhile.",
+    );
+    expect(settings.text("wiz-dl-label")).toBe("Downloading her brain");
     expect(settings.text("wiz-dl-toggle")).toBe("Pause");
     expect(settings.isShown("download-banner")).toBe(true);
-    expect(settings.text("banner-dl-title")).toBe(`Downloading ${label}…`);
+    expect(settings.text("banner-dl-title")).toBe("Downloading her brain");
     expect(settings.text("banner-dl-toggle")).toBe("Pause");
     await settings.until(
       async () => (await stat(`${modelPath}.part`).catch(() => null))?.size === stallAt,
@@ -323,26 +446,26 @@ describe("Settings: the brain download, with Pause and Resume", () => {
       20_000,
     );
 
-    // Pause, from the wizard's button: it stops, keeps what it has, and both buttons say Resume.
+    // Pause, from the set-up's button: it stops, keeps what it has, and both buttons say "Go on".
     settings.click("wiz-dl-toggle");
     await settings.until(
-      () => settings.text("wiz-dl-toggle") === "Resume",
+      () => settings.text("wiz-dl-toggle") === "Go on",
       "the download to pause",
       20_000,
     );
-    expect(settings.text("wiz-dl-stats")).toMatch(/^Paused at \d+% \(/);
-    expect(settings.text("banner-dl-title")).toBe(`Paused: ${label}`);
-    expect(settings.text("banner-dl-toggle")).toBe("Resume");
+    expect(settings.text("wiz-dl-stats")).toMatch(/^Paused at \d+ %, .+\. What is here is kept\.$/);
+    expect(settings.text("banner-dl-title")).toBe("Download paused");
+    expect(settings.text("banner-dl-toggle")).toBe("Go on");
     // The bar and the words give the same figure.
-    const percent = Number(/^Paused at (\d+)%/.exec(settings.text("wiz-dl-stats"))?.[1]);
+    const percent = Number(/^Paused at (\d+) %/.exec(settings.text("wiz-dl-stats"))?.[1]);
     expect(settings.query<HTMLProgressElement>("#banner-dl-bar").value).toBe(percent);
     expect(settings.query<HTMLProgressElement>("#wiz-dl-bar").value).toBe(percent);
     expect((await stat(`${modelPath}.part`)).size).toBe(stallAt);
     expect(existsSync(modelPath)).toBe(false);
     expect(server.ranges).toHaveLength(1);
 
-    // Resume, from the banner's button (the wizard put away): it asks for the rest only.
-    settings.click("wiz-minimize");
+    // Go on, from the notice's button (the set-up put away): it asks for the rest only.
+    settings.click("wiz-skip");
     settings.click("banner-dl-toggle");
     await settings.until(
       () => !settings.isShown("download-banner"),
@@ -350,10 +473,10 @@ describe("Settings: the brain download, with Pause and Resume", () => {
       30_000,
     );
     expect(server.ranges).toEqual([null, `bytes=${stallAt}-`]);
-    // The banner goes once it is done; the wizard, opened again, says it is ready.
+    // The notice goes once it is done; the set-up, opened again, says it is ready.
     settings.click("open-wizard");
     await settings.settle();
-    expect(settings.text("wiz-dl-stats")).toMatch(/^Ready on disk \(/);
+    expect(settings.text("wiz-dl-stats")).toBe("It is here and checked.");
     expect(settings.isShown("wiz-dl-toggle")).toBe(false);
     expect((await readFile(modelPath)).equals(payload)).toBe(true);
     expect(existsSync(`${modelPath}.part`)).toBe(false);
@@ -369,6 +492,7 @@ describe("Settings: the brain download, with Pause and Resume", () => {
       sizeBytes: payload.length,
     };
     const { settings } = await openWithEngine();
+    settings.query("#wiz-more").setAttribute("open", "");
     settings.choose("wiz-brain-select", "small");
     await settings.settle();
 
@@ -389,7 +513,7 @@ describe("Settings: the brain download, with Pause and Resume", () => {
 
     // The button still works after the failure.
     settings.click("wiz-dl-toggle");
-    await settings.until(() => settings.text("wiz-dl-toggle") === "Resume", "the pause", 20_000);
+    await settings.until(() => settings.text("wiz-dl-toggle") === "Go on", "the pause", 20_000);
     expect(settings.strayErrors).toEqual([]);
   }, 60_000);
 });

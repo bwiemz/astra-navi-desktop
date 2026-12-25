@@ -262,74 +262,77 @@ function renderReview(draft: LessonDraft): void {
   element("lesson-review-text").replaceChildren(heading, list, result);
 }
 
-element("lessons-new").addEventListener("click", () => openForm(null));
-element("lesson-cancel").addEventListener("click", closeForm);
-element("lesson-step-add").addEventListener("click", () => {
-  steps.push({ title: "", instruction: "", control: "" });
-  renderSteps();
-});
-element("lesson-check").addEventListener("change", syncCheckFields);
-element("lesson-folder-pick").addEventListener("click", () => {
-  void bridge.pickLessonFolder().then(
-    (picked) => {
-      if (picked) element<HTMLInputElement>("lesson-folder").value = picked;
-    },
-    (error: unknown) => {
-      element("lesson-form-note").textContent = ipcErrorText(error, "The folder was not picked.");
-    },
-  );
-});
-
-element<HTMLFormElement>("lesson-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  pending = null;
-  element("lesson-form-note").textContent = "";
-  const review = element<HTMLButtonElement>("lesson-review-btn");
-  review.disabled = true;
-  bridge
-    .reviewLesson(draftFromForm(), editingId ?? undefined)
-    .then(
-      (cleaned) => {
-        pending = cleaned;
-        renderReview(cleaned);
-        showReview(true);
+/** Wires the list and its form, once their page is there. */
+export function wireLessons(): void {
+  element("lessons-new").addEventListener("click", () => openForm(null));
+  element("lesson-cancel").addEventListener("click", closeForm);
+  element("lesson-step-add").addEventListener("click", () => {
+    steps.push({ title: "", instruction: "", control: "" });
+    renderSteps();
+  });
+  element("lesson-check").addEventListener("change", syncCheckFields);
+  element("lesson-folder-pick").addEventListener("click", () => {
+    void bridge.pickLessonFolder().then(
+      (picked) => {
+        if (picked) element<HTMLInputElement>("lesson-folder").value = picked;
       },
       (error: unknown) => {
-        // Refused before the summary: what he typed stays, so he can mend it.
-        element("lesson-form-note").textContent = ipcErrorText(error, "That did not work.");
+        element("lesson-form-note").textContent = ipcErrorText(error, "The folder was not picked.");
       },
-    )
-    .finally(() => {
-      review.disabled = false;
-    });
-});
+    );
+  });
 
-element("lesson-review-back").addEventListener("click", () => showReview(false));
+  element<HTMLFormElement>("lesson-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    pending = null;
+    element("lesson-form-note").textContent = "";
+    const review = element<HTMLButtonElement>("lesson-review-btn");
+    review.disabled = true;
+    bridge
+      .reviewLesson(draftFromForm(), editingId ?? undefined)
+      .then(
+        (cleaned) => {
+          pending = cleaned;
+          renderReview(cleaned);
+          showReview(true);
+        },
+        (error: unknown) => {
+          // Refused before the summary: what he typed stays, so he can mend it.
+          element("lesson-form-note").textContent = ipcErrorText(error, "That did not work.");
+        },
+      )
+      .finally(() => {
+        review.disabled = false;
+      });
+  });
 
-element("lesson-save-confirm").addEventListener("click", () => {
-  const draft = pending;
-  if (!draft) return;
-  const confirm = element<HTMLButtonElement>("lesson-save-confirm");
-  confirm.disabled = true;
-  bridge
-    .saveLesson(draft, editingId ?? undefined)
-    .then(
-      (lessons) => {
-        renderList(lessons);
-        closeForm();
-        stamp("Lesson saved");
-      },
-      (error: unknown) => {
-        // What he typed stays, so he can mend it.
-        showReview(false);
-        element("lesson-form-note").textContent = ipcErrorText(error, "That did not work.");
-      },
-    )
-    .finally(() => {
-      confirm.disabled = false;
-    });
-});
+  element("lesson-review-back").addEventListener("click", () => showReview(false));
 
-element("lessons-delete-all").addEventListener("click", () => {
-  changeList(bridge.deleteAllLessons());
-});
+  element("lesson-save-confirm").addEventListener("click", () => {
+    const draft = pending;
+    if (!draft) return;
+    const confirm = element<HTMLButtonElement>("lesson-save-confirm");
+    confirm.disabled = true;
+    bridge
+      .saveLesson(draft, editingId ?? undefined)
+      .then(
+        (lessons) => {
+          renderList(lessons);
+          closeForm();
+          stamp("Lesson saved");
+        },
+        (error: unknown) => {
+          // What he typed stays, so he can mend it.
+          showReview(false);
+          element("lesson-form-note").textContent = ipcErrorText(error, "That did not work.");
+        },
+      )
+      .finally(() => {
+        confirm.disabled = false;
+      });
+  });
+
+  element("lessons-delete-all").addEventListener("click", () => {
+    changeList(bridge.deleteAllLessons());
+  });
+}

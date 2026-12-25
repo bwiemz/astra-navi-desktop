@@ -11,7 +11,7 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
     /// Where it can be answered.
     public enum Place: Equatable, Sendable {
         case here
-        /// The command is too long to be read on a watch.
+        /// The command, or what is said about it, is too long to be read on a watch.
         case onThePhone
         /// Only the PC may decide it.
         case atThePC
@@ -34,7 +34,17 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// What the PC has checked about it; nil from a PC that does not say.
+    public var facts: QuestionFacts? {
+        switch source {
+        case let .approval(card): return card.facts
+        case let .recovery(proposal): return proposal.facts
+        }
+    }
+
+    /// The PC's own sentence, when it sends one. Hers stands apart from it, as hers.
     public var title: String {
+        if let own = facts?.title, !own.isEmpty { return own }
         switch source {
         case let .approval(card):
             return card.title
@@ -44,13 +54,18 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
     }
 
     public var why: String {
+        if let reasons = facts?.reasons, !reasons.isEmpty { return reasons.joined(separator: "\n") }
         switch source {
         case let .approval(card): return card.reason
         case let .recovery(proposal): return proposal.failureReason
         }
     }
 
+    /// As the PC writes it out, with a number for every character that does not show.
     public var command: String {
+        if let exact = facts?.exact.text, !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return exact
+        }
         switch source {
         case let .approval(card): return card.command
         case let .recovery(proposal): return proposal.proposedCommandPreview
@@ -66,7 +81,13 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
             if !proposal.isWithinAttemptCap { return .nowhere }
             if proposal.mayBeCutShort { return .wholeAtThePC }
         }
-        return Self.fitsOnTwoPages(command) ? .here : .onThePhone
+        return Self.fitsOnTwoPages(command) && (facts?.length ?? 0) <= Self.mostAboutIt ? .here : .onThePhone
+    }
+
+    /// What is said about it whole where it is answered; elsewhere the beginning is enough.
+    public func shown(_ text: String) -> String {
+        guard place != .here, text.count > Self.mostElsewhere else { return text }
+        return String(text.prefix(Self.mostElsewhere - 1)) + "\u{2026}"
     }
 
     // MARK: - what a watch can show
@@ -75,6 +96,9 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
     /// watch the app runs on. Nobody agrees to a command by scrolling past it.
     public static let lettersInLine = 18
     public static let linesOnTwoPages = 16
+    /// As many letters about a question as are still read on a wrist, besides the command.
+    public static let mostAboutIt = 600
+    private static let mostElsewhere = 160
 
     public static func fitsOnTwoPages(_ command: String) -> Bool {
         var lines = 0

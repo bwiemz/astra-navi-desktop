@@ -14,3 +14,4 @@ Pure-Java Android-compatible library shared across:
 
 ## Also shared
 - **`AstraFace`**: the small drawn face (widgets, notifications, watch), from shapes only: no picture files.
+- **`QuestionFacts`**: what the PC has checked about a question (what it touches, whether it can be undone, whether anything is sent), read from its card for the notification and the watch. A card without all three answers has none, and nothing is added.

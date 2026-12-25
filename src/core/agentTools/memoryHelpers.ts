@@ -4,21 +4,15 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
+import { isAboutAnother, type NewNote, type Standing, standingOf } from "../memory/noteStanding.ts";
 import {
-  aboutSomeoneElse,
-  compareOpenings,
-  fold,
-  TIME_WORDS,
-  withRolesOf,
-} from "../memory/noteParties.ts";
-import {
-  contentWords,
+  ownerReferencesOldNoteCrossScript,
   provenanceMark,
   sharedWordShare,
   SIMILAR_MEANING,
   SIMILAR_SHARE,
 } from "../memoryProvenance.ts";
-import { mayDisagree, negationCount } from "../polarity.ts";
+import { mayDisagree } from "../polarity.ts";
 import { cutWhole, oneLine } from "../turnBudget.ts";
 import { PLACEHOLDER_REPLACES, SINGLE_FACT_KINDS } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
@@ -84,123 +78,72 @@ export function shownId(id: string): string {
   return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
 }
 
-/** How much two notes must share before a denial in one can be about the other. */
-const SAME_STATEMENT_SHARE = 0.6;
-const RELATED_WORD_SHARE = 0.45;
+/** How much two notes must share for one to correct the other. */
+const RELATED_SHARE = 0.45;
+/** A correction is held against this many notes at most. */
+export const MAY_CORRECT = 3;
 
-/** The names in a text, but for the word that opens it. */
-function namesInside(text: string): string[] {
-  return [...text.matchAll(/(?<=[\p{L}\p{N},] )\p{Lu}[\p{L}\p{N}-]*/gu)].map((match) => match[0]);
+/** An older note that a new one may correct, and what speaks for it. */
+export interface OldNote {
+  memory: Memory;
+  standing: Exclude<Standing, "both">;
+  /** One denies what the other says. */
+  disagrees: boolean;
+  /** He names in one script what the older note says in another. */
+  crossRef: boolean;
+  sharesWords: boolean;
 }
 
 /**
- * True when each text has a name or a day the other lacks: "plays tennis on Monday" beside
- * "does not play tennis on Friday". Such a denial is about another occasion, and both can hold.
+ * The older notes that `note` may correct, the likeliest first: the one that has what he says
+ * was wrong, those closest in meaning, then those that share its words. A note that stays true
+ * beside the new one is none of them.
  */
-function onAnotherOccasion(oldText: string, newText: string): boolean {
-  const particulars = (text: string): string[] => [
-    ...namesInside(text).flatMap((name) => [...contentWords(name)]),
-    ...(text.match(/\p{L}+/gu) ?? []).map(fold).filter((word) => TIME_WORDS.has(word)),
-  ];
-  const lacks = (text: string, words: readonly string[]): boolean => {
-    const has = new Set([...contentWords(text), ...(text.match(/\p{L}+/gu) ?? []).map(fold)]);
-    return words.some((word) => !has.has(word));
-  };
-  return lacks(oldText, particulars(newText)) && lacks(newText, particulars(oldText));
-}
-
-/** Words two notes may put differently and still speak of the same thing. */
-const REWORDED = contentWords(
-  "like love enjoy prefer hate dislike avoid want need use have own keep never without rarely " +
-    "hardly longer anymore actually currently really still quit stop stopped gave",
-);
-const WHY = /\b(?:because|since|due\s+to|after|for\s+(?:\p{L}+\s+){0,2}(?:reasons?|health))\b.*/iu;
-const NEXT_STATEMENT =
-  /[,;.]\s|\bbut\b|\band\s+(?=(?:now|no|not|never|does|do|is|are|has|have)\b)/i;
-
-/** What a denial denies, without the reason or what holds in its place. */
-function deniedPart(text: string): string {
-  const parts = text
-    .replace(WHY, "")
-    .split(NEXT_STATEMENT)
-    .filter((part) => negationCount(part) > 0);
-  return parts.length > 0 ? parts.join(" ") : text;
-}
-
-/** True when the first text, or what it denies, speaks of something the second one does not. */
-function saysMore(text: string, than: string, addressTerms: readonly string[]): boolean {
-  const known = contentWords(deniedPart(than), addressTerms);
-  return [...contentWords(deniedPart(text), addressTerms)].some(
-    (word) => !word.startsWith("_") && !known.has(word) && !REWORDED.has(word),
-  );
-}
-
-/**
- * The newer text with the forms the older one uses: `contentWords` keeps "study" and "studies",
- * or "go" and "goes", apart.
- */
-function withFormsOf(oldText: string, newText: string): string {
-  const old = new Set(oldText.toLowerCase().match(/\p{L}+/gu));
-  return newText.replace(/(?<!\p{L})\p{Ll}+(?!\p{L})/gu, (word) => {
-    if (old.has(word)) return word;
-    const forms = [`${word}es`, word.replace(/y$/, "ies"), word.replace(/ies$/, "y")];
-    return [...forms, word.replace(/es$/, "")].find((form) => old.has(form)) ?? word;
-  });
-}
-
-/**
- * How an older note stands to one saved without naming the note it corrects. Taking its place
- * makes her forget it, so words in common are not enough: "Captain's friend Jo moved to Berlin"
- * is about someone else than "Captain lives in Berlin", a denial speaks only against a note that
- * says the same thing, and a name in both ("Captain moved to Paris", "Captain's bank is in
- * Paris") is not a shared matter.
- */
-export function standingOf(
-  oldText: string,
-  newText: string,
-  addressTerms: readonly string[],
-): { someoneElse: boolean; related: boolean; denied: boolean; sameMatter: boolean } {
-  const openings = compareOpenings(oldText, newText, addressTerms);
-  if (openings === "someone else") {
-    return { someoneElse: true, related: false, denied: false, sameMatter: false };
+export function notesItMayCorrect(
+  host: ToolHost,
+  kind: Memory["kind"],
+  closest: readonly { memory: Memory }[],
+  note: NewNote,
+  ownerMessages: readonly string[],
+): OldNote[] {
+  const { text, addressTerms } = note;
+  const near = closest.map(({ memory }) => memory).filter((memory) => memory.kind === kind);
+  const nearIds = new Set(near.map(({ id }) => id));
+  const others = host.memory
+    .all()
+    .filter(
+      (m) => m.kind === kind && isActiveMemory(m) && !isHeldForReview(m) && !nearIds.has(m.id),
+    );
+  const denied: OldNote[] = [];
+  const found: OldNote[] = [];
+  for (const memory of [...near, ...others]) {
+    const standing = standingOf(memory.text, note);
+    if (standing === "both") continue;
+    const old: OldNote = {
+      memory,
+      standing,
+      disagrees: mayDisagree(text, memory.text),
+      crossRef: ownerReferencesOldNoteCrossScript(memory.text, text, ownerMessages, addressTerms),
+      sharesWords:
+        standing !== "open" || sharedWordShare(memory.text, text, addressTerms) >= RELATED_SHARE,
+    };
+    const isRelated = old.disagrees || old.crossRef || old.sharesWords;
+    if (standing === "denied") denied.push(old);
+    else if (isRelated || nearIds.has(memory.id)) found.push(old);
+    // He may name the wrong one himself, and it can be any of them.
+    if (note.denied.length === 0 && isRelated && found.length >= MAY_CORRECT) break;
   }
-  const inOldWords = withFormsOf(oldText, withRolesOf(oldText, newText));
-  const share = sharedWordShare(oldText, inOldWords, addressTerms);
-  const related = share >= RELATED_WORD_SHARE;
-  const names = new Set(
-    namesInside(`${oldText}\n${newText}`).flatMap((name) => [...contentWords(name)]),
-  );
-  const newWords = contentWords(inOldWords, addressTerms);
-  const denies = mayDisagree(newText, oldText);
-  const shared = [...contentWords(oldText, addressTerms)].filter(
-    (word) => newWords.has(word) && !names.has(word),
-  );
-  const newSaysMore = saysMore(inOldWords, oldText, addressTerms);
-  // "Uses Firefox at home" and "does not use Firefox at work" can both hold, and so can what is
-  // said of "the main server" and "the backup server".
-  const elsewhere =
-    denies &&
-    (onAnotherOccasion(oldText, newText) ||
-      (newSaysMore && saysMore(oldText, inOldWords, addressTerms)));
-  // "Quit drinking coffee" speaks against "drinks coffee every morning", with every word it has.
-  const sameStatement =
-    share >= SAME_STATEMENT_SHARE || (related && shared.length > 1 && !newSaysMore);
-  return {
-    someoneElse: false,
-    related,
-    denied: sameStatement && denies && !elsewhere,
-    sameMatter: related && !elsewhere && (openings === "renamed" || shared.length > 0),
-  };
+  return [...denied, ...found];
 }
 
 export function nearNote(
   host: ToolHost,
   input: { kind: Memory["kind"]; text: string },
   closest: { memory: Memory; score: number } | null,
-  addressTerms: readonly string[],
+  note: NewNote,
 ): Memory | null {
   // Asking whether Jo's news corrects a note about him invites the wrong answer.
-  const aboutAnother = (m: Memory): boolean => aboutSomeoneElse(m.text, input.text, addressTerms);
+  const aboutAnother = (m: Memory): boolean => isAboutAnother(m.text, note);
   const usableSameKind = (m: Memory): boolean =>
     m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m) && !aboutAnother(m);
   if (closest && closest.score >= SIMILAR_MEANING) {
@@ -211,7 +154,7 @@ export function nearNote(
   let bestShare = SIMILAR_SHARE;
   for (const m of host.memory.all()) {
     if (!usableSameKind(m)) continue;
-    const share = sharedWordShare(m.text, input.text, addressTerms);
+    const share = sharedWordShare(m.text, input.text, note.addressTerms);
     if (share >= bestShare) {
       best = m;
       bestShare = share;
@@ -222,7 +165,7 @@ export function nearNote(
   for (const m of host.memory.all()) {
     if (m.kind === input.kind || !SINGLE_FACT_KINDS.has(m.kind)) continue;
     if (!isActiveMemory(m) || isHeldForReview(m) || aboutAnother(m)) continue;
-    const share = sharedWordShare(m.text, input.text, addressTerms);
+    const share = sharedWordShare(m.text, input.text, note.addressTerms);
     if (share >= bestShare) {
       best = m;
       bestShare = share;

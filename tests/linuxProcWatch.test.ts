@@ -13,8 +13,9 @@ const LOOKS_WITHIN_BUDGET = OS_PROCESS_LOCKOUT_BUDGET_MS / DEFAULT_LINUX_PROC_SC
 class FakeProc {
   readonly root = mkdtempSync(join(tmpdir(), "astra-proc-"));
   private last = 0;
+  private now = 0;
   readonly events: string[] = [];
-  readonly watcher = new LinuxProcRapidWatcher({ procRoot: this.root, nowMs: () => 0 });
+  readonly watcher = new LinuxProcRapidWatcher({ procRoot: this.root, nowMs: () => this.now });
 
   counter(last: number): void {
     this.last = last;
@@ -57,8 +58,12 @@ class FakeProc {
     clearInterval(timer);
   }
 
-  looks(count: number): void {
-    for (let i = 0; i < count; i += 1) this.watcher.scanOnce();
+  /** `apartMs` is the wait before each: longer than usual where the main thread has other work. */
+  looks(count: number, apartMs = DEFAULT_LINUX_PROC_SCAN_MS): void {
+    for (let i = 0; i < count; i += 1) {
+      this.now += apartMs;
+      this.watcher.scanOnce();
+    }
   }
 }
 
@@ -197,13 +202,31 @@ describe("the Linux process look", () => {
     slow.stop();
   });
 
-  it("reads each program five times a second while nothing starts", () => {
+  it.each([55, 60, 80, 110, 125, 200])(
+    "keeps to the lockout budget when the looks come %i ms apart, whenever a program changes",
+    (apart) => {
+      const old = Array.from({ length: 40 }, (_, i) => 100 + i);
+      for (const pid of old) proc.task(pid, "bash");
+      proc.start();
+      proc.looks(100, apart);
+      for (const pid of old) {
+        proc.rename(pid, "cs2");
+        proc.looks(Math.floor(OS_PROCESS_LOCKOUT_BUDGET_MS / apart), apart);
+        expect(proc.events.at(-1)).toBe(`spawn ${pid} cs2`);
+      }
+    },
+  );
+
+  it("reads each program five times a second while nothing starts, also after looks came late", () => {
     for (let pid = 100; pid < 160; pid += 1) proc.task(pid, `app${pid}`);
     proc.start();
     proc.looks(10 * LOOKS_PER_SECOND + 1);
-    const reads = countReads(proc.watcher, () => proc.looks(LOOKS_PER_SECOND));
     // The 62 programs, a quarter of them at each look, and never the kernel's own threads.
-    expect(reads).toBe(62 * 5);
+    const aSecond = (): number => countReads(proc.watcher, () => proc.looks(LOOKS_PER_SECOND));
+    expect(aSecond()).toBe(62 * 5);
+    expect(countReads(proc.watcher, () => proc.looks(5, 200))).toBe(62 * 5);
+    proc.looks(LOOKS_PER_SECOND);
+    expect(aSecond()).toBe(62 * 5);
   });
 
   it("lists every process at every look where the counter is not there or does not tell the truth", () => {
@@ -225,6 +248,31 @@ describe("the Linux process look", () => {
     rmSync(join(proc.root, "loadavg"), { force: true });
     proc.looks(1);
     expect(proc.events).toEqual(["spawn 12 dayz"]);
+  });
+
+  it("gives up a counter that is always behind the numbers of what starts", () => {
+    proc.start();
+    for (const pid of [5_001, 5_002, 5_003]) proc.task(pid, `app${pid}`, { untold: true });
+    proc.looks(LOOKS_PER_SECOND + 1);
+    proc.task(5_004, "cs2", { untold: true });
+    proc.looks(1);
+    expect(proc.events).toEqual(["spawn 5004 cs2"]);
+  });
+
+  it("goes on believing a counter that tells a moment later of what a listing found", () => {
+    proc.start();
+    for (let second = 0; second < 5; second += 1) {
+      proc.looks(LOOKS_PER_SECOND - 1);
+      const pid = 11 + second;
+      proc.task(pid, "app", { untold: true });
+      proc.looks(1);
+      proc.counter(pid);
+    }
+    proc.looks(1);
+    proc.task(300, "cs2", { untold: true });
+    proc.looks(1);
+    // Not told of, so it waits for the next listing: the counter is still what is asked.
+    expect(proc.events).toEqual([]);
   });
 
   it("reads a program again when its name could not be read at first", () => {

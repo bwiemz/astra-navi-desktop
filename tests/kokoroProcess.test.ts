@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -136,6 +137,74 @@ describe("her voice in a process of its own", () => {
     ).rejects.toThrow(/does not match its pinned digest, and downloading \S+ has not been allowed/);
   }, 60_000);
 
+  it.each(["app", "bare"])(
+    "ends without a word when the program that uses it is killed in the middle of a clause (%s)",
+    async (how) => {
+      const cacheDir = await modelFolder();
+      const owner = spawn(
+        process.execPath,
+        [join(import.meta.dirname, "helpers", "dyingVoiceOwner.ts"), cacheDir, how],
+        { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_NO_WARNINGS: "1" } },
+      );
+      let told = "";
+      let complained = 0;
+      owner.stdout.on("data", (chunk: Buffer) => (told += chunk.toString()));
+      owner.stderr.on("data", (chunk: Buffer) => (complained += chunk.length));
+      // The voice process holds the same stderr: it closes once neither of the two is left. On
+      // Windows both end at once, and that may be told before the exit is.
+      const bothGone = once(owner.stderr, "close");
+      await once(owner, "exit");
+      const killedAt = performance.now();
+      await bothGone;
+      const outlivedMs = performance.now() - killedAt;
+      const { pid, clauseMs } = JSON.parse(told) as { pid: number; clauseMs: number };
+      await vi.waitFor(() => expect(isGone(pid)).toBe(true), { timeout: 10_000 });
+      expect(complained).toBe(0);
+      if (how === "app" && existsSync("/usr/bin/setpriv")) {
+        // Left to itself it would first have made the rest of the clause.
+        expect(outlivedMs).toBeLessThan(clauseMs / 4);
+      }
+    },
+    60_000,
+  );
+
+  it("goes on speaking when nobody reads its complaints, and says in a line why it ends", async () => {
+    const cacheDir = await modelFolder();
+    const pin = await putTinyKokoro(cacheDir);
+    const start = async (): Promise<{ host: ChildProcess; ask: (m: unknown) => Promise<unknown> }> => {
+      const host = fork(kokoroHostPath(), [], {
+        serialization: "advanced",
+        execArgv: [],
+        env: voiceProcessEnv(),
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      cleanups.push(async () => void host.kill("SIGKILL"));
+      await once(host, "message");
+      const ask = async (message: unknown): Promise<unknown> => {
+        host.send(message as object);
+        return ((await once(host, "message")) as unknown[])[0];
+      };
+      await ask({ id: 1, kind: "load", load: { cacheDir, quantization: "q8", pin } });
+      return { host, ask };
+    };
+    const deaf = await start();
+    deaf.host.stderr?.destroy();
+    for (const id of [2, 3]) {
+      const said = await deaf.ask({ id, kind: "say", text: "Hello.", voice: "af_heart" });
+      expect(said).toMatchObject({ id, ok: true });
+    }
+
+    // A message that is none is a mistake nothing catches, with the whole model library loaded.
+    const { host } = await start();
+    let complained = "";
+    host.stderr?.on("data", (chunk: Buffer) => (complained += chunk.toString()));
+    host.send(null as unknown as object);
+    const [code, signal] = (await once(host, "close")) as [number | null, string | null];
+    expect([code, signal]).toEqual(process.platform === "win32" ? [1, null] : [null, "SIGKILL"]);
+    expect(complained).toMatch(/^Her voice process ends: TypeError/);
+    expect(complained.length).toBeLessThan(3_000);
+  }, 60_000);
+
   it("leaves this process free while a clause is made", async () => {
     const { engine } = await standIn();
     await engine.start();
@@ -232,6 +301,43 @@ describe("her voice in a process of its own", () => {
     expect(asked()).toEqual(["load", ...texts.map((text) => `say ${text}`)]);
   }, testLimit(40_000));
 
+  it("does not make a clause that was taken back before its turn", async () => {
+    const { engine, asked } = await standIn();
+    const unwanted = new AbortController();
+    const busy = engine.generate("busy 300", VOICE);
+    const takenBack = expect(
+      engine.generate("unwanted", { ...VOICE, signal: unwanted.signal }),
+    ).rejects.toThrow(/abort/);
+    const next = engine.generate("next", { ...VOICE, signal: new AbortController().signal });
+    unwanted.abort();
+    expect((await busy).audio.length).toBe(8);
+    expect((await next).audio.length).toBe(4);
+    await takenBack;
+    expect(asked()).toEqual(["load", "say busy 300", "say next"]);
+  }, testLimit(30_000));
+
+  it("does not ask a second time for a clause nobody waits for any more", async () => {
+    const { engine, asked } = await standIn({ patienceMs: 1_500 });
+    const unwanted = new AbortController();
+    const stuck = expect(
+      engine.generate("busy 60000", { ...VOICE, signal: unwanted.signal }),
+    ).rejects.toThrow(/abort/);
+    await vi.waitFor(() => expect(asked()).toContain("say busy 60000"), { timeout: 10_000 });
+    unwanted.abort();
+    expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
+    await stuck;
+    expect(asked()).toEqual(["load", "say busy 60000", "load", "say next"]);
+  }, testLimit(30_000));
+
+  it("does not lose the clauses behind one that ends the process every time", async () => {
+    const { engine, asked } = await standIn();
+    const bad = expect(engine.generate("die 9", VOICE)).rejects.toThrow(/ended by itself/);
+    const behind = ["a", "bb"].map((text) => engine.generate(text, VOICE));
+    expect((await Promise.all(behind)).map((sound) => sound.audio.length)).toEqual([1, 2]);
+    await bad;
+    expect(asked()).toEqual(["load", "say die 9", "load", "say die 9", "load", "say a", "say bb"]);
+  }, testLimit(30_000));
+
   it("stops trying for a minute after four deaths in a row, then tries again", async () => {
     let clock = 1_000_000;
     const { engine, asked } = await standIn({ now: () => clock });
@@ -287,7 +393,7 @@ describe("her voice in a process of its own", () => {
   it("ends with the program that started it, however that ends, and holds no program open", async () => {
     const cacheDir = await modelFolder();
     const program = (ending: string): string => `
-      import { KokoroProcess } from ${JSON.stringify(join(import.meta.dirname, "../src/core/voice/kokoroProcess.ts"))};
+      import { KokoroProcess } from ${JSON.stringify(new URL("../src/core/voice/kokoroProcess.ts", import.meta.url).href)};
       const engine = new KokoroProcess(
         { cacheDir: ${JSON.stringify(cacheDir)}, quantization: "q8" },
         { hostPath: ${JSON.stringify(STAND_IN)} },
@@ -347,6 +453,8 @@ describe("who shares the voice process", () => {
     expect(warn).toHaveBeenCalledWith(
       expect.stringMatching(/could not be started .*Her voice runs inside the app instead/),
     );
+    const unwanted = AbortSignal.abort();
+    await expect(engine.generate("No.", { ...VOICE, signal: unwanted })).rejects.toThrow(/abort/);
     // The model here is not taken from under a clause: that is finished first.
     let made = false;
     const last = engine.generate("Goodbye.", VOICE).then((sound) => {

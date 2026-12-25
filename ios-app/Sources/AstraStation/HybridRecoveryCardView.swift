@@ -38,11 +38,26 @@ struct HybridRecoveryCardView: View {
                 part("What went wrong", proposal.failureReason)
             }
             part("What she wants to do instead", proposal.proposedStepTitle)
-            if !proposal.proposedCommandPreview.isEmpty {
+            if let facts = proposal.facts {
+                part("What it touches", facts.touches.text)
+                part("Can it be undone?", facts.undo.text, ink(facts.undo.tone))
+                part("Is anything sent?", facts.sent.text, ink(facts.sent.tone))
+            } else {
+                note(QuestionFacts.missing, Color.astraSoft)
+            }
+            if !command.isEmpty {
                 Text(proposal.mayBeCutShort ? "The beginning of what will run" : "Exactly what will run")
                     .font(AstraType.metaStrong)
                     .foregroundStyle(Color.astraSoft)
-                AstraCommandText(command: proposal.proposedCommandPreview)
+                AstraCommandText(command: command)
+            }
+            if let facts = proposal.facts {
+                ForEach(Array(facts.warnings.enumerated()), id: \.offset) { _, warning in
+                    note(warning, Color.astraAsk)
+                }
+                if !facts.reasons.isEmpty {
+                    part("Why you are asked", facts.reasons.joined(separator: "\n"))
+                }
             }
             answer
             if let statusNote, !statusNote.isEmpty {
@@ -55,14 +70,35 @@ struct HybridRecoveryCardView: View {
         }
     }
 
-    private func part(_ name: String, _ text: String) -> some View {
+    /// As the PC writes it out, with a number for every character that does not show.
+    private var command: String {
+        guard let exact = proposal.facts?.exact.text, !exact.isEmpty else { return proposal.proposedCommandPreview }
+        return exact
+    }
+
+    private func ink(_ tone: QuestionFacts.Tone) -> Color {
+        switch tone {
+        case .plain, .ok: return Color.astraText
+        case .care: return Color.astraAsk
+        case .final: return Color.astraDanger
+        }
+    }
+
+    private func note(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(AstraType.small)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func part(_ name: String, _ text: String, _ color: Color = .astraText) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name)
                 .font(AstraType.metaStrong)
                 .foregroundStyle(Color.astraSoft)
             Text(text)
                 .font(AstraType.body)
-                .foregroundStyle(Color.astraText)
+                .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
@@ -71,7 +107,11 @@ struct HybridRecoveryCardView: View {
     @ViewBuilder
     private var answer: some View {
         if proposal.effectivePcOnly {
-            atThePC("Approve on PC only: this touches something a phone may not decide.")
+            if let reason = proposal.facts?.pcOnlyReason, !reason.isEmpty {
+                atThePC(reason)
+            } else {
+                atThePC("Approve on PC only: this touches something a phone may not decide.")
+            }
         } else if !proposal.isWithinAttemptCap {
             atThePC("She tried twice and stopped.")
         } else if proposal.mayBeCutShort {
@@ -93,7 +133,7 @@ struct HybridRecoveryCardView: View {
             .buttonStyle(.astraQuiet)
             .disabled(isBusy || !isAwake)
         Button(isBusy ? "One moment" : "Allow once") { onDecide(true) }
-            .buttonStyle(.astraMain)
+            .buttonStyle(proposal.facts?.undo.tone == .final ? .astraLoss : .astraMain)
             .disabled(isBusy || !isAwake)
     }
 

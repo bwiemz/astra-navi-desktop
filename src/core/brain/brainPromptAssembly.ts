@@ -5,7 +5,7 @@ import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
 import { estimateTextTokens } from "../contextFit.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
-import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../contextFolding.ts";
+import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../kvPrefix.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { Machine } from "../fleet.ts";
@@ -339,6 +339,8 @@ export async function makeRoomInHistoryHelper(ctx: {
   waitForPendingSave?: () => Promise<void>;
   getHistoryMutationVersion?: () => number;
   saveHistory: () => Promise<void>;
+  /** The tools his next message will be offered. */
+  toolsOfNext?: () => Promise<ChatSessionModelFunctions>;
 }): Promise<void> {
   const { engine } = ctx.deps;
   const activeLocality =
@@ -375,6 +377,7 @@ export async function makeRoomInHistoryHelper(ctx: {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens,
+          requestTokens: meter.most,
           notesMark: [
             NOTES_MARK,
             INTERRUPTION_MARK,
@@ -395,7 +398,7 @@ export async function makeRoomInHistoryHelper(ctx: {
         },
         stop.signal,
       );
-      if (result.did === "nothing") return;
+      if (result.did === "nothing") break;
       // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
       if (stop.signal.aborted || !ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
       // If a concurrent recovery merge or erasure changed history while compact() ran,
@@ -460,10 +463,11 @@ export async function makeRoomInHistoryHelper(ctx: {
           `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
         );
       }
-      // It is written anew from the start, so it has to be read again: now, not when he writes.
-      await engine.readAhead?.(stop.signal);
-      return;
+      break;
     }
+    // Made smaller just now, cut to fit when his next message comes, or sent with other tools then,
+    // the conversation has to be read again from there: now, not when he writes.
+    await engine.readAhead?.(stop.signal, ctx.toolsOfNext);
   } catch (error) {
     console.warn("[brain] could not make room in the conversation:", error);
   } finally {

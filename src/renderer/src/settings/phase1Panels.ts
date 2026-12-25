@@ -14,16 +14,17 @@ import type {
   MicHotplugState,
   PipeWireAecStatusView,
 } from "../../../shared/nativeVoiceIpc.ts";
+import { ipcErrorText } from "./errorWords.ts";
 import { mountVoiceStudioPanel } from "./voiceStudioPanel.ts";
 
 /**
- * Phase 1 + Phase 4 Control Center mount panels (`textContent`-only, zero HTML sinks):
- * - `#daily-rituals-root`: opt-in Daily Rituals toggles + encrypted Shared Scrapbook timeline (`S-4`)
- * - `#memory-forget-quick-root`: 1-click "Forget last hour" / "Forget today" episodic purge (`S-2b`)
- * - `#anpack-importer-root`: hardened MIT data-only `.anpack` community pack importer (`T-6a`)
- * - `#doctor-status-root`: read-only `astra doctor` diagnostic report viewer (`R-4b`)
- * - `#sec-voice`: user-facing Live-Room Voice Calibration, Mic selector, & Expressive GPU Voice controls (`VO-3A`)
- * - `#audio-calibration-root` (`#sec-developer`): raw ERLE / X-Ray / hot-plug / GPU TTS diagnostics
+ * Panels that build themselves into a mount anchor, with `textContent` only:
+ * - `#daily-rituals-root`: small rituals and her scrapbook
+ * - `#memory-forget-quick-root`: forget the last hour, or today
+ * - `#anpack-importer-root`: add a checked, data-only `.anpack` pack
+ * - `#doctor-status-root`: the read-only report of `astra doctor`
+ * - `#voice-live-root`, `#voice-technical-root`: microphone; echo cancelling and graphics card voice
+ * - `#audio-calibration-root`: the raw audio numbers for developers
  */
 
 function makeEl<K extends keyof HTMLElementTagNameMap>(
@@ -37,17 +38,16 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function mountDailyRitualsPanel(bridge: SettingsBridge): void {
+export function mountDailyRitualsPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("daily-rituals-root");
   if (!root || !bridge.getDailyRituals) return;
   root.replaceChildren();
 
   const card = makeEl("div", "cc-phase1-card");
-  const title = makeEl("h3", "cc-phase1-title", "Daily Rituals & Shared Scrapbook");
   const meta = makeEl(
     "p",
     "cc-phase1-note",
-    "Opt-in spoken rituals and local-only encrypted milestones. All toggles default OFF.",
+    "Things she says by herself, each at most once a day. All of them are off until you turn them on.",
   );
   const togglesWrap = makeEl("div", "cc-phase1-toggles");
 
@@ -80,23 +80,23 @@ function mountDailyRitualsPanel(bridge: SettingsBridge): void {
     return { label, input };
   };
 
-  const morning = makeToggle("ritual-morning-hello", "Morning hello (once/day)", "morningHelloEnabled");
-  const eod = makeToggle("ritual-eod-wrapup", "End-of-day wrap-up (once/day)", "eodWrapUpEnabled");
+  const morning = makeToggle("ritual-morning-hello", "Say hello in the morning", "morningHelloEnabled");
+  const eod = makeToggle("ritual-eod-wrapup", "Look back on the day in the evening", "eodWrapUpEnabled");
   const milestones = makeToggle(
     "ritual-milestones",
-    "Round-number milestone callbacks",
+    "Remember round days, like day 100",
     "milestoneCallbacksEnabled",
   );
   const gameBanter = makeToggle(
     "ritual-game-lull",
-    "Headset-only game-lull banter (never mid-fight)",
+    "Chat in quiet moments of a game, only over a headset",
     "gameLullBanterEnabled",
   );
   togglesWrap.append(morning.label, eod.label, milestones.label, gameBanter.label);
 
   const summary = makeEl("p", "cc-phase1-status");
   const scrapbookList = makeEl("ul", "cc-phase1-list");
-  const clearBtn = makeEl("button", "quiet", "Clear Scrapbook");
+  const clearBtn = makeEl("button", "quiet", "Empty her scrapbook");
   clearBtn.type = "button";
   clearBtn.id = "ritual-scrapbook-clear";
   clearBtn.addEventListener("click", () => {
@@ -116,10 +116,18 @@ function mountDailyRitualsPanel(bridge: SettingsBridge): void {
     eod.input.checked = view.config.eodWrapUpEnabled;
     milestones.input.checked = view.config.milestoneCallbacksEnabled;
     gameBanter.input.checked = view.config.gameLullBanterEnabled;
-    summary.textContent = `Day ${view.daysTogether} together · ${view.openLoopsCount} active open loop(s) · ${view.scrapbook.length} scrapbook entry(ies)`;
+    summary.textContent = [
+      `Day ${view.daysTogether} together`,
+      view.openLoopsCount === 1
+        ? "1 thing you left open"
+        : `${view.openLoopsCount} things you left open`,
+      view.scrapbook.length === 1
+        ? "1 moment in her scrapbook"
+        : `${view.scrapbook.length} moments in her scrapbook`,
+    ].join(", ");
     scrapbookList.replaceChildren();
     if (view.scrapbook.length === 0) {
-      scrapbookList.append(makeEl("li", "cc-phase1-empty", "No scrapbook entries yet."));
+      scrapbookList.append(makeEl("li", "cc-phase1-empty", "Her scrapbook is still empty."));
     } else {
       for (const entry of view.scrapbook.slice(0, 12)) {
         const li = makeEl("li", "cc-phase1-item");
@@ -145,26 +153,31 @@ function mountDailyRitualsPanel(bridge: SettingsBridge): void {
     clearBtn.hidden = view.scrapbook.length === 0;
   };
 
-  card.append(title, meta, togglesWrap, summary, scrapbookList, clearBtn);
+  card.append(meta, togglesWrap, summary, scrapbookList, clearBtn);
   root.append(card);
 
   void bridge
     .getDailyRituals()
     .then(render)
     .catch(() => {
-      summary.textContent = "Daily rituals status unavailable right now.";
+      summary.textContent = "This could not be read just now.";
     });
 }
 
-function mountQuickForgetPanel(bridge: SettingsBridge): void {
+const forgotten = (count: number): string =>
+  count === 0
+    ? "There was nothing to forget."
+    : `Forgotten: ${count} ${count === 1 ? "moment" : "moments"}.`;
+
+export function mountQuickForgetPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("memory-forget-quick-root");
   if (!root || (!bridge.forgetEpisodicLastHour && !bridge.forgetEpisodicToday)) return;
   root.replaceChildren();
 
-  const card = makeEl("div", "cc-phase1-card");
-  const title = makeEl("h3", "cc-phase1-title", "Quick Episodic Forget");
-  const row = makeEl("div", "cc-phase1-actions");
-  const status = makeEl("p", "cc-phase1-status");
+  const row = makeEl("div", "row setting");
+  const title = makeEl("span", "what", "Forget what just happened");
+  const buttons = makeEl("div", "backup-actions");
+  const status = makeEl("span", "why");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
 
@@ -177,10 +190,10 @@ function mountQuickForgetPanel(bridge: SettingsBridge): void {
     void bridge
       .forgetEpisodicLastHour(true)
       .then((res) => {
-        status.textContent = `Removed ${res.deleted} episode(s) from the last hour.`;
+        status.textContent = forgotten(res.deleted);
       })
       .catch(() => {
-        status.textContent = "Could not forget the last hour.";
+        status.textContent = "That did not work. Nothing was forgotten.";
       })
       .finally(() => {
         btnHour.disabled = false;
@@ -196,34 +209,34 @@ function mountQuickForgetPanel(bridge: SettingsBridge): void {
     void bridge
       .forgetEpisodicToday(true)
       .then((res) => {
-        status.textContent = `Removed ${res.deleted} episode(s) from today.`;
+        status.textContent = forgotten(res.deleted);
       })
       .catch(() => {
-        status.textContent = "Could not forget today's episodes.";
+        status.textContent = "That did not work. Nothing was forgotten.";
       })
       .finally(() => {
         btnToday.disabled = false;
       });
   });
 
-  row.append(btnHour, btnToday);
-  card.append(title, row, status);
-  root.append(card);
+  buttons.append(btnHour, btnToday);
+  row.append(title, buttons, status);
+  root.append(row);
 }
 
-function mountAnpackImporterPanel(bridge: SettingsBridge): void {
+export function mountAnpackImporterPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("anpack-importer-root");
   if (!root || !bridge.installCommunityAnpack) return;
   root.replaceChildren();
 
   const card = makeEl("div", "cc-phase1-card");
-  const title = makeEl("h3", "cc-phase1-title", "Community .anpack Importer");
+  const title = makeEl("h3", "cc-phase1-title", "Packs others made");
   const note = makeEl(
     "p",
     "cc-phase1-note",
-    "Audits MIT data-only avatar/voice/theme packs before installing. Persona packs are always quarantined and never auto-applied.",
+    "Looks, voices and themes in one folder (.anpack). Each is checked before it is added, and none of them can run anything. A personality in a pack is set aside and never used by itself.",
   );
-  const btn = makeEl("button", "quiet", "Import .anpack folder…");
+  const btn = makeEl("button", "quiet", "Choose a folder…");
   btn.type = "button";
   btn.id = "anpack-import-btn";
   const status = makeEl("p", "cc-phase1-status");
@@ -234,7 +247,7 @@ function mountAnpackImporterPanel(bridge: SettingsBridge): void {
   const renderResult = (res: CommunityAnpackInstallView): void => {
     violationsList.replaceChildren();
     if (res.canceled) {
-      status.textContent = "Import canceled.";
+      status.textContent = "Nothing was added.";
       return;
     }
     if (!res.ok) {
@@ -258,12 +271,12 @@ function mountAnpackImporterPanel(bridge: SettingsBridge): void {
   btn.addEventListener("click", () => {
     if (!bridge.installCommunityAnpack) return;
     btn.disabled = true;
-    status.textContent = "Auditing .anpack folder…";
+    status.textContent = "Checking the pack.";
     void bridge
       .installCommunityAnpack({ sourceKind: "community" })
       .then(renderResult)
       .catch(() => {
-        status.textContent = "Could not import .anpack folder.";
+        status.textContent = "The pack could not be added.";
       })
       .finally(() => {
         btn.disabled = false;
@@ -274,7 +287,7 @@ function mountAnpackImporterPanel(bridge: SettingsBridge): void {
   root.append(card);
 }
 
-function mountDoctorStatusPanel(bridge: SettingsBridge): void {
+export function mountDoctorStatusPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("doctor-status-root");
   if (!root || !bridge.getDoctorStatus) return;
   root.replaceChildren();
@@ -418,32 +431,34 @@ export interface Phase1ControlCenterHandle {
 }
 
 /**
- * Mounts user-facing Live-Room Voice Calibration & Expressive GPU Voice controls into `#sec-voice`
- * (Companion tab), keeping raw ERLE / X-Ray telemetry inside `#audio-calibration-root` (`#sec-developer`).
+ * Her ears and a voice of the graphics card. Choosing the microphone belongs to everyone and
+ * goes into `#voice-live-root`; echo cancelling, the graphics card voice and the voice studio go
+ * into `#voice-technical-root`, or below the microphone where a page has no such place.
  */
-function mountVoiceSectionPanel(
+export function mountVoiceSectionPanel(
   bridge: SettingsBridge,
   options?: Phase1ControlCenterOptions,
 ): { syncView(view: SettingsView): void } {
-  const secVoice = document.getElementById("sec-voice");
-  if (!secVoice) return { syncView: () => undefined };
-  for (const existing of [...secVoice.querySelectorAll("[data-p4-voice-panel]")]) {
-    existing.remove();
-  }
+  const host = document.getElementById("voice-live-root") ?? document.getElementById("sec-voice");
+  if (!host) return { syncView: () => undefined };
+  const technicalHost = document.getElementById("voice-technical-root") ?? host;
+  for (const existing of document.querySelectorAll("[data-p4-voice-panel]")) existing.remove();
 
   const wrapper = makeEl("div", "cc-phase1-card");
   wrapper.setAttribute("data-p4-voice-panel", "true");
+  const technical = makeEl("div", "cc-phase1-card");
+  technical.setAttribute("data-p4-voice-panel", "true");
 
   // --- Sub-panel A: User-Facing Live-Room Voice Calibration & Mic Selection ---
-  const calTitle = makeEl("h3", "cc-phase1-title", "Live-Room Voice & Mic Calibration");
   const calNote = makeEl(
     "p",
     "cc-phase1-note",
-    "Select your microphone, check automatic call-hushing during Discord/Zoom calls, and run a quick live-room voice check. Detailed ERLE & X-Ray audio diagnostics stay in Developer settings.",
+    "The microphone she hears you with. She stays quiet by herself while you are in a call.",
   );
+  const echoTitle = makeEl("h3", "cc-phase1-title", "Echo cancelling");
 
   const micRow = makeEl("div", "cc-phase1-actions");
-  const micLabel = makeEl("label", undefined, "Microphone input: ");
+  const micLabel = makeEl("label", undefined, "Microphone ");
   const micSelect = makeEl("select");
   micSelect.id = "voice-live-mic-select";
   const defaultOpt = makeEl("option", undefined, "System default");
@@ -451,7 +466,7 @@ function mountVoiceSectionPanel(
   micSelect.append(defaultOpt);
   micLabel.append(micSelect);
 
-  const calibrateBtn = makeEl("button", "quiet", "Check Live-Room Readiness");
+  const calibrateBtn = makeEl("button", "quiet", "Check it");
   calibrateBtn.type = "button";
   calibrateBtn.id = "voice-room-calibration-btn";
 
@@ -462,13 +477,11 @@ function mountVoiceSectionPanel(
   const pipewireAecBtn = makeEl("button", "quiet", "Toggle PipeWire WebRTC AEC");
   pipewireAecBtn.type = "button";
   pipewireAecBtn.id = "voice-pipewire-aec-toggle-btn";
-  micRow.append(micLabel, calibrateBtn, aec3CalibrateBtn, pipewireAecBtn);
+  micRow.append(micLabel, calibrateBtn);
+  const echoRow = makeEl("div", "cc-phase1-actions");
+  echoRow.append(aec3CalibrateBtn, pipewireAecBtn);
 
-  const roomStatus = makeEl(
-    "p",
-    "cc-phase1-status",
-    "Voice pipeline: Kyutai Pocket TTS 100M (EN CPU default) / Kokoro-82M fallback + Smart Turn v3 endpointing.",
-  );
+  const roomStatus = makeEl("p", "cc-phase1-status");
   roomStatus.setAttribute("role", "status");
   roomStatus.setAttribute("aria-live", "polite");
   const aecCalibrationLine = makeEl(
@@ -479,7 +492,7 @@ function mountVoiceSectionPanel(
   aecCalibrationLine.id = "voice-aec3-calibration-status";
   aecCalibrationLine.setAttribute("role", "status");
   aecCalibrationLine.setAttribute("aria-live", "polite");
-  const callSummary = makeEl("p", "cc-phase1-status", "Call-hushing: standby");
+  const callSummary = makeEl("p", "cc-phase1-status");
 
   // --- Sub-panel B: User-Facing Optional Expressive GPU Voice Controls ---
   const gpuTitle = makeEl("h3", "cc-phase1-title", "Expressive GPU Voice (Optional)");
@@ -634,23 +647,23 @@ function mountVoiceSectionPanel(
   const renderMicSummary = (state: MicHotplugState | null): void => {
     populateMicSelect(micSelect, state);
     if (!state) {
-      roomStatus.textContent =
-        "Live-room voice ready: single-AudioContext WebRTC echo cancellation + Smart Turn v3 endpointing.";
+      roomStatus.textContent = "Her ears are not open yet. They open when you talk to her.";
       return;
     }
-    const label = state.activeLabel ?? "System default";
-    const fallbackNote = state.usingFallbackDefault ? " (using fallback default)" : "";
-    roomStatus.textContent = `Live-room mic (${state.status}): ${label}${fallbackNote} · WebRTC AEC & Smart Turn v3 active.`;
+    const label = state.activeLabel ?? "the one your system uses";
+    roomStatus.textContent = state.usingFallbackDefault
+      ? `The microphone you chose is not connected. She hears you with ${label} meanwhile.`
+      : `She hears you with ${label}.`;
   };
 
   const renderCallSummary = (state: CallHushingState | null): void => {
     if (!state) {
-      callSummary.textContent = "Call-hushing: standby (auto-hushes during voice/video calls).";
+      callSummary.textContent = "";
       return;
     }
     callSummary.textContent = state.active
-      ? `Call-hushing ACTIVE (${state.appName ?? state.source}): proactive speech paused.`
-      : "Call-hushing: clear (ready for hands-free conversation).";
+      ? `You are in a call${state.appName ? ` (${state.appName})` : ""}, so she says nothing by herself.`
+      : "You are not in a call.";
   };
 
   const describeBackendStatus = (status: ExpressiveGpuTtsStatus | null): string => {
@@ -709,15 +722,15 @@ function mountVoiceSectionPanel(
       .then((res) => {
         if (res && typeof res === "object" && "ok" in res && res.ok === false) {
           micSelect.value = prevValue;
-          roomStatus.textContent = "Could not select microphone.";
+          roomStatus.textContent = "She cannot use this microphone. The one before stays.";
           return;
         }
         lastMicValue = nextValue;
-        roomStatus.textContent = `Selected microphone: ${selectedOpt?.textContent ?? nextValue}.`;
+        roomStatus.textContent = `She hears you with ${selectedOpt?.textContent ?? nextValue} now.`;
       })
       .catch((err: unknown) => {
         micSelect.value = prevValue;
-        roomStatus.textContent = `Could not select microphone: ${err instanceof Error ? err.message : String(err)}`;
+        roomStatus.textContent = ipcErrorText(err, "She cannot use this microphone. The one before stays.");
       })
       .finally(() => {
         micSelect.disabled = false;
@@ -775,7 +788,7 @@ function mountVoiceSectionPanel(
   };
 
   calibrateBtn.addEventListener("click", () => {
-    roomStatus.textContent = "Checking live-room microphone & echo-cancellation readiness…";
+    roomStatus.textContent = "One moment.";
     refreshAll(false);
   });
 
@@ -879,13 +892,11 @@ function mountVoiceSectionPanel(
 
   updateFieldVisibility();
 
-  wrapper.append(
-    calTitle,
-    calNote,
-    micRow,
-    roomStatus,
+  wrapper.append(calNote, micRow, roomStatus, callSummary);
+  technical.append(
+    echoTitle,
+    echoRow,
     aecCalibrationLine,
-    callSummary,
     gpuTitle,
     gpuNote,
     modeRow,
@@ -893,8 +904,9 @@ function mountVoiceSectionPanel(
     gpuActions,
     gpuStatusLine,
   );
-  mountVoiceStudioPanel(wrapper, bridge);
-  secVoice.append(wrapper);
+  mountVoiceStudioPanel(technical, bridge);
+  host.append(wrapper);
+  technicalHost.append(technical);
 
   if (bridge.getMicHotplugState || bridge.getCallHushingState || bridge.getExpressiveTtsStatus) {
     refreshAll(true);
@@ -907,7 +919,7 @@ function mountVoiceSectionPanel(
   };
 }
 
-function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
+export function mountAudioCalibrationPanel(bridge: SettingsBridge): void {
   const root = document.getElementById("audio-calibration-root");
   if (
     !root ||

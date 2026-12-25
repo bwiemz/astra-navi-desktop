@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import {
   isAllowlistedSample2dRigAsset,
   normalizeSample2dRigManifest,
@@ -11,8 +13,6 @@ import {
 } from "../../shared/sample2dRig.ts";
 import { readFileNoFollow } from "../encryptedStore.ts";
 import { stationPage } from "../stationPage.ts";
-import { STATION_SCRIPT } from "../stationPageScript.ts";
-import { STATION_STYLE } from "../stationPageStyle.ts";
 import { AUDIO_WORKLET_SCRIPT } from "../stationVoiceStream.ts";
 import { PLAIN_HEADERS, Refusal, type Tally } from "./httpShared.ts";
 import { TOO_MANY_TRIES } from "./types.ts";
@@ -26,14 +26,12 @@ const STATION_APP_ROOT =
     ? resolve(import.meta.dirname, "..", "..", "..")
     : resolve(import.meta.dirname, "..", "..");
 
-export const STATION_SW_CACHE_NAME = "astra-station-shell-v5";
+export const STATION_SW_CACHE_NAME = "astra-station-shell-v6";
 export const STATION_SW_CACHE_PREFIX = "astra-station-shell-";
 export const STATION_SVG_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 export const STATION_SW_SHELL_ASSETS: readonly string[] = [
   "/",
-  "/station-app.js",
-  "/station-app.css",
   "/audio-worklet.js",
   "/manifest.webmanifest",
   "/apple-touch-icon.png",
@@ -153,6 +151,8 @@ export function buildStationServiceWorkerScript(): string {
     "    // HARD SECURITY BYPASS: strictly bypass Cache API for any non-GET, cross-origin,",
     "    // credential-bearing (Authorization / X-Session / Cookie), or API/dynamic route.",
     '    if (!req || req.method !== "GET") return;',
+    "    // Asked for with no-store it is to find out whether the PC answers: the store does not.",
+    '    if (req.cache === "no-store") return;',
     "    var url = new URL(req.url);",
     "    if (url.origin !== self.location.origin) return;",
     "    if (hasSensitiveHeader(req.headers)) return;",
@@ -208,11 +208,31 @@ export function buildStationServiceWorkerScript(): string {
   ].join("\n");
 }
 
-export function sendPage(response: ServerResponse): void {
+const gzipped = promisify(gzip);
+
+function takesGzip(request: IncomingMessage): boolean {
+  const named = String(request.headers["accept-encoding"] ?? "")
+    .split(",")
+    .map((each) => each.toLowerCase().split(";").map((part) => part.trim()));
+  const found = named.find(([name]) => name === "gzip");
+  return found !== undefined && !/^q=0(\.0*)?$/.test(found[1] ?? "");
+}
+
+/**
+ * Her page, whole: script and style are inside it. It is packed for the way, which an answer
+ * with something of the user's must never be: this text is the same for everyone but for the
+ * nonce, and takes nothing from the request.
+ */
+export async function sendPage(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const nonce = randomBytes(18).toString("base64");
+  const page = Buffer.from(stationPage(nonce), "utf8");
+  const packed = takesGzip(request) ? await gzipped(page) : null;
   response.writeHead(200, {
     ...PLAIN_HEADERS,
     "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": (packed ?? page).byteLength,
+    Vary: "Accept-Encoding",
+    ...(packed ? { "Content-Encoding": "gzip" } : {}),
     "Content-Security-Policy": [
       "default-src 'none'",
       `script-src 'nonce-${nonce}' 'self'`,
@@ -231,9 +251,9 @@ export function sendPage(response: ServerResponse): void {
     "X-Frame-Options": "DENY",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
-    Link: '</manifest.webmanifest>; rel="manifest", </apple-touch-icon.png>; rel="apple-touch-icon", </station-app.css>; rel="stylesheet", </station-app.js>; rel="preload"; as="script"',
+    Link: '</manifest.webmanifest>; rel="manifest", </apple-touch-icon.png>; rel="apple-touch-icon"',
   });
-  response.end(stationPage(nonce));
+  response.end(packed ?? page);
 }
 
 export function sendManifest(response: ServerResponse): void {
@@ -280,30 +300,6 @@ export async function sendTouchIcon(response: ServerResponse): Promise<void> {
     "Content-Length": iconBytes.byteLength,
   });
   response.end(iconBytes);
-}
-
-export function sendStationScript(response: ServerResponse): void {
-  response.writeHead(200, {
-    ...PLAIN_HEADERS,
-    "Cache-Control": "no-cache",
-    "Content-Type": "application/javascript; charset=utf-8",
-    "X-Content-Type-Options": "nosniff",
-    "Cross-Origin-Resource-Policy": "same-origin",
-    "Content-Length": Buffer.byteLength(STATION_SCRIPT),
-  });
-  response.end(STATION_SCRIPT);
-}
-
-export function sendStationStyle(response: ServerResponse): void {
-  response.writeHead(200, {
-    ...PLAIN_HEADERS,
-    "Cache-Control": "no-cache",
-    "Content-Type": "text/css; charset=utf-8",
-    "X-Content-Type-Options": "nosniff",
-    "Cross-Origin-Resource-Policy": "same-origin",
-    "Content-Length": Buffer.byteLength(STATION_STYLE),
-  });
-  response.end(STATION_STYLE);
 }
 
 async function readSample2dRigAssetBytes(relPath: Sample2dRigAssetPath): Promise<Buffer | null> {

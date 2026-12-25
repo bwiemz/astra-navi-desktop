@@ -1,5 +1,5 @@
 import type { WorkspaceIsolationLevel } from "../../shared/windowsAgentPlatform.ts";
-import type { GitExecRunner } from "../missionWorktree.ts";
+import type { GitExecRunner, NoteStore } from "../missionWorktree.ts";
 import type {
   SelectableWorkspaceBackend,
   WorkspaceBackend,
@@ -140,6 +140,8 @@ export interface IsolatedWorkspaceManagerOptions {
   ) => Promise<{ stdout: string; stderr: string }>;
   /** Optional custom git runner for isolated mission worktrees (`SA-7a`). */
   gitExec?: GitExecRunner;
+  /** Where a worker can't write, for what decides what is run on its files; null while locked. */
+  worktreeNotes?: () => NoteStore | null;
   /** Optional HMAC secret for `pcOnly` worktree merge approval tokens (`SA-7a`). */
   worktreeApprovalSecret?: Buffer;
   /** Platform override for cross-platform path validation tests. */

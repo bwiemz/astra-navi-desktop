@@ -245,6 +245,8 @@ export function createDaemonRuntimeHandlers(
     getEpisodicGraph: () => daemon.getEpisodicGraph(),
     getCompanionState: () => daemon.getCompanionState(),
     getLearner: () => daemon.getLearner(),
+    wordPlaces: daemon.wordPlaces,
+    getIpcServer: () => daemon.getIpcServer(),
     getBrain: () => daemon.getBrain(),
     getArchive: () => daemon.getArchive(),
     getEngine: () => daemon.getEngine(),
@@ -330,6 +332,7 @@ export function createDaemonRuntimeHandlers(
     isTurnActive: () => daemon.getBrain()?.isTurnActive() !== false,
     isBlocked: () => config.value.handsOff || daemon.isLocked() || ctx.isScreenLocked(),
     isGameRunning: () => isGameOnOrStarting(daemon.getGameWatch()),
+    showNotice: ctx.showNotice,
   });
 
   const watchSupervisor = createWatchSupervisorHandlers({

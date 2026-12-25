@@ -78,7 +78,7 @@ export function createStationCameraTransportImpl(
         purpose: req.purpose,
         capturedAt: new Date().toISOString(),
         summary:
-          "Phone camera borrow could not reach a phone: her Station is not running. Turn on Station in Settings -> Devices and pair your phone.",
+          "Phone camera borrow could not reach a phone: her Station is not running. Turn on Station in Settings, under Phone & devices, and pair your phone.",
         error: "Station is not running.",
       };
     }
@@ -91,7 +91,7 @@ export function createStationCameraTransportImpl(
         purpose: req.purpose,
         capturedAt: new Date().toISOString(),
         summary:
-          "Phone camera borrow could not reach a phone: no phone is paired with her Station yet. Pair your phone in Settings -> Devices.",
+          "Phone camera borrow could not reach a phone: no phone is paired with her Station yet. Pair your phone in Settings, under Phone & devices.",
         error: "No phone paired with Station.",
       };
     }

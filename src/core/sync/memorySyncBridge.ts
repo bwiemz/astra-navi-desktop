@@ -541,6 +541,14 @@ export class MemorySyncBridge {
     );
   }
 
+  /** After what is saved of them was changed (`wordsPassedOn.ts`). */
+  readContinuityReplicasAgain(): void {
+    this.replicatedCompanionStates.clear();
+    this.replicatedOpenLoops.clear();
+    this.replicatedMissionInbox.clear();
+    this.loadPersistedContinuityReplicas();
+  }
+
   private persistContinuityReplicas(): void {
     if (!this.store.isOpen || !this.store.hasTable("sync_meta")) return;
     writeSyncMeta(

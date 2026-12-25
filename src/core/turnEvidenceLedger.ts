@@ -178,6 +178,12 @@ export class TurnEvidenceLedger {
     this.turnReadCount = 0;
   }
 
+  /** Lets go of the entries `goes` says yes to. */
+  drop(goes: (entry: TurnEvidenceEntry) => boolean): void {
+    const kept = this.entries.filter((entry) => !goes(entry));
+    if (kept.length < this.entries.length) this.entries.splice(0, this.entries.length, ...kept);
+  }
+
   /** Lists currently active (non-superseded) verified artifact entries. */
   listActive(): TurnEvidenceEntry[] {
     return this.entries.filter((e) => e.supersededByEntryId === null);

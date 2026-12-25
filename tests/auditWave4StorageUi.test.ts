@@ -411,23 +411,21 @@ describe("Wave C2 Desktop UI fixes", () => {
 
     // 1. Onboarding wizard preserves selected brain across reload/refresh while open.
     const wiz = page.byId("onboarding-wizard");
-    wiz.hidden = false;
+    page.click("open-wizard");
+    await page.settle();
     const brainSelect = page.byId("wiz-brain-select") as unknown as {
       value: string;
       options: ArrayLike<{ value: string }>;
       dispatchEvent(e: unknown): boolean;
     };
-    if (brainSelect.options.length > 1) {
-      brainSelect.value = brainSelect.options[1]?.value ?? "auto";
-      brainSelect.dispatchEvent(new page.window.Event("change", { bubbles: true }));
-      const chosen = brainSelect.value;
-      page.window.dispatchEvent(new page.window.Event("focus"));
-      await new Promise((r) => setTimeout(r, 40));
-      await page.settle();
-      expect(
-        (page.byId("wiz-brain-select") as unknown as { value: string }).value,
-      ).toBe(chosen);
-    }
+    expect(brainSelect.options.length).toBeGreaterThan(1);
+    brainSelect.value = brainSelect.options[1]?.value ?? "auto";
+    brainSelect.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+    const chosen = brainSelect.value;
+    page.window.dispatchEvent(new page.window.Event("focus"));
+    await new Promise((r) => setTimeout(r, 40));
+    await page.settle();
+    expect((page.byId("wiz-brain-select") as unknown as { value: string }).value).toBe(chosen);
     wiz.hidden = true;
 
     // 2. Brave API key removed when cleared and Enter pressed.

@@ -107,20 +107,15 @@ export function createPhoneDuplexVoiceSynthesizer(deps: {
     opts.signal.addEventListener("abort", onAbort, { once: true });
 
     let remainder: Buffer = Buffer.alloc(0);
-    let heardUntil = 0;
     const execPromise = coordinator
       .streamThinkerToTalker({
         turnId,
-        // The blanks stay with the text: a talker that joins the pieces again must not lose them.
-        tokenStream: clean.split(/(?<=[.!?。！？])(?=\s)/),
-        uncut: { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) },
+        // As she wrote it: what of it may be said, and where it is cut, is decided there.
+        tokenStream: [clean],
         language: deps.getLanguage?.() ?? "en",
         suppressDefaultPlaybackCallback: true,
         onPcmChunk: (chunk) => {
           if (opts.signal.aborted) return;
-          heardUntil =
-            Math.max(performance.now(), heardUntil) +
-            (chunk.samples.length / chunk.sampleRate) * 1000;
           const encoded = resampleAndEncodePcm16(chunk.samples, chunk.sampleRate, targetRate);
           if (encoded.length === 0) return;
           const combined = remainder.length > 0 ? Buffer.concat([remainder, encoded]) : encoded;

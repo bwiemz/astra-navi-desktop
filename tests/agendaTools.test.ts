@@ -1595,6 +1595,9 @@ describe("the agenda's settings", () => {
     expect(agendaIpc).toContain("MAX_CALENDARS");
     expect(agendaIpc.match(/calendars: \[\.\.\.calendars/g)).toHaveLength(1);
     expect(main).toContain("registerAgendaIpc({");
+    // Her window offers "What's on my schedule today?" from the moment there is one.
+    expect(main).toContain("onCalendarsChanged: sendPresence,");
+    expect(agendaIpc.match(/deps\.onCalendarsChanged\?\.\(\);/g)).toHaveLength(2);
 
     const page = await source("src/renderer/settings.html");
     for (const id of [
@@ -1607,8 +1610,8 @@ describe("the agenda's settings", () => {
     ]) {
       expect(page, id).toContain(`id="${id}"`);
     }
-    expect(page).toContain("<h2>Her agenda</h2>");
-    const script = await source("src/renderer/src/settings.ts");
+    expect(page).toContain("<h2>Calendars</h2>");
+    const script = await readModuleTree(ROOT, "src/renderer/src/settings.ts");
     expect(script).toContain(".addCalendar({ name: name.value, source: source.value })");
     expect(script).toContain('source.value = "";');
     expect(script).toContain("headsUpMinutes: Number(control.value),");

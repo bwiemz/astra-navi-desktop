@@ -5,6 +5,7 @@ import { SENT, UNDO, type QuestionFacts } from "../src/shared/questionFacts.ts";
 import type { RepairLogView } from "../src/shared/repairEvents.ts";
 import {
   buttonNamed,
+  layOutRows,
   noteScrolls,
   openTestPage,
   rendererModule,
@@ -240,6 +241,8 @@ describe("the Tasks page", () => {
     const empty = page.root.querySelector(".task-pane .detail:not([hidden])");
     expect(empty?.textContent).toContain("No tasks yet");
     expect(empty?.textContent).toContain("Tell her in the chat");
+    // One block with its words, so that it stands centred under them.
+    expect(empty?.querySelector(".empty > button")?.textContent).toBe("New task");
 
     // Work that comes later is shown by itself: he chose nothing yet.
     await draw([task("later")]);
@@ -277,6 +280,64 @@ describe("the Tasks page", () => {
     expect(card?.dataset["read"]).toBe("yes");
   });
 
+  it("leaves what he reads in the technical details while another step goes on", async () => {
+    type Node = MissionDagView["nodes"][number];
+    const told = (at: number): MissionDagView["thread"][number] =>
+      ({ at: `2026-12-01T10:0${at}:00.000Z`, kind: "note", text: `Note ${at}` }) as never;
+    const reading = (patch: (nodes: Node[]) => void, thread = [told(1), told(1), told(2)]): MissionDagView => {
+      const view = task("one", { thread }, ["done", "running", "waiting"]);
+      const nodes = view.nodes.map((node, at) => ({
+        ...node,
+        outputPreview: `What step ${at + 1} printed`,
+        diffPreview: at === 0 ? "+ one album" : null,
+      }));
+      patch(nodes);
+      return { ...view, nodes };
+    };
+    await draw([reading(() => undefined)]);
+    const tech = page.root.querySelector(".tech-body");
+    if (!tech) throw new Error("no technical details");
+    const [first, second, third] = [...tech.querySelectorAll(".tech-step")];
+    const output = first?.querySelectorAll("pre")[1];
+    const inner = first?.querySelector("details") as unknown as { open: boolean } | null;
+    if (!output || !inner || !second) throw new Error("not drawn");
+    output.scrollTop = 250;
+    inner.open = true;
+    const words = (output as unknown as { firstChild: unknown }).firstChild;
+    const picture = tech.querySelector("svg");
+    const story = [...tech.querySelectorAll(".tech-story li")];
+    expect(story).toHaveLength(3);
+    expect(third?.querySelector("details")?.hidden, "no change to show there").toBe(true);
+
+    await draw([
+      reading(
+        (nodes) => {
+          Object.assign(nodes[1] ?? {}, { title: "Copy the albums, 40 of 200", outputPreview: "album 40" });
+        },
+        [told(1), told(2), told(3)],
+      ),
+    ]);
+    expect(second.textContent).toContain("Copy the albums, 40 of 200");
+    expect(second.textContent).toContain("album 40");
+    expect([...tech.querySelectorAll(".tech-step")][0]).toBe(first);
+    expect(output.isConnected).toBe(true);
+    expect(output.scrollTop).toBe(250);
+    expect(inner.open).toBe(true);
+    // Text that was not set again keeps what he selected in it.
+    expect((output as unknown as { firstChild: unknown }).firstChild).toBe(words);
+    expect(tech.querySelector("svg"), "a step has another name in the picture").not.toBe(picture);
+    const later = [...tech.querySelectorAll(".tech-story li")];
+    expect(later.map((node) => node.textContent?.split(": ")[1])).toEqual(["Note 1", "Note 2", "Note 3"]);
+    expect(later[0]).toBe(story[0]);
+    expect(later[1]).toBe(story[2]);
+
+    // Fewer steps, and nothing left to tell.
+    await draw([{ ...reading((nodes) => nodes.splice(1)), thread: [], note: "Going well" }]);
+    expect([...tech.querySelectorAll(".tech-step")]).toEqual([first]);
+    expect(tech.querySelector(".tech-story")).toBeNull();
+    expect(tech.textContent).toContain("Note: Going well");
+  });
+
   it("goes to her question when a task is opened, and never while he reads", async () => {
     const seen = noteScrolls(page);
     await draw([task("one"), asking("two")]);
@@ -297,21 +358,108 @@ describe("the Tasks page", () => {
     expect(seen).toHaveLength(2);
   });
 
-  it("offers one way to go on with a stopped task", async () => {
+  it("offers to go back wherever that does something, and says what it does", async () => {
     const labels = (): (string | null)[] =>
       [...page.root.querySelectorAll(".task-pane .detail:not([hidden]) .detail-foot button")].map(
         (node) => node.textContent,
       );
     const both = { canResume: true, canRollback: true, canPauseOrCancel: true, state: "blocked" } as const;
+    const back = "Back to the start of this step";
     await draw([task("stopped", both, ["done", "failed", "waiting"])]);
+    expect(labels()).toEqual(["Go on", back, "Stop task"]);
+    const title = buttonNamed(page.root, back).getAttribute("title");
+    expect(title).toContain("nothing runs until you press Go on");
+    expect(title).toContain("stays as it is");
+
+    // Paused before the step began, she is at its start already.
+    await draw([task("paused", both, ["done", "waiting"])]);
     expect(labels()).toEqual(["Go on", "Stop task"]);
 
-    // With every step done, doing the last one again is something else than going on.
     await draw([task("over", both, ["done", "done"])]);
-    expect(labels()).toEqual(["Go on", "Do the last step again", "Stop task"]);
+    expect(labels()).toEqual(["Go on", "Go back one step", "Stop task"]);
 
     await draw([task("busy", { canRollback: true }, ["done", "running"])]);
-    expect(labels()).toEqual(["Pause", "Start this step over", "Stop task"]);
+    expect(labels()).toEqual(["Pause", back, "Stop task"]);
+
+    // What he stopped for good is not taken up again from here.
+    await draw([
+      task("gone", { state: "cancelled", canRollback: true, canPauseOrCancel: false }, ["done", "interrupted"]),
+    ]);
+    expect(labels()).toEqual([]);
+  });
+
+  it("keeps his question about stopping a task while the task moves on, and drops it when it is over", async () => {
+    const acted: string[] = [];
+    const act = async (_id: string, action: string): Promise<void> => void acted.push(action);
+    const foot = (): HTMLElementLike | null =>
+      page.root.querySelector(".task-pane .detail:not([hidden]) .detail-foot");
+    await draw([task("one", {}, ["running", "waiting"])], {}, act);
+    buttonNamed(page.root, "Stop task").click();
+    const asked = foot()?.querySelector(".confirm");
+    expect(page.win.document.activeElement?.textContent).toBe("Keep going");
+    await draw([task("one", { canResume: true, state: "blocked" }, ["done", "failed"])], {}, act);
+    expect(foot()?.querySelector(".confirm")).toBe(asked);
+    expect(page.win.document.activeElement?.textContent).toBe("Keep going");
+    (page.win.document.activeElement as unknown as HTMLElementLike).click();
+    expect(foot()?.querySelector(".confirm")).toBeNull();
+    expect(buttonNamed(page.root, "Go on"), "what changed meanwhile").toBeTruthy();
+    expect(acted).toEqual([]);
+
+    buttonNamed(page.root, "Stop task").click();
+    await draw([task("one", { state: "completed", canPauseOrCancel: false }, ["done", "done"])], {}, act);
+    expect(foot()?.querySelector(".confirm")).toBeNull();
+    expect(foot()?.hidden).toBe(true);
+    expect(page.win.document.activeElement, "the keyboard is not lost").not.toBe(page.win.document.body);
+  });
+
+  it("gives him the same buttons while a task moves on, so that a press is not lost", async () => {
+    await draw([task("one", {}, ["running", "waiting", "waiting"])]);
+    const stop = buttonNamed(page.root, "Stop task");
+    stop.focus();
+    await draw([task("one", { canRollback: true }, ["done", "running", "waiting"])]);
+    expect(buttonNamed(page.root, "Stop task")).toBe(stop);
+    expect(page.win.document.activeElement).toBe(stop);
+  });
+
+  it("keeps the line under his pointer where it is when a question comes in above it", async () => {
+    const many = Array.from({ length: 30 }, (_, at) => task(`t${at}`));
+    page.root.className = "wb-main";
+    await draw(many);
+    const list = page.root.querySelector(".task-list");
+    const line = [...page.root.querySelectorAll(".task")][12];
+    if (!list || !line) throw new Error("no list");
+    const rows = layOutRows(page, list, ".task");
+    list.scrollTop = 400;
+    rows.pointAt(line);
+    await draw([asking("new"), ...many]);
+    expect([...page.root.querySelectorAll(".task")][13]).toBe(line);
+    expect(rows.top(line)).toBe(200);
+  });
+
+  it("keeps the words of a new background job while her jobs move on, and when it was not taken", async () => {
+    const job = (state: string) => ({
+      id: "j1", title: "Index the photos", task: "x", priority: 1, state, status: state,
+      createdAt: "2026-12-01T10:00:00.000Z", startedAt: null, finishedAt: null,
+    });
+    let ok = false;
+    const act = async (): Promise<boolean> => ok;
+    await draw([], { agentQueue: [job("queued")] }, act as never);
+    [...page.root.querySelectorAll(".task")].find((node) => node.textContent?.includes("Background jobs"))?.click();
+    const field = page.root.querySelector("input[aria-label='New background job title']");
+    if (!field) throw new Error("no field");
+    field.value = "Sort the invoices";
+    page.root.querySelector(".task")?.focus();
+    await draw([], { agentQueue: [job("running")] }, act as never);
+    expect(page.root.querySelector("[data-pane='jobs']")?.textContent).toContain("1 working");
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe("Sort the invoices");
+    buttonNamed(page.root, "Add job").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(field.value).toBe("Sort the invoices");
+    ok = true;
+    buttonNamed(page.root, "Add job").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(field.value).toBe("");
   });
 
   it("goes to the next thing when the task he looked at is gone", async () => {
@@ -336,6 +484,16 @@ describe("the Tasks page", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("leaves the keyboard at the task once its question is answered", async () => {
+    await draw([asking("a")]);
+    const no = buttonNamed(page.root, "Don't allow");
+    no.focus();
+    await draw([task("a")]);
+    const active = page.win.document.activeElement;
+    expect(active?.className).toBe("detail-body");
+    expect(active?.closest(".detail:not([hidden])")?.textContent).toContain("Task a");
   });
 
   it("draws 2,000 tasks as a short list and leaves unchanged lines alone", async () => {
@@ -421,6 +579,20 @@ describe("the question card", () => {
     expect(answers, "one press, one answer").toEqual([true]);
   });
 
+  it("does not take the end as seen while the side of it is cut off", async () => {
+    const screen = watchTheScreen();
+    const { root, answers, press, wait } = await card();
+    for (const width of [1, 200, 398]) {
+      screen.show(width);
+      expect(root.dataset["read"], `${width} of 400 pixels`).toBe("no");
+    }
+    wait(10_000);
+    press("Allow once");
+    expect(answers).toEqual([]);
+    screen.show(400);
+    expect(root.dataset["read"]).toBe("yes");
+  });
+
   it("takes a no at once, though the command was not read", async () => {
     watchTheScreen();
     const { answers, press, guard, wait } = await card();
@@ -453,6 +625,12 @@ describe("the question card", () => {
     await vi.waitFor(() => expect(root.textContent).toContain("Try again."));
     press("Don't allow");
     expect(answers).toEqual([true, false]);
+  });
+
+  it("says why he is asked, one line each, apart from what she wrote", async () => {
+    const { root } = await card({ herWords: "To make room", reasons: ["It runs git hooks.", "It ran before."] });
+    const reasons = [...root.querySelectorAll(".ask-reason")].map((node) => node.textContent);
+    expect(reasons).toEqual(["It runs git hooks.", "It ran before."]);
   });
 
   it("shows a command and a change whole, each in its own box", async () => {

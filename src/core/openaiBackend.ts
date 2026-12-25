@@ -13,10 +13,9 @@ import {
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
   type ContextFoldStats,
-  type KvPrefixMetrics,
 } from "./contextFolding.ts";
+import { SessionKvPrefixStabilizer, type KvPrefixMetrics } from "./kvPrefix.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
@@ -1019,6 +1018,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             const reserveOut = Math.min(requestedMaxTokens, Math.floor(this.remoteContextTokens * 0.35));
             const targetInput = Math.max(1_024, Math.floor(this.remoteContextTokens * 0.9) - reserveOut);
             if (OpenAiCompatibleSession.trimWireToTokenBudget(attemptMessages, activeTools, targetInput)) {
+              options.repeatedCalls?.ledger?.shortenedTo(attemptMessages);
               if (stepMessages === wire) {
                 this.pruneHistoryToTokenBudget(targetInput);
               }
@@ -1073,7 +1073,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
                   1_024,
                   Math.floor(knownCtx * shrinkRatio) - Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.25)),
                 );
-                OpenAiCompatibleSession.trimWireToTokenBudget(wire, activeTools, targetInput);
+                if (OpenAiCompatibleSession.trimWireToTokenBudget(wire, activeTools, targetInput)) {
+                  options.repeatedCalls?.ledger?.shortenedTo(wire);
+                }
                 if (attemptMessages !== wire) {
                   OpenAiCompatibleSession.trimWireToTokenBudget(attemptMessages, activeTools, targetInput);
                 }
@@ -1146,6 +1148,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             if (folded.folded) {
               wire.splice(0, wire.length, ...folded.messages);
               this.foldTracker.recordExternalFold(folded);
+              options.repeatedCalls?.ledger?.shortenedTo(wire);
             }
             return {
               folded: folded.folded,

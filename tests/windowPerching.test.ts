@@ -1105,7 +1105,7 @@ describe("Window Perching — Settings UI, posture preset & Companion debug tele
     settingsPage = await openSettingsPage();
     expect(settingsPage.input("windowPerching").checked).toBe(false);
     expect(settingsPage.config.value.windowPerching).toBe(false);
-    expect(settingsPage.byId("windowPerching-status").textContent).toContain("Off");
+    expect(settingsPage.byId("windowPerching-status").textContent).toBe("");
 
     // Toggle Window Perching on in Settings -> persisted through real preload & settings:save IPC.
     settingsPage.click("windowPerching");

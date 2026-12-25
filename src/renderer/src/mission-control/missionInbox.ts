@@ -2,13 +2,13 @@ import type { MissionInboxSnapshot, MissionInboxStatus } from "../../../shared/m
 import { button, el, onPress, pagedList } from "../workbench/dom.ts";
 
 export interface MissionInboxPanelHandlers {
-  onWhereWereWe(taskId: string): Promise<void>;
-  onStop(taskId: string): Promise<void>;
-  onUndo(taskId: string): Promise<void>;
+  onWhereWereWe(taskId: string): Promise<unknown>;
+  onStop(taskId: string): Promise<unknown>;
+  onUndo(taskId: string): Promise<unknown>;
   onDecide(
     taskId: string,
     decision: { decisionId: string; allow: boolean; option: string },
-  ): Promise<void>;
+  ): Promise<unknown>;
 }
 
 const STATUS_WORDS: Record<MissionInboxStatus, string> = {
@@ -63,7 +63,7 @@ export function renderMissionInboxPanel(
     parent: HTMLElement,
     label: string,
     cls: string,
-    fn: () => Promise<void>,
+    fn: () => Promise<unknown>,
     disabled = false,
   ): void => {
     const btn = button(label, cls);
@@ -84,22 +84,30 @@ export function renderMissionInboxPanel(
   }
 
   const verifiedWrap = el("div", "step-list");
-  const verified = inbox?.verifiedOutcomes ?? [];
-  if (verified.length === 0) {
-    verifiedWrap.appendChild(el("p", "muted", "When she finishes something she looks whether it really worked. What she found shows here."));
-  } else {
-    verifiedWrap.appendChild(pagedList(container, verified, (outcome) => {
-      const row = el("div", "step-item");
-      const top = el("div", "list-row-top");
-      top.appendChild(el("strong", "", outcome.label));
-      top.appendChild(el("span", "badge done", "Checked"));
-      row.appendChild(top);
-      if (outcome.detail) {
-        row.appendChild(el("div", "muted", outcome.detail));
-      }
-      return row;
-    }, "step-list", 20));
-  }
+  verifiedWrap.appendChild(
+    pagedList(container, inbox?.verifiedOutcomes ?? [], {
+      key: (outcome) => outcome.id,
+      draw: (outcome) => {
+        const row = el("div", "step-item");
+        const top = el("div", "list-row-top");
+        top.appendChild(el("strong", "", outcome.label));
+        top.appendChild(el("span", "badge done", "Checked"));
+        row.appendChild(top);
+        if (outcome.detail) {
+          row.appendChild(el("div", "muted", outcome.detail));
+        }
+        return row;
+      },
+      empty: () =>
+        el(
+          "p",
+          "muted",
+          "When she finishes something she looks whether it really worked. What she found shows here.",
+        ),
+      className: "step-list",
+      size: 20,
+    }),
+  );
 
   const decision = inbox?.nextDecision ?? null;
   if (decision && !decision.resolvedAt) {

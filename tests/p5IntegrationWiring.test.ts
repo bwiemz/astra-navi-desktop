@@ -742,10 +742,10 @@ describe("P5 Seam 4: Multi-compositor Wayland perching wiring in src/main/index.
 // ============================================================================
 
 describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff unification & MLX hold", () => {
-  it("mounts voiceStudioPanel inside #sec-voice with 0 innerHTML and keeps settingsIpc.ts <= 2,800 LOC", async () => {
+  it("mounts voiceStudioPanel beside the other technical voice settings with 0 innerHTML and keeps settingsIpc.ts <= 2,800 LOC", async () => {
     const phase1Src = readFileSync(join(ROOT, "src/renderer/src/settings/phase1Panels.ts"), "utf8");
-    expect(phase1Src).toContain('document.getElementById("sec-voice")');
-    expect(phase1Src).toContain("mountVoiceStudioPanel(wrapper, bridge)");
+    expect(phase1Src).toContain('document.getElementById("voice-technical-root")');
+    expect(phase1Src).toContain("mountVoiceStudioPanel(technical, bridge)");
 
     const voiceStudioSrc = readFileSync(
       join(ROOT, "src/renderer/src/settings/voiceStudioPanel.ts"),

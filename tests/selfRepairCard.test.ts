@@ -1556,7 +1556,7 @@ describe("the card is live on the Workbench page", () => {
       return shown === undefined ? "" : (page?.text(shown) ?? "");
     };
     // With nothing to repair the log is one line of the list, opened by a press.
-    const entry = page.queryAll("#panel-missions .task[data-key='repairs']")[0];
+    const entry = page.queryAll("#panel-missions .task[data-id='repairs']")[0];
     if (!entry) throw new Error("the list has no line for her repair log");
     page.click(entry);
     expect(card()).toContain(EMPTY);

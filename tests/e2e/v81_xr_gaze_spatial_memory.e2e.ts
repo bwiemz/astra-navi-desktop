@@ -10,6 +10,7 @@ import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { findCanaries, textNeedles } from "../helpers/zpDataDir.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
+import { openSettingsPages } from "./helpers/settingsPages.ts";
 
 /**
  * Phase v8.1 Track 2 Dual-Mode E2E Proof (`tests/e2e/v81_xr_gaze_spatial_memory.e2e.ts`).
@@ -497,6 +498,7 @@ describe("Phase v8.1 Track 2 Dual-Mode E2E: Settings Spatial Memory & XR Ambient
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "home");
         // 1. Wait for Settings hydration & Spatial Memory + XR Ambient Gestures panel mount
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.vrmXrContinuity && document.getElementById('spatial-memory-xr-gestures-root') && document.getElementById('spatial-memory-enabled-toggle'))",

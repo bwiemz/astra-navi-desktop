@@ -30,6 +30,7 @@ import {
   tidyRecognisedText,
 } from "./imageOps.ts";
 import type {
+  CloseUp,
   Control,
   Described,
   ReadPictureOptions,
@@ -43,11 +44,16 @@ import type {
   WindowVisualGroundResult,
 } from "./types.ts";
 
+/** Where a picture stands on the desktop, and how many of its pixels make one unit there. */
+interface PicturePlace {
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+}
+
 /** Text boxes in a picture's pixels, moved to where they stood on the desktop. */
-function placeWords(
-  boxes: readonly OcrBox[],
-  picture: { x: number; y: number; scaleX: number; scaleY: number },
-): SeenWord[] {
+function placeWords(boxes: readonly OcrBox[], picture: PicturePlace): SeenWord[] {
   return boxes.map((box) => ({
     text: box.text,
     left: picture.x + box.left / picture.scaleX,
@@ -57,20 +63,63 @@ function placeWords(
   }));
 }
 
-async function wordsOnDesktop(
+async function placeOnDesktop(
   file: string,
-  boxes: readonly OcrBox[],
   desktop: NonNullable<ReadPictureOptions["desktop"]>,
-): Promise<SeenWord[]> {
-  if (boxes.length === 0) return [];
+): Promise<PicturePlace> {
   const sharp = await loadSharp();
   const { width = desktop.width, height = desktop.height } = await sharp(file).metadata();
-  return placeWords(boxes, {
+  return {
     x: desktop.originX ?? 0,
     y: desktop.originY ?? 0,
     scaleX: desktop.width > 0 ? width / desktop.width : 1,
     scaleY: desktop.height > 0 ? height / desktop.height : 1,
-  });
+  };
+}
+
+/** How many times text of ordinary size is enlarged for Tesseract to tell its letters apart. */
+const CLOSE_UP_TIMES = 3;
+
+/** Reads strips of the desktop once more, letter by letter; null when that fails. */
+async function readCloseUps(
+  host: SightVisionHost,
+  picture: string | Buffer,
+  place: PicturePlace,
+  strips: readonly CloseUp[],
+  signal?: AbortSignal,
+): Promise<SeenWord[] | null> {
+  try {
+    const sharp = await loadSharp();
+    const { width = 0, height = 0 } = await sharp(picture).metadata();
+    const read = await Promise.all(
+      strips.map(async (strip) => {
+        const left = Math.max(0, Math.round((strip.x - place.x) * place.scaleX));
+        const top = Math.max(0, Math.round((strip.y - place.y) * place.scaleY));
+        const right = Math.min(width, Math.round((strip.x + strip.width - place.x) * place.scaleX));
+        const bottom = Math.min(
+          height,
+          Math.round((strip.y + strip.height - place.y) * place.scaleY),
+        );
+        if (right - left < 32 || bottom - top < 12) return [];
+        const cut = await sharp(picture)
+          .extract({ left, top, width: right - left, height: bottom - top })
+          .png()
+          .toBuffer();
+        const { boxes } = await host.ocr.recognize(cut, {
+          signal,
+          enlarge: Math.max(1, CLOSE_UP_TIMES / (place.scaleX * (strip.dpiScale ?? 1))),
+        });
+        return placeWords(boxes, {
+          ...place,
+          x: place.x + left / place.scaleX,
+          y: place.y + top / place.scaleY,
+        });
+      }),
+    );
+    return read.flat();
+  } catch {
+    return null;
+  }
 }
 
 export async function sightLookAtScreen(
@@ -81,6 +130,8 @@ host: SightVisionHost,
     windowTitle?: string;
     desktop?: { width: number; height: number; originX?: number; originY?: number };
     maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+    /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+    closeUps?: readonly CloseUp[];
   },
 ): Promise<Seen> {
   await mkdir(host.workDir, { recursive: true, mode: 0o700 });
@@ -142,6 +193,8 @@ host: SightVisionHost,options: {
   excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
   /** Private or excluded windows overlapping this window (in window-local layout units): blacked out before OCR/vision. */
   maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+  /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+  closeUps?: readonly CloseUp[];
   question?: string;
   signal?: AbortSignal;
 }): Promise<SomSeen> {
@@ -226,10 +279,21 @@ host: SightVisionHost,options: {
     host.busy += 1;
     if (host.restTimer) clearTimeout(host.restTimer);
     try {
-      const ocr = await host.ocr.recognize(cropBuf, {
-        signal: options.signal,
-        imageSize: { width: cropW, height: cropH },
-      });
+      const place: PicturePlace = {
+        x: (options.desktop.originX ?? 0) + left / scaleX,
+        y: (options.desktop.originY ?? 0) + top / scaleY,
+        scaleX,
+        scaleY,
+      };
+      const [ocr, closeUpWords] = await Promise.all([
+        host.ocr.recognize(cropBuf, {
+          signal: options.signal,
+          imageSize: { width: cropW, height: cropH },
+        }),
+        options.closeUps?.length
+          ? readCloseUps(host, cropBuf, place, options.closeUps, options.signal)
+          : null,
+      ]);
       const combinedExcludeRects = [
         ...(options.excludeRects ?? []),
         ...(options.maskRects ?? []),
@@ -262,12 +326,8 @@ host: SightVisionHost,options: {
       return {
         description: sanitizeVisualText(visual.description, 1200),
         text: sanitizeVisualText(ocr.text, MAX_TEXT_CHARS),
-        words: placeWords(ocr.boxes, {
-          x: (options.desktop.originX ?? 0) + left / scaleX,
-          y: (options.desktop.originY ?? 0) + top / scaleY,
-          scaleX,
-          scaleY,
-        }),
+        words: placeWords(ocr.boxes, place),
+        ...(closeUpWords ? { closeUpWords } : {}),
         marks,
         ocrMs: ocr.ms,
         engine: ocr.engine,
@@ -524,7 +584,8 @@ host: SightVisionHost,
   host.busy += 1;
   if (host.restTimer) clearTimeout(host.restTimer);
   try {
-    const [visual, ocrResult] = await Promise.all([
+    const place = options?.desktop ? await placeOnDesktop(file, options.desktop) : null;
+    const [visual, ocrResult, closeUpWords] = await Promise.all([
       describeWithFallback(host, file, null, {
         mode: "screen",
         ...(options?.question ? { question: options.question } : {}),
@@ -534,13 +595,15 @@ host: SightVisionHost,
       host.ocr
         .recognize(file, { signal })
         .catch(() => ({ boxes: [], text: "", engine: "tesseract" as const, ms: 0 })),
+      place && options?.closeUps?.length
+        ? readCloseUps(host, file, place, options.closeUps, signal)
+        : null,
     ]);
     return {
       description: sanitizeVisualText(visual.description, 1200),
       text: sanitizeVisualText(tidyRecognisedText(ocrResult.text), MAX_TEXT_CHARS),
-      ...(options?.desktop
-        ? { words: await wordsOnDesktop(file, ocrResult.boxes, options.desktop) }
-        : {}),
+      ...(place ? { words: placeWords(ocrResult.boxes, place) } : {}),
+      ...(closeUpWords ? { closeUpWords } : {}),
       outsideText: true,
       ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
       ...(visual.needsDownload ? { descriptionNeedsDownload: true as const } : {}),

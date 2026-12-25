@@ -43,7 +43,7 @@ async function tempDir(prefix: string): Promise<string> {
 describe("Settings: character and persona", () => {
   it("saves each persona field as it is left, and Reset puts the built-in character back", async () => {
     const settings = await open();
-    expect(settings.text("char-source")).toBe("Built-in Astra Navi");
+    expect(settings.text("char-source")).toBe("The built-in Astra");
 
     settings.fill("char-userAddress", "Captain");
     await settings.settle();
@@ -68,14 +68,14 @@ describe("Settings: character and persona", () => {
       bio: "Runs the ship's logs.",
     });
     expect((await settings.savedConfig())["character"]).toMatchObject({ displayName: "Vega" });
-    expect(settings.text("char-source")).toBe("Vega · Custom");
+    expect(settings.text("char-source")).toBe("Vega · Changed by you");
     expect(settings.textarea("char-traits").value).toBe("dry wit, patient, curious");
 
     settings.click("char-reset");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Character reset");
-    expect(settings.text("char-status")).toBe("Reset to built-in Astra Navi defaults.");
-    expect(settings.text("char-source")).toBe("Built-in Astra Navi");
+    expect(settings.stamp().text).toBe("Reset");
+    expect(settings.text("char-status")).toBe("She is the built-in Astra again.");
+    expect(settings.text("char-source")).toBe("The built-in Astra");
     expect(settings.input("char-displayName").value).toBe("");
     expect(settings.config.value.character.displayName).toBe("");
     expect(settings.config.value.character.traits).toEqual([]);
@@ -103,24 +103,24 @@ describe("Settings: character and persona", () => {
 
     // The dialog closed without choosing: nothing changes and nothing is said.
     settings.click("char-import-card");
-    expect(settings.text("char-status")).toBe("Choose a Persona Card (.json or .png)…");
+    expect(settings.text("char-status")).toBe("Choose a card (.json or .png).");
     await settings.settle();
     expect(settings.text("char-status")).toBe("");
-    expect(settings.text("char-source")).toBe("Built-in Astra Navi");
+    expect(settings.text("char-source")).toBe("The built-in Astra");
     expect(settings.buttonById("char-import-card").disabled).toBe(false);
 
     settings.electron.dialog.open.push({ canceled: false, filePaths: [notACard] });
     settings.click("char-import-card");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Persona import failed", failed: true });
+    expect(settings.stamp()).toMatchObject({ text: "The card was not read", failed: true });
     expect(settings.text("char-status")).not.toBe("");
     expect(settings.config.value.character.displayName).toBe("");
 
     settings.electron.dialog.open.push({ canceled: false, filePaths: [card] });
     settings.click("char-import-card");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Persona imported", failed: false });
-    expect(settings.text("char-status")).toBe('Imported persona card "Vega".');
+    expect(settings.stamp()).toMatchObject({ text: "Card read", failed: false });
+    expect(settings.text("char-status")).toBe('She is now "Vega".');
     expect(settings.text("char-source")).toMatch(/^Vega · Card: /);
     expect(settings.input("char-displayName").value).toBe("Vega");
     expect(settings.config.value.character.displayName).toBe("Vega");
@@ -129,7 +129,7 @@ describe("Settings: character and persona", () => {
     settings.electron.dialog.open.push({ canceled: false, filePaths: [card] });
     settings.click("char-load-bundle");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Bundle load failed", failed: true });
+    expect(settings.stamp()).toMatchObject({ text: "The character file was not read", failed: true });
     expect(settings.text("char-status")).toBe("Character bundle loader is not available.");
   });
 

@@ -6,6 +6,7 @@ import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ProviderLocality } from "./providers/types.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { listOfWords, readIfBusyBefore, textsIn, type WordsKept } from "./wordsKept.ts";
 
 export type NetworkInterfacesProvider = () => NodeJS.Dict<NetworkInterfaceInfo[]>;
 
@@ -361,6 +362,26 @@ export class OfflineCoordinator {
     this.onStateChange?.(this.getState());
     return job;
   }
+
+  readonly words: WordsKept = listOfWords<DeferredOutboxJob>({
+    ready: async () => {
+      await this.load();
+      await readIfBusyBefore(this.sealedOutbox, () => {
+        this.loaded = false;
+        this.loadPromise = null;
+        return this.load();
+      });
+    },
+    all: () => this.outbox,
+    words: (job) => textsIn(job.payload),
+    at: (job) => job.createdAt,
+    remove: (gone) => {
+      this.outbox = this.outbox.filter((job) => !gone.has(job));
+      this.onStateChange?.(this.getState());
+    },
+    save: () => this.persistOutbox(),
+    document: () => this.sealedOutbox,
+  });
 
   async listOutbox(): Promise<DeferredOutboxJob[]> {
     await this.load();

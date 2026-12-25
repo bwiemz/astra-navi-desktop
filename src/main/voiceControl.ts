@@ -54,11 +54,8 @@ import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { SelfEcho } from "../core/voice/selfEchoWords.ts";
-import {
-  ThinkBlockStripper,
-  type Speaker,
-  type SpeakerAudioOnsetEvent,
-} from "../core/voice/speaker.ts";
+import { SettledReply, settledText, type SettledStretch } from "../core/voice/settledReply.ts";
+import type { Speaker, SpeakerAudioOnsetEvent } from "../core/voice/speaker.ts";
 import { SentenceSplitter } from "../core/voice/speechText.ts";
 import type {
   SpeculativePrefetchKind,
@@ -311,7 +308,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     });
   const createBusSentenceSplitter = (): SentenceSplitter =>
     new SentenceSplitter({ firstClauseFlush: false, preserveProsodyTags: true });
-  const busThinkStripper = new ThinkBlockStripper();
+  /** Decides what of a reply may be said, before anything is cut into sentences or cleaned. */
+  const busReply = new SettledReply({ keepsOwnTags: true });
   let busSentenceSplitter = createBusSentenceSplitter();
   let activeVoiceBusTurnId: string | null = null;
   let inBusBargeIn = false;
@@ -385,18 +383,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   };
 
-  const flushBusPendingReplyText = (): void => {
-    const tail = busThinkStripper.flush();
-    if (tail) {
-      speaker?.noteReplyText(tail);
-      if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
-        desktopDuplexChannel.pushVerifiedIncrementalDelta(tail);
-      } else {
-        for (const sentence of busSentenceSplitter.push(tail)) {
-          emitGatedReplySentence(sentence);
-        }
-      }
+  const takeBusReplyText = (settled: readonly SettledStretch[]): void => {
+    const written = settled.map((stretch) => stretch.raw).join("");
+    if (!written) return;
+    if (activeVoiceBusTurnId) {
+      utteranceBus.recordTurnMilestone(activeVoiceBusTurnId, { firstLlmTokenAtMs: busNowMs() });
     }
+    speaker?.noteReplyText(written);
+    if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
+      // As written: its tool barrier has to see the tool calls that are not said.
+      desktopDuplexChannel.pushVerifiedIncrementalDelta(written);
+      return;
+    }
+    for (const sentence of busSentenceSplitter.push(settledText(settled))) {
+      emitGatedReplySentence(sentence);
+    }
+  };
+
+  const flushBusPendingReplyText = (): void => {
+    takeBusReplyText(busReply.end());
     if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
       void desktopDuplexChannel.flushVerifiedIncrementalStream();
     }
@@ -407,7 +412,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   };
 
   const resetBusTextBuffers = (): void => {
-    busThinkStripper.reset();
+    busReply.reset();
     busSentenceSplitter = createBusSentenceSplitter();
     void desktopDuplexChannel.endLiveTokenStream();
   };
@@ -1557,8 +1562,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         deps,
         utteranceBus,
         readBack,
-        busThinkStripper,
-        busSentenceSplitter,
+        busReply,
         pendingPermissionIds,
         busNowMs,
         getSpeaker: () => speaker,
@@ -1627,7 +1631,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           currentMood = mood;
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
-        emitGatedReplySentence,
+        takeBusReplyText,
         // Put away after a quiet while, the light voice takes about a second to come back. Of that
         // it saves what passes until the first words are there: nothing for an answer that comes
         // at once, all of it for one that is thought about. In a game it waits until it is needed.
@@ -1669,11 +1673,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               },
             });
           }
-        },
-        hasActiveVerifiedIncrementalSpeech: () =>
-          desktopDuplexChannel.hasActiveVerifiedIncrementalStream(),
-        pushVerifiedIncrementalSpeech: (delta) => {
-          desktopDuplexChannel.pushVerifiedIncrementalDelta(delta);
         },
         endDuplexSpeechTurn: () => {
           void desktopDuplexChannel.flushVerifiedIncrementalStream();

@@ -2,13 +2,15 @@ import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import {
+  eraseFromJournal,
+  JOURNAL_CHARS,
   journalExcerpt,
-  journalTurnHolds,
+  type JournalErasure,
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "./erasureLiveSurfaces.ts";
 import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
-import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
+import { leftAfterErase, RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   isHeldForReview,
@@ -22,11 +24,12 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { HER_NAMES } from "./memoryProvenance.ts";
+import { addressTermsFor, HER_NAMES } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { turnsBehind } from "./turnsBehind.ts";
 
 export { withoutSecrets } from "./secrets.ts";
 
@@ -101,9 +104,6 @@ export function quietTimeFor(idleUnloadMs: number): number {
 }
 
 const MAX_TURNS = 40;
-const MAX_SAID_CHARS = 500;
-const MAX_REPLY_CHARS = 400;
-const MAX_DETAIL_CHARS = 200;
 /** How much conversation is written up in one go; the rest waits for the next. */
 const MAX_WRITE_UP_CHARS = 5000;
 /** Less than this and there is nothing to learn yet. */
@@ -492,9 +492,8 @@ function isTurnTaintedBlocked(turn: JournalTurn): boolean {
 }
 
 interface PendingErasure {
-  /** Whether a saved turn holds what is erased. */
-  holds(turn: JournalTurn): boolean;
-  /** The same of a whole saved file, whatever shape it has. */
+  erase(turns: readonly JournalTurn[]): JournalErasure<JournalTurn>;
+  /** Whether a whole saved file holds what is erased, whatever shape it has. */
   holdsText(text: string): boolean;
 }
 
@@ -537,7 +536,7 @@ export class Learner {
   }
 
   private applyPendingErasures(turns: JournalTurn[]): JournalTurn[] {
-    return turns.filter((turn) => !this.pendingErasures.some(({ holds }) => holds(turn)));
+    return this.pendingErasures.reduce((left, { erase }) => erase(left).kept, turns);
   }
 
   /**
@@ -599,16 +598,16 @@ export class Learner {
     const tainted = isTurnTaintedBlocked(turn);
     this.turns.push({
       at: turn.at,
-      said: clipText(withoutSecrets(turn.said), MAX_SAID_CHARS),
+      said: clipText(withoutSecrets(turn.said), JOURNAL_CHARS.said),
       reply:
         tainted || turn.reply === null
           ? null
-          : clipText(withoutSecrets(turn.reply), MAX_REPLY_CHARS),
+          : clipText(withoutSecrets(turn.reply), JOURNAL_CHARS.reply),
       did: tainted
         ? []
         : turn.did.slice(0, 12).map((record) => ({
             tool: record.tool,
-            detail: clipText(withoutSecrets(record.detail), MAX_DETAIL_CHARS),
+            detail: clipText(withoutSecrets(record.detail), JOURNAL_CHARS.detail),
             ok: record.ok,
           })),
       ...(turn.readOutsideText !== undefined ? { readOutsideText: turn.readOutsideText } : {}),
@@ -656,61 +655,103 @@ export class Learner {
   }
 
   /** Previews whole-term matches inside pending `journal.enc` reflection turns without mutating. */
-  previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview {
+  previewJournalErasure(
+    matchTokens: readonly string[],
+    erasedTexts: readonly string[] = [],
+  ): LiveSurfacePreview {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-    const gone = this.turns.filter((turn) => journalTurnHolds(turn, matcher));
-    return { count: gone.length, excerpts: gone.slice(0, 5).map(journalExcerpt) };
+    const { gone } = eraseFromJournal(this.turns, matcher, erasedTexts);
+    return {
+      count: gone.length,
+      excerpts: gone.slice(0, 5).map(journalExcerpt),
+      erasedTexts: gone.map((turn) => turn.said),
+    };
   }
 
   /**
    * Purges matching turns, and what is left of messages erased with them (`erasedTexts`), from
    * memory and `journal.enc`, stopping any in-flight reflection. `executed` is false only while
    * the saved journal cannot be read or written (in use, or her key is locked): the erase is then
-   * done when it is read back.
+   * done when it is read back. One finished late leaves what he said after `untilMs` alone.
    */
   async purgeJournalForErasure(
     matchTokens: readonly string[],
     erasedTexts: readonly string[] = [],
+    untilMs = Number.POSITIVE_INFINITY,
   ): Promise<OwnerWordsPurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
     await this.settle();
-    const holds = (turn: JournalTurn): boolean => journalTurnHolds(turn, matcher, erasedTexts);
-    const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
+    return this.eraseTurns(
+      (turns) => eraseFromJournal(turns, matcher, erasedTexts, untilMs),
+      (text) => savedTextMatches(matcher, text),
+    );
+  }
 
+  /**
+   * Forgets the turns `which` says yes to, so that no write-up is given them. Throws while the
+   * saved journal is in use; they are then taken out of it once it is free.
+   */
+  async forgetTurns(
+    which: (turn: JournalTurn, index: number, turns: readonly JournalTurn[]) => boolean,
+  ): Promise<void> {
+    await this.settle();
+    const { executed } = await this.eraseTurns(
+      (turns) => {
+        const gone = turns.filter(which);
+        return {
+          kept: turns.filter((turn) => !gone.includes(turn)),
+          gone,
+          changed: gone.length > 0,
+        };
+      },
+      // The copies set aside are older than a message that was just said.
+      () => false,
+    );
+    if (!executed) throw new Error("Her journal is in use by another program.");
+  }
+
+  private eraseTurns(
+    erase: (turns: readonly JournalTurn[]) => JournalErasure<JournalTurn>,
+    holdsText: (text: string) => boolean,
+  ): Promise<OwnerWordsPurgeResult> {
     return this.enqueue(async () => {
-      const erased = this.turns.filter(holds);
-      const goneTexts = new Set(erased.map((turn) => turn.said));
-      let purgedCount = erased.length;
-      this.turns = this.turns.filter((turn) => !holds(turn));
+      const mine = erase(this.turns);
+      const goneTexts = new Set(mine.gone.map((turn) => turn.said));
+      let purgedCount = mine.gone.length;
+      this.turns = mine.kept;
       try {
         if (this.clearDeferred) {
           await this.save();
         } else {
-          const saved = (await this.readSaved()) ?? [];
-          const erasedOnDisk = saved.filter(holds);
-          for (const turn of erasedOnDisk) goneTexts.add(turn.said);
+          const saved = erase((await this.readSaved()) ?? []);
+          for (const turn of saved.gone) goneTexts.add(turn.said);
           if (this.loadDeferred) {
-            this.joinSaved(saved.filter((turn) => !holds(turn)));
+            this.joinSaved(saved.kept);
             this.loadDeferred = false;
           }
-          purgedCount = Math.max(purgedCount, erasedOnDisk.length);
+          purgedCount = Math.max(purgedCount, saved.gone.length);
           // A copy she could not read is moved aside by this write, and looked through there.
-          if (purgedCount > 0 || this.journal.movesAsideOnNextWrite) await this.write();
+          if (mine.changed || saved.changed || this.journal.movesAsideOnNextWrite) {
+            await this.write();
+          }
         }
-        purgedCount += await this.journal.dropKeptAside(holdsText);
-        const left = ((await this.readSaved()) ?? []).filter(holds).length;
-        const residualCount = Math.max(left, this.turns.filter(holds).length);
+        const aside = await this.journal.dropKeptAside(holdsText);
+        purgedCount += aside.dropped;
+        const left = Math.max(
+          erase((await this.readSaved()) ?? []).gone.length,
+          erase(this.turns).gone.length,
+        );
         return {
-          executed: residualCount === 0,
+          executed: left === 0,
           purgedCount,
-          residualCount,
+          ...leftAfterErase(left, aside),
           erasedTexts: [...goneTexts],
         };
       } catch (error) {
         console.warn("[learner] the journal could not be erased from for now:", error);
-        this.pendingErasures.push({ holds, holdsText });
+        this.pendingErasures.push({ erase, holdsText });
         this.saveRetry.schedule();
         return { executed: false, purgedCount, residualCount: 1, erasedTexts: [...goneTexts] };
       }
@@ -824,8 +865,18 @@ export class Learner {
   ): Promise<Learned | null> {
     try {
       const said = cleanBatch.map((turn) => turn.said).join(" ");
-      const sourceTurnId = cleanBatch.find((t) => t.turnId)?.turnId;
       const userAddress = this.deps.userAddress?.();
+      const turnsOf = turnsBehind(cleanBatch, addressTermsFor(userAddress ?? ""));
+      const behind = (text: string): string[] => turnsOf(text).map((turn) => turn.at);
+      /** Where a note with this text comes from: the first message it is made of. */
+      const sourceOf = (text: string): { sourceTurnId?: string; sourceExcerpt: string } => {
+        const turns = turnsOf(text);
+        const turnId = turns.find((turn) => turn.turnId)?.turnId;
+        return {
+          ...(turnId ? { sourceTurnId: turnId } : {}),
+          sourceExcerpt: (turns[0]?.said ?? "").slice(0, 200),
+        };
+      };
       const instructions = replaceInternalCaptain(INSTRUCTIONS, userAddress);
       const answer = await this.deps.ask(
         instructions,
@@ -861,6 +912,10 @@ export class Learner {
         const checked = ExtractedTripleSchema.safeParse(triple);
         if (!checked.success) return "fallback";
         const valid = checked.data;
+        const written =
+          valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`;
+        const source = turnsOf(`${written} ${valid.value}`);
+        const sourceTurnId = source.find((turn) => turn.turnId)?.turnId;
         const slotKey = `${normalizeEntity(valid.subject)}:${normalizeField(valid.field)}`;
         // What he told her is not overwritten by her reading: a differing value goes to his
         // review list as a held note (still checked for poison by `save`), not into the bin.
@@ -872,7 +927,7 @@ export class Learner {
             await this.deps.memory.holdConflictingGuess(
               {
                 kind: valid.kind,
-                text: valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`,
+                text: written,
                 subject: valid.subject,
                 field: valid.field,
                 value: valid.value,
@@ -884,6 +939,7 @@ export class Learner {
                 reason: "Learned structured preference update after a quiet pause in conversation.",
                 validFrom: learned.when,
                 ...(sourceTurnId ? { sourceTurnId } : {}),
+                behind: () => source.map((turn) => turn.at),
               },
               holder.id,
             );
@@ -914,9 +970,10 @@ export class Learner {
               reason: "Learned structured preference update after a quiet pause in conversation.",
               source_event: {
                 ...(sourceTurnId ? { turnId: sourceTurnId } : {}),
-                at: learned.when,
+                at: source.at(-1)?.at ?? learned.when,
                 summary: `Learned ${valid.subject}.${valid.field} = ${valid.value}`,
               },
+              behind: () => source.map((turn) => turn.at),
             },
             { ...(this.deps.episodic ? { episodic: this.deps.episodic } : {}) },
           );
@@ -952,9 +1009,9 @@ export class Learner {
               provenanceClass: "agent_inferred",
               autonomous: true,
               enforcePoisonCheck: true,
-              ...(sourceTurnId ? { sourceTurnId } : {}),
               reason: "Picked up automatically after a quiet pause in conversation.",
-              sourceExcerpt: said.slice(0, 200),
+              ...sourceOf(triple.text),
+              behind,
             });
             if (!merged) learned.facts.push(memory);
           } catch (error) {
@@ -1004,9 +1061,9 @@ export class Learner {
             provenanceClass: "agent_inferred",
             autonomous: true,
             enforcePoisonCheck: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Picked up automatically after a quiet pause in conversation.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf(text),
+            behind,
           });
           if (!merged) learned.facts.push(memory);
         } catch (error) {
@@ -1035,9 +1092,9 @@ export class Learner {
             source: "learned",
             provenanceClass: "agent_inferred",
             autonomous: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Summarized automatically as a recurring topic after a quiet pause.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf([topic.title, ...points].join("\n")),
+            behind,
           });
           learned.topics.push(memory);
         } catch (error) {
@@ -1059,9 +1116,9 @@ export class Learner {
             source: "learned",
             provenanceClass: "agent_inferred",
             autonomous: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Recorded automatically from tool steps that succeeded in conversation.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf([task.title, ...steps].join("\n")),
+            behind,
           });
           learned.skills.push(memory);
         } catch (error) {

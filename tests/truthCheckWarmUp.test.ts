@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { classifyVerifiableSentences } from "../src/core/runtimeTruth.ts";
 import {
   ACTION_COMPLETION_CLAIM_RES,
+  HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN,
   isHonestFailureOrNegation,
   matchNotGuardedByPassivePrefix,
 } from "../src/core/runtimeTruth/claimPatterns.ts";
@@ -44,6 +45,17 @@ describe("getting the checks on what she says ready ahead", () => {
 
   it("holds none so large that compiling it alone keeps others waiting", () => {
     for (const pattern of checkPatterns()) expect(pattern.source.length).toBeLessThan(10_000);
+  });
+
+  it("compiles a long list of verbs once, and not for each way to say who did it", () => {
+    const long = ACTION_COMPLETION_CLAIM_RES.map((pattern) => pattern.source).filter((source) =>
+      source.includes(HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN),
+    );
+    expect(long).toHaveLength(5);
+    for (const source of long) {
+      const before = source.slice(0, source.indexOf(HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN));
+      expect(before).toMatch(/\(\?=(?:\(\?:)?$/);
+    }
   });
 
   it("uses each a little at a time, once, and leaves them as they were", async () => {

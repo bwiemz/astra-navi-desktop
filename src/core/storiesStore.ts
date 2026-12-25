@@ -21,6 +21,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { storyLine, whenWords } from "./stories.ts";
 import { sameProjectPath } from "./ubtLog.ts";
+import { goes, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /** Sealed filename inside `EncryptedStore`'s data directory. */
 export const STORIES_SEALED_FILE = "stories.enc";
@@ -425,6 +426,31 @@ function copyRecord(record: StoryRecord): StoryRecord {
   return structuredClone(record);
 }
 
+function savedAtOf(entry: Entry): string {
+  if (entry.kind === "story") return entry.record.savedAt;
+  return isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
+    ? entry.raw["savedAt"]
+    : "";
+}
+
+/** The texts of a story: his, what the build printed, and the names of project, target and branch. */
+function wordsOfEntry(entry: Entry): string[] {
+  if (entry.kind === "raw") return textsIn(entry.raw);
+  const { goal, fix, hard, steps, evidence, match } = entry.record;
+  return [
+    goal,
+    ...(fix === null ? [] : [fix]),
+    ...hard.items.flatMap((item) => [item.text, ...(item.file === undefined ? [] : [item.file])]),
+    ...steps.map((step) => step.branch),
+    evidence.project,
+    evidence.target,
+    evidence.branch,
+    match.root,
+    match.target,
+    ...match.signatures,
+  ];
+}
+
 export class StoriesStore {
   private readonly doc: SealedDocument;
   private readonly exclusionPolicy: ExclusionPolicy | null;
@@ -438,6 +464,8 @@ export class StoriesStore {
   /** The load under way, shared by every caller: two loads never race each other. */
   private loading: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  /** The file still has stories that an erase took out of memory. */
+  private unsaved = false;
 
   constructor(plainFile: string, options: StoriesStoreOptions = {}) {
     this.doc = new SealedDocument(plainFile, options.encryptedStore ?? null, STORIES_SEALED_FILE);
@@ -555,18 +583,28 @@ export class StoriesStore {
    * then. When its own write fails, the store is put back as it was just before it, so memory
    * never holds what the file doesn't, and the same call asked again really writes; the failure
    * goes to the caller. A change that answers `write: false` writes nothing.
+   *
+   * @param erases What it takes out he asked her to erase, so that stays out of memory though its
+   *   write fails; the next write takes it out of the file.
    */
-  private change<T>(apply: () => { answer: T; write: boolean }): Promise<T> {
+  private change<T>(
+    apply: () => { answer: T; write: boolean },
+    erases = false,
+  ): Promise<T> {
     const step = this.writeChain
       .catch(() => undefined)
       .then(async (): Promise<T> => {
         const before = structuredClone(this.entries);
         try {
           const { answer, write } = apply();
-          if (write) await this.doc.write(this.serialize());
+          if (write) {
+            await this.doc.write(this.serialize());
+            this.unsaved = false;
+          }
           return answer;
         } catch (error) {
-          this.entries = before;
+          if (erases) this.unsaved = true;
+          else this.entries = before;
           throw error;
         }
       });
@@ -735,13 +773,7 @@ export class StoriesStore {
     return this.change(() => {
       const before = this.entries.length;
       this.entries = this.entries.filter((entry) => {
-        const savedAt =
-          entry.kind === "story"
-            ? entry.record.savedAt
-            : isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
-              ? entry.raw["savedAt"]
-              : "";
-        const ms = Date.parse(savedAt);
+        const ms = Date.parse(savedAtOf(entry));
         return !(Number.isFinite(ms) && ms >= sinceMs);
       });
       const removed = before - this.entries.length;
@@ -758,6 +790,34 @@ export class StoriesStore {
       return { answer: removed, write: removed > 0 || droppedCallbacks > 0 };
     });
   }
+
+  readonly words: WordsKept = {
+    find: async (erased) => {
+      await this.ensureLoaded();
+      return this.entries
+        .filter((entry) => goes(erased, wordsOfEntry(entry), savedAtOf(entry)))
+        .map((entry) => wordsOfEntry(entry).join(" "));
+    },
+    drop: async (erased) => {
+      await this.ensureLoaded();
+      if (this.doc.hasTransientReadFailure())
+        throw new Error("the saved stories can't be read now");
+      let dropped = 0;
+      if (this.canRead()) {
+        dropped = await this.change(() => {
+          const before = this.entries.length;
+          this.entries = this.entries.filter(
+            (entry) => !goes(erased, wordsOfEntry(entry), savedAtOf(entry)),
+          );
+          const gone = before - this.entries.length;
+          return { answer: gone, write: gone > 0 || this.unsaved };
+        }, true);
+      }
+      if (this.doc.movesAsideOnNextWrite) await this.doc.setAside();
+      const aside = await this.doc.dropKeptAside((text) => erased.holds(text));
+      return { dropped: dropped + aside.dropped, unopened: aside.unopened };
+    },
+  };
 
   /** Removes every story, unreadable ones too. False while the file can't be opened. */
   async clear(): Promise<boolean> {

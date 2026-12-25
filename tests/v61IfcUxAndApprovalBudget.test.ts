@@ -295,7 +295,9 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       ctrl.showNextPermission();
       expect(permissionImpactCard.hidden).toBe(false);
       expect(permissionImpactActionTarget.textContent).toContain("/tmp/demo/report.md");
-      expect(permissionImpactReversibility.textContent).toBe(SNAPSHOT_READY_BADGE);
+      // Whether it can be undone is said once: as the facts say it, and never better.
+      expect(permissionImpactReversibility.textContent).toBe("I can't tell. Treat it as a no.");
+      expect(permissionImpactReversibility.dataset["tone"]).toBe("warning");
       expect(permissionImpactBlastRadius.textContent).toContain("1 target");
       expect(permissionPreview.hidden).toBe(false);
       expect(permissionTrustOnce.hidden).toBe(false);

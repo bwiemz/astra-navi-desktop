@@ -586,7 +586,7 @@ export function weakListenerTokenMessage(listenerName: string, weakness: string)
 export function extractBearerToken(authorizationHeader: string | string[] | undefined): string | null {
   if (typeof authorizationHeader !== "string") return null;
   const trimmed = authorizationHeader.trim();
-  const match = /^Bearer\s+(.+)$/i.exec(trimmed);
+  const match = /^Bearer\s+(\S.*)$/i.exec(trimmed);
   if (!match) return null;
   const token = match[1]?.trim() ?? "";
   return token.length > 0 ? token : null;

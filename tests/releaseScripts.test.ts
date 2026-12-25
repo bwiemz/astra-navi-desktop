@@ -50,7 +50,7 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(notice).toContain("Qwen3.5 4B / 9B / 72B");
 
     const privacy = readFileSync(join(ROOT, "PRIVACY.md"), "utf8");
-    expect(privacy).toContain("Export Support Bundle (Redacted)");
+    expect(privacy).toContain("Report for support");
     expect(privacy).toContain("app.astranavi.dom_bridge");
 
     const releaseYml = readFileSync(join(ROOT, ".github", "workflows", "release.yml"), "utf8");

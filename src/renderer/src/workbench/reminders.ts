@@ -57,6 +57,29 @@ function sentenceWithCommand(sentence: string): HTMLElement {
   return line;
 }
 
+/** "Every day at 18:00, next today, 18:10": a delay of one day does not move the others. */
+function reminderWhen(item: ReminderItem): string {
+  if (!item.daily) return whenWords(item.dueAt);
+  const next = midSentence(whenWords(item.dueAt));
+  // A background service of an older version does not say the usual time.
+  return item.usualTime === undefined
+    ? `Every day, next ${next}`
+    : `Every day at ${clockWords(`2000-01-01T${item.usualTime}`)}, next ${next}`;
+}
+
+/** "Last looked today, 14:10. Ends Friday, 09:00." */
+function orderWhen(item: OrderItem): string {
+  const looked =
+    item.lastCheckedAt === null
+      ? "She has not looked yet"
+      : `Last looked ${midSentence(whenWords(item.lastCheckedAt))}`;
+  return `${item.paused ? "Paused" : looked}. Ends ${midSentence(whenWords(item.endsAt))}.`;
+}
+
+/** Each with the day it is shown on: a day later it is drawn again, for "tomorrow" is then "today". */
+const onDay = <T extends object>(items: readonly T[], day: string): (T & { day: string })[] =>
+  items.map((item) => ({ ...item, day }));
+
 export function createAutomationLists(handlers: AutomationsHandlers): AutomationLists {
   const root = el("div", "automation-lists");
   const section = (title: string, words: string): HTMLElement => {
@@ -82,9 +105,8 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
     await handlers.reload();
   };
 
-  const row = (id: string, title: string, sub: string, actions: HTMLElement): HTMLElement => {
+  const row = (title: string, sub: string, actions: HTMLElement): HTMLElement => {
     const node = el("article", "row");
-    node.dataset.id = id;
     const words = el("div", "row-words");
     words.append(el("b", "", title), el("p", "sub", sub));
     node.append(words, actions);
@@ -102,12 +124,7 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
     const remove = button("Delete", "btn btn-danger");
     remove.setAttribute("aria-label", `Delete: ${item.text}`);
     actions.appendChild(remove);
-    const node = row(
-      item.id,
-      item.text,
-      item.daily ? `Every day at ${clockWords(item.dueAt)}, next ${midSentence(whenWords(item.dueAt))}` : whenWords(item.dueAt),
-      actions,
-    );
+    const node = row(item.text, reminderWhen(item), actions);
     remove.addEventListener("click", () =>
       confirmInPlace(
         remove,
@@ -117,6 +134,7 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
             ? "Delete this reminder? She will not say it on any day."
             : "Delete this reminder? She will not say it.",
           yes: "Delete",
+          about: item.text,
         },
         () => act(handlers.everyday.deleteReminder(item.id)),
       ),
@@ -132,23 +150,18 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
     const remove = button("Delete", "btn btn-danger");
     remove.setAttribute("aria-label", `Delete: ${item.title}`);
     actions.append(pause, remove);
-    const looked =
-      item.lastCheckedAt === null
-        ? "She has not looked yet"
-        : `Last looked ${midSentence(whenWords(item.lastCheckedAt))}`;
-    const node = row(
-      item.id,
-      item.title,
-      `${item.paused ? "Paused" : looked}. Ends ${midSentence(whenWords(item.endsAt))}.`,
-      actions,
-    );
+    const node = row(item.title, orderWhen(item), actions);
     node.classList.toggle("is-paused", item.paused);
     node.querySelector(".row-words b")?.after(sentenceWithCommand(item.sentence));
     remove.addEventListener("click", () =>
       confirmInPlace(
         remove,
         node,
-        { words: "Stop watching this for good? To stop for a while, pause it.", yes: "Delete" },
+        {
+          words: "Stop watching this for good? To stop for a while, pause it.",
+          yes: "Delete",
+          about: item.title,
+        },
         () => act(handlers.everyday.deleteOrder(item.id)),
       ),
     );
@@ -157,7 +170,8 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
 
   let drawn = "";
   const update = (reminders: ReminderList | null, orders: OrderList | null): void => {
-    const signature = JSON.stringify([reminders, orders]);
+    const day = new Date().toDateString();
+    const signature = JSON.stringify([day, reminders, orders]);
     if (signature === drawn) return;
     drawn = signature;
     keepPlace(root, () => {
@@ -167,16 +181,20 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
           : !reminders.ok
             ? problemState(
                 "Your reminders can't be read right now",
-                "They are still there, and she still says them on time.",
+                // Only her background service can say one, and only once it has read the list.
+                "Nothing is deleted, but she may not say them until this works again.",
                 handlers.reload,
               )
-            : reminders.reminders.length === 0
-              ? emptyState(
-                  "bell",
-                  "No reminders",
-                  'Tell her in the chat, for example "Remind me at six to call my mother".',
-                )
-              : pagedList(remindersHost, reminders.reminders, reminderRow),
+            : pagedList(remindersHost, onDay(reminders.reminders, day), {
+                key: (item) => item.id,
+                draw: reminderRow,
+                empty: () =>
+                  emptyState(
+                    "bell",
+                    "No reminders",
+                    'Tell her in the chat, for example "Remind me at six to call my mother".',
+                  ),
+              }),
       ]);
       setChildren(ordersHost, [
         orders === null
@@ -184,16 +202,19 @@ export function createAutomationLists(handlers: AutomationsHandlers): Automation
           : !orders.ok
             ? problemState(
                 "What she watches can't be read right now",
-                "Nothing was changed. Try again in a moment.",
+                "Nothing is deleted, but she may not look until this works again.",
                 handlers.reload,
               )
-            : orders.orders.length === 0
-              ? emptyState(
-                  "eye",
-                  "She watches nothing right now",
-                  'Tell her, for example "Tell me when my disk is nearly full", or make one below.',
-                )
-              : pagedList(ordersHost, orders.orders, orderRow),
+            : pagedList(ordersHost, onDay(orders.orders, day), {
+                key: (item) => item.id,
+                draw: orderRow,
+                empty: () =>
+                  emptyState(
+                    "eye",
+                    "She watches nothing right now",
+                    'Tell her, for example "Tell me when my disk is nearly full", or make one below.',
+                  ),
+              }),
       ]);
     });
   };

@@ -3,7 +3,8 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
-import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
+import { ToolLoopGuard } from "../src/core/grammarGuard.ts";
+import { extractRequestedRepeatCount, timesAskedForDeed } from "../src/core/repeatRequest.ts";
 import {
   buildToolActionDedupKey,
   DEFAULT_MAX_TOOL_STEPS,
@@ -377,9 +378,42 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       ["3曲スキップして", 3],
       ["次の曲を二回スキップ", 2],
       ["skip 12 songs", 12],
+      ["skip fifteen songs", 15],
+      ["skip half a dozen songs", 6],
+      ["skip ahead by 3", 3],
+      ["next x3", 3],
+      ["next ×2", 2],
+      ["skip, skip, skip", 3],
+      ["next next next", 3],
+      ["weiter, weiter", 2],
+      ["skip this and the next two", 3],
+      ["пропусти две песни", 2],
+      ["pomiń dwie piosenki", 2],
+      ["I like this one, but skip three songs", 3],
+      ["I have to hear them all, skip two songs", 2],
     ];
     for (const [words, times] of counted) {
       expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(times);
+    }
+    const timer = { text: "timer", in_minutes: 10 };
+    for (const [words, tool, params, times] of [
+      ["set three timers of 10 minutes", "set_reminder", timer, 3],
+      ["set two 5 minute timers", "set_reminder", { text: "timer", in_minutes: 5 }, 2],
+      ["set a 10 minute timer", "set_reminder", timer, 1],
+      ["set 10 minute timers", "set_reminder", timer, 1],
+      ["set a timer for three minutes", "set_reminder", timer, 1],
+      ["set an alarm for 7, I overslept twice this week", "set_reminder", { text: "alarm", at: "7:00" }, 1],
+      ["skip twenty songs", "sound", next, 20],
+      ["play the song after the next one", "sound", next, 2],
+      ["skip some songs", "sound", next, Infinity],
+      ["play some other song", "sound", next, 1],
+      ["skip three songs", "mcp:spotify.next", {}, 3],
+      ["make two test posts in slack", "mcp:slack.post_message", { channel: "#t", text: "test" }, 2],
+      ["post hi in #general", "mcp:slack.post_message", { channel: "#general", text: "hi" }, 1],
+      ["ring my phone, I lost it twice this week", "phone", { action: "ring" }, 1],
+      ["I lost it again, ring my phone twice", "phone", { action: "ring" }, 2],
+    ] as const) {
+      expect(extractRequestedRepeatCount(words, tool, params), words).toBe(times);
     }
     for (const words of [
       "ring it until I find it",
@@ -419,6 +453,13 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       ["work on the report until lunch and skip this song", ...next],
       ["skip this and don't stop the music", ...next],
       ["that was great, skip it again", ...next],
+      ["skip this one, I heard it three times today", ...next],
+      ["skip this, I’ve heard it twice already", ...next],
+      ["I keep hearing this song, skip it", ...next],
+      ["skip it, I don't want to hear it over and over", ...next],
+      ["this song is number 2 of ten songs, next", ...next],
+      ["skip to the next song on the list of five songs", ...next],
+      ["send my phone a note that I called three times", ...text("I called 3 times")],
       ["mute the sound until six", "sound", { action: "mute" }],
       ["pause the music till I'm back", "sound", { action: "pause" }],
     ];
@@ -432,6 +473,7 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     }
     for (const [request, tool, params] of [
       ["ring my phone until I pick up", ...ring],
+      ["lass mein Handy klingeln, bis ich es finde", ...ring],
       ["ring my phone, until I pick up", ...ring],
       ["ring my phone and don't stop until I find it", ...ring],
       ["ring my phone, wait, and once more", ...ring],
@@ -557,5 +599,31 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       expect(statuses).toHaveLength(DEFAULT_MAX_TOOL_STEPS);
       expect(ran.length).toBeLessThanOrEqual(DEFAULT_MAX_TOOL_STEPS);
     }
+  });
+});
+
+describe("a job that was cut off", () => {
+  it("is no loop when it is gone through once more, and is one when it goes in circles then", () => {
+    const guard = new ToolLoopGuard({ maxExactRepeats: 3 });
+    const look = (): boolean => {
+      const { allowed } = guard.checkBeforeCall("read_file", { path: "a.ts" });
+      if (allowed) guard.recordOutcome("read_file", { path: "a.ts" }, { ok: true, result: "x" });
+      return allowed;
+    };
+    for (let time = 0; time < 3; time += 1) expect(look()).toBe(true);
+    expect(look()).toBe(false);
+    guard.startOver();
+    for (let time = 0; time < 3; time += 1) expect(look()).toBe(true);
+    expect(look()).toBe(false);
+  });
+
+  it.each([
+    ["Pay it twice please", ["pay"], 2],
+    ["pay anna three times, and then deploy", ["pay"], 3],
+    ["pay anna three times, and then deploy", ["deploy"], 1],
+    ["deploy it", ["deploy"], 1],
+    ["test it twice", ["deploy"], 1],
+  ])("%j asks for %j %i times", (request, named, times) => {
+    expect(timesAskedForDeed(request, named)).toBe(times);
   });
 });

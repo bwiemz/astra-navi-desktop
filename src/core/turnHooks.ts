@@ -29,6 +29,9 @@ import {
   type DistillObservationResult,
   type PostMissionSkillDistiller,
 } from "./skillEvolution.ts";
+import { buildToolReceiptsFromCalls } from "./runtimeTruth/receiptEvidence.ts";
+import { backedByItsWords } from "./runtimeTruth/receiptMatching.ts";
+import type { VerifiedToolReceipt } from "./runtimeTruth/types.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -405,7 +408,9 @@ export function applyTurnOutcomeHonesty(
       : new OutcomeLedger());
 
   ctx.outcomeLedger = ledger;
+  let receipts: readonly VerifiedToolReceipt[] | undefined;
   const honesty = enforceOutcomeSpeechHonesty(ctx.replyText, ledger, {
+    backed: (clause) => backedByItsWords(clause, (receipts ??= buildToolReceiptsFromCalls(ctx.tracedCalls ?? []))),
     now: options.now,
     onTelemetry: options.onTelemetry,
   });

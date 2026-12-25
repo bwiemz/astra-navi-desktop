@@ -58,7 +58,7 @@ final class OfflineSttBridge {
      * present and hardware-eligible. When running the default pure-Java APK, returns a clean
      * fallback signal so UI opens pure-Java SmolLM2-135M text chat without dropping context.
      */
-    static OfflineAudioResult handleOfflinePttWav(Context context, byte[] wavBytes) {
+    static OfflineAudioResult handleOfflinePttWav(Context context, byte[] wavBytes, ForPc pc) {
         byte[] pcm16 = extractPcm16FromWav(wavBytes);
         if (pcm16 == null) {
             Log.i(TAG, "Offline audio clip too short; falling back to pure-Java text chat");
@@ -104,7 +104,10 @@ final class OfflineSttBridge {
                         ? gen.modelName
                         : hw.recommendedModel.id;
         if (!replyText.isEmpty()) {
-            OfflineTurnQueue.enqueue(context, cleanTranscript, replyText, "offline", modelLabel);
+            pc.whileStill(
+                    () ->
+                            OfflineTurnQueue.enqueue(
+                                    context, cleanTranscript, replyText, "offline", modelLabel));
             CompanionStateStore.refreshOfflineCache(context);
         }
         Log.i(

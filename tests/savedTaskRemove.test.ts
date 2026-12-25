@@ -70,12 +70,12 @@ describe("Mission Control's workflow:remove", () => {
 
     expect(await act(wf.id, "workflow:remove")).toMatchObject({
       ok: true,
-      message: `Removed workflow ${wf.id}.`,
+      message: "Removed.",
     });
     expect(await rig.recorder.load(wf.id)).toBeNull();
     expect(await act(wf.id, "workflow:remove")).toMatchObject({
       ok: false,
-      message: `No workflow ${wf.id}.`,
+      message: "This saved task is not there any more.",
     });
   });
 
@@ -87,7 +87,7 @@ describe("Mission Control's workflow:remove", () => {
     }));
     const res = await act("wf-x", "workflow:remove");
     expect(res.ok).toBe(false);
-    expect(res.message).toMatch(/unavailable/i);
+    expect(res.message).toBe("Her saved tasks can't be reached right now.");
   });
 });
 

@@ -230,16 +230,16 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
     const profile16Gb = profiles[1]?.profile;
     if (!profile16Gb) throw new Error("Expected 16GB GPU fixture profile");
 
-    // Verify real Settings Setup Wizard DOM renders plain English in #wiz-hw-reason and tucks technical specs inside <details>
+    // Set-up says in plain words which brain suits this PC; the technical reason stays folded
     openPage = await openSettingsPage({
       install: "new",
       hardwareProfile: profile16Gb,
     });
-    const wizReason = openPage.text("wiz-hw-reason");
-    expect(wizReason).toMatch(/^Recommended: Standard/i);
-    expect(wizReason).not.toMatch(JARGON_RE);
-    expect(openPage.text("wiz-hw-summary")).not.toMatch(JARGON_RE);
-    expect(openPage.text("wiz-hw-fit-detail")).not.toMatch(JARGON_RE);
+    const suits = openPage.text("wiz-hw-summary");
+    expect(suits).toMatch(/the middle brain suits it best\.$/);
+    expect(suits).not.toMatch(JARGON_RE);
+    openPage.query("#wiz-more").setAttribute("open", "");
+    expect(openPage.text("wiz-hw-fit-detail")).toBe("All of it fits on your graphics card.");
     const techDetails = openPage.query("#wiz-hw-tech-details");
     expect(techDetails.tagName).toBe("DETAILS");
     expect(techDetails.hidden).toBe(false);

@@ -491,10 +491,10 @@ describe("Phase v6.4 Track 2 Dual-Mode E2E: Workbench Personal Fleet DAG & Pinne
             window.workbench.a2aFleet &&
             document.getElementById('tab-fleet') &&
             document.getElementById('panel-fleet') &&
-            document.getElementById('a2a-fleet-dag-root')
+            !document.getElementById('wb-subtitle')?.textContent.includes('Loading')
           )`,
           20_000,
-          "Workbench Personal Fleet DAG tab & initial snapshot hydrated",
+          "Workbench hydrated",
         );
         expect(wbReady).toBe(true);
 

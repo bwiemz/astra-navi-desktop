@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
-import type { EverydayMethod } from "../src/shared/everyday.ts";
+import { ACTIVITY_UNDO_STATES, type EverydayMethod } from "../src/shared/everyday.ts";
 
 /**
  * Between the Workbench page and her daemon: only the Workbench window is answered, only what is
@@ -86,6 +86,21 @@ describe("the everyday pages' channels", () => {
     expect(calls).toEqual([]);
   });
 
+  it("lets her record through with every state an undo can be in", async () => {
+    const entries = ACTIVITY_UNDO_STATES.map((state) => ({
+      key: state,
+      at: "2026-12-01T10:00:00.000Z",
+      tool: "write_file",
+      detail: "a.txt",
+      outcome: "done",
+      asked: true,
+      by: "her",
+      undo: { id: `snap-${state}`, state },
+    }));
+    answer = () => ({ ok: true, entries, more: false });
+    expect(await ask("everyday:activity", 60)).toEqual({ ok: true, entries, more: false });
+  });
+
   it("says so when she does not answer, or answers something else, instead of showing an empty list as true", async () => {
     answer = () => {
       throw new Error("gone");
@@ -104,6 +119,8 @@ describe("the everyday pages' channels", () => {
 
 describe("her notes, while she runs in the background service", () => {
   let dir: string;
+  let tasksAway: boolean;
+  let missionAction: (id: string, action: string) => Promise<unknown>;
   const note = {
     id: "m1",
     kind: "fact",
@@ -118,6 +135,8 @@ describe("her notes, while she runs in the background service", () => {
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "astra-attached-notes-"));
+    tasksAway = false;
+    missionAction = () => Promise.reject(new Error("connect ENOENT /run/her.sock"));
     const { createMissionControlIpc } = await import("../src/main/missionControlIpc.ts");
     createMissionControlIpc({
       appOrigin: "astranavi://app",
@@ -135,7 +154,11 @@ describe("her notes, while she runs in the background service", () => {
       brain: () => null,
       attachedClient: () =>
         ({
-          listMissions: () => Promise.resolve({ missions: [], pendingApprovals: [] }),
+          listMissions: () =>
+            tasksAway
+              ? Promise.reject(new Error("connect ENOENT /run/her.sock"))
+              : Promise.resolve({ missions: [], pendingApprovals: [] }),
+          missionAction: (id: string, action: string) => missionAction(id, action),
           getMissionInbox: () => Promise.resolve({ inbox: null }),
         }) as never,
       everydayCall,
@@ -146,11 +169,29 @@ describe("her notes, while she runs in the background service", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("shows them, and shows none when they can't be read", async () => {
+  it("shows them, and says which lists could not be read instead of passing them off as empty", async () => {
     answer = () => ({ ok: true, memories: [note] });
-    expect((await ask<MissionControlM4Snapshot>("mc:snapshot")).memories).toEqual([note]);
+    const read = await ask<MissionControlM4Snapshot>("mc:snapshot");
+    expect(read.memories).toEqual([note]);
+    expect(read.unread).toBeUndefined();
+    answer = () => ({ ok: true, memories: [] });
+    expect((await ask<MissionControlM4Snapshot>("mc:snapshot")).unread, "none is an answer").toBeUndefined();
     answer = () => ({ ok: true, memories: [{ ...note, text: 5 }] });
-    expect((await ask<MissionControlM4Snapshot>("mc:snapshot")).memories).toEqual([]);
+    expect(await ask<MissionControlM4Snapshot>("mc:snapshot")).toMatchObject({
+      memories: [],
+      unread: ["memories"],
+    });
+    tasksAway = true;
+    expect((await ask<MissionControlM4Snapshot>("mc:snapshot")).unread).toEqual(["missions", "memories"]);
+  });
+
+  it("says in his words what came of a task's button, also when she can't be reached", async () => {
+    expect(await ask<Said>("mc:mission-action", "t1", "pause")).toEqual({
+      ok: false,
+      message: "Her tasks can't be reached right now. Try again in a moment.",
+    });
+    missionAction = () => Promise.resolve({ ok: true, message: "She goes on." });
+    expect(await ask<Said>("mc:mission-action", "t1", "resume")).toEqual({ ok: true, message: "She goes on." });
   });
 
   it("corrects, keeps and forgets a note there, and says what became of it", async () => {

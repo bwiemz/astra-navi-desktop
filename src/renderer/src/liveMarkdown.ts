@@ -6,11 +6,11 @@ interface Shown extends MarkdownBlock {
 
 /**
  * Keeps an element showing a text that grows (her reply as it streams). Only what the text ends in
- * is read and drawn again: its last block, and of a table or a list only the last row or item. What
- * is above is finished and stays, so a word costs no more to read at the end of a long reply than
- * at its start, and what he selected or is about to press (a code block's Copy) is not replaced
- * under his pointer. What it shows is always what `renderMarkdown` makes of the whole text. Nothing
- * else may write into the element.
+ * is read and drawn again: its last block, and of a table, a list or a box of code only the last
+ * row, item or lines. What is above is finished and stays, so a word costs no more to read at the
+ * end of a long reply than at its start, and what he selected or is about to press (a code block's
+ * Copy) is not replaced under his pointer. What it shows is always what `renderMarkdown` makes of
+ * the whole text. Nothing else may write into the element.
  */
 export class LiveMarkdown {
   private source = "";
@@ -41,7 +41,8 @@ export class LiveMarkdown {
     next.forEach((block, n) => {
       const had = open[n];
       if (!had) this.into.append(block.element);
-      const element = had ? become(had.element, block.element, block.left) : block.element;
+      const isLast = n === next.length - 1;
+      const element = had ? become(had.element, block.element, block.left, isLast) : block.element;
       kept.push({ ...block, element });
     });
     for (const gone of open.slice(next.length)) gone.element.remove();
@@ -62,12 +63,16 @@ function elementsOf(blocks: readonly MarkdownBlock[]): Shown[] {
 
 /**
  * Changes `had` into `next` and leaves alone what is the same in both. Gives back what now stands
- * there. `left` rows or items at the start of `had` are finished, and `next` leaves them out.
+ * there. `left` rows, items or lines at the start of `had` are finished, and `next` leaves them out.
+ * What `isLast` in a text that has grown is hardly ever the same: comparing it whole at every depth
+ * would only cost time.
  */
-function become<T extends Node>(had: T, next: T, left = 0): T {
+function become<T extends Node>(had: T, next: T, left: number, isLast: boolean): T {
   // A Copy button is the same everywhere, but for the moment in which it says "Copied".
-  if ((left === 0 && had.isEqualNode(next)) || (isCopy(had) && isCopy(next))) return had;
+  if (isCopy(had) && isCopy(next)) return had;
+  if (left === 0 && !isLast && had.isEqualNode(next)) return had;
   if (had instanceof Text && next instanceof Text) {
+    if (next.data === had.data) return had;
     // Added, not set anew, so that a selection in it stays.
     if (next.data.startsWith(had.data)) had.appendData(next.data.slice(had.data.length));
     else had.data = next.data;
@@ -84,19 +89,26 @@ function become<T extends Node>(had: T, next: T, left = 0): T {
     for (const { name, value } of next.attributes) had.setAttribute(name, value);
   }
   const into = left > 0 ? partsOf(had) : had;
-  const old = [...into.childNodes].slice(left);
   const now = [...(left > 0 ? partsOf(next) : next).childNodes];
-  now.forEach((child, n) => {
-    const before = old[n];
-    if (before) become(before, child);
+  // Walked from the first that can change on, so that the many before it cost nothing.
+  let old = into.childNodes[left] ?? null;
+  for (const child of now) {
+    const after = old?.nextSibling ?? null;
+    if (old) become(old, child, 0, isLast && child === now.at(-1));
     else into.appendChild(child);
-  });
-  for (const gone of old.slice(now.length)) gone.remove();
+    old = after;
+  }
+  while (old) {
+    const after = old.nextSibling;
+    old.remove();
+    old = after;
+  }
   return had;
 }
 
-/** What holds the rows of a table, or the items of a list. */
-const partsOf = (block: Element): Element => block.querySelector(":scope > table > tbody") ?? block;
+/** What holds the rows of a table, the lines of code, or the items of a list. */
+const partsOf = (block: Element): Element =>
+  block.querySelector(":scope > table > tbody, :scope > pre > code") ?? block;
 
 const isCopy = (node: Node): boolean =>
   node instanceof HTMLElement && node.classList.contains("code-copy");

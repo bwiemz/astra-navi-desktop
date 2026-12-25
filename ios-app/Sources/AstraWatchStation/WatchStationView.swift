@@ -44,7 +44,13 @@ public final class WatchStationViewModel: ObservableObject {
     @Published public var localQuietMode: Bool {
         didSet { sharedDefaults?.set(localQuietMode, forKey: Self.quietKey) }
     }
-    @Published public var speakRepliesAloud = true
+    @Published public var speakRepliesAloud: Bool {
+        didSet { sharedDefaults?.set(!speakRepliesAloud, forKey: Self.unreadKey) }
+    }
+    /// In the background she says nothing aloud. Her words are on the page.
+    var isInBackground = false {
+        didSet { if isInBackground { stopSpeaking() } }
+    }
     @Published public var quickPrompt = ""
 
     public let audio = WatchAudioBridge()
@@ -52,7 +58,11 @@ public final class WatchStationViewModel: ObservableObject {
     static let pcOnlyWords = "Approve on PC only: this touches something a watch may not decide."
     static let cutShortWords = "The command is too long to show here whole."
     private static let unreachableWords = "Your PC didn't answer."
+    private static let answersThereWords = "She heard you and answers at your PC."
     private static let notPairedWords = "Open Astra on your iPhone and sign in there once."
+    private static let isOverWords =
+        "Your iPhone is no longer paired with that PC. What you did last may not have reached it."
+    private static let notSentWords = "Your iPhone is no longer paired with that PC. Nothing was sent."
     /// Nothing here sends what waits by itself: that is a button on the last page.
     private static let answerWaitsWords =
         "Your PC didn't answer. Your answer waits here: send it on the last page when your PC is back."
@@ -63,6 +73,7 @@ public final class WatchStationViewModel: ObservableObject {
     static let handoffPage = "handoff"
     static let statusPage = "status"
     private static let quietKey = "astra_watch_quiet"
+    private static let unreadKey = "astra_watch_answers_not_read"
 
     private let sharedDefaults = UserDefaults(suiteName: CompanionWidgetSnapshot.appGroupSuite)
     private var shownNews: CompanionWidgetSnapshot?
@@ -75,8 +86,9 @@ public final class WatchStationViewModel: ObservableObject {
     private var previousRecoveryIds: Set<String> = []
     private var previousHandoffId: String?
     private var previousMissionState: String?
-    /// The pairing all of the above is about.
-    private var shownPairing = 0
+    /// The pairing all of the above is from. The pages hand it back with whatever the person does
+    /// on them: that is meant for this PC and for no later one (`isStillMeant`, `goesOn`).
+    private(set) var station: PairedStation
     private var pollTask: Task<Void, Never>?
 
     public init(
@@ -88,8 +100,10 @@ public final class WatchStationViewModel: ObservableObject {
         self.approvalClient = approvalClient
         self.pttController = pttController
         self.credentialStore = credentialStore
+        self.station = credentialStore.beforeAny
         self.outbox = outbox
         self.localQuietMode = sharedDefaults?.bool(forKey: Self.quietKey) ?? false
+        self.speakRepliesAloud = !(sharedDefaults?.bool(forKey: Self.unreadKey) ?? false)
         #if canImport(WatchKit)
         self.hapticEngine = WatchHapticEngine(driver: WatchKitHapticDriver())
         #else
@@ -165,18 +179,20 @@ public final class WatchStationViewModel: ObservableObject {
         audio.stopSpeaking()
     }
 
-    func answer(_ question: WatchQuestion, allow: Bool) async {
+    func answer(_ question: WatchQuestion, allow: Bool, for station: PairedStation) async {
         // The page offers no answer then; this keeps it so whatever the page does.
         guard question.place == .here else { return }
         begin(on: question.id)
         switch question.source {
-        case let .approval(card): await decide(card: card, allow: allow)
-        case let .recovery(proposal): await decideRecovery(proposal: proposal, allow: allow)
+        case let .approval(card): await decide(card: card, allow: allow, for: station)
+        case let .recovery(proposal): await decideRecovery(proposal: proposal, allow: allow, for: station)
         }
     }
 
     /// Keeps what the watch face shows up to date, and has it drawn again only for news.
-    private func keep(_ news: CompanionWidgetSnapshot) {
+    private func keep(_ said: CompanionWidgetSnapshot, from station: PairedStation) {
+        var news = said
+        news.station = station.pin?.hex
         news.save()
         if let shown = shownNews, !news.isNews(after: shown) { return }
         shownNews = news
@@ -220,24 +236,89 @@ public final class WatchStationViewModel: ObservableObject {
         pollTask = nil
     }
 
+    /// Asks how things stand. Once more when the pairing changed meanwhile: what the PC before
+    /// said is not shown.
     public func refresh() async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        let pairing = await credentialStore.pairingNumber
-        if pairing != shownPairing {
-            forgetWhatThePCSaid()
-            shownPairing = pairing
+        while !Task.isCancelled {
+            await followPairing()
+            let asked = station
+            await ask(asked)
+            if await lasts(asked) { return }
         }
+    }
 
+    /// The iPhone said something about the pairing or a sign-in.
+    func pairingWasSaid() async {
+        await followPairing()
+        await refresh()
+    }
+
+    /// Takes the pairing as it is now. Nothing of one PC stays when the phone has another one, or
+    /// none, and what is being said or answered at that moment was for the one before.
+    private func followPairing() async {
+        let now = await credentialStore.paired
+        guard now.isLater(than: station) else { return }
+        let before = station
+        station = now
+        // The face may have been cleared for it, so what comes next is news there.
+        shownNews = nil
+        // Also when the watch knew no PC: the iPhone asked for it then, maybe one it has left.
+        forgetWhatThePCSaid()
+        // After a start the watch hears which PC it is a moment later. What he began by then,
+        // a recording above all, was for no other one.
+        guard before.pin != nil else { return }
+        let wasDoing = audio.isRecording || pttBusy || handoffBusy || isSendingOutbox
+            || !busyApprovalIds.isEmpty || !busyRecoveryIds.isEmpty
+        WatchFaceNews.forget()
+        bannerMessage = nil
+        quickPrompt = ""
+        if audio.isRecording { _ = audio.stopRecording() }
+        if wasDoing {
+            begin(on: Self.talkPage)
+            bannerMessage = Self.isOverWords
+        }
+        queuedOutboxCount = await outbox.list().count
+    }
+
+    /// The answer of the store takes a moment, in which the next pairing may have been taken over
+    /// here already: so both are asked.
+    private func lasts(_ station: PairedStation) async -> Bool {
+        let isCurrent = await station.isCurrent
+        return isCurrent && !self.station.isLater(than: station)
+    }
+
+    /// Whether what the person just did may be done. The work of a button starts a moment after the
+    /// finger, and the iPhone may have another PC by then, or none.
+    private func isStillMeant(for shown: PairedStation) async -> Bool {
+        // Before the watch hears of any PC nothing is meant for another one.
+        guard shown.pin != nil else { return true }
+        if await lasts(shown) { return true }
+        await followPairing()
+        begin(on: Self.talkPage)
+        bannerMessage = Self.notSentWords
+        return false
+    }
+
+    /// False once `station` is no longer the paired one: then nothing of what was done for it is
+    /// sent on, kept or shown.
+    private func goesOn(_ station: PairedStation) async -> Bool {
+        if await lasts(station) { return true }
+        await followPairing()
+        if station.pin == nil { bannerMessage = Self.notPairedWords }
+        return false
+    }
+
+    private func ask(_ station: PairedStation) async {
         let outcome = await approvalClient.fetchCompanionState(
             requireSession: false,
-            using: credentialStore
+            using: station
         )
-        let handoffOutcome = await approvalClient.fetchPendingHandoff(using: credentialStore)
+        let handoffOutcome = await approvalClient.fetchPendingHandoff(using: station)
         queuedOutboxCount = await outbox.list().count
-        // The phone has another PC by now, or none: what the one before said is not shown.
-        guard await credentialStore.pairingNumber == pairing else { return }
+        guard await lasts(station) else { return }
 
         let nextHandoff: PendingHandoffCard?
         if case let .ok(handoffResp) = handoffOutcome {
@@ -250,15 +331,13 @@ public final class WatchStationViewModel: ObservableObject {
         case let .ok(newState):
             viaPhoneRelay = false
             isReachable = true
-            await triggerTransitionHaptics(newState, pendingHandoff: nextHandoff)
             state = newState
             pendingHandoff = nextHandoff
             reachNotice = nil
-            keep(CompanionWidgetSnapshot(from: newState, pendingHandoff: nextHandoff))
+            keep(CompanionWidgetSnapshot(from: newState, pendingHandoff: nextHandoff), from: station)
+            await triggerTransitionHaptics(newState, pendingHandoff: nextHandoff)
         case .unpaired:
-            if await tryRelayStatusRefresh() {
-                return
-            }
+            if await askThroughPhone(for: station) { return }
             viaPhoneRelay = false
             isReachable = false
             pendingHandoff = nil
@@ -273,51 +352,57 @@ public final class WatchStationViewModel: ObservableObject {
             isReachable = false
             reachNotice = reason
         case .unreachable:
-            if await tryRelayStatusRefresh() {
-                return
-            }
+            if await askThroughPhone(for: station) { return }
             viaPhoneRelay = false
             isReachable = false
             reachNotice = "Can't reach your PC"
         }
     }
 
-    /// Nothing of one PC stays when the phone has another one, or none.
     private func forgetWhatThePCSaid() {
         state = nil
         pendingHandoff = nil
         claimedHandoffSummary = nil
         lastTranscript = nil
         lastReply = nil
-        bannerMessage = nil
+        isReachable = false
+        viaPhoneRelay = false
+        reachNotice = nil
+        audio.stopSpeaking()
         previousApprovalIds = []
         previousRecoveryIds = []
         previousHandoffId = nil
         previousMissionState = nil
     }
 
-    private func tryRelayStatusRefresh() async -> Bool {
-        #if canImport(WatchConnectivity)
-        let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
-            WatchRelayRequest(action: .status)
-        )
-        guard case let .success(resp) = relayResult,
-              resp.ok,
-              let relayedState = resp.companionState,
-              await credentialStore.pairingNumber == shownPairing
-        else {
-            return false
+    #if canImport(WatchConnectivity)
+    /// Has the iPhone do it, when the watch can't reach the PC itself. The request names the PC:
+    /// an iPhone that has another one by now does nothing.
+    private func relay(_ request: WatchRelayRequest) async -> WatchRelayResponse? {
+        guard case let .success(answer) = await WatchConnectivityBridge.shared.sendRelayRequest(request) else {
+            return nil
         }
+        return answer
+    }
+    #endif
+
+    /// False when the iPhone can't tell either.
+    private func askThroughPhone(for station: PairedStation) async -> Bool {
+        #if canImport(WatchConnectivity)
+        let answer = await relay(WatchRelayRequest(action: .status, station: station.pin?.hex))
+        // Nothing to show then: there is another PC to ask.
+        guard await lasts(station) else { return true }
+        guard let answer, answer.ok, let relayedState = answer.companionState else { return false }
         viaPhoneRelay = true
         isReachable = true
-        await triggerTransitionHaptics(relayedState, pendingHandoff: resp.pendingHandoff)
         state = relayedState
-        pendingHandoff = resp.pendingHandoff
+        pendingHandoff = answer.pendingHandoff
         reachNotice = nil
-        if let mirroredActivity = resp.liveActivityState {
+        if let mirroredActivity = answer.liveActivityState {
             mirroredActivity.save()
         }
-        keep(CompanionWidgetSnapshot(from: relayedState, pendingHandoff: resp.pendingHandoff))
+        keep(CompanionWidgetSnapshot(from: relayedState, pendingHandoff: answer.pendingHandoff), from: station)
+        await triggerTransitionHaptics(relayedState, pendingHandoff: answer.pendingHandoff)
         return true
         #else
         return false
@@ -325,8 +410,8 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     /// 1-tap *"Continue with Astra"* handoff claim (`POST /api/handoff { action: "claim" }`).
-    public func claimHandoff(_ card: PendingHandoffCard) async {
-        guard !handoffBusy else { return }
+    public func claimHandoff(_ card: PendingHandoffCard, for station: PairedStation) async {
+        guard await isStillMeant(for: station), !handoffBusy else { return }
         begin(on: Self.handoffPage)
         handoffBusy = true
         defer { handoffBusy = false }
@@ -341,8 +426,9 @@ public final class WatchStationViewModel: ObservableObject {
         let outcome = await approvalClient.claimHandoff(
             ticketId: card.id,
             endpoint: .mobile,
-            using: credentialStore
+            using: station
         )
+        guard await goesOn(station) else { return }
         switch outcome {
         case let .claimed(resp):
             pendingHandoff = nil
@@ -371,10 +457,11 @@ public final class WatchStationViewModel: ObservableObject {
         case .unreachable:
             let reason = Self.unreachableWords
             #if canImport(WatchConnectivity)
-            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
-                WatchRelayRequest(action: .handoffClaim, ticketId: card.id)
+            let answer = await relay(
+                WatchRelayRequest(action: .handoffClaim, station: station.pin?.hex, ticketId: card.id)
             )
-            if case let .success(resp) = relayResult {
+            guard await goesOn(station) else { return }
+            if let resp = answer {
                 if resp.ok, let claimed = resp.handoffClaim {
                     viaPhoneRelay = true
                     pendingHandoff = nil
@@ -398,12 +485,12 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     /// One-tap Approve / Deny with immediate tactile click, PC-only guard, idempotency, and offline fallback.
-    public func decide(card: ApprovalCard, allow: Bool) async {
+    public func decide(card: ApprovalCard, allow: Bool, for station: PairedStation) async {
         if card.effectivePcOnly {
             bannerMessage = Self.pcOnlyWords
             return
         }
-        guard !busyApprovalIds.contains(card.id) else { return }
+        guard await isStillMeant(for: station), !busyApprovalIds.contains(card.id) else { return }
         busyApprovalIds.insert(card.id)
         defer { busyApprovalIds.remove(card.id) }
 
@@ -418,9 +505,10 @@ public final class WatchStationViewModel: ObservableObject {
             id: card.id,
             allow: allow,
             title: card.title,
-            using: credentialStore,
+            using: station,
             fallbackOutbox: nil
         )
+        guard await goesOn(station) else { return }
 
         switch outcome {
         case .settled:
@@ -452,14 +540,16 @@ public final class WatchStationViewModel: ObservableObject {
             // Automatic bidirectional WatchConnectivity relay fallback (never relays pcOnly!).
             let relayReq = WatchRelayRequest(
                 action: allow ? .approve : .deny,
+                station: station.pin?.hex,
                 approvalId: card.id,
                 allow: allow,
                 pcOnly: card.effectivePcOnly,
                 sensitive: card.sensitive ?? false,
                 metadataText: "\(card.title) \(card.command) \(card.reason)"
             )
-            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(relayReq)
-            if case let .success(resp) = relayResult {
+            let answer = await relay(relayReq)
+            guard await goesOn(station) else { return }
+            if let resp = answer {
                 if resp.ok {
                     viaPhoneRelay = true
                     bannerMessage = allow ? "Allowed once: \(card.title)" : "Not allowed: \(card.title)"
@@ -479,18 +569,20 @@ public final class WatchStationViewModel: ObservableObject {
                 }
             }
             #endif
-            if await outbox.enqueueApproval(id: card.id, allow: allow, title: card.title) != nil {
-                bannerMessage = Self.answerWaitsWords
-            } else {
-                bannerMessage = reason
-            }
+            let waiting = await outbox.enqueueApproval(id: card.id, allow: allow, title: card.title, for: station)
+            guard await goesOn(station) else { return }
+            bannerMessage = waiting == nil ? reason : Self.answerWaitsWords
         }
         queuedOutboxCount = await outbox.list().count
     }
 
     /// Phase 2 Hybrid Recovery Approve / Deny (`POST /api/mission/inbox/act { action: "decide_recovery" }`).
     /// Strictly refuses `pcOnly` proposals locally and surfaces `403 pc-only-approval` / `401 fresh-biometric`.
-    public func decideRecovery(proposal: HybridRecoveryProposal, allow: Bool) async {
+    public func decideRecovery(
+        proposal: HybridRecoveryProposal,
+        allow: Bool,
+        for station: PairedStation
+    ) async {
         if proposal.effectivePcOnly {
             bannerMessage = Self.pcOnlyWords
             return
@@ -499,7 +591,7 @@ public final class WatchStationViewModel: ObservableObject {
             bannerMessage = "She tried twice and stopped."
             return
         }
-        guard !busyRecoveryIds.contains(proposal.proposalId) else { return }
+        guard await isStillMeant(for: station), !busyRecoveryIds.contains(proposal.proposalId) else { return }
         busyRecoveryIds.insert(proposal.proposalId)
         defer { busyRecoveryIds.remove(proposal.proposalId) }
 
@@ -513,8 +605,9 @@ public final class WatchStationViewModel: ObservableObject {
         let result = await approvalClient.decideRecovery(
             proposal: proposal,
             allow: allow,
-            using: credentialStore
+            using: station
         )
+        guard await goesOn(station) else { return }
         switch result {
         case let .success(actResp):
             bannerMessage = allow
@@ -546,6 +639,7 @@ public final class WatchStationViewModel: ObservableObject {
             #if canImport(WatchConnectivity)
             let relayReq = WatchRelayRequest(
                 action: .decideRecovery,
+                station: station.pin?.hex,
                 proposalId: proposal.proposalId,
                 taskId: proposal.taskId.isEmpty ? nil : proposal.taskId,
                 allow: allow,
@@ -553,8 +647,9 @@ public final class WatchStationViewModel: ObservableObject {
                 sensitive: proposal.sensitive,
                 metadataText: "\(proposal.proposedStepTitle) \(proposal.proposedCommandPreview)"
             )
-            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(relayReq)
-            if case let .success(resp) = relayResult {
+            let answer = await relay(relayReq)
+            guard await goesOn(station) else { return }
+            if let resp = answer {
                 if resp.ok {
                     viaPhoneRelay = true
                     bannerMessage = resp.message ?? (allow ? "Allowed once." : "Not allowed.")
@@ -574,7 +669,9 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     /// Toggles voice Push-to-Talk recording and uploads the clip on stop.
-    public func toggleVoicePushToTalk() async {
+    public func toggleVoicePushToTalk(for shown: PairedStation) async {
+        // A recording for the PC before is over by then, and "Send" must not start another one.
+        guard await isStillMeant(for: shown) else { return }
         begin(on: Self.talkPage)
         if audio.isRecording {
             await sendRecording()
@@ -604,9 +701,12 @@ public final class WatchStationViewModel: ObservableObject {
 
     /// Sends dictated/typed Push-to-Talk text to `POST /api/companion/ptt` with automatic
     /// WatchConnectivity iPhone relay fallback before queueing offline.
-    public func sendTextPushToTalk() async {
+    public func sendTextPushToTalk(for shown: PairedStation) async {
+        guard await isStillMeant(for: shown) else { return }
         let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !pttBusy else { return }
+        let station = self.station
+        let message = UUID()
         quickPrompt = ""
         begin(on: Self.talkPage)
         pttBusy = true
@@ -614,26 +714,33 @@ public final class WatchStationViewModel: ObservableObject {
 
         let outcome = await pttController.sendText(
             prompt,
-            using: credentialStore,
+            id: message,
+            using: station,
             fallbackOutbox: nil
         )
+        guard await goesOn(station) else { return }
         if case .unreachable = outcome {
             #if canImport(WatchConnectivity)
-            let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+            let answer = await relay(
                 WatchRelayRequest(
+                    requestId: message.uuidString,
                     action: .ptt,
+                    station: station.pin?.hex,
                     text: prompt,
                     waitForReplyMs: WatchPTTController.defaultWaitForReplyMs
                 )
             )
-            if case let .success(resp) = relayResult, resp.ok, let ptt = resp.pttResponse {
+            guard await goesOn(station) else { return }
+            if let answer, answer.ok, let ptt = answer.pttResponse {
                 viaPhoneRelay = true
                 await handlePTTOutcome(ptt.status == "accepted" ? .accepted(ptt) : .replied(ptt))
                 return
             }
             #endif
-            if let queued = await outbox.enqueue(prompt, kind: .say) {
-                await handlePTTOutcome(.queuedOffline(queued))
+            let waiting = await outbox.enqueue(prompt, id: message, for: station)
+            guard await goesOn(station) else { return }
+            if let waiting {
+                await handlePTTOutcome(.queuedOffline(waiting))
                 return
             }
         }
@@ -641,28 +748,35 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     private func sendVoiceClip(_ wav: Data) async {
+        let station = self.station
+        let message = UUID()
         pttBusy = true
         defer { pttBusy = false }
 
         let outcome = await pttController.sendAudio(
             wav,
+            id: message,
             mimeType: "audio/wav",
             mode: .binaryWav,
-            using: credentialStore
+            using: station
         )
+        guard await goesOn(station) else { return }
         if case .unreachable = outcome {
             #if canImport(WatchConnectivity)
             // Keep base64 voice clips strictly within the 64 KiB WatchConnectivity relay ceiling.
             if wav.count <= 44 * 1024 {
-                let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
+                let answer = await relay(
                     WatchRelayRequest(
+                        requestId: message.uuidString,
                         action: .ptt,
+                        station: station.pin?.hex,
                         audioBase64: wav.base64EncodedString(),
                         mimeType: "audio/wav",
                         waitForReplyMs: WatchPTTController.defaultWaitForReplyMs
                     )
                 )
-                if case let .success(resp) = relayResult, resp.ok, let ptt = resp.pttResponse {
+                guard await goesOn(station) else { return }
+                if let answer, answer.ok, let ptt = answer.pttResponse {
                     viaPhoneRelay = true
                     await handlePTTOutcome(ptt.status == "accepted" ? .accepted(ptt) : .replied(ptt))
                     return
@@ -674,19 +788,18 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     private func handlePTTOutcome(_ outcome: PTTOutcome) async {
-        queuedOutboxCount = await outbox.list().count
         switch outcome {
         case let .replied(response):
             lastTranscript = response.transcript
-            lastReply = response.reply
+            lastReply = response.words ?? Self.answersThereWords
             bannerMessage = nil
-            if speakRepliesAloud, let reply = response.reply {
-                audio.speakReply(reply)
+            if speakRepliesAloud, !isInBackground, let words = response.words {
+                audio.speakReply(words)
             }
             await refresh()
         case let .accepted(response):
             lastTranscript = response.transcript
-            lastReply = response.reply ?? "She heard you and answers at your PC."
+            lastReply = response.words ?? Self.answersThereWords
             bannerMessage = nil
         case .queuedOffline:
             bannerMessage = Self.wordsWaitWords
@@ -701,17 +814,20 @@ public final class WatchStationViewModel: ObservableObject {
         case .unreachable:
             bannerMessage = Self.unreachableWords
         }
+        queuedOutboxCount = await outbox.list().count
     }
 
     /// Flushes queued approvals, messages, and offline turns once connected.
-    public func flushOutbox() async {
-        guard !isSendingOutbox else { return }
+    public func flushOutbox(for shown: PairedStation) async {
+        guard await isStillMeant(for: shown), !isSendingOutbox else { return }
+        let station = self.station
         begin(on: Self.statusPage)
         isSendingOutbox = true
         defer { isSendingOutbox = false }
-        let flushed = await outbox.flush(using: credentialStore)
-        _ = await approvalClient.flushOfflineTurns(from: outbox, using: credentialStore)
+        let flushed = await outbox.flush(using: station)
+        _ = await approvalClient.flushOfflineTurns(from: outbox, using: station)
         queuedOutboxCount = await outbox.list().count
+        guard await goesOn(station) else { return }
         if let notice = flushed.notice {
             bannerMessage = notice
         } else if queuedOutboxCount > 0 {
@@ -771,6 +887,22 @@ public final class WatchStationViewModel: ObservableObject {
     }
 }
 
+/// What the watch face and the Smart Stack show of a PC.
+enum WatchFaceNews {
+    static func forget() {
+        CompanionWidgetSnapshot(displayStatus: .offline).save()
+        AstraLiveActivitySnapshotState.clear()
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+    }
+}
+
+extension Notification.Name {
+    /// The iPhone said something about the pairing or a sign-in, and the watch has taken it.
+    static let astraPairingWasSaid = Notification.Name("app.astranavi.station.pairingWasSaid")
+}
+
 private struct NoopWatchHapticDriver: HapticDriver {
     func play(_ cue: WatchHapticCue) async {}
 }
@@ -811,11 +943,13 @@ public struct WatchStationView: View {
     }
 
     public var body: some View {
+        // Read together with what the pages show, and handed back with every tap on them.
+        let station = model.station
         TabView(selection: $page) {
             WatchTalkPage(model: model, isInFront: page == WatchStationViewModel.talkPage)
                 .tag(WatchStationViewModel.talkPage)
             if let card = model.pendingHandoff {
-                handoffPage(card)
+                handoffPage(card, from: station)
                     .tag(WatchStationViewModel.handoffPage)
             }
             ForEach(model.questions) { question in
@@ -824,7 +958,9 @@ public struct WatchStationView: View {
                     isBusy: model.isBusy(question),
                     result: model.result(on: question.id),
                     onCloseResult: { model.closeResult() },
-                    onAnswer: { allow in Task { await model.answer(question, allow: allow) } }
+                    onAnswer: { allow in
+                        Task { await model.answer(question, allow: allow, for: station) }
+                    }
                 )
                 .tag(question.id)
             }
@@ -833,10 +969,14 @@ public struct WatchStationView: View {
         }
         .tabViewStyle(.page)
         .navigationTitle("Astra")
+        .onReceive(NotificationCenter.default.publisher(for: .astraPairingWasSaid)) { _ in
+            Task { await model.pairingWasSaid() }
+        }
         .onAppear { model.startPolling() }
         .onDisappear { model.stopPolling() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { model.startPolling() } else { model.stopPolling() }
+            model.isInBackground = phase == .background
         }
         .onChange(of: model.pages) { pages in
             // The page in front was answered or taken back: what came of it is on the first.
@@ -847,7 +987,7 @@ public struct WatchStationView: View {
         }
     }
 
-    private func handoffPage(_ card: PendingHandoffCard) -> some View {
+    private func handoffPage(_ card: PendingHandoffCard, from station: PairedStation) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Go on from the PC")
@@ -862,7 +1002,7 @@ public struct WatchStationView: View {
                     WatchResult(text: result, onClose: { model.closeResult() })
                 }
                 Button(model.handoffBusy ? "One moment" : "Go on here") {
-                    Task { await model.claimHandoff(card) }
+                    Task { await model.claimHandoff(card, for: station) }
                 }
                 .buttonStyle(.watchMain)
                 .disabled(model.handoffBusy)
@@ -880,6 +1020,7 @@ private struct WatchTalkPage: View {
     let isInFront: Bool
 
     var body: some View {
+        let station = model.station
         ScrollView {
             VStack(spacing: 12) {
                 WatchMoodFaceView(
@@ -899,7 +1040,7 @@ private struct WatchTalkPage: View {
                 }
 
                 Button {
-                    Task { await model.toggleVoicePushToTalk() }
+                    Task { await model.toggleVoicePushToTalk(for: station) }
                 } label: {
                     Label(talkWords, systemImage: model.isRecording ? "stop.fill" : "mic.fill")
                 }
@@ -916,7 +1057,7 @@ private struct WatchTalkPage: View {
                     .font(WatchType.body)
                     .disabled(model.pttBusy)
                     .onSubmit {
-                        Task { await model.sendTextPushToTalk() }
+                        Task { await model.sendTextPushToTalk(for: station) }
                     }
 
                 if let reply = model.lastReply {
@@ -949,8 +1090,8 @@ private struct WatchTalkPage: View {
     }
 }
 
-/// One question of hers, whole: what it is, why, and exactly what will run. The answers come
-/// after the end of the command, the safe one first.
+/// One question of hers, whole: what it is, what the PC has checked about it, exactly what will
+/// run, and why she asks. The answers come after the end of it, the safe one first.
 private struct WatchQuestionPage: View {
     let question: WatchQuestion
     let isBusy: Bool
@@ -982,14 +1123,18 @@ private struct WatchQuestionPage: View {
                 Text(heading)
                     .font(WatchType.small)
                     .foregroundStyle(Color.watchSun)
-                Text(question.title)
+                Text(question.shown(question.title))
                     .font(WatchType.title)
                     .foregroundStyle(Color.watchText)
                     .accessibilityAddTraits(.isHeader)
-                if !question.why.isEmpty {
-                    Text(question.why)
-                        .font(WatchType.small)
-                        .foregroundStyle(Color.watchSoft)
+                if let facts = question.facts {
+                    fact("What it touches", facts.touches)
+                    fact("Can it be undone?", facts.undo)
+                    fact("Is anything sent?", facts.sent)
+                    if question.place != .here { hers(facts) }
+                } else {
+                    if !question.why.isEmpty { soft(question.why) }
+                    soft(QuestionFacts.missing)
                 }
                 bottom
             }
@@ -1011,19 +1156,59 @@ private struct WatchQuestionPage: View {
         }
     }
 
+    private func soft(_ text: String) -> some View {
+        Text(text)
+            .font(WatchType.small)
+            .foregroundStyle(Color.watchSoft)
+    }
+
+    private func fact(_ name: String, _ answer: QuestionFacts.Answer) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            soft(name)
+            Text(question.shown(answer.text))
+                .font(WatchType.body)
+                .foregroundStyle(ink(answer.tone))
+        }
+        .accessibilityElement(children: .combine)
+        .privacySensitive()
+    }
+
+    private func ink(_ tone: QuestionFacts.Tone) -> Color {
+        switch tone {
+        case .plain, .ok: return Color.watchText
+        case .care: return Color.watchSun
+        case .final: return Color.watchDanger
+        }
+    }
+
+    @ViewBuilder
+    private func besides(_ facts: QuestionFacts) -> some View {
+        ForEach(Array(facts.warnings.enumerated()), id: \.offset) { _, warning in
+            Text(warning)
+                .font(WatchType.small)
+                .foregroundStyle(Color.watchSun)
+        }
+        if !question.why.isEmpty { soft("Why: \(question.why)") }
+        hers(facts)
+    }
+
+    @ViewBuilder
+    private func hers(_ facts: QuestionFacts) -> some View {
+        if !facts.herWords.isEmpty { soft("She says: \(question.shown(facts.herWords))") }
+    }
+
     @ViewBuilder
     private var bottom: some View {
         switch question.place {
         case .here:
             if !question.command.isEmpty {
-                Text("Exactly what will run")
-                    .font(WatchType.small)
-                    .foregroundStyle(Color.watchSoft)
+                soft(question.facts?.exact.label ?? "Exactly what will run")
                 Text(question.command)
                     .font(WatchType.command)
                     .foregroundStyle(Color.watchText)
                     .privacySensitive()
             }
+            if let facts = question.facts { besides(facts) }
             if let result {
                 WatchResult(text: result, onClose: onCloseResult)
             }
@@ -1031,12 +1216,12 @@ private struct WatchQuestionPage: View {
                 .buttonStyle(.watchQuiet)
                 .disabled(isBusy || !isAwake)
             Button(isBusy ? "One moment" : "Allow once") { onAnswer(true) }
-                .buttonStyle(.watchMain)
+                .buttonStyle(question.facts?.undo.tone == .final ? .watchFinal : .watchMain)
                 .disabled(isBusy || !isAwake)
         case .onThePhone:
-            elsewhere("Read it on your phone", "The command is too long for a watch.", "iphone")
+            elsewhere("Read it on your phone", "It is too long for a watch.", "iphone")
         case .atThePC:
-            elsewhere("Answer this at your PC", WatchStationViewModel.pcOnlyWords, "desktopcomputer")
+            elsewhere("Answer this at your PC", atThePC ?? WatchStationViewModel.pcOnlyWords, "desktopcomputer")
         case .wholeAtThePC:
             elsewhere("Answer this at your PC", WatchStationViewModel.cutShortWords, "desktopcomputer")
         case .nowhere:
@@ -1044,14 +1229,18 @@ private struct WatchQuestionPage: View {
         }
     }
 
+    /// Why only the PC may answer it, when the PC says so.
+    private var atThePC: String? {
+        guard let reason = question.facts?.pcOnlyReason, !reason.isEmpty else { return nil }
+        return question.shown(reason)
+    }
+
     private func elsewhere(_ title: String, _ why: String, _ icon: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: icon)
                 .font(WatchType.title)
                 .foregroundStyle(Color.watchSun)
-            Text(why)
-                .font(WatchType.small)
-                .foregroundStyle(Color.watchSoft)
+            soft(why)
         }
         .accessibilityElement(children: .combine)
     }
@@ -1062,6 +1251,7 @@ private struct WatchStatusPage: View {
     @ObservedObject var model: WatchStationViewModel
 
     var body: some View {
+        let station = model.station
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("How things stand")
@@ -1095,7 +1285,7 @@ private struct WatchStatusPage: View {
                 }
                 if model.queuedOutboxCount > 0 {
                     Button(model.isSendingOutbox ? "Sending" : "Send what waits (\(model.queuedOutboxCount))") {
-                        Task { await model.flushOutbox() }
+                        Task { await model.flushOutbox(for: station) }
                     }
                     .buttonStyle(.watchQuiet)
                     .disabled(model.isSendingOutbox)
@@ -1136,6 +1326,9 @@ private final class WatchRelayContinuationGate: @unchecked Sendable {
 /// never in `UserDefaults`.
 public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchecked Sendable {
     public static let shared = WatchConnectivityBridge()
+
+    private let lock = NSLock()
+    private var lastNews: Task<Void, Never>?
 
     public func activate() {
         guard WCSession.isSupported() else { return }
@@ -1202,20 +1395,17 @@ public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchec
     }
 
     private func applyContext(_ context: [String: Any]) {
-        let address = context["stationAddress"] as? String
-        let pinHex = context["stationPinSha256"] as? String
-        let handOver = StationPageBridge.handOver(from: context)
-        Task {
-            if let address, let pinHex {
-                // The phone was unpaired or has another PC now: the watch keeps no way in to the one
-                // before, and nothing that was meant for it.
-                if await StationCredentialStore.shared.follow(address: address, pinHex: pinHex) {
-                    await OfflineOutboxQueue.shared.removeAll()
-                    CompanionWidgetSnapshot(displayStatus: .offline).save()
-                }
-            }
-            if let handOver {
-                await StationCredentialStore.shared.take(handOver, from: pinHex.flatMap { StationPin($0) })
+        let news = WatchPairing(context)
+        // One after the other, in the order the phone said them.
+        lock.lock()
+        defer { lock.unlock() }
+        let before = lastNews
+        lastNews = Task {
+            await before?.value
+            let isOver = await news.apply(to: .shared, outbox: .shared)
+            if isOver || news.ends(.load()) { WatchFaceNews.forget() }
+            await MainActor.run {
+                NotificationCenter.default.post(name: .astraPairingWasSaid, object: nil)
             }
         }
     }

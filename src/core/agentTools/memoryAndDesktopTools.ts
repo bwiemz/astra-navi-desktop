@@ -27,8 +27,9 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
+import { readNewNote } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
-import { mayDisagree } from "../polarity.ts";
+import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { TOOLS } from "../permissions.ts";
 import { filterSupersededMemories, overtakenNotesFor } from "../recall.ts";
 import { sanitizeVisualText } from "../riskRules.ts";
@@ -43,9 +44,11 @@ import {
   describeCorrection,
   formatMemory,
   nearNote,
+  notesItMayCorrect,
+  type OldNote,
+  MAY_CORRECT,
   replacesId,
   shownId,
-  standingOf,
   storedNoteId,
 } from "./memoryHelpers.ts";
 import type { ToolHost } from "./types.ts";
@@ -118,7 +121,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             : input.text;
           const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
           const ownerCorrectionCue =
-            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|no[,.]\s+the|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
               latestOwnerNorm,
             );
           const mangledHexReplaces =
@@ -132,6 +135,11 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             offMachine || !host.recall?.closestTopK
               ? []
               : await host.recall.closestTopK(cleanInput.text, [cleanInput.kind], 3);
+          const newNote = readNewNote(cleanInput.text, addressTerms, latestOwnerNorm);
+          // The notes his words may correct, the likeliest first. Only asked for where one is
+          // needed: every note of the kind is read for it.
+          const mayCorrect = (): OldNote[] =>
+            notesItMayCorrect(host, cleanInput.kind, closestTop, newNote, ownerMessages);
           let implicitOld: Memory | undefined;
           if (
             old === undefined &&
@@ -140,36 +148,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             hasSemanticTopK &&
             (ownerCorrectionCue || mangledHexReplaces)
           ) {
-            const sameKindActive = host.memory
-              .all()
-              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
-            const orderedPool: Memory[] = [];
-            const seenPool = new Set<string>();
-            for (const hit of closestTop) {
-              if (hit.memory.kind === cleanInput.kind && !seenPool.has(hit.memory.id)) {
-                seenPool.add(hit.memory.id);
-                orderedPool.push(hit.memory);
-              }
-            }
-            for (const m of sameKindActive) {
-              if (seenPool.has(m.id)) continue;
-              seenPool.add(m.id);
-              orderedPool.push(m);
-            }
-            for (const cand of orderedPool) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
-              if (standing.someoneElse) continue;
-              const crossRef = ownerReferencesOldNoteCrossScript(
-                cand.text,
-                cleanInput.text,
-                ownerMessages,
-                addressTerms,
-              );
-              if (crossRef || standing.related) {
-                implicitOld = cand;
-                break;
-              }
-            }
+            implicitOld = mayCorrect().find(
+              ({ disagrees, crossRef, sharesWords }) => disagrees || crossRef || sharesWords,
+            )?.memory;
           }
           const effectiveOld = old ?? implicitOld;
 
@@ -385,52 +366,13 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             provenanceEnvelope.badgeClass === "owner_told" &&
             provenanceEnvelope.writeAuthority > 0
           ) {
-            const sameKindActive = host.memory
-              .all()
-              .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
-            const seenCandIds = new Set<string>();
-            const supersedeCandidates: Memory[] = [];
-            const isAboutSomeoneElse = (m: Memory): boolean =>
-              standingOf(m.text, cleanInput.text, addressTerms).someoneElse;
-            for (const entry of closestTop) {
-              if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
-                seenCandIds.add(entry.memory.id);
-                if (!isAboutSomeoneElse(entry.memory)) supersedeCandidates.push(entry.memory);
-              }
-            }
-            for (const m of sameKindActive) {
-              if (supersedeCandidates.length >= 3) break;
-              if (seenCandIds.has(m.id)) continue;
-              const standing = standingOf(m.text, cleanInput.text, addressTerms);
-              if (standing.someoneElse) continue;
-              const crossRel = ownerReferencesOldNoteCrossScript(
-                m.text,
-                cleanInput.text,
-                ownerMessages,
-                addressTerms,
-              );
-              if (standing.related || crossRel) {
-                seenCandIds.add(m.id);
-                supersedeCandidates.push(m);
-              }
-            }
-
             let targetToSupersede: Memory | null = null;
-            for (const cand of supersedeCandidates.slice(0, 3)) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
-              const crossRef = ownerReferencesOldNoteCrossScript(
-                cand.text,
-                cleanInput.text,
-                ownerMessages,
-                addressTerms,
-              );
-              const polarityDiff =
-                standing.denied || (crossRef && mayDisagree(cleanInput.text, cand.text));
-              const shouldCheckContradiction =
-                unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
-              if (!shouldCheckContradiction) continue;
-
-              let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
+            const isCorrection = unknown !== undefined || ownerCorrectionCue;
+            for (const candidate of mayCorrect().slice(0, MAY_CORRECT)) {
+              const { memory: cand, crossRef } = candidate;
+              const isDenied = candidate.standing === "denied" || candidate.disagrees;
+              if (!isCorrection && !isDenied && !crossRef) continue;
+              let contradicts = isDenied || (crossRef && ownerCorrectionCue);
               if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
                 const verdict = await verifier.verifyContradiction({
                   newText: cleanInput.text,
@@ -440,12 +382,8 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                   allowNli: verifier.isNliOnDisk(),
                 });
                 contradicts = verdict.related && verdict.contradicts;
-              } else if (
-                !contradicts &&
-                (ownerCorrectionCue || unknown !== undefined) &&
-                standing.sameMatter
-              ) {
-                contradicts = true;
+              } else if (!contradicts && isCorrection) {
+                contradicts = candidate.sharesWords;
               }
               if (contradicts) {
                 targetToSupersede = cand;
@@ -469,7 +407,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             }
           }
 
-          const near = offMachine ? null : nearNote(host, cleanInput, closest, addressTerms);
+          const near = offMachine ? null : nearNote(host, cleanInput, closest, newNote);
           const { memory, merged } = await host.memory.save(note);
           const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
           const saved =
@@ -581,6 +519,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           // Two lines: her words for the search and his request are read as separate sentences.
           const saidNow = host.currentOwnerMessage?.() ?? "";
           const queryForSupersede = `${input.query}\n${saidNow}`.trim();
+          const past = namesPast(input.query) || isHistoricalMemoryQuery(saidNow);
           const userAddress = host.userAddress?.();
           const saved = host.memory.all();
           const found = [
@@ -589,9 +528,11 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               saved,
               queryForSupersede,
               userAddress,
+              past,
             ),
             ...overtakenNotesFor(queryForSupersede, saved, {
               userAddress,
+              past,
               exclusionPolicy: host.exclusionPolicy ?? null,
               saidBefore: host.ownerWords?.().findLast((said) => said !== saidNow),
               skip: ({ id }) => rawFound.some((memory) => memory.id === id),

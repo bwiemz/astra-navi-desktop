@@ -64,4 +64,14 @@ describe("the PC's own question about a mission's step", () => {
     );
     expect(await ask("ls")).toBe("On this PC:\n    ls\n\nIt changes something.");
   });
+
+  it("lists the places when there are several, each by its name", async () => {
+    const place = { startsIn: null, home: "/home/kim", platform: "linux" as const };
+    const about = async (command: string): Promise<string[]> =>
+      (await ask(command, commandFacts(command, place, { title: "Run it?" }))).split("\n");
+    const several = await about("rm -rf ~/Pictures ~/notes '/srv/a; b'");
+    expect(several[0]).toMatch(/listed below$/);
+    expect(several).toContain('Places: Pictures; notes; "/srv/a; b"');
+    expect((await about("rm -rf ~/Pictures")).join("\n")).not.toContain("Places:");
+  });
 });

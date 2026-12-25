@@ -716,10 +716,11 @@ function isOnlyCppRelativeTail(text: string, ref: string): boolean {
     const idx = text.indexOf(ref, pos);
     if (idx === -1) break;
     found += 1;
-    const beforeNorm = text.slice(0, idx).replace(/\\/g, "/");
-    if (!/(?:^|\/|\s)[A-Za-z][A-Za-z0-9_-]*\+\+$/.test(beforeNorm)) {
-      return false;
-    }
+    // Only the name right before it is looked at: a text may hold thousands of paths.
+    if (!text.endsWith("++", idx)) return false;
+    let start = idx;
+    while (start > 0 && !/[\\/\s]/.test(text[start - 1] ?? "")) start -= 1;
+    if (!/^[A-Za-z][A-Za-z0-9_-]*\+\+$/.test(text.slice(start, idx))) return false;
     pos = idx + 1;
   }
   return found > 0;

@@ -6,6 +6,7 @@ import {
 } from "../shellSnapshotTargets/fileMutatingTargets.ts";
 import {
   READONLY_SNAPSHOT_SAFE_BINS,
+  hasArgumentRule,
   validateReadOnlyBinArgs,
 } from "../shellSnapshotTargets/wrapperAndReadOnly.ts";
 import { ASSIGNMENT, scanShell, shellTokens, type ShellWord } from "../shellWords.ts";
@@ -31,6 +32,8 @@ export interface Pick {
   namesMayBeOptions: boolean;
   /** Written with a `/` at its end: behind a link, the folder it leads to is meant. */
   slash?: true;
+  /** What is copied there: a link among these replaces what stands there, and is not followed. */
+  from?: string[];
   /** When it is a folder, the thing of this name in it is what changes (`cp a.txt folder`). */
   into?: string;
 }
@@ -47,6 +50,8 @@ export interface Deed {
   itself?: true;
   /** It can put a link or another folder where a path in the same line leads. */
   relinks?: true;
+  /** The program that does it; absent for what the shell does itself (a redirection). */
+  program?: string;
 }
 
 export interface CommandReading {
@@ -90,7 +95,7 @@ export function readCommand(
       if (folder === null) return null;
       continue;
     }
-    deeds.push(readPart(part.words, folder, home));
+    deeds.push({ ...readPart(part.words, folder, home), program: part.words[0]?.text ?? "" });
     for (const target of part.writes) {
       const pick = target.dynamic ? null : writtenPick(target.text, folder, home);
       deeds.push(pick ? { kind: "write", picks: [pick], folders: false } : UNKNOWN);
@@ -120,11 +125,13 @@ const newPart = (): Part => ({ words: [], writes: [], reads: [] });
 
 /** The commands of a line that is nothing but simple commands in a row; null for any other. */
 export function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
+  const { tokens, understood } = shellTokens(command, false);
+  if (!understood) return null;
   const parts: Part[] = [];
   const ops: string[] = [];
   let part = newPart();
   let redirect: string | null = null;
-  for (const token of shellTokens(command, false)) {
+  for (const token of tokens) {
     if (token.kind === "op") {
       if (redirect !== null || !["&&", "||", ";", "\n", "|"].includes(token.op)) return null;
       if (part.words.length > 0) {
@@ -166,8 +173,6 @@ export function splitLine(command: string): { parts: Part[]; ops: string[] } | n
 const RM_LONG = new Set([
   "--force", "--interactive", "--recursive", "--dir", "--verbose", "--preserve-root", "--one-file-system",
 ]); // prettier-ignore
-/** A name found by a leading wildcard could be an option that makes these write or run something. */
-const OPTIONS_CAN_CHANGE = new Set(["sort", "uniq", "rg", "date"]);
 
 export function readPart(words: readonly ShellWord[], folder: string | null, home: string): Deed {
   const [first, ...rest] = words;
@@ -223,11 +228,14 @@ export function readPart(words: readonly ShellWord[], folder: string | null, hom
     const picks: Pick[] = [];
     for (const word of rest) {
       if (!word.dynamic && word.text.startsWith("-")) continue;
-      const pick = pickOf(word, folder, home, !OPTIONS_CAN_CHANGE.has(program));
-      if (pick === null || pick.namesMayBeOptions) return UNKNOWN;
+      // A name found by a leading wildcard could be an option that makes it write or run something.
+      const pick = pickOf(word, folder, home, !hasArgumentRule(program));
+      if (pick === null) return UNKNOWN;
       picks.push(pick);
     }
-    return validateReadOnlyBinArgs(program, texts) && isReadOnlyWords([program, ...texts])
+    // A wildcard may stand for several names: the second one `uniq` is given, it writes.
+    const given = rest.flatMap(({ text, dynamic }) => (dynamic ? [text, text] : [text]));
+    return validateReadOnlyBinArgs(program, given) && isReadOnlyWords([program, ...given])
       ? { kind: "look", picks, folders: true }
       : UNKNOWN;
   }
@@ -240,10 +248,16 @@ export function readPart(words: readonly ShellWord[], folder: string | null, hom
         ? extractFileMutatingTargets(program, texts)
         : null;
   if (plan?.determinable !== true) return UNKNOWN;
-  const picks = plan.targets.map((target) =>
-    writtenPick(typeof target === "string" ? target : target.path, folder, home),
-  );
-  if (!picks.every((pick) => pick !== null)) return UNKNOWN;
+  const picks: Pick[] = [];
+  for (const { path, way, from = [] } of plan.targets) {
+    const pick = writtenPick(path, folder, home);
+    if (pick === null) return UNKNOWN;
+    if (way === "copyLinks") {
+      pick.from = from.flatMap((source) => absolutePath(source, folder, home) ?? []);
+    }
+    picks.push(pick);
+  }
+  const ways = new Set(plan.targets.map((target) => target.way));
   // `tee` without a file only passes on what it is fed.
   if (picks.length === 0) return { kind: "look", picks, folders: false };
   const last = picks.at(-1);
@@ -253,19 +267,15 @@ export function readPart(words: readonly ShellWord[], folder: string | null, hom
     kind: "write",
     picks,
     folders: true,
-    ...(REPLACES_LINKS.has(program) && !texts.includes("--follow-symlinks")
-      ? { itself: true }
-      : {}),
-    ...(program === "ln" || program === "mv" || (program === "cp" && copiesLinks(texts))
+    ...(ways.has(undefined) || ways.has("copyLinks") ? {} : { itself: true }),
+    // The copy `sed` keeps is of what it writes itself, and never a link.
+    ...(program !== "sed" && (ways.has("link") || ways.has("move") || ways.has("copyLinks"))
       ? { relinks: true }
       : {}),
   };
 }
 
-const REPLACES_LINKS = new Set(["mv", "ln", "sed"]);
 const MOVES_INTO = new Set(["cp", "mv", "ln"]);
-const copiesLinks = (args: readonly string[]): boolean =>
-  args.some((arg) => /^-(?:-|[^-]*[adlPrRs])/.test(arg));
 
 /** The name `cp a.txt folder` gives the copy, when the line has that form; null otherwise. */
 function movedInto(args: readonly string[]): string | null {
@@ -323,6 +333,8 @@ function absolutePath(text: string, folder: string | null, home: string): string
   if (text === "" || /^[A-Za-z][\w+.-]*:/.test(text)) return null;
   const isHome = text === "~" || text.startsWith("~/");
   if (text.startsWith("~") && !isHome) return null;
+  // Here a `\` is a sign in a name, which a look at the disk reads as a `/`.
+  if (text.includes("\\")) return null;
   // Through a link, `..` is not the folder the text names.
   if (/(?:^|\/)\.\.(?:\/|$)/.test(text)) return null;
   const whole = isHome ? home + text.slice(1) : text;

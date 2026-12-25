@@ -567,6 +567,15 @@ export class LlamaVisionSidecar implements VisionDescriber {
     this.lastError = err instanceof Error ? err.message : String(err);
   }
 
+  private inBackoff(): boolean {
+    return Date.now() < this.backoffUntilMs;
+  }
+
+  /** Counts a look that failed, unless it was called off or the reader was put away meanwhile. */
+  private noteFailure(err: unknown, genAtStart: number, signal: AbortSignal | undefined): void {
+    if (this.disposeGeneration !== genAtStart || err instanceof SidecarDisposedError) return;
+    if (!signal?.aborted) this.recordFailure(err);
+  }
 
   /** Reports whether native vision is ready, needs small vision weights, or needs `llama-server`. */
   status(): VisionSidecarStatus {
@@ -902,10 +911,14 @@ export class LlamaVisionSidecar implements VisionDescriber {
     const { payload, signal } = request;
     const gen = this.disposeGeneration;
     if (!conn.oneSlot) return this.sendToServer(conn, payload, signal);
+    const failuresBefore = this.consecutiveFailures;
     const endTurn = await this.turns.take(signal, request.urgent);
     if (!endTurn) return null;
     try {
-      if (this.disposeGeneration !== gen || Date.now() < this.backoffUntilMs) return null;
+      // One look that failed during the wait says little about the server: this one tries it. After
+      // two in a row those still waiting are let go, or each would run into its own timeout.
+      const failuresMeanwhile = this.consecutiveFailures - failuresBefore;
+      if (this.disposeGeneration !== gen || (this.inBackoff() && failuresMeanwhile > 1)) return null;
       if (request.ambient === true && this.opts.gpuBusy?.() === true) {
         await this.unloadForGameMode();
         return null;
@@ -913,6 +926,10 @@ export class LlamaVisionSidecar implements VisionDescriber {
       // The server may have been put away or started anew during the wait.
       const current = await this.ensureReady(signal);
       return current ? await this.sendToServer(current, payload, signal) : null;
+    } catch (err) {
+      // Before the turn ends: the next in line goes by it.
+      this.noteFailure(err, gen, signal);
+      throw err;
     } finally {
       endTurn();
     }
@@ -956,6 +973,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
       const data = JSON.parse(bodyText) as {
         choices?: { message?: { content?: unknown } }[];
       };
+      this.resetBackoff();
       return { content: data?.choices?.[0]?.message?.content, baseUrl: conn.baseUrl };
     } finally {
       this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
@@ -967,9 +985,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
 
   /** Describes a PNG screenshot (or Set-of-Mark annotated PNG) using the local vision sidecar. */
   async describeImage(imagePng: Buffer, options: VisionDescribeOptions): Promise<string | null> {
-    if (Date.now() < this.backoffUntilMs) {
-      return null;
-    }
+    if (this.inBackoff()) return null;
 
     const genAtStart = this.disposeGeneration;
     try {
@@ -1014,7 +1030,6 @@ export class LlamaVisionSidecar implements VisionDescriber {
       });
       if (!answer) return null;
       const text = extractAssistantMessageText(answer.content);
-      this.resetBackoff();
       this.scheduleIdleUnload();
       const cleaned = sanitizeVisionOutput(text);
       return cleaned.length > 0 ? cleaned : null;
@@ -1023,9 +1038,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
       if (this.disposeGeneration !== genAtStart || err instanceof SidecarDisposedError) {
         return null;
       }
-      if (!options.signal?.aborted) {
-        this.recordFailure(err);
-      }
+      this.noteFailure(err, genAtStart, options.signal);
       throw err;
     }
   }
@@ -1048,9 +1061,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
       await this.unloadForGameMode();
       return null;
     }
-    if (Date.now() < this.backoffUntilMs) {
-      return null;
-    }
+    if (this.inBackoff()) return null;
 
     const startedMs = performance.now();
     const genAtStart = this.disposeGeneration;
@@ -1101,7 +1112,6 @@ export class LlamaVisionSidecar implements VisionDescriber {
       if (!answer) return null;
 
       const text = extractAssistantMessageText(answer.content);
-      this.resetBackoff();
       this.scheduleIdleUnload();
       const cleaned = sanitizeVisionOutput(text);
       if (!cleaned) return null;
@@ -1117,9 +1127,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
       if (this.disposeGeneration !== genAtStart || err instanceof SidecarDisposedError) {
         return null;
       }
-      if (!options.signal?.aborted) {
-        this.recordFailure(err);
-      }
+      this.noteFailure(err, genAtStart, options.signal);
       throw err;
     }
   }

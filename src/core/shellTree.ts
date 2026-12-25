@@ -35,6 +35,8 @@ export type ShellTree =
   | { kind: "list"; items: { tree: ShellTree; background: boolean }[] }
   /** `( ... )`: what it changes ends with it. */
   | { kind: "subshell"; body: ShellTree }
+  /** `while ...; done < list`: the redirections are for all that runs in it. */
+  | { kind: "redirected"; redirects: ShellRedirect[]; body: ShellTree }
   | { kind: "if"; condition: ShellTree; body: ShellTree; otherwise: ShellTree | null }
   | {
       kind: "loop";
@@ -64,9 +66,13 @@ class TreeReader {
   private at = 0;
   private depth = 0;
   private readonly tokens: readonly LineToken[];
+  private readonly windows: boolean;
+  /** False when a word or sign was met that has no place there in what is read here. */
+  understood = true;
 
-  constructor(tokens: readonly LineToken[]) {
+  constructor(tokens: readonly LineToken[], windows: boolean) {
     this.tokens = tokens;
+    this.windows = windows;
   }
 
   read(): ShellTree {
@@ -91,6 +97,11 @@ class TreeReader {
     return true;
   }
 
+  /** To cmd.exe brackets and the words of a Unix shell are something else. */
+  private misread(): void {
+    this.understood &&= this.windows;
+  }
+
   private skipNewlines(): void {
     while (this.op() === "\n") this.at += 1;
   }
@@ -102,12 +113,14 @@ class TreeReader {
       const op = this.op();
       if (op !== null && op !== "(") {
         if (ends.has(op)) break;
+        if (op === ")") this.misread();
         this.at += 1;
         continue;
       }
       const word = this.plainWord();
       if (word !== null && CLOSING_WORDS.has(word)) {
         if (ends.has(word)) break;
+        this.misread();
         this.at += 1;
         continue;
       }
@@ -259,6 +272,9 @@ class TreeReader {
         values.push(token.word);
         this.at += 1;
       }
+    } else if (this.tokens[this.at]?.kind === "word") {
+      // `for /d %d in (*) do ...`, for cmd.exe: what is in the brackets is no command.
+      while (this.at < this.tokens.length && this.plainWord() !== "do") this.at += 1;
     }
     while (this.op() !== null && SEPARATORS.has(this.op() ?? "")) this.at += 1;
     return this.loopBody(name, values, null);
@@ -280,21 +296,13 @@ class TreeReader {
     return { kind: "case", branches };
   }
 
-  /** The redirections after a compound command, put before it: that is when they are opened. */
-  private withRedirects(tree: ShellTree): ShellTree {
+  /** With the redirections after a compound command, if there are any. */
+  private withRedirects(body: ShellTree): ShellTree {
     const redirects: ShellRedirect[] = [];
     while (this.redirect(redirects)) {
       // Each one is read into the list.
     }
-    if (redirects.length === 0) return tree;
-    const opened: CommandNode = { kind: "command", assignments: [], words: [], redirects };
-    return {
-      kind: "list",
-      items: [
-        { tree: opened, background: false },
-        { tree, background: false },
-      ],
-    };
+    return redirects.length === 0 ? body : { kind: "redirected", redirects, body };
   }
 
   private redirect(into: ShellRedirect[]): boolean {
@@ -313,13 +321,50 @@ class TreeReader {
     return true;
   }
 
+  /** The words up to `]]`, between which `(`, `&&` and `<` are signs of the test itself. */
+  private test(): ShellWord[] {
+    const words: ShellWord[] = [];
+    while (this.at < this.tokens.length) {
+      const isEnd = this.plainWord() === "]]";
+      const token = this.tokens[this.at];
+      this.at += 1;
+      if (token?.kind === "word") words.push(token.word);
+      if (isEnd) return words;
+    }
+    this.misread();
+    return words;
+  }
+
+  /** `(a b)` behind `name=`: a list of which each word may be what the variable gives. */
+  private array(name: ShellWord): ShellWord {
+    this.at += 1;
+    const scripts = [...(name.scripts ?? [])];
+    for (; this.at < this.tokens.length && this.op() !== ")"; this.at += 1) {
+      const token = this.tokens[this.at];
+      if (token?.kind === "word") scripts.push(...(token.word.scripts ?? []));
+    }
+    this.at += 1;
+    const parts = [{ kind: "text", text: name.text } as const, { kind: "unknown" } as const];
+    return { text: name.text, dynamic: true, parts, ...(scripts.length > 0 ? { scripts } : {}) };
+  }
+
   private simple(): ShellTree | null {
     const command: CommandNode = { kind: "command", assignments: [], words: [], redirects: [] };
     for (;;) {
       if (this.redirect(command.redirects)) continue;
       const token = this.tokens[this.at];
       if (token?.kind !== "word") break;
+      const isTest = command.words.length === 0 && this.plainWord() === "[[";
       this.at += 1;
+      if (isTest) {
+        command.words.push(token.word, ...this.test());
+        continue;
+      }
+      if (this.op() === "(" && /=$/.test(token.word.text) && ASSIGNMENT.test(token.word.text)) {
+        const list = this.array(token.word);
+        (command.words.length === 0 ? command.assignments : command.words).push(list);
+        continue;
+      }
       if (command.words.length === 0 && ASSIGNMENT.test(token.word.text)) {
         command.assignments.push(token.word);
       } else command.words.push(token.word);
@@ -337,11 +382,23 @@ class TreeReader {
     }
     const empty =
       command.words.length + command.assignments.length + command.redirects.length === 0;
+    // No command goes on with a bracket, but `!(app)` is a pattern to a shell told so.
+    if (!empty && this.op() === "(") this.misread();
     return empty ? null : command;
   }
 }
 
-/** Reads a command line; `windows` reads its words as cmd.exe would. */
-export function parseShell(line: string, windows = process.platform === "win32"): ShellTree {
-  return new TreeReader(shellTokens(line, windows)).read();
+/**
+ * Reads a command line; `windows` reads its words as cmd.exe would. `understood` is false when
+ * the tree may well not be what the shell makes of the line: a quote that is never closed, a
+ * bracket out of its place.
+ */
+export function parseShell(
+  line: string,
+  windows = process.platform === "win32",
+): { tree: ShellTree; understood: boolean } {
+  const { tokens, understood } = shellTokens(line, windows);
+  const reader = new TreeReader(tokens, windows);
+  const tree = reader.read();
+  return { tree, understood: understood && reader.understood };
 }

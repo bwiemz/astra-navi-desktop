@@ -823,7 +823,10 @@ export async function openChatSession(
         return nextRouted.session;
       } else {
         const loaded = host.getLoaded();
-        if (loaded) {
+        // On her own model in this process the routed session talks through the loaded one.
+        const onLoaded =
+          route.adapter.id === "local-llama" && route.adapter.locality !== "local-loopback";
+        if (loaded && !onLoaded) {
           if (!loaded.stale) loaded.session.dispose?.();
           loaded.stale = true;
         }

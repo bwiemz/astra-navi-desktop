@@ -4,7 +4,18 @@ import type {
   MissionStepNodeView,
 } from "../../../shared/missionControl.ts";
 import { ACTION_WORDS } from "../../../shared/plainWords.ts";
-import { button, confirmInPlace, el, fold, onPress, setChildren, whenWords } from "../workbench/dom.ts";
+import {
+  button,
+  confirmInPlace,
+  el,
+  fold,
+  isHeld,
+  onPress,
+  onRelease,
+  setChildren,
+  setText,
+  whenWords,
+} from "../workbench/dom.ts";
 import { icon, type IconName } from "../workbench/icons.ts";
 import { createQuestionCard } from "../workbench/questionCard.ts";
 import { drawingOf } from "./drawing.ts";
@@ -12,7 +23,7 @@ import { drawingOf } from "./drawing.ts";
 /** One task: its steps on a thread, her question inside the step it is about, what he can do below. */
 
 export interface TaskDetailActions {
-  act(action: MissionControlAction): Promise<void>;
+  act(action: MissionControlAction): Promise<unknown>;
   answer(questionId: string, allowed: boolean): Promise<{ ok: boolean; message: string }>;
 }
 
@@ -35,12 +46,12 @@ const STEP_LOOK: Record<MissionStepNodeView["state"], { cls: string; mark: IconN
 };
 
 /** The steps as one picture, for the technical details. */
-function stepsPicture(task: MissionDagView): HTMLElement {
+function stepsPicture(task: MissionDagView): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const wide = 175;
   const high = 52;
   const gap = 36;
-  const wrap = el("div", "dag-svg");
+  // Drawn in its own units and sized in rem: the whole picture grows with his text size.
   const across = Math.max(360, task.nodes.length * (wide + gap) + 20);
   const svg = drawingOf(across, 82, `The steps of ${task.title} and what each waits for`);
   const add = (tag: string, cls: string, at: Record<string, number>, text?: string): void => {
@@ -65,43 +76,97 @@ function stepsPicture(task: MissionDagView): HTMLElement {
     add("text", "dag-title", { x: x + 10, y: 36, "font-size": 13 }, `${at + 1}. ${node.title.slice(0, 20)}`);
     add("text", "dag-sub", { x: x + 10, y: 55, "font-size": 13 }, `${node.state} · ${node.whereName.slice(0, 14)}`);
   });
-  wrap.appendChild(svg);
-  return wrap;
+  return svg;
 }
 
-function technicalDetails(task: MissionDagView): HTMLElement[] {
-  const parts: HTMLElement[] = [];
-  if (task.nodes.length > 0) parts.push(stepsPicture(task));
-  if (task.note) parts.push(el("p", "sub", `Note: ${task.note}`));
-  for (const node of task.nodes) {
-    const box = el("div", "tech-step");
-    box.appendChild(el("strong", "", `Step ${node.index + 1}: ${node.title} (${node.whereName})`));
-    box.appendChild(el("pre", "code-box", node.command));
-    const facts = [
-      `state ${node.state}`,
-      ...(node.tried > 1 ? [`${node.tried} tries`] : []),
-      ...(node.finishedAt ? [`finished ${whenWords(node.finishedAt)}`] : []),
-      ...(node.approvedSummary ? [node.approvedSummary] : []),
-    ];
-    box.appendChild(el("p", "sub", facts.join(" · ")));
-    if (node.outputPreview) {
-      box.append(el("p", "sub", "What the program answered"), el("pre", "code-box", node.outputPreview));
+interface TechnicalDetails {
+  readonly root: HTMLElement;
+  update(task: MissionDagView): void;
+}
+
+/** The technical side of one step. */
+function createTechStep(): { root: HTMLElement; update(node: MissionStepNodeView): void } {
+  const root = el("div", "tech-step");
+  const name = el("strong");
+  const command = el("pre", "code-box");
+  const facts = el("p", "sub");
+  const answered = el("p", "sub", "What the program answered");
+  const output = el("pre", "code-box");
+  const change = fold("What this step changed in the answer");
+  const diff = el("pre", "code-box");
+  change.appendChild(diff);
+  root.append(name, command, facts, answered, output, change);
+  return {
+    root,
+    update(node) {
+      setText(name, `Step ${node.index + 1}: ${node.title} (${node.whereName})`);
+      setText(command, node.command);
+      const said = [
+        `state ${node.state}`,
+        ...(node.tried > 1 ? [`${node.tried} tries`] : []),
+        ...(node.finishedAt ? [`finished ${whenWords(node.finishedAt)}`] : []),
+        ...(node.approvedSummary ? [node.approvedSummary] : []),
+      ];
+      setText(facts, said.join(" · "));
+      setText(output, node.outputPreview ?? "");
+      answered.hidden = output.hidden = !node.outputPreview;
+      setText(diff, node.diffPreview ?? "");
+      change.hidden = !node.diffPreview;
+    },
+  };
+}
+
+/**
+ * Made once and then changed only where something is new: he may be reading a long output, have
+ * opened a part or selected text to copy, while another step goes on.
+ */
+function createTechnicalDetails(): TechnicalDetails {
+  const root = el("div", "tech-body");
+  const picture = el("div", "dag-svg");
+  const note = el("p", "sub");
+  const storyTitle = el("strong", "", "What happened, in order");
+  const story = el("ol", "tech-story");
+  const steps: ReturnType<typeof createTechStep>[] = [];
+  let entries = new Map<string, HTMLElement>();
+  let pictured = "";
+
+  const drawStory = (task: MissionDagView): void => {
+    const next = new Map<string, HTMLElement>();
+    for (const { at, kind, text } of task.thread) {
+      const words = `${whenWords(at)} · ${kind}: ${text}`;
+      // The same thing can happen twice in a minute.
+      let key = words;
+      while (next.has(key)) key += " ";
+      next.set(key, entries.get(key) ?? el("li", "sub", words));
     }
-    if (node.diffPreview) {
-      const change = fold("What this step changed in the answer");
-      change.appendChild(el("pre", "code-box", node.diffPreview));
-      box.appendChild(change);
-    }
-    parts.push(box);
-  }
-  if (task.thread.length > 0) {
-    const story = el("ol", "tech-story");
-    for (const entry of task.thread) {
-      story.appendChild(el("li", "sub", `${whenWords(entry.at)} · ${entry.kind}: ${entry.text}`));
-    }
-    parts.push(el("strong", "", "What happened, in order"), story);
-  }
-  return parts;
+    entries = next;
+    setChildren(story, [...next.values()]);
+  };
+
+  return {
+    root,
+    update(task) {
+      const look = JSON.stringify([
+        task.title,
+        task.nodes.map(({ title, state, whereName }) => [title, state, whereName]),
+        task.edges,
+      ]);
+      if (look !== pictured) {
+        pictured = look;
+        picture.replaceChildren(stepsPicture(task));
+      }
+      setText(note, task.note ? `Note: ${task.note}` : "");
+      task.nodes.forEach((node, at) => (steps[at] ??= createTechStep()).update(node));
+      steps.length = task.nodes.length;
+      drawStory(task);
+      setChildren(root, [
+        ...(task.nodes.length > 0 ? [picture] : []),
+        ...(task.note ? [note] : []),
+        ...steps.map((step) => step.root),
+        ...(task.thread.length > 0 ? [storyTitle, story] : []),
+      ]);
+    },
+  };
 }
 
 /** The step line's second row: only what helps him, never the program's own words. */
@@ -122,11 +187,12 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
   const root = el("section", "detail");
   const head = el("header", "detail-head");
   const body = el("div", "detail-body");
+  body.tabIndex = -1;
   const notice = el("div", "notice");
   const track = el("ol", "track");
   const tech = fold(ACTION_WORDS.technicalDetails);
-  const techBody = el("div", "tech-body");
-  tech.appendChild(techBody);
+  const technical = createTechnicalDetails();
+  tech.appendChild(technical.root);
   const foot = el("footer", "detail-foot");
   body.append(notice, track, tech);
   root.append(head, body, foot);
@@ -184,46 +250,77 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
     return item;
   };
 
-  const drawFoot = (task: MissionDagView): void => {
-    const buttons: HTMLElement[] = [];
-    const add = (label: string, action: MissionControlAction, cls: string, mark?: IconName): HTMLButtonElement => {
-      const node = button(label, cls, mark);
-      onPress(node, () => actions.act(action));
-      buttons.push(node);
-      return node;
-    };
-    if (task.canResume) add(task.stop?.button ?? "Go on", "resume", "btn btn-main");
-    if (task.canPauseOrCancel && task.state !== "blocked") add("Pause", "pause", "btn btn-plain", "pause");
-    const over = task.nodes.every((node) => node.state === "done" || node.state === "skipped");
-    // Going on does a step that failed anew by itself: a second button for it would say the same.
-    if (task.canRollback && (over || !task.canResume)) {
-      const again = add(
-        over ? "Do the last step again" : "Start this step over",
-        "rollback",
+  let shown: MissionDagView | null = null;
+  /** The same button for as long as it says the same: a live update never takes it from him. */
+  const footButtons = new Map<string, HTMLButtonElement>();
+  const footButton = (
+    label: string,
+    cls: string,
+    press: (node: HTMLButtonElement) => void,
+    mark?: IconName,
+  ): HTMLButtonElement => {
+    const kept = footButtons.get(label);
+    if (kept) return kept;
+    const node = button(label, cls, mark);
+    press(node);
+    footButtons.set(label, node);
+    return node;
+  };
+  let closeStop = (): void => undefined;
+
+  const drawFoot = (): void => {
+    if (!shown) return;
+    const task = shown;
+    if (!task.canPauseOrCancel) closeStop();
+    if (isHeld(foot)) return;
+    const does =
+      (action: MissionControlAction) =>
+      (node: HTMLButtonElement): void =>
+        onPress(node, () => actions.act(action));
+    const buttons: HTMLButtonElement[] = [];
+    if (task.canResume) {
+      buttons.push(footButton(task.stop?.button ?? "Go on", "btn btn-main", does("resume")));
+    }
+    if (task.canPauseOrCancel && task.state !== "blocked") {
+      buttons.push(footButton("Pause", "btn btn-plain", does("pause"), "pause"));
+    }
+    const open = task.nodes.find((node) => node.state !== "done" && node.state !== "skipped");
+    // A step that has not begun is at its start already, and a task he stopped is over for good.
+    if (task.canRollback && open?.state !== "waiting" && task.state !== "cancelled") {
+      const back = footButton(
+        open ? "Back to the start of this step" : "Go back one step",
         "btn btn-plain",
+        does("rollback"),
         "undo",
       );
-      again.title = "She does the step once more. What it changed so far stays as it is.";
+      back.title = `She goes back${open ? "" : " one step"} and waits: nothing runs until you press Go on. What the step changed so far stays as it is.`;
+      buttons.push(back);
     }
     if (task.canPauseOrCancel) {
-      const stop = button(ACTION_WORDS.stopTask, "btn btn-danger push");
-      stop.addEventListener("click", () =>
-        confirmInPlace(
-          stop,
-          foot,
-          {
-            words: "Stop this task for good? What is done stays done, the rest is not done.",
-            yes: ACTION_WORDS.stopTask,
-            no: "Keep going",
-          },
-          () => actions.act("cancel"),
+      buttons.push(
+        footButton(ACTION_WORDS.stopTask, "btn btn-danger push", (stop) =>
+          stop.addEventListener("click", () => {
+            closeStop = confirmInPlace(
+              stop,
+              foot,
+              {
+                words: "Stop this task for good? What is done stays done, the rest is not done.",
+                yes: ACTION_WORDS.stopTask,
+                no: "Keep going",
+                about: task.title,
+              },
+              () => actions.act("cancel"),
+            );
+          }),
         ),
       );
-      buttons.push(stop);
     }
+    const hadFocus = foot.contains(document.activeElement);
     foot.hidden = buttons.length === 0;
-    foot.replaceChildren(...buttons);
+    setChildren(foot, buttons);
+    if (hadFocus && !foot.contains(document.activeElement)) (buttons[0] ?? body).focus();
   };
+  onRelease(foot, drawFoot);
 
   const update = (task: MissionDagView): void => {
     root.setAttribute("aria-label", task.title);
@@ -246,25 +343,15 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
         );
       }
     }
+    const hadFocus = track.contains(document.activeElement);
     if (task.pendingApprovalId === null) card = null;
     setChildren(track, task.nodes.map((node) => drawStep(task, node)));
+    // Answered by key, the question goes with the button he was on: he stays at this task.
+    if (hadFocus && !track.contains(document.activeElement)) body.focus({ preventScroll: true });
     for (const at of steps.keys()) if (at >= task.nodes.length) steps.delete(at);
-    if (changed("tech", [task.nodes, task.edges, task.thread, task.note])) {
-      techBody.replaceChildren(...technicalDetails(task));
-    }
-    if (
-      changed("foot", [
-        task.canResume,
-        task.canPauseOrCancel,
-        task.canRollback,
-        task.state === "blocked",
-        task.stop?.button,
-        task.nodes.map((node) => node.state === "done" || node.state === "skipped"),
-      ])
-    ) {
-      delete foot.dataset.asking;
-      drawFoot(task);
-    }
+    if (changed("tech", [task.nodes, task.edges, task.thread, task.note])) technical.update(task);
+    shown = task;
+    drawFoot();
   };
   // "nearest": down to its end where all of it fits, otherwise to its beginning.
   const showQuestion = (): void => card?.node.scrollIntoView({ block: "nearest" });

@@ -56,6 +56,7 @@ import type { OnnxSpanVerifierAdapter } from "../runtimeTruth.ts";
 import type { SavedTaskFailure } from "../savedTaskRun.ts";
 import type { SemanticResolver } from "../semanticBridge.ts";
 import type { SemanticCommandCache } from "../semanticCache.ts";
+import type { PlaceEraser } from "../erasurePlaces.ts";
 import type { ShipServices } from "../shipTools.ts";
 import type { CompiledSkillStore } from "../skillCompiler.ts";
 import type { SkillMdLoader } from "../skillMdLoader.ts";
@@ -109,6 +110,8 @@ export interface BrainDeps {
   openLoops?: OpenLoopTracker;
   /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
   semanticCache?: SemanticCommandCache;
+  /** The places that keep words of a turn beside the conversation, and take them out again. */
+  wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince">;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
@@ -456,6 +459,38 @@ export interface QueuedMessage {
   seq?: number;
 }
 
+/** A message of his as it waits for its turn, the `seq`th he sent. */
+export function messageOf(text: string, options: SendOptions, seq: number): QueuedMessage {
+  return {
+    text,
+    spoken: options.spoken === true,
+    ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
+    ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
+    ...(options.vocalToneConfidence === undefined
+      ? {}
+      : { vocalToneConfidence: options.vocalToneConfidence }),
+    event: false,
+    away: options.away === true,
+    ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
+    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+    ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+    ...(options.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: options.cloudConsentTarget }
+      : {}),
+    ...(options.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: options.allowHistoryTransfer }
+      : {}),
+    ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+    ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
+    ...(options.audioTaint === true ? { audioTaint: true } : {}),
+    ...(options.overReadOut === true ? { overReadOut: true } : {}),
+    ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
+    ...(options.showsCards === true ? { showsCards: true } : {}),
+    ...(options.ticket ? { ticket: options.ticket } : {}),
+    seq,
+  };
+}
+
 /** A message whose call on this PC carried his marks (8A), and whether its line was logged. */
 export interface MarksHold {
   said: boolean;
@@ -548,6 +583,8 @@ export interface TurnTaintProvenance {
    * the app's notes follow. An erase tells the two apart by it. Absent when that is not known.
    */
   ownChars?: number;
+  /** When the turn of his message began: "forget that last message" goes back to there. */
+  began?: string;
 }
 
 /** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */

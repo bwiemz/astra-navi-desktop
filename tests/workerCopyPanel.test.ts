@@ -2,9 +2,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createSubWorkerCowHandlers } from "../src/daemon/handlers/subWorkerCowHandlers.ts";
 import { createSubWorkerCowIpc } from "../src/main/subWorkerCowIpc.ts";
 import type {
   IsolatedWorkerWorktreeView,
+  SubWorkerCowAcceptProgramsRequest,
   SubWorkerCowActionResult,
   SubWorkerCowMergeWorktreeRequest,
   SubWorkerCowSnapshot,
@@ -94,9 +96,10 @@ interface Shown {
   row: HTMLElement;
   text(): string;
   button(
-    kind: "Merge" | "MergeConfirm" | "MergeKeep" | "Cleanup" | "CleanupConfirm" | "CleanupKeep",
+    kind: `${"Merge" | "Cleanup" | "Programs"}${"" | "Confirm" | "Keep"}`,
   ): HTMLButtonElement | null;
   merges: SubWorkerCowMergeWorktreeRequest[];
+  accepted: SubWorkerCowAcceptProgramsRequest[];
   discarded: string[];
 }
 
@@ -106,6 +109,7 @@ function show(
 ): Shown {
   const merges: SubWorkerCowMergeWorktreeRequest[] = [];
   const discarded: string[] = [];
+  const accepted: SubWorkerCowAcceptProgramsRequest[] = [];
   const done: SubWorkerCowActionResult = { ok: true, code: "OK", message: "done" };
   const bridge = {
     mergeIsolatedWorktree: (request: SubWorkerCowMergeWorktreeRequest) => {
@@ -114,6 +118,10 @@ function show(
     },
     cleanupIsolatedWorktree: (missionId: string) => {
       discarded.push(missionId);
+      return Promise.resolve(done);
+    },
+    acceptProjectPrograms: (request: SubWorkerCowAcceptProgramsRequest) => {
+      accepted.push(request);
       return Promise.resolve(done);
     },
   } as unknown as SubWorkerCowWorkbenchBridge;
@@ -134,6 +142,9 @@ function show(
     Cleanup: "data-isolated-cleanup",
     CleanupConfirm: "data-isolated-cleanup-confirm",
     CleanupKeep: "data-isolated-cleanup-keep",
+    Programs: "data-isolated-programs",
+    ProgramsConfirm: "data-isolated-programs-confirm",
+    ProgramsKeep: "data-isolated-programs-keep",
   };
   return {
     row,
@@ -141,6 +152,7 @@ function show(
     button: (kind) => row.querySelector(`[${attribute[kind]}]`) as HTMLButtonElement | null,
     merges,
     discarded,
+    accepted,
   };
 }
 
@@ -175,6 +187,34 @@ describe("the card of a worker's copy", () => {
     card.button("Cleanup")?.click();
     card.button("CleanupConfirm")?.click();
     expect(card.discarded).toEqual(["iw-1"]);
+  });
+
+  it("lets programs run only after it showed each one and he said that they are his", () => {
+    const programs = [
+      { name: "filter.x.clean", value: "sh x.sh" },
+      { name: "gpg.program", value: "gpg\u202e\nmore" },
+    ];
+    const card = show({ laterPrograms: programs });
+    expect(card.text()).toContain("a worker may have put there: filter.x.clean, gpg.program.");
+    expect(card.text()).not.toContain("sh x.sh");
+    // It stands in the way of nothing.
+    expect(card.button("Merge")?.disabled).toBe(false);
+    card.button("Programs")?.click();
+    expect(card.accepted).toEqual([]);
+    expect(card.button("Merge")).toBeNull();
+    const list = [...card.row.querySelectorAll("pre")].map((pre) => pre.textContent);
+    expect(list).toContain("filter.x.clean = sh x.sh\ngpg.program = gpg\\u{202e}\\u{a}more");
+    card.button("ProgramsKeep")?.click();
+    expect(card.accepted).toEqual([]);
+    card.button("Programs")?.click();
+    card.button("ProgramsConfirm")?.click();
+    expect(card.accepted).toEqual([{ missionId: "iw-1", programs, ownerConfirmed: true }]);
+
+    expect(show({ laterPrograms: [] }).button("Programs")).toBeNull();
+    expect(show({}).button("Programs")).toBeNull();
+    for (const off of [{ vaultLocked: true }, { handsOff: true }]) {
+      expect(show({ laterPrograms: programs }, off).button("Programs")?.disabled).toBe(true);
+    }
   });
 
   it("shortens a long list of files, and says so when nothing or something unknown is lost", () => {
@@ -376,6 +416,87 @@ describe("the card of a worker's copy", () => {
       await ipc.mergeIsolatedWorktree(click);
       expect(seen).toEqual([{ ...click, [word]: true }, click, click]);
     }
+  });
+});
+
+describe("the owner's word on the programs of his project", () => {
+  const programs = [{ name: "filter.x.clean", value: "sh x.sh" }];
+
+  it("reaches the daemon as he gave it, and nothing else does", async () => {
+    const seen: unknown[] = [];
+    const ipc = createSubWorkerCowIpc({
+      config: {} as never,
+      isAuthorizedSender: () => true,
+      subWorkerCow: () =>
+        ({
+          acceptProjectPrograms: (request: unknown) => {
+            seen.push(request);
+            return Promise.resolve({ ok: true, code: "ACCEPTED", message: "" });
+          },
+        }) as never,
+    });
+    const click = { missionId: "iw-1", programs, ownerConfirmed: true };
+    await ipc.acceptProjectPrograms(click);
+    await ipc.acceptProjectPrograms({ ...click, ownerConfirmed: "yes" });
+    expect(seen).toEqual([click, { ...click, ownerConfirmed: false }]);
+    for (const wrong of [
+      null,
+      { ...click, missionId: "" },
+      { ...click, programs: "all" },
+      { ...click, programs: [{ name: "filter.x.clean" }] },
+      { ...click, programs: [null] },
+    ]) {
+      expect((await ipc.acceptProjectPrograms(wrong)).code).toBe("INVALID_REQUEST");
+    }
+    expect(seen).toHaveLength(2);
+  });
+
+  it("counts only from him, with his data open and his hands on the controls", async () => {
+    const accepted: unknown[] = [];
+    const state = { locked: false, handsOff: false, same: true };
+    const controller = createSubWorkerCowHandlers({
+      config: {
+        get value() {
+          return { handsOff: state.handsOff };
+        },
+      } as never,
+      isLocked: () => state.locked,
+      getWorkspaceDir: () => process.cwd(),
+      getMissions: () =>
+        ({
+          restorePersistedWorktrees: () => Promise.resolve(),
+          getIsolatedWorkspace: () => ({
+            acceptProjectPrograms: (...args: unknown[]) => {
+              accepted.push(args);
+              return Promise.resolve(state.same);
+            },
+          }),
+        }) as never,
+    });
+    const call = async (params: Record<string, unknown>): Promise<string> => {
+      const handler = controller.buildRpcHandlers()["subWorkerCow.acceptProjectPrograms"];
+      const answer = (await handler?.(params, undefined as never)) as SubWorkerCowActionResult;
+      return answer.code;
+    };
+    const word = { missionId: "iw-1", programs, ownerConfirmed: true };
+    expect(await call({ ...word, ownerConfirmed: 1 })).toBe("OWNER_CONFIRMATION_REQUIRED");
+    expect(await call({ ...word, programs: [] })).toBe("INVALID_REQUEST");
+    expect(await call({ ...word, programs: [{ name: 1, value: "x" }] })).toBe("INVALID_REQUEST");
+    state.locked = true;
+    expect(await call(word)).toBe("VAULT_LOCKED");
+    state.locked = false;
+    state.handsOff = true;
+    expect(await call(word)).toBe("HANDS_OFF");
+    state.handsOff = false;
+    expect(accepted).toEqual([]);
+    expect(await call(word)).toBe("ACCEPTED");
+    state.same = false;
+    expect(await call(word)).toBe("PROGRAMS_CHANGED");
+    expect(accepted).toEqual([
+      ["iw-1", programs],
+      ["iw-1", programs],
+    ]);
+    await controller.dispose();
   });
 });
 

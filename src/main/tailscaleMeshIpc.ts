@@ -102,7 +102,7 @@ export function registerTailscaleMeshIpc(deps: TailscaleMeshIpcDeps): void {
         return {
           ok: false,
           code: "station-offline",
-          reason: "Switch on Astra Station in Settings -> Devices before creating a Private Mesh pairing link.",
+          reason: "Switch on Astra Station in Settings, under Phone & devices, before creating a Private Mesh pairing link.",
         };
       }
       const fp = normalizeCertFingerprintSha256(station.fingerprint());

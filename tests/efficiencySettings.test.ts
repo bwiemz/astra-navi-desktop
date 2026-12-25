@@ -104,13 +104,13 @@ describe("the two switches, from the settings page to the engine", () => {
   it("are on the settings page as switches, each with its words", async () => {
     const page = await source("src/renderer/settings.html");
     for (const [id, words] of [
-      ["yieldToGames", "Give the graphics card back while a game is running"],
+      ["yieldToGames", "Make room for the game"],
       ["leanMemory", "Use less graphics memory (experimental)"],
     ] as const) {
       expect(page).toContain(`<input id="${id}" type="checkbox" />`);
       expect(page).toContain(words);
     }
-    const script = await source("src/renderer/src/settings.ts");
+    const script = await source("src/renderer/src/settings/pageBrain.ts");
     const toggles = script.slice(script.indexOf("const toggles"), script.indexOf("] as const"));
     expect(toggles).toContain('"yieldToGames"');
     expect(toggles).toContain('"leanMemory"');

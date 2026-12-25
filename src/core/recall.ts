@@ -38,7 +38,7 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
-import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteParties.ts";
+import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteSubject.ts";
 import {
   describeNoteAge,
   namesOfUser,
@@ -1426,6 +1426,8 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
   allMemories: readonly Memory[],
   query: string,
   userAddress?: string,
+  /** Whether the past is asked about, when `query` itself does not tell. */
+  past: boolean = isHistoricalMemoryQuery(query),
 ): (T & { age?: NoteAge })[] {
   if (hits.length === 0) return [];
   const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
@@ -1435,7 +1437,6 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     order,
     userAddress,
   );
-  const past = isHistoricalMemoryQuery(query);
   return hits
     .filter((hit) => past || !replacedBy.has(hit.memory.id))
     .map((hit) => {
@@ -1445,7 +1446,7 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
 }
 
 const ASKS_FOR_A_HOME =
-  /\b(?:liv(?:e[ds]?|ing)|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
+  /\b(?:liv(?:e[ds]?|ing)|based|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
 const OVERTAKEN_NOTES_SHOWN = 3;
 const WHOSE_FIRST: readonly WhoseNote[] = ["asked for", "his own", "someone else's"];
 
@@ -1465,9 +1466,11 @@ export function overtakenNotesFor(
     skip?: (memory: Memory) => boolean;
     /** What he said before this, which "And before that?" asks on about. */
     saidBefore?: string | undefined;
+    /** Whether the past is asked about, when `query` itself does not tell. */
+    past?: boolean;
   } = {},
 ): Recalled[] {
-  if (!isHistoricalMemoryQuery(query)) return [];
+  if (!(options.past ?? isHistoricalMemoryQuery(query))) return [];
   const { userAddress, exclusionPolicy, skip, saidBefore } = options;
   const inFull = saidBefore && asksOnAboutPast(query) ? `${saidBefore}\n${query}` : query;
   // "Where did Jo use to live?" asks about no "use" of anything.

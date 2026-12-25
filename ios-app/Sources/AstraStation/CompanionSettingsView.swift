@@ -211,8 +211,8 @@ struct CompanionSettingsView: View {
     }
 }
 
-/// "Tell her when I'm home": off by default, and only a hash of the home router leaves the
-/// phone.
+/// "Tell her when I'm home": off by default. The words here list all that is sent
+/// (`PresenceReportPayload`) and nothing else.
 struct PresenceSettingsView: View {
     @ObservedObject var presence: PresenceReporter
     let onClose: () -> Void
@@ -227,7 +227,7 @@ struct PresenceSettingsView: View {
                 }
                 .tint(Color.astraFill)
                 .frame(minHeight: AstraShape.target)
-                Text("Your PC learns only \u{201C}home\u{201D} or \u{201C}away\u{201D}, never where you are.")
+                Text("Your PC is told \u{201C}home\u{201D} or \u{201C}away\u{201D}, when, whether Wi-Fi or Bluetooth showed it, and this phone's name. It is never told where you are.")
                     .font(AstraType.small)
                     .foregroundStyle(Color.astraSoft)
                     .fixedSize(horizontal: false, vertical: true)
@@ -237,12 +237,13 @@ struct PresenceSettingsView: View {
                     AstraHeading(text: "How she knows")
                     AstraFact(name: "Now", value: stateWords)
                     AstraFact(name: "Wi-Fi", value: presence.isOnWifi ? "Connected" : "Not connected")
+                    AstraFact(name: "Counts as home", value: presence.homeBssidHash == nil ? "Any Wi-Fi" : "The Wi-Fi you chose")
                     AstraFact(name: "PC in Bluetooth range", value: presence.pcBluetoothNearby ? "Yes" : "No")
                     Button("This Wi-Fi is my home") {
                         Task { await presence.registerCurrentWifiAsHome() }
                     }
                     .buttonStyle(.astraQuiet)
-                    Text("The router's address is kept only as a hash on this phone. iOS asks for the location to allow this; no location is stored or sent.")
+                    Text("This phone compares the Wi-Fi's router with your home one itself. It keeps a hash of that one and sends nothing about any Wi-Fi. iOS asks for the exact location to allow this; no location is stored or sent.")
                         .font(AstraType.meta)
                         .foregroundStyle(Color.astraSoft)
                         .fixedSize(horizontal: false, vertical: true)

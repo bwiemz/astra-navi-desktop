@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Config, ConfigStore } from "../../core/config.ts";
 import {
@@ -6,6 +6,7 @@ import {
   describeFasterReplies,
   draftForBrain,
   draftLeftBy,
+  draftUses,
   serverKnowsDraft,
   type DraftForBrain,
   type FasterRepliesFacts,
@@ -16,6 +17,8 @@ import {
   probeLlamaServerCapabilities,
   type ManagedLlamaServerBackend,
 } from "../../core/llamaServerBackend.ts";
+import { draftMayRunFrom } from "../../core/llamaServerBackend/speculativeAndBatch.ts";
+import type { UnusedDraft } from "../../core/llamaServerBackend/types.ts";
 import { downloadModelResumable, probeDiskSpace } from "../../core/modelBundle.ts";
 import type { PinnedSpeculativeDraftAsset } from "../../core/models.ts";
 import { modelsDir } from "../../core/paths.ts";
@@ -114,6 +117,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
       neededVramGb: found?.neededVramGb ?? null,
       fitsCard: found?.fitsCard ?? false,
       totalVramBytes,
+      folderAllowed: found !== null && draftMayRunFrom(found.path),
       serverKnowsDraft: found !== null && serverKnowsDraft(found.draft, caps),
       choice: draftChoice(managed),
       running: serverNow?.running
@@ -122,6 +126,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
             draftPath: serverNow.activeDraftModelPath ?? null,
           }
         : null,
+      unused: found ? whyUnused(found.path, serverNow?.unusedDraft ?? null) : null,
       download: downloadFacts(found?.draft ?? null),
       handsOff: cfg.handsOff,
       offline: deps.isOffline(),
@@ -236,15 +241,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
 
   async function brainRemoved(brainPath: string): Promise<void> {
     const cfg = deps.config.value;
-    const managed = cfg.inference.managedLlamaServer;
-    const draft = draftLeftBy(brainPath, dir, {
-      brains: [
-        deps.serverChoice(cfg).modelPath ?? "",
-        managed?.modelPath ?? "",
-        ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
-      ],
-      draftPath: managed?.draftModelPath?.trim() ?? "",
-    });
+    const draft = draftLeftBy(brainPath, dir, draftUses(cfg, deps.serverChoice(cfg).modelPath));
     if (!draft) return;
     try {
       await discard(draft);
@@ -278,6 +275,13 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
       "model.faster.remove": (params) => remove(idFrom("model.faster.remove", params)),
     }),
   };
+}
+
+/** What her server says about leaving out this helper, unless that was about another file. */
+function whyUnused(path: string, unused: UnusedDraft | null): UnusedDraft["why"] | null {
+  if (!unused || basename(unused.draftPath) !== basename(path)) return null;
+  const writtenAtMs = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? null;
+  return unused.why === "damaged" && unused.writtenAtMs !== writtenAtMs ? null : unused.why;
 }
 
 function draftChoice(

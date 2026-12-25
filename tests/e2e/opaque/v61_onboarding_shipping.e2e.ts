@@ -29,6 +29,7 @@ import {
 } from "../../../src/core/twoStageOnboarding.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v6.1 Track 2 Dual-Mode Live Electron E2E Proof
@@ -533,6 +534,7 @@ describe("Phase v6.1 Track 2 Dual-Mode E2E: Onboarding, Local Discovery, Two-Sta
       const settingsCdp = await LoopbackCdpClient.connect(settingsWsUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "developer");
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.onboardingShipping && document.getElementById('wiz-hw-fit-badge') && document.getElementById('beta-report-drawer-section'))",
         );
@@ -547,39 +549,32 @@ describe("Phase v6.1 Track 2 Dual-Mode E2E: Onboarding, Local Discovery, Two-Sta
           `(() => {
             const b = document.getElementById('wiz-hw-fit-badge');
             const t = b ? (b.textContent || '').trim() : '';
-            return ['Fits 100% in VRAM', 'Partial RAM offload', 'Use local server'].includes(t) ? t : false;
+            return ['Fits well', 'Works, but slower', 'Too big for this PC'].includes(t) ? t : false;
           })()`,
           15_000,
           "Hardware-Fit badge label",
         );
-        expect(["Fits 100% in VRAM", "Partial RAM offload", "Use local server"]).toContain(fitLabel);
+        expect(["Fits well", "Works, but slower", "Too big for this PC"]).toContain(fitLabel);
 
-        // 2. Click Scan 127.0.0.1 Local Servers explicitly and verify loopback scan completes
+        // 2. Look for programs with a brain on this PC, and verify that the search ends
         await settingsCdp.eval("document.getElementById('wiz-discover-local-btn').click()");
         const discoverStatus = await settingsCdp.waitFor<string | false>(
           `(() => {
             const el = document.getElementById('wiz-discover-local-status');
             const t = el ? (el.textContent || '') : '';
-            return (t.includes('Found ') || t.includes('Scanned 127.0.0.1')) ? t : false;
+            return t.includes(' found. ') || t.startsWith('None is running') ? t : false;
           })()`,
           15_000,
           "Loopback local server scan status",
         );
-        expect(discoverStatus).toContain("127.0.0.1");
+        expect(discoverStatus).toMatch(/^(None is running on this PC\.|\d+ found\. )/);
 
-        // 3. Verify Two-Stage Warmup controls & hot-swap badge are mounted cleanly
-        const twoStageUi = await settingsCdp.eval<{
-          hasStage1Bar: boolean;
-          hasStage2Bar: boolean;
-          hotSwapText: string;
-        }>(`({
-          hasStage1Bar: Boolean(document.getElementById('wiz-two-stage-stage1-bar')),
-          hasStage2Bar: Boolean(document.getElementById('wiz-two-stage-stage2-bar')),
-          hotSwapText: (document.getElementById('wiz-two-stage-hotswap-badge')?.textContent || '').trim(),
+        // 3. A small brain first is offered, and nothing is being downloaded without a click
+        const earlyStart = await settingsCdp.eval<{ offered: boolean; downloading: boolean }>(`({
+          offered: Boolean(document.getElementById('wiz-early')),
+          downloading: !document.getElementById('wiz-download-box').hidden,
         })`);
-        expect(twoStageUi.hasStage1Bar).toBe(true);
-        expect(twoStageUi.hasStage2Bar).toBe(true);
-        expect(twoStageUi.hotSwapText).toContain("Hot-swap:");
+        expect(earlyStart).toEqual({ offered: true, downloading: false });
 
         // Close wizard, open Review & Share Beta Report drawer
         await settingsCdp.eval("document.getElementById('wiz-skip').click()");

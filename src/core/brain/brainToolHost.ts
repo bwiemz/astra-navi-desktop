@@ -173,6 +173,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
             const rec = await undoMgr.capturePreChange({
               tool: req.tool,
               paths: req.paths,
+              ...(req.leftOut ? { leftOut: req.leftOut } : {}),
               reason: req.reason,
               workspace: req.workspace ?? deps.environment.workspace,
             });

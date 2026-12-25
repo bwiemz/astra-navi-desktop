@@ -29,6 +29,7 @@ import type { PairedDevice, Station } from "../../src/core/station.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import type { VoiceController, VoiceControllerDeps } from "../../src/main/voiceControl.ts";
+import { FORGET_CONVERSATIONS_DETAIL } from "../../src/shared/erasureSurfaceSummary.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
 import type {
   ActiveWindowDirection,
@@ -144,6 +145,9 @@ const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);
  */
 const EMPTY_MARK = "data-harness-empty";
 
+/** What happy-dom (21) asks the document for, to the letter, to find its style sheets. */
+const SHEETS_QUERY = 'style,link[rel="stylesheet"]';
+
 /** Where the harness notes, on an element, the event types the renderer listens for. */
 const LISTENED = Symbol("astra-navi.test.listened");
 
@@ -242,6 +246,11 @@ export interface SettingsPageOptions {
    * under the wizard. "new" is the first launch: the wizard is open over the page.
    */
   install?: "new" | "set-up";
+  /**
+   * "all" (the default) shows every page of Settings below one another, so that each control
+   * is there. "one-page" is the window as the app opens it: only the first page is built.
+   */
+  show?: "all" | "one-page";
   /** Run on a real `AstraDaemon`, with the dependencies `src/main/index.ts` gives Settings. */
   daemon?: boolean | Partial<AstraDaemonOptions>;
   /**
@@ -581,6 +590,20 @@ async function loadPage(
       document.head.append(style);
     }
   }
+
+  // happy-dom looks for the style sheets of the page again for every style it works out, and goes
+  // through every element for that. The pages keep theirs in the head, so only that is searched:
+  // for a test that looks at every page of Settings this was more than half of its work.
+  const allElements = document.querySelectorAll.bind(document);
+  if (allElements(SHEETS_QUERY).length !== document.head.querySelectorAll(SHEETS_QUERY).length) {
+    throw new Error(
+      "A style sheet of this page is not in its head; what is shown would be misread.",
+    );
+  }
+  document.querySelectorAll = ((selector: string) =>
+    selector === SHEETS_QUERY
+      ? document.head.querySelectorAll(selector)
+      : allElements(selector)) as typeof document.querySelectorAll;
 
   // What the renderer listens to and looks up, for tests that check the page's wiring.
   // happy-dom's elements share one `addEventListener`, on the class they all extend.
@@ -1144,9 +1167,8 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     controller.openSettings();
     const browserWindow = bus.windows.at(-1);
     if (!browserWindow) throw new Error("openSettings() opened no window.");
-    // Production Settings launches on `?tab=companion`, while `openSettingsPage()` keeps the
-    // backwards-compatible `"all"` overview default so every section is immediately accessible.
-    if (browserWindow.loadedUrl) {
+    // The app opens the window with `?tab=companion`, which shows one page at a time.
+    if (browserWindow.loadedUrl && options.show !== "one-page") {
       const parsed = new URL(browserWindow.loadedUrl);
       if (parsed.searchParams.get("tab") === "companion") {
         parsed.searchParams.delete("tab");
@@ -1259,8 +1281,7 @@ async function forgetConversationsOn(
     defaultId: 1,
     cancelId: 1,
     message: `Forget all ${archive.count} past exchanges?`,
-    detail:
-      "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
+    detail: FORGET_CONVERSATIONS_DETAIL,
   });
   if (response !== 0) return;
   // Stops a reply still being written first: it would be put on record again as it ended.
@@ -1673,6 +1694,7 @@ export async function openCompanionPage(
           doNotDisturb: config.value.doNotDisturb,
           waitingForName: config.value.voice.alwaysListening,
           machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+          hasCalendar: config.value.agenda.calendars.length > 0,
           ...(overrides?.senses ?? {}),
         },
       };

@@ -607,6 +607,8 @@ export type VerifySignedRuntimeManifestResult =
       ok: false;
       code: VerifyManifestFailureCode;
       reason: string;
+      /** The release named by the sealed floor that this manifest is older than. */
+      seenVersion?: string;
     };
 
 /**

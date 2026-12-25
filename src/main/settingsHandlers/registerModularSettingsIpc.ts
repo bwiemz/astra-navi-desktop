@@ -179,6 +179,21 @@ export function registerModularSettingsIpc(ctx: {
   const storyDeps = { stories: deps.stories, attachedClient: deps.attachedClient };
   registerStoriesSettingsIpc({ ...storyDeps, assertSettingsWindow, assertDataUnlocked });
 
+  const twoPartDownload = registerOnboardingShippingIpc({
+    deps,
+    assertSettingsWindow,
+    assertDataUnlocked,
+    settingsView,
+    probeHardware: ctx.probeHardwareView,
+    stationUsername: () => ctx.stationAccount()?.username ?? null,
+    sendToSettingsWindow: (channel, payload) => {
+      const win = getSettingsWindow();
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(channel, payload);
+      }
+    },
+  });
+
   registerCloudCascadeIpc({
     config,
     assertSettingsWindow,
@@ -187,6 +202,7 @@ export function registerModularSettingsIpc(ctx: {
     settingsView,
     engine: deps.engine,
     chooseBrain: deps.chooseBrain,
+    twoPartDownload,
     allowHelperModel: deps.allowHelperModel,
     fasterReplies: deps.fasterReplies,
     allowRecallModel: deps.allowRecallModel,
@@ -357,21 +373,6 @@ export function registerModularSettingsIpc(ctx: {
       ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
       : {}),
     attachedClient: deps.attachedClient,
-  });
-
-  registerOnboardingShippingIpc({
-    deps,
-    assertSettingsWindow,
-    assertDataUnlocked,
-    settingsView,
-    probeHardware: ctx.probeHardwareView,
-    stationUsername: () => ctx.stationAccount()?.username ?? null,
-    sendToSettingsWindow: (channel, payload) => {
-      const win = getSettingsWindow();
-      if (win && !win.isDestroyed()) {
-        win.webContents.send(channel, payload);
-      }
-    },
   });
 
   registerComputeAudioIpc({

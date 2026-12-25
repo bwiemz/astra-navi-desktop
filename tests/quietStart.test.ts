@@ -105,11 +105,21 @@ describe("what she tells by herself before he has turned to her", () => {
     plain: "Reminder: tea",
   };
 
-  it.each<[string, ShipEvent, (started: Started) => void]>([
+  /** The sign of a message on its way; `ready` says whether it finds her brain, or room for it. */
+  async function sign({ daemon, engine }: Started, ready: boolean): Promise<void> {
+    vi.spyOn(engine, "answersWithOwnModel").mockReturnValue(true);
+    vi.spyOn(engine, "isLocalModelLoadingOrLoaded").mockReturnValue(ready);
+    vi.spyOn(engine, "localModelFile").mockResolvedValue(null);
+    vi.spyOn(engine, "warm").mockResolvedValue(true);
+    daemon.getBrainWarmUp().soon();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  it.each<[string, ShipEvent, (started: Started) => void | Promise<void>]>([
     [
-      "he has begun a message since the start",
+      "a message on its way has got it ready since the start",
       alert,
-      ({ daemon }) => daemon.getBrainWarmUp().soon(),
+      (started) => sign(started, true),
     ],
     [
       "he has said something to her since the start",
@@ -144,11 +154,19 @@ describe("what she tells by herself before he has turned to her", () => {
     ],
   ])("goes to her brain when %s", async (_when, event, prepare) => {
     const started = await start();
-    prepare(started);
+    await prepare(started);
     started.initiative.raise(event);
     await vi.waitFor(() => expect(started.announce).toHaveBeenCalledTimes(1));
     expect(started.announce.mock.calls[0]?.[0]).toBe(event.text);
     expect(started.told()).toEqual([]);
+  });
+
+  it("is still in the app's words when a message on its way found no room for her brain", async () => {
+    const started = await start();
+    await sign(started, false);
+    started.initiative.raise(alert);
+    await vi.waitFor(() => expect(started.told()).toEqual([alert.plain]));
+    expect(started.announce).not.toHaveBeenCalled();
   });
 
   it("is a reminder that was missed while the app was closed, too", async () => {

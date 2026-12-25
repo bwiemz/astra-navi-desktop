@@ -10,7 +10,7 @@ import {
   type AiReportCategory,
 } from "../core/aiReport.ts";
 import { type Agenda, MAX_CALENDARS, readCalendar, whyNotThisCalendar } from "../core/agenda.ts";
-import type { ConversationArchive } from "../core/archive.ts";
+import { historyBefore, type ConversationArchive } from "../core/archive.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
@@ -27,6 +27,7 @@ import type {
   AiReportResult,
   AppState,
   DropFilesResult,
+  ForgotLastTurn,
   PastExchange,
   PermissionDecision,
   PickedMotionClip,
@@ -288,16 +289,18 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.
-  ipcMain.handle("chat:history", (event, asked: unknown): PastExchange[] | Promise<PastExchange[]> => {
+  type Past = PastExchange[] | Promise<PastExchange[]>;
+  ipcMain.handle("chat:history", (event, asked: unknown, until: unknown): Past => {
     if (!fromMainWindow(event) || !config.value.keepConversations) return [];
     const count = Number.isInteger(asked) ? Math.min(Math.max(Number(asked), 1), 200) : 40;
+    const before = historyBefore(until);
     const archive = deps.archive();
     if (archive) {
-      return archive.latest(count).map(({ at, said, reply }) => ({ at, said, reply }));
+      return archive.latest(count, before).map(({ at, said, reply }) => ({ at, said, reply }));
     }
     const remote = deps.attachedClient?.();
     if (remote) {
-      return remote.chatHistory(count).catch(() => []);
+      return remote.chatHistory(count, before).catch(() => []);
     }
     return [];
   });
@@ -724,9 +727,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   let forgetInFlight = false;
   ipcMain.handle(
     "chat:forget-last",
-    async (
-      event,
-    ): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }> => {
+    async (event): Promise<ForgotLastTurn> => {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
       if (forgetInFlight) {
         throw new Error("Already forgetting the last turn.");
@@ -926,6 +927,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
             },
           });
           deps.agenda?.()?.forgetWhatWasRead();
+          deps.sendPresence();
           result.calendarAdded.push(candidateName);
         }
       } else {

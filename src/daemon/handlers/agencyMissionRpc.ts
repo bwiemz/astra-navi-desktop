@@ -18,6 +18,7 @@ import {
   type AnsweredFrom,
   type DurableMission,
 } from "../../core/missionPlan.ts";
+import { NO_QUESTION_NOW, TASK_ACTION_WORDS, TASKS_AWAY } from "../../core/missionWords.ts";
 import { executeRlmPythonRepl } from "../../core/rlmPythonRepl.ts";
 import {
   CompiledSkillSchema,
@@ -95,14 +96,14 @@ export function buildAgencyMissionRpcHandlers(
       const action = typeof params["action"] === "string" ? params["action"].trim() : "";
       if (!id) return { ok: false, message: "Invalid mission ID." };
       const board = deps.getBoard();
-      if (!board) return { ok: false, message: "Mission board not initialized." };
+      if (!board) return { ok: false, message: TASKS_AWAY };
       const ipcServer = deps.getIpcServer();
       switch (action) {
         case "approve": {
           const desk = deps.getApprovalDesk();
           const card = desk?.allCards().find((c) => c.missionId === id);
           if (!desk || !card) {
-            return { ok: false, message: "No open approval question for this mission." };
+            return { ok: false, message: NO_QUESTION_NOW };
           }
           const ok = desk.answerFromPc(card.id, true);
           ipcServer?.broadcastEvent("approval:answered", {
@@ -113,22 +114,20 @@ export function buildAgencyMissionRpcHandlers(
           ipcServer?.broadcastEvent("presence:changed", {});
           return {
             ok,
-            message: ok
-              ? "Approved step from Mission Control."
-              : "Approval card was already answered.",
+            message: TASK_ACTION_WORDS.approve[ok ? "done" : "not"],
           };
         }
         case "pause": {
           const ok = await board.pause(id);
           ipcServer?.broadcastEvent("mission:changed", { id, action });
           ipcServer?.broadcastEvent("presence:changed", {});
-          return { ok, message: ok ? "Mission paused at checkpoint." : "Mission cannot be paused." };
+          return { ok, message: TASK_ACTION_WORDS.pause[ok ? "done" : "not"] };
         }
         case "resume": {
           const ok = await board.resume(id);
           ipcServer?.broadcastEvent("mission:changed", { id, action });
           ipcServer?.broadcastEvent("presence:changed", {});
-          return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
+          return { ok, message: TASK_ACTION_WORDS.resume[ok ? "done" : "not"] };
         }
         case "cancel": {
           const outcome = await board.cancel(id, { from: "pc" });
@@ -140,7 +139,7 @@ export function buildAgencyMissionRpcHandlers(
           const ok = await board.rollback(id);
           ipcServer?.broadcastEvent("mission:changed", { id, action });
           ipcServer?.broadcastEvent("presence:changed", {});
-          return { ok, message: ok ? "Rolled back to checkpoint." : "Nothing to roll back." };
+          return { ok, message: TASK_ACTION_WORDS.rollback[ok ? "done" : "not"] };
         }
         default:
           return { ok: false, message: `Unknown mission action "${action}".` };
@@ -154,7 +153,7 @@ export function buildAgencyMissionRpcHandlers(
         return { ok: false, reason: 'Requires "missionId" and "proposalId".' };
       }
       const board = deps.getBoard();
-      if (!board) return { ok: false, reason: "Mission board not initialized." };
+      if (!board) return { ok: false, reason: TASKS_AWAY };
       const rawBy = params["by"];
       const by: AnsweredFrom =
         rawBy &&

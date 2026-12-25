@@ -72,6 +72,15 @@ const REPLY = [
   "",
   "3. Done",
   "",
+  "```sh",
+  "npm run a-b",
+  "",
+  "  ls -la  ",
+  "```sh is not its end",
+  "~~~",
+  "last",
+  "```",
+  "",
   "- [x] one",
   "- [ ] two",
   "",
@@ -104,6 +113,8 @@ describe("LiveMarkdown", () => {
       "**",
       "```",
       "\n```\n",
+      "\n``",
+      "\n```x\n--y z",
       "> ",
       "## ",
       "| a | b |",
@@ -168,12 +179,13 @@ describe("LiveMarkdown", () => {
     expect(reply.querySelectorAll("tbody tr")).toHaveLength(2);
 
     live.show("```\nab");
-    const letters = reply.querySelector("code")?.firstChild;
+    const letters = reply.querySelector(".line")?.firstChild;
     const copy = reply.querySelector(".code-copy");
     live.show("```\nabc\nd");
-    expect(reply.querySelector("code")?.firstChild).toBe(letters);
+    expect(reply.querySelector(".line")?.firstChild).toBe(letters);
     expect(reply.querySelector(".code-copy")).toBe(copy);
-    expect(letters?.textContent).toBe("abc\nd");
+    expect(letters?.textContent).toBe("abc\n");
+    expect(reply.querySelector("code")?.textContent).toBe("abc\nd");
   });
 
   it("leaves what he marked and scrolled alone in a list whose numbers grow by a figure", () => {
@@ -201,6 +213,42 @@ describe("LiveMarkdown", () => {
     expect(again(list(0))).toBe("1. last".length);
     // The words after a list can still become one of its items.
     expect(again(`${list(500)}\n\nafter`)).toBe("1. last\n\nafter".length);
+  });
+
+  it("reads only the last two lines of a long box of code again", () => {
+    const again = (text: string): number => text.length - markdownBlocks(text).resume.at;
+    const code = (lines: number): string => `\`\`\`sh\n${"npm run a-b\n".repeat(lines)}ls`;
+    // The last may become the fence that ends it, and then the one above ends in no line end.
+    expect(again(code(500))).toBe("npm run a-b\nls".length);
+    expect(again(code(2))).toBe("npm run a-b\nls".length);
+    expect(again(code(1))).toBe(code(1).length);
+    // More can come after the marks that end it, which makes them a line of code.
+    expect(again(`${code(500)}\n\`\`\``)).toBe("ls\n```".length);
+    expect(again(`${code(500)}\n\`\`\`\n\nafter`)).toBe("after".length);
+  });
+
+  it("adds to a long box of code without touching its lines, also when its end was none", () => {
+    const live = new LiveMarkdown(reply);
+    const code = `\`\`\`sh\n${"npm run a-b\n".repeat(40)}`;
+    for (let end = 7; end < code.length + 7; end += 7) live.show(code.slice(0, end));
+    const lines = [...reply.querySelectorAll(".line")];
+    for (const end of [
+      "ls\n``",
+      "ls\n```",
+      "ls\n```x",
+      "ls\n```x\n```",
+      "ls\n```x\n```\n\nwords",
+    ]) {
+      live.show(code + end);
+      expect(reply.innerHTML, JSON.stringify(end)).toBe(drawnAtOnce(code + end));
+    }
+    const now = [...reply.querySelectorAll(".line")];
+    expect(now).toHaveLength(42);
+    expect(lines).toHaveLength(41);
+    expect(lines.every((line, n) => now[n] === line)).toBe(true);
+    expect(reply.querySelector("code")?.textContent).toBe(
+      `${"npm run a-b\n".repeat(40)}ls\n\`\`\`x`,
+    );
   });
 
   it("adds to a long table and a long list without touching what they hold", () => {

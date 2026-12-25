@@ -56,9 +56,8 @@ public actor StationCredentialStore: StationSessionSource {
     public static let shared = StationCredentialStore(secrets: KeychainSecretStore())
 
     /// Which pairing this is: counted up when one ends, because another PC takes its place or
-    /// none does. An answer may arrive after the pairing it was asked under is over. Whoever waits
-    /// for one compares the number of before with the one of after, and shows, keeps and hands on
-    /// nothing of a PC that is no longer this phone's.
+    /// none does. Whoever ends one counts it up first and empties what was kept for that PC then,
+    /// so what is kept later than that finds the number changed (`PairedStation`).
     public private(set) var pairingNumber = 0
 
     private let secrets: any SecretStore
@@ -70,6 +69,16 @@ public actor StationCredentialStore: StationSessionSource {
     public init(secrets: any SecretStore, backoff: Backoff = .standard) {
         self.secrets = secrets
         self.backoff = backoff
+    }
+
+    /// The pairing as it is now. What the app sends and asks is bound to this one.
+    public var paired: PairedStation {
+        PairedStation(number: pairingNumber, pin: pin, in: self)
+    }
+
+    /// The one before any PC is known to a new store.
+    public nonisolated var beforeAny: PairedStation {
+        PairedStation(number: 0, pin: nil, in: self)
     }
 
     /// Says where the paired Station is and which certificate it must show, as stored at
@@ -134,6 +143,10 @@ public actor StationCredentialStore: StationSessionSource {
         return true
     }
 
+    func take(_ handOver: StationPageBridge.HandOver, under number: Int) {
+        if number == pairingNumber { take(handOver) }
+    }
+
     /// The page is paired with `token`, before anybody has signed in. A session opened under
     /// another token is over. `giver` as in `take`.
     @discardableResult
@@ -180,6 +193,10 @@ public actor StationCredentialStore: StationSessionSource {
         return StationCredentials(address: address, pin: pin, deviceToken: token, session: session)
     }
 
+    func credentials(under number: Int) -> StationCredentials? {
+        number == pairingNumber ? credentials() : nil
+    }
+
     /// The Station said `rejected.session` is over. That session is dropped at once, so
     /// nothing else sends with it. Then, for a few seconds at most (the backoff), this waits
     /// for the Station's page to hand over a new one: the person signing in again there is
@@ -191,6 +208,13 @@ public actor StationCredentialStore: StationSessionSource {
             await backoff.sleep(delay)
         }
         return newer(than: rejected)
+    }
+
+    func renew(after rejected: StationCredentials, under number: Int) async -> StationCredentials? {
+        guard number == pairingNumber else { return nil }
+        let fresh = await renew(after: rejected)
+        // The person may have paired another PC while this waited for a sign-in.
+        return number == pairingNumber ? fresh : nil
     }
 
     private func newer(than rejected: StationCredentials) -> StationCredentials? {

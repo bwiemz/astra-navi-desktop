@@ -867,6 +867,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
               const snap = await snapshotUndo.capturePreChange({
                 tool: req.tool,
                 paths: req.paths,
+                ...(req.leftOut ? { leftOut: req.leftOut } : {}),
                 ...(req.command ? { command: req.command } : {}),
                 ...(req.workspace ? { workspace: req.workspace } : {}),
                 reason: req.reason,

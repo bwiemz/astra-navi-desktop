@@ -1,4 +1,5 @@
 import {
+  isFileName,
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "../privacyDefaults.ts";
@@ -50,7 +51,7 @@ export function normalizeEncodedUrlPrefixesInText(raw: string): string {
       "$1$2://",
     )
     .replace(
-      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))((?:(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]+(?::|%(?:25)*3a))?)((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/gi,
+      /(^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))((?:(?!file(?::|%(?:25)*3a)|https?(?::|%(?:25)*3a))[A-Za-z0-9+._-]{1,64}(?::|%(?:25)*3a))?)((?:[/\\]|%(?:25)*(?:2f|5c)){2,})/gi,
       (match, p1: string, p2: string, slashes: string, offset: number, fullStr: string) => {
         if (/^\\+$/.test(slashes)) return match;
         if (!p2 && p1 === ":" && /(?:^|[^A-Za-z0-9+._-])(?:file|https?):$/i.test(fullStr.slice(0, offset + 1))) {
@@ -240,9 +241,14 @@ export function extractDomainCandidates(text: string): string[] {
   const seen = new Set<string>();
   for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(text)) {
     if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
-    if (!seen.has(candidate)) {
-      seen.add(candidate);
-      out.push(candidate);
+    // `jan@bank.rs`: what follows is a site, though without the scheme it could be a file.
+    const isMailHost =
+      isEmailAddressDomainMatch(line, candStart, candidate) &&
+      isFileName(candidate.toLowerCase(), candidate);
+    const site = isMailHost ? `https://${candidate}` : candidate;
+    if (!seen.has(site)) {
+      seen.add(site);
+      out.push(site);
     }
   }
   return out;

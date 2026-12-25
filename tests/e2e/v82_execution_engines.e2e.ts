@@ -10,6 +10,7 @@ import { RWKV_STATE_SNAPSHOTS_SEALED_FILE } from "../../src/core/rwkvRecurrentPr
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
+import { openSettingsPages } from "./helpers/settingsPages.ts";
 
 /**
  * Phase v8.2 Track 1 Dual-Mode E2E Proof (`tests/e2e/v82_execution_engines.e2e.ts`).
@@ -401,6 +402,7 @@ describe("Phase v8.2 Track 1 Dual-Mode E2E: Settings Compute -> Execution Engine
       if (!wsUrl) throw new Error("CDP target missing webSocketDebuggerUrl");
       const cdp = await LoopbackCdpClient.connect(wsUrl);
       try {
+        await openSettingsPages(cdp, "engine");
         await cdp.waitFor<boolean>(
           `Boolean(window.aichanSettings && window.aichanSettings.computeAudio && window.aichanSettings.computeAudio.executionEngine && document.getElementById("execution-engine-root"))`,
           20_000,

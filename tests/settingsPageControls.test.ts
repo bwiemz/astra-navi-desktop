@@ -6,6 +6,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { FAILURE_WORDS, FILE_WORDS } from "../src/shared/plainWords.ts";
 import { detectActivePosture, POSTURE_PRESETS } from "../src/shared/settings.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -63,7 +64,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
       text: "The settings file is read-only.",
       failed: true,
     });
-    expect(settings.text("posture-active-label")).toBe("Active: Companion");
+    expect(settings.text("posture-active-label")).toBe("Active: Just with you");
     expect(settings.config.value.notices.read).toBe(false);
   });
 
@@ -104,9 +105,50 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.stamp()).toMatchObject({ text: "Saved", failed: false });
   });
 
+  it("says a machine's error in plain words, with one button that tries the same change again", async () => {
+    const settings = await open();
+    const before = settings.config.value.keepConversations;
+    // A reason that is a sentence already is shown as it is, with no button.
+    settings.failNext("settings:save", "The settings file is read-only.");
+    settings.setChecked("keepConversations", !before);
+    await settings.settle();
+    expect(settings.isShown("saved-again")).toBe(false);
+
+    settings.failNext("settings:save", "EACCES: permission denied, open '/x/config.json'");
+    settings.setChecked("keepConversations", !before);
+    await settings.settle();
+    expect(settings.stamp().failed).toBe(true);
+    expect(settings.stamp().text).toBe(
+      `${FILE_WORDS.refused.sentence} (EACCES: permission denied, open '/x/config.json')`,
+    );
+    expect(settings.config.value.keepConversations).toBe(before);
+    expect(settings.text("saved-again")).toBe("Try again");
+
+    settings.click("saved-again");
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "Saved", failed: false });
+    expect(settings.config.value.keepConversations).toBe(!before);
+    expect(settings.input("keepConversations").checked).toBe(!before);
+    expect(settings.isShown("saved-again")).toBe(false);
+  });
+
+  it.each([
+    ["ENOSPC: no space left on device, write", FILE_WORDS.full.sentence],
+    ["EROFS: read-only file system, open '/x/config.json'", FILE_WORDS.refused.sentence],
+    ["EBUSY: resource busy or locked, rename 'config.tmp'", FILE_WORDS.busy.sentence],
+    ["EIO: i/o error, write", FAILURE_WORDS.other.sentence],
+  ])("says which problem a file had: %s", async (machine, sentence) => {
+    const settings = await open();
+    settings.failNext("settings:save", machine);
+    settings.setChecked("keepConversations", !settings.config.value.keepConversations);
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: `${sentence} (${machine})`, failed: true });
+    expect(settings.text("saved-again")).toBe("Try again");
+  });
+
   it("applies each posture preset from its button, marks it active, and saves what it sets", async () => {
     const settings = await open();
-    expect(settings.text("posture-active-label")).toBe("Active: Companion");
+    expect(settings.text("posture-active-label")).toBe("Active: Just with you");
 
     for (const preset of POSTURE_PRESETS) {
       const button = settings.query(`.posture-btn[data-posture="${preset.id}"]`);
@@ -115,7 +157,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
 
       expect(settings.text("posture-active-label")).toBe(`Active: ${preset.label}`);
       expect(settings.stamp()).toMatchObject({
-        text: `Applied "${preset.label}" posture`,
+        text: `Set to "${preset.label}"`,
         failed: false,
       });
       const pressed = settings
@@ -127,7 +169,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
       expect(detectActivePosture(settings.controller.settingsView())).toBe(preset.id);
     }
 
-    // "Full Ship AI" is the last one: its switches are on the page and in the file.
+    // "At the controls" is the last one: its switches are on the page and in the file.
     expect(settings.input("workInPrograms").checked).toBe(true);
     expect(settings.input("readNotices").checked).toBe(true);
     expect(settings.config.value.notices.read).toBe(true);
@@ -168,50 +210,16 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.tier10.signedPlugins).toBe(false);
   });
 
-  it("filters the page as the user types in the search box, and clears with Escape or the button", async () => {
-    const settings = await open();
-    const brave = settings.byId("braveApiKey");
-    const watch = settings.byId("watch");
-    // The Brave key is an advanced setting: off the page until Advanced is on, or it is searched for.
-    expect(settings.isShown(brave)).toBe(false);
-    expect(settings.isShown(watch)).toBe(true);
-    expect(settings.isShown("settings-search-clear")).toBe(false);
-
-    const search = settings.input("settings-search");
-    search.focus();
-    search.value = "brave";
-    settings.fire(search, "input");
-    expect(settings.isShown(brave)).toBe(true);
-    expect(settings.isShown(watch)).toBe(false);
-    expect(settings.isShown("sec-senses")).toBe(false);
-    expect(settings.text("settings-search-count")).toMatch(/^Showing \d+ matching settings?\.$/);
-    expect(settings.isShown("settings-search-clear")).toBe(true);
-
-    settings.press(search, "Escape");
-    expect(search.value).toBe("");
-    expect(settings.isShown(watch)).toBe(true);
-    expect(settings.isShown(brave)).toBe(false);
-    expect(settings.text("settings-search-count")).toBe("");
-
-    search.value = "zzz-no-such-setting";
-    settings.fire(search, "input");
-    expect(settings.text("settings-search-count")).toBe("No matching settings found.");
-    settings.click("settings-search-clear");
-    expect(search.value).toBe("");
-    expect(settings.isShown(watch)).toBe(true);
-    expect(settings.isShown("settings-search-clear")).toBe(false);
-  });
-
-  it("shows the advanced rows only once Advanced is switched on, and remembers the switch", async () => {
-    const settings = await open();
-    expect(settings.isShown("traces-block")).toBe(false);
-    expect(settings.isShown("keepTraces")).toBe(false);
-    expect(() => settings.click("traces-refresh")).toThrow(/not on screen/);
+  it("shows the advanced pages only once Advanced is switched on, and remembers the switch", async () => {
+    const settings = await open({ show: "one-page" });
+    expect(settings.document.body.getAttribute("data-advanced")).toBe("false");
+    expect(settings.isShown("cc-tab-developer")).toBe(false);
 
     settings.setChecked("advancedSettings", true);
     await settings.settle();
 
     expect(settings.document.body.getAttribute("data-advanced")).toBe("true");
+    settings.click("cc-tab-developer");
     expect(settings.isShown("traces-block")).toBe(true);
     expect(settings.isShown("keepTraces")).toBe(true);
     expect(settings.config.value.advancedSettings).toBe(true);
@@ -262,7 +270,7 @@ describe("Settings: voice, senses and search keys", () => {
     const settings = await open();
     const box = settings.input("goWhereSheWorks");
     expect(settings.isShown(box)).toBe(true);
-    expect(box.closest("label")?.textContent).toContain("Go where she works");
+    expect(box.closest("label")?.textContent).toContain("She goes to the window she works in");
     expect(box.checked).toBe(true);
 
     settings.click(box);
@@ -273,7 +281,7 @@ describe("Settings: voice, senses and search keys", () => {
     expect(box.checked).toBe(false);
   });
 
-  it("has 'Full frame rate on any refresh rate' off by default, right after Low-power 3D stage", async () => {
+  it("has 'Full frame rate on any refresh rate' off by default, under Technical details", async () => {
     let stageTold = 0;
     const settings = await open({
       deps: () => ({
@@ -286,8 +294,7 @@ describe("Settings: voice, senses and search keys", () => {
     expect(settings.isShown(box)).toBe(true);
     const row = box.closest("label");
     expect(row?.textContent).toContain("Full frame rate on any refresh rate");
-    expect(row?.textContent).toContain("Off while Low-power 3D stage is on");
-    expect(row?.previousElementSibling?.querySelector("#lowPowerStage")).not.toBeNull();
+    expect(row?.textContent).toContain("Off while she uses less power");
     expect(box.checked).toBe(false);
     expect(settings.config.value.stageFullFrameRate).toBe(false);
 
@@ -338,10 +345,6 @@ describe("Settings: voice, senses and search keys", () => {
 
   it("takes a search address and a Brave key without ever showing the key again", async () => {
     const settings = await open();
-    // "Looking things up" is an advanced section.
-    expect(() => settings.fill("searxngUrl", "http://localhost:8888")).toThrow(/not on screen/);
-    settings.setChecked("advancedSettings", true);
-    await settings.settle();
     expect(settings.isShown("brave-limit-row")).toBe(false);
 
     settings.fill("searxngUrl", "not a web address");

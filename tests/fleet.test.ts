@@ -662,6 +662,7 @@ describe("what she may do on another machine without asking", () => {
       title: "Let her do this on another machine?",
       detail: "On proxmox (root@192.168.1.10):\nqm stop 101",
       note: "Stop it",
+      noteIsHers: true,
     });
   });
 

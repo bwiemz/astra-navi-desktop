@@ -80,6 +80,6 @@ Operating-system integration lives behind [`PlatformAdapter`](src/core/platform/
 
 ## Character Assets & Intellectual Property Policy
 
-- The compiled default character **Astra Navi** (`assets/models/ai-navigator/`) is an original asset bundled under an All-Rights-Reserved bundled-app asset license (see [NOTICE.md](NOTICE.md)). Master Blender source rigs are not part of this repository.
+- The compiled default character **Astra Navi** (`assets/models/ai-navigator/`, still pictures in `assets/models/ai-navigator-pictures/`) is an original asset bundled under an All-Rights-Reserved bundled-app asset license (see [NOTICE.md](NOTICE.md)). Master Blender source rigs are not part of this repository.
 - **Never commit third-party, fan-art, game-ripped, or proprietary character models** (`.pmx`, `.pmd`, `.vrm`, `.fbx`, `.blend`, `.aichan`, `.astranavi`) into this repository. `.gitignore` explicitly blocks character binaries outside the whitelisted default `assets/models/ai-navigator/ai-navigator.pmx`.
 - Users who own or hold rights to `.vrm`, `.pmx`, or MIT Layered Sprite 2D rigs (`src/shared/avatar2d.ts`) can import them locally via drag-and-drop, **Import character model…**, or `npm run import-model`.

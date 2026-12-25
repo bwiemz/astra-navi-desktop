@@ -395,12 +395,19 @@ describe("R5 Cross-Device Unified Computer — Tier 1 (F5.1–F5.4)", () => {
 
       const helloEv = await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "hello");
       expect(
-        helloEv.json<{ type: string; device: string; app: boolean; vrmAvailable: boolean }>(),
+        helloEv.json<{
+          type: string;
+          device: string;
+          app: boolean;
+          vrmAvailable: boolean;
+          pictures: boolean;
+        }>(),
       ).toEqual({
         type: "hello",
         device: "Pixel 9",
         app: false,
         vrmAvailable: false,
+        pictures: false,
       });
       await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "recent");
       await sse.waitForEvent((ev) => ev.json<{ type?: string }>().type === "status");

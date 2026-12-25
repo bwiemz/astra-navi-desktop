@@ -17,8 +17,10 @@ import { marksAskedWithElement, type MarksAskedWith } from "../marksPanel.ts";
 import { icon } from "./icons.ts";
 
 const MAX_LOG_ENTRIES = 160;
-/** What the list starts with; the rest of what it can hold comes when he asks for it. */
+/** What the list starts with; the rest comes when he asks for it. */
 const FIRST_HISTORY = 40;
+/** How many more each press on "Show older messages" brings. */
+const OLDER_PAGE = 100;
 const MAX_UNSPOKEN_REPLIES = 50;
 const MAX_KEPT_CARDS = 50;
 /** Keys that move a list up (the space bar does with Shift). */
@@ -91,10 +93,13 @@ export function createLogController(deps: LogControllerDeps): LogController {
   const detailsByReply = new Map<string, Detail>();
   const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
   const historyAsked = new Latest();
-  const sessionStartedAt = Date.now();
+  /** Earlier exchanges come from her archive, the ones since are on the page as they happen. */
+  let shownSince = Date.now();
 
   let lastDayKey = "";
   let entriesShown = 0;
+  /** What he asked to see stays in the list, on top of what it holds by itself. */
+  let olderAskedFor = 0;
   let historyLoaded = false;
   let liveCard: HTMLElement | null = null;
   let latestTurnNodes: HTMLLIElement[] = [];
@@ -229,6 +234,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     said.append(caption.text);
     if (entry.raw !== undefined) said.append(deps.heardAsNote(entry.raw));
     said.dataset["day"] = day;
+    said.dataset["at"] = new Date(entry.at).toISOString();
     said.title = new Date(entry.at).toLocaleString();
     items.push(said);
     const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
@@ -449,19 +455,24 @@ export function createLogController(deps: LogControllerDeps): LogController {
     logList.append(...nodes);
     attachLatestTurnActions(nodes);
     entriesShown += 1;
-    while (entriesShown > MAX_LOG_ENTRIES) {
+    const tooMany = entriesShown > MAX_LOG_ENTRIES + olderAskedFor;
+    if (tooMany) logList.querySelector(":scope > .log-older")?.remove();
+    while (entriesShown > MAX_LOG_ENTRIES + olderAskedFor) {
       const { remove, dayLineFor } = trimOldest([...logList.children].map(logItemKind));
       if (remove === 0) break;
       for (let gone = 0; gone < remove; gone++) logList.firstElementChild?.remove();
       if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
       entriesShown -= 1;
     }
+    if (tooMany) offerOlder();
     if (logPinned) stayAtEnd();
   }
 
   async function loadHistory(): Promise<void> {
     if (historyLoaded) return;
     historyLoaded = true;
+    // A long session let go of its own beginning: what came before is reached from there.
+    if (logList.querySelector(":scope > .log-older") !== null) return;
     const ticket = historyAsked.begin();
     logList.querySelector(".log-history-error")?.remove();
     let past: PastExchange[];
@@ -479,14 +490,13 @@ export function createLogController(deps: LogControllerDeps): LogController {
       return;
     }
     if (!historyAsked.isLatest(ticket)) return;
-    const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
+    const earlier = past.filter((exchange) => Date.parse(exchange.at) < shownSince);
     if (earlier.length === 0) return;
     const sessionItems = [...logList.children];
     const sessionLastDay = lastDayKey;
     logList.replaceChildren();
     lastDayKey = "";
     entriesShown = 0;
-    if (past.length >= FIRST_HISTORY) logList.append(olderRow(Date.parse(earlier[0]?.at ?? "")));
     let lastPastNodes: HTMLLIElement[] = [];
     for (const exchange of earlier) {
       lastPastNodes = pastElements(exchange);
@@ -503,8 +513,14 @@ export function createLogController(deps: LogControllerDeps): LogController {
     }
     entriesShown += sessionEntries.length;
     lastDayKey = sessionEntries.length > 0 ? sessionLastDay : dayKey(Date.now());
+    if (past.length >= FIRST_HISTORY) offerOlder();
     relabelDays();
     logToEnd();
+  }
+
+  /** The time of the oldest exchange on show. */
+  function oldestShown(): string | undefined {
+    return logList.querySelector<HTMLElement>(".log-said[data-at]")?.dataset["at"];
   }
 
   function pastElements(exchange: PastExchange): HTMLLIElement[] {
@@ -519,8 +535,12 @@ export function createLogController(deps: LogControllerDeps): LogController {
     });
   }
 
-  /** The button above the oldest exchange on show, while there may be older ones. */
-  function olderRow(oldestShown: number): HTMLLIElement {
+  /** Puts the button above the oldest exchange on show, while there may be older ones. */
+  function offerOlder(): void {
+    logList.prepend(olderRow());
+  }
+
+  function olderRow(): HTMLLIElement {
     const row = logItem("log-older");
     const button = document.createElement("button");
     button.type = "button";
@@ -528,7 +548,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     button.textContent = "Show older messages";
     button.addEventListener("click", () => {
       button.disabled = true;
-      void showOlder(row, oldestShown).catch((error: unknown) => {
+      void showOlder(row).catch((error: unknown) => {
         console.error(error);
         button.disabled = false;
         button.textContent = "That did not work. Try again";
@@ -538,22 +558,24 @@ export function createLogController(deps: LogControllerDeps): LogController {
     return row;
   }
 
-  async function showOlder(row: HTMLLIElement, oldestShown: number): Promise<void> {
-    const past = await bridge.history(MAX_LOG_ENTRIES);
+  async function showOlder(row: HTMLLIElement): Promise<void> {
+    const before = oldestShown() ?? new Date().toISOString();
+    const past = await bridge.history(OLDER_PAGE, before);
     if (!row.isConnected) return; // the list was drawn afresh, or forgotten, meanwhile
-    const room = Math.max(0, MAX_LOG_ENTRIES - entriesShown);
-    const older = past.filter((exchange) => Date.parse(exchange.at) < oldestShown);
+    const older = past.filter((exchange) => Date.parse(exchange.at) < Date.parse(before));
     const newestDay = lastDayKey;
     lastDayKey = "";
-    const nodes = older.slice(Math.max(0, older.length - room)).flatMap(pastElements);
+    const nodes = older.flatMap(pastElements);
     // Its day goes on in the rows that were there already: their own line would say it twice.
     const next = row.nextElementSibling;
     const sameDay = next instanceof HTMLElement && next.dataset["day"] === lastDayKey;
     if (nodes.length > 0 && sameDay && next.classList.contains("log-day")) next.remove();
-    entriesShown += nodes.filter((node) => node.classList.contains("log-said")).length;
+    entriesShown += older.length;
+    olderAskedFor += older.length;
     lastDayKey = newestDay;
     const fromEnd = logList.scrollHeight - logList.scrollTop;
     row.replaceWith(...nodes);
+    if (past.length >= OLDER_PAGE) offerOlder();
     relabelDays();
     logList.scrollTop = logList.scrollHeight - fromEnd; // what he was reading stays where it is
   }
@@ -566,8 +588,10 @@ export function createLogController(deps: LogControllerDeps): LogController {
     detailsByReply.clear();
     wordlessEntries.clear();
     entriesShown = 0;
+    olderAskedFor = 0;
     lastDayKey = "";
     historyLoaded = false;
+    shownSince = deps.getEntryInProgress()?.at ?? Date.now();
   }
 
   function finishEntry(): void {
@@ -602,10 +626,15 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
 
   function removeLatestTurnNodes(): void {
-    if (latestTurnNodes.length > 0) {
-      for (const node of latestTurnNodes) node.remove();
+    // From his last message on: what she told him herself since then went with it.
+    const said = [...logList.querySelectorAll(".log-said:not(.is-event)")].at(-1);
+    const nodes = [...logList.children];
+    const gone = said ? nodes.slice(nodes.indexOf(said)) : latestTurnNodes;
+    if (gone.length > 0) {
+      for (const node of gone) node.remove();
       latestTurnNodes = [];
-      entriesShown = Math.max(0, entriesShown - 1);
+      const entries = gone.filter((node) => node.classList.contains("log-said")).length;
+      entriesShown = Math.max(0, entriesShown - entries);
       if (logList.lastElementChild?.classList.contains("log-day")) {
         logList.lastElementChild.remove();
       }

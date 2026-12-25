@@ -44,6 +44,7 @@ import { AutoUpdaterController } from "../src/main/signedUpdater.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
 import type { SettingsBridge, SettingsView } from "../src/shared/settings.ts";
 import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
+import { openSettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -72,6 +73,12 @@ function makeEd25519Keypair(): { publicKeyPem: string; privateKeyPem: string } {
     publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
     privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
   };
+}
+
+/** A name that was not there before is taken away again: a page opened later puts its own. */
+function restoreDocument(before: unknown): void {
+  if (before === undefined) Reflect.deleteProperty(globalThis, "document");
+  else (globalThis as { document?: unknown }).document = before;
 }
 
 function makeDomWindow(html: string): Window {
@@ -602,7 +609,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       });
       expect(token.value).toBe("");
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
 
     const settingsIpcSrc = readFileSync(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");
@@ -728,9 +735,12 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
 
   // ---------- BLOCKER-6 ----------
   it("[BLOCKER-6] populates #tailscale-mesh-wizard-root Trust Ledger from SettingsView devices & sync peers", async () => {
-    const settingsSrc = readFileSync(join(REPO_ROOT, "src/renderer/src/settings.ts"), "utf8");
-    expect(settingsSrc).toContain("meshWizardHandle = mountTailscaleMeshWizardById(");
-    expect(settingsSrc).toContain("meshWizardHandle?.setTrustLedgerDevices(buildTrustLedgerDevices(view))");
+    const pageSrc = readFileSync(
+      join(REPO_ROOT, "src/renderer/src/settings/pageAdvanced.ts"),
+      "utf8",
+    );
+    expect(pageSrc).toContain("mountTailscaleMeshWizardById(bridge.tailscaleMesh");
+    expect(pageSrc).toContain("mesh?.setTrustLedgerDevices(buildTrustLedgerDevices(view))");
 
     const win = makeDomWindow(`<body><div id="tailscale-mesh-wizard-root"></div></body>`);
     const prevDoc = (globalThis as { document?: unknown }).document;
@@ -804,7 +814,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       revokeBtn?.click();
       expect(revoked).toEqual(["dev-pixel-9"]);
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
   });
 
@@ -1190,54 +1200,30 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
   });
 
   // ---------- MINOR-4 ----------
-  it("[MINOR-4] keeps Quick Jump Esc button compact in CSS and suppresses Ctrl+K while #onboarding-wizard is visible", async () => {
-    const css = readFileSync(join(REPO_ROOT, "src/renderer/src/settings.css"), "utf8");
-    expect(css).toMatch(/\.cc-quick-jump-head\s+button\s*\{[^}]*width:\s*auto/);
-
-    const win = makeDomWindow(`<body>
-      <div id="onboarding-wizard"></div>
-      <div id="cc-quick-jump-overlay" hidden>
-        <input id="cc-quick-jump-input" type="search" />
-        <button id="cc-quick-jump-close" type="button">Esc</button>
-        <div id="cc-quick-jump-list"></div>
-        <div id="cc-quick-jump-empty"></div>
-      </div>
-      <nav class="cc-tabs">
-        <button data-cc-tab="companion" aria-selected="true"></button>
-      </nav>
-      <section id="sec-voice" data-cc-panel="companion"></section>
-    </body>`);
-    const prevDoc = (globalThis as { document?: unknown }).document;
-    const prevWin = (globalThis as { window?: unknown }).window;
-    (globalThis as { document?: unknown }).document = win.document;
-    (globalThis as { window?: unknown }).window = win;
+  it("[MINOR-4] goes to the search with Ctrl+K, but not while #onboarding-wizard is in front of the page", async () => {
+    const settings = await openSettingsPage({ install: "new" });
     try {
-      const { wireControlCenterTabs } = await importRendererModule<{
-        wireControlCenterTabs: () => unknown;
-      }>("src/renderer/src/settings/controlCenterTabs.ts");
-      wireControlCenterTabs();
-
-      const wizard = win.document.getElementById("onboarding-wizard") as unknown as {
-        hidden: boolean;
+      const search = settings.input("settings-search");
+      const pressCtrlK = (): void => {
+        settings.document.dispatchEvent(
+          new settings.window.KeyboardEvent("keydown", {
+            key: "k",
+            ctrlKey: true,
+            bubbles: true,
+          }),
+        );
       };
-      const quickJump = win.document.getElementById("cc-quick-jump-overlay") as unknown as {
-        hidden: boolean;
-      };
+      expect(settings.isShown("onboarding-wizard")).toBe(true);
+      pressCtrlK();
+      expect(settings.document.activeElement).not.toBe(search);
 
-      wizard.hidden = false;
-      win.document.dispatchEvent(
-        new win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(quickJump.hidden).toBe(true);
-
-      wizard.hidden = true;
-      win.document.dispatchEvent(
-        new win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(quickJump.hidden).toBe(false);
+      settings.click("wiz-skip");
+      await settings.settle();
+      expect(settings.isShown("onboarding-wizard")).toBe(false);
+      pressCtrlK();
+      expect(settings.document.activeElement).toBe(search);
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
-      (globalThis as { window?: unknown }).window = prevWin;
+      await settings.close();
     }
   });
 

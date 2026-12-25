@@ -1,6 +1,7 @@
 import { ipcMain } from "electron";
 import { z } from "zod";
 import {
+  ACTIVITY_UNDO_STATES,
   SNOOZE_CHOICES,
   type ActivityPage,
   type EverydayMethod,
@@ -35,7 +36,13 @@ const result = z.object({ ok: z.boolean(), message: z.string() });
 const reminders = z.object({
   ok: z.boolean(),
   reminders: z.array(
-    z.object({ id: z.string(), text: z.string(), dueAt: z.string(), daily: z.boolean() }),
+    z.object({
+      id: z.string(),
+      text: z.string(),
+      dueAt: z.string(),
+      daily: z.boolean(),
+      usualTime: z.string().optional(),
+    }),
   ),
 });
 const orders = z.object({
@@ -64,7 +71,9 @@ const activity = z.object({
       asked: z.boolean(),
       by: z.enum(["her", "research", "mission", "user", "system"]),
       dryRun: z.boolean().optional(),
-      undo: z.object({ id: z.string(), state: z.enum(["possible", "undone"]) }).optional(),
+      undo: z
+        .object({ id: z.string(), state: z.enum(ACTIVITY_UNDO_STATES) })
+        .optional(),
     }),
   ),
 });

@@ -707,9 +707,10 @@ const NOTE_TABLES = ["memory_facts", "memory_words", "memory_trigrams", "memory_
  * erasure by a word looks through what the file names, while an edge is served from its row.
  *
  * Only for a file read a moment ago, never for a store that has been open for a while (another
- * program may have written since) nor where there was no file (the rows may be all that is left
- * of her notes). A row that another program is writing right now is back from the file at the
- * next start.
+ * program may have written since) nor where there was no file: the rows may be all that is left
+ * of her notes, so they stay for as long as there is none. Once a new note has made a file, that
+ * is what she knows, and the next start clears them: no erasure would find them there. A row that
+ * another program is writing right now is back from the file at the next start.
  */
 function dropRowsNotInFile(ctx: MemoryStoreContext): void {
   const db = ctx.graphDb();
@@ -768,18 +769,23 @@ export function countVectorRowsOfNotes(db: HerStore, ids: readonly string[]): nu
   return Number(row?.c ?? 0);
 }
 
-/** `reopened`: notes brought back by the same step, written in the deletion's transaction. */
+/**
+ * `reopened` are notes brought back by the same step, `less` ones that lost some of their words:
+ * both are written in the deletion's transaction.
+ */
 export function deleteFactsFromDb(
   ctx: MemoryStoreContext,
   ids: readonly string[],
   reopened: readonly ReopenedNote[] = [],
+  less: readonly Memory[] = [],
 ): void {
-  if (ids.length === 0) return;
+  if (ids.length === 0 && less.length === 0) return;
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
   if (!db) return;
-  const graph = reopened.length > 0 ? ctx.graphDb() : null;
+  const graph = reopened.length + less.length > 0 ? ctx.graphDb() : null;
   db.together(() => {
     if (graph) for (const note of reopened) writeReopenedToDb(graph, ctx.encryptedStore, note);
+    if (graph) upsertFactRows(graph, ctx.encryptedStore, less);
     deleteRowsOfNotes(db, ids);
   });
   db.vacuum();

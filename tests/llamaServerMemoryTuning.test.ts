@@ -10,6 +10,7 @@ import {
 } from "../src/core/llamaServerBackend/capabilitiesAndArgs.ts";
 import {
   estimateManagedLlamaResourceFootprint,
+  resolveDefaultCheckpointMinStep,
   resolveDefaultCtxCheckpoints,
 } from "../src/core/llamaServerBackend/resourceFootprint.ts";
 import { resolveGpuUbatchSize } from "../src/core/llamaServerBackend/speculativeAndBatch.ts";
@@ -309,6 +310,39 @@ describe("recurrent-state checkpoints", () => {
       { modelPath: "/models/gemma-4-12b-it-Q4_K_M.gguf", modelId: "gemma-4-12b" },
     );
     expect(gemma.args).not.toContain("--ctx-checkpoints");
+  });
+
+  it("spreads them over what a conversation may fill, when the server lists the flag", () => {
+    const capabilities = caps(`${HELP_WITH_DRAFT_UBATCH}\n-cms, --checkpoint-min-step N\n`);
+    const step = (
+      overrides: Partial<ManagedLlamaServerArgsInput> = {},
+      config: Partial<ManagedLlamaServerConfig> = {},
+    ): string | null =>
+      flag(launch("9b", { capabilities, ...overrides }, config).args, "--checkpoint-min-step");
+    // Below 950: the replayed chats needed a second checkpoint that close behind the first.
+    expect(step()).toBe("841");
+    expect(step({ hostRamBytes: 16 * GIB })).toBe("1214");
+    expect(step({}, { contextSize: 32_768 })).toBe("2098");
+    expect(step({}, { checkpointMinStep: 300 })).toBe("300");
+    expect(step({}, { ctxCheckpoints: 32, checkpointMinStep: 300 })).toBe("300");
+    // Without a word on it, a number chosen by hand keeps the server's own spacing.
+    expect(step({}, { ctxCheckpoints: 32 })).toBeNull();
+    expect(step({}, { checkpointMinStep: null })).toBeNull();
+    expect(step({}, { ctxCheckpoints: null })).toBeNull();
+    expect(launch("9b").args).not.toContain("--checkpoint-min-step");
+  });
+
+  it("leaves a full slot something to drop before the first one", () => {
+    for (const checkpoints of [8, 12, 16]) {
+      for (const contextSize of [4_096, 8_192, 16_384, 32_768, 131_072]) {
+        const minStep = resolveDefaultCheckpointMinStep(contextSize, checkpoints);
+        const conversation = contextSize - Math.min(contextSize / 3, 5_500);
+        // What the server cannot thin out: the first, and each more than `minStep` after another.
+        const spread = 1 + Math.floor(conversation / (minStep + 1));
+        // Of the 3 that the newest request makes at its end, 2 are there when the last is made.
+        expect(spread + 2, `${checkpoints} in ${contextSize}`).toBeLessThan(checkpoints);
+      }
+    }
   });
 
   it("is counted in the host RAM estimate: slots x checkpoints x state", () => {

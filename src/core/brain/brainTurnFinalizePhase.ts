@@ -359,6 +359,7 @@ export async function runFollowThroughAndRecoveriesPhase(
     });
   }
 
+  const loopStats = ctx.loopGuard?.stats();
   const maxAutoContinuations = resolveMaxAutoContinuations(deps.maxAutoContinuations);
   const currentContinuationIndex = message.continuationIndex ?? 0;
   const hasQueuedContinuationOrFollowUp =
@@ -382,7 +383,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       stepsExecuted: brain.steps,
       stepLimit: effectiveMaxToolSteps,
       successfulToolCalls: brain.toolsDone,
-      loopGuardBreaks: ctx.loopGuard?.stats().loopBreaks ?? 0,
+      loopGuardBreaks: loopStats ? loopStats.loopBreaks + Number(loopStats.goingInCircles) : 0,
       userDeclined: brain.turnRefused,
       hasPendingFollowUp: hasQueuedContinuationOrFollowUp,
       hasWaitingUserMessage: brain.backlog.some((waiting) => !waiting.event),
@@ -510,6 +511,13 @@ export async function runFollowThroughAndRecoveriesPhase(
       activeExclusion: ctx.activeExclusion,
       journal: (msg, fc) => brain.journal(msg, fc),
     });
+  } else if (!message.event && !message.correction && !turnDryRun) {
+    brain.lastTurnRecord = {
+      turnId: ctx.turnRecordId,
+      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      userText: message.text,
+      stopped: true,
+    };
   }
 
   if (hookCtx && hookPipeline && !signal.aborted) {

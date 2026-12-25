@@ -230,6 +230,30 @@ export type Mood = (typeof MOODS)[number];
 
 export type PermissionDecision = "allow" | "allow-session" | "deny";
 
+/** What "forget that last message" came to. */
+export interface ForgotLastTurn {
+  /** Whether a message went from the conversation just now. */
+  removed: boolean;
+  userText: string | null;
+  forgottenMemories: number;
+  /** Where something was put since that message and is left alone on purpose, in plain words. */
+  kept?: string[];
+  /**
+   * Where it still is because the file is busy, in plain words; it goes as soon as the file is
+   * free. Without `removed`: no other message was taken, as this one was not finished before
+   * (and is now, when the list is empty).
+   */
+  waiting?: string[];
+  /** That could not be noted for her next start: closing her before then leaves it there. */
+  endsWithHer?: boolean;
+}
+
+/** What "forget all past conversations" came to. */
+export interface ConversationsForgotten {
+  /** Copies of her notes, set aside as damaged, that could not be looked through. */
+  readonly damagedNotes: number;
+}
+
 /** What a voice-side "hold for his words" request answers (phase 8B-1). */
 export type HoldForWordsResult = "held" | "interrupted" | "none";
 /** What the listener is doing while a hold is open. */
@@ -254,7 +278,7 @@ export interface PermissionRequest {
   detail: string;
   /** Extra context from the assistant about why, when it gave one. */
   note: string | null;
-  /** True when the request touches passwords, keys or similar private data. */
+  /** The rules ask with care: for a private place, for her own settings, for what reaches far. */
   sensitive: boolean;
   /** Whether "allow for this session" can be offered. */
   canRemember: boolean;
@@ -488,7 +512,12 @@ export type BrainEvent =
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
-  | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  | {
+      type: "tool-receipts";
+      receipts: VerifiedToolReceipt[];
+      /** What ran before this second go at the same request, shown already: only her words are held to it. */
+      earlier?: VerifiedToolReceipt[];
+    }
   /**
    * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
    * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.
@@ -860,6 +889,8 @@ export interface Senses {
   waitingForName: boolean;
   /** The names of the user's other machines, for a suggestion in the message box. */
   machines: string[];
+  /** A calendar was added, so that she can say what is on it. */
+  hasCalendar?: boolean;
 }
 
 /** What the page needs to know to draw her as little as possible and in the right state. */
@@ -1048,8 +1079,11 @@ export interface AichanBridge {
    * picks the crop of the fixed page.
    */
   setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
-  /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
-  history(limit?: number): Promise<PastExchange[]>;
+  /**
+   * The most recent exchanges from earlier sessions, oldest first. Empty when none are kept.
+   * With `before` (the time of an exchange) the latest ones said earlier than that.
+   */
+  history(limit?: number, before?: string): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
   copyText(text: string): void;
   openSettings(): void;
@@ -1066,7 +1100,7 @@ export interface AichanBridge {
   /** Handles dropped `.vrm`/`.pmx`, documents/images, or `.ics` files. */
   handleDroppedFiles(paths: string[]): Promise<DropFilesResult>;
   /** Removes the last user turn and its reply/memories cleanly. */
-  forgetLastTurn(): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }>;
+  forgetLastTurn(): Promise<ForgotLastTurn>;
   /** Saves a local redacted AI output report (Microsoft Store 11.16 compliance) and returns an optional issue URL. */
   reportAiOutput(input: AiReportSubmission): Promise<AiReportResult>;
   /** The full path of a file dropped onto the window, or "" when it has none. */

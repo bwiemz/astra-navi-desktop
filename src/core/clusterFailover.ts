@@ -3,6 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { goes, textsIn, type Erased, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Roadmap v8 Phase `v8.2` Track 2 — Local-First Circuit-Breaker Failover Controller
@@ -418,6 +419,56 @@ export class ClusterFailoverController {
 
   private persistSerialized(): Promise<void> {
     return this.serialized(() => this.persist());
+  }
+
+  /** The questions, half-written answers and tool calls kept to go on after a failover. */
+  readonly words: WordsKept = {
+    find: async (erased) => (await this.turnsHolding(erased)).map(({ words }) => words.join(" ")),
+    drop: (erased) =>
+      this.serialized(async () => {
+        const turns = await this.turnsHolding(erased);
+        if (turns.length === 0 && !this.erasedUnsaved) return { dropped: 0 };
+        const db = this.requireDb();
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          for (const { id } of turns) {
+            db.prepare("DELETE FROM tool_checkpoints WHERE turn_id = ?").run(id);
+            db.prepare("DELETE FROM turn_checkpoints WHERE turn_id = ?").run(id);
+            this.recoveryStats.delete(id);
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+        // The whole database is what is sealed, and a deleted row stays in its free pages.
+        db.exec("VACUUM");
+        this.erasedUnsaved = true;
+        await this.persist();
+        this.erasedUnsaved = false;
+        return { dropped: turns.length };
+      }),
+  };
+  private erasedUnsaved = false;
+
+  private async turnsHolding(erased: Erased): Promise<{ id: string; words: string[] }[]> {
+    if (!this.enc || (!this.loaded && !existsSync(this.sealedFilePath))) return [];
+    await this.load();
+    const db = this.requireDb();
+    const rows = db
+      .prepare("SELECT turn_id, prompt, partial_output, created_at FROM turn_checkpoints")
+      .all() as { turn_id: string; prompt: string; partial_output: string; created_at: number }[];
+    const calls = db.prepare("SELECT tool_name, args_json FROM tool_checkpoints WHERE turn_id = ?");
+    return rows.flatMap((row) => {
+      const made = calls.all(row.turn_id) as { tool_name: string; args_json: string }[];
+      const words = [
+        row.prompt,
+        row.partial_output,
+        ...made.flatMap((call) => textsIn(JSON.parse(call.args_json))),
+      ];
+      const tools = made.map((call) => call.tool_name);
+      return goes(erased, words, row.created_at, tools) ? [{ id: row.turn_id, words }] : [];
+    });
   }
 
   // ─── Circuit breaker ───────────────────────────────────────────────────────

@@ -12,6 +12,7 @@ import {
   type ShadowIfcTracker,
 } from "./shadowIfc.ts";
 import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
+import { listOfWords, takeOut, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Phase v5.2 MCP `2026-07-28` Form & URL Elicitation Security Engine (`src/core/mcpElicitation.ts`).
@@ -1069,6 +1070,18 @@ export class McpElicitationController {
   setPromptCaptain(handler: McpElicitationCaptainPrompt | undefined): void {
     this.promptCaptain = handler;
   }
+
+  /** What a server asked him, and what he filled in. */
+  readonly words: WordsKept = listOfWords<McpElicitationOutcome>({
+    all: () => this.history,
+    words: ({ rpcResponse, reason, banner }) => [
+      reason,
+      ...textsIn(rpcResponse?.content),
+      ...textsIn(banner),
+    ],
+    at: () => null,
+    remove: (gone) => takeOut(this.history, gone),
+  });
 
   getHistory(): readonly McpElicitationOutcome[] {
     return [...this.history];

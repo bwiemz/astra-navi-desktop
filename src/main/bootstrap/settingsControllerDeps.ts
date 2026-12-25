@@ -240,6 +240,7 @@ export function buildSettingsControllerDeps(
     fullVoiceReady: () => voice.fullVoiceReady(),
     createVoice: () => voice.createVoice(),
     chooseBrain: ctx.chooseBrain,
+    whenBrainIdle: async () => ctx.getDaemon()?.getBrain()?.whenIdle(),
     chooseLean: ctx.chooseLean,
     chooseLanguage: ctx.chooseLanguage,
     chooseVoice: (voiceEngine, design) => voice.chooseVoice(voiceEngine, design),
@@ -1001,10 +1002,15 @@ export function buildSettingsControllerDeps(
     executeDaemonErasureCascade: async (params) => {
       const daemon = ctx.getDaemon();
       if (daemon) {
-        return (await daemon.invokeRpc(
-          "memory.erasureCascade",
-          params as Record<string, unknown>,
-        )) as ErasureCascadeExecutionResult;
+        try {
+          return (await daemon.invokeRpc(
+            "memory.erasureCascade",
+            params as Record<string, unknown>,
+          )) as ErasureCascadeExecutionResult;
+        } finally {
+          // Attached, her daemon tells the window itself.
+          if (params.matchTokens?.length) ctx.sendToWindow("chat:forgotten");
+        }
       }
       const attachedClient = ctx.getAttachedClient();
       if (ctx.isAttachedMode() && attachedClient) {

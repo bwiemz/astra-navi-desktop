@@ -1,4 +1,3 @@
-import { lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { QUESTION_WORDS } from "../shared/plainWords.ts";
@@ -15,13 +14,13 @@ import { changesSomething, commandEffect, type PolicyContext } from "./permissio
 import { TOOLS_DEF as TOOLS } from "./permissions/toolsAndSets.ts";
 import {
   buildActionPreview,
-  canonical,
-  isBroadPath,
   isPrivatePath,
   isSensitivePath,
+  SENSITIVE_REASON,
   type ActionPreview,
 } from "./riskRules.ts";
-import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
+import { cmdSegments } from "./shellSnapshotTargets.ts";
+import { planCommandCopies, planUndoCopies } from "./snapshotUndo/capturePlan.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 import {
   commandsIn,
@@ -31,7 +30,12 @@ import {
   type Deed,
   type Pick,
 } from "./questionFacts/commandReading.ts";
-import { destinationsOf, hostOf, type Destinations } from "./questionFacts/destinations.ts";
+import {
+  destinationsInCmd,
+  destinationsOf,
+  hostOf,
+  type Destinations,
+} from "./questionFacts/destinations.ts";
 import {
   isWithin,
   lookAtPicks,
@@ -39,6 +43,13 @@ import {
   type LookAround,
   type LookLimits,
 } from "./questionFacts/diskLook.ts";
+import {
+  programFolders,
+  programsByName,
+  programsHoldStill,
+  writesBesidePrograms,
+} from "./questionFacts/programPlaces.ts";
+import { takenBy, takesFolders, takesWholeDisk, type Taken } from "./questionFacts/taken.ts";
 
 /**
  * The plain facts beside a question: what it touches, whether it can be undone, whether
@@ -58,6 +69,8 @@ export interface CommandPlace {
   /** The name of the machine it runs on, when that is not this PC. */
   elsewhere?: string;
   platform?: NodeJS.Platform;
+  /** Where programs are looked up; this process's own `PATH` when left out. */
+  searchPath?: string;
 }
 
 /** What the rules and the disk said about a command, beyond its words. */
@@ -82,7 +95,10 @@ export interface QuestionAbout {
   /** The question the app itself puts when nothing better is certain. */
   title: string;
   herWords?: string | null;
+  /** The rules ask with care, for whatever reason: only the PC may answer. */
   sensitive?: boolean;
+  /** Why the rules ask. Only this tells a place with passwords or keys from the other reasons. */
+  ruleSays?: string;
   pcOnly?: boolean;
   pcOnlyReason?: string | null;
 }
@@ -102,22 +118,42 @@ export function commandFacts(
       : (found.reading ?? readCommand(command, place.startsIn, place.home));
   const odd = words?.deeds.map((deed) => namesAsOptions(deed, found.look)) ?? [];
   const reading = odd.every((names) => names === "none") ? words : null;
+  const where = place.elsewhere;
+  // Where another machine keeps its programs is not known.
+  const programPlaces =
+    found.look !== undefined
+      ? found.look.programPlaces
+      : where === undefined
+        ? programFolders(place.home, place.searchPath)
+        : null;
+  const programs = programsHoldStill(reading?.deeds ?? [], found.look, programPlaces);
   const certain =
     reading !== null &&
     reading.deeds.every((deed) => deed.kind !== "unknown") &&
+    programs === "yes" &&
     pathsHoldStill(reading.deeds, found.look);
   const preview = found.preview ?? buildActionPreview(TOOLS.runCommand, { command });
-  const count = windows ? null : commandsIn(command);
+  const count = windows ? (cmdSegments(command)?.length ?? null) : commandsIn(command);
   const onlyLooks =
     found.unseenProgram !== true &&
     (found.onlyLooks === true || (reading?.deeds.every((deed) => deed.kind === "look") ?? false));
-  const where = place.elsewhere;
   const removal = where === undefined ? removalOf(reading, found.look) : null;
   const warnings = warningsFor(command, count);
+  if (COMMAND_GAP.test(command.trim())) warnings.push(LARGE_GAP);
   if (odd.includes("some")) {
     warnings.push("A file here has a name that works as an option, so the command may do more.");
   }
-  if (!onlyLooks) warnings.push(...linksOnTheWay(found.look, place.home));
+  if (programs === "no") {
+    warnings.push(
+      "It writes where programs are kept, so another part of it may run something new.",
+    );
+  }
+  if (!onlyLooks) {
+    warnings.push(
+      ...linksOnTheWay(found.look, place.home),
+      ...otherNames(reading?.deeds ?? [], found.look),
+    );
+  }
   return {
     version: 1,
     title: removal
@@ -148,8 +184,8 @@ function standing(about: QuestionAbout): {
   pcOnlyReason: string | null;
   privateData: boolean;
 } {
-  const privateData = about.sensitive === true;
-  const pcOnly = privateData || about.pcOnly === true;
+  const privateData = about.ruleSays?.includes(SENSITIVE_REASON) === true;
+  const pcOnly = privateData || about.sensitive === true || about.pcOnly === true;
   return {
     pcOnly,
     pcOnlyReason: !pcOnly
@@ -184,10 +220,31 @@ const unseenIn = (text: string): string[] =>
 function warningsFor(text: string, commands: number | null): string[] {
   const warnings = unseenIn(text);
   if (commands !== null && commands > 1) warnings.push(`This is ${commands} commands in one.`);
-  if (/\n[ \t]*\n|[ \t]{16,}/.test(text.trim())) {
-    warnings.push("There is a large gap in it. Read on to the very end.");
-  }
   return warnings;
+}
+
+const LARGE_GAP = "There is a large gap in it. Read on to the very end.";
+const COMMAND_GAP = /\n[ \t]*\n|[ \t]{16,}/;
+/**
+ * In a text that is no command a blank line or a deep indent is nothing special: a gap is what
+ * could pass for the end of it. In a comparison an empty line still has its mark.
+ */
+const TEXT_GAP = /(?:^[-+ ]?[ \t]*\n){3}|(?<![ \t])[ \t]{40,}\S/m;
+
+/** `parts` as they came, without the empty lines the app puts between them. */
+function textWarnings(parts: readonly string[]): string[] {
+  const warnings = warningsFor(parts.join("\n"), null);
+  if (parts.some((part) => TEXT_GAP.test(part.trim()))) warnings.push(LARGE_GAP);
+  return warnings;
+}
+
+/**
+ * What the app itself said about a question. Each is made one line, so that a name or a text of
+ * hers inside it cannot pass for a line of the app's own.
+ */
+function reasonLines(reasons: readonly (string | null | undefined)[]): string[] {
+  const lines = reasons.map((text) => inOneLine(text ?? ""));
+  return [...new Set(lines.filter((line) => line !== ""))];
 }
 
 function herWords(text: string | null | undefined): string | null {
@@ -230,10 +287,9 @@ const PHOTOS = /\.(?:jpe?g|heic|heif|dng|raw|cr[23]|nef|arw)$/i;
 const PICTURES = /\.(?:jpe?g|heic|heif|dng|raw|cr[23]|nef|arw|png|gif|webp|bmp|tiff?|svg|avif)$/i;
 const VIDEOS = /\.(?:mp4|mkv|mov|avi|webm|m4v)$/i;
 
-function counted(names: readonly string[], anyFolder: boolean): string {
+function counted(names: readonly string[]): string {
   const one = names.length === 1;
   const all = (kind: RegExp): boolean => names.every((name) => kind.test(name));
-  if (anyFolder) return one ? "1 folder" : `${names.length} files and folders`;
   if (all(PHOTOS)) return one ? "1 photo" : `${names.length} photos`;
   if (all(PICTURES)) return one ? "1 picture" : `${names.length} pictures`;
   if (all(VIDEOS)) return one ? "1 video" : `${names.length} videos`;
@@ -241,13 +297,27 @@ function counted(names: readonly string[], anyFolder: boolean): string {
 }
 
 /** "the .jpg files", for a wildcard whose matches were not counted. */
-function uncounted(pattern: NonNullable<Pick["pattern"]>): string {
+function uncounted(pattern: NonNullable<Pick["pattern"]>, orFolders: boolean): string {
   const text = patternText(pattern);
-  if (text === "*") return "the files";
+  const things = orFolders ? "the files and folders" : "the files";
+  if (text === "*") return things;
   return /^\*\.[A-Za-z0-9]{1,8}$/.test(text)
     ? `the ${text.slice(1)} files`
-    : `the files named like ${quoted(text)}`;
+    : `${things} named like ${quoted(text)}`;
 }
+
+/** "a, b and c". A name with a comma or an "and" of its own goes in quotes. */
+function inList(names: readonly string[]): string {
+  const shown = names.map((name) =>
+    /^".*"$/.test(name) || !/,|\band\b/i.test(name) ? name : quoted(name),
+  );
+  const last = shown.pop() ?? "";
+  return shown.length === 0 ? last : `${shown.join(", ")} and ${last}`;
+}
+
+/** A folder that goes with everything in it. */
+const wholeFolder = (path: string, home: string): string =>
+  `${path === home ? "your own folder" : `the folder ${folderInWords(path, home)}`} and everything in it`;
 
 function capital(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
@@ -256,22 +326,27 @@ function capital(text: string): string {
 /** Where it is, behind any link, in the user's own terms. */
 const placeOf = (pick: Pick, look: DiskLook | undefined): string =>
   look?.picks.get(pick)?.at?.place ?? pick.path;
-const folderOf = (pick: Pick, look: DiskLook | undefined): string =>
-  pick.pattern ? placeOf(pick, look) : posix.dirname(placeOf(pick, look));
 
-/** Every file by its full name, once; null when any place was not counted for certain. */
-function allFiles(picks: readonly Pick[], look: DiskLook | undefined): Set<string> | null {
-  const files = new Set<string>();
-  for (const pick of picks) {
-    const seen = look?.picks.get(pick);
-    if (!seen?.at) return null;
-    if (seen.kind === "file") files.add(seen.at.real);
-    else if (seen.kind === "names") {
-      for (const name of seen.names) files.add(posix.join(seen.at.real, name));
-    } else if (seen.kind !== "missing") return null;
+/** The folder it lies in; a folder that goes or changes with what is in it is a place itself. */
+function placesOf(pick: Pick, deed: Deed, look: DiskLook | undefined): string[] {
+  const seen = look?.picks.get(pick);
+  const at = placeOf(pick, look);
+  if (seen?.kind === "names" && seen.folders.size > 0) {
+    const within = [...seen.folders.keys()].map((name) => posix.join(at, name));
+    return seen.folders.size < seen.names.length ? [...within, at] : within;
   }
-  return files;
+  if (pick.pattern !== null) return [at];
+  const itself =
+    seen?.kind === "folder"
+      ? deed.folders
+      : takesFolders(deed) && (seen === undefined || seen.kind === "unknown");
+  return [itself ? at : posix.dirname(at)];
 }
+
+/** At most this many places go with a question. */
+const PLACES_LISTED = 50;
+const allListed = (places: number): string =>
+  places <= PLACES_LISTED ? ", all listed below" : `, ${PLACES_LISTED} of them listed below`;
 
 const NO_IDEA = "I can't tell everything it touches. Read all of it below.";
 
@@ -318,6 +393,24 @@ function linksOnTheWay(look: DiskLook | undefined, home: string, windows = false
   return told.size > 3 ? [`${told.size} paths here lead to other places.`] : [...told];
 }
 
+/** A file that stands under a second name changes under both when it is written into. */
+function otherNames(deeds: readonly Deed[], look: DiskLook | undefined): string[] {
+  const { basename } = process.platform === "win32" ? win32 : posix;
+  const names = new Set<string>();
+  for (const deed of deeds) {
+    if (deed.kind !== "write") continue;
+    for (const pick of deed.picks) {
+      const seen = look?.picks.get(pick);
+      if (seen?.kind === "file" && seen.shared && !seen.itself) {
+        names.add(quoted(basename(placeOf(pick, look))));
+      }
+    }
+  }
+  return names.size > 3
+    ? [`${names.size} files here have another name elsewhere. They change there too.`]
+    : [...names].map((name) => `${name} has another name elsewhere. It changes there too.`);
+}
+
 function touchesOf(
   reading: CommandReading | null,
   certain: boolean,
@@ -326,45 +419,73 @@ function touchesOf(
 ): QuestionFacts["touches"] {
   const changing = reading?.deeds.filter((deed) => deed.kind !== "look") ?? [];
   const picks = changing.flatMap((deed) => deed.picks);
-  const elsewhere = place.elsewhere === undefined ? "" : ` on ${quoted(place.elsewhere)}`;
-  const inWords = (folder: string): string => folderInWords(folder, place.home);
-  const folders = new Set(picks.map((pick) => folderOf(pick, look)));
-  const places = [...folders].map(inWords).slice(0, 50);
+  const on = place.elsewhere === undefined ? "" : ` on ${quoted(place.elsewhere)}`;
+  const folders = new Set(
+    changing.flatMap((deed) => deed.picks.flatMap((pick) => placesOf(pick, deed, look))),
+  );
+  const places = [...folders]
+    .slice(0, PLACES_LISTED)
+    .map((folder) => folderInWords(folder, place.home));
+  if (changing.some((deed) => deed.picks.some((pick) => takesWholeDisk(deed, pick)))) {
+    return { text: `Everything${on || " on this PC"}`, places, count: null };
+  }
   if (!certain || picks.length === 0 || picks.some((p) => look?.picks.get(p)?.kind === "other")) {
-    return {
-      text: elsewhere === "" ? NO_IDEA : `Files${elsewhere}. ${NO_IDEA}`,
-      places,
-      count: null,
-    };
+    return { text: on === "" ? NO_IDEA : `Files${on}. ${NO_IDEA}`, places, count: null };
   }
   const makesNew = changing.some(
     (deed) =>
       deed.kind === "write" && deed.picks.some((pick) => look?.picks.get(pick)?.kind === "missing"),
   );
-  const files = elsewhere === "" && !makesNew ? allFiles(picks, look) : null;
+  const taken = on === "" && !makesNew ? takenBy(changing, look) : null;
+  // Under its other name such a file is one more, wherever that is.
+  const count = otherNames(changing, look).length > 0 ? null : (taken?.count ?? null);
+  if (taken !== null && taken.folders.length > 0) {
+    return { text: capital(wholeText(taken, folders.size, place.home)), places, count };
+  }
   const [only] = picks;
   if (picks.length === 1 && only !== undefined) {
     const text = makesNew
       ? `a new ${quoted(posix.basename(placeOf(only, look)))} in ${places[0]}`
       : oneThing(only, look, place, changing[0]);
-    const seen = look?.picks.get(only);
-    const inside = seen?.kind === "folder" ? seen.files : null;
-    return { text: `${capital(text)}${elsewhere}`, places, count: files?.size ?? inside };
+    return { text: `${capital(text)}${on}`, places, count };
   }
-  const total =
-    files !== null && files.size > 0 ? counted([...files], anyFolderIn(picks, look)) : null;
+  const things =
+    taken !== null && taken.files.length > 0
+      ? counted(taken.files)
+      : capital(unseenThings(changing, taken));
   const text =
-    places.length === 1
-      ? `${total ?? "Files"} in ${places[0]}`
-      : `${total ?? "Files"} in ${folders.size} places, all listed below`;
-  return { text: `${text}${elsewhere}`, places, count: files?.size ?? null };
+    folders.size === 1
+      ? `${things} in ${places[0]}${on}`
+      : `${things} in ${folders.size} places${on}${allListed(folders.size)}`;
+  return { text, places, count };
 }
 
-function anyFolderIn(picks: readonly Pick[], look: DiskLook | undefined): boolean {
-  return picks.some((pick) => {
-    const seen = look?.picks.get(pick);
-    return seen?.kind === "names" && seen.anyFolder;
-  });
+/** What several picks are called when they were not counted. */
+const unseenThings = (deeds: readonly Deed[], taken: Taken | null): string =>
+  taken === null && deeds.some(takesFolders) ? "files or folders" : "files";
+
+function wholeText({ folders, files, count }: Taken, places: number, home: string): string {
+  const [first] = folders;
+  const whole =
+    folders.length === 1 && first !== undefined
+      ? wholeFolder(first.place, home)
+      : `${
+          folders.length > 3
+            ? `${folders.length} folders`
+            : `the folders ${inList(folders.map((folder) => folderInWords(folder.place, home)))}`
+        } with everything in them`;
+  const around = [...new Set(files.map((file) => posix.dirname(file)))];
+  const [near] = around;
+  const loose =
+    files.length === 0
+      ? ""
+      : `, and ${counted(files)}${around.length === 1 && near !== undefined ? ` in ${folderInWords(near, home)}` : ""}`;
+  const listed = folders.length > 3 || around.length > 1 ? allListed(places) : "";
+  const total =
+    count === null
+      ? ""
+      : `: ${count} ${count === 1 ? "file" : "files"}${loose === "" ? "" : " in all"}`;
+  return `${whole}${loose}${listed}${total}`;
 }
 
 function oneThing(
@@ -374,32 +495,33 @@ function oneThing(
   deed: Deed | undefined,
 ): string {
   const seen = look?.picks.get(pick);
-  const folder = folderInWords(folderOf(pick, look), place.home);
+  const path = placeOf(pick, look);
+  const inWords = (folder: string): string => folderInWords(folder, place.home);
   if (pick.pattern) {
     if (seen?.kind !== "names") {
-      return `${uncounted(pick.pattern)} in ${folder}`;
+      return `${uncounted(pick.pattern, deed !== undefined && takesFolders(deed))} in ${inWords(path)}`;
     }
     return seen.names.length === 0
-      ? `nothing right now: there are no files like ${quoted(patternText(pick.pattern))} in ${folder}`
-      : `${counted(seen.names, seen.anyFolder)} in ${folder}`;
+      ? `nothing right now: there are no files like ${quoted(patternText(pick.pattern))} in ${inWords(path)}`
+      : `${counted(seen.names)} in ${inWords(path)}`;
   }
-  const path = placeOf(pick, look);
+  if (path === place.home) {
+    return deed !== undefined && takesFolders(deed)
+      ? wholeFolder(path, place.home)
+      : `your own folder${deed?.folders === true ? ", or files in it" : ""}`;
+  }
   if (seen?.kind === "folder" && deed?.folders === true) {
-    const files =
-      seen.files === null ? "" : `: ${seen.files} ${seen.files === 1 ? "file" : "files"}`;
-    return deed.kind === "write"
-      ? `the folder ${folderInWords(path, place.home)}, or files in it`
-      : `the folder ${folderInWords(path, place.home)} and everything in it${files}`;
+    return `the folder ${inWords(path)}, or files in it`;
   }
   const missing = seen?.kind === "missing" ? ", which is not there now" : "";
-  return `${quoted(posix.basename(path))} in ${folder}${missing}`;
+  return `${quoted(posix.basename(path))} in ${inWords(posix.dirname(path))}${missing}`;
 }
 
 // ---------- files that go away ----------
 
 interface Removal {
   kind: "bin" | "delete";
-  picks: Pick[];
+  deeds: readonly Deed[];
   look: DiskLook | undefined;
 }
 
@@ -408,7 +530,7 @@ function removalOf(reading: CommandReading | null, look: DiskLook | undefined): 
   const kind = reading?.deeds[0]?.kind;
   if (!reading || (kind !== "bin" && kind !== "delete")) return null;
   if (reading.deeds.some((deed) => deed.kind !== kind)) return null;
-  return { kind, picks: reading.deeds.flatMap((deed) => deed.picks), look };
+  return { kind, deeds: reading.deeds, look };
 }
 
 /**
@@ -426,24 +548,52 @@ function namesAsOptions(deed: Deed, look: DiskLook | undefined): "none" | "some"
   return answer;
 }
 
-function removalTitle(removal: Removal, place: CommandPlace): string {
-  const { picks, look, kind } = removal;
-  const files = allFiles(picks, look);
-  const [only] = picks;
-  let what: string;
-  if (picks.length === 1 && only !== undefined && only.pattern === null) {
-    const isFolder = look?.picks.get(only)?.kind === "folder";
-    what = `${isFolder ? "the folder " : ""}${quoted(posix.basename(placeOf(only, look)))}`;
-  } else if (files !== null && files.size > 0) {
-    what = counted([...files], anyFolderIn(picks, look));
-  } else if (picks.length === 1 && only?.pattern) {
-    what = `${uncounted(only.pattern)} in ${folderInWords(placeOf(only, look), place.home)}`;
-  } else {
-    const folders = new Set(picks.map((pick) => folderOf(pick, look)));
-    const [first] = folders;
-    what = `files in ${folders.size === 1 && first !== undefined ? folderInWords(first, place.home) : `${folders.size} places`}`;
-  }
+function removalTitle({ kind, deeds, look }: Removal, { home }: CommandPlace): string {
+  const what = removedThings(deeds, look, home);
   return kind === "bin" ? `Move ${what} to the bin?` : `Delete ${what} for good?`;
+}
+
+function removedThings(deeds: readonly Deed[], look: DiskLook | undefined, home: string): string {
+  if (deeds.some((deed) => deed.picks.some((pick) => takesWholeDisk(deed, pick)))) {
+    return "everything on this PC";
+  }
+  const picks = deeds.flatMap((deed) => deed.picks);
+  const [only] = picks.length === 1 ? picks : [];
+  const orFolders = deeds.some(takesFolders);
+  if (orFolders && only?.pattern === null && placeOf(only, look) === home) {
+    return wholeFolder(home, home);
+  }
+  const taken = takenBy(deeds, look);
+  const { folders = [], files = [] } = taken ?? {};
+  const [folder] = folders;
+  if (folder !== undefined) {
+    const one = folders.length === 1;
+    if (one && files.length === 0) {
+      return folder.place === home
+        ? wholeFolder(home, home)
+        : `the folder ${quoted(posix.basename(folder.place))}`;
+    }
+    const whole = one ? "1 folder" : `${folders.length} folders`;
+    const inside = `everything in ${one ? "it" : "them"}`;
+    return files.length === 0
+      ? `${whole} and ${inside}`
+      : `${whole}, ${inside}, and ${counted(files)}`;
+  }
+  if (only?.pattern === null) {
+    const isFolder = look?.picks.get(only)?.kind === "folder";
+    return `${isFolder ? "the folder " : ""}${quoted(posix.basename(placeOf(only, look)))}`;
+  }
+  if (files.length > 0) return counted(files);
+  if (only?.pattern) {
+    return `${uncounted(only.pattern, orFolders)} in ${folderInWords(placeOf(only, look), home)}`;
+  }
+  const places = new Set(
+    deeds.flatMap((deed) => deed.picks.flatMap((pick) => placesOf(pick, deed, look))),
+  );
+  const [first] = places;
+  return `${unseenThings(deeds, taken)} in ${
+    places.size === 1 && first !== undefined ? folderInWords(first, home) : `${places.size} places`
+  }`;
 }
 
 // ---------- can it be undone ----------
@@ -469,8 +619,10 @@ function undoOf(
   if (onlyLooks) return undoFact(UNDO.nothing);
   if (reading?.deeds.some((deed) => deed.kind === "delete")) {
     const picks = reading.deeds.flatMap((deed) => deed.picks);
+    const taken = takenBy(reading.deeds, found.look);
     const one =
-      allFiles(picks, found.look)?.size === 1 || (picks.length === 1 && !picks[0]?.pattern);
+      (taken !== null && taken.files.length + taken.folders.length === 1) ||
+      (picks.length === 1 && !picks[0]?.pattern);
     return undoFact(one ? UNDO.goneOne : UNDO.gone);
   }
   if (preview.irreversible) return undoFact(UNDO.final);
@@ -525,7 +677,9 @@ function sentOf(
 ): SentFact {
   if (place.elsewhere !== undefined) return toOtherPc(command);
   if (preview.impactCard?.egressClass === "external_network") {
-    return internet(destinationsOf(command));
+    if ((place.platform ?? process.platform) !== "win32") return internet(destinationsOf(command));
+    // There, a file named like the program in the command's own folder may run in its place.
+    return internet(found.unseenProgram ? undefined : destinationsInCmd(command));
   }
   if (reading === null || !certain || command.includes("://")) return sent(SENT.unknown);
   const prints = onlyLooks || reading.deeds.some((deed) => deed.kind === "look");
@@ -542,8 +696,9 @@ const sent = (words: (typeof SENT)[keyof typeof SENT]): SentFact => ({ ...words,
 /** What runs on another PC of the user's reaches the internet from there as it would from here. */
 function toOtherPc(command: string): SentFact {
   const { impactCard } = buildActionPreview(TOOLS.runCommand, { command });
+  // It may be a Windows one.
   return impactCard?.egressClass === "external_network"
-    ? internet(destinationsOf(command), SENT.otherPcAndOn)
+    ? internet(destinationsInCmd(command), SENT.otherPcAndOn)
     : sent(SENT.otherPc);
 }
 
@@ -569,7 +724,13 @@ export interface ToolQuestion {
   /** What changes in a file, when that was worked out. */
   diff?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   preview: ActionPreview;
+  /** Her own reason, where the call has it elsewhere than a command does. */
+  herWords?: string | null;
+  /** What the app itself said, on top of what the facts say. */
+  reasons?: readonly (string | null | undefined)[];
 }
 
 export interface ToolSurroundings {
@@ -604,15 +765,17 @@ export async function toolQuestionFacts(
   around: ToolSurroundings,
 ): Promise<QuestionFacts> {
   const { toolName, input } = question;
+  const reasons = reasonLines(question.reasons ?? []);
   const remoteRun = toolName === TOOLS.remote && field(input, "action") === "run";
   if (toolName === TOOLS.runCommand || toolName === TOOLS.startMission || remoteRun) {
     const elsewhere = remoteRun ? field(input, "machine") || "your other PC" : undefined;
-    return commandQuestionFacts(
+    const facts = await commandQuestionFacts(
       field(input, "command"),
       {
         title: question.title,
         herWords: field(input, toolName === TOOLS.startMission ? "title" : "why"),
         sensitive: question.sensitive,
+        ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
         pcOnly: true,
         pcOnlyReason: QUESTION_WORDS.chatAtPc,
       },
@@ -624,6 +787,7 @@ export async function toolQuestionFacts(
         ...(toolName === TOOLS.runCommand ? {} : { copiesKept: undefined }),
       },
     );
+    return { ...facts, reasons };
   }
   const { policy } = around;
   const home = policy.home ?? homedir();
@@ -640,7 +804,9 @@ export async function toolQuestionFacts(
   const [seen] = there.picks.values();
   // The file that a link in the name leads to, which is the one that is meant.
   const file = seen?.at?.place ?? path;
-  const text = wholeRequest(question);
+  const parts = wholeRequest(question);
+  const text =
+    toolName === TOOLS.writeFile ? parts.join("\n\n").trimEnd() : parts.join("\n");
   return {
     version: 1,
     title:
@@ -651,7 +817,7 @@ export async function toolQuestionFacts(
           : seen.kind === "file"
             ? `Replace ${quoted(basename(file))} with a new version?`
             : inOneLine(question.title),
-    herWords: null,
+    herWords: herWords(question.herWords),
     touches: {
       text:
         file !== null
@@ -669,10 +835,16 @@ export async function toolQuestionFacts(
     ...standing({
       title: question.title,
       sensitive: question.sensitive,
+      ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
       pcOnly: true,
       pcOnlyReason: QUESTION_WORDS.chatAtPc,
     }),
-    warnings: [...unseenIn(text), ...linksOnTheWay(there, home, windows)],
+    warnings: [
+      ...textWarnings(parts),
+      ...linksOnTheWay(there, home, windows),
+      ...otherNames([deed], there),
+    ],
+    reasons,
   };
 }
 
@@ -684,13 +856,13 @@ function oneLine(text: string): string {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
-/** Everything the call was given: the file's change, or each value by its name. */
-function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
+/** Everything the call was given: the file and its change, or each value by its name. */
+function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string[] {
   if (toolName === TOOLS.writeFile) {
     // A comparison that was cut short, or not made, is replaced by the whole new text.
     const whole =
       diff && !/^(?:… \(\d+ more lines|\(too long)/m.test(diff) ? diff : field(input, "content");
-    return `${detail}\n\n${whole}`.trimEnd();
+    return [detail, whole];
   }
   const values = typeof input === "object" && input !== null ? Object.entries(input) : [];
   const rest = values
@@ -699,7 +871,7 @@ function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
     )
     .map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .map(scrubCredentialTokens);
-  return [detail, ...rest].filter((line) => line !== "").join("\n");
+  return [detail, ...rest].filter((line) => line !== "");
 }
 
 async function toolUndo(
@@ -715,7 +887,10 @@ async function toolUndo(
   if (!toolName.includes(":") && !changesSomething(toolName, input)) return undoFact(UNDO.nothing);
   if (toolName === TOOLS.setReminder) return undoFact(UNDO.cancel);
   if (toolName === TOOLS.writeFile && path !== null) {
-    if (await everyCopyKept([path], around)) return undoFact(UNDO.copy);
+    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy);
+    if (whole && (await around.copiesKept?.().catch(() => false)) === true) {
+      return undoFact(UNDO.copy);
+    }
   }
   return undoFact(UNDO.unknown);
 }
@@ -790,6 +965,8 @@ export interface CommandSurroundings extends Omit<ToolSurroundings, "copiesKept"
   copiesKept?: (() => Promise<boolean>) | undefined;
   elsewhere?: string;
   preview?: ActionPreview;
+  /** As in `CommandPlace`. */
+  searchPath?: string;
 }
 
 /** The facts of a command, with a short look at the files it names when it runs on this PC. */
@@ -815,19 +992,17 @@ export async function commandQuestionFacts(
   const effect = await commandEffect(command, policy);
   const reading =
     process.platform === "win32" ? null : readCommand(command, place.startsIn, place.home);
-  const look = reading ? await lookAtPicks(reading.deeds, lookAround(around)) : undefined;
+  const deeds = reading?.deeds ?? [];
+  const programs = writesBesidePrograms(deeds)
+    ? { folders: programFolders(place.home, around.searchPath), names: programsByName(deeds) }
+    : null;
+  const look = reading
+    ? await lookAtPicks(deeds, { ...lookAround(around), ...(programs ? { programs } : {}) })
+    : undefined;
   let copyKept = false;
   if (reading && !effect.onlyLooks && effect.unseenProgram === null && copiesKept !== undefined) {
-    const plan = analyzeCommandSnapshotTargets(command);
-    const { isAbsolute, join, resolve } = posix;
-    const paths = plan.candidates.map(({ path }) =>
-      /^~(?:[\\/]|$)/.test(path)
-        ? join(place.home, path.slice(1))
-        : isAbsolute(path)
-          ? path
-          : resolve(policy.workspace, path),
-    );
-    copyKept = plan.determinable && (await everyCopyKept(paths, { ...around, copiesKept }));
+    const plan = await planCommandCopies(command, policy, effect.unseenProgram);
+    copyKept = "whole" in plan && plan.whole && (await copiesKept().catch(() => false));
   }
   return commandFacts(command, place, about, {
     ...known,
@@ -838,32 +1013,6 @@ export async function commandQuestionFacts(
   });
 }
 
-/** A single copy holds at most this much (`snapshotUndo`); below it nothing is left out. */
-const COPY_FITS_BYTES = 32 * 1024 * 1024;
-
-/**
- * Whether an undo copy will hold all of `paths`: by the same rules that pick what is copied,
- * and then well inside its limits. A folder is not counted out here, so it is not certain.
- */
-async function everyCopyKept(paths: readonly string[], around: ToolSurroundings): Promise<boolean> {
-  const { policy, copiesKept } = around;
-  if (copiesKept === undefined || paths.length === 0 || paths.length > 100) return false;
-  const home = policy.home ?? homedir();
-  let bytes = 0;
-  for (const path of paths) {
-    const link = await lstat(path).catch(() => null);
-    if (link?.isSymbolicLink()) return false;
-    const real = await canonical(path);
-    if (isBroadPath(real, home) || isSensitivePath(real) || isPrivatePath(real, policy))
-      return false;
-    const info = link ? await stat(real).catch(() => null) : null;
-    // The copy is of one name, and a file with several changes under all of them.
-    if (link && (!info?.isFile() || info.nlink > 1)) return false;
-    bytes += info?.size ?? 0;
-  }
-  return bytes <= COPY_FITS_BYTES && (await copiesKept().catch(() => false));
-}
-
 // ---------- questions nothing more is known of ----------
 
 /** The facts of a question put by the app's own code, from what the question itself holds. */
@@ -872,12 +1021,17 @@ export function requestFacts(request: {
   detail: string;
   note?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   toolName?: string;
   diff?: string | null;
   actionPreview?: ActionPreview;
+  /** What the app said on top of `note`, which is in the text itself. */
+  reasons?: readonly (string | null | undefined)[];
 }): QuestionFacts {
   const { title, detail, note, sensitive, actionPreview: preview } = request;
-  const text = [detail, note, request.diff].filter(Boolean).join("\n\n");
+  const parts = [detail, note ?? "", request.diff ?? ""].filter((part) => part !== "");
+  const text = parts.join("\n\n");
   const egress = preview?.impactCard?.egressClass;
   return {
     version: 1,
@@ -893,8 +1047,15 @@ export function requestFacts(request: {
       text === ""
         ? { kind: "none", label: QUESTION_WORDS.exactChange, text: "" }
         : { kind: "change", label: QUESTION_WORDS.exactChange, text: writtenOut(text) },
-    ...standing({ title, sensitive, pcOnly: true, pcOnlyReason: QUESTION_WORDS.chatAtPc }),
-    warnings: unseenIn(text),
+    ...standing({
+      title,
+      sensitive,
+      ...(request.ruleSays === undefined ? {} : { ruleSays: request.ruleSays }),
+      pcOnly: true,
+      pcOnlyReason: QUESTION_WORDS.chatAtPc,
+    }),
+    warnings: textWarnings(parts),
+    reasons: reasonLines(request.reasons ?? []),
   };
 }
 
@@ -907,6 +1068,8 @@ export function cardFacts(card: {
   command: string;
   elsewhere?: string;
   sensitive?: boolean;
+  /** Why the rules ask. */
+  reason?: string;
   pcOnly?: boolean;
 }): QuestionFacts {
   return {
@@ -921,8 +1084,12 @@ export function cardFacts(card: {
     ...standing({
       title: card.title,
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      ...(card.reason === undefined ? {} : { ruleSays: card.reason }),
       ...(card.pcOnly === undefined ? {} : { pcOnly: card.pcOnly }),
     }),
-    warnings: warningsFor(card.command, null),
+    warnings: [
+      ...warningsFor(card.command, null),
+      ...(COMMAND_GAP.test(card.command.trim()) ? [LARGE_GAP] : []),
+    ],
   };
 }

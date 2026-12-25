@@ -309,8 +309,8 @@ describe("Audit Wave 4 Follow-up (PR #378 review items)", () => {
     const page: SettingsPage = await openSettingsPage();
     cleanups.push(() => page.close());
 
-    const wiz = page.byId("onboarding-wizard");
-    wiz.hidden = false;
+    page.click("open-wizard");
+    await page.settle();
     const brainSelect = page.byId("wiz-brain-select") as unknown as {
       value: string;
       options: ArrayLike<{ value: string }>;

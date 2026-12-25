@@ -100,13 +100,20 @@ struct StationHomeView: View {
 
     private var isPaired: Bool { pairedURL != nil }
 
+    /// A paired app is open to its owner only: until then nothing is paired, replaced or forgotten.
+    private var isOpen: Bool { isUnlocked || !isPaired }
+
+    /// iOS draws an alert over everything, the lock and the cover for the app switcher too. So
+    /// one is up only while the owner is in front of the open app, and waits otherwise.
+    private var mayAsk: Bool { isOpen && currentPhase == .active }
+
     var body: some View {
         content
             .overlay { appSwitcherCover }
             .modifier(
                 PairingQuestionAlert(
                     pairing: pairing,
-                    isActive: sheet == nil && nextSheet == nil,
+                    isActive: mayAsk && sheet == nil && nextSheet == nil,
                     pairedAddress: isPaired ? stationUrlString : "",
                     pairedPinHex: stationCertSha256,
                     onConfirm: { question in pair(question) }
@@ -115,8 +122,9 @@ struct StationHomeView: View {
             .alert(
                 "Outbox",
                 isPresented: Binding(
-                    get: { outboxRefusals != nil },
-                    set: { shown in if !shown { outboxRefusals = nil } }
+                    get: { mayAsk && outboxRefusals != nil },
+                    // Taken away by the lock it is not read yet: it comes back with the unlocking.
+                    set: { shown in if !shown, mayAsk { outboxRefusals = nil } }
                 )
             ) {
                 Button("OK", role: .cancel) {}
@@ -261,7 +269,7 @@ struct StationHomeView: View {
                 .modifier(
                     PairingQuestionAlert(
                         pairing: pairing,
-                        isActive: true,
+                        isActive: mayAsk,
                         pairedAddress: isPaired ? stationUrlString : "",
                         pairedPinHex: stationCertSha256,
                         onConfirm: { question in pair(question) }
@@ -348,13 +356,22 @@ struct StationHomeView: View {
     // MARK: - pairing and unpairing
 
     private func pair(_ question: StationPairingModel.Question) {
+        guard isOpen else { return }
+        let isAnother = StationPin(question.pinHex) != StationPin(stationCertSha256)
+        // He switched "home and away" on for the PC of before: the next one is told nothing
+        // unless he does so again.
+        if isAnother { presence.stop() }
         Task { @MainActor in
             guard let paired = await pairing.confirm(question, replacing: stationCertSha256) else {
+                if isAnother { presence.start() }
                 // The set-up screen and the sheet say it themselves.
                 if isPaired, sheet == nil { hint = pairing.notice?.text }
                 return
             }
-            if StationPin(paired.pinHex) != StationPin(stationCertSha256) { dropWhatThePCSaid() }
+            if isAnother {
+                presence.enabled = false
+                dropWhatThePCSaid()
+            }
             countWaiting()
             hint = nil
             stationCertSha256 = paired.pinHex
@@ -369,10 +386,20 @@ struct StationHomeView: View {
                 address: paired.addressText,
                 pinHex: paired.pinHex
             )
+            tellTheWatch()
         }
     }
 
+    /// The watch learns which PC is paired as soon as it is, not at the next sign-in.
+    private func tellTheWatch() {
+        #if canImport(WatchConnectivity)
+        guard let address = StationAddress(stationUrlString), let pin = StationPin(stationCertSha256) else { return }
+        PhoneWatchRelay.shared.pushPairing(address: address, pin: pin)
+        #endif
+    }
+
     private func forgetThisPC() {
+        guard isOpen else { return }
         nextSheet = nil
         sheet = nil
         Task { @MainActor in
@@ -399,7 +426,7 @@ struct StationHomeView: View {
     }
 
     /// What the app, the widget and the lock screen know of a PC goes with it. What was asked
-    /// for before and is answered later is dropped by whoever asked (`pairingNumber`).
+    /// for before and is answered later is dropped by whoever asked (`PairedStation`).
     private func dropWhatThePCSaid() {
         nextTry?.cancel()
         nextTry = nil
@@ -482,9 +509,13 @@ struct StationHomeView: View {
             break
         case .unpaired:
             // The page forgot its pairing, or the PC no longer knows this phone. The address
-            // stays, so a new code can be typed there, and so do the messages that wait for this
-            // PC: another one never gets them.
+            // stays, so a new code can be typed there. What waited to be sent goes, as the page
+            // drops its own and the watch does.
             dropWhatThePCSaid()
+            Task { @MainActor in
+                await outbox.removeAll()
+                countWaiting()
+            }
             #if canImport(WatchConnectivity)
             PhoneWatchRelay.shared.pushForget()
             #endif
@@ -544,6 +575,9 @@ struct StationHomeView: View {
         if currentPhase == .inactive { currentPhase = scenePhase }
         syncNonSecretPairingToAppGroup()
         await StationCredentialStore.shared.setStation(address: stationUrlString, pinHex: stationCertSha256)
+        // It may have been out of reach when the pairing changed. Hearing the same again is nothing
+        // to it. That there is no pairing is said only by whoever ends one.
+        tellTheWatch()
         if isPaired, presence.enabled { presence.start() }
         waitingMessages = await outbox.list().count
         if isPaired { await continuity.refreshPending() }
@@ -556,9 +590,7 @@ struct StationHomeView: View {
             if leftAt == nil { leftAt = Date() }
         case .active:
             if let left = leftAt, isPaired, isUnlocked, Date().timeIntervalSince(left) > Self.locksAfter {
-                nextSheet = nil
-                sheet = nil
-                isUnlocked = false
+                lock()
             }
             leftAt = nil
             page.cameToFront()
@@ -568,6 +600,14 @@ struct StationHomeView: View {
             break
         }
         syncLiveActivity()
+    }
+
+    /// Whatever was open over the page closes, and what was asked is asked no more.
+    private func lock() {
+        nextSheet = nil
+        sheet = nil
+        pairing.question = nil
+        isUnlocked = false
     }
 
     private func countWaiting() {
@@ -605,19 +645,18 @@ struct StationHomeView: View {
         talkIfAsked()
         let client = self.client
         Task { @MainActor in
-            let store = StationCredentialStore.shared
-            let pairing = await store.pairingNumber
-            await sendOutbox(saysWhatHoldsItBack: true)
-            guard await store.pairingNumber == pairing else { return }
+            let station = await StationCredentialStore.shared.paired
+            await sendOutbox(to: station, saysWhatHoldsItBack: true)
+            guard await station.isCurrent else { return }
 
             let pendingCard = await continuity.refreshPending()
-            let news = await client.fetchCompanionState(requireSession: false, using: store)
-            guard await store.pairingNumber == pairing else { return }
+            let news = await client.fetchCompanionState(requireSession: false, using: station)
+            guard await station.isCurrent else { return }
             if case let .ok(state) = news {
                 CompanionWidgetSnapshot(from: state, pendingHandoff: pendingCard).save()
                 liveMood = state.astraMood
                 mission = state.activeMission
-                continuity.take(state.recoveryProposals)
+                continuity.take(state.recoveryProposals, of: station)
                 syncLiveActivity()
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
@@ -626,7 +665,7 @@ struct StationHomeView: View {
             await continuity.refreshProposals()
 
             #if canImport(WatchConnectivity)
-            if let credentials = await store.credentials() {
+            if let credentials = await station.credentials() {
                 PhoneWatchRelay.shared.push(credentials)
             }
             #endif
@@ -640,28 +679,23 @@ struct StationHomeView: View {
         nextTry = nil
         guard isPaired, isUnlocked, currentPhase == .active else { return }
         Task { @MainActor in
+            let station = await StationCredentialStore.shared.paired
             let waiting = await outbox.list()
-            guard !waiting.isEmpty,
-                  await StationCredentialStore.shared.credentials()?.session != nil
-            else {
-                return
-            }
+            guard !waiting.isEmpty, await station.credentials()?.session != nil else { return }
             // The person asked for nothing now. That they have to sign in again is the page's
             // to say, and what waits is sent then.
-            await sendOutbox(saysWhatHoldsItBack: false)
+            await sendOutbox(to: station, saysWhatHoldsItBack: false)
         }
     }
 
-    private func sendOutbox(saysWhatHoldsItBack: Bool) async {
-        let store = StationCredentialStore.shared
+    private func sendOutbox(to station: PairedStation, saysWhatHoldsItBack: Bool) async {
         let queue = outbox
-        let pairing = await store.pairingNumber
         // Offline turns first, in one go, then the rest in the order it was kept.
-        _ = await client.flushOfflineTurns(from: queue, using: store)
-        let flushed = await queue.flush(using: store)
+        _ = await client.flushOfflineTurns(from: queue, using: station)
+        let flushed = await queue.flush(using: station)
         let left = await queue.list().count
         waitingMessages = left
-        guard await store.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
         let words = saysWhatHoldsItBack ? flushed.notice : flushed.refusalSummary
         if let notice = words {
             outboxRefusals = notice
@@ -762,6 +796,10 @@ private struct WatchReplyBox: @unchecked Sendable {
 final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     static let shared = PhoneWatchRelay()
     private let relayExecutor = WatchRelayExecutor()
+    private let lock = NSLock()
+    /// The last word on the pairing, until iOS takes it: it takes none before the session with
+    /// the watch is open, which is a moment after the start and after a change of watches.
+    private var untold: [String: String]?
 
     func activate() {
         guard WCSession.isSupported() else { return }
@@ -770,42 +808,60 @@ final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         session.activate()
     }
 
-    /// Tells the watch which PC is paired and, while it is near, how to reach it. All of it is
-    /// from one reading of the store: a token never travels with the name of another PC.
-    func push(_ credentials: StationCredentials) {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
-        guard let address = credentials.address.url(path: "/")?.absoluteString else { return }
-        // Only non-secret pairing metadata is written to persistent applicationContext.
-        let publicContext: [String: Any] = [
-            "stationAddress": address,
-            "stationPinSha256": credentials.pin.hex,
-        ]
-        try? WCSession.default.updateApplicationContext(publicContext)
-
-        // Live sign-in hand-over travels ONLY in-memory via encrypted sendMessage while reachable.
-        guard WCSession.default.isReachable else { return }
-        var livePayload = publicContext
-        livePayload["session"] = credentials.session ?? ""
-        if credentials.session != nil {
-            livePayload["token"] = credentials.deviceToken
-        }
-        WCSession.default.sendMessage(livePayload, replyHandler: nil, errorHandler: nil)
+    /// Tells the watch which PC is paired now, before anybody has signed in there. A watch that
+    /// knew another one drops everything of it.
+    func pushPairing(address: StationAddress, pin: StationPin) {
+        guard let context = WatchPairing.context(address: address, pin: pin) else { return }
+        tell(context)
     }
 
     /// The pairing is over: a watch that was given it forgets it too, now or when it is near.
     func pushForget() {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
-        let nothing: [String: Any] = ["stationAddress": "", "stationPinSha256": ""]
-        try? WCSession.default.updateApplicationContext(nothing)
-        guard WCSession.default.isReachable else { return }
-        WCSession.default.sendMessage(nothing, replyHandler: nil, errorHandler: nil)
+        tell(WatchPairing.none)
+    }
+
+    /// Tells the watch which PC is paired and, while it is near, how to reach it. All of it is
+    /// from one reading of the store: a token never travels with the name of another PC.
+    func push(_ credentials: StationCredentials) {
+        guard let context = WatchPairing.context(address: credentials.address, pin: credentials.pin) else { return }
+        var signIn = ["session": credentials.session ?? ""]
+        if credentials.session != nil {
+            signIn["token"] = credentials.deviceToken
+        }
+        tell(context, handingOver: signIn)
+    }
+
+    private func tell(_ context: [String: String], handingOver signIn: [String: String] = [:]) {
+        guard WCSession.isSupported() else { return }
+        lock.lock()
+        untold = context
+        lock.unlock()
+        tellWhatIsUntold(handingOver: signIn)
+    }
+
+    private func tellWhatIsUntold(handingOver signIn: [String: String] = [:]) {
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        lock.lock()
+        let context = untold
+        untold = nil
+        lock.unlock()
+        guard let context else { return }
+        // Only non-secret pairing metadata is written to persistent applicationContext.
+        try? session.updateApplicationContext(context)
+        // Live sign-in hand-over travels ONLY in-memory via encrypted sendMessage while reachable.
+        guard session.isReachable else { return }
+        let live = context.merging(signIn) { _, new in new }
+        session.sendMessage(live, replyHandler: nil, errorHandler: nil)
     }
 
     func session(
         _ session: WCSession,
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: Error?
-    ) {}
+    ) {
+        tellWhatIsUntold()
+    }
 
     func sessionDidBecomeInactive(_ session: WCSession) {}
 
@@ -847,7 +903,7 @@ final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             Task {
                 let response = await executor.execute(
                     request,
-                    using: StationCredentialStore.shared,
+                    using: await StationCredentialStore.shared.paired,
                     transport: .pinned
                 )
                 replyBox.send(WatchRelayCodec.toWatchReply(response))

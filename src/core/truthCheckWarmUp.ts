@@ -1,5 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { classifyUserPushback, PUSHBACK_RULES } from "./evidenceStancePolicy.ts";
+import {
+  classifyUserPushback,
+  DARK_PATTERN_RULES,
+  PUSHBACK_RULES,
+} from "./evidenceStancePolicy.ts";
+import { REPLY_VIOLATION_RULES } from "./flourishingRules.ts";
 import { CpuSpanVerifier } from "./runtimeTruth.ts";
 import * as entities from "./runtimeTruth/claimEntities.ts";
 import * as extractor from "./runtimeTruth/claimExtractor.ts";
@@ -28,6 +33,7 @@ const patternsIn = (module: object): RegExp[] =>
 export const checkPatterns = (): RegExp[] => [
   ...[claims, clauses, extractor, entities, devices].flatMap(patternsIn),
   ...PUSHBACK_RULES.map((rule) => rule.re),
+  ...[...DARK_PATTERN_RULES, ...REPLY_VIOLATION_RULES].map((rule) => rule.pattern),
 ];
 
 function* uses(): Generator<void> {

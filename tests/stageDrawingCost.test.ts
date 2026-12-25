@@ -35,6 +35,12 @@ vi.mock("@babylonjs/core/Engines/engine", async () => {
       made.isReady = true;
       return made;
     }
+    /** Forgets a texture that is let go, as every real engine does: the next one is made anew. */
+    override _releaseTexture(texture: InstanceType<typeof InternalTexture>): void {
+      const cache = this.getLoadedTexturesCache();
+      const at = cache.indexOf(texture);
+      if (at !== -1) cache.splice(at, 1);
+    }
     /** As large as the picture it is given, where the stand-in makes every texture the same size. */
     override createTexture(
       ...args: Parameters<InstanceType<typeof NullEngine>["createTexture"]>
@@ -76,10 +82,14 @@ afterEach(() => {
   card.storesShapes = false;
 });
 
-async function stageWithHer(lowPower = false): Promise<StageUnderTest> {
+async function stageWithHer(
+  lowPower = false,
+  beforeLoading: (stage: StageUnderTest) => void = () => undefined,
+): Promise<StageUnderTest> {
   const { stage } = await createHeadlessStage();
   const it = stage as unknown as StageUnderTest;
   it.setLowPowerMode(lowPower);
+  beforeLoading(it);
   expect(await it.loadModel(PMX_URL)).toBe(true);
   return it;
 }
@@ -234,7 +244,11 @@ describe("her pictures in the low-power mode", () => {
     readonly resizeHeight?: number;
   }
 
-  function standInPictures(decodes = true): {
+  /** `whileRead` runs when a picture has been asked for and is not there yet. */
+  function standInPictures(
+    decodes = true,
+    whileRead = (): void => undefined,
+  ): {
     asked: string[];
     sizes: Asked[];
     closed: number;
@@ -242,16 +256,18 @@ describe("her pictures in the low-power mode", () => {
     const seen = { asked: [] as string[], sizes: [] as Asked[], closed: 0 };
     vi.stubGlobal("fetch", (url: string) => {
       seen.asked.push(url);
+      whileRead();
       return Promise.resolve(new Response(readFileSync(fileURLToPath(url))));
     });
-    vi.stubGlobal("createImageBitmap", (_file: Blob, options: Asked) => {
-      if (!decodes) return Promise.reject(new Error("not a picture"));
+    vi.stubGlobal("createImageBitmap", async (file: Blob, options: Asked) => {
+      if (!decodes) throw new Error("not a picture");
       seen.sizes.push(options);
-      return Promise.resolve({
-        width: options.resizeWidth,
-        height: options.resizeHeight,
+      const png = new DataView(await file.arrayBuffer());
+      return {
+        width: options.resizeWidth ?? png.getUint32(16),
+        height: options.resizeHeight ?? png.getUint32(20),
         close: () => (seen.closed += 1),
-      });
+      };
     });
     return seen;
   }
@@ -293,5 +309,58 @@ describe("her pictures in the low-power mode", () => {
     const failed = await stageWithHer(true);
     expect(sizesOf(failed).get(LARGE)).toBe(2048);
     failed.dispose();
+  }, 60_000);
+
+  it("follow the switch while she is there, in both directions", async () => {
+    const seen = standInPictures();
+    const stage = await stageWithHer(false);
+    const becomes = (side: number, read: number): Promise<void> =>
+      vi.waitFor(() => {
+        expect(sizesOf(stage).get(LARGE)).toBe(side);
+        expect(seen.closed).toBe(read);
+      });
+    const others = [...sizesOf(stage)].filter(([name]) => name !== LARGE);
+
+    stage.setLowPowerMode(true);
+    // Until the small one is there, she wears the one she had.
+    expect(sizesOf(stage).get(LARGE)).toBe(2048);
+    await becomes(1024, 1);
+    stage.setLowPowerMode(false);
+    await becomes(2048, 2);
+    // As large as it is in its file, and nothing is kept of it either.
+    expect(seen.sizes[1]).not.toHaveProperty("resizeWidth");
+    const texture = stage.scene.textures.find((one) => one.name.endsWith(LARGE));
+    expect(texture?.getInternalTexture()?._buffer).toBeNull();
+    stage.setLowPowerMode(true);
+    await becomes(1024, 3);
+
+    expect(new Set(seen.asked).size).toBe(1);
+    expect([...sizesOf(stage)].filter(([name]) => name !== LARGE)).toEqual(others);
+    frames(stage as never, 0.1);
+    stage.dispose();
+    stage.setLowPowerMode(false);
+  }, 60_000);
+
+  it("end as the switch does when it changes back while one is read, or while she loads", async () => {
+    let change = (): void => undefined;
+    const seen = standInPictures(true, () => change());
+    const usual = await stageWithHer(false);
+    change = () => {
+      change = () => undefined;
+      usual.setLowPowerMode(false);
+    };
+    usual.setLowPowerMode(true);
+    await vi.waitFor(() => expect(seen.closed).toBe(1));
+    expect(sizesOf(usual).get(LARGE)).toBe(2048);
+    usual.dispose();
+    restoreGlobals();
+
+    let loading: StageUnderTest | null = null;
+    standInPictures(true, () => loading?.setLowPowerMode(false));
+    const short = await stageWithHer(true, (stage) => {
+      loading = stage;
+    });
+    await vi.waitFor(() => expect(sizesOf(short).get(LARGE)).toBe(2048));
+    short.dispose();
   }, 60_000);
 });

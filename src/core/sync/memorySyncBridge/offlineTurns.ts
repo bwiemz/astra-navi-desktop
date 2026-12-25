@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { detectMemoryPoisoning, type Memory } from "../../memory.ts";
+import { OFFLINE_CHAT_BUCKET } from "../../talkWordForWord.ts";
 import {
   lastAppliedVersion,
   markAppliedVersion,
@@ -50,7 +51,7 @@ export async function ingestOfflinePhoneTurnsImpl(
   const batch = input.turns.slice(0, MAX_OFFLINE_TURNS_PER_BATCH);
 
   const ledger = readOfflineTurnsLedger(env);
-  let ledgerDirty = false;
+  const added: OfflinePhoneTurnRecord[] = [];
   let accepted = 0;
   let duplicates = 0;
   let rejected = 0;
@@ -184,7 +185,7 @@ export async function ingestOfflinePhoneTurnsImpl(
             {
               at: atIso,
               kind: "contextual_event",
-              contextBucket: "mobile:offline-chat",
+              contextBucket: OFFLINE_CHAT_BUCKET,
               activeApp: "pocket-astra",
               mode: model ? `offline:${model.slice(0, 30)}` : "offline",
               summary,
@@ -278,15 +279,14 @@ export async function ingestOfflinePhoneTurnsImpl(
     }
 
     ledger.push(record);
-    ledgerDirty = true;
+    added.push(record);
     markAppliedVersion(env, originNodeId, turn.id, turnAtMs, "offline_turn");
     accepted += 1;
     syncedTurnIds.push(turn.id);
   }
 
-  if (ledgerDirty) {
-    writeOfflineTurnsLedger(env, ledger);
-  }
+  // Read again: what was erased while the memories were saved is not put back.
+  if (added.length > 0) writeOfflineTurnsLedger(env, [...readOfflineTurnsLedger(env), ...added]);
 
   return {
     accepted,

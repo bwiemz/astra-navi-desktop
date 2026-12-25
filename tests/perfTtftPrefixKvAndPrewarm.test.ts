@@ -14,10 +14,7 @@ import {
   type FittingToolsState,
 } from "../src/core/brain/brainPromptAssembly.ts";
 import { ConfigStore } from "../src/core/config.ts";
-import {
-  SessionKvPrefixStabilizer,
-  splitStaticSystemPrefix,
-} from "../src/core/contextFolding.ts";
+import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../src/core/kvPrefix.ts";
 import { LocalEmbedder, type Extractor } from "../src/core/embedder.ts";
 import {
   buildManagedLlamaServerArgs,

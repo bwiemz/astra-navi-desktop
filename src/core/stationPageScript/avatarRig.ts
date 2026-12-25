@@ -1,5 +1,5 @@
-/** Pocket Astra live 2D sprite rig and animation loop. */
-export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- Pocket Astra live 2D sprite rig & AR Desk Mode -----
+/** Her drawn portrait, her pictures after signing in, and where she stands. */
+export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- her drawn portrait -----
   var MOOD_POSTURES = {
     neutral: { name: "neutral", tilt: 0, energy: 1.0, aura: "#59c8f5", halo: "#ffe27a" },
     happy: { name: "perk", tilt: 5, energy: 1.15, aura: "#ffe27a", halo: "#ff6fa3" },
@@ -31,8 +31,7 @@ export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- Pocket Astra live
     vrmMode: false,
     vrmLoadedInfo: null
   };
-  var avatarRaf = 0;
-  var avatarLoopRunning = false;
+  var avatarTimer = 0;
 
   // Shared MIT sample-2d-rig schema & allowlisted layer compositor (mirrors src/shared/sample2dRig.ts & rig2dSchema.ts).
   var SAMPLE_2D_RIG_PREFIX = "/assets/sample-2d-rig/";
@@ -263,49 +262,169 @@ export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- Pocket Astra live
     pinchStartScale: 1.0
   };
 
-  function updatePocketStatusLine() {
-    if (!pocketStatus) return;
-    var bits = [];
-    if (avatarState.thinking) bits.push("Thinking…");
-    else if (avatarState.speaking) bits.push("Replying live");
-    else bits.push("Live mood: " + avatarState.expression);
-    if (avatarState.gameActive) bits.push("Game Mode" + (avatarState.gameName ? " (" + avatarState.gameName + ")" : ""));
-    else if (avatarState.dndActive) bits.push("Do Not Disturb");
-    if (avatarState.queuedNotifications > 0) bits.push(avatarState.queuedNotifications + " queued");
-    if (avatarState.unreadNotifications > 0) bits.push(avatarState.unreadNotifications + " phone notice" + (avatarState.unreadNotifications === 1 ? "" : "s"));
-    var pendingCount = Object.keys(cards).length;
-    if (pendingCount > 0) bits.push(pendingCount + " approval" + (pendingCount === 1 ? "" : "s") + " waiting");
-    pocketStatus.textContent = bits.join(" · ");
-    if (pocketDnd) {
-      pocketDnd.hidden = !avatarState.dndActive && !avatarState.gameActive;
-      pocketDnd.textContent = avatarState.gameActive
-        ? ("Game" + (avatarState.queuedNotifications > 0 ? " (" + avatarState.queuedNotifications + ")" : ""))
-        : ("DND" + (avatarState.queuedNotifications > 0 ? " (" + avatarState.queuedNotifications + ")" : ""));
-    }
-    if (pocketPresence) {
-      pocketPresence.hidden = avatarState.presenceState === "unknown";
-      pocketPresence.textContent = avatarState.presenceState;
-    }
-    if (vrmToggle) {
-      vrmToggle.hidden = !avatarState.vrmAvailable;
-      vrmToggle.dataset.active = avatarState.vrmMode ? "yes" : "";
-    }
+  // ----- how she is, in words -----
+  var MOOD_FACES = {
+    happy: "happy", excited: "happy", smug: "happy", surprised: "happy",
+    thinking: "thinking", worried: "worried", sad: "worried"
+  };
+  var FACE_WORDS = {
+    neutral: "Astra is here", happy: "Astra is happy", thinking: "Astra is thinking", worried: "Astra is worried"
+  };
+  function isLost() { return link.dataset.state === "lost"; }
+  function faceNow() {
+    if (isLost()) return "worried";
+    if (activity.dataset.kind) return "thinking";
+    return MOOD_FACES[avatarState.mood] || "neutral";
+  }
+
+  function syncHerStatus() {
+    var running = runningTask();
+    setWords(pocketStatus, activity.dataset.words || (running ? running.title : "Nothing right now"));
+    var byHand = avatarState.dndReasons.indexOf("manual") !== -1;
+    quietSwitch.checked = byHand;
+    setWords(pocketDnd,
+      avatarState.gameActive ? "On while you play" + (avatarState.gameName ? " " + avatarState.gameName : "")
+      : byHand ? "On until you turn it off"
+      : avatarState.dndActive ? "On, because your PC asks for quiet"
+      : "Off");
+    var held = avatarState.queuedNotifications;
+    setWords(quietNote, held > 0 ? held + (held === 1 ? " notice waits" : " notices wait") + " until it is over." : "");
+    var presence = avatarState.presenceState;
+    setWords(pocketPresence, presence === "unknown" ? "" : "At the PC: " + presence);
+    pocketPresence.hidden = presence === "unknown";
+    vrmToggle.hidden = !avatarState.vrmAvailable;
+    herMore.hidden = pocketPresence.hidden && pocketBrief.hidden && vrmToggle.hidden;
   }
 
   function applyCompanionSnapshot(snap) {
     if (!snap || typeof snap !== "object") return;
     if (snap.mood) setMood(String(snap.mood), snap.posture, snap.postureHint);
-    avatarState.dndActive = Boolean(snap.dndActive);
-    avatarState.dndReasons = Array.isArray(snap.dndReasons) ? snap.dndReasons : [];
-    avatarState.gameActive = Boolean(snap.gameActive);
-    avatarState.gameName = snap.gameName ? String(snap.gameName) : null;
+    noteQuiet(snap);
     avatarState.unreadNotifications = Number(snap.unreadNotifications) || 0;
-    avatarState.queuedNotifications = Number(snap.queuedNotifications) || 0;
     if (snap.presence && snap.presence.state) avatarState.presenceState = String(snap.presence.state);
     if (typeof snap.vrmAvailable === "boolean") avatarState.vrmAvailable = snap.vrmAvailable;
     if (snap.meshStatus !== undefined) renderMeshStatus(snap.meshStatus);
-    updatePocketStatusLine();
-    renderAvatarOnce();
+    syncHerStatus();
+  }
+
+  function noteQuiet(state) {
+    avatarState.dndActive = Boolean(state.dndActive !== undefined ? state.dndActive : state.active);
+    var reasons = state.dndReasons || state.reasons;
+    avatarState.dndReasons = Array.isArray(reasons) ? reasons : [];
+    avatarState.gameActive = Boolean(state.gameActive);
+    avatarState.gameName = state.gameName ? String(state.gameName) : null;
+    if (state.queuedNotifications !== undefined) {
+      avatarState.queuedNotifications = Number(state.queuedNotifications) || 0;
+    }
+  }
+
+  quietSwitch.addEventListener("change", function () {
+    var on = Boolean(quietSwitch.checked);
+    quietNote.textContent = "";
+    post("/api/companion/dnd", { manualDnd: on }, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.status === 200) noteQuiet(result.data);
+        syncHerStatus();
+        if (result.status !== 200) quietNote.textContent = result.data.error || "That did not work. Try again.";
+      })
+      .catch(function () { syncHerStatus(); quietNote.textContent = NO_ANSWER; });
+  });
+
+  // ----- her pictures -----
+  // Only the PC has them, and only for the bundled character. They are asked for with the
+  // same proof as everything else, held in the memory of this page and nowhere else, and
+  // let go when the session ends. Without them the drawing stands in the same place.
+  var PICTURES_AT = "/api/avatar/pictures/";
+  var picturesOffered = false; // the PC has pictures of the character that is running
+  var picturesOn = false;
+  var pictureRun = 0;
+  var pictureUrls = {};
+  function pictureUrl(name) {
+    if (!picturesOn || !token || !session) return "";
+    if (pictureUrls[name] !== undefined) return pictureUrls[name];
+    pictureUrls[name] = "";
+    var run = pictureRun;
+    fetch(PICTURES_AT + name + ".webp", {
+      headers: { Authorization: "Bearer " + token, "X-Session": session },
+      cache: "no-store"
+    })
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.blob();
+      })
+      .then(function (blob) {
+        if (run !== pictureRun) return;
+        pictureUrls[name] = URL.createObjectURL(blob);
+        syncHer();
+      })
+      .catch(function () { /* the drawing stays */ });
+    return "";
+  }
+
+  function setPictures(on) {
+    if (!on) {
+      Object.keys(pictureUrls).forEach(function (name) {
+        if (pictureUrls[name]) URL.revokeObjectURL(pictureUrls[name]);
+      });
+    } else {
+      // What did not arrive the last time is asked for again.
+      Object.keys(pictureUrls).forEach(function (name) { if (!pictureUrls[name]) delete pictureUrls[name]; });
+    }
+    if (!on) { pictureUrls = {}; pictureRun += 1; }
+    picturesOn = on;
+    syncHer();
+  }
+
+  // A picture in place of the drawing. Until the one for a new mood has arrived, the one
+  // before it stays.
+  function putPicture(host, canvas, name, words) {
+    var url = name ? pictureUrl(name) : "";
+    var shown = host.herPicture || null;
+    if (shown && (!picturesOn || !name)) {
+      host.removeChild(shown);
+      host.herPicture = shown = null;
+    }
+    if (url) {
+      if (!shown) {
+        shown = document.createElement("img");
+        shown.alt = words;
+        shown.decoding = "async";
+        host.appendChild(shown);
+        host.herPicture = shown;
+      }
+      if (shown.herUrl !== url) { shown.herUrl = url; shown.src = url; }
+    }
+    canvas.hidden = Boolean(shown);
+    host.dataset.drawn = shown ? "no" : "yes";
+  }
+
+  // Where she stands large: on the way in, at the start of the talk, or on her own page.
+  function herPlace() {
+    if (openSheets.indexOf(byId("her-sheet")) !== -1) return "her-slot-page";
+    if (!pairView.hidden) return "her-slot-pair";
+    if (!signView.hidden) return "her-slot-sign";
+    return !talkView.hidden && !start.hidden ? "her-slot-start" : "";
+  }
+
+  var herDrawn = "";
+  function syncHer() {
+    var face = faceNow();
+    var words = isLost() ? "Astra can't be reached" : FACE_WORDS[face];
+    setWords(mood, words);
+    setWords(pocketExpression, words);
+    setWords(arMoodPill, words);
+    var place = herPlace();
+    if (place && her.parentNode !== byId(place)) byId(place).appendChild(her);
+    putPicture(mark, markDrawn, talkView.hidden ? "" : "face-" + face, "");
+    if (shownCard !== null) putPicture(cards[shownCard].face, cards[shownCard].drawn, "face-" + face, "");
+    if (place || arState.active) {
+      var known = talkView.hidden ? "" : "full-" + face;
+      putPicture(her, pocketAvatar, known, "Astra");
+    }
+    syncAvatarLoop();
+    var drawn = [place, face, avatarState.mood, talkView.hidden, markDrawn.hidden, pocketAvatar.hidden, shownCard].join();
+    if (drawn !== herDrawn) { herDrawn = drawn; renderAvatarOnce(); }
   }
 
   function driveVisemeFromText(delta) {
@@ -322,7 +441,6 @@ export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- Pocket Astra live
     if (v !== "closed") {
       avatarState.viseme = v;
       avatarState.visemeUntil = Date.now() + 260;
-      renderAvatarOnce();
     }
   }
 
@@ -748,46 +866,47 @@ export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- Pocket Astra live
     ctx.restore(); // root
   }
 
+  function sameDrawing() {
+    var asked = typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    return Boolean(asked && asked.matches);
+  }
+
+  function drawHer(canvas, zoom, tSec) {
+    var ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    if (!ctx) return;
+    var w = canvas.width || 440;
+    var h = canvas.height || 440;
+    var size = Math.min(w, h) * zoom;
+    var y = h * (zoom > 1 ? 0.5 + (zoom - 1) * 0.36 : 0.5);
+    ctx.clearRect(0, 0, w, h);
+    var usedRig = drawSample2dRig(ctx, w * 0.5, y, size * 0.96, avatarState, tSec);
+    if (!usedRig) drawAstraSprite(ctx, w * 0.5, y + size * 0.04, size * 0.92, avatarState, tSec);
+    if (canvas === pocketAvatar) pocketStage.dataset.rig = usedRig ? "sample-2d-rig" : "procedural";
+  }
+
+  // Draws her where a drawing of her is on the screen. A single drawing is made at a moment
+  // where her eyes are open and she stands straight.
   function renderAvatarOnce() {
-    var tSec = Date.now() / 1000;
-    if (pocketAvatar && typeof pocketAvatar.getContext === "function" && !avatarState.vrmMode) {
-      var ctx = pocketAvatar.getContext("2d");
-      if (ctx) {
-        var w = pocketAvatar.width || 220;
-        var h = pocketAvatar.height || 220;
-        ctx.clearRect(0, 0, w, h);
-        var usedRig = drawSample2dRig(ctx, w * 0.5, h * 0.5, Math.min(w, h) * 0.96, avatarState, tSec);
-        if (!usedRig) {
-          drawAstraSprite(ctx, w * 0.5, h * 0.54, Math.min(w, h) * 0.92, avatarState, tSec);
-        }
-        if (pocketStage) {
-          pocketStage.dataset.rig = usedRig ? "sample-2d-rig" : "procedural";
-        }
-      }
-    }
-    if (arState.active && arCanvas && typeof arCanvas.getContext === "function") {
-      renderArFrame(tSec);
-    }
+    var tSec = avatarTimer ? Date.now() / 1000 : 0;
+    if (!talkView.hidden && !markDrawn.hidden && !avatarTimer) drawHer(markDrawn, 1.5, 0);
+    if (shownCard !== null && !cards[shownCard].drawn.hidden && !avatarTimer) drawHer(cards[shownCard].drawn, 1.5, 0);
+    if (herPlace() && !pocketAvatar.hidden) drawHer(pocketAvatar, 1, tSec);
+    if (arState.active && typeof arCanvas.getContext === "function") renderArFrame(tSec);
   }
 
-  function startAvatarLoop() {
-    if (avatarLoopRunning) return;
-    if (typeof window.requestAnimationFrame !== "function") return;
-    if (!pocketAvatar || typeof pocketAvatar.getContext !== "function") return;
-    avatarLoopRunning = true;
-    function tick() {
-      if (!avatarLoopRunning) return;
-      renderAvatarOnce();
-      avatarRaf = window.requestAnimationFrame(tick);
+  // She moves only on her own page and on the desk, a dozen times a second, and not at all
+  // when the phone asks for less motion or nobody is looking.
+  var AVATAR_FRAME_MS = 80;
+  function syncAvatarLoop() {
+    var onPage = herPlace() === "her-slot-page" && !pocketAvatar.hidden;
+    var wanted = (onPage || arState.active) && !document.hidden && !sameDrawing();
+    if (wanted === Boolean(avatarTimer)) return;
+    if (!wanted) {
+      clearInterval(avatarTimer);
+      avatarTimer = 0;
+      return;
     }
-    avatarRaf = window.requestAnimationFrame(tick);
-  }
-
-  function stopAvatarLoop() {
-    avatarLoopRunning = false;
-    if (avatarRaf && typeof window.cancelAnimationFrame === "function") {
-      window.cancelAnimationFrame(avatarRaf);
-    }
-    avatarRaf = 0;
+    avatarTimer = setInterval(renderAvatarOnce, AVATAR_FRAME_MS);
   }
 `;

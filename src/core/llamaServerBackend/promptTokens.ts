@@ -13,6 +13,9 @@ import type { RunningConnection, WireMessage } from "./types.ts";
 const AROUND_A_MESSAGE = 5;
 /** The same for a tool call, besides its name and arguments. */
 const AROUND_A_CALL = 24;
+/** What it writes once: how tools are called where some are offered, and how the reply begins. */
+const AROUND_THE_TOOLS = 300;
+const AROUND_A_REQUEST = 32;
 /** A text shorter than this is not worth asking the server about. */
 const ASK_ABOVE_CHARS = 24;
 /** Texts remembered; a long conversation has a few hundred. */
@@ -21,6 +24,8 @@ const MAX_TEXTS = 2_000;
 const MAX_BASES = 4;
 const ASK_AT_ONCE = 8;
 const ASK_TIMEOUT_MS = 2_000;
+/** After a question that was not answered in time, the server is asked no more for this long. */
+const ASK_NO_MORE_FOR_MS = 5 * 60_000;
 /** How much of its beginning tells a shortened text apart; it is always kept (`contextFit.ts`). */
 const HEAD_CHARS = 300;
 
@@ -51,6 +56,7 @@ function instructionsOf(messages: readonly WireMessage[]): readonly WireMessage[
 
 function* textsOf(message: WireMessage): Generator<string> {
   if (typeof message.content === "string") yield message.content;
+  else for (const part of message.content ?? []) if (part.type === "text") yield part.text;
   if (message.reasoning_content) yield message.reasoning_content;
   for (const call of message.tool_calls ?? []) {
     yield call.function.name;
@@ -81,6 +87,11 @@ export class PromptTokens {
   private readonly texts = new Map<string, number>();
   /** Tokens per character of the long texts counted, by how they begin. */
   private readonly density = new Map<string, number>();
+  /**
+   * What the estimate for instructions and tools is off by, from the request with least besides
+   * them. It serves until the server has counted the next ones, as when one more tool is offered.
+   */
+  private fixedPart: { readonly scale: number; readonly besides: number } | null = null;
   /** Where the conversation is cut when it no longer fits. */
   readonly cut = new ContextCut();
   private readonly toolKeys = new WeakMap<readonly unknown[], string>();
@@ -94,6 +105,12 @@ export class PromptTokens {
     // A picture or a recording is counted by the server alone, and is gone from the next request.
     if (total <= 0 || messages.some((message) => Array.isArray(message.content))) return false;
     remember(this.bases, this.fixedKey(messages, tools), { total, messages }, MAX_BASES);
+    const instructions = instructionsOf(messages);
+    const fixed = this.count(instructions, tools);
+    const besides = total - fixed;
+    if (tools.length > 0 && fixed > 0 && besides <= (this.fixedPart?.besides ?? Infinity)) {
+      this.fixedPart = { scale: fixed / estimateWireTokens(instructions, tools), besides };
+    }
     return true;
   }
 
@@ -135,10 +152,41 @@ export class PromptTokens {
     const talk = messages.slice(instructionsOf(messages).length);
     for (const message of [...added, ...gone, ...talk]) {
       for (const text of textsOf(message)) {
-        if (text.length >= ASK_ABOVE_CHARS && !this.texts.has(digest(text))) unknown.add(text);
+        if (this.isWorthAsking(text)) unknown.add(text);
       }
     }
-    const waiting = [...unknown];
+    return this.askFor([...unknown], signal);
+  }
+
+  /**
+   * The most a request can come to that goes on from nothing the server has read. Has the server
+   * count its texts, unless it is within `room` even at a token for every byte; what cannot be
+   * counted goes by characters.
+   */
+  async alone(
+    messages: readonly WireMessage[],
+    tools: readonly unknown[],
+    room: number,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    const around =
+      AROUND_A_REQUEST +
+      (tools.length > 0 ? AROUND_THE_TOOLS + estimateWireTokens([], tools) : 0);
+    const sum = (unknown?: (text: string) => number): number =>
+      messages.reduce((tokens, message) => tokens + this.messageTokens(message, unknown), around);
+    const most = sum((text) => Buffer.byteLength(text));
+    if (most <= room) return most;
+    const texts = new Set(messages.flatMap((message) => [...textsOf(message)]));
+    await this.askFor([...texts].filter((text) => this.isWorthAsking(text)), signal);
+    return Math.ceil(sum());
+  }
+
+  private isWorthAsking(text: string): boolean {
+    return text.length >= ASK_ABOVE_CHARS && !this.texts.has(digest(text));
+  }
+
+  /** Has the server count these texts. False when it could not say for one of them. */
+  private async askFor(waiting: readonly string[], signal?: AbortSignal): Promise<boolean> {
     for (let i = 0; i < waiting.length; i += ASK_AT_ONCE) {
       const answers = await Promise.all(
         waiting.slice(i, i + ASK_AT_ONCE).map(async (text) => {
@@ -156,12 +204,13 @@ export class PromptTokens {
     return true;
   }
 
-  /** The last request with these instructions and tools; before one, an estimate of just those. */
+  /** The last request with these instructions and tools; before one, what just those may come to. */
   private baseOf(messages: readonly WireMessage[], tools: readonly unknown[]): Base {
     const known = this.bases.get(this.fixedKey(messages, tools));
     if (known) return known;
     const instructions = instructionsOf(messages);
-    return { total: estimateWireTokens(instructions, tools), messages: instructions };
+    const scale = tools.length > 0 ? (this.fixedPart?.scale ?? 1) : 1;
+    return { total: estimateWireTokens(instructions, tools) * scale, messages: instructions };
   }
 
   private fixedKey(messages: readonly WireMessage[], tools: readonly unknown[]): string {
@@ -189,8 +238,11 @@ export class PromptTokens {
   }
 
   private messageTokens(message: WireMessage, unknown?: (text: string) => number): number {
-    if (Array.isArray(message.content)) return estimateWireTokens([message]);
     let tokens = AROUND_A_MESSAGE + AROUND_A_CALL * (message.tool_calls?.length ?? 0);
+    if (Array.isArray(message.content)) {
+      const seenOrHeard = message.content.filter((part) => part.type !== "text");
+      tokens += estimateWireTokens([{ role: message.role, content: seenOrHeard }]);
+    }
     for (const text of textsOf(message)) tokens += this.textTokens(text, unknown);
     return tokens;
   }
@@ -207,8 +259,9 @@ export class PromptTokens {
 /** Has the running server count. It answers beside a reply it is writing, so it is not waited for long. */
 function countWith(conn: RunningConnection, fetchImpl: typeof fetch): CountText {
   let offered = true;
+  let silentUntil = 0;
   return async (text, signal) => {
-    if (!offered) return null;
+    if (!offered || performance.now() < silentUntil) return null;
     const limit = AbortSignal.timeout(ASK_TIMEOUT_MS);
     try {
       const response = await fetchLoopbackWithRetry(
@@ -236,6 +289,7 @@ function countWith(conn: RunningConnection, fetchImpl: typeof fetch): CountText 
       const { tokens } = (await response.json()) as { tokens?: unknown };
       return Array.isArray(tokens) ? tokens.length : null;
     } catch {
+      if (limit.aborted) silentUntil = performance.now() + ASK_NO_MORE_FOR_MS;
       return null;
     }
   };

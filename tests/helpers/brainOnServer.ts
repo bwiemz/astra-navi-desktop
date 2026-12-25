@@ -4,10 +4,12 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { Brain, BrainDeps } from "../../src/core/brain.ts";
 import type { ChatSessionLike } from "../../src/core/openaiBackend.ts";
-import { serveManaged, type ServerStandIn } from "./managedServerStandIn.ts";
+import { serveManaged, type ServerStandIn, type StandInOptions } from "./managedServerStandIn.ts";
 import { scriptedBrain } from "./scriptedBrain.ts";
 
 type ConfigChange = Parameters<Awaited<ReturnType<typeof scriptedBrain>>["config"]["update"]>[0];
+
+type NextTools = NonNullable<Parameters<NonNullable<ChatSessionLike["startOfNext"]>>[0]>;
 
 type LabTools = NonNullable<NonNullable<BrainDeps["lab"]>["tools"]>;
 
@@ -39,15 +41,18 @@ export async function brainOnServer(
     /** The conversation of last time, as her disk would hold it. */
     saved?: ChatHistoryItem[];
     deps?: Partial<BrainDeps>;
-    cacheRamMb?: number;
+    /** How the server behaves. */
+    server?: Omit<StandInOptions, "modelId" | "server">;
     config?: ConfigChange;
+    /** Has her tidy the conversation and read it ahead after a reply, as she does in the app. */
+    idleWork?: boolean;
   } = {},
 ): Promise<BrainOnServer> {
   const { modelId = "Qwen3.5-9B-Q4_K_M", saved = [] } = options;
   let brain: Brain | null = null;
   const server = await serveManaged({
     modelId,
-    cacheRamMb: options.cacheRamMb,
+    ...options.server,
     server: { slot0PrewarmProvider: async () => (await brain?.buildPrewarmPrefixSpec()) ?? null },
   });
   let session: ChatSessionLike | null = null;
@@ -76,7 +81,14 @@ export async function brainOnServer(
         if (session) session.setChatHistory([{ type: "system", text: instructions }, ...items]);
         else if (items.length > 0) kept = items;
       },
-      startOfNext: () => session?.startOfNext?.() ?? null,
+      startOfNext: (tools?: NextTools) => session?.startOfNext?.(tools) ?? null,
+      ...(options.idleWork
+        ? {
+            meter: () => session?.meter?.() ?? null,
+            readAhead: async (signal?: AbortSignal, tools?: () => Promise<NextTools>) =>
+              (await session?.readAhead?.(signal, tools)) ?? false,
+          }
+        : {}),
     },
     deps: options.deps,
   });

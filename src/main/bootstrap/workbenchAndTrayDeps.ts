@@ -223,6 +223,7 @@ export function emitStagePresenceBundle(ctx: {
         ? (attachedPresence?.waitingForName ?? config.value.voice.alwaysListening)
         : config.value.voice.alwaysListening,
       machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+      hasCalendar: config.value.agenda.calendars.length > 0,
     },
   } satisfies Presence);
   ctx.sendToWindow("stage:perch-telemetry", ctx.latestPerchTelemetry);

@@ -1,5 +1,4 @@
 import "./style.css";
-import type { AiReportCategory } from "../../core/aiReport.ts";
 import type {
   AichanBridge,
   AppState,
@@ -14,21 +13,16 @@ import type {
   WebcamPauseReason,
   WindowLayout,
 } from "../../shared/ipc.ts";
-import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../../shared/plainWords.ts";
+import { describeForgotLast } from "../../shared/erasureSurfaceSummary.ts";
+import { FAILURE_WORDS, type FailureWords } from "../../shared/plainWords.ts";
 import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
   type Origin,
   type SaidWaiting,
-  type Step,
   computeStatusPill,
   computeWakeUpGreetingState,
   dropWaiting,
   settleWaiting,
-  stepAnswer,
-  stepAnswered,
-  stepAsked,
-  stepDone,
-  stepEnded,
   takeSaid,
   waitingLabel,
 } from "./conversation.ts";
@@ -77,7 +71,10 @@ import {
   type Detail,
   type EntryInProgress,
 } from "./main/logController.ts";
+import { wireAiReportDialog } from "./main/aiReportDialog.ts";
+import { createFailureCard } from "./main/failureCard.ts";
 import { icon } from "./main/icons.ts";
+import { createLiveSteps } from "./main/liveSteps.ts";
 import { createLogSearch } from "./main/logSearch.ts";
 import { createPermissionController } from "./main/permissionController.ts";
 import {
@@ -93,6 +90,7 @@ import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
+import { giveFocus } from "./main/giveFocus.ts";
 import { createWhatsOn } from "./main/whatsOn.ts";
 import {
   createInputAndDropController,
@@ -139,9 +137,6 @@ const toolReceiptsHud: ToolReceiptsBadgeController = createToolReceiptsBadgeCont
 const activity = element<HTMLElement>("activity");
 const activityLabel = element<HTMLElement>("activity-label");
 const failure = element<HTMLElement>("failure");
-const failureButton = element<HTMLButtonElement>("failure-button");
-const failureDetails = element<HTMLDetailsElement>("failure-details");
-const failureText = element<HTMLElement>("failure-text");
 const permissionCard = element<HTMLElement>("permission");
 const permissionTitle = element<HTMLElement>("permission-title");
 const permissionRisk = element<HTMLElement>("permission-risk");
@@ -213,6 +208,7 @@ const statusStop = element<HTMLButtonElement>("status-stop");
 const windowBoxElement = element<HTMLElement>("window-box");
 const coachOverlay = element<HTMLElement>("coach-overlay");
 const mcpQuestion = element<HTMLElement>("mcp-elicitation-modal");
+const remoteBadge = element<HTMLElement>("remote-inference-badge");
 
 const IDLE_FACE_RESET_MS = 25_000;
 
@@ -358,8 +354,8 @@ let balloonHeld = false;
 let reportedUiOpen: StageUiOpenState | null = null;
 /** The CSS `--stage-height`: her body's box, and her window's height while compact. */
 const STAGE_HEIGHT_PX = 430;
-/** Kept free between the card that offers her a body and her balloon, for the balloon's tail. */
-const ABOVE_FIRST_RUN = 16;
+/** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
+const ABOVE_FIRST_RUN = 40;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -453,6 +449,11 @@ function updateLayout(): void {
   document.body.style.setProperty(
     "--marks-room",
     marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
+  );
+  // A question that comes down over her keeps clear of where her words go.
+  document.body.style.setProperty(
+    "--badge-room",
+    remoteBadge.hidden ? "0px" : `${remoteBadge.offsetHeight + 6}px`,
   );
   reportUiOpen();
   // Before asking for a new size: the request names the corner her body is drawn at.
@@ -570,7 +571,7 @@ function updateStatusPill(): void {
     handsOff: senses?.handsOff ?? false,
     busy,
     // Her words name the step in full; the plate has no room for it, and says it is running.
-    activityLabel: stepRuns && (logOpen || !balloon.hidden) ? "Working" : currentActivityLabel,
+    activityLabel: liveSteps.runs() && (logOpen || !balloon.hidden) ? "Working" : currentActivityLabel,
     voiceState,
     activeJobs: activeJobsCount,
     asleep,
@@ -621,40 +622,27 @@ function showCaution(message: string): void {
   showBalloon();
 }
 
-/** What went wrong in plain words, the one button that helps, and the exact text folded away. */
-function showFailure(words: FailureWords, detail: string, act: (() => void) | null): void {
-  setReply(words.suggestion ? `${words.sentence}\n\n${words.suggestion}` : words.sentence, true);
-  failureButton.textContent = words.button;
-  failureButton.hidden = act === null;
-  failureButton.onclick = act;
-  failureText.textContent = detail;
-  failureDetails.hidden = detail === "";
-  failureDetails.open = false;
-  failure.hidden = act === null && detail === "";
-}
-
-/** The button under a failed answer does what it says; `asked` is what she could not answer. */
-function helpFor(words: FailureWords, asked: string | null): () => void {
-  switch (words.button) {
-    case FAILURE_WORDS["too-slow"].button:
-      return () => bridge.openSettings();
-    case REFUSAL_WORDS["too-long"].button:
-      return () => {
-        void bridge
-          .newConversation?.()
-          .then(() => {
-            clearLive();
-            openAsk();
-          })
-          .catch((error: unknown) => {
-            showCaution(error instanceof Error ? error.message : String(error));
-          });
-      };
-    default:
-      // With nothing asked it was her brain that did not start: a message coming starts it.
-      return () => (asked === null ? bridge.messageComing?.() : inputDropCtrl.say(asked));
-  }
-}
+const failureCard = createFailureCard({
+  card: failure,
+  button: element("failure-button"),
+  details: element("failure-details"),
+  exactText: element("failure-text"),
+  setReply,
+  openSettings: () => bridge.openSettings(),
+  startOver: () => {
+    void bridge
+      .newConversation?.()
+      .then(() => {
+        clearLive();
+        openAsk();
+      })
+      .catch((error: unknown) => {
+        showCaution(error instanceof Error ? error.message : String(error));
+      });
+  },
+  wakeHer: () => bridge.messageComing?.(),
+  say: (text) => inputDropCtrl.say(text),
+});
 
 function setContextTainted(tainted: boolean): void {
   taintProvenance.setBooleanTainted(tainted);
@@ -684,6 +672,14 @@ function renderWakeUpGreeting(): void {
   showBalloon();
 }
 
+/** Only she is on show, or everything again; a question that comes back is new under his pointer. */
+function setAvatarOnly(on: boolean): void {
+  avatarOnly = on;
+  updateLayout();
+  updateStatusPill();
+  permissionCtrl.appearedAgain();
+}
+
 function setQuietOneHour(active: boolean): void {
   quietMode = active;
   if (quietTimer !== null) {
@@ -691,20 +687,34 @@ function setQuietOneHour(active: boolean): void {
     quietTimer = null;
   }
   if (active) {
-    avatarOnly = true;
     stage?.setAsleep(true);
     quietTimer = window.setTimeout(() => {
       setQuietOneHour(false);
     }, 60 * 60_000);
   } else {
-    avatarOnly = false;
     stage?.setAsleep(asleep);
   }
   document.body.dataset["quietMode"] = String(active);
   bridge.setQuietForOneHour?.(active);
-  updateLayout();
-  updateStatusPill();
+  setAvatarOnly(active);
 }
+
+/** He reaches for what she says: whatever hides it ends. False when nothing did. */
+function comeOut(): boolean {
+  if (quietMode) {
+    setQuietOneHour(false);
+    return true;
+  }
+  if (!avatarOnly) return false;
+  setAvatarOnly(false);
+  return true;
+}
+
+// The plate says she waits for him: a press on it shows what she asks. Its buttons keep their own.
+statusPill.addEventListener("click", (event) => {
+  if (permissionQueue.length === 0 || (event.target as Element).closest("button")) return;
+  comeOut();
+});
 
 // ---------- the balloon ----------
 
@@ -752,9 +762,11 @@ function showBalloon(): void {
 
 function hideBalloon(): void {
   if (permissionQueue.length > 0) return; // a pending question must stay visible
+  const hadFocus = balloon.contains(document.activeElement);
   balloon.hidden = true;
-  if (stepRuns) updateStatusPill(); // the plate names the step now
+  if (liveSteps.runs()) updateStatusPill(); // the plate names the step now
   updateLayout();
+  if (hadFocus) giveFocus(askInput, logToggle);
 }
 
 function setReply(text: string, isError = false): void {
@@ -818,64 +830,7 @@ function setActivity(label: string | null): void {
   updateLayout();
 }
 
-// ---------- the steps she takes in a reply ----------
-
-let steps: Step[] = [];
-/** The step of the tool running now, until her brain says how it ended. */
-let runningStep: Step | null = null;
-/** True while that tool runs. Some never say that they ended: her next word ends those. */
-let stepRuns = false;
-
-function stepElement(step: Step): HTMLLIElement {
-  const item = document.createElement("li");
-  item.className = "step";
-  item.dataset["kind"] = step.kind;
-  // Not done yet: a turning ring in place of the tick.
-  if (stepRuns && step === runningStep) item.dataset["runs"] = "true";
-  // A tool that did nothing: the page draws a cross in place of the tick.
-  if (step.didNotWork === true) item.dataset["ended"] = "didnt-work";
-  const label = document.createElement("span");
-  label.className = "step-label";
-  label.textContent = step.label;
-  item.append(label);
-  const answer = stepAnswer(step);
-  if (answer !== null) {
-    // How a question ended is a mark of the page's own: no words in a step can draw one.
-    const mark = document.createElement("span");
-    mark.className = "step-answer";
-    mark.textContent = answer;
-    item.append(mark);
-  }
-  return item;
-}
-
-function renderSteps(): void {
-  // A step she is still asking about is not listed yet: the question itself is on show.
-  const settled = steps.filter((step) => step.kind !== "asking");
-  trail.replaceChildren(...settled.map((step) => stepElement(step)));
-  trail.hidden = settled.length === 0;
-}
-
-/** Draws the trail again after a step was added or changed, and keeps its end in view. */
-function stepsChanged(): void {
-  renderSteps();
-  if (trail.hidden) return;
-  showBalloon();
-  liveScroll.scrollTop = liveScroll.scrollHeight;
-}
-
-function clearSteps(): void {
-  steps = [];
-  runningStep = null;
-  stepRuns = false;
-  renderSteps();
-}
-
-function noStepRuns(): void {
-  if (!stepRuns) return;
-  stepRuns = false;
-  renderSteps();
-}
+const liveSteps = createLiveSteps({ trail, liveScroll, showBalloon });
 
 // ---------- asking before she changes something ----------
 
@@ -897,6 +852,8 @@ const permissionCtrl = createPermissionController({
   permissionCount: element("permission-count"),
   permissionFacts: element("permission-facts"),
   permissionWarnings: element("permission-warnings"),
+  permissionReasons: element("permission-reasons"),
+  permissionNoteLabel: element("permission-note-label"),
   permissionExact: element("permission-exact"),
   permissionExactLabel: element("permission-exact-label"),
   permissionWords: element("permission-words"),
@@ -925,6 +882,7 @@ const permissionCtrl = createPermissionController({
   liveScroll,
   logLive,
   askInput,
+  focusAfter: logToggle,
   isLogOpen: () => logOpen,
   liveHasContent,
   getLastTypedAt: () => lastTypedAt,
@@ -947,6 +905,7 @@ element("balloon-close").addEventListener("click", () => {
     });
     lastProactiveReplyAt = null;
   }
+  if (!hello.hidden) setReply(""); // the greeting is no answer to come back to
   hideBalloon();
 });
 element("stop").addEventListener("click", () => bridge.interrupt());
@@ -1017,14 +976,14 @@ const logCtrl = createLogController({
   reply,
   caution,
   heardAsNote,
-  stepElement,
+  stepElement: liveSteps.element,
   getEntryInProgress: () => entryInProgress,
   setEntryInProgress: (entry) => {
     entryInProgress = entry;
   },
   getLiveReplyId: () => liveReplyId,
   getReplyText: () => replyText,
-  getSteps: () => steps,
+  getSteps: () => liveSteps.all(),
   setLiveIsLogged: (logged) => {
     liveIsLogged = logged;
   },
@@ -1039,13 +998,20 @@ const loadHistory = (): Promise<void> => logCtrl.loadHistory();
 const finishEntry = (): void => logCtrl.finishEntry();
 const relabelDays = (): void => logCtrl.relabelDays();
 let forgettingInProgress = false;
+const aiReport = wireAiReportDialog({
+  reply,
+  forgetting: () => forgettingInProgress,
+  beforeOpening: closeLiveOverflowMenu,
+  save: (report) => bridge.reportAiOutput(report),
+  openLink: (url) => bridge.openLink(url),
+});
 
 async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   if (forgettingInProgress) return;
   forgettingInProgress = true;
   // Reset & close the AI report dialog IMMEDIATELY before awaiting forget IPC so a concurrent
   // Save click during Forget cannot write the forgotten turn's excerpt to disk.
-  resetAiReportDialog();
+  aiReport.reset();
   if (lastProactiveReplyAt !== null) {
     bridge.reportProactiveReaction?.("undo", {
       delayMs: Math.max(0, Date.now() - lastProactiveReplyAt),
@@ -1054,10 +1020,16 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   }
   try {
     const res = await bridge.forgetLastTurn();
+    if (res.removed) {
+      logCtrl.removeLatestTurnNodes();
+      forgetLive();
+    }
+    const told = describeForgotLast(res);
+    if (told !== null) {
+      showCaution(told);
+      logLive.hidden = !liveHasContent();
+    }
     if (!res.removed) return;
-    logCtrl.removeLatestTurnNodes();
-    clearLive();
-    if (!logOpen) hideBalloon();
     if (putInInput && res.userText) {
       openAsk();
       askInput.value = res.userText;
@@ -1099,31 +1071,42 @@ wakeupDismiss?.addEventListener("click", () => {
   renderWakeUpGreeting();
 });
 
-/** Past conversations were erased on purpose: nothing of them stays on the page either. */
+/** Lets go of the last reply where it is on show, and where a screen reader still finds it. */
+function forgetLive(): void {
+  clearLive();
+  replyAloud.textContent = "";
+  if (!logOpen) hideBalloon();
+}
+
+/** Something said was erased on purpose: the page lets go of it all, and asks for what is left. */
 function forgetLog(): void {
-  resetAiReportDialog();
+  aiReport.reset();
+  if (!entryInProgress) forgetLive();
   logCtrl.resetLogState();
   if (logOpen) void loadHistory();
 }
 
-let resetAiReportDialog: () => void = () => undefined;
-let refreshAiReportOnNewReply: () => void = () => undefined;
 
 /** Clears what is live. In the panel a finished reply is already in the list above. */
 function clearLive(): void {
   // Never wipe an open AI report dialog on log-panel idle or log open; explicit Forget handles hard resets.
-  refreshAiReportOnNewReply();
+  aiReport.refreshOnNewReply();
   setReply("");
   setHeard(null);
-  clearSteps();
+  liveSteps.clear();
   toolReceiptsHud.clear();
   dropLiveCard();
   liveReplyId = null;
   logLive.hidden = !liveHasContent();
 }
 
+/** What had the focus before he went to the conversation. */
+let logOpenedFrom: Element | null = null;
+
 function openLog(): void {
   if (logOpen) return;
+  logOpenedFrom = document.activeElement;
+  comeOut();
   logOpen = true;
   logToggle.setAttribute("aria-pressed", "true");
   logPanel.hidden = false;
@@ -1150,6 +1133,7 @@ function openLog(): void {
 
 function closeLog(): void {
   if (!logOpen) return;
+  const hadFocus = logPanel.contains(document.activeElement);
   logOpen = false;
   logSearch.close();
   logToggle.setAttribute("aria-pressed", "false");
@@ -1160,9 +1144,14 @@ function closeLog(): void {
   balloon.hidden = !liveHasContent();
   updateStatusPill();
   updateLayout();
+  if (hadFocus) giveFocus(logOpenedFrom, logToggle);
 }
 
-logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
+logToggle.addEventListener("click", () => {
+  // Open, but hidden by a mode: then he wants to see it.
+  if (logOpen && !comeOut()) closeLog();
+  else openLog();
+});
 element("log-close").addEventListener("click", closeLog);
 element("log-settings").addEventListener("click", () => bridge.openSettings());
 const logSearch = createLogSearch({
@@ -1216,6 +1205,7 @@ const inputDropCtrl = createInputAndDropController({
   closeLog,
   answerPermission: (decision, via) => answerPermission(decision, via),
   updateLayout,
+  focusAfter: logToggle,
 });
 const growInput = (): void => inputDropCtrl.growInput();
 const openAsk = (): void => inputDropCtrl.openAsk();
@@ -1230,6 +1220,7 @@ const whatsOn = createWhatsOn({
   list: element("whats-on-list"),
   settings: element("whats-on-settings"),
   openSettings: () => bridge.openSettings(),
+  focusAfter: logToggle,
 });
 
 function syncWebcamPresence(): void {
@@ -1307,7 +1298,7 @@ function onBrainEvent(event: BrainEvent): void {
         setReply("");
         dropLiveCard();
         liveReplyId = event.reply ?? null;
-        clearSteps();
+        liveSteps.clear();
         if (logOpen) {
           setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
         }
@@ -1319,9 +1310,11 @@ function onBrainEvent(event: BrainEvent): void {
         replyStartTally.reset();
         labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
-        noStepRuns();
+        liveSteps.noneRuns();
         setActivity(null);
         reply.classList.remove("is-streaming");
+        // She is done, and has nothing of his left to answer: it may be pressed again.
+        if (saidWaiting.here.length === 0) failureCard.mayTryAgain();
         finishEntry();
         syncLiveFooterVisibility();
         if (logOpen) {
@@ -1369,7 +1362,7 @@ function onBrainEvent(event: BrainEvent): void {
     case "reply-start":
       hasReceivedReply = true;
       renderWakeUpGreeting();
-      refreshAiReportOnNewReply();
+      aiReport.refreshOnNewReply();
       // A nod only when a tool of hers really did something (G32), and none beside an error card (G37).
       if (replyStartTally.take(event.cardError === true) === "success") {
         stage?.applyToolOutcomeChoreography?.("success");
@@ -1383,7 +1376,7 @@ function onBrainEvent(event: BrainEvent): void {
       }
       break;
     case "text":
-      noStepRuns();
+      liveSteps.noneRuns();
       if (busy && currentActivityLabel !== "Answering") setActivity("Answering");
       replyText += event.delta;
       reply.classList.toggle("is-streaming", busy);
@@ -1406,17 +1399,12 @@ function onBrainEvent(event: BrainEvent): void {
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
       replyStartTally.stepShown();
-      runningStep = stepDone(steps, event.label);
-      stepRuns = true;
-      stepsChanged();
+      liveSteps.started(event.label);
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
       break;
     case "activity-ended":
-      // How the tool behind that step ended: one that did nothing is not shown as done.
-      if (stepEnded(runningStep, event.ok)) stepsChanged();
-      noStepRuns();
-      runningStep = null;
+      liveSteps.ended(event.ok);
       // She reads what it gave her.
       if (busy && labelBeforeWaiting === undefined) setActivity("Thinking");
       replyStartTally.stepEnded(event.ok);
@@ -1435,8 +1423,7 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "permission":
       permissionQueue.push(event.request);
-      // A question is a step of its own, and stays off the trail until it is answered.
-      stepAsked(steps, event.request.id, event.request.title);
+      liveSteps.asked(event.request.id, event.request.title);
       stage?.triggerEventReaction("approval-needed");
       showNextPermission();
       break;
@@ -1444,16 +1431,10 @@ function onBrainEvent(event: BrainEvent): void {
       const index = permissionQueue.findIndex((request) => request.id === event.id);
       const [resolved] = index === -1 ? [] : permissionQueue.splice(index, 1);
       if (resolved) {
-        // How it ended is her brain's word; what was pressed here only tells a no from silence.
-        stepAnswered(
-          steps,
-          resolved.id,
-          event.allowed,
-          answeredPermissions.get(resolved.id),
-          event.reason,
-        );
+        // How it ended is her brain's word.
+        const pressed = answeredPermissions.get(resolved.id);
         answeredPermissions.delete(resolved.id);
-        stepsChanged();
+        liveSteps.answered(resolved.id, event.allowed, pressed, event.reason);
       }
       // His yes is acknowledged with a nod; his no is a step that did nothing.
       replyStartTally.answered(event.allowed);
@@ -1495,10 +1476,10 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "error":
       replyStartTally.reset();
-      showFailure(
+      failureCard.show(
         event.failure ?? FAILURE_WORDS.other,
         event.message,
-        helpFor(event.failure ?? FAILURE_WORDS.other, entryInProgress?.said ?? null),
+        failureCard.helpFor(event.failure ?? FAILURE_WORDS.other, entryInProgress?.said ?? null),
       );
       setMood("worried");
       stage?.applyToolOutcomeChoreography?.("error");
@@ -1534,7 +1515,7 @@ const voiceUi = createVoiceUiController({
   },
   updateStatusPill,
   setHeard,
-  showFailure,
+  showFailure: failureCard.show,
   markNotReadAloud,
 });
 const setVoiceState = voiceUi.setVoiceState;
@@ -1572,16 +1553,13 @@ const stageInteractions = wireStageInteractions({
   isLogOpen: () => logOpen,
   isQuietMode: () => quietMode,
   isAvatarOnly: () => avatarOnly,
+  comeOut,
   isAsking: () => permissionQueue.length > 0,
-  setAvatarOnly: (on) => {
-    avatarOnly = on;
-  },
+  setAvatarOnly,
   setQuietOneHour,
   setVoice,
   openAsk,
   closeAsk,
-  updateLayout,
-  updateStatusPill,
   onFramed: placeOverHer,
   getLoadedModelHash: () => loadedModelHash,
   getLastSilhouettePassThrough: () => lastSilhouettePassThrough,
@@ -1687,21 +1665,18 @@ async function applyState(state: AppState): Promise<void> {
     initMagneticChat(state.magneticChatState);
   }
   syncWebcamPresence();
-  const remoteBadge = document.getElementById("remote-inference-badge");
-  if (remoteBadge) {
-    const inf = state.inferenceBackend;
-    if (inf && inf.leavesMachine) {
-      remoteBadge.hidden = false;
-      remoteBadge.dataset["scope"] = inf.scope;
-      remoteBadge.textContent =
-        inf.scope === "private-lan"
-          ? `Off-PC LAN: ${inf.host ?? "LAN"}`
-          : `External API: ${inf.host ?? "remote"}`;
-      remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
-    } else {
-      remoteBadge.hidden = true;
-      remoteBadge.textContent = "";
-    }
+  const inf = state.inferenceBackend;
+  if (inf && inf.leavesMachine) {
+    remoteBadge.hidden = false;
+    remoteBadge.dataset["scope"] = inf.scope;
+    remoteBadge.textContent =
+      inf.scope === "private-lan"
+        ? `Off-PC LAN: ${inf.host ?? "LAN"}`
+        : `External API: ${inf.host ?? "remote"}`;
+    remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
+  } else {
+    remoteBadge.hidden = true;
+    remoteBadge.textContent = "";
   }
   updateStatusPill();
   // The invitation to import a model is only for when there is none, not for one still loading.
@@ -1744,133 +1719,8 @@ async function applyState(state: AppState): Promise<void> {
     console.error(error);
     bridge.reportModelError(message);
     standIn.hidden = false;
-    showFailure(NOT_SHOWN, message, () => bridge.importModel());
+    failureCard.show(NOT_SHOWN, message, () => bridge.importModel());
   }
-}
-
-function wireAiReportDialog(): void {
-  const openBtn = document.getElementById("live-report-output");
-  const dialogEl = document.getElementById("ai-report-dialog");
-  const categoryEl = document.getElementById("ai-report-category") as HTMLSelectElement | null;
-  const detailsEl = document.getElementById("ai-report-details") as HTMLTextAreaElement | null;
-  const includeBox = document.getElementById("ai-report-include-excerpt") as HTMLInputElement | null;
-  const saveBtn = document.getElementById("ai-report-save") as HTMLButtonElement | null;
-  const githubBtn = document.getElementById("ai-report-github") as HTMLButtonElement | null;
-  const closeBtn = document.getElementById("ai-report-close");
-  const statusEl = document.getElementById("ai-report-status");
-  if (!openBtn || !dialogEl || !categoryEl || !detailsEl || !includeBox || !saveBtn) return;
-
-  let lastIssueUrl = "";
-  let snapshotReply = "";
-  let snapshotHeard = "";
-  let inFlight = false;
-  let lastSavedKey = "";
-  let reportGeneration = 0;
-  const buildReportKey = (): string =>
-    `${categoryEl.value}\0${includeBox.checked ? "1" : "0"}\0${detailsEl.value.trim()}\0${snapshotReply}\0${snapshotHeard}`;
-  const markReportDirty = (): void => {
-    lastSavedKey = "";
-    if (!inFlight && !forgettingInProgress) saveBtn.disabled = false;
-  };
-  detailsEl.addEventListener("input", markReportDirty);
-  categoryEl.addEventListener("change", markReportDirty);
-  includeBox.addEventListener("change", markReportDirty);
-
-  resetAiReportDialog = (): void => {
-    reportGeneration += 1;
-    dialogEl.hidden = true;
-    snapshotReply = "";
-    snapshotHeard = "";
-    lastIssueUrl = "";
-    lastSavedKey = "";
-    detailsEl.value = "";
-    if (statusEl) statusEl.textContent = "";
-    if (githubBtn) githubBtn.hidden = true;
-    if (!inFlight) saveBtn.disabled = forgettingInProgress;
-  };
-  refreshAiReportOnNewReply = (): void => {
-    // Only refresh when the dialog is closed so incoming proactive reminders/events or log-panel
-    // idle transitions never close the dialog or wipe a note the user is currently typing. Once
-    // closed, also clear any abandoned typed note so it never carries over to the next reply.
-    if (!dialogEl.hidden) return;
-    snapshotReply = "";
-    snapshotHeard = "";
-    lastIssueUrl = "";
-    lastSavedKey = "";
-    detailsEl.value = "";
-    if (statusEl) statusEl.textContent = "";
-    if (githubBtn) githubBtn.hidden = true;
-  };
-  openBtn.addEventListener("click", () => {
-    closeLiveOverflowMenu();
-    if (forgettingInProgress) return;
-    dialogEl.hidden = !dialogEl.hidden;
-    if (!dialogEl.hidden) {
-      // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
-      // new replies arriving while the user types a note never overwrite what they reported.
-      snapshotReply = plainWords(reply);
-      // His words only: the muted "heard as" note is the window's, not his.
-      const heardCopy = document.getElementById("heard")?.cloneNode(true) as
-        | HTMLElement
-        | undefined;
-      heardCopy?.querySelector(".heard-raw")?.remove();
-      snapshotHeard = heardCopy?.textContent ?? "";
-      lastSavedKey = "";
-      if (!inFlight) saveBtn.disabled = false;
-      if (statusEl) statusEl.textContent = "";
-      if (githubBtn) githubBtn.hidden = true;
-      lastIssueUrl = "";
-      detailsEl.focus();
-    }
-  });
-  closeBtn?.addEventListener("click", () => {
-    dialogEl.hidden = true;
-  });
-  githubBtn?.addEventListener("click", () => {
-    if (lastIssueUrl) bridge.openLink(lastIssueUrl);
-  });
-  saveBtn.addEventListener("click", () => {
-    if (inFlight || forgettingInProgress) return;
-    const reportKey = buildReportKey();
-    if (lastSavedKey && reportKey === lastSavedKey) {
-      if (statusEl) statusEl.textContent = "Already saved. Change something to save another one.";
-      return;
-    }
-    const genAtClick = reportGeneration;
-    inFlight = true;
-    saveBtn.disabled = true;
-    if (statusEl) statusEl.textContent = "Saving…";
-    void bridge
-      .reportAiOutput({
-        category: categoryEl.value as AiReportCategory,
-        note: detailsEl.value.trim(),
-        includeExcerpt: includeBox.checked,
-        replyExcerpt: snapshotReply,
-        userPromptExcerpt: snapshotHeard,
-      })
-      .then((res) => {
-        if (genAtClick !== reportGeneration) return;
-        if (res.ok) {
-          lastIssueUrl = res.issueUrl;
-          lastSavedKey = buildReportKey();
-          if (githubBtn) githubBtn.hidden = false;
-          if (statusEl) statusEl.textContent = `Saved on this PC: ${res.filePath}`;
-          detailsEl.value = "";
-          // Update key after clearing textarea so a second immediate Save click cannot write a duplicate.
-          lastSavedKey = buildReportKey();
-        } else if (statusEl) {
-          statusEl.textContent = res.error;
-        }
-      })
-      .catch((error: unknown) => {
-        if (genAtClick !== reportGeneration) return;
-        if (statusEl) statusEl.textContent = error instanceof Error ? error.message : String(error);
-      })
-      .finally(() => {
-        inFlight = false;
-        saveBtn.disabled = forgettingInProgress;
-      });
-  });
 }
 
 async function start(): Promise<void> {
@@ -1973,13 +1823,17 @@ async function start(): Promise<void> {
   });
   wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
-  wireAiReportDialog();
   const mcpElicitationModal = mountMcpElicitationModal(bridge);
   const reflexHudOverlay = mountReflexHudOverlay(bridge);
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
-  const shownOrGone = new MutationObserver(updateLayout);
+  new ResizeObserver(updateLayout).observe(remoteBadge);
+  const shownOrGone = new MutationObserver(() => {
+    // What a connected app asked may have lain over her own question.
+    updateLayout();
+    if (mcpQuestion.hidden) permissionCtrl.appearedAgain();
+  });
   for (const panel of [coachOverlay, mcpQuestion]) {
     shownOrGone.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
   }

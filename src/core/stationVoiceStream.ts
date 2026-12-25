@@ -602,6 +602,8 @@ interface ActiveVoiceConnection {
   replyFormat: VoiceReplyFormat | null;
   frames: VoiceStreamAudioFrame[];
   turnBytes: number;
+  /** The client was told that this utterance is full. It is told once, not once per frame. */
+  toldFull: boolean;
   nextSeq: number;
   outSeq: number;
   activeTurnAbort: AbortController | null;
@@ -758,6 +760,7 @@ export class StationVoiceStreamServer {
       }),
       frames: [],
       turnBytes: 0,
+      toldFull: false,
       nextSeq: 0,
       outSeq: 0,
       activeTurnAbort: null,
@@ -914,10 +917,13 @@ export class StationVoiceStreamServer {
 
   private handleBinaryAudioFrame(conn: ActiveVoiceConnection, payload: Buffer): void {
     if (conn.frames.length >= MAX_VOICE_TURN_FRAMES || conn.turnBytes + payload.length > MAX_VOICE_TURN_AUDIO_BYTES) {
+      if (conn.toldFull) return;
+      conn.toldFull = true;
       this.sendJson(conn, {
         type: "error",
         code: "utterance-too-long",
-        error: "Voice utterance exceeded maximum streaming buffer.",
+        turnId: conn.turnId,
+        error: "She can listen for one minute at a time.",
       });
       return;
     }
@@ -1013,6 +1019,7 @@ export class StationVoiceStreamServer {
       conn.replyFormat = replyFormatFor(msg, conn);
       conn.frames = [];
       conn.turnBytes = 0;
+      conn.toldFull = false;
       conn.nextSeq = 0;
       conn.outSeq = 0;
 
@@ -1071,6 +1078,7 @@ export class StationVoiceStreamServer {
       const replyFormat = conn.replyFormat;
       conn.frames = [];
       conn.turnBytes = 0;
+      conn.toldFull = false;
       conn.turnId = randomUUID();
 
       if (conn.activeTurnAbort && !conn.activeTurnAbort.signal.aborted) {

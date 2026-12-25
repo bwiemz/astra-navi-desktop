@@ -262,8 +262,10 @@ describe("her flight and work on the real stage with her bundled MMD model", () 
       path.push(mmdBonePx(s, BONES.rightWrist));
     }
     expect(distance(path.at(-1) ?? { x: 0, y: 0 }, handTarget)).toBeLessThan(2);
+    // No step of the hand is a jump: at most this share of her arm's length, however large she is.
+    const step = geometry.radiusPx * 0.375;
     for (let i = 1; i < path.length; i += 1) {
-      expect(distance(path[i] ?? handTarget, path[i - 1] ?? handTarget)).toBeLessThan(8);
+      expect(distance(path[i] ?? handTarget, path[i - 1] ?? handTarget)).toBeLessThan(step);
     }
     // Typing again after it (Task 10 lets go of the reach on any other cue): no snapping.
     s.setWorkPresence(cue("work", { kind: "type", side: "left" }));
@@ -272,7 +274,7 @@ describe("her flight and work on the real stage with her bundled MMD model", () 
       frames(s, 0.033);
       const now = mmdBonePx(s, BONES.rightWrist);
       expect(Number.isFinite(now.x) && Number.isFinite(now.y)).toBe(true);
-      expect(distance(now, last)).toBeLessThan(8);
+      expect(distance(now, last)).toBeLessThan(step);
       last = now;
     }
   });

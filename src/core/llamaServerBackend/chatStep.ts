@@ -31,6 +31,7 @@ import {
   type RunningConnection,
   type WordLogitBias,
   type StepMetricsCapture,
+  type StepThinking,
 } from "./types.ts";
 import {
   buildThinkingChatTemplateKwargs,
@@ -388,6 +389,19 @@ function stepThinks(
   );
 }
 
+/** What to send another step with for it to go on from this one. */
+export function thinkingOf({
+  options,
+  forceDisableThinking,
+}: Pick<ManagedLlamaChatStepInput, "options" | "forceDisableThinking">): StepThinking {
+  const { budgets, ttcTier, preferredSlotId } = options;
+  return {
+    budgets: forceDisableThinking === true ? { thoughtTokens: 0 } : budgets,
+    ttcTier,
+    preferredSlotId,
+  };
+}
+
 /**
  * The slot a step of a conversation goes to: slot 0, except where thinking changes the start of
  * the prompt, which would make every change of it read the whole prompt again.
@@ -457,6 +471,7 @@ export async function executeManagedLlamaChatStep(
         cacheN !== null && promptN !== null
           ? cacheN + promptN + (predictedN ?? 0)
           : estimateWireTokens(input.messages, input.tools),
+      thinking: thinkingOf(input),
       ahead: input.beforeFirstMessage === true,
     });
     let specAcceptanceRate: number | null = null;

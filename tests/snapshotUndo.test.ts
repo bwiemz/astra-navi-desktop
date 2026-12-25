@@ -1002,8 +1002,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const sedBak = analyzeCommandSnapshotTargets("sed -i.bak 's/a/b/' essay.md", false);
     expect(sedBak.determinable).toBe(true);
     expect(sedBak.candidates).toEqual([
-      { path: "essay.md", includeIfMissing: false },
-      { path: "essay.md.bak", includeIfMissing: true },
+      { path: "essay.md", includeIfMissing: false, way: "itself" },
+      { path: "essay.md.bak", includeIfMissing: true, way: "move", from: ["essay.md"] },
     ]);
     // cmd.exe, where her commands run on Windows, hands `'s/a/b/'` to sed with its quotes: what
     // sed then reads is its own affair, so no files are named for an undo copy there.
@@ -1356,7 +1356,8 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const dirToFileCmd = "rm foo/a.txt && rmdir foo && touch foo";
     const d2fAnalysis = analyzeCommandSnapshotTargets(dirToFileCmd);
     expect(d2fAnalysis.determinable).toBe(true);
-    expect(d2fAnalysis.candidates.map((c) => c.path)).toEqual(["foo/a.txt", "foo"]);
+    // `foo` is changed twice: taken away as a folder, and then written as a file.
+    expect(d2fAnalysis.candidates.map((c) => c.path)).toEqual(["foo/a.txt", "foo", "foo"]);
 
     const mgr = new SnapshotUndoManager({
       unsealedForTestsOnly: true,
