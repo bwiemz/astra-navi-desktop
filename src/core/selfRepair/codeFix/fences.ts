@@ -109,6 +109,7 @@ export const FENCES: {
     "src/core/privacyLifecycle.ts",
     "src/core/missionApproval.ts",
     "src/core/missionConstraints.ts",
+    "src/core/missionRuleClauses.ts",
     "src/core/missionSurgicalEdits.ts",
     "src/core/missionPlan.ts",
     "src/core/missionPlan/**",
