@@ -922,34 +922,42 @@ export class MemoryConnectorManager {
           const storedMetaJson = enc
             ? enc.sealField(metaJson, `conn:${cleanRecord.id}:metadata`)
             : metaJson;
-          // Which connector it came from is kept as a keyed digest (so that all of one
-          // connector's items can be found), and again, with its time, in the sealed `meta`.
-          this.store.run(
-            `INSERT OR REPLACE INTO connector_items (
-              id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            cleanRecord.id,
-            lookupKey(enc ?? null, "connector-kind", cleanRecord.sourceKind),
-            storedSourceUri,
-            storedTitle,
-            storedText,
-            storedTagsJson,
-            storedMetaJson,
-            sealMeta(enc ?? null, "connector_items", [cleanRecord.id], {
-              sourceKind: cleanRecord.sourceKind,
-              timestamp: cleanRecord.timestamp,
-              provenanceClass: cleanRecord.provenanceClass,
-              digest,
-            }),
-          );
-          this.store.run("DELETE FROM connector_words WHERE id = ?", cleanRecord.id);
           const rawForIndex = `${cleanRecord.title ?? ""} ${cleanRecord.text} ${cleanRecord.sourceUri}`;
           const words = enc
             ? tokenize(rawForIndex).map((t) => enc.blindToken(t)).filter(Boolean).join(" ")
             : `${rawForIndex} ${tokenize(rawForIndex).join(" ")}`.trim();
-          if (words) {
-            this.store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", cleanRecord.id, words);
-          }
+          const store = this.store;
+          // The item and its words together, or neither: an item without them is never found, and
+          // the next run would take it for unchanged.
+          store.together(() => {
+            const known = store.one("SELECT 1 FROM connector_items WHERE id = ?", cleanRecord.id);
+            // Which connector it came from is kept as a keyed digest (so that all of one
+            // connector's items can be found), and again, with its time, in the sealed `meta`.
+            store.run(
+              `INSERT OR REPLACE INTO connector_items (
+                id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              cleanRecord.id,
+              lookupKey(enc ?? null, "connector-kind", cleanRecord.sourceKind),
+              storedSourceUri,
+              storedTitle,
+              storedText,
+              storedTagsJson,
+              storedMetaJson,
+              sealMeta(enc ?? null, "connector_items", [cleanRecord.id], {
+                sourceKind: cleanRecord.sourceKind,
+                timestamp: cleanRecord.timestamp,
+                provenanceClass: cleanRecord.provenanceClass,
+                digest,
+              }),
+            );
+            // The index finds words, not ids: this reads all of it, so only for an item that was
+            // there and can have words in it.
+            if (known) store.deleteRowsOf("connector_words", "id", [cleanRecord.id]);
+            if (words) {
+              store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", cleanRecord.id, words);
+            }
+          });
         }
         allRecords.push(cleanRecord);
       }
