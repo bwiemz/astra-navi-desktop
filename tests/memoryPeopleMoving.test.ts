@@ -1179,6 +1179,23 @@ describe("remember, when it is not told which note is corrected", () => {
       "Actually my parents live in York, not Leeds",
       "Captain's parents live in York",
     ],
+    // He says what was wrong, without a word like "actually".
+    ["Captain has a PS4", "I don't have a PS4, I have a PS5", "Captain has a PS5"],
+    [
+      "Captain's MRI is on Tuesday",
+      "The MRI isn't on Tuesday, it's on Friday",
+      "Captain's MRI is on Friday",
+    ],
+    [
+      "Captain's wife likes sushi",
+      "My wife doesn't like sushi, she likes pizza",
+      "Captain's wife likes pizza",
+    ],
+    [
+      "Captain's dentist is Dr. Berg",
+      "My dentist isn't Dr. Berg, it's Dr. Holm",
+      "Captain's dentist is Dr. Holm",
+    ],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
@@ -1277,6 +1294,24 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain speaks Spanish",
       "Actually I don't speak Spanish at work",
       "Captain does not speak Spanish at work",
+    ],
+    // What he denies about somebody else, or about another matter, corrects nothing of his.
+    [
+      "Captain has a PS4",
+      "My brother doesn't have a PS4. I have a new desk",
+      "Captain has a new desk",
+    ],
+    ["Captain likes sushi", "My wife doesn't like sushi. I like pizza", "Captain likes pizza"],
+    ["Captain's wife likes sushi", "I don't like sushi, I like pizza", "Captain likes pizza"],
+    [
+      "Captain's birthday is in May",
+      "I'm not free in May. My wedding is in June",
+      "Captain's wedding is in June",
+    ],
+    [
+      "Captain's standup is on Tuesday",
+      "Actually I'm not free on Tuesday. The dentist appointment is on Friday",
+      "Captain's dentist appointment is on Friday",
     ],
     // One of them and all of them, in both directions.
     [

@@ -10,6 +10,7 @@ import {
   wordSet,
   wordsOf,
 } from "./noteParties.ts";
+import { sentencesOf } from "./noteStatements.ts";
 import { placeKinds } from "./placeNames.ts";
 
 /**
@@ -89,20 +90,47 @@ function withFormsOf(oldText: string, newText: string): string {
 }
 
 const DENIAL =
-  /(?:(?<![\p{L}\p{N}])(?:not|never|no\s+longer|instead\s+of|rather\s+than)|(?<=\p{L}n)['’]t)\s+((?:(?!\b(?:but|because)\b)[^,.;:!?\n]|(?<=\d)[.,:](?=\d)){1,60})/giu;
+  /(?:(?<![\p{L}\p{N}])(?:not|never|no\s+longer|instead\s+of|rather\s+than)|(?<=\p{L}n)['’]t)\s+((?:(?!\b(?:but|because)\b)[^,.;:!?\n]|(?<=\d)[.,:](?=\d)|(?<=\b(?:St|Dr|Mr|Mrs|Ms))\.){1,60})/giu;
 
 const isMark = (word: string): boolean => word.startsWith("_");
 /** "Flying" and "flies" are cut to "fly" and "fli". */
 const stemOf = (word: string): string => word.replace(/i$/, "y");
 
-/** The words he says are wrong ("not Tuesday", "I don't live there"), and what else he says. */
-function readDenials(text: string): { denied: Set<string>; rest: string } {
-  const denied = new Set<string>();
+interface Denials {
+  /** The words of each denial: "Tuesday" of "not on Tuesday", "live" and "there". */
+  denied: readonly ReadonlySet<string>[];
+  /** What the text says besides. */
+  rest: string;
+}
+
+function readDenials(text: string): Denials {
+  const denied: Set<string>[] = [];
   const rest = text.replace(DENIAL, (_whole, what: string) => {
-    for (const word of contentWords(what)) if (!isMark(word)) denied.add(stemOf(word));
+    denied.push(new Set([...contentWords(what)].filter((word) => !isMark(word)).map(stemOf)));
     return " ";
   });
   return { denied, rest };
+}
+
+/** A sentence of his in which he denies something, with the words of each denial. */
+export interface DenyingSentence {
+  sentence: string;
+  denied: readonly ReadonlySet<string>[];
+}
+
+const LEAD_IN = /^\W*(?:(?:no|actually|sorry|oh|wait|hey|well|and|but|so)\b\W*)+/i;
+/** Whoever denies more in one message is not putting one note right; it may be a pasted text. */
+const DENIALS_READ = 20;
+
+/** Reads what a message of his denies, once for all the notes it is held against. */
+export function readDenyingSentences(said: string): DenyingSentence[] {
+  const found: DenyingSentence[] = [];
+  for (const sentence of sentencesOf(said)) {
+    const { denied } = readDenials(sentence);
+    if (denied.length > 0) found.push({ sentence: sentence.replace(LEAD_IN, ""), denied });
+    if (found.length === DENIALS_READ) break;
+  }
+  return found;
 }
 
 const NUMBER_WORDS = wordSet(
@@ -179,7 +207,7 @@ function areTwoOfAKind(
 function without(text: string, words: ReadonlySet<string>): string {
   return wordsOf(text)
     .filter((raw) => !DETERMINERS.has(fold(raw)))
-    .filter((raw) => ![...contentWords(raw)].some((word) => words.has(word)))
+    .filter((raw) => ![...contentWords(raw)].some((word) => words.has(stemOf(word))))
     .map(fold)
     .join(" ");
 }
@@ -230,7 +258,7 @@ export interface NoteStanding {
   denied: boolean;
   /** Both speak of one matter, so a correction can only mean that the older one was wrong. */
   sameMatter: boolean;
-  /** He said himself that what the older one says is wrong: "not Tuesday". */
+  /** They are alike but for what he says is wrong, so he need not say "actually" as well. */
   corrected: boolean;
 }
 
@@ -245,14 +273,14 @@ const UNRELATED: NoteStanding = {
 /**
  * Compares an older note with a new one. Words in common are not enough: "Captain's friend Jo
  * moved to Berlin" is about someone else than "Captain lives in Berlin", and a denial speaks
- * only against a note that says the same thing. `said` is his own message: when he says what
- * was wrong ("not Tuesday"), the note that says so is the one he means.
+ * only against a note that says the same thing. `said` is what his own message denies: when he
+ * says what was wrong ("not Tuesday"), the note that says so is the one he means.
  */
 export function standingOf(
   oldText: string,
   newText: string,
   addressTerms: readonly string[],
-  said = "",
+  said: readonly DenyingSentence[] = [],
 ): NoteStanding {
   const openings = compareOpenings(oldText, newText, addressTerms);
   if (openings === "someone else") {
@@ -262,16 +290,25 @@ export function standingOf(
   const share = sharedWordShare(oldText, inOldWords, addressTerms);
   const oldWords = contentWords(oldText, addressTerms);
   const newWords = contentWords(inOldWords, addressTerms);
-  const { denied: wrong } = readDenials(`${said}\n${inOldWords}`);
-  const holds = contentWords(readDenials(inOldWords).rest, addressTerms);
-  const changed = [...oldWords].filter((word) => !isMark(word) && !holds.has(word));
-  const saysWhatWasWrong = changed.some((word) => wrong.has(stemOf(word)));
-  // "Captain has a PS4" and "Captain has a PS5" have no word in common, but he said "not a PS4".
-  const related =
-    share >= RELATED_WORD_SHARE ||
-    (saysWhatWasWrong &&
-      without(oldText, new Set(changed)) ===
-        without(inOldWords, new Set([...newWords].filter((word) => !oldWords.has(word)))));
+  const inNote = readDenials(inOldWords);
+  const holds = contentWords(inNote.rest, addressTerms);
+  const changed = [...oldWords].filter((word) => !isMark(word) && !holds.has(word)).map(stemOf);
+  // "My wife doesn't like sushi" says nothing about a note that he likes it.
+  const isOfThisNote = ({ sentence }: DenyingSentence): boolean =>
+    compareOpenings(oldText, sentence, addressTerms) !== "someone else";
+  const isDenied = (words: ReadonlySet<string>): boolean => changed.some((word) => words.has(word));
+  const deniesIt = said.filter((one) => one.denied.some(isDenied) && isOfThisNote(one));
+  const denials = [...deniesIt.flatMap(({ denied }) => denied), ...inNote.denied];
+  const wrong = new Set(denials.flatMap((words) => [...words]));
+  const saysWhatWasWrong = changed.some((word) => wrong.has(word));
+  // "Captain has a PS4" and "Captain has a PS5" have no word in common, but he said "not a PS4"
+  // and nothing else in them differs, unless it is the hour as well.
+  const added = [...newWords].filter((word) => !oldWords.has(word)).map(stemOf);
+  const isPutRight =
+    saysWhatWasWrong &&
+    changed.every((word) => wrong.has(word) || isAmount(word)) &&
+    without(oldText, new Set(changed)) === without(inOldWords, new Set(added));
+  const related = share >= RELATED_WORD_SHARE || isPutRight;
   if (!related) return UNRELATED;
   const names = new Set(
     namesInside(`${oldText}\n${newText}`).flatMap((name) => [...contentWords(name)]),
@@ -292,16 +329,19 @@ export function standingOf(
   // "Quit drinking coffee" speaks against "drinks coffee every morning", with every word it has.
   const sameStatement = share >= SAME_STATEMENT_SHARE || (shared.length > 1 && !newSaysMore);
   // "Not St. Mary's" corrects no note that only tells the day, nor "not Monday" one with a place.
-  const isOtherDetail =
-    !saysWhatWasWrong &&
-    wrong.size > 0 &&
-    changed.length > 0 &&
-    (changed.every(isAmount)
-      ? ![...wrong].some(isAmount)
-      : !changed.some(isAmount) && [...wrong].every(isAmount));
+  const isOtherDetail = (): boolean => {
+    if (saysWhatWasWrong || changed.length === 0) return false;
+    const denied = [...said.filter(isOfThisNote).flatMap((one) => one.denied), ...inNote.denied];
+    const others = denied.flatMap((words) => [...words]);
+    if (others.length === 0) return false;
+    return changed.every(isAmount)
+      ? !others.some(isAmount)
+      : !changed.some(isAmount) && others.every(isAmount);
+  };
   const isSameThing =
     openings === "renamed"
-      ? wrong.size === 0
+      ? // "My dentist is Kim, not Jo" denies Jo, and so not that Kim is his boss.
+        said.length === 0 && inNote.denied.length === 0
       : shared.length > 0 ||
         sharesNamedThing(
           inBoth.filter((word) => names.has(word)),
@@ -311,12 +351,16 @@ export function standingOf(
           inOldWords,
           addressTerms,
         );
-  const corrected = saysWhatWasWrong && !elsewhere;
+  // "I'm not free in May" does not say that his birthday is not in May.
+  const inOld = new Set([...oldWords].map(stemOf));
+  const deniesOldNote = denials.some(
+    (words) => isDenied(words) && [...words].every((word) => inOld.has(word)),
+  );
   return {
     someoneElse: false,
     related,
     denied: sameStatement && denies && !elsewhere,
-    sameMatter: corrected || (isSameThing && !elsewhere && !isOtherDetail),
-    corrected,
+    sameMatter: !elsewhere && (saysWhatWasWrong || (isSameThing && !isOtherDetail())),
+    corrected: isPutRight && deniesOldNote && !elsewhere,
   };
 }

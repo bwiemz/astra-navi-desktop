@@ -221,7 +221,7 @@ export interface NoteReading {
 }
 
 /** Splits into sentences; a dot after "St" or "Dr" ends none. */
-function sentencesOf(text: string): string[] {
+export function sentencesOf(text: string): string[] {
   const sentences: string[][] = [];
   let endsInTitle = false;
   for (const piece of text.split(/(?<=[.!?;])\s+|\n+/u).map((one) => one.trim())) {
