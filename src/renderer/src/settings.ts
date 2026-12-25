@@ -162,7 +162,7 @@ wireNotices(show, () => {
   pages.selectTab("updates");
   return restoreBackup();
 });
-wireDownloads();
+wireDownloads(() => void reload());
 wireOnboarding(show, save);
 
 bridge.onWebcamStatus?.(onWebcam);

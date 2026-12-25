@@ -21,11 +21,14 @@ export interface BrainDownload {
   readonly line: string;
   /** A small brain is in use while this larger one comes. */
   readonly talksAlready: boolean;
+  /** The brains that arrived since the app was started. */
+  readonly arrived: readonly string[];
 }
 
 let single: ModelDownloadStatusView | null = null;
 let twoSteps: TwoStageOnboardingSnapshot | null = null;
 const listeners = new Set<(now: BrainDownload) => void>();
+let onArrival: () => void = () => undefined;
 
 export function gigabytes(bytes: number): string {
   const gb = bytes / 1e9;
@@ -65,18 +68,31 @@ function lineOf(
   }
 }
 
-const RUNNING: ReadonlySet<TwoStageOnboardingSnapshot["state"]> = new Set([
+const RUNNING: ReadonlySet<string> = new Set([
   "stage1-downloading",
   "stage1-ready-stage2-downloading",
   "queued-hotswap",
-  "paused",
-  "error",
+  "downloading",
+  "verifying",
 ]);
+const WAITING: ReadonlySet<string> = new Set(["paused", "error"]);
 
-const inTwoSteps = (): boolean => twoSteps !== null && RUNNING.has(twoSteps.state);
+/** The two-part download is the one to show, unless it waits while a single one is running. */
+const inTwoSteps = (): boolean =>
+  twoSteps !== null &&
+  (RUNNING.has(twoSteps.state) ||
+    (WAITING.has(twoSteps.state) && !RUNNING.has(single?.state ?? "idle")));
+
+function arrivedBrains(): string[] {
+  const parts = [twoSteps?.stage1, twoSteps?.stage2]
+    .filter((part) => part?.phase === "ready")
+    .map((part) => part?.artifact.id ?? "");
+  return single?.state === "ready" ? [...parts, single.tier] : parts;
+}
 
 /** The two-part download while there is one, else the engine's own. */
 export function downloadNow(): BrainDownload {
+  const arrived = arrivedBrains();
   if (twoSteps && inTwoSteps()) {
     const first = twoSteps.stage1?.phase !== "ready";
     const part = first ? twoSteps.stage1 : twoSteps.stage2;
@@ -97,6 +113,19 @@ export function downloadNow(): BrainDownload {
       percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0,
       line: lineOf(state, { received, total, eta: part?.etaSeconds ?? null, error: twoSteps.error }),
       talksAlready: !first,
+      arrived,
+    };
+  }
+  const better = twoSteps?.stage2;
+  if ((single?.state ?? "idle") === "idle" && better?.phase === "ready") {
+    return {
+      state: "ready",
+      tier: better.artifact.id,
+      label: better.artifact.label,
+      percent: 100,
+      line: lineOf("ready", { received: 0, total: 0, eta: null, error: null }),
+      talksAlready: false,
+      arrived,
     };
   }
   const state = single?.state ?? "idle";
@@ -119,6 +148,7 @@ export function downloadNow(): BrainDownload {
       error: single?.error ?? null,
     }),
     talksAlready: false,
+    arrived,
   };
 }
 
@@ -160,14 +190,24 @@ function draw(): void {
   for (const listener of listeners) listener(now);
 }
 
-export function showDownload(status: ModelDownloadStatusView): void {
-  single = status;
+/** Draws what is new. A brain that arrived may be the one she uses from now on. */
+function note(change: () => void): void {
+  const known = arrivedBrains().length;
+  change();
   draw();
+  if (arrivedBrains().length > known) onArrival();
+}
+
+export function showDownload(status: ModelDownloadStatusView): void {
+  note(() => {
+    single = status;
+  });
 }
 
 export function showTwoSteps(snapshot: TwoStageOnboardingSnapshot): void {
-  twoSteps = snapshot;
-  draw();
+  note(() => {
+    twoSteps = snapshot;
+  });
 }
 
 /** Tells the listener now, and each time the download gets on. */
@@ -183,7 +223,8 @@ function sayWhy(error: unknown): void {
   element("banner-dl-stats").textContent = why;
 }
 
-function pauseOrGoOn(): void {
+/** What the button beside the download does: pause it, go on, or try again. */
+export function pauseOrGoOn(): void {
   const { state } = downloadNow();
   const again = state === "paused" || state === "error";
   const steps = bridge.onboardingShipping;
@@ -198,7 +239,9 @@ function stopForGood(): void {
   bridge.onboardingShipping?.twoStageCancel().then(showTwoSteps).catch(sayWhy);
 }
 
-export function wireDownloads(): void {
+/** `arrived` reads the settings again: she may have changed over to the brain that came. */
+export function wireDownloads(arrived: () => void): void {
+  onArrival = arrived;
   element<HTMLButtonElement>("wiz-dl-toggle").addEventListener("click", pauseOrGoOn);
   element<HTMLButtonElement>("banner-dl-toggle").addEventListener("click", pauseOrGoOn);
   element<HTMLButtonElement>("wiz-dl-stop").addEventListener("click", stopForGood);
