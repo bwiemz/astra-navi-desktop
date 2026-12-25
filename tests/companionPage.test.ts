@@ -42,6 +42,11 @@ function thinking(reply: string): BrainEvent {
   return { type: "status", state: "thinking", spoken: false, initiated: false, reply };
 }
 
+/** Only this test's events answer what he says: the page's real daemon would look for a brain. */
+function answerNothing(companion: CompanionPage): void {
+  companion.electron.onHandlers.set("chat:send", [() => undefined]);
+}
+
 const said = (companion: CompanionPage): unknown[] =>
   companion.calls("chat:send").map((call) => call.args[0]);
 
@@ -52,7 +57,7 @@ function layout(companion: CompanionPage): unknown {
 describe("an answer that failed", { timeout: testLimit(30_000) }, () => {
   it("says it in one plain sentence, folds the exact text away and asks again on the button", async () => {
     const companion = await open();
-    // Said aloud, so that only this test's events answer it and not the page's real daemon too.
+    answerNothing(companion);
     companion.push("voice:event", { type: "heard", text: "How is my PC doing?" });
     await brain(companion, thinking("r1"));
     await brain(companion, {
@@ -179,8 +184,7 @@ describe("the button under a failed answer", { timeout: testLimit(30_000) }, () 
       await brain(companion, { type: "error", message: "x", failure: FAILURE_WORDS.other });
       await brain(companion, { type: "status", state: "idle" });
     };
-    // Only this test's events answer, not the page's real daemon.
-    companion.electron.onHandlers.set("chat:send", [() => undefined]);
+    answerNothing(companion);
     companion.push("voice:event", { type: "heard", text: "Order one pizza" });
     await fails("r1");
     const button = companion.byId<HTMLButtonElement>("failure-button");
@@ -204,6 +208,7 @@ describe("the button under a failed answer", { timeout: testLimit(30_000) }, () 
 describe("the message box", { timeout: testLimit(30_000) }, () => {
   it("opens with examples, which fold away and say themselves when pressed", async () => {
     const companion = await open();
+    answerNothing(companion);
     companion.push("ui:focus-input");
     await companion.settle();
     expect(companion.isShown("chips")).toBe(true);
