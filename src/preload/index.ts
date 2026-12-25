@@ -71,7 +71,7 @@ const bridge: AichanBridge = {
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
-  history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
+  history: (limit) => ipcRenderer.invoke("chat:history", limit) as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
   importModel: () => ipcRenderer.send("model:import"),
@@ -109,6 +109,7 @@ const bridge: AichanBridge = {
   setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
   clearContextTaint: () =>
     ipcRenderer.invoke("chat:clear-context-taint") as Promise<{ cleared: boolean }>,
+  newConversation: () => ipcRenderer.invoke("chat:new") as Promise<void>,
   onContextTaintChange: (listener) => {
     ipcRenderer.on("chat:context-taint", (_event, tainted: boolean) => listener(tainted));
   },

@@ -1049,7 +1049,7 @@ export interface AichanBridge {
    */
   setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
-  history(): Promise<PastExchange[]>;
+  history(limit?: number): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
   copyText(text: string): void;
   openSettings(): void;
@@ -1088,6 +1088,8 @@ export interface AichanBridge {
   setQuietForOneHour?(active: boolean): void;
   /** Excises tainted screen/outside turns and starts a clean topic (`T-1`). */
   clearContextTaint?(): Promise<{ cleared: boolean }>;
+  /** Starts a new conversation: she no longer has the old one in mind, but it is not erased. */
+  newConversation?(): Promise<void>;
   /** Receives live updates when the conversation context taint state changes (`T-1`). */
   onContextTaintChange?(listener: (tainted: boolean) => void): void;
   /** Receives live `ShadowIfcTracker` plain-English taint lineage updates (`v6.1`). */

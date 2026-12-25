@@ -1183,6 +1183,14 @@ function toldStopped(): void {
   sendToWindow("chat:dropped", typedTaken);
 }
 
+/** For the button under an answer that did not fit any more: what she knows of him stays. */
+async function startNewConversation(): Promise<void> {
+  daemon?.getReach()?.forgetExchanges();
+  const brain = daemon?.getBrain();
+  await (brain ? brain.newConversation() : attachedClient?.newConversation());
+  toldStopped();
+}
+
 const controlSeparation = new ControlSeparationController({
   stopTtsAudio: () => {
     voice.stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
@@ -1870,6 +1878,7 @@ async function main(): Promise<void> {
     setSilhouettePassThrough,
     setQuietForOneHour,
     clearContextTaint,
+    startNewConversation,
     setHandsOff,
     sendToWindow,
     isLocked: () => screenLocked || lockedEncryptionError !== null,
