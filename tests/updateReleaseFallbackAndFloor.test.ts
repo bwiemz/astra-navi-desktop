@@ -561,6 +561,42 @@ describe("rollbacks that stay refused", () => {
     });
   });
 
+  it("remembers a higher version when a patch for an older line was signed after it", async () => {
+    const { store } = await floorStore();
+    const beta1 = signedAt("1.1.0-beta.1", T0);
+    const beta2 = signedAt("1.1.0-beta.2", T0 + 3 * DAY);
+    const higher = signedAt("1.1.0", T0 + DAY);
+    const patch = signedAt("1.0.1", T0 + 2 * DAY);
+    const now = T0 + 4 * DAY;
+    for (const latest of [higher, patch]) {
+      const res = await look("1.0.0-beta.8", { latest, listStatus: 403 }, now, store);
+      expect(res.latestVersion).toBe(latest.appVersion);
+    }
+    const replay = await look("1.0.0-beta.8", { latest: 404, tags: { "v1.1.0-beta.1": renewedAt(beta1, now) } }, now, store);
+    expect(replay.errorCode).toBe("SEQUENCE_ROLLBACK");
+    expect(replay.reason).toContain("already seen v1.1.0,");
+    const later = await look("1.0.0-beta.8", { latest: 404, tags: { "v1.1.0-beta.2": beta2 } }, now, store);
+    expect(later.latestVersion).toBe("1.1.0-beta.2");
+  });
+
+  it("keeps only the releases that can still refuse something", () => {
+    const seenAfter = (...releases: [string, number][]): string[] => {
+      let floor: UpdateFloorState | null = null;
+      for (const [version, day] of releases) {
+        const at = T0 + day * DAY;
+        const release = { version, rootSequenceNumber: seqOf(at), sequenceNumber: seqOf(at), issuedAt: iso(at) };
+        floor = { ...advanceUpdateFloor(floor, release, { installedVersion: "1.0.0-beta.8" }), updatedAt: iso(at) };
+      }
+      return (floor?.seenReleases ?? []).map((seen) => seen.version).sort();
+    };
+    expect(seenAfter(["1.0.0-beta.9", 1], ["1.0.0-beta.10", 2], ["1.0.0", 3], ["1.0.1", 4])).toEqual([
+      "1.0.0-beta.10",
+      "1.0.1",
+    ]);
+    expect(seenAfter(["1.1.0", 1], ["1.0.1", 2], ["1.0.1", 2])).toEqual(["1.0.1", "1.1.0"]);
+    expect(seenAfter(["1.1.0", 1], ["1.0.1", 2], ["1.1.1", 3])).toEqual(["1.1.1"]);
+  });
+
   it("remembers a beta that was offered in place of a broken newer one", async () => {
     const { store } = await floorStore();
     const beta9 = signedAt("1.0.0-beta.9", T0);
@@ -658,7 +694,7 @@ describe("rollbacks that stay refused", () => {
     const forged = signedAt("1.0.9", T0 + 7 * DAY, stranger.priv);
     const res = await look("1.0.0-beta.8", { latest: forged, tags: { "v1.1.0-beta.1": beta } }, T0 + 8 * DAY, store);
     expect(res.latestVersion).toBe("1.1.0-beta.1");
-    expect((await store.load())?.stableRelease).toBeUndefined();
+    expect((await store.load())?.seenReleases?.map((seen) => seen.version)).toEqual(["1.1.0-beta.1"]);
     expect((await look("1.0.0-beta.8", { latest: newer }, T0 + 9 * DAY, store)).latestVersion).toBe("1.0.2");
   });
 

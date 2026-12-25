@@ -8,13 +8,13 @@ import { compareRuntimeSemver, parseRuntimeSemver } from "./runtimeSemver.ts";
  * - **Version:** a release older than the app that runs is refused. `minInstalledVersion` names
  *   that app and nothing else; looking at a newer release never raises it.
  * - **Order of releases:** `rootSequenceNumber` is signed by the offline release key, so a lower
- *   number than one already seen is a rollback. The floor keeps three releases to compare with:
- *   - the newest **stable** release, for stable ones. A beta that was seen or withdrawn says
- *     nothing about the stable line.
- *   - the newest release that was **known to be the newest one published**, for pre-releases.
- *   - the newest stable release and the newest **pre-release**, for pre-releases of a lower or
- *     equal version. One of a higher version stays welcome: a patch for the stable line can be
- *     signed after a beta that is still the newest release.
+ *   number than one already seen is a rollback.
+ *   - A **stable** release is compared with every stable one seen. A beta that was seen or
+ *     withdrawn says nothing about the stable line.
+ *   - A **pre-release** is compared with every release seen that has the same or a higher version,
+ *     and with the newest one published. A release that was seen without knowing that it is the
+ *     newest does not hold back a higher version: a patch for the stable line can be signed after
+ *     a beta that is still the newest release.
  * - **Freshness:** the online timestamp key renews releases every week, so an old release can
  *   carry higher freshness numbers than a newer one that was signed before that renewal. They
  *   are compared only between copies of the same root-signed manifest.
@@ -46,10 +46,12 @@ export interface UpdateFloorState {
    * that kept it in `minInstalledVersion`; their root number is a lower bound.
    */
   releaseVersion?: string | undefined;
-  /** Newest stable release seen, offered or not. */
-  stableRelease?: SeenRelease | undefined;
-  /** Newest pre-release seen, offered or not. */
-  prerelease?: SeenRelease | undefined;
+  /**
+   * Releases seen, offered or not. One is dropped when another of its kind (stable or pre-release)
+   * has a higher version and was signed later, since it no longer refuses anything of its own.
+   * Absent in floors of earlier builds.
+   */
+  seenReleases?: SeenRelease[] | undefined;
   minInstalledVersion: string;
   lastManifestIssuedAt: string;
   updatedAt: string;
@@ -73,8 +75,7 @@ export const UpdateFloorStateSchema = z.object({
   rootSequenceNumber: z.number().int().min(1).optional(),
   rootIsLowerBound: z.boolean().optional(),
   releaseVersion: SemverSchema.optional(),
-  stableRelease: SeenReleaseSchema.optional(),
-  prerelease: SeenReleaseSchema.optional(),
+  seenReleases: z.array(SeenReleaseSchema).optional(),
   minInstalledVersion: SemverSchema,
   lastManifestIssuedAt: z.string().min(1).max(64),
   updatedAt: z.string().min(1).max(64),
@@ -105,22 +106,23 @@ function newestPublishedSeen(floor: UpdateFloorState): SeenRelease | null {
   };
 }
 
-function newestOfKindSeen(floor: UpdateFloorState, prerelease: boolean): SeenRelease | null {
-  const kept = prerelease ? floor.prerelease : floor.stableRelease;
-  if (kept) return kept;
+function releasesSeen(floor: UpdateFloorState): SeenRelease[] {
+  if (floor.seenReleases) return floor.seenReleases;
   const newest = newestPublishedSeen(floor);
-  return newest && isPrereleaseSemver(newest.version) === prerelease ? newest : null;
+  return newest ? [newest] : [];
 }
 
 /** The releases seen that `version` must not be older than. */
 function releasesToCompare(floor: UpdateFloorState, version: string): SeenRelease[] {
-  const stable = newestOfKindSeen(floor, false);
-  if (!isPrereleaseSemver(version)) return stable ? [stable] : [];
+  const seen = releasesSeen(floor);
+  if (!isPrereleaseSemver(version)) return seen.filter((s) => !isPrereleaseSemver(s.version));
   const newest = newestPublishedSeen(floor);
-  const notBelow = [stable, newestOfKindSeen(floor, true)].filter(
-    (seen) => seen !== null && compareRuntimeSemver(seen.version, version) >= 0,
-  );
-  return [newest, ...notBelow].filter((seen) => seen !== null);
+  const notBelow = seen.filter((s) => compareRuntimeSemver(s.version, version) >= 0);
+  return newest ? [newest, ...notBelow] : notBelow;
+}
+
+function hasExactRoot(seen: SeenRelease): boolean {
+  return seen.rootSequenceNumber !== undefined && !seen.rootIsLowerBound;
 }
 
 /** A release below the running version can no longer be offered, so it bounds nothing. */
@@ -152,7 +154,7 @@ function findRollbackAgainst(seen: SeenRelease, candidate: UpdateCandidate): Upd
   }
 
   let { freshness } = candidate;
-  if (seen.rootIsLowerBound || seen.rootSequenceNumber === undefined) {
+  if (!hasExactRoot(seen)) {
     const order = compareRuntimeSemver(candidate.version, seen.version);
     if (order > 0 && candidate.rootSequenceNumber > seenRoot) return null;
     // Anyone can serve an older release with this week's freshness numbers, so a lower version has
@@ -215,10 +217,9 @@ function newerOf(
   if (!seen || isBehindRunning(seen, runningVersion)) return next;
   const nextRoot = next.rootSequenceNumber ?? 0;
   const seenRoot = seen.rootSequenceNumber ?? 0;
-  const rootIsExact = seen.rootSequenceNumber !== undefined && !seen.rootIsLowerBound;
   // The root number of `seen` is no higher than its freshness number.
   const mayBeOlder =
-    !rootIsExact &&
+    !hasExactRoot(seen) &&
     compareRuntimeSemver(next.version, seen.version) < 0 &&
     nextRoot <= seen.sequenceNumber;
   if (nextRoot < seenRoot || mayBeOlder) return seen;
@@ -230,13 +231,30 @@ function newerOf(
   };
 }
 
+/** `next` has a higher version than `seen`, is of the same kind and was signed later. */
+function supersedes(next: SeenRelease, seen: SeenRelease): boolean {
+  const seenRoot = (hasExactRoot(seen) ? seen.rootSequenceNumber : undefined) ?? seen.sequenceNumber;
+  return (
+    isPrereleaseSemver(next.version) === isPrereleaseSemver(seen.version) &&
+    compareRuntimeSemver(next.version, seen.version) > 0 &&
+    (next.rootSequenceNumber ?? 0) >= seenRoot
+  );
+}
+
+function withRelease(seen: SeenRelease[], release: SeenRelease): SeenRelease[] {
+  const isSame = (s: SeenRelease): boolean => compareRuntimeSemver(s.version, release.version) === 0;
+  const updated = newerOf(seen.find(isSame) ?? null, release, undefined);
+  const all = [updated, ...seen.filter((s) => !isSame(s))];
+  return all.filter((s) => !all.some((other) => supersedes(other, s)));
+}
+
 /**
  * The floor after a verified `release`. What was seen only moves forward; `installedVersion` is
  * taken as given, since a person may put an older app back by hand.
  *
- * `notNewest` marks a release that is not known to be the newest one published. It is kept as the
- * newest of its own kind only, so that a pre-release of a higher version is still accepted, even
- * one signed earlier.
+ * `notNewest` marks a release that is not known to be the newest one published. It is only added
+ * to the releases seen, so that a pre-release of a higher version is still accepted, even one
+ * signed earlier.
  */
 export function advanceUpdateFloor(
   floor: UpdateFloorState | null,
@@ -248,14 +266,6 @@ export function advanceUpdateFloor(
   const newest = options.notNewest
     ? (newestSeen ?? NOTHING_SEEN)
     : newerOf(newestSeen, release, installedVersion);
-  const newestOfKind = (prerelease: boolean): SeenRelease | null => {
-    const seen = floor && newestOfKindSeen(floor, prerelease);
-    return isPrereleaseSemver(release.version) === prerelease
-      ? newerOf(seen, release, installedVersion)
-      : seen;
-  };
-  const stableRelease = newestOfKind(false);
-  const prerelease = newestOfKind(true);
   return {
     version: 1,
     sequenceNumber: newest.sequenceNumber,
@@ -264,8 +274,7 @@ export function advanceUpdateFloor(
       : {}),
     ...(newest.rootIsLowerBound ? { rootIsLowerBound: true } : {}),
     releaseVersion: newest.version,
-    ...(stableRelease ? { stableRelease } : {}),
-    ...(prerelease ? { prerelease } : {}),
+    seenReleases: withRelease(floor ? releasesSeen(floor) : [], release),
     minInstalledVersion: installedVersion ?? floor?.minInstalledVersion ?? NO_INSTALLED_VERSION,
     lastManifestIssuedAt: newest.issuedAt,
   };
