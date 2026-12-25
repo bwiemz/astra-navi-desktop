@@ -165,7 +165,8 @@ export interface DuplexTurnExecutionInput {
   /**
    * Set when the stream is one text the caller has already cleaned for speech and cut to a
    * sentence: what it knows about its place in her speech. Without it the stream is a reply as
-   * the model writes it, and it is cleaned and cut here.
+   * the model writes it, and it is cleaned and cut here. What may be said was decided by the
+   * caller too, over the whole reply: a sentence by itself can look like the half of something.
    */
   readonly context?: SpeechContext;
   readonly fetchImpl?: typeof fetch;
@@ -1117,7 +1118,10 @@ export class ThinkerTalkerDuplexCoordinator {
     const useHttpSpeech =
       activeBackend === "llama-server-audio-speech" ||
       activeBackend === "llama-server-audio-speech-hibiki-mimi";
-    let currentProsody: ReadOnlyProsodyHint = DEFAULT_READ_ONLY_PROSODY;
+    let currentProsody: ReadOnlyProsodyHint = (input.context?.hints ?? []).reduce(
+      (before, hint) => prosodyAfterHint(before, hint) ?? before,
+      DEFAULT_READ_ONLY_PROSODY,
+    );
     let firstAudibleAtMs: number | null = null;
     let totalSamples = 0;
     let totalBytes = 0;
@@ -1234,6 +1238,8 @@ export class ThinkerTalkerDuplexCoordinator {
     };
 
     const reply = new SettledReply();
+    const settled = (written: string): readonly SettledStretch[] =>
+      input.context ? [{ raw: written, text: written, dropped: false }] : reply.push(written);
     const splitter = new SentenceSplitter();
     /** What there is to say of a text the caller has cleaned and cut itself. */
     let callersText = "";
@@ -1283,7 +1289,7 @@ export class ThinkerTalkerDuplexCoordinator {
       for await (const written of asItComes(input.tokenStream)) {
         if (isOver()) break;
         if (written === null) await sayBeginning();
-        else await take(reply.push(written));
+        else await take(settled(written));
         if (turnEosCutOff) break;
       }
       if (!isOver()) {

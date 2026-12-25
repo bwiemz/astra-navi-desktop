@@ -4,7 +4,12 @@
  */
 import { describe, expect, it } from "vitest";
 import { sanitizePolicyClearedTalkerText } from "../src/core/voice/duplexPolicyFilters.ts";
-import { SettledReply, settledText, type SettledStretch } from "../src/core/voice/settledReply.ts";
+import {
+  SettledReply,
+  settledText,
+  takeHints,
+  type SettledStretch,
+} from "../src/core/voice/settledReply.ts";
 
 /** What is said, what is shown to the tool barrier, and what the tags asked for. */
 function read(parts: readonly string[], keepsOwnTags = false): string {
@@ -59,6 +64,10 @@ const PRIVATE: Record<string, string> = {
   "the name of a server's tool": "Okay. mcp:secret.tool-secret Finished now.",
   "the app's marks":
     "Okay. [your notes] [HOUSEHOLD:secret] [EXTERNAL:untrusted secret.com] Finished now.",
+  "marks that stand alone on a line":
+    "Okay.\n[HOUSEHOLD:secret]\n[note: secret words]\n[OWNER:secret]\nFinished now.",
+  "the mark of a tool's answer":
+    "Okay.\n[TOOL:verified sha256:5ec2e7 @12:30:11]\n[[happy]]\nFinished now.",
   "a mark with a tool call in it":
     'Okay. [OWNER: {"tool":"] secret. x"} <think>] secret</think> secret] Finished now.',
   "a turn that is not hers": "Okay. Finished now.\n\nCaptain: [ship's clock] secret. More secret.",
@@ -70,6 +79,9 @@ const PRIVATE: Record<string, string> = {
 describe("the private parts of a reply", () => {
   for (const [what, text] of Object.entries(PRIVATE)) {
     const short = text.length < 400;
+    /** What a reader that knows code blocks itself has to say, which is the same but for those. */
+    const saidByReader = (parts: readonly string[]): string =>
+      (JSON.parse(read(parts, true)) as [string])[0].replace(/\s+/g, " ").trim();
 
     it(`${what}: never said, however the stream is cut`, () => {
       expect(said(text)).toBe("Okay. Finished now.");
@@ -77,6 +89,8 @@ describe("the private parts of a reply", () => {
       expect(read([...text])).toBe(whole);
       for (let at = 1; at < text.length; at += short ? 1 : 97) {
         expect(read([text.slice(0, at), text.slice(at)])).toBe(whole);
+        if (!what.startsWith("code"))
+          expect(saidByReader([text.slice(0, at), text.slice(at)])).toBe("Okay. Finished now.");
         if (short)
           expect(read([text.slice(0, at), text.slice(at, at + 3), text.slice(at + 3)])).toBe(whole);
       }
@@ -84,9 +98,10 @@ describe("the private parts of a reply", () => {
 
     it(`${what}: never said when the reply breaks off inside it`, () => {
       for (let at = 1; at < text.length; at += short ? 1 : 97) {
-        expect(said(text.slice(0, at))).not.toMatch(
-          /secret|tool|name|arguments|function|SYS|[{<]/i,
-        );
+        const nothingPrivate = /secret|tool|name|arguments|function|SYS|[{<]/i;
+        expect(said(text.slice(0, at))).not.toMatch(nothingPrivate);
+        if (!what.startsWith("code"))
+          expect(saidByReader([text.slice(0, at)])).not.toMatch(nothingPrivate);
       }
     });
 
@@ -145,6 +160,19 @@ describe("everything else in a reply", () => {
     expect(reply.holdsText).toBe(false);
   });
 
+  it("is handed out at once at the end of a line, and held where a turn not hers may begin", () => {
+    for (const keepsOwnTags of [false, true]) {
+      const reply = new SettledReply({ keepsOwnTags });
+      expect(settledText(reply.push("Okay.\n\n"))).toBe("Okay.\n\n");
+      expect(reply.holdsText).toBe(false);
+      expect(settledText(reply.push("  Cap"))).toBe("  ");
+      expect(settledText(reply.push("s on.\nCaptain: "))).toBe("Caps on.\n");
+      expect(settledText(reply.push("yes?"))).toBe("Captain: yes?");
+      expect(settledText(reply.push("\nUser: [ev"))).toBe("\n");
+      expect(settledText([...reply.push("ent] It rings"), ...reply.end()]).trim()).toBe("");
+    }
+  });
+
   it("takes no longer for a letter when there are many brackets", () => {
     const began = process.cpuUsage();
     for (const unit of ["[", '{"a":']) {
@@ -180,13 +208,42 @@ describe("the tags for her delivery", () => {
     expect(result.strippedControlArtifacts).toBe(3);
   });
 
-  it("stay for a reader that knows them, and so does code", () => {
+  it("stay for a reader that knows them, and so does code, but no other tag does", () => {
     const text = `${TAGGED} \`\`\`\n[SYSTEM x] {"tool":1}\n\`\`\` Done.`;
     for (const parts of [[text], [...text]]) {
-      expect(JSON.parse(read(parts, true))).toEqual([text, text, [], false]);
+      expect(JSON.parse(read(parts, true))).toEqual([
+        text.replace("[[happy]]", " ").replace("[tempo: 1.1]", "[tempo:1.1]"),
+        text,
+        [{ key: "mood", value: "happy" }],
+        false,
+      ]);
     }
-    expect(
-      settledText(new SettledReply({ keepsOwnTags: true }).push("A [SYSTEM b. c] d [[happy]] e")),
-    ).toBe("A   d [[happy]] e");
+    for (const half of ["[sig", "[pause 3", "[[hap", "[mood:wa", "[OWNER:to", "[your no"]) {
+      expect(JSON.parse(read([`Well. ${half}`], true))).toEqual([
+        "Well.  ",
+        `Well. ${half}`,
+        [],
+        false,
+      ]);
+    }
+  });
+
+  it("are read by the one that says the sentence they stand in", () => {
+    expect(takeHints("[mood:warm] Well.[energy:0.5] Yes [sigh].")).toEqual({
+      text: "  Well.  Yes [sigh].",
+      hints: [
+        { key: "mood", value: "warm" },
+        { key: "energy", value: "0.5" },
+      ],
+    });
+  });
+
+  it("are not those of a reply in two languages", () => {
+    const text =
+      "[VOICE]おはよう。[/VOICE][SUB]Morning.[/SUB]\n[VOICE]はい。[/VOICE][SUB]Yes.[/SUB]";
+    const reply = new SettledReply({ keepsOwnTags: true, inTwoLanguages: true });
+    expect(settledText([...reply.push(text), ...reply.end()])).toBe(text);
+    expect(settledText([...reply.push("Hi.\n[event] x"), ...reply.end()]).trim()).toBe("Hi.");
+    expect(said(text)).toBe("おはよう。[/VOICE][SUB]Morning.[/SUB]");
   });
 });

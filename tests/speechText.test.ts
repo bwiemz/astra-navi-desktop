@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sayable } from "../src/core/voice/settledReply.ts";
 import {
   cleanForSpeech,
   countSpokenProseSentences,
@@ -264,6 +265,11 @@ const EXACT_SAMPLES = [
   "• one",
   "Done. 2. Next",
   "[[happy]] and [sigh]",
+  "[error: disk full] while writing",
+  '{"tool": "shell", "arguments": {"cmd": "ls"}}',
+  "[SYSTEM] halted, see <think> and mcp:files.read",
+  "[1. one, [- two",
+  "[event] at line 3",
   "passed 🎉",
   "Expected one of the following: 1. foo 2. bar",
   "完了。1. 次へ",
@@ -291,6 +297,14 @@ describe("readExactly is final", () => {
   it.each(EXACT_SAMPLES)("speech cleans nothing more out of the read-out of %s", (sample) => {
     const said = readExactly(sample).replace(/\s+/g, " ").trim();
     expect(cleanForSpeech(readExactly(sample)).replace(/\s+/g, " ").trim()).toBe(said);
+  });
+
+  it.each(EXACT_SAMPLES)("nothing in the read-out of %s is taken for a private part", (sample) => {
+    expect(sayable(readExactly(sample))).toBe(readExactly(sample));
+    // Every word of it is there, whatever it looked like.
+    for (const word of ["disk", "shell", "halted", "files", "two", "event"]) {
+      if (sample.includes(word)) expect(readExactly(sample)).toContain(word);
+    }
   });
 
   it.each(EXACT_SAMPLES)("a Speaker says every part of the read-out of %s, in order", (sample) => {

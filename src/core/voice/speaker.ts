@@ -11,9 +11,14 @@ import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
-import { HEARD_WHOLE, type ProsodyHints, type VoiceBackend } from "./backend.ts";
+import {
+  HEARD_WHOLE,
+  type ProsodyHints,
+  type SpeechContext,
+  type VoiceBackend,
+} from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
-import { SettledReply, settledText } from "./settledReply.ts";
+import { sayable, SettledReply, settledText } from "./settledReply.ts";
 import {
   cleanForSpeech,
   DualLanguageSegmenter,
@@ -226,7 +231,7 @@ function mergeProsodyCues(
 export class Speaker {
   private readonly options: SpeakerOptions;
   /** The splitter below knows code blocks, and the tags for her delivery are read further on. */
-  private readonly reply = new SettledReply({ keepsOwnTags: true });
+  private readonly reply: SettledReply;
   private splitter: SentenceSplitter;
   /** The last sentence queued was cut early, and its rest has not come yet. */
   private sentenceOpen = false;
@@ -284,6 +289,10 @@ export class Speaker {
 
   constructor(options: SpeakerOptions) {
     this.options = options;
+    this.reply = new SettledReply({
+      keepsOwnTags: true,
+      inTwoLanguages: options.dualLanguage?.enabled === true,
+    });
     this.splitter = this.createSplitter();
     this.dualSegmenter = options.dualLanguage?.enabled
       ? new DualLanguageSegmenter(options.dualLanguage)
@@ -405,9 +414,9 @@ export class Speaker {
   /** Whether the reply was only a block, so nothing of it is read aloud and a fixed line is due. */
   writtenLineDue(): boolean {
     if (this.currentReply === null) return false;
-    const { outside, blocks } = splitCodeBlocks(this.replyText);
-    // Judged as the splitter speaks it: a lone "[sigh]" or mood tag outside the block says nothing.
-    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(outside));
+    const { blocks } = splitCodeBlocks(this.replyText);
+    // Judged as it is spoken: a lone "[sigh]", a mood tag or a tool call beside it says nothing.
+    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(sayable(this.replyText)));
   }
 
   /**
@@ -888,10 +897,12 @@ export class Speaker {
             this.options.dualLanguage?.translateToSpoken &&
             item.subtitleLanguage
           ) {
-            const translated = await this.options.dualLanguage.translateToSpoken(
-              spokenText,
-              item.subtitleLanguage,
-              item.spokenLanguage,
+            const translated = sayable(
+              await this.options.dualLanguage.translateToSpoken(
+                spokenText,
+                item.subtitleLanguage,
+                item.spokenLanguage,
+              ),
             );
             if (generation !== this.generation) continue;
             if (translated.trim()) spokenText = translated.trim();
@@ -968,6 +979,10 @@ export class Speaker {
             }
           };
 
+          const context: SpeechContext = {
+            continues: item.continues === true,
+            ...(prosodyPlan.hints.length > 0 ? { hints: prosodyPlan.hints } : {}),
+          };
           const began = Date.now();
           if (
             voiceText === spokenText &&
@@ -979,10 +994,7 @@ export class Speaker {
               spokenText,
               item.spokenLanguage,
               prosody,
-              {
-                continues: item.continues === true,
-                soundAheadMs: () => this.soundAheadMs(),
-              },
+              { ...context, soundAheadMs: () => this.soundAheadMs() },
             )) {
               if (generation !== this.generation) break;
               if (chunk.samples.length === 0) continue;
@@ -1030,7 +1042,7 @@ export class Speaker {
                   voiceText,
                   item.spokenLanguage,
                   prosody,
-                  { ...HEARD_WHOLE, continues: item.continues === true },
+                  { ...context, ...HEARD_WHOLE },
                 )) {
                   if (generation !== this.generation) break;
                   if (chunk.samples.length === 0) continue;

@@ -34,9 +34,10 @@ export interface SettledStretch {
 
 const CONTROL_WORDS = ["system", "tool_call", "tool", "gbnf", "exec", "mcp10_bypass"] as const;
 const CONTROL_BLOCK_RE = /^\[\s*\/?(?:system|tool_call|tool|gbnf|exec|mcp10_bypass)(?![a-z])/i;
+/** The app's note of where something came from, which ends where its own bracket closes. */
+const PROVENANCE_BLOCK_RE = /^\[\s*(?:owner|household|quoted|external|astra)\s*:/i;
 /** "[Tools: ...]", which only counts when it is closed soon. */
 const CONTROL_LIKE_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}\]/i;
-const CONTROL_LIKE_START_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass)/i;
 /** The beginning of a tag that is not said, and what may stand in one and is read by itself. */
 const TAG_START_RE =
   /^\[(?:system|tool|gbnf|exec|mcp10_bypass|\s*[a-z0-9_-]{2,24}\s*:|pause\s|\[\s*[a-z]{0,14}\s*$)/i;
@@ -44,17 +45,21 @@ const OTHER_BLOCK_RE =
   /<(?:think|thinking|tool_calls?|function_calls?)[\s:=/>]|<\|turn_eos\|>|```|\{/i;
 const MOOD_RE = /^\[\[\s*([a-z]{3,14})\s*\]\]/i;
 const HINT_RE = /^\[\s*(mood|tempo|energy)\s*:\s*([a-z0-9._-]{1,20})\s*\]/i;
+/** As it is written for a reader that keeps it: with nothing in it that would cut a sentence. */
+const HINT_TAG_RE = /\[(mood|tempo|energy):([a-z0-9.-]{1,20})\]/gi;
 const DIRECTIVE_RE = /^\[\s*[a-z0-9_-]{2,24}\s*:[^\]]{1,80}\]/i;
+const HALF_DIRECTIVE_RE = /^\[\s*[a-z0-9_-]{2,24}\s*:[^\]]{0,80}$/i;
 const DELIVERY_RE = /^\[(?:pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/i;
+const VOICE_MARK = "[voice]";
 /** The marks the app puts before what it tells the model. */
-const APP_MARKS = [
+const APP_MARKS: readonly string[] = [
   "[ship's clock]",
   "[on screen]",
   "[your notes]",
   "[event]",
-  "[voice]",
+  VOICE_MARK,
   "[from another device]",
-] as const;
+];
 /** A model that goes on by itself writes the next turn as the app would: label, mark, words. */
 const SPEAKER_LABELS = ["captain", "user", "owner"] as const;
 const SPEAKER_LABEL_RE = /^(?:captain|user|owner)\s*:?\s*/;
@@ -238,6 +243,22 @@ export function settledText(stretches: readonly SettledStretch[]): string {
   return stretches.map((stretch) => stretch.text).join("");
 }
 
+/** What may be said of a reply that is complete. */
+export function sayable(text: string): string {
+  const reply = new SettledReply();
+  return settledText([...reply.push(text), ...reply.end()]);
+}
+
+/** Takes the tags about mood, tempo and energy out of a text whose reader has kept them. */
+export function takeHints(text: string): { text: string; hints: SpeechHint[] } {
+  const hints: SpeechHint[] = [];
+  const rest = text.replace(HINT_TAG_RE, (_tag, key: string, value: string) => {
+    hints.push({ key: key.toLowerCase() as SpeechHint["key"], value });
+    return " ";
+  });
+  return { text: rest, hints };
+}
+
 /** What she is in the middle of and does not say. */
 type Block =
   | { readonly kind: "element"; readonly name: string }
@@ -258,6 +279,7 @@ type Decision =
   | "wait"
   | Opening
   | { readonly take: number; readonly as: "text" }
+  | { readonly take: number; readonly as: "tag"; readonly tag: string }
   | { readonly take: number; readonly as: "nothing"; readonly hint?: SpeechHint }
   | { readonly take: number; readonly as: "over" };
 
@@ -269,14 +291,17 @@ const isReasoning = (block: Block): boolean =>
 
 export interface SettledReplyOptions {
   /**
-   * For a reader that knows code blocks and the tags about delivery and mood by itself: those
-   * stay in the text.
+   * For a reader that knows code blocks and the tags for her delivery (`[sigh]`, `[pause 300ms]`,
+   * `[mood:warm]`) by itself: those stay in the text, whole. Nothing else does.
    */
   readonly keepsOwnTags?: boolean;
+  /** For a reader of a reply in two languages: its `[VOICE]` is not the app's mark. */
+  readonly inTwoLanguages?: boolean;
 }
 
 export class SettledReply {
   private readonly keepsOwnTags: boolean;
+  private readonly appMarks: readonly string[];
   /** Written and not yet decided. */
   private held = "";
   /** How much of the reply came before `held`. */
@@ -287,11 +312,16 @@ export class SettledReply {
   private json: { readonly reader: JsonReader; read: number } | null = null;
   /** Brackets, by their place in the reply, that are known to begin no tool call. */
   private readonly plainBrackets = new Set<number>();
+  /** What comes next is the first word of a line: the model may go on with a turn not hers. */
+  private lineBegins = false;
   private last = "";
   private isOver = false;
 
   constructor(options: SettledReplyOptions = {}) {
     this.keepsOwnTags = options.keepsOwnTags === true;
+    this.appMarks = options.inTwoLanguages
+      ? APP_MARKS.filter((mark) => mark !== VOICE_MARK)
+      : APP_MARKS;
   }
 
   /** Adds what was written next and returns what is settled now, in order. */
@@ -314,6 +344,7 @@ export class SettledReply {
     this.inside.length = 0;
     this.json = null;
     this.plainBrackets.clear();
+    this.lineBegins = false;
     this.last = "";
     this.isOver = false;
   }
@@ -351,14 +382,25 @@ export class SettledReply {
         }
         continue;
       }
-      MAY_BEGIN.lastIndex = at;
-      const begin = MAY_BEGIN.exec(this.held);
-      if (!begin) {
-        at = this.held.length;
-        break;
+      let decision: Decision | null = null;
+      if (this.lineBegins) {
+        while (/\s/.test(this.held[at] ?? "")) at += 1;
+        if (at === this.held.length) break;
+        decision = this.decideLine(this.held.slice(at), ended);
+        this.lineBegins = decision === "wait";
       }
-      at = begin.index;
-      const decision = this.decide(this.held.slice(at), at, ended);
+      if (decision === null) {
+        MAY_BEGIN.lastIndex = at;
+        const begin = MAY_BEGIN.exec(this.held);
+        at = begin?.index ?? this.held.length;
+        if (!begin) break;
+        if (begin[0] === "\n") {
+          at += 1;
+          this.lineBegins = true;
+          continue;
+        }
+        decision = this.decide(this.held.slice(at), at, ended);
+      }
       if (decision === "wait") break;
       if (decision.as === "text") {
         at += decision.take;
@@ -369,6 +411,8 @@ export class SettledReply {
       handOut(at, this.held.slice(0, at));
       if (decision.as === "over") {
         this.takeTurnOver(handOut);
+      } else if (decision.as === "tag") {
+        handOut(take, decision.tag);
       } else if (decision.as === "nothing") {
         handOut(take, " ", { dropped: true, ...(decision.hint ? { hint: decision.hint } : {}) });
       } else {
@@ -458,7 +502,7 @@ export class SettledReply {
     } else if (block.kind === "rest") return "text";
     const decision = this.decide(this.held.slice(at), at, ended);
     if (decision === "wait") return "wait";
-    if (decision.as === "text") return "text";
+    if (decision.as === "text" || decision.as === "tag") return "text";
     // The end of the reply has been looked for before.
     return { take: decision.take, as: decision.as === "over" ? "nothing" : decision.as };
   }
@@ -475,8 +519,6 @@ export class SettledReply {
       case "`":
         if (text.startsWith(FENCE)) return { take: FENCE.length, as: { kind: "fence" } };
         return !ended && FENCE.startsWith(text) ? "wait" : ONE_CHARACTER;
-      case "\n":
-        return this.keepsOwnTags ? ONE_CHARACTER : this.decideNewLine(text, ended);
       default:
         return this.decideServerTool(text, at, ended);
     }
@@ -560,13 +602,13 @@ export class SettledReply {
       CONTROL_WORDS.map((word) => `[${word}`),
       start,
     );
+    if (PROVENANCE_BLOCK_RE.test(text)) return A_BRACKET();
     if (CONTROL_BLOCK_RE.test(text) && (ended || !mayBeControl)) return A_BRACKET();
     const end = text.indexOf("]");
     const other = OTHER_BLOCK_RE.exec(text);
     if (other && (end === -1 || other.index < end)) {
       const before = text.slice(0, other.index);
-      const isTag = this.keepsOwnTags ? CONTROL_LIKE_START_RE : TAG_START_RE;
-      return isTag.test(before) ? A_BRACKET() : ONE_CHARACTER;
+      return TAG_START_RE.test(before) ? A_BRACKET() : ONE_CHARACTER;
     }
     const closed = end !== -1 && (end + 1 < text.length || !text.startsWith("[["));
     if (!closed && !ended && text.length < LONGEST_TAG) return "wait";
@@ -575,41 +617,49 @@ export class SettledReply {
         found ? { take: found[0].length, as: "nothing", ...(hint ? { hint } : {}) } : null;
       const controlLike = nothing(CONTROL_LIKE_RE.exec(text));
       if (controlLike) return controlLike;
-      if (this.keepsOwnTags) return ONE_CHARACTER;
+      const delivery = DELIVERY_RE.exec(text);
+      if (delivery) return { take: delivery[0].length, as: this.keepsOwnTags ? "text" : "nothing" };
       const mood = MOOD_RE.exec(text);
       if (mood) return nothing(mood, { key: "mood", value: mood[1] ?? "" }) ?? ONE_CHARACTER;
       const hint = HINT_RE.exec(text);
       if (hint) {
         const key = (hint[1] ?? "").toLowerCase() as SpeechHint["key"];
-        return nothing(hint, { key, value: hint[2] ?? "" }) ?? ONE_CHARACTER;
+        const value = (hint[2] ?? "").replaceAll("_", "-");
+        if (this.keepsOwnTags) return { take: hint[0].length, as: "tag", tag: `[${key}:${value}]` };
+        return nothing(hint, { key, value }) ?? ONE_CHARACTER;
       }
-      const mark = APP_MARKS.find((each) => text.slice(0, each.length).toLowerCase() === each);
+      const mark = this.appMarks.find((each) => text.slice(0, each.length).toLowerCase() === each);
       if (mark) return { take: mark.length, as: "nothing" };
-      const tag = nothing(DELIVERY_RE.exec(text)) ?? nothing(DIRECTIVE_RE.exec(text));
-      if (tag) return tag;
+      const directive = nothing(DIRECTIVE_RE.exec(text));
+      if (directive) return directive;
     }
     if (closed || text.length >= LONGEST_TAG) return ONE_CHARACTER;
     const halfOpen =
       mayBeControl ||
-      (!this.keepsOwnTags &&
-        (/^\[\[\s*[a-z]{0,14}\s*\]?$/i.test(text) ||
-          startsOneOf([...PRIVATE_TAG_STARTS, ...APP_MARKS, ...DELIVERY_TAGS], start) ||
-          PRIVATE_TAG_STARTS.some((tag) => start.startsWith(tag))));
+      /^\[\[\s*[a-z]{0,14}\s*\]?$/i.test(text) ||
+      HALF_DIRECTIVE_RE.test(text) ||
+      startsOneOf([...PRIVATE_TAG_STARTS, ...this.appMarks, ...DELIVERY_TAGS], start) ||
+      PRIVATE_TAG_STARTS.some((tag) => start.startsWith(tag));
     return halfOpen ? { take: text.length, as: "nothing" } : ONE_CHARACTER;
   }
 
-  /** The model goes on with a turn that is not hers: "Captain: [ship's clock] ...". */
-  private decideNewLine(text: string, ended: boolean): Decision {
-    const line = text.trimStart().slice(0, 64).toLowerCase();
+  /**
+   * Whether a line goes on with a turn that is not hers: "Captain: [ship's clock] ...". Null when
+   * it does not.
+   */
+  private decideLine(text: string, ended: boolean): Decision | null {
+    const line = text.slice(0, 64).toLowerCase();
     const label = SPEAKER_LABEL_RE.exec(line)?.[0] ?? "";
     const after = line.slice(label.length);
-    if (APP_MARKS.some((mark) => after.startsWith(mark))) return { take: 1, as: { kind: "rest" } };
+    if (this.appMarks.some((mark) => after.startsWith(mark))) {
+      return { take: 1, as: { kind: "rest" } };
+    }
     const mayBecomeOne =
-      startsOneOf(APP_MARKS, after) || (label === "" && startsOneOf(SPEAKER_LABELS, line));
-    if (!mayBecomeOne) return ONE_CHARACTER;
+      startsOneOf(this.appMarks, after) || (label === "" && startsOneOf(SPEAKER_LABELS, line));
+    if (!mayBecomeOne) return null;
     if (!ended) return "wait";
     // Only the mark itself is private: a last line that merely says "User" is said.
-    return after.startsWith("[") ? { take: text.length, as: "nothing" } : ONE_CHARACTER;
+    return after.startsWith("[") ? { take: text.length, as: "nothing" } : null;
   }
 
   private decideServerTool(text: string, at: number, ended: boolean): Decision {

@@ -201,6 +201,11 @@ const PRIVATE: [string, string[]][] = [
   ["Okay. <think>This is hard. Let me see.</think> Finished now.", ["Okay.", "Finished now."]],
   ['Okay.\n```json\n{"a":"One. Two. Three."}\n```\nFinished now.', ["Okay.", "Finished now."]],
   ["Okay. Finished now. [SYSTEM and then it. Broke off", ["Okay.", "Finished now."]],
+  // Such a mark by itself is a whole sentence of which nothing is left.
+  ["Okay.\n[HOUSEHOLD:secret]\n[mood:warm]\nFinished now.", ["Okay.", "Finished now."]],
+  ["Okay. [OWNER:told] [note: buy it. Then go]\nFinished now.", ["Okay.", "Finished now."]],
+  ["Okay. Finished now. [HOUSEHOLD:secr", ["Okay.", "Finished now."]],
+  ["Okay. Finished now.\n[your no", ["Okay.", "Finished now."]],
 ];
 
 describe("what a voice is asked to say", () => {
@@ -310,6 +315,57 @@ describe("what a voice is asked to say", () => {
     expect(asked.map(({ text }) => text)).toEqual(["Sure.", "Let me look"]);
   });
 
+  it(
+    "all of an answer with a word where its data has none, and of data with a sentence in it",
+    async () => {
+      const text =
+        'Send {"city": "Rome" and then close it. That is all. It says {"a": "One. Two.", "b": 2}.';
+      const phone = clipVoice({ soundMs: 500 });
+      await onThePhone(new ThinkerTalkerDuplexCoordinator({ voiceBackend: phone.backend }), text);
+      const desktop = clipVoice({ soundMs: 20 });
+      await onTheDesktop(desktop.backend, [...text], true);
+      for (const { asked } of [phone, desktop]) {
+        const words = asked.map(({ text: piece }) => piece).join(" ");
+        expect(words).toMatch(
+          /^Send .*Rome.* and then close it\. That is all\. It says .*One\. Two\./,
+        );
+      }
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "what a tag asks of its delivery reaches the voice on the desktop as well",
+    async () => {
+      for (const text of ["[mood:warm][tempo: 1.1] Well done.", "Well [energy:0.9] done."]) {
+        const { asked, backend } = clipVoice({ soundMs: 20 });
+        const coordinator = new ThinkerTalkerDuplexCoordinator({ voiceBackend: backend });
+        const channel = new DesktopDuplexSpeechChannel({ getCoordinator: () => coordinator });
+        const cleared: unknown[] = [];
+        const stream = coordinator.streamThinkerToTalker.bind(coordinator);
+        vi.spyOn(coordinator, "streamThinkerToTalker").mockImplementation((input) =>
+          stream({ ...input, onPolicyClearedChunk: ({ prosody }) => cleared.push(prosody) }),
+        );
+        const speaker = new Speaker({
+          backend: channel.wrapBackend(backend),
+          language: "en",
+          onAudio: () => undefined,
+          onError: (message) => {
+            throw new Error(message);
+          },
+        });
+        speaker.say(`${text} Next one.`);
+        await vi.waitFor(() => expect(cleared).toHaveLength(2));
+        expect(asked.map(({ text: piece }) => piece)).toEqual(["Well done.", "Next one."]);
+        expect(cleared[0]).toMatchObject(
+          text.startsWith("[") ? { mood: "warm", tempo: 1.1 } : { energy: 0.9 },
+        );
+        expect(cleared[1]).toMatchObject({ mood: "neutral" });
+      }
+    },
+    testLimit(20_000),
+  );
+
   it("no markup, on the phone as on the desktop", async () => {
     const { asked, backend } = clipVoice({ soundMs: 2_000 });
     const coordinator = new ThinkerTalkerDuplexCoordinator({ voiceBackend: backend });
@@ -370,6 +426,27 @@ describe("a voice that makes whole clips", () => {
     });
     await channel.wrapBackend(backend).synthesize(DAY, "en");
     expect(asked.map(({ text }) => text)).toEqual([DAY]);
+  });
+
+  it("is given what may be said, not what was written, where the speech server has no sound", async () => {
+    const { asked, backend } = clipVoice({ soundMs: 10 });
+    const coordinator = new ThinkerTalkerDuplexCoordinator({});
+    vi.spyOn(coordinator, "getStatus").mockReturnValue({
+      ...coordinator.getStatus(),
+      enabled: true,
+      realTtsBackendAvailable: true,
+    });
+    const channel = new DesktopDuplexSpeechChannel({ getCoordinator: () => coordinator });
+    const voice = channel.wrapBackend(backend);
+    const say = async (text: string): Promise<void> => {
+      const sound = voice.synthesizeStream?.(text, "en")[Symbol.asyncIterator]();
+      while ((await sound?.next())?.done === false);
+    };
+    await say("Well done.");
+    expect(asked.map(({ text }) => text)).toEqual(["Well done."]);
+    await say("I look. <tool_call>{}</tool_call> Secret.");
+    await say(" ");
+    expect(asked).toHaveLength(1);
   });
 
   it("is given what there is of a reply that is still being written", async () => {

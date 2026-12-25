@@ -762,9 +762,9 @@ export class DesktopDuplexSpeechChannel {
         // missing model. The voice has tried as often as it wants to: it is not asked again.
         if (failures.length > 0) throw failures[0];
         if (pieces.length === 0) {
-          if (!res.ok) {
-            return base.synthesize(sentence, language);
-          }
+          // No sound came of it, though there was something to say. What it is, was decided there:
+          // the sentence itself may hold what is nobody's to hear.
+          if (!res.ok && res.spokenText) return base.synthesize(res.spokenText, language);
           return { samples: new Float32Array(0), sampleRate };
         }
         const total = pieces.reduce((sum, p) => sum + p.length, 0);
@@ -849,8 +849,8 @@ export class DesktopDuplexSpeechChannel {
           const res = await execPromise;
           // As above: told as it is, and the voice is not asked again.
           if (failures.length > 0 && !res.aborted) throw failures[0];
-          if (emitted === 0 && !res.aborted && !res.ok && base.synthesizeStream) {
-            yield* base.synthesizeStream(sentence, language, prosody, context);
+          if (emitted === 0 && !res.aborted && !res.ok && res.spokenText && base.synthesizeStream) {
+            yield* base.synthesizeStream(res.spokenText, language, prosody, context);
           }
         } finally {
           self.inFlightPromises.delete(execPromise);
