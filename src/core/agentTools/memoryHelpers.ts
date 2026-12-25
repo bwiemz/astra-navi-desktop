@@ -4,7 +4,7 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
-import { aboutSomeoneElse } from "../memory/noteSuccession.ts";
+import { aboutSomeoneElse } from "../memory/noteParties.ts";
 import {
   contentWords,
   provenanceMark,
