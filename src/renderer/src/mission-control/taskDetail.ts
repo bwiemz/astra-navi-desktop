@@ -13,6 +13,7 @@ import {
   onPress,
   onRelease,
   setChildren,
+  setText,
   whenWords,
 } from "../workbench/dom.ts";
 import { icon, type IconName } from "../workbench/icons.ts";
@@ -44,12 +45,11 @@ const STEP_LOOK: Record<MissionStepNodeView["state"], { cls: string; mark: IconN
 };
 
 /** The steps as one picture, for the technical details. */
-function stepsPicture(task: MissionDagView): HTMLElement {
+function stepsPicture(task: MissionDagView): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const wide = 175;
   const high = 52;
   const gap = 36;
-  const wrap = el("div", "dag-svg");
   const svg = document.createElementNS(ns, "svg");
   // Drawn in its own units and sized in rem: the whole picture grows with his text size.
   const across = Math.max(360, task.nodes.length * (wide + gap) + 20);
@@ -80,43 +80,97 @@ function stepsPicture(task: MissionDagView): HTMLElement {
     add("text", "dag-title", { x: x + 10, y: 36, "font-size": 13 }, `${at + 1}. ${node.title.slice(0, 20)}`);
     add("text", "dag-sub", { x: x + 10, y: 55, "font-size": 13 }, `${node.state} · ${node.whereName.slice(0, 14)}`);
   });
-  wrap.appendChild(svg);
-  return wrap;
+  return svg;
 }
 
-function technicalDetails(task: MissionDagView): HTMLElement[] {
-  const parts: HTMLElement[] = [];
-  if (task.nodes.length > 0) parts.push(stepsPicture(task));
-  if (task.note) parts.push(el("p", "sub", `Note: ${task.note}`));
-  for (const node of task.nodes) {
-    const box = el("div", "tech-step");
-    box.appendChild(el("strong", "", `Step ${node.index + 1}: ${node.title} (${node.whereName})`));
-    box.appendChild(el("pre", "code-box", node.command));
-    const facts = [
-      `state ${node.state}`,
-      ...(node.tried > 1 ? [`${node.tried} tries`] : []),
-      ...(node.finishedAt ? [`finished ${whenWords(node.finishedAt)}`] : []),
-      ...(node.approvedSummary ? [node.approvedSummary] : []),
-    ];
-    box.appendChild(el("p", "sub", facts.join(" · ")));
-    if (node.outputPreview) {
-      box.append(el("p", "sub", "What the program answered"), el("pre", "code-box", node.outputPreview));
+interface TechnicalDetails {
+  readonly root: HTMLElement;
+  update(task: MissionDagView): void;
+}
+
+/** The technical side of one step. */
+function createTechStep(): { root: HTMLElement; update(node: MissionStepNodeView): void } {
+  const root = el("div", "tech-step");
+  const name = el("strong");
+  const command = el("pre", "code-box");
+  const facts = el("p", "sub");
+  const answered = el("p", "sub", "What the program answered");
+  const output = el("pre", "code-box");
+  const change = fold("What this step changed in the answer");
+  const diff = el("pre", "code-box");
+  change.appendChild(diff);
+  root.append(name, command, facts, answered, output, change);
+  return {
+    root,
+    update(node) {
+      setText(name, `Step ${node.index + 1}: ${node.title} (${node.whereName})`);
+      setText(command, node.command);
+      const said = [
+        `state ${node.state}`,
+        ...(node.tried > 1 ? [`${node.tried} tries`] : []),
+        ...(node.finishedAt ? [`finished ${whenWords(node.finishedAt)}`] : []),
+        ...(node.approvedSummary ? [node.approvedSummary] : []),
+      ];
+      setText(facts, said.join(" · "));
+      setText(output, node.outputPreview ?? "");
+      answered.hidden = output.hidden = !node.outputPreview;
+      setText(diff, node.diffPreview ?? "");
+      change.hidden = !node.diffPreview;
+    },
+  };
+}
+
+/**
+ * Made once and then changed only where something is new: he may be reading a long output, have
+ * opened a part or selected text to copy, while another step goes on.
+ */
+function createTechnicalDetails(): TechnicalDetails {
+  const root = el("div", "tech-body");
+  const picture = el("div", "dag-svg");
+  const note = el("p", "sub");
+  const storyTitle = el("strong", "", "What happened, in order");
+  const story = el("ol", "tech-story");
+  const steps: ReturnType<typeof createTechStep>[] = [];
+  let entries = new Map<string, HTMLElement>();
+  let pictured = "";
+
+  const drawStory = (task: MissionDagView): void => {
+    const next = new Map<string, HTMLElement>();
+    for (const { at, kind, text } of task.thread) {
+      const words = `${whenWords(at)} · ${kind}: ${text}`;
+      // The same thing can happen twice in a minute.
+      let key = words;
+      while (next.has(key)) key += " ";
+      next.set(key, entries.get(key) ?? el("li", "sub", words));
     }
-    if (node.diffPreview) {
-      const change = fold("What this step changed in the answer");
-      change.appendChild(el("pre", "code-box", node.diffPreview));
-      box.appendChild(change);
-    }
-    parts.push(box);
-  }
-  if (task.thread.length > 0) {
-    const story = el("ol", "tech-story");
-    for (const entry of task.thread) {
-      story.appendChild(el("li", "sub", `${whenWords(entry.at)} · ${entry.kind}: ${entry.text}`));
-    }
-    parts.push(el("strong", "", "What happened, in order"), story);
-  }
-  return parts;
+    entries = next;
+    setChildren(story, [...next.values()]);
+  };
+
+  return {
+    root,
+    update(task) {
+      const look = JSON.stringify([
+        task.title,
+        task.nodes.map(({ title, state, whereName }) => [title, state, whereName]),
+        task.edges,
+      ]);
+      if (look !== pictured) {
+        pictured = look;
+        picture.replaceChildren(stepsPicture(task));
+      }
+      setText(note, task.note ? `Note: ${task.note}` : "");
+      task.nodes.forEach((node, at) => (steps[at] ??= createTechStep()).update(node));
+      steps.length = task.nodes.length;
+      drawStory(task);
+      setChildren(root, [
+        ...(task.nodes.length > 0 ? [picture] : []),
+        ...(task.note ? [note] : []),
+        ...steps.map((step) => step.root),
+        ...(task.thread.length > 0 ? [storyTitle, story] : []),
+      ]);
+    },
+  };
 }
 
 /** The step line's second row: only what helps him, never the program's own words. */
@@ -141,8 +195,8 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
   const notice = el("div", "notice");
   const track = el("ol", "track");
   const tech = fold(ACTION_WORDS.technicalDetails);
-  const techBody = el("div", "tech-body");
-  tech.appendChild(techBody);
+  const technical = createTechnicalDetails();
+  tech.appendChild(technical.root);
   const foot = el("footer", "detail-foot");
   body.append(notice, track, tech);
   root.append(head, body, foot);
@@ -296,9 +350,7 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
     if (task.pendingApprovalId === null) card = null;
     setChildren(track, task.nodes.map((node) => drawStep(task, node)));
     for (const at of steps.keys()) if (at >= task.nodes.length) steps.delete(at);
-    if (changed("tech", [task.nodes, task.edges, task.thread, task.note])) {
-      techBody.replaceChildren(...technicalDetails(task));
-    }
+    if (changed("tech", [task.nodes, task.edges, task.thread, task.note])) technical.update(task);
     shown = task;
     drawFoot();
   };

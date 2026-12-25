@@ -278,6 +278,64 @@ describe("the Tasks page", () => {
     expect(card?.dataset["read"]).toBe("yes");
   });
 
+  it("leaves what he reads in the technical details while another step goes on", async () => {
+    type Node = MissionDagView["nodes"][number];
+    const told = (at: number): MissionDagView["thread"][number] =>
+      ({ at: `2026-12-01T10:0${at}:00.000Z`, kind: "note", text: `Note ${at}` }) as never;
+    const reading = (patch: (nodes: Node[]) => void, thread = [told(1), told(1), told(2)]): MissionDagView => {
+      const view = task("one", { thread }, ["done", "running", "waiting"]);
+      const nodes = view.nodes.map((node, at) => ({
+        ...node,
+        outputPreview: `What step ${at + 1} printed`,
+        diffPreview: at === 0 ? "+ one album" : null,
+      }));
+      patch(nodes);
+      return { ...view, nodes };
+    };
+    await draw([reading(() => undefined)]);
+    const tech = page.root.querySelector(".tech-body");
+    if (!tech) throw new Error("no technical details");
+    const [first, second, third] = [...tech.querySelectorAll(".tech-step")];
+    const output = first?.querySelectorAll("pre")[1];
+    const inner = first?.querySelector("details") as unknown as { open: boolean } | null;
+    if (!output || !inner || !second) throw new Error("not drawn");
+    output.scrollTop = 250;
+    inner.open = true;
+    const words = (output as unknown as { firstChild: unknown }).firstChild;
+    const picture = tech.querySelector("svg");
+    const story = [...tech.querySelectorAll(".tech-story li")];
+    expect(story).toHaveLength(3);
+    expect(third?.querySelector("details")?.hidden, "no change to show there").toBe(true);
+
+    await draw([
+      reading(
+        (nodes) => {
+          Object.assign(nodes[1] ?? {}, { title: "Copy the albums, 40 of 200", outputPreview: "album 40" });
+        },
+        [told(1), told(2), told(3)],
+      ),
+    ]);
+    expect(second.textContent).toContain("Copy the albums, 40 of 200");
+    expect(second.textContent).toContain("album 40");
+    expect([...tech.querySelectorAll(".tech-step")][0]).toBe(first);
+    expect(output.isConnected).toBe(true);
+    expect(output.scrollTop).toBe(250);
+    expect(inner.open).toBe(true);
+    // Text that was not set again keeps what he selected in it.
+    expect((output as unknown as { firstChild: unknown }).firstChild).toBe(words);
+    expect(tech.querySelector("svg"), "a step has another name in the picture").not.toBe(picture);
+    const later = [...tech.querySelectorAll(".tech-story li")];
+    expect(later.map((node) => node.textContent?.split(": ")[1])).toEqual(["Note 1", "Note 2", "Note 3"]);
+    expect(later[0]).toBe(story[0]);
+    expect(later[1]).toBe(story[2]);
+
+    // Fewer steps, and nothing left to tell.
+    await draw([{ ...reading((nodes) => nodes.splice(1)), thread: [], note: "Going well" }]);
+    expect([...tech.querySelectorAll(".tech-step")]).toEqual([first]);
+    expect(tech.querySelector(".tech-story")).toBeNull();
+    expect(tech.textContent).toContain("Note: Going well");
+  });
+
   it("goes to her question when a task is opened, and never while he reads", async () => {
     const seen = noteScrolls(page);
     await draw([task("one"), asking("two")]);
