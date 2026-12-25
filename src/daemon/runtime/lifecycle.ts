@@ -854,7 +854,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       const talking = self.brain;
       if (talking) {
         const waitMs = self.options.conversationSaveWaitMs ?? CONVERSATION_SAVE_WAIT_MS;
-        if (!(await settledWithin(talking.hold(), waitMs))) {
+        if (!(await settledWithin(talking.hold({ closing: true }), waitMs))) {
           console.warn(
             `[daemon] Her conversation was still being saved after ${waitMs} ms. The rest of her closes now, and her last replies may not be kept.`,
           );

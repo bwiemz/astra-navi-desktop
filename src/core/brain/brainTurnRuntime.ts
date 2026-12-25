@@ -243,7 +243,9 @@ export interface BrainTurnRuntime {
   instructedFor: string | null;
   instructionsDirty: boolean;
   disposed: boolean;
-  held: boolean;
+  readonly held: boolean;
+  holds: number;
+  closing: boolean;
   saveChain: Promise<void>;
   historyDocument: SealedDocument | null;
   lastTurnRecord: BrainLastTurnRecord | null;

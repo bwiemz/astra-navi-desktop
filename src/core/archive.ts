@@ -112,6 +112,17 @@ function clipText(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** A stored exchange as it was said, without its numbers. */
+function archivedTurn(turn: Stored): ArchivedTurn {
+  return {
+    at: turn.at,
+    said: turn.said,
+    reply: turn.reply,
+    outside: turn.outside,
+    ...turnProvenanceFields(turn),
+  };
+}
+
 function dot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += (a[i] ?? 0) * (b[i] ?? 0);
@@ -167,8 +178,11 @@ export class ConversationArchive {
   private readonly acceptUnsealedRows: boolean | undefined;
   private turns: Stored[] = [];
   private writeChain: Promise<void> = Promise.resolve();
-  /** Exchanges being kept right now: each is first turned into numbers, which takes a moment. */
-  private readonly adding = new Set<Promise<void>>();
+  /**
+   * Exchanges handed over and not kept yet: each is first turned into numbers, which takes a
+   * moment, or as long as the model for it takes to load. One taken out of here is not kept.
+   */
+  private readonly waiting = new Set<Stored>();
   private sinceTidy = 0;
   private loaded = false;
   private loadError: unknown = null;
@@ -613,17 +627,7 @@ export class ConversationArchive {
   }
 
   /** Keeps one finished exchange. */
-  add(turn: ArchivedTurn): Promise<void> {
-    const work = this.addNow(turn);
-    this.adding.add(work);
-    const done = (): void => {
-      this.adding.delete(work);
-    };
-    work.then(done, done);
-    return work;
-  }
-
-  private async addNow(turn: ArchivedTurn): Promise<void> {
+  async add(turn: ArchivedTurn): Promise<void> {
     this.assertWritable();
     const sourceKind = parseTurnSourceKind(turn.sourceKind);
     const kept: Stored = {
@@ -641,6 +645,7 @@ export class ConversationArchive {
       vector: null,
     };
     if (kept.said.length === 0) return;
+    this.waiting.add(kept);
     try {
       [kept.vector = null] = await this.embedder.embed(
         [`${kept.said} ${kept.reply}`.slice(0, 900)],
@@ -649,6 +654,7 @@ export class ConversationArchive {
     } catch {
       // Kept without its numbers; it can still be found by its words.
     }
+    if (!this.waiting.delete(kept)) return; // forgotten, or erased, meanwhile
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return;
@@ -710,15 +716,7 @@ export class ConversationArchive {
       }
       return shown;
     }
-    return this.turns
-      .slice(-Math.floor(count))
-      .map((t) => ({
-        at: t.at,
-        said: t.said,
-        reply: t.reply,
-        outside: t.outside,
-        ...turnProvenanceFields(t),
-      }));
+    return this.turns.slice(-Math.floor(count)).map(archivedTurn);
   }
 
   /** The past exchanges that best match what is being asked about, best first. */
@@ -805,6 +803,11 @@ export class ConversationArchive {
   /** Removes and returns the newest archived turn (for Forget Last Turn / Edit & Resend). */
   async removeLast(): Promise<ArchivedTurn | null> {
     this.assertWritable();
+    const newest = [...this.waiting].at(-1);
+    if (newest) {
+      this.waiting.delete(newest);
+      return archivedTurn(newest);
+    }
     if (this.store) {
       const store = this.store;
       if (!store.isOpen) return null;
@@ -827,26 +830,23 @@ export class ConversationArchive {
     if (!removed) return null;
     await this.rewrite();
     await this.purgeBackups();
-    return {
-      at: removed.at,
-      said: removed.said,
-      reply: removed.reply,
-      outside: removed.outside,
-      ...turnProvenanceFields(removed),
-    };
+    return archivedTurn(removed);
   }
 
-  /** Resolves once each exchange handed over so far is kept (or could not be). */
-  async whenKept(): Promise<void> {
-    await Promise.allSettled([...this.adding]);
-    await this.writeChain;
+  /**
+   * Lets go of each exchange not kept yet whose words `holds` finds something in. What an erase
+   * takes out of her store would otherwise be written there a moment after it.
+   */
+  dropWaiting(holds: (text: string) => boolean): void {
+    for (const turn of this.waiting) {
+      if (holds(turn.said) || holds(turn.reply)) this.waiting.delete(turn);
+    }
   }
 
   /** Forgets every past conversation, those still being kept as this is called included. */
   async clear(): Promise<void> {
     this.assertWritable();
-    // An exchange being kept would otherwise be written a moment after everything was erased.
-    await Promise.allSettled([...this.adding]);
+    this.waiting.clear();
     if (this.store) {
       const store = this.store;
       if (store.isOpen) {

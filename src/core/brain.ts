@@ -196,6 +196,7 @@ import {
   purgeBrainConversationForErasure,
   resetBrainNewConversation,
   saveBrainHistory,
+  holdBrain,
   takeUpBrainCarryOnOffer,
   waitForBrainPendingSave,
 } from "./brain/brainSessionAndHistory.ts";
@@ -403,7 +404,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ instructedFor: string | null = null;
   /** @internal */ instructionsDirty = false;
   /** @internal */ disposed = false;
-  /** @internal */ held = false;
+  /** @internal */ holds = 0;
+  /** @internal */ closing = false;
   /** @internal */ saveChain: Promise<void> = Promise.resolve();
   /** @internal */ historyDocument: SealedDocument | null = null;
   /** @internal */ lastTurnRecord: BrainLastTurnRecord | null = null;
@@ -502,8 +504,13 @@ export class Brain implements BrainTurnRuntime {
     this.moodStream = createBrainMoodStream(this);
   }
 
+  /** Kept from starting a turn (`hold`). Holds can overlap: the last one let go ends it. */
+  get held(): boolean {
+    return this.holds > 0;
+  }
+
   wouldTake(text: string, options: SendOptions = {}): boolean {
-    if (text.trim().length === 0 || this.disposed || this.held) return false;
+    if (text.trim().length === 0 || this.disposed || this.closing) return false;
     return !(
       options.away === true &&
       this.backlog.filter((message) => message.away).length >= MAX_AWAY_WAITING
@@ -1154,23 +1161,16 @@ export class Brain implements BrainTurnRuntime {
     else void this.runTurn(message);
   }
 
-  async hold(): Promise<void> {
-    this.held = true;
-    this.makingRoom?.abort();
-    this.interrupt();
-    await this.whenIdle();
-    await this.costAudit?.flush().catch(() => undefined);
-    await this.saveChain.catch(() => undefined);
-    const causalGround =
-      typeof this.deps.causalGround === "function"
-        ? this.deps.causalGround()
-        : (this.deps.causalGround ?? null);
-    await causalGround?.flushPersistence?.().catch(() => undefined);
+  /** What is sent while she is held waits in line, unless she is `closing`: then it is refused. */
+  hold(options: { closing?: boolean } = {}): Promise<void> {
+    return holdBrain(this, options.closing === true);
   }
 
   release(): void {
     if (!this.held) return;
-    this.held = false;
+    this.holds -= 1;
+    if (this.held) return;
+    this.closing = false;
     if (this.disposed || this.turnActive) return;
     const next = this.backlog.shift();
     if (next) void this.runTurn(next);

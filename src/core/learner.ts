@@ -747,6 +747,10 @@ export class Learner {
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[learner] write-up:\n${answer ?? "(none)"}`);
       if (signal.aborted || answer === null) return null;
       const writeUp = parseWriteUp(answer);
+      // What follows compares notes by meaning. While that model still loads (or is fetched) this
+      // can be stopped, so that a reply, or an erase that waits for this to end, need not wait too.
+      await this.untilMeaningIsReady(said, signal);
+      if (signal.aborted) return null;
 
       // From here on nothing is waited for but the disk and a little arithmetic, so it runs
       // to the end even if a reply starts: half a write-up saved would be counted twice.
@@ -993,6 +997,19 @@ export class Learner {
       console.warn("[learner] writing up the conversation failed:", error);
       return null;
     }
+  }
+
+  /** Resolves once text can be compared by meaning, or cannot be at all, or `signal` stops it. */
+  private async untilMeaningIsReady(text: string, signal: AbortSignal): Promise<void> {
+    const ready = async (): Promise<void> => {
+      await this.deps.recall.embedder.embed([text], "query");
+    };
+    await Promise.race([
+      ready().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      }),
+    ]);
   }
 
   /** Facts she picked up by herself are capped, so years of use cannot crowd her instructions. */

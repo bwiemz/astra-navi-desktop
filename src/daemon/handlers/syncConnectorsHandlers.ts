@@ -27,6 +27,7 @@ import type { Learner } from "../../core/learner.ts";
 import type { ImportedSkillEntry, ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { ListenersRuntimeStatus } from "../../core/localApiServer.ts";
 import type { MemoryStore } from "../../core/memory.ts";
+import { compileErasureTokenMatcher, keptTextHolds } from "../../core/memory/policy.ts";
 import type {
   ConnectorKind,
   ConnectorOptInState,
@@ -923,21 +924,23 @@ export function createSyncConnectorsHandlers(
     evalLogPaths?: readonly string[];
     reason: string;
   }): Promise<ErasureCascadeExecutionResult> {
+    // By id alone there are no words to look for in what she is saying or keeping just now.
+    const matcher = compileErasureTokenMatcher(input.matchTokens);
+    if (matcher.tokens.length === 0) return eraseNow(input);
     // A reply being written, an exchange still being kept or a write-up under way would put the
-    // words back into a store this had already erased them from.
+    // words back into a store this had already erased them from. A message sent meanwhile waits.
     const brain = deps.getBrain();
-    const holding = brain !== null && !brain.held;
-    if (holding) await brain.hold();
     try {
-      await deps.getArchive?.()?.whenKept();
+      await brain?.hold();
+      deps.getArchive?.()?.dropWaiting((text) => keptTextHolds(matcher, text));
       await deps.getLearner?.()?.settle();
-      return await eraseWithEverythingStill(input);
+      return await eraseNow(input);
     } finally {
-      if (holding) brain.release();
+      brain?.release();
     }
   }
 
-  function eraseWithEverythingStill(
+  function eraseNow(
     input: Parameters<typeof executeErasureCascade>[0],
   ): Promise<ErasureCascadeExecutionResult> {
     return executeCryptographicErasure({
