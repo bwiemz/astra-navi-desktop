@@ -187,11 +187,7 @@ export interface InitiativeDeps {
    * be all she wakes her model for. False: it is told through `deliver`. `targets` as there.
    * `told` is what she is to know of it once she wakes: he may answer it, or ask about it.
    */
-  tellAsleep?(
-    plain: string,
-    targets: readonly string[],
-    told: readonly ToldInWords[],
-  ): boolean;
+  tellAsleep?(plain: string, targets: readonly string[], told: readonly ToldInWords[]): boolean;
   /** When each kind of problem was last raised, from an earlier run, so a restart does not repeat it. */
   raisedBefore?: Readonly<Record<string, number>>;
   /** Optional custom user form of address so internal event wording avoids "Captain" when customized. */

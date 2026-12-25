@@ -296,8 +296,12 @@ export function appendLocalHistory(
   items: readonly ChatHistoryItem[],
 ): number {
   const isolated =
-    (host.getRoutedSession() !== null && !host.isRoutedStale() && host.isRoutedSessionWasIsolated()) ||
-    (host.getRemoteSession() !== null && !host.isRemoteStale() && host.isRemoteSessionWasIsolated());
+    (host.getRoutedSession() !== null &&
+      !host.isRoutedStale() &&
+      host.isRoutedSessionWasIsolated()) ||
+    (host.getRemoteSession() !== null &&
+      !host.isRemoteStale() &&
+      host.isRemoteSessionWasIsolated());
   if (!isolated) {
     const before = getHistory(host);
     setHistory(host, [...before, ...items]);

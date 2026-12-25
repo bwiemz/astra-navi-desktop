@@ -141,7 +141,8 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
     } else if (newest < before || newest - before > MOST_NEW_TASKS) {
       // Ids started again from the bottom, or too many are new: any of them may be a new process.
       this.kernelThreads.clear();
-      for (const known of this.processes.values()) known.newbornUntil = this.look + this.newbornLooks;
+      for (const known of this.processes.values())
+        known.newbornUntil = this.look + this.newbornLooks;
       this.list(null);
     } else {
       const retry = this.pending;
@@ -155,7 +156,11 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
 
     const part = this.look % this.nameEvery;
     for (const known of this.processes.values()) {
-      if (known.pid % this.nameEvery === part || known.protected || this.look <= known.newbornUntil) {
+      if (
+        known.pid % this.nameEvery === part ||
+        known.protected ||
+        this.look <= known.newbornUntil
+      ) {
         this.readName(known);
       }
     }
@@ -206,9 +211,11 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
         continue;
       }
       const found = this.readNewTask(pid, true);
-      if (found && newest !== null && pid <= newest && !this.pending.includes(pid)) this.missed += 1;
+      if (found && newest !== null && pid <= newest && !this.pending.includes(pid))
+        this.missed += 1;
     }
-    if (this.missed >= MISSES_BEFORE_DISTRUST && this.missed > this.told) this.counterBelieved = false;
+    if (this.missed >= MISSES_BEFORE_DISTRUST && this.missed > this.told)
+      this.counterBelieved = false;
     for (const known of this.processes.values()) {
       if (known.listing !== this.listing) this.forget(known);
     }

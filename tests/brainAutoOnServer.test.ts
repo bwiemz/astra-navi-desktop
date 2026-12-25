@@ -144,7 +144,10 @@ describe("brain auto and the engine that answers", () => {
         managedLlamaServer:
           options.binary === false
             ? {}
-            : { binaryPath: binary, ...(options.modelPath ? { modelPath: options.modelPath } : {}) },
+            : {
+                binaryPath: binary,
+                ...(options.modelPath ? { modelPath: options.modelPath } : {}),
+              },
       },
     });
     await config.update({ inference });
