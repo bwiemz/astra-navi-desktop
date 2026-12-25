@@ -68,6 +68,29 @@ const STATE_WORDS = wordSet(
 const ONLY_THERE =
   /\b(?:at|for|from)\s+(?:(?:his|her|their|my|the)\s+)?(?:work|home|school|office)\b/;
 
+const TELLS_HIS_NAME =
+  /^(?:Captain|(?:The )?[Uu]ser|(?:The )?[Oo]wner|I|My)(?:['’]s)?\s+(?:(?:real|first|full|given)\s+)?(?:name\s+is|is\s+(?:called|named)|am\s+called|goes\s+by)\s+(\p{Lu}[\p{L}'’-]+)/u;
+
+/** What every filter asks of every note, kept because a turn asks it several times. */
+interface Glance {
+  text: string;
+  /** False when the note can state no home and no change. */
+  mayState: boolean;
+  /** The user's names, when the note tells them. */
+  names: readonly string[];
+}
+const glances = new WeakMap<Memory, Glance>();
+
+function glanceAt(memory: Memory): Glance {
+  const { text } = memory;
+  const kept = glances.get(memory);
+  if (kept?.text === text) return kept;
+  const told = TELLS_HIS_NAME.exec(text)?.[1];
+  const glance = { text, mayState: mayState(text), names: told ? namesIn(told) : [] };
+  glances.set(memory, glance);
+  return glance;
+}
+
 /** Every word the user goes by: the fixed ones, how he is addressed, and a name saved in a note. */
 export function namesOfUser(
   memories: readonly Memory[],
@@ -79,11 +102,7 @@ export function namesOfUser(
       for (const name of namesIn(memory.value ?? "")) names.add(name);
       continue;
     }
-    const told =
-      /^(?:Captain|(?:The )?[Uu]ser|(?:The )?[Oo]wner|I|My)(?:['’]s)?\s+(?:(?:real|first|full|given)\s+)?(?:name\s+is|is\s+(?:called|named)|am\s+called|goes\s+by)\s+(\p{Lu}[\p{L}'’-]+)/u.exec(
-        memory.text,
-      );
-    for (const name of namesIn(told?.[1] ?? "")) names.add(name);
+    for (const name of glanceAt(memory).names) names.add(name);
   }
   return names;
 }
@@ -316,7 +335,7 @@ export function noteSuccession(
     .filter(
       (memory) =>
         takesPart(memory) &&
-        mayState(memory.text) &&
+        glanceAt(memory).mayState &&
         isActiveMemory(memory) &&
         memory.quarantined !== true &&
         !isHeldForReview(memory) &&
