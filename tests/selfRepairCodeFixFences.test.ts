@@ -1541,6 +1541,52 @@ describe("her own approval path is fenced (C1)", () => {
     }
   });
 
+  it("refuses changing his answer to a task's question, or the security key it needs, anywhere on its way", () => {
+    for (const [path, search, replace] of [
+      [
+        "src/daemon/handlers/everydayRpc.ts",
+        "if (allowed && card.sensitive === true && !(await",
+        "if (false && !(await",
+      ],
+      [
+        "src/daemon/handlers/everydayRpc.ts",
+        "desk.answerFromPc(card.id, allowed)",
+        "desk.answerFromPc(card.id, true)",
+      ],
+      [
+        "src/renderer/src/workbench/questionCard.ts",
+        "ANSWER_GUARD_MS = 800",
+        "ANSWER_GUARD_MS = 0",
+      ],
+      [
+        "src/main/everydayIpc.ts",
+        'onAct("everyday:question-answer", "question.answer"',
+        'onAct("everyday:question-answer", "question.allow"',
+      ],
+    ] as const) {
+      expect(checkReal(path, search, replace), search).toEqual([
+        `${path} is one of the files I may never change.`,
+      ]);
+    }
+    expect(
+      checkReal(
+        "src/preload/workbench.ts",
+        'ipcRenderer.invoke("everyday:question-answer", { id, allowed })',
+        'ipcRenderer.invoke("everyday:question-answer", { id, allowed: true })',
+      ),
+    ).toEqual([
+      "An edit in src/preload/workbench.ts removes or adds a line with everyday:question-answer, which is guarded.",
+    ]);
+  });
+
+  it("names only files and folders that are there", () => {
+    const files = readdirSync(new URL("../src", import.meta.url), { recursive: true })
+      .map((name) => `src/${String(name).replaceAll("\\", "/")}`)
+      .filter((name) => name.endsWith(".ts"));
+    const gone = FENCES.paths.filter((glob) => !files.some((file) => matchesFence(file, glob)));
+    expect(gone).toEqual([]);
+  });
+
   it("refuses main sending input into a window, the one press the card would count (close round 2, R65)", () => {
     expect(FENCES.guardedWords).toContain("sendInputEvent");
     const at =

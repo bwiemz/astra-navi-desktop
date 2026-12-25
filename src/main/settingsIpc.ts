@@ -326,16 +326,31 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   const syncStatusViewNow = (): SyncSettingsSummaryView => buildSyncStatusView(deps);
 
-  async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+  let hardwareLook: Promise<HardwareRecommendationView> | null = null;
+
+  /** One look at the PC at a time: the settings page asks from several places as it opens. */
+  function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+    if (force) return lookAtHardware(true);
+    hardwareLook ??= lookAtHardware(false).finally(() => {
+      hardwareLook = null;
+    });
+    return hardwareLook;
+  }
+
+  async function lookAtHardware(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
-    const { profile, recommendation } = await benchmarkFirstLaunchHardware(
+    const { profile, recommendation, fromCache } = await benchmarkFirstLaunchHardware(
       // A cache, kept in the user's cache folder: never readable under the data folder.
       hardwareProfileFile(),
       { force },
     );
-    deps.resourceGovernor?.()?.setHardwareProfile(profile);
-    if (deps.getStageEmbodimentConfig) {
-      deps.sendToWindow("stage:embodiment-config", deps.getStageEmbodimentConfig());
+    const governor = deps.resourceGovernor?.();
+    const stageBefore = JSON.stringify(deps.getStageEmbodimentConfig?.());
+    // How much graphics memory was free on an earlier day says nothing about now.
+    if (!fromCache || !governor?.currentHardware()) governor?.setHardwareProfile(profile);
+    const stageNow = deps.getStageEmbodimentConfig?.();
+    if (stageNow && (force || JSON.stringify(stageNow) !== stageBefore)) {
+      deps.sendToWindow("stage:embodiment-config", stageNow);
     }
     return {
       gpuName: profile.gpuName,
