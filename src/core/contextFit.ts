@@ -353,7 +353,7 @@ const CUT_TO = 0.6;
 
 /** The messages as they are read; the ids of tool calls are not. */
 function digestOf(messages: readonly WireContextMessage[]): string {
-  const hash = createHash("sha1");
+  const hash = createHash("sha256");
   for (const { role, content, tool_calls: made } of messages) {
     const calls = made?.map((call) => [call.function.name, call.function.arguments]);
     hash.update(JSON.stringify([role, content, calls]));
