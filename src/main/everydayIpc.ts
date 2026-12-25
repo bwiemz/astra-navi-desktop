@@ -35,7 +35,13 @@ const result = z.object({ ok: z.boolean(), message: z.string() });
 const reminders = z.object({
   ok: z.boolean(),
   reminders: z.array(
-    z.object({ id: z.string(), text: z.string(), dueAt: z.string(), daily: z.boolean() }),
+    z.object({
+      id: z.string(),
+      text: z.string(),
+      dueAt: z.string(),
+      daily: z.boolean(),
+      usualTime: z.string().optional(),
+    }),
   ),
 });
 const orders = z.object({

@@ -14,9 +14,11 @@ import {
   el,
   emptyState,
   fold,
+  isHeld,
   keepPlace,
   loadingState,
   onPress,
+  onRelease,
   problemState,
   setChildren,
 } from "./dom.ts";
@@ -36,6 +38,8 @@ export interface ActivityView {
   /** Where the expert part of the page is drawn, under "Technical details". */
   readonly expert: HTMLElement;
   reload(): Promise<void>;
+  /** The same after something new, without reading all of it again. */
+  renew(): Promise<void>;
 }
 
 const TONE_ICON: Record<ActivityTone, IconName> = { ok: "check", calm: "x", problem: "warn" };
@@ -69,7 +73,9 @@ function detailText(text: string): HTMLElement {
 
 export function createActivityView(container: HTMLElement, handlers: ActivityHandlers): ActivityView {
   let page: ActivityPage | null = null;
-  let limit = ACTIVITY_PAGE;
+  /** The most rows that are drawn, of those found in what was read of her record. */
+  let shown = ACTIVITY_PAGE;
+  let readingAll = false;
   let filter: Filter = "all";
   let query = "";
 
@@ -97,11 +103,11 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
   list.appendChild(loadingState());
   more.hidden = true;
 
-  const rows = new Map<string, { signature: string; node: HTMLElement }>();
+  const rows = new Map<string, { entry: ActivityEntry; signature: string; node: HTMLElement }>();
   const rowFor = (entry: ActivityEntry): HTMLElement => {
     const signature = JSON.stringify(entry);
     const kept = rows.get(entry.key);
-    if (kept?.signature === signature) return kept.node;
+    if (kept && (kept.signature === signature || isHeld(kept.node))) return kept.node;
     const words = activityWords(entry);
     const node = el("li", "activity");
     node.dataset.id = entry.key;
@@ -128,6 +134,7 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
               "Put the files back as they were before this? A file that was changed again since then is left alone.",
             yes: "Undo it",
             no: "Leave it",
+            about: `${words.title}, ${entry.detail}`,
           },
           async () => {
             const result = await handlers.everyday
@@ -140,7 +147,7 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
       );
       node.appendChild(back);
     }
-    rows.set(entry.key, { signature, node });
+    rows.set(entry.key, { entry, signature, node });
     return node;
   };
 
@@ -166,8 +173,15 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
           entry.detail.toLowerCase().includes(asked) ||
           activityWords(entry).title.toLowerCase().includes(asked)),
     );
-    more.hidden = !page.more || limit >= MAX_ACTIVITY;
-    if (found.length === 0) {
+    const visible = found.slice(0, shown);
+    // What he is about to undo stays, also when he searches on or much else came since.
+    for (const { entry, node } of rows.values()) {
+      if (!isHeld(node) || visible.some(({ key }) => key === entry.key)) continue;
+      const at = visible.findIndex((other) => other.at < entry.at);
+      visible.splice(at < 0 ? visible.length : at, 0, entry);
+    }
+    more.hidden = found.length <= shown && (isWhole(page) || narrowed());
+    if (visible.length === 0) {
       setChildren(list, [
         page.entries.length === 0
           ? emptyState(
@@ -175,13 +189,21 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
               "Nothing yet",
               "As soon as she does something on your PC, it shows up here, with what came of it.",
             )
-          : emptyState("ask", "Nothing found", "Try another word, or show everything."),
+          : isWhole(page)
+            ? emptyState("ask", "Nothing found", "Try another word, or show everything.")
+            : readingAll
+              ? loadingState("Looking through everything she did.")
+              : problemState(
+                  "Not found among the newest",
+                  "What she did before could not be read right now.",
+                  readAll,
+                ),
       ]);
       return;
     }
     const now = new Date();
     const groups = new Map<string, HTMLElement[]>();
-    for (const entry of found) {
+    for (const entry of visible) {
       const day = dayWords(entry.at, now);
       const members = groups.get(day) ?? [];
       members.push(rowFor(entry));
@@ -200,29 +222,72 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
         return section;
       }),
     );
-    const present = new Set(page.entries.map((entry) => entry.key));
+    const present = new Set(visible.map((entry) => entry.key));
     for (const key of rows.keys()) if (!present.has(key)) rows.delete(key);
     for (const day of days.keys()) if (!groups.has(day)) days.delete(day);
   };
 
-  async function reload(): Promise<void> {
-    page = await handlers.everyday
-      .listActivity(limit)
+  onRelease(list, () => keepPlace(list, draw));
+
+  const narrowed = (): boolean => query.trim() !== "" || filter !== "all";
+  const isWhole = (read: ActivityPage): boolean => !read.more || read.entries.length >= MAX_ACTIVITY;
+  const ask = (count: number): Promise<ActivityPage> =>
+    handlers.everyday
+      .listActivity(count)
       .catch((): ActivityPage => ({ ok: false, entries: [], more: false }));
+
+  async function reload(): Promise<void> {
+    const read = await ask(narrowed() ? MAX_ACTIVITY : Math.min(MAX_ACTIVITY, shown));
+    if (!read.ok && page?.ok) {
+      handlers.setStatus("Her record can't be read right now. What you see is from before.");
+    } else {
+      page = read;
+    }
     keepPlace(list, draw);
   }
 
+  /** She did something: only the newest are read, however far back he has read or searched. */
+  async function renew(): Promise<void> {
+    if (!page?.ok || page.entries.length <= ACTIVITY_PAGE) return reload();
+    const newest = await ask(ACTIVITY_PAGE);
+    const last = newest.entries.at(-1);
+    if (!newest.ok || !last) return;
+    const keys = new Set(newest.entries.map(({ key }) => key));
+    // Nothing in common: more was done since than was read now.
+    if (!page.entries.some(({ key }) => keys.has(key))) return reload();
+    const before = page.entries.filter(({ key, at }) => !keys.has(key) && at <= last.at);
+    page = { ...page, entries: [...newest.entries, ...before] };
+    keepPlace(list, draw);
+  }
+
+  /** A search goes through all of her record, and not only what was read of it so far. */
+  async function readAll(): Promise<void> {
+    if (readingAll || !page?.ok || isWhole(page)) return;
+    readingAll = true;
+    draw();
+    const whole = await ask(MAX_ACTIVITY);
+    if (whole.ok) page = whole;
+    readingAll = false;
+    keepPlace(list, draw);
+  }
+  const look = (): void => {
+    shown = ACTIVITY_PAGE;
+    draw();
+    if (narrowed()) void readAll();
+  };
+
   search.addEventListener("input", () => {
     query = search.value;
-    draw();
+    look();
   });
   choose.addEventListener("change", () => {
     filter = choose.value as Filter;
-    draw();
+    look();
   });
   onPress(more, async () => {
-    limit = Math.min(MAX_ACTIVITY, limit + ACTIVITY_PAGE);
-    await reload();
+    shown += ACTIVITY_PAGE;
+    if (page && !isWhole(page) && shown > page.entries.length) await reload();
+    else keepPlace(list, draw);
   });
-  return { expert, reload };
+  return { expert, reload, renew };
 }

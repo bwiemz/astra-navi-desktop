@@ -24,7 +24,7 @@ import {
   renderWorkbenchCredentialDisclosurePanel,
   type CredentialDisclosureUiState,
 } from "./credentialDisclosurePanel.ts";
-import { loadingState, problemState } from "./dom.ts";
+import { loadingState, onPress, problemState } from "./dom.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchHomeClusterPanel, type HomeClusterUiState } from "./homeClusterPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
@@ -78,6 +78,7 @@ const questionsEl = requireEl<HTMLElement>("wb-questions");
 const labEl = requireEl<HTMLDetailsElement>("wb-lab");
 const newTaskBtn = requireEl<HTMLButtonElement>("wb-new-task");
 const refreshBtn = requireEl<HTMLButtonElement>("wb-refresh");
+const awayEl = requireEl<HTMLElement>("wb-away");
 const panelMap: Record<WorkbenchTab, HTMLElement> = {
   missions: requireEl<HTMLElement>("panel-missions"),
   memory: requireEl<HTMLElement>("panel-memory"),
@@ -169,14 +170,18 @@ const sentence = (error: unknown): string =>
     "",
   );
 
-/** One thing he asked for: what came of it in words, then the page read again. */
-async function act(work: () => Promise<{ ok: boolean; message: string }>): Promise<void> {
+/** One thing he asked for: what came of it in words, then the page read again. False if it failed. */
+async function act(work: () => Promise<{ ok: boolean; message: string }>): Promise<boolean> {
+  let ok = false;
   try {
-    setStatus((await work()).message);
+    const result = await work();
+    ok = result.ok;
+    setStatus(result.message);
   } catch (error) {
     setStatus(sentence(error));
   }
   await refresh();
+  return ok;
 }
 
 // Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
@@ -276,7 +281,7 @@ function afterRepairRead(): void {
 window.workbench.onRepairsChanged(() => void refreshRepairLog());
 
 /** Saves an exported task as a file, or puts it on the clipboard where that can't be done. */
-async function saveExport(id: string, bundle: string, message: string): Promise<void> {
+async function saveExport(id: string, bundle: string, message: string): Promise<string> {
   try {
     const url = URL.createObjectURL(new Blob([bundle], { type: "application/json" }));
     const link = document.createElement("a");
@@ -284,13 +289,13 @@ async function saveExport(id: string, bundle: string, message: string): Promise<
     link.download = `workflow-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.bundle.json`;
     link.click();
     URL.revokeObjectURL(url);
-    setStatus(`${message} It is in your downloads.`);
+    return `${message} It is in your downloads.`;
   } catch {
     try {
       await navigator.clipboard.writeText(bundle);
-      setStatus(`${message} It is on your clipboard.`);
+      return `${message} It is on your clipboard.`;
     } catch {
-      setStatus("The task could not be saved as a file.");
+      return "The task could not be saved as a file.";
     }
   }
 }
@@ -300,18 +305,14 @@ function drawTasks(): void {
   renderMissionsPanel(
     panelMap.missions,
     lastMc.missions,
-    async (id, action) => {
-      try {
+    (id, action) =>
+      act(async () => {
         const res = await bridge.missionControl.actMission(id, action);
-        setStatus(res.message);
-        if (String(action) === "workflow:export" && res.ok && typeof res.result === "string") {
-          await saveExport(id, res.result, res.message);
+        if (String(action) !== "workflow:export" || !res.ok || typeof res.result !== "string") {
+          return res;
         }
-      } catch (error) {
-        setStatus(sentence(error));
-      }
-      await refresh();
-    },
+        return { ok: true, message: await saveExport(id, res.result, res.message) };
+      }),
     {
       missionInbox: lastMc.missionInbox,
       agentQueue: lastMc.agentQueue,
@@ -437,6 +438,36 @@ function drawAutomations(): void {
   );
 }
 
+type Work = MissionControlM4Snapshot;
+type Part = NonNullable<Work["unread"]>[number];
+
+/** What she did not answer for this time is shown as it was read before, never as empty. */
+function withWhatWasRead(next: Work, before: Work | null): Work {
+  if (!next.unread || !before) return next;
+  const kept = (part: Part): boolean =>
+    next.unread?.includes(part) === true && before.unread?.includes(part) !== true;
+  return {
+    ...next,
+    ...(kept("missions") ? { missions: before.missions, missionInbox: before.missionInbox } : {}),
+    ...(kept("memories") ? { memories: before.memories } : {}),
+    // From here on only what was never read at all.
+    unread: next.unread.filter((part) => !kept(part)),
+  };
+}
+/** Throws when this list was never read: the page then says so, and offers to try again. */
+function mustBeRead(part: Part): void {
+  if (lastMc?.unread?.includes(part)) throw new Error("Her background service does not answer.");
+}
+
+const AWAY_RETRY_MS = 10_000;
+let awayRetry: ReturnType<typeof setTimeout> | undefined;
+/** Says that what he sees is from before, for as long as it is, and looks again by itself. */
+function sayAway(away: boolean): void {
+  awayEl.hidden = !away;
+  clearTimeout(awayRetry);
+  awayRetry = away ? setTimeout(workMayHaveChanged, AWAY_RETRY_MS) : undefined;
+}
+
 /** Her tasks, questions and notes, which more than one page and the count show. */
 async function readWork(): Promise<void> {
   const [mcRes, goalsRes] = await Promise.allSettled([
@@ -445,7 +476,9 @@ async function readWork(): Promise<void> {
   ]);
   if (goalsRes.status === "fulfilled") lastDurableHtn = goalsRes.value;
   if (mcRes.status === "rejected") throw mcRes.reason;
-  lastMc = mcRes.value as MissionControlM4Snapshot;
+  const next = mcRes.value as Work;
+  lastMc = withWhatWasRead(next, lastMc);
+  sayAway((next.unread?.length ?? 0) > 0);
   drawQuestions();
 }
 
@@ -458,10 +491,12 @@ let avatarPanel: ReturnType<typeof createWorkbenchAvatarPanel> | null = null;
 const loaders: Record<WorkbenchTab, () => Promise<void>> = {
   missions: async () => {
     await readWork();
+    mustBeRead("missions");
     drawTasks();
   },
   memory: async () => {
     await readWork();
+    mustBeRead("memories");
     drawMemory();
   },
   policy: async () => {
@@ -478,22 +513,33 @@ const loaders: Record<WorkbenchTab, () => Promise<void>> = {
       activity = createActivityView(panelMap.xray, { everyday: bridge.everyday, setStatus });
       activity.expert.append(xrayHost, probesHost);
     }
-    const [xray, probes] = await Promise.all([
-      bridge.studioTools.getTurnXraySnapshot(),
-      bridge.whiteBoxProbes.getSnapshot(),
+    const refresh = (): Promise<void> => load("xray");
+    // What she did is there without the technical details, and a detail without the other.
+    const detail = (host: HTMLElement, draw: () => Promise<void>): Promise<void> =>
+      draw().catch((error: unknown) => {
+        host.replaceChildren(
+          problemState("This can't be shown right now", "Nothing is lost.", refresh, sentence(error)),
+        );
+      });
+    await Promise.all([
       activity.reload(),
+      detail(xrayHost, async () => {
+        const xray = await bridge.studioTools.getTurnXraySnapshot();
+        renderWorkbenchXrayPanel(xrayHost, xray, xrayState, {
+          studio: bridge.studioTools,
+          setStatus,
+          refresh,
+        });
+      }),
+      detail(probesHost, async () => {
+        const probes = await bridge.whiteBoxProbes.getSnapshot();
+        renderWorkbenchTurnXrayProbePanel(probesHost, probes, {
+          whiteBoxProbes: bridge.whiteBoxProbes,
+          setStatus,
+          refresh,
+        });
+      }),
     ]);
-    const reload = (): Promise<void> => load("xray");
-    renderWorkbenchXrayPanel(xrayHost, xray, xrayState, {
-      studio: bridge.studioTools,
-      setStatus,
-      refresh: reload,
-    });
-    renderWorkbenchTurnXrayProbePanel(probesHost, probes, {
-      whiteBoxProbes: bridge.whiteBoxProbes,
-      setStatus,
-      refresh: reload,
-    });
   },
   audio: () => {
     panelMap.audio.replaceChildren();
@@ -670,7 +716,6 @@ async function load(tab: WorkbenchTab): Promise<void> {
     loaded.add(tab);
   } catch (error) {
     if (first && !loaded.has(tab)) {
-      activity = tab === "xray" ? null : activity;
       host.replaceChildren(
         problemState(
           "This page can't be shown right now",
@@ -751,15 +796,18 @@ bridge.onSelectTab((tab) => {
   void refresh();
 });
 
+/** These pages read her tasks and questions themselves; on the others only the count needs them. */
+const READS_WORK: ReadonlySet<WorkbenchTab> = new Set(["missions", "memory", "policy"]);
+const readCount = (): Promise<void> =>
+  READS_WORK.has(activeTab)
+    ? Promise.resolve()
+    : readWork().catch((error: unknown) => setStatus(sentence(error)));
+
 /** Reads the page he is on again, and how many questions wait. */
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const readsWork = activeTab === "missions" || activeTab === "memory" || activeTab === "policy";
-    await Promise.all([
-      load(activeTab),
-      ...(readsWork ? [] : [readWork().catch((error: unknown) => setStatus(sentence(error)))]),
-    ]);
+    await Promise.all([load(activeTab), readCount()]);
   } finally {
     refreshBtn.disabled = false;
     afterRepairRead();
@@ -767,6 +815,7 @@ async function refresh(): Promise<void> {
 }
 
 refreshBtn.addEventListener("click", () => void refresh());
+onPress(requireEl<HTMLButtonElement>("wb-away-again"), refresh);
 newTaskBtn.addEventListener("click", () => openNewTask(panelMap.missions));
 
 // A task moved on or a question came: read a few times a second at most, however fast it goes.
@@ -778,9 +827,12 @@ function workMayHaveChanged(): void {
     workRead = undefined;
     readWork()
       .then(() => {
+        if (LAB.has(activeTab) || activeTab === "policy") return;
+        // The first read of this page did not get through: now it may.
+        if (!loaded.has(activeTab)) return load(activeTab);
         if (activeTab === "missions") drawTasks();
         if (activeTab === "memory") drawMemory();
-        if (activeTab === "xray") return activity?.reload();
+        if (activeTab === "xray") return activity?.renew();
       })
       // The next change, or his next look, reads it again.
       .catch(() => undefined);
@@ -789,7 +841,9 @@ function workMayHaveChanged(): void {
 bridge.onWorkChanged(workMayHaveChanged);
 // What changed while the window was hidden, and the times that say "today".
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !LAB.has(activeTab)) void load(activeTab);
+  if (document.hidden) return;
+  if (!LAB.has(activeTab)) void load(activeTab);
+  void readCount();
 });
 
 selectTab(activeTab);

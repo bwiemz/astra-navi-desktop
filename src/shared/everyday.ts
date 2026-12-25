@@ -30,8 +30,11 @@ export type SnoozeChoice = (typeof SNOOZE_CHOICES)[number];
 export interface ReminderItem {
   readonly id: string;
   readonly text: string;
+  /** When it comes next, which for a daily one that was put off is not its usual time. */
   readonly dueAt: string;
   readonly daily: boolean;
+  /** For a daily one, "HH:MM". Missing from a background service of an older version. */
+  readonly usualTime?: string;
 }
 
 /** `ok` is false when they could not be read, which is not the same as there being none. */

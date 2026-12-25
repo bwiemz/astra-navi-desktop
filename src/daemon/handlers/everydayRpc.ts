@@ -110,9 +110,10 @@ export function buildEverydayRpcHandlers(
       await store.ensureLoaded();
       return {
         ok: true,
-        reminders: store
-          .list()
-          .map(({ id, text: words, dueAt, daily }) => ({ id, text: words, dueAt, daily })),
+        reminders: store.list().map(({ id, text: words, dueAt, daily }) => {
+          const usualTime = daily ? store.usualTime(id) : undefined;
+          return { id, text: words, dueAt, daily, ...(usualTime ? { usualTime } : {}) };
+        }),
       };
     },
     "reminders.snooze": async (params): Promise<EverydayResult> => {
@@ -129,8 +130,11 @@ export function buildEverydayRpcHandlers(
       return { ok: false, message: moved.reason === "not-saved" ? NOT_SAVED : GONE_REMINDER };
     },
     "reminders.cancel": async (params): Promise<EverydayResult> => {
-      const removed = (await deps.getReminders()?.cancel(text(params, "id"))) === true;
-      return { ok: removed, message: removed ? "Reminder deleted." : GONE_REMINDER };
+      const removed = await deps.getReminders()?.cancel(text(params, "id")).catch(() => null);
+      if (removed === null) return { ok: false, message: NOT_SAVED };
+      return removed
+        ? { ok: true, message: "Reminder deleted." }
+        : { ok: false, message: GONE_REMINDER };
     },
     "orders.list": async (): Promise<OrderList> => {
       const orders = deps.getStandingOrders();
@@ -151,13 +155,20 @@ export function buildEverydayRpcHandlers(
     "orders.setPaused": async (params): Promise<EverydayResult> => {
       const paused = params["paused"];
       if (typeof paused !== "boolean") return { ok: false, message: GONE_ORDER };
-      const order = await deps.getStandingOrders()?.setPaused(text(params, "id"), paused);
+      const order = await deps
+        .getStandingOrders()
+        ?.setPaused(text(params, "id"), paused)
+        .catch(() => undefined);
+      if (order === undefined) return { ok: false, message: NOT_SAVED };
       if (!order) return { ok: false, message: GONE_ORDER };
       return { ok: true, message: paused ? "Paused. She does not look." : "She is watching again." };
     },
     "orders.cancel": async (params): Promise<EverydayResult> => {
-      const removed = (await deps.getStandingOrders()?.cancel(text(params, "id"))) === true;
-      return { ok: removed, message: removed ? "Deleted. She stops watching." : GONE_ORDER };
+      const removed = await deps.getStandingOrders()?.cancel(text(params, "id")).catch(() => null);
+      if (removed === null) return { ok: false, message: NOT_SAVED };
+      return removed
+        ? { ok: true, message: "Deleted. She stops watching." }
+        : { ok: false, message: GONE_ORDER };
     },
     "activity.list": async (params): Promise<ActivityPage> => {
       const log = deps.getActionLog();

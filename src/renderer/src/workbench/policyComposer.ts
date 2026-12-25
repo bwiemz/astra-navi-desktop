@@ -19,7 +19,7 @@ export interface AutomationsPageHandlers extends AutomationsHandlers {
   readonly studio: StudioToolsBridge;
   refresh(): Promise<void>;
   onVerifyPolicies(): Promise<MissionControlSnapshot["policyGraph"]>;
-  onSkillAction(id: string, action: "ratify" | "revoke"): Promise<void>;
+  onSkillAction(id: string, action: "ratify" | "revoke"): Promise<unknown>;
   onRunReplay(bundlePath?: string): Promise<ReplayInspectResult>;
 }
 

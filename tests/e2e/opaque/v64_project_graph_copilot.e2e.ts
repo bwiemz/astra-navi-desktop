@@ -505,10 +505,10 @@ export class BossRunner {
             window.workbench.projectGraph &&
             document.getElementById('tab-project-graph') &&
             document.getElementById('panel-project-graph') &&
-            document.getElementById('project-timeline-graph-root')
+            !document.getElementById('wb-subtitle')?.textContent.includes('Loading')
           )`,
           20_000,
-          "Workbench Project Timeline & Graph tab mounted and initialized",
+          "Workbench hydrated",
         );
         expect(wbReady).toBe(true);
 

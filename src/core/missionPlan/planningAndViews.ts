@@ -70,19 +70,19 @@ export function describeFrom(by: AnsweredFrom): string {
   return by.from === "pc" ? "at the PC" : `on the device "${by.name}"`;
 }
 
-/** A short, plain sentence for a cancel's outcome, for Mission Control and the CLI. */
+/** What came of stopping a task, in his words. */
 export function describeCancelOutcome(outcome: MissionCancelOutcome): string {
   switch (outcome) {
     case "cancelled":
-      return "Mission cancelled.";
+      return "Stopped for good. What is done stays done.";
     case "already_cancelled":
-      return "Mission was already cancelled.";
+      return "This task was stopped already.";
     case "already_finished":
-      return "Mission already finished.";
+      return "This task was finished already.";
     case "missing":
-      return "No mission has that id.";
+      return "This task is not there any more.";
     case "failed":
-      return "The mission was halted, but its cancel could not be saved. Try again.";
+      return "She stopped, but that could not be saved. Try again.";
   }
 }
 

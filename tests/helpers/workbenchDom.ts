@@ -24,6 +24,7 @@ export interface HTMLElementLike {
   readonly dataset: Record<string, string | undefined>;
   readonly children: ArrayLike<HTMLElementLike>;
   readonly childElementCount: number;
+  matches(selector: string): boolean;
   querySelector(selector: string): HTMLElementLike | null;
   querySelectorAll(selector: string): ArrayLike<HTMLElementLike> & Iterable<HTMLElementLike>;
   getAttribute(name: string): string | null;
@@ -70,26 +71,75 @@ export function noteScrolls(page: TestPage): string[] {
   return seen;
 }
 
-/** An observer the test drives: `show()` says that what is watched came on the screen. */
-export function watchTheScreen(): { show(): void } {
-  const watching = new Set<(entries: { isIntersecting: boolean }[]) => void>();
+interface Sight {
+  readonly isIntersecting: boolean;
+  readonly boundingClientRect: { readonly width: number };
+  readonly intersectionRect: { readonly width: number };
+}
+const MARK_WIDTH = 400;
+const sight = (seen: number): Sight => ({
+  isIntersecting: seen > 0,
+  boundingClientRect: { width: MARK_WIDTH },
+  intersectionRect: { width: seen },
+});
+
+/**
+ * An observer the test drives: `show()` says that what is watched came on the screen, whole, or
+ * only so many of its 400 pixels.
+ */
+export function watchTheScreen(): { show(width?: number): void } {
+  const watching = new Set<(entries: Sight[]) => void>();
   (globalThis as Record<string, unknown>)["IntersectionObserver"] = class {
-    readonly #tell: (entries: { isIntersecting: boolean }[]) => void;
-    constructor(tell: (entries: { isIntersecting: boolean }[]) => void) {
+    readonly #tell: (entries: Sight[]) => void;
+    constructor(tell: (entries: Sight[]) => void) {
       this.#tell = tell;
     }
     observe(): void {
       watching.add(this.#tell);
-      this.#tell([{ isIntersecting: false }]);
+      this.#tell([sight(0)]);
     }
     disconnect(): void {
       watching.delete(this.#tell);
     }
   };
   return {
-    show: () => {
-      for (const tell of [...watching]) tell([{ isIntersecting: true }]);
+    show: (width = MARK_WIDTH) => {
+      for (const tell of [...watching]) tell([sight(width)]);
     },
+  };
+}
+
+/**
+ * Lays rows out as a browser would, one under the other: happy-dom has no layout. `pointAt` puts
+ * the pointer on a row; `top` is where a row is on the screen now.
+ */
+export function layOutRows(
+  page: TestPage,
+  scroller: HTMLElementLike,
+  selector: string,
+  height = 50,
+): { pointAt(row: HTMLElementLike | null): void; top(row: HTMLElementLike): number } {
+  let pointed: HTMLElementLike | null = null;
+  const proto = page.win.HTMLElement.prototype as unknown as {
+    matches(selector: string): boolean;
+    getBoundingClientRect(): unknown;
+  };
+  const { matches } = proto;
+  proto.matches = function matched(this: HTMLElementLike, asked: string): boolean {
+    return asked === ":hover" ? (this as unknown) === pointed : matches.call(this, asked);
+  };
+  const top = (row: HTMLElementLike): number =>
+    [...scroller.querySelectorAll(selector)].indexOf(row) * height - scroller.scrollTop;
+  proto.getBoundingClientRect = function rect(this: HTMLElementLike): unknown {
+    if (!this.matches(selector)) return { top: 0, bottom: 400, width: 400, height: 400 };
+    const at = top(this);
+    return { top: at, bottom: at + height, width: 400, height };
+  };
+  return {
+    pointAt: (row) => {
+      pointed = row;
+    },
+    top,
   };
 }
 

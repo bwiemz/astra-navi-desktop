@@ -3,7 +3,7 @@ import type { MissionControlAction, MissionDagView } from "../../../shared/missi
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import type { RepairLogView } from "../../../shared/repairEvents.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
-import { button, drawUnlessTyping, el, emptyState, setChildren } from "../workbench/dom.ts";
+import { button, drawUnlessTyping, el, emptyState, keepPlace, setChildren } from "../workbench/dom.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
 import {
   renderDurableHtnPanel,
@@ -60,7 +60,8 @@ export interface MissionsPanelExtraData {
   onError?: (message: string) => void;
 }
 
-type OnAction = (id: string, action: MissionControlAction) => Promise<void>;
+/** False when what he asked for could not be done. */
+type OnAction = (id: string, action: MissionControlAction) => Promise<unknown>;
 
 interface MissionControlBridgeApi {
   getSnapshot?: () => Promise<{
@@ -160,9 +161,8 @@ function createTasksPage(container: HTMLElement): TasksPage {
     return true;
   };
 
-  const dispatch = async (id: string, action: string): Promise<void> => {
-    await onAction(id, action as MissionControlAction);
-  };
+  const dispatch = async (id: string, action: string): Promise<boolean> =>
+    (await onAction(id, action as MissionControlAction)) !== false;
 
   const entries = (): TaskEntry[] => {
     const now = new Date();
@@ -231,7 +231,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
         detail = {
           id: mission.id,
           view: createTaskDetail({
-            act: (action) => onAction(mission.id, action),
+            act: (action) => dispatch(mission.id, action),
             answer: async (questionId, allowed) =>
               (await extra.onAnswer?.(questionId, allowed)) ?? {
                 ok: false,
@@ -249,7 +249,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
       const view: GoalView = key.startsWith("goal:") ? { missionId: key.slice(5) } : "new";
       if (changed("goals", [view, extra.durableHtn])) {
         const { durableHtn, durableHtnActions } = extra;
-        drawUnlessTyping(goalHost, () => {
+        const drawGoals = (): void =>
           renderDurableHtnPanel(
             goalHost,
             durableHtn,
@@ -262,7 +262,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
             },
             view,
           );
-        });
+        drawUnlessTyping(goalHost, () => keepPlace(goalHost, drawGoals));
       }
     }
     setChildren(pane, [
@@ -284,28 +284,30 @@ function createTasksPage(container: HTMLElement): TasksPage {
       const decision = openDecision(inbox, missions);
       const drawn = { ...inbox, nextDecision: decision };
       if (changed("inbox", drawn)) {
-        renderMissionInboxPanel(hosts.inbox, drawn, {
-          onWhereWereWe: (id) => dispatch(id, "inbox:where_were_we"),
-          onStop: (id) => dispatch(id, "inbox:stop"),
-          onUndo: (id) => dispatch(id, "inbox:undo"),
-          onDecide: (id, { decisionId, allow, option }) =>
-            dispatch(
-              id,
-              `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
-            ),
-        });
+        keepPlace(hosts.inbox, () =>
+          renderMissionInboxPanel(hosts.inbox, drawn, {
+            onWhereWereWe: (id) => dispatch(id, "inbox:where_were_we"),
+            onStop: (id) => dispatch(id, "inbox:stop"),
+            onUndo: (id) => dispatch(id, "inbox:undo"),
+            onDecide: (id, { decisionId, allow, option }) =>
+              dispatch(
+                id,
+                `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
+              ),
+          }),
+        );
       }
     }
     if (extra.agentQueue && changed("jobs", extra.agentQueue)) {
       const jobs = extra.agentQueue;
-      drawUnlessTyping(hosts.jobs, () => {
+      keepPlace(hosts.jobs, () =>
         renderAgentQueuePanel(hosts.jobs, jobs, {
           onPause: (id) => dispatch(id, "queue:pause"),
           onResume: (id) => dispatch(id, "queue:resume"),
           onCancel: (id) => dispatch(id, "queue:cancel"),
           onEnqueue: (title, priority) => dispatch(title, `queue:enqueue:${priority}`),
-        });
-      });
+        }),
+      );
     }
     if (extra.workspaces && changed("screens", extra.workspaces)) {
       const api = getMissionControlApi();
