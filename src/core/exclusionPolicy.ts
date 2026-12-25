@@ -152,6 +152,9 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
 /** Names known to be clear that are kept while one command's files are gone through. */
 const MAX_CLEAR_NAMES = 100_000;
 
+/** Folders above a path that are compared with the rules, from the top. */
+const MOST_ABOVE = 100;
+
 /** Where a rule about paths applies. */
 interface RulePlace {
   /** As the user wrote it. */
@@ -412,8 +415,11 @@ export class ExclusionPolicy {
     return this.pathRuleFor(rawPath, includeLocked) !== null;
   }
 
-  /** The pattern of the first rule that names `rawPath`; with `within` also what is in it. */
-  private pathRuleFor(rawPath: string, includeLocked: boolean, within = false): string | null {
+  /**
+   * The pattern of the first rule that names `rawPath`; as a `place` also of one that names what
+   * is in it, or a folder it is in.
+   */
+  private pathRuleFor(rawPath: string, includeLocked: boolean, place = false): string | null {
     const trimmed = rawPath.trim();
     if (!trimmed) return null;
     const candidates = new Set<string>([trimmed]);
@@ -442,7 +448,16 @@ export class ExclusionPolicy {
         const posixDirect = normalizePosix(posix.normalize(expanded), this.caseInsensitivePaths);
         if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
       }
-      if (within) pathVariants.push(...pathVariants.map((p) => `${p}/__astra_excl_probe__`));
+      if (place) {
+        for (const path of [...pathVariants]) {
+          pathVariants.push(`${path}/__astra_excl_probe__`);
+          let end = path.indexOf("/", 1);
+          for (let above = 0; end !== -1 && above < MOST_ABOVE; above += 1) {
+            pathVariants.push(path.slice(0, end));
+            end = path.indexOf("/", end + 1);
+          }
+        }
+      }
       for (const rule of rules) {
         for (const glob of rule.paths) {
           for (const re of this.pathRegExpsFor(glob)) {
@@ -507,7 +522,7 @@ export class ExclusionPolicy {
     return false;
   }
 
-  /** Whether the user's own rules keep `path` private, or all that is in it. */
+  /** Whether the user's own rules keep `path` private, all that is in it, or a folder it is in. */
   isCustomExcludedPlace(path: string): boolean {
     return this.hasCustomPathRules() && this.pathRuleFor(path, false, true) !== null;
   }
