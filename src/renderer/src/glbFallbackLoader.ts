@@ -35,6 +35,7 @@ import {
   type GltfSkin,
   type GltfTexture,
 } from "../../shared/vrm.ts";
+import { shareOneMorphShader } from "./stage/morphShader.ts";
 
 /**
  * Pure TypeScript & `@babylonjs/core` Fallback Loader for plain `.glb` & `.gltf` meshes,
@@ -1107,6 +1108,8 @@ function buildFallbackRigFromDocument(
 
           if (prim.targets && prim.targets.length > 0) {
             const manager = new MorphTargetManager(scene);
+            // All shapes are stored once at the end, instead of all so far again with each one.
+            manager.areUpdatesFrozen = true;
             mesh.morphTargetManager = manager;
             morphManagers.push(manager);
             const targetList = prim.targets.slice(0, MAX_MORPH_TARGETS_PER_PRIM);
@@ -1134,6 +1137,8 @@ function buildFallbackRigFromDocument(
               list.push(target);
               morphTargetsByName.set(targetName, list);
             }
+            shareOneMorphShader(manager, scene.getEngine().getCaps().maxVertexUniformVectors);
+            manager.areUpdatesFrozen = false;
           }
 
           meshes.push(mesh);

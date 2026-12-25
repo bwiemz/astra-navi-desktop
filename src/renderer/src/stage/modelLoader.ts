@@ -33,6 +33,7 @@ import type { Canvas2DContextLike } from "../canvas2dStage.ts";
 import { loadVrmIntoScene, type LoadedVrmRig } from "../vrmLoader.ts";
 import type { VrmaStageBridge } from "../vrmaStageBridge.ts";
 import { TALK_MORPHS, VRM_VISEME_CANDIDATES } from "./expressions.ts";
+import { shareOneMorphShader } from "./morphShader.ts";
 import type {
   ReachAccess,
   Rig,
@@ -483,6 +484,11 @@ export async function loadMmdRigFromUrl(params: {
     throw error;
   }
 
+  const { maxVertexUniformVectors } = scene.getEngine().getCaps();
+  for (const part of [mesh, ...mesh.getChildMeshes()]) {
+    shareOneMorphShader(part.morphTargetManager, maxVertexUniformVectors);
+  }
+
   const bone = (...names: string[]): IMmdRuntimeLinkedBone | null => {
     for (const name of names) {
       const found = model.runtimeBones.find((candidate) => candidate.name === name);
@@ -703,7 +709,9 @@ export async function playMotionClipBytes(params: {
     const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     const animation = await loader.loadFromBufferAsync(name, buffer);
     const handle = rig.mmdModel.createRuntimeAnimation(animation);
-    rig.mmdModel.setRuntimeAnimation(handle);
+    // Not to set how many face shapes may move: it would count the clip's alone, and stay so
+    // after it, when her own (a word, a blink on top of a smile) would then not all show.
+    rig.mmdModel.setRuntimeAnimation(handle, false);
     params.setActiveVmd({
       name,
       handle,
