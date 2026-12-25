@@ -3,10 +3,10 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
+import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
 import {
   buildToolActionDedupKey,
   DEFAULT_MAX_TOOL_STEPS,
-  extractRequestedRepeatCount,
   runSharedToolLoop,
   type SharedToolCall,
   type SharedToolExecutionRecord,
@@ -325,11 +325,15 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     }
   });
 
-  it("skips the immediate repeat of a ring, a message, a reminder and an agenda entry", async () => {
+  it("skips the immediate repeat of a ring, a message, a reminder, an entry and a job", async () => {
     const stutters: Script = [
       ["phone", { action: "ring" }],
       ["phone", { action: "send_text", text: "On my way" }],
       ["set_reminder", { text: "tea", in_minutes: 5 }],
+      ["start_mission", { goal: "compare electric bikes" }],
+      ["research", { question: "electric bikes" }],
+      ["keep_watch", { path: "/srv" }],
+      ["deck_log", { entry: "The engine is done" }],
       ["agenda", { action: "add", title: "Dentist", start: "2026-03-02 09:00" }],
       ["sound", { action: "pause" }],
     ];
@@ -396,6 +400,84 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     ]) {
       expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(1);
     }
+  });
+
+  it("counts only where he speaks of that action, not a time or a number told of something else", async () => {
+    type Asked = readonly [request: string, tool: string, params: Record<string, unknown>];
+    const next = ["sound", { action: "next" }] as const;
+    const ring = ["phone", { action: "ring" }] as const;
+    const text = (words: string) => ["phone", { action: "send_text", text: words }] as const;
+    const once: Asked[] = [
+      ["Text my phone: I'm at work until six", ...text("I'm at work until six")],
+      ["text my phone that I'm at work until six", ...text("At work till 6")],
+      ["6時までに帰るってスマホに送って", ...text("6時までに帰る")],
+      ["read my two messages and text my phone that I saw them", ...text("Saw them")],
+      ["remind me about several things at 5", "set_reminder", { text: "several things", at: "17:00" }],
+      ["remind me at 8 to take my pills three times a day", "set_reminder", { text: "pills", at: "8:00" }],
+      ["skip this song and mute the notifications until lunch", ...next],
+      ["read my two messages and skip this song", ...next],
+      ["work on the report until lunch and skip this song", ...next],
+      ["skip this and don't stop the music", ...next],
+      ["that was great, skip it again", ...next],
+      ["mute the sound until six", "sound", { action: "mute" }],
+      ["pause the music till I'm back", "sound", { action: "pause" }],
+    ];
+    for (const [request, tool, params] of once) {
+      expect(extractRequestedRepeatCount(request, tool, params), request).toBe(1);
+      const { ran } = await play(request, [
+        [tool, params],
+        [tool, params],
+      ]);
+      expect(ran, request).toHaveLength(1);
+    }
+    for (const [request, tool, params] of [
+      ["ring my phone until I pick up", ...ring],
+      ["ring my phone, until I pick up", ...ring],
+      ["ring my phone and don't stop until I find it", ...ring],
+      ["ring my phone, wait, and once more", ...ring],
+      ["見つけるまで鳴らして", ...ring],
+      ["skip this and then another one", ...next],
+    ] satisfies Asked[]) {
+      expect(extractRequestedRepeatCount(request, tool, params), request).toBe(Infinity);
+    }
+  });
+
+  it("knows two of them in the words people use", () => {
+    const asked: [request: string, tool: string, action: string, times: number][] = [
+      ["skip both of these songs", "sound", "next", 2],
+      ["skip these two", "sound", "next", 2],
+      ["skip this one and the one after it", "sound", "next", 2],
+      ["skip this one and the next one", "sound", "next", 2],
+      ["double skip", "sound", "next", 2],
+      ["next song, then two more songs", "sound", "next", 3],
+      ["salta dos canciones", "sound", "next", 2],
+      ["Überspringe zwei Lieder", "sound", "next", 2],
+      ["Überspringe zweimal", "sound", "next", 2],
+      ["haz sonar mi teléfono dos veces", "phone", "ring", 2],
+      ["fais sonner mon téléphone deux fois", "phone", "ring", 2],
+      ["전화 두 번 울려줘", "phone", "ring", 2],
+      ["text my phone hi three times", "phone", "send_text", 3],
+      ["do it three times", "phone", "ring", 3],
+    ];
+    for (const [request, tool, action, times] of asked) {
+      expect(extractRequestedRepeatCount(request, tool, { action, text: "hi" }), request).toBe(times);
+    }
+    for (const request of [
+      "skip to track 5",
+      "skip a couple of minutes ahead",
+      "skip the song and then the two ads",
+      "skip this song and ring both phones",
+    ]) {
+      expect(extractRequestedRepeatCount(request, "sound", { action: "next" }), request).toBe(1);
+    }
+  });
+
+  it("reads a very long request quickly", () => {
+    const started = performance.now();
+    for (const filler of [" ".repeat(60_000), "again and ".repeat(6_000), "a b ".repeat(15_000)]) {
+      extractRequestedRepeatCount(`skip ${filler} this`, "sound", { action: "next" });
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("reads the request itself, not the notes and times the prompt carries along", async () => {

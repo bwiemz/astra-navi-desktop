@@ -7,6 +7,7 @@ import {
   type ContextFoldStats,
   type FoldBranchRecord,
 } from "./contextFolding.ts";
+import { extractRequestedRepeatCount } from "./repeatRequest.ts";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
 import { TOOL_REPORTED_FAILURE_PATTERN } from "./toolFailureWords.ts";
@@ -582,50 +583,12 @@ const ONE_SHOT_ACTIONS: Readonly<Record<string, ReadonlySet<string> | "every cal
   phone: new Set(["ring", "ping", "send_text", "send_link", "send_file"]),
   agenda: new Set(["add"]),
   set_reminder: "every call",
+  // Each would start the same work, or keep the same line, a second time.
+  start_mission: "every call",
+  research: "every call",
+  keep_watch: "every call",
+  deck_log: "every call",
 };
-
-const COUNT_WORDS: Readonly<Record<string, number>> = {
-  two: 2,
-  twice: 2,
-  three: 3,
-  thrice: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  seven: 7,
-  eight: 8,
-  nine: 9,
-  ten: 10,
-  二: 2,
-  两: 2,
-  兩: 2,
-  三: 3,
-  四: 4,
-  五: 5,
-  六: 6,
-  七: 7,
-  八: 8,
-  九: 9,
-  十: 10,
-};
-
-const COUNT_PATTERN = String.raw`(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)`;
-
-/** "three times", "3x", "the next two songs", "3 veces", "三回". */
-const COUNTED_REPEAT_RE = new RegExp(
-  String.raw`\b${COUNT_PATTERN}\s*(?:x\b|(?:more\s+)?(?:times|tracks|songs|messages|veces|fois|mal|vezes|volte)\b)|(\d{1,2}|[二两兩三四五六七八九十])\s*(?:回|曲|次|首|번|곡)`,
-  "i",
-);
-
-/** "skip ahead three", "go back 2": a number of songs with the word left out, never a stretch of time. */
-const COUNTED_SKIP_RE = new RegExp(
-  String.raw`\b(?:skip|jump|advance|forward|ahead|back|next|previous|last)\s+${COUNT_PATTERN}\b(?!\s*(?:s|secs?|seconds?|mins?|minutes?|hours?|%|percent)\b)`,
-  "i",
-);
-
-/** Asked for as often as it takes, without a number: the step ceiling is then the only limit. */
-const OPEN_ENDED_REPEAT_RE =
-  /\b(?:until|till|repeatedly|over\s+and\s+over|again\s+and\s+again|(?:and|then)\s+(?:[\w']+\s+){0,4}again|keep(?:\s+on)?\s+\w+ing|multiple\s+times|several|a\s+few(?!\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?)\b))\b|まで|何度も|直到|까지/i;
 
 function canonicalizeStableJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
@@ -643,38 +606,6 @@ function canonicalizeStableJson(value: unknown): string {
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeStableJson(rec[k])}`).join(",")}}`;
   }
   return JSON.stringify(String(value));
-}
-
-function parseRepeatCountToken(raw: string | undefined): number | null {
-  const clean = (raw ?? "").trim().toLowerCase();
-  if (/^\d+$/.test(clean)) return Math.max(1, Number.parseInt(clean, 10));
-  return COUNT_WORDS[clean] ?? null;
-}
-
-/**
- * How often in a row the request itself asks for this action ("skip 3 tracks", "twice",
- * "ring it until I answer"); `Infinity` when it gives no number. Defaults to `1`.
- */
-export function extractRequestedRepeatCount(
-  userPrompt: string | undefined,
-  toolName: string,
-  params: Record<string, unknown>,
-): number {
-  const prompt = (userPrompt ?? "").trim();
-  if (!prompt) return 1;
-  if (OPEN_ENDED_REPEAT_RE.test(prompt)) return Number.POSITIVE_INFINITY;
-  const counted = COUNTED_REPEAT_RE.exec(prompt);
-  const fromCount = parseRepeatCountToken(counted?.[1] ?? counted?.[2]);
-  if (fromCount !== null) return fromCount;
-  if (
-    toolName.trim().toLowerCase() === "sound" &&
-    /^(?:next|prev(?:ious)?)$/i.test(String(params["action"] ?? "").trim())
-  ) {
-    const fromSkip = parseRepeatCountToken(COUNTED_SKIP_RE.exec(prompt)?.[1]);
-    if (fromSkip !== null) return fromSkip;
-  }
-  if (/\bthrice\b/i.test(prompt)) return 3;
-  return /\b(?:twice|(?:a|the\s+next)\s+couple)\b/i.test(prompt) ? 2 : 1;
 }
 
 /**
