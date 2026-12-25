@@ -5,11 +5,12 @@ import {
   commandKind,
   commonName,
   programName,
+  SYSTEM_FOLDER,
   type CommandKind,
 } from "./commandKinds.ts";
 import { extractShellInterpreterScript } from "./riskRules/shellUnwrap.ts";
 import { SHELL_INTERPRETER_CMDS } from "./riskRules/shared.ts";
-import { scanShell, type SimpleCommand, type Subshell } from "./shellWords.ts";
+import { scanShell, type Redirect, type SimpleCommand, type Subshell } from "./shellWords.ts";
 
 /** One command of a command line: what it does, and what tells whether it was run. */
 export interface CommandStep {
@@ -18,6 +19,11 @@ export interface CommandStep {
   readonly does: string;
   /** The folder it runs in, seen from the one the line starts in; "" for that one. */
   readonly folder: string;
+  /**
+   * The same two by the file the program is: its name alone, and the folder that file is in.
+   * "cd app && ./x.sh" and "app/x.sh" have these in common, and may well be one deed.
+   */
+  readonly file: { readonly does: string; readonly folder: string };
   /** Stands for what is handed to it (a pipe, a here document, a file); "" for nothing. */
   readonly input: string;
   /**
@@ -32,11 +38,13 @@ export interface CommandStep {
 /** What the commands of a pipeline so far hand to the next one. */
 interface Piped {
   readonly input: string;
+  /** The file it is, when all they do is "cat" that one. */
+  readonly file: string | null;
   /** One of them does more than look. */
   readonly works: boolean;
 }
 
-const NOTHING_PIPED: Piped = { input: "", works: false };
+const NOTHING_PIPED: Piped = { input: "", file: null, works: false };
 
 /** How deep "bash -c '...'" is read. */
 const MAX_NESTED_LINES = 3;
@@ -46,6 +54,8 @@ const PIPE = /^\|&?$/;
 const CHANGES_FOLDER = /^(?:cd|chdir|pushd|set-location)$/i;
 /** Files that keep nothing and hand over nothing. */
 const NO_FILE = /^(?:\/dev\/(?:null|stderr|stdout|tty)|\$null|nul)$/i;
+/** The folder a line is in, spelled out by the line itself. */
+const THIS_FOLDER = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|%CD%)(?=[\\/])/;
 const TEMPORARY = /^(?:\/tmp\/|\/var\/tmp\/|\$\{?TMPDIR\b|%TE?MP%)/i;
 
 function digest(text: string): string {
@@ -62,6 +72,13 @@ function folderIn(outer: string, inner: string): string {
   const whole = isAbsoluteFolder(inner) ? inner : posix.join(outer, inner);
   const short = posix.normalize(whole).replace(/(?<=.)\/$/, "");
   return short === "." ? "" : short;
+}
+
+/** The word that names a program, written one way however its path is. */
+function programWord(word: string): string {
+  if (!/[\\/]/.test(word)) return commonName(word);
+  const path = posix.normalize(word.replace(THIS_FOLDER, ".").replace(/\\/g, "/"));
+  return SYSTEM_FOLDER.test(path) ? commonName(posix.basename(path)) : path;
 }
 
 /** True for a file beside the code or a temporary one: where a log or a listing is put. */
@@ -86,6 +103,7 @@ function inlineScript(program: string, words: readonly string[]): string | null 
     const at = words.findIndex((word) => /^\/[ck]$/i.test(word));
     return at < 0 ? null : words.slice(at + 1).join(" ");
   }
+  if (program === "eval") return words.slice(1).join(" ");
   const shell = program === "powershell" ? "pwsh" : program;
   if (!SHELL_INTERPRETER_CMDS.has(shell)) return null;
   const tokens = words.map((value) => ({ value, wasQuoted: false }));
@@ -94,12 +112,40 @@ function inlineScript(program: string, words: readonly string[]): string | null 
 
 /** The words from the script on when a shell is told to run one: "bash x.sh" is "./x.sh". */
 function fromItsScript(program: string, words: readonly string[]): readonly string[] {
-  if (!SHELL_INTERPRETER_CMDS.has(program) && program !== "powershell") return words;
+  if (program === "." || program === "source") {
+    // One that only sets up the shell reading it ("source .venv/bin/activate") stays that.
+    if (commandKind(words) === "look") return words;
+  } else if (!SHELL_INTERPRETER_CMDS.has(program) && program !== "powershell") return words;
   const at = words.findIndex((word, index) => index > 0 && !word.startsWith("-"));
   const script = words[at];
   if (script === undefined) return words;
   // By its path: "bash test" runs a file of that name, not the shell's own `test`.
   return [/[\\/]/.test(script) ? script : `./${script}`, ...words.slice(at + 1)];
+}
+
+/**
+ * The script a shell reads from what it is handed: a file ("bash < x.sh", "cat x.sh | sh"), or
+ * lines written out on the spot ("bash <<E").
+ */
+function handedScript(
+  words: readonly string[],
+  inputs: readonly Redirect[],
+  piped: Piped,
+): { readonly file: string } | { readonly lines: string } | null {
+  const [first = "", ...args] = words;
+  if (!SHELL_INTERPRETER_CMDS.has(programName(first))) return null;
+  if (args.some((arg) => !arg.startsWith("-"))) return null;
+  const [input] = inputs;
+  if (input === undefined) return piped.file === null ? null : { file: piped.file };
+  if (inputs.length > 1) return null;
+  return input.op === "<" ? { file: input.text } : { lines: input.body ?? input.text };
+}
+
+/** The file a command does nothing but show, or null. */
+function shownFile(command: SimpleCommand): string | null {
+  const [program, file, ...more] = command.words.map((word) => word.text);
+  const isPlain = command.redirects.length === 0 && more.length === 0;
+  return program === "cat" && isPlain && file && !file.startsWith("-") ? file : null;
 }
 
 /** Reads the commands of one line in order, keeping track of the folder and of what ends it. */
@@ -136,6 +182,7 @@ class LineReader {
       if (!isPiped || command.conditional) needs = this.needsOf(command, at);
       const steps = this.stepsOf(command, needs, piped);
       pipeline = {
+        file: isPiped ? null : shownFile(command),
         input: digest([piped.input, ...steps.map((step) => step.does)].join("\n")),
         works: piped.works || steps.some((step) => step.kind !== "look"),
       };
@@ -166,9 +213,13 @@ class LineReader {
       const target = args.findLast((arg) => !/^(?:-[LPe@]+|--|\/d)$/i.test(arg)) ?? "~";
       this.folders.set(subshell, folderIn(this.folderOf(subshell), target.replace(/\\/g, "/")));
     } else if (first === "set") {
-      if (args.some((arg) => /^-[a-z]*e|^errexit$/.test(arg))) this.endsOnFailure = true;
+      if (args.some((arg) => /^-[a-z]*e|^errexit$/.test(arg))) {
+        if (subshell === null) this.endsOnFailure = true;
+        else this.mayHaveEnded = true;
+      }
     } else if (first === "exit" || first === "return") {
-      if (/^[1-9]/.test(args[0] ?? "")) this.endsOnFailure = true;
+      // Inside brackets it ends those alone, and how the line ends does not tell of it.
+      if (subshell === null && /^[1-9]/.test(args[0] ?? "")) this.endsOnFailure = true;
       else this.mayHaveEnded = true;
     }
   }
@@ -180,13 +231,22 @@ class LineReader {
     piped: Piped,
   ): CommandStep[] {
     const folder = this.folderOf(command.subshell);
-    const { settings: ownSettings, words } = bareCommand(command.words.map((word) => word.text));
+    const { settings: ownSettings, words: own } = bareCommand(
+      command.words.map((word) => word.text),
+    );
+    // A file or a here document is read in place of what is piped in.
+    const inputs = command.redirects.filter(({ op }) => op.startsWith("<"));
+    const handed = handedScript(own, inputs, piped);
+    const words = handed !== null && "file" in handed ? [...own, handed.file] : own;
     const settings = [...command.assignments.map((word) => word.text), ...ownSettings];
     const [first = "", ...args] = words;
     this.follow(first, args, command.subshell);
+    // It takes the place of the shell, which reads no further.
+    if (command.words[0]?.text === "exec" && command.words.length > 1) this.mayHaveEnded = true;
 
     const program = programName(first);
-    const script = inlineScript(program, words);
+    const script =
+      handed !== null && "lines" in handed ? handed.lines : inlineScript(program, words);
     if (script !== null && this.depth < MAX_NESTED_LINES) {
       const isWholeLine = this.commands.length === 1;
       const outer = (inner: CommandStep["needs"]): CommandStep["needs"] =>
@@ -194,6 +254,7 @@ class LineReader {
       return stepsIn(script, this.depth + 1).map((step) => ({
         ...step,
         folder: folderIn(folder, step.folder),
+        file: { ...step.file, folder: folderIn(folder, step.file.folder) },
         needs: outer(step.needs),
       }));
     }
@@ -206,20 +267,23 @@ class LineReader {
     const writes = files.length > 0 && (ownKind === "look" || !files.every(isScratchFile));
     const kind = writes ? "change" : ownKind;
     const [starts = "", ...rest] = named;
-    const does = [...settings, commonName(starts).replace(/^(?:\.[\\/])+/, ""), ...rest];
-    if (writes && ownKind !== "change") does.push(">", ...files);
+    const started = programWord(starts);
+    if (writes && ownKind !== "change") rest.push(">", ...files);
+    const inFolder = started.includes("/") ? folderIn(folder, posix.dirname(started)) : folder;
 
-    // A file or a here document is read in place of what is piped in.
-    const inputs = command.redirects.filter(({ op }) => op.startsWith("<"));
     const given = inputs.filter(({ text }) => !NO_FILE.test(text));
     const fromFiles = given.map(({ op, text, body }) => `${op}${body ?? text}`).join("\n");
-    const input = inputs.length === 0 ? piped.input : fromFiles && digest(fromFiles);
+    const reads = inputs.length === 0 ? piped.input : fromFiles && digest(fromFiles);
     return [
       {
         kind,
-        does: JSON.stringify(does),
+        does: JSON.stringify([...settings, started, ...rest]),
         folder,
-        input,
+        file: {
+          does: JSON.stringify([...settings, posix.basename(started), ...rest]),
+          folder: inFolder,
+        },
+        input: handed === null ? reads : "",
         needs,
         shown: [...settings, ...words].join(" "),
       },
@@ -248,7 +312,7 @@ function stepsIn(line: string, depth: number): CommandStep[] {
   // Not understood as a whole: it is a change of its own, and may do what was recognised in it.
   const whole = { kind: "change", folder: "", input: "", needs: "nothing" } as const;
   return [
-    { ...whole, does: line, shown: line },
+    { ...whole, does: line, file: { does: line, folder: "" }, shown: line },
     ...steps.map((step) => ({ ...step, needs: "unknown" as const })),
   ];
 }

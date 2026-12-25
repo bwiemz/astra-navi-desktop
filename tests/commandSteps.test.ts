@@ -3,11 +3,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandKind } from "../src/core/commandKinds.ts";
 import { commandSteps } from "../src/core/commandSteps.ts";
 
+const KINDS: readonly CommandKind[] = ["change", "unsure", "again", "look"];
+
 /** The weightiest kind in a line: one change makes it a change. */
 function kindOf(line: string): CommandKind {
   const kinds = commandSteps(line).map((step) => step.kind);
-  if (kinds.includes("change")) return "change";
-  return kinds.includes("again") ? "again" : "look";
+  return KINDS.find((kind) => kinds.includes(kind)) ?? "look";
 }
 
 /** What a line does, without what only looks. */
@@ -86,6 +87,39 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "git add .",
     "mkdir -p out",
     "rm -rf dist",
+    // A release build is a build.
+    "sh ./gradlew assembleRelease",
+    "./gradlew bundleRelease",
+    "npm run build:release",
+    "npm run test:release",
+    "./build.sh release",
+    "make dist",
+    "dotnet publish -c Release",
+    "python setup.py build",
+    "python setup.py sdist bdist_wheel",
+    "npx electron-builder --linux",
+    // Several tasks at once, each of them a test or a build.
+    "turbo run lint test build",
+    "npx turbo run test --filter=web",
+    "nx run-many -t test lint",
+    "nx affected --target=build",
+    "make test lint",
+    "./gradlew :app:testDebugUnitTest :app:lint",
+    "./test-and-build.sh",
+    // The part of the project it is run for may be called anything.
+    "nx run payments:test",
+    "./gradlew :payments:test",
+    // Names in everyday use.
+    "npm run test:e2e:ci",
+    "npm run lint:fix",
+    "npm run format:write",
+    "npm run test:node20",
+    "npm run build:win-x64",
+    "npm run test:renderer",
+    "./run-tests.sh",
+    "./scripts/run-tests.sh tests/deploy",
+    "python manage.py test",
+    "ruby test/a_test.rb",
   ])("counts %j", (line) => {
     expect(kindOf(line)).toBe("again");
   });
@@ -131,8 +165,46 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "yarn deploy",
     "test-deploy",
     "docker push app",
+    // One of the tasks is not a test or a build.
+    "turbo run test deploy",
+    "turbo test deploy",
+    "npx turbo run lint test deploy",
+    "nx run-many -t test deploy",
+    "nx affected --target=deploy",
+    "nx run web:deploy",
+    "lerna run test publish",
+    "./gradlew test publish",
+    "make test deploy",
+    "python setup.py sdist upload",
+    // Nor is one of the two things the name says.
+    "./test-and-commit.sh",
+    "./build-and-submit.sh",
+    "./validate-and-charge.sh",
+    "make test-and-merge",
+    // The release itself, or a build that is sent somewhere.
+    "npm run release",
+    "make release",
+    "./gradlew publishRelease",
+    "dotnet publish /p:PublishProfile=live",
+    "dotnet publish -t:PublishContainer",
+    "npx electron-builder --publish always",
+    "python manage.py migrate",
   ])("does not count %j", (line) => {
     expect(kindOf(line)).toBe("change");
+  });
+
+  it.each([
+    "npm run build:ship",
+    "npm run build:commit",
+    "npm run test:charge",
+    "npm run test-部署",
+    "./build.sh ship",
+    "./ci.sh deploy",
+    "./format-disk.sh",
+    "python3 tests/pay.py",
+    "npm test -- deploy",
+  ])("leaves open whether %j is only that", (line) => {
+    expect(kindOf(line)).toBe("unsure");
   });
 });
 
@@ -163,6 +235,18 @@ describe("looks, whose answer may have changed", () => {
     "command -v node",
     "npm ls",
     "Get-Content a.ts",
+    "docker config ls",
+    "docker config inspect site",
+    "docker compose config",
+    "tree -L 2",
+    "xxd a.bin",
+    "source .venv/bin/activate",
+    "curl -sI https://example.com",
+    "curl https://example.com/",
+    "curl -s localhost:8080/api/health",
+    "curl http://localhost:9090/metrics",
+    "curl -s https://example.com/docs/index.html",
+    "curl -s https://example.com/data/users.json | jq .",
   ])("counts %j", (line) => {
     expect(kindOf(line)).toBe("look");
   });
@@ -189,8 +273,29 @@ describe("looks, whose answer may have changed", () => {
     "git stash pop",
     "command ./deploy.sh",
     "Get-Content a.ts | Set-Content b.ts",
+    "docker config rm site",
+    "docker config create site a.conf",
+    "docker context use prod",
+    "xxd -r a.hex a.bin",
+    "tree -o out.txt",
+    "ss -K dst 1.2.3.4",
+    "curl -o a.bin http://localhost:3000/a.bin",
   ])("does not count %j", (line) => {
     expect(kindOf(line)).toBe("change");
+  });
+
+  // Opening an address is enough to switch or order something, and its name need not say so.
+  it.each([
+    'curl -s "http://192.168.1.50/relay/0?turn=toggle"',
+    'curl -s "http://192.168.1.50/cm?cmnd=Power%20TOGGLE"',
+    'curl "http://localhost:3000/api/order?item=5"',
+    "curl 'http://localhost:3000/pay?id=3'",
+    "curl http://pi.local/garage/open",
+    "curl -I http://pi.local/unlock",
+    "curl -fsS http://localhost:3000/api/cron/run",
+    'curl "$HOOK"',
+  ])("leaves open whether %j is only that", (line) => {
+    expect(kindOf(line)).toBe("unsure");
   });
 });
 
@@ -208,6 +313,16 @@ describe("what a command line does", () => {
     "(cd app && ls) && ./deploy.sh",
     "cd app && ls && cd .. && ./deploy.sh",
     "if [ -f deploy.sh ]; then ./deploy.sh; fi",
+    "$PWD/deploy.sh",
+    '"$(pwd)/deploy.sh"',
+    "app/../deploy.sh",
+    "eval ./deploy.sh",
+    "source deploy.sh",
+    ". ./deploy.sh",
+    "bash < deploy.sh",
+    "cat deploy.sh | sh",
+    "bash <<E\n./deploy.sh\nE",
+    "bash <<< './deploy.sh'",
   ])("is the same in %j", (line) => {
     expect(deeds(line)).toEqual(["|deploy.sh"]);
   });
@@ -219,8 +334,24 @@ describe("what a command line does", () => {
     ["env STAGE=live ./deploy.sh", "|STAGE=live deploy.sh"],
     ["sudo ./deploy.sh", "|sudo ./deploy.sh"],
     ["other/deploy.sh", "|other/deploy.sh"],
+    ["../deploy.sh", "|../deploy.sh"],
+    ["eval 'cd other && ./deploy.sh'", "other|deploy.sh"],
+    ["cat a.sh deploy.sh | sh", "|sh"],
+    ["ssh web <<E\n./deploy.sh\nE", "|ssh web"],
+    ["/usr/bin/git push", "|git push"],
   ])("is another thing in %j", (line, deed) => {
     expect(deeds(line)).toEqual([deed]);
+  });
+
+  it("can be told by its file when the folder is written another way", () => {
+    const file = (line: string): unknown => commandSteps(line).at(-1)?.file;
+    const beside = { does: '["deploy.sh"]', folder: "app" };
+    for (const line of ["app/deploy.sh", "cd app && ./deploy.sh", "cd app/src; ../deploy.sh"]) {
+      expect(file(line)).toEqual(beside);
+    }
+    expect(file("/home/me/app/deploy.sh")).toEqual({ ...beside, folder: "/home/me/app" });
+    expect(file("other/deploy.sh")).not.toEqual(beside);
+    expect(file("app/deploy.sh --stage")).not.toEqual(beside);
   });
 
   it("depends on what is handed to it", () => {
@@ -260,6 +391,11 @@ describe("whether a command of a line was reached", () => {
     ["for f in *; do ./x.sh; done", "unknown"],
     ["[ -f a ] || exit 0; ./x.sh", "unknown"],
     ["ls; bash -c './x.sh' && ls; ls", "nothing"],
+    ["(cd app || exit 1); ./x.sh", "unknown"],
+    ["(set -e; ls); ./x.sh", "unknown"],
+    ["ls && exec ./x.sh", "success"],
+    ["exec ls; ./x.sh", "unknown"],
+    ["exec 2>&1; ./x.sh", "nothing"],
   ])("%j: %s", (line, needs) => {
     expect(needsOf(line, "./x.sh")).toBe(needs);
   });
@@ -295,6 +431,13 @@ describe.skipIf(!hasBash)("whether a command was reached, against what bash does
     "(A && X); B",
     "(A; B) && X",
     "(exit 1); X",
+    "(A || exit 1); X",
+    "(A || exit 1; X); B",
+    "(set -e; A; X); B",
+    "(set -e; A); X",
+    "exec A; X",
+    "A && exec B; X",
+    "A && bash <<E\nB && X\nE",
     "A && (B; X)",
     "A || { B; X; }",
     "{ A; X; } || B",

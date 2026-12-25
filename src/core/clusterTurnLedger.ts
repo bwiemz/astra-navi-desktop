@@ -72,13 +72,21 @@ function stepsOf({ toolName, args }: Call): readonly CommandStep[] {
       ? "again"
       : "change";
   const told = Object.entries(args).filter(([name]) => name !== "why" && name !== "reason");
-  const does = `${toolName}:${canonicalJson(Object.fromEntries(told))}`;
-  return [{ kind, does, folder: "", input: "", needs: "nothing", shown: toolName }];
+  const file = {
+    does: `${toolName}:${canonicalJson(Object.fromEntries(told))}`,
+    folder: "",
+  };
+  return [{ ...file, file, kind, input: "", needs: "nothing", shown: toolName }];
+}
+
+/** True for a step that may not simply be done twice, or of which that is not known. */
+function isDeed({ kind }: CommandStep): boolean {
+  return kind === "change" || kind === "unsure";
 }
 
 /** One key for everything a call changes; for one that only checks or looks, for all it does. */
 function keyOf(toolName: string, steps: readonly CommandStep[]): string {
-  const changes = steps.filter((step) => step.kind === "change");
+  const changes = steps.filter(isDeed);
   return (changes.length > 0 ? changes : steps)
     .map(({ does, folder, input }) => JSON.stringify([toolName, folder, input, does]))
     .join("\n");
@@ -173,10 +181,11 @@ interface Repeat {
 }
 
 /**
- * False when two folders, written differently, are certainly not one. "/home/me/app" is "" or
- * "app" when the line starts there or above it, and what "~" and "$APP" are is not written.
+ * False when two folders are certainly not one. "/home/me/app" is "" or "app" when the line
+ * starts there or above it, and what "~" and "$APP" are is not written.
  */
 function mayBeOneFolder(a: string, b: string): boolean {
+  if (a === b) return true;
   if (!isAbsoluteFolder(a)) return isAbsoluteFolder(b) && mayBeOneFolder(b, a);
   if (isAbsoluteFolder(b)) return !(a.startsWith("/") && b.startsWith("/"));
   return b === "" || b.startsWith("..") || !a.startsWith("/") || a.endsWith(`/${b}`);
@@ -184,13 +193,13 @@ function mayBeOneFolder(a: string, b: string): boolean {
 
 /** Whether two steps are the same thing done; "maybe" when that is not written in them. */
 function sameStep(earlier: CommandStep, now: CommandStep): "yes" | "maybe" | "no" {
-  if (earlier.does !== now.does) return "no";
-  const isSameFolder = earlier.folder === now.folder;
   const isSameInput = earlier.input === now.input;
-  if (isSameFolder && isSameInput) return "yes";
+  if (isSameInput && earlier.does === now.does && earlier.folder === now.folder) return "yes";
   // "echo y | ./deploy.sh" may be "./deploy.sh", but no other input than its own does the same.
   if (!isSameInput && earlier.input !== "" && now.input !== "") return "no";
-  return isSameFolder || mayBeOneFolder(earlier.folder, now.folder) ? "maybe" : "no";
+  const isSameFile =
+    earlier.file.does === now.file.does && mayBeOneFolder(earlier.file.folder, now.file.folder);
+  return isSameFile ? "maybe" : "no";
 }
 
 export class ClusterTurnLedger {
@@ -260,7 +269,7 @@ export class ClusterTurnLedger {
   private repeatIn(call: Call): Repeat | null {
     if (!this.changedHands) return null;
     const steps = stepsOf(call);
-    const changes = steps.filter((step) => step.kind === "change");
+    const changes = steps.filter(isDeed);
     if (changes.length === 0) {
       const checks = steps.filter((step) => step.kind === "again");
       const last = checks.map((step) => this.lastRun(step));
