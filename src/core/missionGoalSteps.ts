@@ -9,6 +9,10 @@ import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE } from "./mission
  * and write a summary to b.md". Those parts are put together again here, and nothing else is.
  */
 
+/** What a goal has to look like, for every answer that asks for a clearer one. */
+export const GOAL_HELP =
+  'Name the file and say what should happen, one step per sentence. For example: Replace "old text" with "new text" in notes.txt. Set port to 9000 in config.ini. Extract version from package.json into report.md. Run npm test.';
+
 const FILE = `["'\`]?(?:${FILE_PATH_TOKEN_SOURCE}|(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w.-]*)["'\`]?`;
 const has = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 

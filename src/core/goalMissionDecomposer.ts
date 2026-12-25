@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CausalComposeGraph, CausalPlanAdvisory } from "./causalComposeGraph.ts";
 import type { HtnLeafNodeSpec } from "./durableHtnEngine.ts";
-import { GOAL_HELP } from "./durableHtnApproval.ts";
 import {
   BACKTICK_COMMAND_RE,
   checkCommandAgainstConstraints,
@@ -21,7 +20,7 @@ import {
   type ConstraintCheckResult,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { goalClauses, isFiller, isManner } from "./missionGoalSteps.ts";
+import { GOAL_HELP, goalClauses, isFiller, isManner } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
 import { describeSpans, maskQuotedText, spansInclude } from "./missionLineRefs.ts";
 import {

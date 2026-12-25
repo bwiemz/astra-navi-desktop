@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ConfigStore } from "../../core/config.ts";
-import { GOAL_HELP } from "../../core/durableHtnApproval.ts";
 import {
   DURABLE_HTN_SEALED_FILE,
   DurableHtnEngine,
@@ -15,6 +14,7 @@ import {
   MAX_DURABLE_MISSION_DURATION_MS,
   MAX_ENVELOPE_RETRIES_PER_NODE,
 } from "../../core/missionEnvelope.ts";
+import { GOAL_HELP } from "../../core/missionGoalSteps.ts";
 import type { MissionSubWorkerPool } from "../../core/missionSubWorkers.ts";
 import {
   attachAdvisoryLookaheadToPreview,

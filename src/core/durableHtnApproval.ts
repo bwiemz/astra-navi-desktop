@@ -2,6 +2,7 @@ import type { DurableHtnApprovalPreview } from "../shared/v83DurableHtnIpc.ts";
 import { scrubCredentialTokens } from "./credentialScrub.ts";
 import { computeSurgicalDiffSummary, type SurgicalDiffSummary } from "./missionDiff.ts";
 import { planEdits, readEditSpecs, type EditPlan, type MissionFiles, type PlannedChange } from "./missionEditPlan.ts";
+import { GOAL_HELP } from "./missionGoalSteps.ts";
 import { describeSpans, mergeSpans } from "./missionLineRefs.ts";
 
 /**
@@ -18,9 +19,6 @@ const record = (v: unknown): Record<string, unknown> | null =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const words = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
-
-export const GOAL_HELP =
-  'Name the file and say what should happen, one step per sentence. For example: Replace "old text" with "new text" in notes.txt. Set port to 9000 in config.ini. Extract version from package.json into report.md. Run npm test.';
 
 /** Why a step can't be turned into an action, or null when it can. */
 export function cannotDoReason(inputs: ScopedInputs): string | null {
