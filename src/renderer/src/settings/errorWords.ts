@@ -1,4 +1,9 @@
-import { FAILURE_WORDS, NO_NETWORK_WORDS, type FailureWords } from "../../../shared/plainWords.ts";
+import {
+  FAILURE_WORDS,
+  FILE_WORDS,
+  NO_NETWORK_WORDS,
+  type FailureWords,
+} from "../../../shared/plainWords.ts";
 
 /** What a failed call said, without the wrapping Electron puts round a handler's message. */
 function said(error: unknown): string {
@@ -9,14 +14,18 @@ function said(error: unknown): string {
 /** Messages written by a machine for a programmer, and which everyday words stand for them. */
 const MACHINE_WORDS: readonly (readonly [pattern: RegExp, words: FailureWords])[] = [
   [/\bENOENT\b/, FAILURE_WORDS.enoent],
+  [/\b(?:ENOSPC|EDQUOT)\b|^Insufficient disk space\b/, FILE_WORDS.full],
+  [/\bE(?:ACCES|PERM|ROFS)\b/, FILE_WORDS.refused],
+  [/\bE(?:BUSY|TXTBSY)\b/, FILE_WORDS.busy],
+  [/\bdoes not match the SHA-256\b/, FAILURE_WORDS.digest],
   [/\bECONNREFUSED\b/, FAILURE_WORDS.econnrefused],
   [/\b(?:ETIMEDOUT|UND_ERR_\w*TIMEOUT)\b/, FAILURE_WORDS.timeout],
   [
     /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ENETUNREACH|EHOSTUNREACH)\b|\bfetch failed\b/,
     NO_NETWORK_WORDS,
   ],
-  [/\b(?:Type|Reference|Range|Syntax)Error\b|\bis not a function\b|\bof undefined\b/, FAILURE_WORDS.programming],
-  [/\bE(?:ACCES|PERM|ROFS|BUSY|NOSPC|IO|EXIST|MFILE|PIPE)\b/, FAILURE_WORDS.other],
+  [/\b(?:Type|Reference|Range|Syntax)Error\b|\bis not a function\b|\bof (?:undefined|null)\b/, FAILURE_WORDS.programming],
+  [/\bE(?:IO|EXIST|MFILE|PIPE)\b/, FAILURE_WORDS.other],
 ];
 
 /** The words for an error no sentence was written for; `null` when it came with one of its own. */
