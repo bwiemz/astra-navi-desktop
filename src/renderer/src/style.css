@@ -2868,9 +2868,10 @@ body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
   margin: 0 0 0.6em;
 }
 
+/* The first line of the box is the button's: the code starts under it, whatever its length. */
 .code-block-wrap pre {
   margin: 0;
-  padding-right: 54px;
+  padding-top: calc(var(--t-meta) * var(--lh-body) + 14px);
 }
 
 .code-copy-btn {
@@ -2886,6 +2887,7 @@ body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
   font-family: var(--font-display);
   font-size: var(--t-meta);
   font-weight: 600;
+  line-height: var(--lh-body);
   cursor: pointer;
 }
 
