@@ -251,19 +251,88 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
     return halted === -1 ? calls.length : halted;
   }
 
-  it("lets an action run as often as he asked, and three times otherwise", () => {
+  const scroll = ["operate", { action: "scroll", amount: 5 }, "Scrolled."] as const;
+  const look = ["look_at_screen", {}, "a page"] as const;
+
+  type Between = readonly [tool: string, args: Record<string, unknown>, result: string];
+
+  /** How often a call goes through in a loop with another one between, over seven rounds. */
+  function runsInALoop(
+    call: readonly [tool: string, args: Record<string, unknown>, result: string, ok?: boolean],
+    between: Between | ((round: number) => Between),
+    timesAskedFor = 1,
+  ): number {
+    const guard = new ToolLoopGuard({ timesAskedFor: () => timesAskedFor, maxCallsPerTurn: 50 });
+    let count = 0;
+    for (let round = 0; round < 7; round += 1) {
+      const other = typeof between === "function" ? between(round) : between;
+      for (const [tool, args, result, ok = true] of [call, other]) {
+        if (!guard.checkBeforeCall(tool, args).allowed) continue;
+        if (tool === call[0] && args === call[1]) count += 1;
+        guard.recordOutcome(tool, args, { ok, result: `${result}${tool === other[0] ? round : ""}` });
+      }
+    }
+    return count;
+  }
+
+  it("lets an action run as often as he asked, and once otherwise", () => {
     const five = Array(5).fill(next) as (typeof next)[];
     expect(runs(five, 5)).toBe(5);
     expect(runs(five, Infinity)).toBe(5);
-    expect(runs(five)).toBe(3);
-    expect(runs(five, 1)).toBe(3);
+    expect(runs(five)).toBe(1);
+    expect(runs(five, 1)).toBe(1);
+  });
+
+  it("never sends, posts, rings, skips or reminds again because something else ran in between", () => {
+    const edit = ["edit_file", { path: "a", find: "x", replace: "y" }, "Edited a."] as const;
+    const outside = [
+      [["phone", { action: "send_text", text: "hi" }, "Sent 2 characters to Pixel."], ["phone", { action: "list" }, "Pixel"]],
+      [["phone", { action: "ring" }, "Pixel is ringing now."], edit],
+      [["set_reminder", { text: "milk", in_minutes: 5 }, "Reminder set."], ["reminders", {}, "r1: milk"]],
+      [["mcp:slack.post_message", { channel: "#a", text: "hi" }, '{"ok":true}'], ["mcp:slack.read_channel", { channel: "#a" }, "hi"]],
+      [["mcp:calendar.create_event", { title: "Dentist" }, '{"id":"e1"}'], edit],
+      [["mcp:opentable.book", { people: 2 }, "confirmed"], edit],
+      [next, playing],
+    ] as const;
+    for (const [call, between] of outside) {
+      expect(runsInALoop(call, between), call[0]).toBe(1);
+      expect(runsInALoop(call, between, 3), call[0]).toBe(3);
+    }
+    for (const command of ["echo hi | mail -s Hi tom@x.org", "gh issue comment 7 --body done", "playerctl next"]) {
+      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], edit), command).toBe(1);
+    }
+    // Nor does a request over HTTP or a click say what became of it, so they get one more try.
+    const users = ["run_command", { command: "curl https://x.org/users" }, "3 users"] as const;
+    for (const command of ["curl -X POST -d '{}' https://x.org/users", "curl -X DELETE https://x.org/users/3"]) {
+      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], users), command).toBe(2);
+    }
+    expect(runsInALoop(["operate", { action: "click", name: "Send" }, 'Clicked "Send".'], look)).toBe(2);
+  });
+
+  it("lets it try once more after a failure, and lets work be repeated", () => {
+    const text = ["phone", { action: "send_text", text: "hi" }] as const;
+    const failed = [...text, "That failed: the phone is not in reach.", false] as const;
+    const sent = [...text, "Sent 2 characters to Pixel."] as const;
+    const list = ["phone", { action: "list" }, "Pixel"] as const;
+    expect(runs([failed, list, sent, list, sent])).toBe(4);
+    const edit = (round: number) => ["edit_file", { path: "a", find: `x${round}`, replace: "y" }, "Edited a."] as const;
+    for (const call of [
+      ["run_command", { command: "npm test" }, "12 passed"],
+      ["run_command", { command: "git push" }, "main -> main"],
+      ["run_command", { command: "npm test && notify-send done" }, "12 passed"],
+      ["run_command", { command: "curl -X POST -d '{}' http://localhost:3000/orders" }, '{"id":1}'],
+      ["operate", { action: "click", name: "Next page" }, "Clicked."],
+      ["sound", { action: "pause" }, "Paused."],
+    ] as const) {
+      expect(runsInALoop(call, edit), JSON.stringify(call[1])).toBe(7);
+    }
+    // The same edit over and over is a loop itself, and no reason to send again.
+    expect(runsInALoop(["operate", { action: "click", name: "Send" }, 'Clicked "Send".'], edit(1))).toBeLessThan(4);
   });
 
   it("lets a look and an action take turns", () => {
-    expect(runs([next, playing, next, playing, next, playing, next, playing])).toBe(8);
+    expect(runs([next, playing, next, playing, next, playing, next, playing], 4)).toBe(8);
     expect(runs([log, wait, log, wait, log, wait, log])).toBe(7);
-    const scroll = ["operate", { action: "scroll", amount: 5 }, "Scrolled."] as const;
-    const look = ["look_at_screen", {}, "a page"] as const;
     expect(runs([scroll, look, scroll, look, scroll, look, scroll, look])).toBe(8);
     const checkLater = ["run_command", { command: "sleep 5 && cat build.log" }, "compiling"] as const;
     expect(runs(Array(8).fill(checkLater) as (typeof checkLater)[])).toBe(8);
@@ -288,11 +357,11 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
   });
 
   it("ends even an action and a look that never show anything new", () => {
-    const rounds = Array.from({ length: 50 }, (_, i) => (i % 2 === 0 ? next : playing));
+    const rounds = Array.from({ length: 50 }, (_, i) => (i % 2 === 0 ? scroll : look));
     expect(runs(rounds)).toBe(14);
     expect(runs(rounds, undefined, 50)).toBe(16);
-    const songs = rounds.map((call, i) => (call === next ? next : ([call[0], call[1], `Song ${i}`] as const)));
-    expect(runs(songs, undefined, 50)).toBe(50);
+    const pages = rounds.map((call, i) => (call === scroll ? scroll : ([call[0], call[1], `page ${i}`] as const)));
+    expect(runs(pages, undefined, 50)).toBe(50);
     expect(runs(Array(30).fill(next) as (typeof next)[], 30, 50)).toBe(30);
   });
 

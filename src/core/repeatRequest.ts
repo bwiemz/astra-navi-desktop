@@ -1,12 +1,12 @@
 /**
- * How often in a row a request asks for one action ("skip 3 tracks", "ring it until I find it").
- * The tool loop stops a stuttered second call of the same action unless it was asked for.
+ * How often a request asks for one action ("skip 3 tracks", "ring it until I find it"). The tool
+ * loop stops a second call of the same action unless it was asked for.
  *
  * A number or an "until" counts only where he speaks of that action: "text my phone that I'm at
  * work until six" and "skip this song and mute the notifications until lunch" ask for one of each.
  */
 
-type Asked = "next" | "previous" | "ring" | "send";
+type Asked = "next" | "previous" | "ring" | "send" | "remind";
 
 const ASKED_FOR_BY: Readonly<Record<string, Asked>> = {
   "sound next": "next",
@@ -17,6 +17,7 @@ const ASKED_FOR_BY: Readonly<Record<string, Asked>> = {
   "phone send_text": "send",
   "phone send_link": "send",
   "phone send_file": "send",
+  set_reminder: "remind",
 };
 
 /** What he calls each action when he asks for it. */
@@ -25,6 +26,7 @@ const CALLED: Readonly<Record<Asked, RegExp>> = {
   previous:
     /\b(?:back|previous|last|rewind|anterior|zurück|vorig)|précédent|戻|前の|上一|이전/iu,
   ring: /\b(?:ring|ping|call|buzz|beep|sonar|suena|sonner|sonne|klingel)|läute|鳴ら|响|響|울/iu,
+  remind: /\b(?:timers?|alarms?|remind\w*|wake|recuérda|recordatorio|alarma|temporizador|minuteur|rappel\w*|wecker|erinner\w*|stell)|タイマー|アラーム|リマインダー|闹钟|计时|提醒|타이머|알람|напомни|таймер|будильник/iu,
   send: /\b(?:text|send|message\b|manda|envoie|schick|sende)|envía|送|发|發|보내/iu,
 };
 
@@ -49,6 +51,14 @@ const COUNT_WORDS: ReadonlyMap<string, number> = new Map(
     "ten diez dix zehn 十 열",
     "eleven once onze elf",
     "twelve doce douze zwölf",
+    "thirteen trece treize dreizehn",
+    "fourteen catorce quatorze vierzehn",
+    "fifteen quince quinze fünfzehn",
+    "sixteen dieciséis seize sechzehn",
+    "seventeen diecisiete siebzehn",
+    "eighteen dieciocho achtzehn",
+    "nineteen diecinueve neunzehn",
+    "twenty veinte vingt zwanzig venti vinte 二十 스무 двадцать dwadzieścia",
   ]
     .flatMap((words, index) => words.split(" ").map((word): [string, number] => [word, index + 2]))
     // "Once" is English far more often than it is Spanish for eleven.
@@ -56,17 +66,21 @@ const COUNT_WORDS: ReadonlyMap<string, number> = new Map(
     .concat([
       ["half a dozen", 6],
       ["dozen", 12],
-      ["fifteen", 15],
+      ["thirty", 30],
+      ["forty", 40],
+      ["fifty", 50],
+      ["a hundred", 100],
     ]),
 );
 
-const COUNT_WORD = [...COUNT_WORDS.keys()].join("|");
+/** The longer first: "二十" is not "二". */
+const COUNT_WORD = [...COUNT_WORDS.keys()].sort((one, other) => other.length - one.length).join("|");
 const COUNT = String.raw`(?<![\p{L}\p{N}.])(\d{1,2}|${COUNT_WORD})`;
 const TIMES = String.raw`(?:times|veces|fois|mal|vezes|volte)`;
 const SONGS = String.raw`(?:tracks?|songs?|canciones|temas|chansons|morceaux|titres|lieder|titel|faixas|músicas|brani|canzoni|песни|песен|трека|треков|piosenki|piosenek|utwory)`;
 const SPAN = String.raw`(?:s|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?|%|percent)`;
 /** "Three times a day" says how often he does it, not how often she should. */
-const NOT_A_HABIT = String.raw`(?!\s+(?:(?:a|per|each|every|al|por|par|am|pro)\s+(?:day|week|month|year|hour|night|día|dia|semana|jour|semaine|mois|tag|woche|monat)|daily|weekly|täglich))`;
+const NOT_A_HABIT = String.raw`(?!\s+(?:this\s+(?:week|month|year|morning)\b|last\s+(?:week|month|year|night)\b|yesterday\b|(?:a|per|each|every|al|por|par|am|pro)\s+(?:day|week|month|year|hour|night|día|dia|semana|jour|semaine|mois|tag|woche|monat)|daily|weekly|täglich))`;
 
 /** "Three times", "3x", "x3", "zweimal", "two more songs", "三回", "두 번"; not "number 2 of ten songs". */
 const COUNTED_RE = new RegExp(
@@ -80,8 +94,22 @@ const COUNTED_SONGS_RE = new RegExp(
   "iu",
 );
 
+/** "Three timers of 10 minutes", "two 5 minute timers"; "a 10 minute timer" is one. */
+const COUNTED_REMINDERS_RE = new RegExp(
+  String.raw`${COUNT}(?!\s*-?\s*${SPAN}(?!\p{L}))(?:\s+[\p{L}\p{N}-]+){0,3}?\s+(?:timers|alarms|reminders|temporizadores|alarmas|recordatorios|minuteurs|rappels|timer|wecker|erinnerungen)(?!\p{L})`,
+  "iu",
+);
+/** "Make two test posts": a connector is asked for such things. */
+const COUNTED_POSTS_RE = new RegExp(
+  String.raw`${COUNT}(?:\s+[\p{L}\p{N}-]+){0,2}?\s+(?:posts|comments|messages|e-?mails|replies|copies)(?!\p{L})`,
+  "iu",
+);
+
+/** "The song after the next one" */
+const AFTER_THE_NEXT_RE = /\b(?:songs?|tracks?|one)\s+after\s+(?:the\s+)?next\b/i;
+
 const TWO_RE = new RegExp(
-  String.raw`\b(?:twice|double|both|(?:a|the\s+next|the\s+last)\s+couple(?!\s+(?:of\s+)?${SPAN}\b))\b`,
+  String.raw`\b(?:twice${NOT_A_HABIT}|double|both|(?:a|the\s+next|the\s+last)\s+couple(?!\s+(?:of\s+)?${SPAN}\b))\b`,
   "i",
 );
 
@@ -94,16 +122,19 @@ const AS_OFTEN_AS_IT_TAKES_RE = new RegExp(
   String.raw`\b(?:repeatedly|over\s+and\s+over|again\s+and\s+again|keep(?:\s+on)?\s+\w+ing|(?:don'?t|do\s+not|never)\s+stop(?!\s+(?:the|my|your)\b)|(?:several|multiple|many|a\s+few)\s+(?:more\s+)?(?:times|${SONGS}|messages|texts))\b|何度も|一直|계속`,
   "iu",
 );
-const A_FEW_SONGS_RE = new RegExp(String.raw`\b(?:several|a\s+few)\b(?!\s+(?:more\s+)?${SPAN}\b)`, "i");
+const A_FEW_SONGS_RE = new RegExp(
+  String.raw`\b(?:several|a\s+few)\b(?!\s+(?:more\s+)?${SPAN}\b)|\bsome\s+(?:more\s+|of\s+(?:these|those|the)\s+)?(?:songs|tracks)\b`,
+  "i",
+);
 const UNTIL_RE = /\b(?:until|till|bis|hasta\s+que)\b|\bjusqu|まで(?!に)|直到|까지/i;
 const ONCE_MORE_RE = /\b(?:again|once\s+more|one\s+more|another)\b|もう一/i;
 
 /** "And the next two" are two more than the one named before. */
 const BESIDES_THAT_ONE_RE = /\bmore\b|^\s*(?:also\s+)?the\s+(?:next|following)\b/i;
 
-/** "I've heard it three times", "I keep hearing it": what he tells is no request. */
+/** "I've heard it three times", "I lost it twice": what he tells is no request. "I wanted two" is. */
 const HE_TELLS_RE =
-  /\bI(?:\s*'ve|\s+have(?!\s+to\b)|\s+keep|\s+kept|\s+(?:just\s+|already\s+)?(?:heard|called|rang|played|skipped|sent|texted|listened))\b[\s\S]*|\b(?:don't|do\s+not)\s+want\b[\s\S]*/i;
+  /\bI(?:\s*'ve|\s+have(?!\s+to\b)|\s+keep|\s+kept)\b[\s\S]*|\b(?:I|we|he|she|they|it|you)\s+(?:just\s+|already\s+|have\s+|has\s+)?(?!(?:need|ask|want|lik|prefer|suppos)ed\b)(?:[a-z]+ed|heard|rang|sent|lost|forgot|left|fell|broke|slept|overslept|saw|went|did|got|had)\b[\s\S]*|\b(?:don't|do\s+not)\s+want\b[\s\S]*/i;
 
 /** "Skip, skip, skip": said three times over, wanted three times. */
 const SAID_AGAIN_RE = /(?<!\p{L})(\p{L}{3,})(?:[^\p{L}\p{N}]+\1)+(?!\p{L})/giu;
@@ -120,13 +151,16 @@ function timesSaid(request: string, called: RegExp): number {
 const CLAUSE_END_RE =
   /[,;:.!?、。，；！？\n]+|(?<!\b(?:again|over))\s+(?:and|then|but|y|luego|et|puis|und|dann)\s+/iu;
 
+/** What a timer without a text of its own is called. */
+const ITS_OWN_NAME_RE = /^(?:timer|alarm|reminder)s?$/i;
+
 /** The request without what the call itself carries: a text to send may hold any words. */
 function withoutArguments(request: string, params: Record<string, unknown>): string {
   let rest = request.replace(/[^\S\n]+/g, " ");
   for (const [name, value] of Object.entries(params)) {
     if (name === "action" || typeof value !== "string") continue;
     const given = value.trim().replace(/’/g, "'");
-    if (given.length < 2 || given.length > rest.length) continue;
+    if (given.length < 2 || given.length > rest.length || ITS_OWN_NAME_RE.test(given)) continue;
     rest = rest.replace(new RegExp(given.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu"), " ");
   }
   return rest;
@@ -149,11 +183,11 @@ export function extractRequestedRepeatCount(
     .map((clause) => clause.replace(HE_TELLS_RE, " "))
     .filter((clause) => clause.trim().length > 0);
   const action = typeof params["action"] === "string" ? params["action"].trim() : "";
-  const asked = ASKED_FOR_BY[`${toolName.trim()} ${action}`.toLowerCase()];
+  const asked = ASKED_FOR_BY[`${toolName.trim()} ${action}`.trim().toLowerCase()];
   const called = asked && CALLED[asked];
   // Asked for in words that are not on the list, any clause may be the one.
   const named = called !== undefined && clauses.some((clause) => called.test(clause));
-  const songs = asked === "next" || asked === "previous";
+  const songs = asked === "next" || asked === "previous" || /(?:^|[^a-z])(?:next|skip|previous)(?![a-z])/i.test(toolName);
 
   let count = called ? timesSaid(request, called) : 1;
   let askedBefore = false;
@@ -177,6 +211,9 @@ export function extractRequestedRepeatCount(
       count,
       countIn(COUNTED_RE.exec(clause)) + already,
       songs ? countIn(COUNTED_SONGS_RE.exec(clause)) + already : 1,
+      asked === "remind" ? countIn(COUNTED_REMINDERS_RE.exec(clause)) : 1,
+      asked === undefined ? countIn(COUNTED_POSTS_RE.exec(clause)) : 1,
+      songs && AFTER_THE_NEXT_RE.test(clause) ? 2 : 1,
       /\bthrice\b/i.test(clause) ? 3 : 1,
       TWO_RE.test(clause) || (askedBefore && AND_THE_NEXT_RE.test(clause)) ? 2 : 1,
     );

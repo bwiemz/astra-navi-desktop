@@ -394,6 +394,26 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     for (const [words, times] of counted) {
       expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(times);
     }
+    const timer = { text: "timer", in_minutes: 10 };
+    for (const [words, tool, params, times] of [
+      ["set three timers of 10 minutes", "set_reminder", timer, 3],
+      ["set two 5 minute timers", "set_reminder", { text: "timer", in_minutes: 5 }, 2],
+      ["set a 10 minute timer", "set_reminder", timer, 1],
+      ["set 10 minute timers", "set_reminder", timer, 1],
+      ["set a timer for three minutes", "set_reminder", timer, 1],
+      ["set an alarm for 7, I overslept twice this week", "set_reminder", { text: "alarm", at: "7:00" }, 1],
+      ["skip twenty songs", "sound", next, 20],
+      ["play the song after the next one", "sound", next, 2],
+      ["skip some songs", "sound", next, Infinity],
+      ["play some other song", "sound", next, 1],
+      ["skip three songs", "mcp:spotify.next", {}, 3],
+      ["make two test posts in slack", "mcp:slack.post_message", { channel: "#t", text: "test" }, 2],
+      ["post hi in #general", "mcp:slack.post_message", { channel: "#general", text: "hi" }, 1],
+      ["ring my phone, I lost it twice this week", "phone", { action: "ring" }, 1],
+      ["I lost it again, ring my phone twice", "phone", { action: "ring" }, 2],
+    ] as const) {
+      expect(extractRequestedRepeatCount(words, tool, params), words).toBe(times);
+    }
     for (const words of [
       "ring it until I find it",
       "keep skipping, I will say when",
