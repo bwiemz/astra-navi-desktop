@@ -202,6 +202,13 @@ describe("fitting a local conversation into the window when tools are on offer",
     expect(String(first?.result)).toMatch(/set aside to fit the context window\]$/);
     // The conversation she keeps is untouched: only the copy the model reads is shorter.
     expect(history).toEqual(reportedTurn());
+
+    // Whoever keeps the calls of the turn is told which of them are left.
+    const left: unknown[] = [];
+    const ledger = { shortenedTo: (messages: unknown) => left.push(messages) };
+    const options = { functions: TOOLS, repeatedCalls: { ledger } };
+    await session.promptWithMeta("List both folders.", options);
+    expect(JSON.stringify(left.at(-1)).match(/ls (?:one|two)/g)).toEqual(["ls one", "ls two"]);
   });
 
   it("sets earlier turns' tool results aside first, keeping the turns themselves", () => {

@@ -41,6 +41,14 @@ import {
 interface OfferedTools {
   functions?: ChatModelFunctions;
   documentFunctionParams?: boolean;
+  /** Told what is left of the calls when the conversation was shortened (`ClusterTurnLedger`). */
+  ledger?: CallKeeper;
+}
+
+interface CallKeeper {
+  shortenedTo(
+    messages: readonly { tool_calls: { function: { name: string; arguments: string } }[] }[],
+  ): void;
 }
 
 /** Which tools the reply now being written was offered; see `withToolAwareContextFit`. */
@@ -191,15 +199,30 @@ export function fitChatHistory(
 }
 
 /** The strategy given to the local sessions, in place of the library's own. */
-const fitStrategy: NonNullable<LlamaChatSessionContextShiftOptions["strategy"]> = (request) => ({
-  chatHistory: fitChatHistory(request, offeredNow.getStore() ?? {}),
-  metadata: null,
-});
+const fitStrategy: NonNullable<LlamaChatSessionContextShiftOptions["strategy"]> = (request) => {
+  const offered = offeredNow.getStore() ?? {};
+  const chatHistory = fitChatHistory(request, offered);
+  offered.ledger?.shortenedTo(
+    chatHistory.map((item) => ({
+      tool_calls: calls(item).map(({ name, params }) => ({
+        function: { name, arguments: JSON.stringify(params ?? {}) },
+      })),
+    })),
+  );
+  return { chatHistory, metadata: null };
+};
 
 function offeredIn(
-  options: { functions?: ChatModelFunctions; documentFunctionParams?: boolean } | undefined,
+  options:
+    | {
+        functions?: ChatModelFunctions;
+        documentFunctionParams?: boolean;
+        repeatedCalls?: { readonly ledger?: CallKeeper };
+      }
+    | undefined,
 ): OfferedTools {
   return {
+    ...(options?.repeatedCalls?.ledger ? { ledger: options.repeatedCalls.ledger } : {}),
     ...(options?.functions ? { functions: options.functions } : {}),
     ...(options?.documentFunctionParams === undefined
       ? {}

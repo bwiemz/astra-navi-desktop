@@ -1,6 +1,6 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { canonicalJson } from "./clusterFailover.ts";
-import type { CommandKind } from "./commandKinds.ts";
+import { wordsIn } from "./commandWords.ts";
 import {
   commandSteps,
   digest,
@@ -8,19 +8,19 @@ import {
   PLAIN_STEP,
   type CommandStep,
 } from "./commandSteps.ts";
+import { deedOfTool, isSameDeed } from "./deeds.ts";
 import { isCodeRunTestsToolName } from "./ideBridge.ts";
 import {
-  areGone,
-  fullLook,
+  CLOCK_LAG_MS,
+  LookLeft,
   madeSince,
-  whereabouts,
-  writtenIntoFilled,
-  type Known,
-  type LookLeft,
+  MOST_NAMED,
+  namedIn,
+  Written,
+  type Since,
   type TurnPlace,
 } from "./madeSince.ts";
 import type { RepeatedCallRules } from "./openaiBackend.ts";
-import { isCalmKey } from "./operateRules.ts";
 import { decodeFileUriInput } from "./pathHelpers.ts";
 import { onlyReads } from "./permissions/requestsAndState.ts";
 import { TOOLS_DEF } from "./permissions/toolsAndSets.ts";
@@ -32,29 +32,24 @@ import {
 
 /**
  * What has been done in one turn: a message of the user's with all that is done to answer it. The
- * turn can be cut off on the way and gone on with, and then the job may be started again from the
- * top: a Home Cluster peer drops out and the model on this computer takes over, a long job goes on
- * by itself in a next prompt, a reply is tried again, the user cuts in with a change to it. Every
- * change made is written down here, whoever asked for it and wherever it was answered, and none
- * from before the cut runs again by itself (`interrupted`).
+ * turn can be cut off on the way, and what goes on with it no longer sees what was done before: a
+ * Home Cluster peer drops out, a long job goes on by itself in a next prompt, a reply is tried
+ * again, the user cuts in with a change to it. Then the job may be started again from the top.
  *
- * - What only looks always runs: its answer may have changed.
- * - A test, a check or a build runs again once anything was done after it. With nothing done
- *   since, its result is given back, once. Where it would first clear away what was made since,
- *   it counts as one of the next.
- * - Anything else runs a second time only when the user says so, where there is a way to ask.
- *   While its earlier result still settles it, the model is given that first: nothing was done
- *   since, or what it does is all in its arguments (a reminder, a file), or the call before it in
- *   the turn was handed in again too. A command does what the files say by then, and can be meant.
- * - A yes makes it one of those that run again as needed. A no holds until he says something new.
- * - A command that only may have run, in a line that did not get to its end, is put to the user.
- * - A call that found nothing to do, or was held back, has not been made. A file that is lost
- *   since the cut can be written again, and what this model put there itself be removed again.
+ * Every call is written down here, and as long as nothing cuts the turn off that is all. From a cut
+ * on (`interrupted`), and only about calls from before it:
  *
- * What is done for the first time after the cut is free to be done again, as in any other reply.
- * So are all files, commands and keys once a model that can see what it did (`interrupted`) does
- * something new: it is not at the beginning of the job any more.
- * A command line is taken apart: each command in it is a step of its own.
+ * - The same deed (`deeds.ts`) is not done a second time by itself, however it is put. The user is
+ *   asked, or the call is held where nobody can be asked. It is another deed when something that it
+ *   goes by has changed since, by a call that is itself new, or when his own words ask for several.
+ * - A step that would take away or replace what was made at its place since then is held back, with
+ *   the names of it, and is put to him when it is asked for once more.
+ * - Everything else runs.
+ *
+ * Where the earlier result still settles it, the model is given that before he is asked. A yes is
+ * for one run, and a no holds until he says something new. A command that only may have run, in a
+ * line that did not get to its end, is put to him too. A call that found nothing to do, or was held
+ * back, has not been made. A command line is taken apart: each command in it is a step of its own.
  */
 
 /** Runs another tool under the name it is given (`deferredToolCatalog.ts`). */
@@ -73,6 +68,21 @@ function argumentsOf(params: unknown): Record<string, unknown> {
     : {};
 }
 
+/** A message as it is sent to a model, as far as it tells of calls. */
+interface WireCalls {
+  readonly tool_calls?: readonly {
+    readonly function: { readonly name: string; readonly arguments: string };
+  }[];
+}
+
+function parsed(json: string): unknown {
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
 /** The tool a call really runs, and what it is given. */
 function realCall(toolName: string, args: Record<string, unknown>): Call {
   const inner = args["name"];
@@ -89,102 +99,71 @@ export function isReadOnlyClusterToolCall(
   return toolName === TOOL_SEARCH || onlyReads(toolName, args);
 }
 
-/** What making a call to anything but the shell a second time would do (see `CommandKind`). */
-function toolCallKind({ toolName, args }: Call): CommandKind {
-  if (isCodeRunTestsToolName(toolName)) return "again";
-  const action = args["action"];
-  switch (toolName) {
-    case TOOLS_DEF.operate:
-      // A text is known by what it says. What a key or a button does depends on where things
-      // stand by then: the next "tab" is another field, the next "enter" another message.
-      if (action === "type" || action === "fill") return "change";
-      return action === "scroll" || (action === "key" && isCalmKey(String(args["keys"] ?? "")))
-        ? "again"
-        : "unsure";
-    case TOOLS_DEF.sound:
-      return action === "next" || action === "previous" || action === "play_pause"
-        ? "unsure"
-        : "again";
-    case TOOLS_DEF.windows:
-      return action === "close" ? "change" : "again";
-    case TOOLS_DEF.activateSkill:
-      // It reads text from outside, which the tool itself has to mark as that each time.
-      return "look";
-    default:
-      return "change";
-  }
-}
+const OWN_TOOLS: ReadonlySet<string> = new Set(Object.values(TOOLS_DEF));
 
 /** A longer text than this is told from another by its digest. */
 const MAX_KEY_CHARS = 1_000;
+/** Writes a file as a whole, whoever's tool it is. */
+const WRITES_A_FILE = /^(?:create|save|write)$/;
 
 /** What a call does, step by step. The reason given for it is not part of that. */
-function stepsOf(
-  call: Call,
-  onlyLooks = isReadOnlyClusterToolCall(call.toolName, call.args),
-): readonly CommandStep[] {
+function stepsOf(call: Call, place: TurnPlace | null): readonly CommandStep[] {
   const { toolName, args } = call;
   const command = args["command"];
-  if (toolName === TOOLS_DEF.runCommand && typeof command === "string" && command.trim() !== "") {
-    const steps = commandSteps(command);
-    return onlyLooks ? steps.map((step) => ({ ...step, kind: "look" })) : steps;
+  if (typeof command === "string" && command.trim() !== "") {
+    if (toolName === TOOLS_DEF.runCommand) return commandSteps(command);
+    if (toolName === TOOLS_DEF.remote) {
+      const there = `//${String(args["machine"] ?? "")}/`;
+      return commandSteps(command, false).map((step) => ({
+        ...step,
+        folder: there + step.folder,
+        writes: [],
+        goesBy: [],
+        clears: PLAIN_STEP.clears,
+      }));
+    }
   }
   const told = Object.entries(args).filter(([name]) => name !== "why" && name !== "reason");
   const given = canonicalJson(Object.fromEntries(told));
-  const file = {
-    does: `${toolName}:${given.length > MAX_KEY_CHARS ? digest(given) : given}`,
-    folder: "",
-  };
-  const path = args["path"];
-  const onlyWrites = toolName === TOOLS_DEF.writeFile && typeof path === "string";
+  const path = args["path"] ?? args["file_path"];
+  const file = typeof path === "string" ? decodeFileUriInput(path) : null;
+  const inWorkspace =
+    place && file?.startsWith(`${place.workspace}/`)
+      ? file.slice(place.workspace.length + 1)
+      : file;
+  const deed = deedOfTool(toolName, args, OWN_TOOLS.has(toolName));
+  const isWhole = wordsIn(toolName).some((word) => WRITES_A_FILE.test(word));
   return [
     {
       ...PLAIN_STEP,
-      ...file,
-      file,
-      kind: onlyLooks ? "look" : toolCallKind(call),
-      input: "",
-      needs: "nothing",
-      writes: onlyWrites ? [decodeFileUriInput(path)] : [],
-      onlyWrites,
-      shown: typeof path === "string" ? `${toolName} ${path}` : toolName,
+      // A skill's text comes from outside, which the tool itself has to mark as that each time.
+      kind: deed ? "deed" : toolName === TOOLS_DEF.activateSkill ? "look" : "work",
+      does: `${toolName}:${given.length > MAX_KEY_CHARS ? digest(given) : given}`,
+      deed,
+      writes: inWorkspace === null ? [] : [inWorkspace.replace(/^(?:\.\/)+/, "")],
+      writesAnew: isWhole,
+      remakes: isCodeRunTestsToolName(toolName),
+      shown: file === null ? toolName : `${toolName} ${file}`,
     },
   ];
 }
 
-/** True for what does as the files, or what stands on the screen, say by then: see `Repeat.isSettled`. */
-function dependsOnTheRest(toolName: string, { kind }: CommandStep): boolean {
-  return toolName === TOOLS_DEF.runCommand || kind === "unsure";
+function exactKey({ folder, does }: CommandStep): string {
+  return `${folder}\n${does}`;
 }
 
-/** True for what is done over and over as a job goes on: files, commands, keys and buttons. */
-function isWork(toolName: string, step: CommandStep): boolean {
-  return toolName === TOOLS_DEF.operate || step.onlyWrites || dependsOnTheRest(toolName, step);
-}
-
-/** True for a step that may not simply be done twice, or of which that is not known. */
-function isDeed({ kind }: CommandStep): boolean {
-  return kind === "change" || kind === "unsure";
-}
-
-/** One key for everything a call changes; for one that only checks or looks, for all it does. */
-function keyOf(toolName: string, steps: readonly CommandStep[]): string {
-  const changes = steps.filter(isDeed);
-  return (changes.length > 0 ? changes : steps)
-    .map(({ does, folder, input }) => JSON.stringify([toolName, folder, input, does]))
-    .join("\n");
-}
-
+/** One key for everything a call changes; for one that only looks, for all it does. */
 export function clusterToolDedupeKey(toolName: string, args: Record<string, unknown>): string {
   const call = realCall(toolName, args);
-  return keyOf(call.toolName, stepsOf(call));
+  const steps = stepsOf(call, null);
+  const changes = steps.filter(({ kind }) => kind !== "look");
+  return [call.toolName, ...(changes.length > 0 ? changes : steps).map(exactKey)].join("\n");
 }
 
 /** How a call reads that never ran: a rule, the user, a stop or a slip in it held it back. */
 const HELD_BACK =
   /^(?:Not run(?: again)?:|Not done(?::|, and not (?:asked|approved))|Not looked up:|It was not run:|Cancelled before running|Too many steps for one reply\b|Schema validation rejected\b|Loop guard halted\b|\[DRY-RUN\]|That failed: (?:blocked by CARE\b|cancelled by vHarness\b|capability grant expired\b|Direct writes to\b|Tier-3 action denied\b|tool execution blocked by vHarness\b|schema validation rejected\b|this \w+ was not made\b))/;
 
-const OWN_TOOLS: ReadonlySet<string> = new Set(Object.values(TOOLS_DEF));
 /**
  * How Astra's own tools say that there was nothing to do it to, or that the call left something
  * out: "No player is open", "Nothing was sent: ...". Not asked of anyone else's tools, whose
@@ -258,15 +237,22 @@ const SAID_NO = /^The user said no\b/;
 
 /** How much of one argument and of one result the next model is shown again. */
 const SHOWN_ARGUMENT_CHARS = 200;
-const SHOWN_RESULT_CHARS = 400;
+const SHOWN_RESULT_CHARS = 160;
+/** All of that together: his request has to stay in what the model can read beside it. */
+const MOST_NOTE_CHARS = 2_000;
 /** How many of the things done since are named beside a repeat, and how much of each. */
 const SHOWN_DONE_SINCE = 3;
 const SHOWN_DONE_CHARS = 60;
-/** In how many folders what would be lost is told. */
-const SHOWN_LOSSES = 3;
 
 function clipped(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+/** What a call was given, with long texts in it cut. */
+function shownArguments({ args }: Call): string {
+  return JSON.stringify(args, (_name, value: unknown) =>
+    typeof value === "string" ? clipped(value, SHOWN_ARGUMENT_CHARS) : value,
+  );
 }
 
 /** What stands for the result of a call that has not come back when the turn is cut off. */
@@ -282,19 +268,16 @@ interface LedgerEntry {
   /** What it was given, cut to what is shown again. */
   readonly shownArgs: string;
   readonly steps: readonly CommandStep[];
-  /** The part of the turn it was started in: they are counted, and each cut begins the next. */
-  readonly part: number;
-  /** The user was asked about it as a second run. */
-  readonly isSecondRun: boolean;
-  /** Something in it had not been done before in the turn. */
-  readonly isNew: boolean;
+  /** For each step, whether nothing from before the last cut was that same step. */
+  readonly isNew: readonly boolean[];
+  /** The part of the turn it was made in: they are counted, and each cut begins the next. */
+  part: number;
   resultText: string;
   /** For each step, whether it was certainly run. */
   ran: readonly boolean[];
-  /** What is newer on the disk than its end was made after it. */
   readonly beganAt: number;
   endedAt: number;
-  /** The model has been given the earlier result once and knows how to get a second run. */
+  /** The model has been given this result since the last cut and knows how to get another run. */
   told: boolean;
 }
 
@@ -304,126 +287,108 @@ interface Run {
   readonly at: number;
 }
 
-/** How many runs under one name a step is compared with: past that it only may be one of them. */
-const MOST_COMPARED = 300;
+/** How many runs under one name a step is compared with: the first and the last ones. */
+const MOST_COMPARED = 100;
 
-/** The call that did last what a step does, or may have. */
-interface LastRun {
-  readonly entry: LedgerEntry;
+/** A step that would do again what was done before the cut. */
+interface Again {
+  readonly step: CommandStep;
+  /** The calls that did it, or may have when none certainly did; the latest at the end. */
+  readonly runs: readonly Run[];
   readonly isCertain: boolean;
-}
-
-/** What has become of what a call did, in sentences that follow others. */
-interface Aftermath {
-  readonly toUser: string;
-  readonly toModel: string;
-}
-const NOTHING_KNOWN: Aftermath = { toUser: "", toModel: "" };
-
-/** What the calls after another one may have put somewhere. */
-interface Makers {
-  /** They did nothing but write files, all of them known. */
-  readonly onlyWrote: boolean;
-  /** One of the files known to be written is, or may be, in this folder. */
-  readonly wroteIn: (folder: string) => boolean;
-  readonly known: Known;
-}
-
-/** What keeps a call from running by itself. */
-interface Repeat {
-  /** The calls that did it before, or may have. */
-  readonly earlier: readonly LedgerEntry[];
-  /** What this call would do a second time, or may, and what of that was certainly done. */
-  readonly again: readonly CommandStep[];
-  readonly ran: readonly CommandStep[];
-  /** It would also change something that was not, or not certainly, changed yet. */
-  readonly hasMore: boolean;
-  /**
-   * What the earlier result still says is all there is to it, so the model is given that before
-   * anybody is asked. False where the same call may well be meant once more.
-   */
+  /** What it would take away or replace, where that is what speaks against it. */
+  readonly loses: readonly string[];
+  /** The earlier result still says all there is to it, so the model is given that first. */
   readonly isSettled: boolean;
-  /** A second run harms nothing: a test or a build that would come out as it did. */
-  readonly isHarmless: boolean;
-  readonly aftermath: Aftermath;
+}
+
+/** What keeps a call from running by itself; `hasMore`: it would do something new as well. */
+interface Repeat {
+  readonly again: readonly Again[];
+  readonly hasMore: boolean;
+  /** It is only given back, and nobody is asked about it. */
+  readonly isReplay?: boolean;
+}
+
+/** What scripts are kept in: "npm run deploy" often runs "scripts/deploy.sh". */
+const SCRIPTS_FOLDER = /(?:^|\/)(?:bin|ci|ops|scripts?|tools?)$/;
+
+function withoutScripts(folder: string): string {
+  return folder.replace(SCRIPTS_FOLDER, "");
 }
 
 /**
  * False when two folders are certainly not one. "/home/me/app" is "" or "app" when the line
  * starts there or above it, and what "~" and "$APP" are is not written.
  */
-function mayBeOneFolder(a: string, b: string): boolean {
+function mayBeOneFolder(one: string, other: string): boolean {
+  const [a, b] = [withoutScripts(one), withoutScripts(other)];
   if (a === b) return true;
   if (!isAbsoluteFolder(a)) return isAbsoluteFolder(b) && mayBeOneFolder(b, a);
   if (isAbsoluteFolder(b)) return !(a.startsWith("/") && b.startsWith("/"));
   return b === "" || b.startsWith("..") || !a.startsWith("/") || a.endsWith(`/${b}`);
 }
 
-/** Whether two steps are the same thing done; "maybe" when that is not written in them. */
-function sameStep(earlier: CommandStep, now: CommandStep): "yes" | "maybe" | "no" {
-  const isSameInput = earlier.input === now.input;
-  if (isSameInput && earlier.does === now.does && earlier.folder === now.folder) return "yes";
-  // "echo y | ./deploy.sh" may be "./deploy.sh", but no other input than its own does the same.
-  if (!isSameInput && earlier.input !== "" && now.input !== "") return "no";
-  // Told more, or told nothing, it may still be that. Told something else, it is another one.
-  const isSameTold = earlier.told === now.told || earlier.told === "" || now.told === "";
-  const isSameFile =
-    earlier.file.does === now.file.does && mayBeOneFolder(earlier.file.folder, now.file.folder);
-  return isSameTold && isSameFile ? "maybe" : "no";
+function isSame(earlier: CommandStep, now: CommandStep): boolean {
+  if (earlier.deed === null || now.deed === null) return exactKey(earlier) === exactKey(now);
+  return mayBeOneFolder(earlier.folder, now.folder) && isSameDeed(earlier.deed, now.deed);
 }
 
-/** True for a step that only removes what it names, and not what a build can make again. */
-function isRemoval({ kind, clears, surelyClears }: CommandStep): boolean {
-  return kind === "change" && surelyClears && !clears.some((path) => path.endsWith("*"));
-}
+/** What makes something new for "git push" to push, and for "npm publish" to publish. */
+const MAKES_COMMITS = /^git\b.*\b(?:am|cherry-pick|commit|merge|pull|rebase|revert|tag)\b/;
+const MAKES_A_VERSION = /^(?:npm|pnpm|yarn)\b.*\bversion\b/;
 
-/** "Now it would remove ...", for a call that clears folders with something newer in them. */
-function lossOf(
-  { clears, surelyClears }: CommandStep,
-  made: readonly string[],
-  hasMore: boolean,
-): Aftermath {
-  const named = clears.map((folder) =>
-    /(?:^|\/)\*$/.test(folder) ? "the folders builds go to" : folder,
-  );
-  const where = clipped([...new Set(named)].join(", "), SHOWN_ARGUMENT_CHARS);
-  if (made.length === 0) {
-    const may = ` Now it ${surelyClears ? "would" : "may"} clear away ${where}, and something may have been put there since.`;
-    return { toUser: may, toModel: may };
-  }
-  const names = `${made.join(", ")}${hasMore ? " and more" : ""}`;
-  const loses = ` Now it ${surelyClears ? "would also remove" : "may also replace"} what was made since`;
-  // Names of files are for the user alone: the model may be on another computer.
-  return { toUser: `${loses}: ${names}.`, toModel: `${loses} in ${where}.` };
+/** True when `deed` goes by what `other` has changed: a file it is or sends, a text that was typed. */
+function goesBy(deed: CommandStep, other: CommandStep): boolean {
+  if (
+    other.writes.some((path) => deed.goesBy.some((by) => path === by || path.startsWith(`${by}/`)))
+  )
+    return true;
+  const name = deed.deed?.name ?? "";
+  const makes =
+    name === "git push"
+      ? MAKES_COMMITS
+      : /^(?:npm publish|publish)$/.test(name)
+        ? MAKES_A_VERSION
+        : null;
+  return makes?.test(other.shown) === true && mayBeOneFolder(other.folder, deed.folder);
 }
 
 function numberOfTimes(count: number): string {
   return ["once", "twice"][count - 1] ?? `${count} times`;
 }
 
+/** True for a call that does more than look, test and build. */
+function hasChanged({ steps }: Pick<LedgerEntry, "steps">): boolean {
+  return steps.some(({ kind, remakes }) => kind !== "look" && !remakes);
+}
+
 export class ClusterTurnLedger {
   /** The one started last at the end. */
   private readonly entries: LedgerEntry[] = [];
-  /** Every step of them by its file (`CommandStep.file`), which two that may be one share. */
+  /** Every step of them by what it does, and by what it writes; deeds also by their name. */
   private readonly runs = new Map<string, Run[]>();
   /** What the user said no to when he was asked about a second run. */
   private readonly refused: CommandStep[] = [];
-  /** What he said yes to: it runs again as needed, as long as the model can see what it did. */
-  private readonly approved: CommandStep[] = [];
-  /** The earlier call that was handed in again last and held back, with nothing done since. */
-  private givenBack: LedgerEntry | null = null;
   private answeredBy: "cluster" | "local" | null = null;
-  /** How often the turn was cut off with something done in it. */
+  /** How often the turn was cut off with something done in it, and when that was last. */
   private part = 0;
-  /** From this part on, the model now answering made every call itself and can see them. */
-  private seenFrom = 0;
-  /** It has done something new in this part, so it is not at the beginning of the job again. */
-  private hasMovedOn = false;
-  /** The files written before this part that were gone when it began: whoever removed them meant it. */
-  private goneBefore: Promise<ReadonlySet<string>> | null = null;
+  private cutAt = 0;
+  /** What came after each call that was looked at since. */
+  private readonly sinceCalls = new Map<LedgerEntry, Since>();
+  /** What each step was found to take away. */
+  private readonly lost = new Map<string, readonly string[]>();
+  /**
+   * True while the model goes through what it did before the cut once more, false once it does
+   * something new; null as long as nothing has told.
+   */
+  private isReplaying: boolean | null = null;
   /** The last part of the turn from before another computer took over; -1 for none. */
   private lastHandedOver = -1;
+  /** Another computer has taken over and has changed nothing and run no command yet. */
+  private isJustHandedOver = false;
   private readonly place: TurnPlace | null;
+  private onCut: (() => void) | undefined;
 
   /** `place` tells where the commands of the turn run: without it nothing is looked up there. */
   constructor(place: TurnPlace | null = null) {
@@ -433,21 +398,38 @@ export class ClusterTurnLedger {
   /**
    * Notes that the turn was cut off and is gone on with: from here on, what was done so far may be
    * asked for again without being meant. `byUser`: he has said something new, and may want by it
-   * what he said no to before. `inView`: nothing was lost, and the model goes on by itself with all
-   * that it did before it.
+   * what he said no to before.
    */
-  interrupted({ byUser = false, inView = false } = {}): void {
+  interrupted({ byUser = false } = {}): void {
     if (byUser) this.refused.length = 0;
-    if (this.entries.length === 0) return;
-    this.part += 1;
-    if (!inView) {
-      this.seenFrom = this.part;
-      this.approved.length = 0;
-    }
-    this.hasMovedOn = false;
-    this.goneBefore = null;
-    this.givenBack = null;
     for (const entry of this.entries) entry.told = false;
+    if (this.entries.length > 0) this.cut([]);
+  }
+
+  /**
+   * Notes what is left of the conversation after it was shortened to fit the model's context. A
+   * call of this prompt that is no longer in it is one from before a cut.
+   */
+  shortenedTo(messages: readonly WireCalls[]): void {
+    const left = messages.flatMap(({ tool_calls = [] }) =>
+      tool_calls.map(({ function: { name, arguments: args } }) =>
+        shownArguments(realCall(name, argumentsOf(parsed(args)))),
+      ),
+    );
+    const now = this.entries.filter(({ part }) => part === this.part);
+    const stays = now.filter(({ shownArgs }) => left.includes(shownArgs));
+    if (stays.length < now.length) this.cut(stays);
+  }
+
+  /** Begins the next part of the turn, with the calls in it that the model still sees. */
+  private cut(stays: readonly LedgerEntry[]): void {
+    this.part += 1;
+    this.cutAt = Date.now();
+    this.sinceCalls.clear();
+    this.lost.clear();
+    this.isReplaying = null;
+    for (const entry of stays) entry.part = this.part;
+    this.onCut?.();
   }
 
   /**
@@ -460,6 +442,7 @@ export class ClusterTurnLedger {
     this.answeredBy = by;
     if (!isAnother || this.entries.length === 0) return;
     this.lastHandedOver = this.part;
+    this.isJustHandedOver = true;
     this.interrupted();
   }
 
@@ -470,26 +453,26 @@ export class ClusterTurnLedger {
     result: unknown,
     beganAt = Date.now(),
   ): void {
+    if (isReadOnlyClusterToolCall(toolName, args)) return;
     const call = realCall(toolName, args);
-    this.finish(this.begin(call, stepsOf(call), { isNew: true, beganAt }), asText(result));
+    this.finish(this.begin(call, stepsOf(call, this.place), beganAt), asText(result));
   }
 
   /** Writes a call down as it starts: the turn may be cut off before it comes back. */
   private begin(
     call: Call,
     steps: readonly CommandStep[],
-    { isNew = false, isSecondRun = false, beganAt = Date.now() },
+    beganAt = Date.now(),
   ): LedgerEntry | null {
     if (steps.every((step) => step.kind === "look")) return null;
+    // What it makes from now on is known to come from after the cut.
+    this.cutAt = Math.min(this.cutAt, beganAt - CLOCK_LAG_MS);
     const entry: LedgerEntry = {
       toolName: call.toolName,
-      shownArgs: JSON.stringify(call.args, (_name, value: unknown) =>
-        typeof value === "string" ? clipped(value, SHOWN_ARGUMENT_CHARS) : value,
-      ),
+      shownArgs: shownArguments(call),
       steps,
+      isNew: steps.map((step) => !this.isRepeat(call.toolName, step)),
       part: this.part,
-      isSecondRun,
-      isNew,
       resultText: STILL_RUNNING,
       ran: [],
       beganAt,
@@ -498,22 +481,30 @@ export class ClusterTurnLedger {
     };
     this.entries.push(entry);
     for (const [at, step] of steps.entries()) {
-      if (step.kind === "look") continue;
-      const runs = this.runs.get(step.file.does);
-      if (runs) runs.push({ entry, at });
-      else this.runs.set(step.file.does, [{ entry, at }]);
+      for (const key of this.keysOf(call.toolName, step)) {
+        const runs = this.runs.get(key);
+        if (runs) runs.push({ entry, at });
+        else this.runs.set(key, [{ entry, at }]);
+      }
     }
     return entry;
+  }
+
+  private keysOf(toolName: string, step: CommandStep): string[] {
+    if (step.kind === "look") return [];
+    const files =
+      toolName === TOOLS_DEF.runCommand ? [] : step.writes.map((path) => `${toolName}>${path}`);
+    return [exactKey(step), ...(step.deed ? [`!${step.deed.name}`] : []), ...files];
   }
 
   private finish(entry: LedgerEntry | null, resultText: string, wasStopped = false): void {
     if (entry === null) return;
     if (wasStopped || didNothing(entry.toolName, entry.steps, resultText)) {
       this.entries.splice(this.entries.indexOf(entry), 1);
-      for (const does of new Set(entry.steps.map((step) => step.file.does))) {
+      for (const key of new Set(entry.steps.flatMap((step) => this.keysOf(entry.toolName, step)))) {
         this.runs.set(
-          does,
-          (this.runs.get(does) ?? []).filter((run) => run.entry !== entry),
+          key,
+          (this.runs.get(key) ?? []).filter((run) => run.entry !== entry),
         );
       }
       return;
@@ -521,290 +512,216 @@ export class ClusterTurnLedger {
     entry.resultText = resultText;
     entry.ran = certainlyRun(entry.steps, resultText);
     entry.endedAt = Date.now();
-    this.hasMovedOn ||= entry.isNew && entry.part === this.part;
-    if (entry.toolName === TOOLS_DEF.operate || entry.steps.some(isDeed)) this.givenBack = null;
+    // A test, a build or a look belongs to going on as much as to starting over.
+    const telling = entry.steps.flatMap(({ kind, remakes }, at) =>
+      kind === "look" || remakes ? [] : (entry.isNew[at] ?? true),
+    );
+    if (telling.includes(true)) this.isReplaying = false;
+    else if (entry.steps.some((step) => step.kind === "deed" || step.writesAnew))
+      this.isReplaying ||= telling.length > 0;
   }
 
-  /** Something was done after it, so the same command can come out differently. */
-  private isDoneSince(entry: LedgerEntry): boolean {
-    return entry !== this.entries.at(-1);
+  /** The calls of this turn that did the same as `step`, or may have. */
+  private runsOf(step: CommandStep): Run[] {
+    const runs = this.runs.get(step.deed ? `!${step.deed.name}` : exactKey(step)) ?? [];
+    const some =
+      runs.length <= MOST_COMPARED
+        ? runs
+        : [...runs.slice(0, MOST_COMPARED / 2), ...runs.slice(-MOST_COMPARED / 2)];
+    return some.filter(({ entry, at }) => isSame(entry.steps[at] as CommandStep, step));
   }
 
-  /** The same, by the model that answers now. */
-  private isDoneSinceTheCut(entry: LedgerEntry): boolean {
-    return this.isDoneSince(entry) && this.entries.at(-1)?.part === this.part;
+  private isFromBefore({ entry }: Run): boolean {
+    return entry.part < this.part;
+  }
+
+  /** True when a step was done before the last cut, or the file it writes was written then. */
+  private isRepeat(toolName: string, step: CommandStep): boolean {
+    if (this.part === 0) return false;
+    const files = this.keysOf(toolName, step).filter((key) => key.startsWith(`${toolName}>`));
+    return [this.runsOf(step), ...files.map((key) => this.runs.get(key) ?? [])].some((runs) =>
+      runs.some((run) => this.isFromBefore(run)),
+    );
+  }
+
+  /** What was done after a call, up to now. */
+  private after(entry: LedgerEntry): readonly LedgerEntry[] {
+    return this.entries.slice(this.entries.indexOf(entry) + 1);
+  }
+
+  /**
+   * True when something that a deed goes by has changed since it was done: before the cut, unless
+   * the model is starting over, or by a call of its own that is new (`line`: in this same one).
+   */
+  private isAnother(step: CommandStep, last: LedgerEntry, line: readonly CommandStep[]): boolean {
+    const isInLine = line.some((other) => {
+      if (!goesBy(step, other)) return false;
+      // "git commit && git push" gets there only with something new to push.
+      if (MAKES_COMMITS.test(other.shown)) return step.needs !== "nothing" || !this.isReplaying;
+      return !this.isReplaying && !this.isRepeat(TOOLS_DEF.runCommand, other);
+    });
+    return (
+      isInLine ||
+      this.after(last).some(
+        (entry) =>
+          !isFailedToolResult(entry.resultText) &&
+          entry.steps.some((other, at) => {
+            if (entry.ran[at] !== true || !goesBy(step, other)) return false;
+            if (entry.part < this.part) return !this.isReplaying;
+            return entry.isNew[at] === true || MAKES_COMMITS.test(other.shown);
+          }),
+      )
+    );
+  }
+
+  /** Nothing was done since that this could be meant for, or the model is starting over. */
+  private isSettled(toolName: string, step: CommandStep, last: LedgerEntry): boolean {
+    // All that a tool of Astra's own does is in what it is given.
+    if (toolName !== TOOLS_DEF.runCommand && toolName !== TOOLS_DEF.operate && step.kind === "deed")
+      return true;
+    return this.isReplaying || !this.after(last).some(hasChanged);
+  }
+
+  /** What came after a call, up to the last cut. */
+  private sinceCall(last: LedgerEntry): Since {
+    const known = this.sinceCalls.get(last);
+    if (known) return { ...known, until: this.cutAt };
+    const after = this.after(last).filter(({ part }) => part < this.part);
+    const since = {
+      call: { from: last.beganAt, to: last.endedAt },
+      until: this.cutAt,
+      remakers: after
+        .filter((entry) => !hasChanged(entry))
+        .map(({ beganAt, endedAt }) => ({ from: beganAt, to: endedAt })),
+      written: new Written(
+        after.flatMap(({ steps }) => steps.flatMap(({ writes }) => writes)),
+        this.place,
+      ),
+    };
+    this.sinceCalls.set(last, since);
+    return since;
+  }
+
+  /** What doing a step over again would take away or replace of what other calls made since. */
+  private async losses(
+    step: CommandStep,
+    last: LedgerEntry,
+    look: LookLeft,
+  ): Promise<readonly string[]> {
+    const key = exactKey(step);
+    // Done again since the cut, there is nothing left from before it.
+    if (this.runsOf(step).some((run) => !this.isFromBefore(run))) return [];
+    // What was there once is not to go because it was made again meanwhile.
+    const told = this.lost.get(key);
+    if (told) return told;
+    const since = this.sinceCall(last);
+    const own = { paths: step.writesAnew ? step.writes : [], isCertain: true, isWide: false };
+    const names = [
+      ...(await madeSince(own, since, this.place, look)),
+      ...(await madeSince(step.clears, since, this.place, look)),
+    ];
+    // What neither a build nor its own words tell may stand in the program that is run.
+    if (names.length === 0 && step.kind === "work" && !step.remakes && step.goesBy.length > 0) {
+      const { paths } = since.written;
+      names.push(...(await namedIn(step.shown, step.goesBy[0] ?? null, paths, this.place)));
+    }
+    if (names.length > 0) this.lost.set(key, names);
+    return names;
+  }
+
+  /** What speaks against running one step just so; null for nothing. */
+  private async whyNot(
+    toolName: string,
+    step: CommandStep,
+    line: readonly CommandStep[],
+    rules: RepeatedCallRules | undefined,
+    look: LookLeft,
+  ): Promise<Again | null> {
+    if (step.kind === "look") return null;
+    const every = this.runsOf(step);
+    if (!every.some((run) => this.isFromBefore(run))) return null;
+    // A yes was for one run of a deed: that one counts as well then.
+    const all = step.deed ? every : every.filter((run) => this.isFromBefore(run));
+    const last = (all.at(-1) as Run).entry;
+    // Written in another way it may be another one after all.
+    const certain = all.filter(
+      ({ entry, at }) =>
+        entry.ran[at] === true && exactKey(entry.steps[at] as CommandStep) === exactKey(step),
+    );
+    const isCertain = certain.length > 0;
+    const again = {
+      step,
+      runs: isCertain ? certain : all,
+      isCertain,
+      loses: [],
+      isSettled: this.isSettled(toolName, step, last),
+    };
+    if (step.deed !== null) {
+      if (this.isRefused(step)) return again;
+      const wanted = rules?.timesAskedFor?.(wordsIn(step.deed.name)) ?? 1;
+      return wanted > every.length || this.isAnother(step, last, line) ? null : again;
+    }
+    const names = await this.losses(step, last, look);
+    return names.length > 0 ? { ...again, loses: names, isSettled: true } : null;
   }
 
   private isRefused(step: CommandStep): boolean {
-    return this.refused.some((no) => sameStep(no, step) !== "no");
+    return this.refused.some((no) => isSame(no, step));
   }
 
-  private isApproved(step: CommandStep): boolean {
-    return this.approved.some((yes) => sameStep(yes, step) === "yes");
+  private timesDone(step: CommandStep): number {
+    return this.runsOf(step).filter(({ entry, at }) => entry.ran[at] === true).length;
   }
 
-  /**
-   * The last call that did the same as `step`, and whether it certainly did. One the model now
-   * answering made first is no such call: making it again is not what a cut leads to.
-   */
-  private lastRun(toolName: string, step: CommandStep): LastRun | null {
-    const runs = this.runs.get(step.file.does) ?? [];
-    const [first] = runs;
-    const isFree = this.hasMovedOn && isDeed(step) && isWork(toolName, step);
-    const ownFrom = isFree && !this.isRefused(step) ? this.seenFrom : this.part;
-    let maybe: LedgerEntry | null = null;
-    for (let last = runs.length - 1; last >= 0; last -= 1) {
-      const { entry, at } = runs[last] as Run;
-      if (runs.length - last > MOST_COMPARED) {
-        if (first && first.entry.part < ownFrom) maybe ??= first.entry;
-        break;
-      }
-      const same = sameStep(entry.steps[at] as CommandStep, step);
-      if (same === "no") continue;
-      if (entry.part >= ownFrom && !entry.isSecondRun) {
-        // From its own last test or clean-up on, the model is in a loop of its own.
-        if (step.kind === "again") return null;
-        continue;
-      }
-      if (same === "yes" && entry.ran[at] === true) return { entry, isCertain: true };
-      maybe ??= entry;
-    }
-    maybe ??=
-      this.entries.findLast(
-        (entry) => entry.part < ownFrom && entry.toolName === toolName && entry.steps[0]?.isUnread,
-      ) ?? null;
-    return maybe === null ? null : { entry: maybe, isCertain: false };
-  }
-
-  /**
-   * The call after the one held back last, when this is it too: the model is going through what it
-   * did before the cut once more. The same key comes back many times as a form is filled in, so
-   * this is also what tells such a step from a new one.
-   */
-  private nextInReplay(call: Call, steps: readonly CommandStep[]): LedgerEntry | null {
-    const isForm = call.toolName === TOOLS_DEF.operate;
-    if (this.givenBack === null || !(isForm || steps.some(isDeed))) return null;
-    const after = this.entries.slice(this.entries.indexOf(this.givenBack) + 1);
-    // A test or a build in between has been run again, or need not be.
-    const next = isForm ? after[0] : after.find((entry) => entry.steps.some(isDeed));
-    // One still under way has not said yet what of it ran.
-    if (!next || next.told || next.ran.length === 0 || next.ran.includes(false)) return null;
-    return keyOf(next.toolName, next.steps) === keyOf(call.toolName, steps) ? next : null;
-  }
-
-  /** A second run of what would come out as it did, or null when anything was done since. */
-  private unchanged(toolName: string, steps: readonly CommandStep[]): Repeat | null {
-    const earlier = new Set<LedgerEntry>();
-    for (const step of steps) {
-      const last = this.lastRun(toolName, step);
-      if (!last?.isCertain || last.entry.told || this.isDoneSince(last.entry)) return null;
-      earlier.add(last.entry);
-    }
-    return earlier.size === 0 ? null : this.settled([...earlier], steps);
-  }
-
-  private settled(earlier: readonly LedgerEntry[], steps: readonly CommandStep[]): Repeat {
-    return {
-      earlier,
-      again: steps,
-      ran: steps,
-      hasMore: false,
-      isSettled: true,
-      isHarmless: !steps.some((step) => isDeed(step) && !this.isApproved(step)),
-      aftermath: NOTHING_KNOWN,
-    };
-  }
-
-  /** What was done after a call that may have put something where `step` clears. */
-  private makersAfter(entry: LedgerEntry): Makers {
-    const since = this.entries.slice(this.entries.indexOf(entry) + 1);
-    const makers = since.flatMap(({ steps }) => steps).filter(isDeed);
-    const written = makers.flatMap(({ writes }) => writes);
-    // What builds and tests have put there is made again by them, and what this model wrote
-    // itself is its own to remove.
-    const remakers = since.filter(({ part, steps }) =>
-      steps.every((step) => !isDeed(step) || (part === this.part && step.onlyWrites)),
-    );
-    return {
-      onlyWrote: makers.every(({ onlyWrites }) => onlyWrites),
-      wroteIn: whereabouts(written, this.place),
-      known: {
-        build: { from: entry.beganAt, to: entry.endedAt },
-        written,
-        remakers: remakers.map(({ beganAt, endedAt }) => ({ from: beganAt, to: endedAt })),
-      },
-    };
-  }
-
-  /** For each step, what doing it again after `lasts` would take away; null for nothing. */
-  private lossesIn(
-    steps: readonly CommandStep[],
-    lasts: readonly (LastRun | null)[],
-  ): Promise<(Aftermath | null)[]> {
-    const look = fullLook();
-    const makers = new Map<LedgerEntry, Makers>();
-    return Promise.all(
-      steps.map((step, at) => {
-        const entry = lasts[at]?.entry;
-        if (!entry || step.clears.length === 0) return null;
-        // A folder taken away by name may be back by another hand than that of the turn.
-        if (!this.isDoneSince(entry) && !isRemoval(step)) return null;
-        const after = makers.get(entry) ?? this.makersAfter(entry);
-        makers.set(entry, after);
-        return this.lossIn(step, entry, after, look);
-      }),
-    );
-  }
-
-  /** What clearing its folders once more would take away; null for nothing made since. */
-  private async lossIn(
-    step: CommandStep,
-    entry: LedgerEntry,
-    { onlyWrote, wroteIn, known }: Makers,
-    look: LookLeft,
-  ): Promise<Aftermath | null> {
-    const { clears, surelyClears } = step;
-    const isElsewhere = onlyWrote && !clears.some(wroteIn);
-    if (isElsewhere && !surelyClears) {
-      const { names, hasMore } = await writtenIntoFilled(clears, this.place, look, known);
-      return names.length > 0 ? lossOf(step, names, hasMore) : null;
-    }
-    // What was taken away by name was gone after that: whatever is there now was put there since.
-    const wasTaken = isRemoval(step) && !isFailedToolResult(entry.resultText);
-    const since = wasTaken ? 0 : entry.endedAt;
-    const made = await madeSince(clears, since, this.place, look, known);
-    if (made !== null) {
-      const isSome = made.names.length > 0 || (made.hasMore && !isElsewhere);
-      return isSome ? lossOf(step, made.names, made.hasMore) : null;
-    }
-    // Too much to look through, or not known where.
-    const isUnlikely = isElsewhere && !isRemoval(step);
-    return isUnlikely || !surelyClears ? null : lossOf(step, [], true);
-  }
-
-  /** Of the files written before this part of the turn, those that were gone when it began. */
-  private async wereGone(): Promise<ReadonlySet<string>> {
-    const before = this.entries.filter(({ part }) => part < this.part);
-    const written = before.flatMap(({ steps }) =>
-      steps.flatMap((step) => (step.onlyWrites ? step.writes : [])),
-    );
-    const look = fullLook();
-    const files = [...new Set(written.reverse())];
-    const areMissing = await Promise.all(files.map((file) => areGone([file], this.place, look)));
-    return new Set(files.filter((_file, at) => areMissing[at]));
-  }
-
-  /** What was done before of what this call would do, and whether any of it is new. */
   private async compared(
     call: Call,
     steps: readonly CommandStep[],
-  ): Promise<{ readonly repeat: Repeat | null; readonly isNew: boolean }> {
-    if (this.part === 0) return { repeat: null, isNew: steps.some(isDeed) };
-    // Looked up before anything is done in this part, and kept.
-    this.goneBefore ??= this.wereGone();
-    const goneBefore = await this.goneBefore;
-    const next = this.nextInReplay(call, steps);
-    if (next !== null && call.toolName === TOOLS_DEF.operate) {
-      return { repeat: this.settled([next], steps), isNew: false };
-    }
-
-    const lasts = steps.map((step) =>
-      isDeed(step) || step.clears.length > 0 ? this.lastRun(call.toolName, step) : null,
-    );
-    const look = fullLook();
-    const areAllGone = await Promise.all(
-      steps.map(({ writes }, at) => lasts[at] !== null && areGone(writes, this.place, look)),
-    );
-    const allLosses = await this.lossesIn(steps, lasts);
-    const earlier = new Set<LedgerEntry>();
-    const again: CommandStep[] = [];
-    const ran: CommandStep[] = [];
-    const losses: Aftermath[] = [];
-    const gone: string[] = [];
-    /** Files that would be written once more though they were not lost, and nothing else. */
-    let isOnlyGone = true;
-    let isNew = false;
-    let isUndone = false;
+    rules?: RepeatedCallRules,
+  ): Promise<Repeat | null> {
+    if (this.part === 0) return null;
+    const look = new LookLeft();
+    // The same step ten times over in one line is looked at once.
+    const looked = new Map<string, Again | null>();
     for (const [at, step] of steps.entries()) {
-      const last = lasts[at] ?? null;
-      const loss = allLosses[at] ?? null;
-      const isGone = areAllGone[at] === true;
-      if (last === null) {
-        isNew ||= isDeed(step);
-        continue;
-      }
-      const { entry, isCertain } = last;
-      if (this.isApproved(step) && (loss === null || entry.part === this.part)) continue;
-      if (isGone && step.onlyWrites) {
-        // One that was written, and was gone before the cut, was taken away in the job itself.
-        const wasMeant = step.writes.every((file) => goneBefore.has(file));
-        const wasMade = isCertain && !isFailedToolResult(entry.resultText);
-        if (!wasMeant || !wasMade || entry.told) continue;
-      }
-      if (loss === null && (!isDeed(step) || isRemoval(step))) continue;
-      if (loss !== null) losses.push(loss);
-      if (isGone) gone.push(...step.writes);
-      isOnlyGone &&= isGone && step.onlyWrites;
-      isUndone ||= isGone && !step.onlyWrites;
-      earlier.add(entry);
-      again.push(step);
-      if (isCertain) ran.push(step);
+      const key = exactKey(step);
+      if (looked.has(key)) continue;
+      const line = steps.slice(0, at);
+      looked.set(key, await this.whyNot(call.toolName, step, line, rules, look));
     }
-    if (again.length === 0) {
-      const isOpen = (step: CommandStep): boolean =>
-        this.isApproved(step) ? step.kind === "change" : step.kind === "again";
-      return { repeat: isNew ? null : this.unchanged(call.toolName, steps.filter(isOpen)), isNew };
-    }
-    const all = next === null ? [...earlier] : [next];
-    // What a tool of someone else's goes by is not known.
-    const isInArguments =
-      OWN_TOOLS.has(call.toolName) && !again.some((step) => dependsOnTheRest(call.toolName, step));
-    const isDue = (entry: LedgerEntry): boolean =>
-      isInArguments && !isFailedToolResult(entry.resultText)
-        ? this.isDoneSinceTheCut(entry)
-        : this.isDoneSince(entry);
-    const repeat = {
-      earlier: all,
-      again,
-      ran,
-      // Beside what certainly ran, what only may have is still to be seen to on its own.
-      hasMore: isNew || (ran.length > 0 && ran.length < again.length),
-      isSettled: next !== null || isOnlyGone || !(isUndone || all.every(isDue)),
-      isHarmless: isOnlyGone,
-      aftermath: this.aftermathOf(all, losses, gone),
-    };
-    return { repeat, isNew };
+    const all = steps.map((step) => looked.get(exactKey(step)) ?? null);
+    const again = [...looked.values()].filter((one) => one !== null);
+    if (again.length === 0) return this.replayed(call.toolName, steps);
+    const isOpen = steps.some((step, at) => all[at] === null && step.kind !== "look");
+    const isMixed = again.some((one) => one.isCertain) && !again.every((one) => one.isCertain);
+    return { again, hasMore: isOpen || isMixed };
   }
 
-  private aftermathOf(
-    earlier: readonly LedgerEntry[],
-    losses: readonly Aftermath[],
-    gone: readonly string[],
-  ): Aftermath {
-    const files = clipped(gone.join(", "), SHOWN_ARGUMENT_CHARS);
-    const lost =
-      gone.length === 0
-        ? ""
-        : ` ${files}, which it wrote, ${gone.length > 1 ? "are" : "is"} no longer there.`;
-    const from = Math.max(...earlier.map((entry) => this.entries.indexOf(entry))) + 1;
-    const names = this.entries
-      .slice(from)
-      .slice(-SHOWN_DONE_SINCE)
-      .map(({ steps }) => clipped(steps[0]?.shown ?? "", SHOWN_DONE_CHARS));
-    const isTold = losses.length > 0 || names.length === 0;
-    const since = isTold ? "" : ` Since then this was done: ${names.join("; ")}.`;
-    const shown = losses.slice(0, SHOWN_LOSSES);
-    const more = losses.length > shown.length ? " The same goes for other folders." : "";
-    return {
-      toUser: `${lost}${shown.map((loss) => loss.toUser).join("")}${more}${since}`,
-      toModel: `${lost}${shown.map((loss) => loss.toModel).join("")}${more}${since}`,
-    };
+  /** Whatever changed something is not made over, word for word, as the first thing after a hand-over. */
+  private replayed(toolName: string, steps: readonly CommandStep[]): Repeat | null {
+    if (!this.isJustHandedOver || !hasChanged({ steps })) return null;
+    const isSameCall = (one: LedgerEntry): boolean =>
+      one.steps.map(exactKey).join() === steps.map(exactKey).join();
+    // Going on with a form takes the same keys again: only from its start is it filled in once more.
+    const entry =
+      toolName === TOOLS_DEF.operate
+        ? this.entries.find((one) => one.toolName === toolName && !one.told)
+        : this.entries.findLast(isSameCall);
+    if (!entry || !isSameCall(entry)) return null;
+    const again = steps.map((step, at) => ({
+      step,
+      runs: [{ entry, at }],
+      isCertain: entry.ran[at] === true,
+      loses: [],
+      isSettled: true,
+    }));
+    return { again, hasMore: false, isReplay: true };
   }
 
   /** True when this call has already been made in this turn and may not simply run again. */
   async isHeldRepeat(toolName: string, args: Record<string, unknown>): Promise<boolean> {
+    if (isReadOnlyClusterToolCall(toolName, args)) return false;
     const call = realCall(toolName, args);
-    return (await this.compared(call, stepsOf(call))).repeat !== null;
+    return (await this.compared(call, stepsOf(call, this.place))) !== null;
   }
 
   /** The same tools, each call going through this ledger first. */
@@ -812,6 +729,7 @@ export class ClusterTurnLedger {
     functions: ChatSessionModelFunctions,
     rules?: RepeatedCallRules,
   ): ChatSessionModelFunctions {
+    this.onCut = rules?.onCut?.bind(rules);
     const guarded: Record<string, ChatSessionModelFunctions[string]> = {};
     for (const [toolName, fn] of Object.entries(functions)) {
       if (!fn) continue;
@@ -831,27 +749,41 @@ export class ClusterTurnLedger {
     rules: RepeatedCallRules | undefined,
   ): Promise<unknown> {
     const call = realCall(toolName, argumentsOf(params));
-    if (isReadOnlyClusterToolCall(call.toolName, call.args)) return run();
-    if (rules?.onlyLooks(call.toolName) === true) return run();
-    const steps = stepsOf(call, false);
-    const { repeat, isNew } = await this.compared(call, steps);
+    if (
+      isReadOnlyClusterToolCall(call.toolName, call.args) ||
+      rules?.onlyLooks(call.toolName) === true
+    ) {
+      this.isJustHandedOver &&= call.toolName !== TOOLS_DEF.runCommand;
+      return run();
+    }
+    const steps = stepsOf(call, this.place);
+    const repeat = await this.compared(call, steps, rules);
     if (repeat) {
       const held = this.heldBack(repeat, rules !== undefined && rules.canAsk?.() !== false);
       if (held !== null) {
-        const [first, ...others] = repeat.earlier;
-        const isWhole = repeat.ran.length > 0 && !repeat.hasMore && others.length === 0;
+        this.isReplaying = true;
+        const [first, ...others] = new Set(repeat.again.map(({ runs }) => runs.at(-1)?.entry));
         // One that may be meant once more is no receipt for a second time.
-        const isReceipt = first && isWhole && repeat.isSettled;
-        const made = isReceipt ? { result: first.resultText, endedAt: first.endedAt } : null;
-        rules?.onHeld?.({ ...call, made });
+        const isReceipt =
+          first &&
+          others.length === 0 &&
+          !repeat.hasMore &&
+          repeat.again.every((one) => one.isCertain && one.isSettled);
+        rules?.onHeld?.({
+          ...call,
+          made: isReceipt ? { result: first.resultText, endedAt: first.endedAt } : null,
+        });
         return held;
       }
     }
+    this.isJustHandedOver = false;
     const wasStopped = rules?.watchCall() ?? (() => false);
-    const entry = this.begin(call, steps, { isNew, isSecondRun: repeat !== null });
+    // What he is asked has to be told before this call counts as one of the earlier ones.
+    const reason = repeat ? this.reasonFor(repeat) : "";
+    const entry = this.begin(call, steps);
     let result: unknown;
     try {
-      result = await (repeat && rules ? rules.askFirst(this.reasonFor(repeat), run) : run());
+      result = await (repeat && rules ? rules.askFirst(reason, run) : run());
     } catch (error) {
       // It may have done part of its work before it failed.
       this.finish(entry, formatToolError(error), wasStopped());
@@ -859,112 +791,162 @@ export class ClusterTurnLedger {
     }
     const resultText = asText(result);
     this.finish(entry, resultText, wasStopped());
-    if (!repeat) return result;
-    if (SAID_NO.test(resultText)) {
-      // However it is written the next time: he is not asked about it again in this reply.
-      this.refused.push(...repeat.again);
-      this.givenBack = repeat.earlier.at(-1) ?? null;
-      return this.notApproved(repeat);
-    }
-    if (!wasStopped() && !didNothing(call.toolName, steps, resultText)) {
-      this.approved.push(...repeat.again);
-    }
-    return result;
+    if (!repeat || !SAID_NO.test(resultText)) return result;
+    // However it is written the next time: he is not asked about it again in this reply.
+    this.refused.push(...repeat.again.map(({ step }) => step));
+    this.isReplaying = true;
+    return this.notRun(repeat, NOT_APPROVED);
   }
 
-  /** What the model is told in place of running a repeat; null when the user is to be asked. */
+  /** What the model is told in place of running a repeat; null when it may run, or he is asked. */
   private heldBack(repeat: Repeat, canAsk: boolean): string | null {
-    const { earlier, again, ran, hasMore, isSettled, isHarmless } = repeat;
-    const isCertain = ran.length > 0;
-    if (!canAsk && !isHarmless) {
-      const rest = hasMore
-        ? "Run what is still missing in a call of its own"
-        : "Go on with what is still missing";
-      const tell = isCertain ? "it was done once" : "it may not have been done";
+    const { again, hasMore } = repeat;
+    const rest = hasMore
+      ? "Run what is still missing in a call of its own"
+      : "Go on with what is still missing";
+    if (repeat.isReplay) {
+      for (const { entry } of again.flatMap(({ runs }) => runs)) entry.told = true;
+      return this.notRun(repeat, `${rest}.`);
+    }
+    if (!canAsk) {
+      const times = Math.max(...again.map(({ step }) => this.timesDone(step)));
+      const tell =
+        times === 0 ? "it may not have been done" : `it was done ${numberOfTimes(times)}`;
       return this.notRun(
         repeat,
         `There is no way to ask the user about a second run here. ${rest}, and tell them ${tell}.`,
       );
     }
-    if (again.some((step) => this.isRefused(step))) return this.notApproved(repeat);
-    if (!isCertain || !isSettled || earlier.every((entry) => entry.told)) return null;
-    for (const entry of earlier) entry.told = true;
-    this.givenBack = earlier.at(-1) ?? null;
-    if (isHarmless) {
-      return this.notRun(
-        repeat,
-        "Go on with what is still missing. Make the same call again only if it should run once more.",
-      );
-    }
+    if (again.some(({ step }) => this.isRefused(step))) return this.notRun(repeat, NOT_APPROVED);
+    // One earlier run for each time it is asked for: a job with three of them has three to go through.
+    const sure = again.filter((one) => one.isCertain);
+    const untold = sure.map(
+      ({ runs, loses }) =>
+        runs.slice(loses.length > 0 ? -1 : 0).find(({ entry }) => !entry.told)?.entry,
+    );
+    if (!sure.every((one) => one.isSettled) || untold.every((entry) => entry === undefined))
+      return null;
+    for (const entry of untold) if (entry) entry.told = true;
+    const more = hasMore ? "all of this line done, that part once more too" : "it done once more";
     return this.notRun(
       repeat,
-      hasMore
-        ? "Run what is still missing in a call of its own. Only if the user wants all of this line done, that part a second time too, make the same call again: they are asked first."
-        : "Go on with what is still missing. Only if the user wants it done a second time, make the same call again: they are asked first.",
+      `${rest}. Only if the user wants ${more}, make the same call again: they are asked first.`,
     );
   }
 
-  /** What the user is told about a repeat that is put to them. */
-  private reasonFor({ earlier, ran, hasMore, aftermath }: Repeat): string {
-    const [first] = ran;
+  /** What the user is told about a repeat that is put to him. */
+  private reasonFor({ again, hasMore }: Repeat): string {
+    const sure = again.filter((one) => one.isCertain);
+    const [first] = sure;
+    const since = this.sinceThen(again, true);
     if (first === undefined) {
-      const isWaiting = earlier.some((entry) => entry.resultText === STILL_RUNNING);
-      const how = isWaiting
+      const runs = again.flatMap((one) => one.runs);
+      const like = runs.filter(({ entry, at }) => entry.ran[at] === true).at(-1);
+      const how = runs.some(({ entry }) => entry.resultText === STILL_RUNNING)
         ? "it had not come back when the reply was cut off"
-        : "it did not get to its end, or was written in another way";
-      return `Something earlier in this reply may have done this already: ${how}.${aftermath.toUser} Say yes only if it may be done now.`;
+        : like
+          ? `${this.named(like)} ran ${numberOfTimes(this.timesDone(like.entry.steps[like.at] as CommandStep))}`
+          : "it did not get to its end";
+      return `Something earlier in this reply may have done this already: ${how}.${since} Say yes only if it may be done now.`;
     }
-    const runs = this.runs.get(first.file.does) ?? [];
-    const times = runs.filter(
-      ({ entry, at }) =>
-        entry.ran[at] === true && sameStep(entry.steps[at] as CommandStep, first) === "yes",
-    ).length;
-    const named = clipped(ran.map((step) => step.shown).join("; "), SHOWN_ARGUMENT_CHARS);
-    const what = hasMore ? `Part of this (${named})` : "This";
-    const failed = earlier.some((entry) => isFailedToolResult(entry.resultText))
-      ? " and failed"
-      : "";
-    return `${what} already ran ${numberOfTimes(times)} in this reply${failed}.${aftermath.toUser} Say yes only if it should run once more.`;
+    const last = first.runs.at(-1) as Run;
+    const what = hasMore
+      ? `Part of this (${clipped(sure.map(({ step }) => step.shown).join("; "), SHOWN_ARGUMENT_CHARS)})`
+      : "This";
+    const failed = isFailedToolResult(last.entry.resultText) ? " and failed" : "";
+    return `${what} already ran ${numberOfTimes(this.timesDone(first.step))} in this reply${failed}.${since} Say yes only if it should run once more.`;
   }
 
-  private notApproved(repeat: Repeat): string {
-    const rest = repeat.hasMore ? " Run what is still missing in a call of its own." : "";
-    return this.notRun(repeat, `${NOT_APPROVED}${rest}`);
+  /** What was done, for a question about one that is put in another way. */
+  private named({ entry, at }: Run): string {
+    const isCommand = entry.toolName === TOOLS_DEF.runCommand;
+    const step = entry.steps[at]?.shown ?? "";
+    return clipped(isCommand ? step : `${step} ${entry.shownArgs}`, SHOWN_ARGUMENT_CHARS);
+  }
+
+  /** What has become of what was done, or what was done since, in sentences that follow others. */
+  private sinceThen(again: readonly Again[], isForUser: boolean): string {
+    const losing = again.filter(({ loses }) => loses.length > 0);
+    if (losing.length > 0) {
+      const names = [...new Set(losing.flatMap(({ loses }) => loses))];
+      const isSure = losing.every(
+        ({ step }) => step.clears.isCertain && step.clears.paths.length > 0,
+      );
+      const loses = ` Now it ${isSure ? "would also remove" : "may also replace"} what was made since`;
+      if (isForUser)
+        return `${loses}: ${names.slice(0, MOST_NAMED).join(", ")}${names.length > MOST_NAMED ? " and more" : ""}.`;
+      // Names of files are for the user alone: the model may be on another computer.
+      const all = losing.flatMap(({ step }) =>
+        step.writesAnew ? step.writes.slice(0, 1) : step.clears.paths,
+      );
+      const places = [...new Set(all)].map((path) =>
+        /(?:^|\/)\*$/.test(path) ? "the folders builds go to" : clipped(path, SHOWN_DONE_CHARS),
+      );
+      const more = places.length > MOST_NAMED ? " and other places" : "";
+      return `${loses}${places.length > 0 ? ` in ${places.slice(0, MOST_NAMED).join(", ")}${more}` : ""}.`;
+    }
+    const from =
+      Math.max(
+        ...again.map(({ runs }) => this.entries.indexOf(runs.at(-1)?.entry as LedgerEntry)),
+      ) + 1;
+    const names = this.entries
+      .slice(from)
+      .slice(-SHOWN_DONE_SINCE)
+      .map(({ steps }) =>
+        clipped(steps.find(({ kind }) => kind !== "look")?.shown ?? "", SHOWN_DONE_CHARS),
+      );
+    return names.length === 0 ? "" : ` Since then this was done: ${names.join("; ")}.`;
   }
 
   /** Has to begin like a call that did not run, for the tool loop to count it as none. */
-  private notRun({ earlier, ran, hasMore, aftermath }: Repeat, next: string): string {
+  private notRun({ again, hasMore }: Repeat, next: string): string {
+    const earlier = [...new Set(again.map(({ runs }) => runs.at(-1)?.entry as LedgerEntry))];
     const when = earlier.some((entry) => entry.part <= this.lastHandedOver)
       ? ", before the hand-over to another computer"
       : "";
-    const named = clipped(ran.map((step) => step.shown).join("; "), SHOWN_ARGUMENT_CHARS);
+    const sure = again.filter((one) => one.isCertain);
+    const named = clipped(sure.map(({ step }) => step.shown).join("; "), SHOWN_ARGUMENT_CHARS);
     const what =
-      ran.length === 0
+      sure.length === 0
         ? `this may have been done earlier in this turn${when}, by a call that did not get to its end or was written in another way.`
         : `${hasMore ? `part of this (${named}) was ` : ""}already executed earlier in this turn${when}.`;
-    const isOld = earlier.some((entry) => this.isDoneSince(entry));
+    const isOld = earlier.some((entry) => this.after(entry).length > 0);
     const results = earlier.map((entry) => entry.resultText).join("\n");
-    return `Not run again: ${what}${aftermath.toModel} ${next}\nIts earlier result${isOld ? ", from before other things were done" : ""}: ${results}`;
+    return `Not run again: ${what}${this.sinceThen(again, false)} ${next}\nIts earlier result${isOld ? ", from before other things were done" : ""}: ${results}`;
   }
 
-  /** What the model taking over is told has been done, or null while the turn was not cut off. */
+  /**
+   * What the model taking over is told has been done, or null while the turn was not cut off: all
+   * that is done once and for all, then the last steps, as far as there is room.
+   */
   handOverNote(): string | null {
     if (this.part === 0) return null;
     // Of a test or a build made more than once, the last time. Anything else counts each time.
     const last = new Map(
-      this.entries.map((entry, at) => {
-        const isCheck = entry.toolName !== TOOLS_DEF.operate && !entry.steps.some(isDeed);
-        return [isCheck ? keyOf(entry.toolName, entry.steps) : at, entry];
-      }),
+      this.entries.map((entry, at) => [
+        entry.steps.every(({ kind, remakes }) => kind === "look" || remakes)
+          ? entry.steps.map(exactKey).join("\n")
+          : at,
+        entry,
+      ]),
     );
-    const done = [...last.values()].map((entry, at) => {
-      const isPartial = entry.steps.some(({ kind }, step) => kind !== "look" && !entry.ran[step]);
-      const result = JSON.stringify(clipped(entry.resultText, SHOWN_RESULT_CHARS));
-      return `${at + 1}. ${entry.toolName}(${entry.shownArgs}) -> ${result}${isPartial ? MAY_BE_PARTIAL : ""}`;
-    });
+    const all = [...last.values()];
+    const isDeed = ({ steps }: LedgerEntry): boolean => steps.some(({ kind }) => kind === "deed");
+    let left = MOST_NOTE_CHARS;
+    const lines = new Map<LedgerEntry, string>();
+    for (const entry of [...all.filter(isDeed), ...all.filter((one) => !isDeed(one)).reverse()]) {
+      const isPartial = entry.steps.some(({ kind }, at) => kind !== "look" && !entry.ran[at]);
+      const line = `${entry.toolName}(${clipped(entry.shownArgs, SHOWN_ARGUMENT_CHARS)}) -> ${JSON.stringify(clipped(entry.resultText, SHOWN_RESULT_CHARS))}${isPartial ? MAY_BE_PARTIAL : ""}`;
+      left -= line.length + 5;
+      if (left < 0) break;
+      lines.set(entry, line);
+    }
+    const shown = all.filter((entry) => lines.has(entry));
+    const more = all.length - shown.length;
     return [
       "These calls were ALREADY executed earlier in this turn, whichever computer was answering. Do NOT call them again:",
-      ...done,
+      ...shown.map((entry, at) => `${at + 1}. ${lines.get(entry)}`),
+      ...(more > 0 ? [`and ${more} more before them, which may be looked up.`] : []),
       "Go on from there with what is still missing. A test, a check or a build may be run again once a file has been changed.",
     ].join("\n");
   }
