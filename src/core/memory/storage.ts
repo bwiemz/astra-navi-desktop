@@ -96,9 +96,11 @@ export async function loadMemoryStore(ctx: MemoryStoreContext): Promise<void> {
           // downgrade, or planted by anyone who can write to the folder. It is unauthenticated,
           // so anything new in it needs the user's explicit say-so.
           await settleLeftoverPlainFile(ctx, enc);
+          dropRowsNotInFile(ctx);
           return;
         }
         ctx.syncToStore();
+        dropRowsNotInFile(ctx);
         ctx.loaded = true;
         ctx.loadError = null;
         return;
@@ -145,6 +147,7 @@ export async function loadMemoryStore(ctx: MemoryStoreContext): Promise<void> {
       ctx.rules = parsed.data.ownerRules ?? [];
       ctx.edges = parsed.data.edges ?? [];
       ctx.syncToStore();
+      dropRowsNotInFile(ctx);
       ctx.loaded = true;
       ctx.loadError = null;
       await ctx.persist();
@@ -192,6 +195,7 @@ export async function loadMemoryStore(ctx: MemoryStoreContext): Promise<void> {
     ctx.rules = parsed.data.ownerRules ?? [];
     ctx.edges = parsed.data.edges ?? [];
     ctx.syncToStore();
+    dropRowsNotInFile(ctx);
     ctx.loaded = true;
     ctx.loadError = null;
   } catch (error) {
@@ -658,7 +662,8 @@ function edgesToWrite(
  * Brings the rows of facts, edges, owner rules and the two search indexes in her.db to what the
  * sealed note file says. A row that already is what would be written is left as it is, so a
  * start costs a read of the rows and not a new seal of every one; a row that is missing, of an
- * older version, damaged or changed by anything else is written again.
+ * older version, damaged or changed by anything else is written again. A row the file does not
+ * name stays: `dropRowsNotInFile`.
  */
 export function syncMemoryStoreToDb(ctx: MemoryStoreContext): void {
   const db = ctx.graphDb();
@@ -693,6 +698,43 @@ export function syncMemoryStoreToDb(ctx: MemoryStoreContext): void {
   });
 }
 
+/** Where her.db has rows of a note, under the note's own id. */
+const NOTE_TABLES = ["memory_facts", "memory_words", "memory_trigrams", "memory_vectors"] as const;
+
+/**
+ * Deletes what her.db has of notes and edges that the note file does not name: an erasure that did
+ * not reach the row, or a save that ended before the file was written. Nothing else would: an
+ * erasure by a word looks through what the file names, while an edge is served from its row.
+ *
+ * Only for a file read a moment ago, never for a store that has been open for a while (another
+ * program may have written since) nor where there was no file (the rows may be all that is left
+ * of her notes). A row that another program is writing right now is back from the file at the
+ * next start.
+ */
+function dropRowsNotInFile(ctx: MemoryStoreContext): void {
+  const db = ctx.graphDb();
+  if (!db) return;
+  const strays = (
+    table: "memory_facts" | "memory_edges",
+    named: readonly { id: string }[],
+  ): string[] => {
+    const ids = new Set(named.map((item) => item.id));
+    return db
+      .all<{ id: string }>(`SELECT id FROM ${table}`)
+      .map((row) => row.id)
+      .filter((id) => !ids.has(id));
+  };
+  const notes = strays("memory_facts", ctx.memories);
+  const edges = strays("memory_edges", ctx.edges);
+  if (notes.length === 0 && edges.length === 0) return;
+  db.together(() => {
+    for (const table of NOTE_TABLES) if (db.hasTable(table)) db.deleteRowsOf(table, "id", notes);
+    db.deleteRowsOf("memory_edges", "id", edges);
+  });
+  forgetOpenedEdges(db);
+  db.vacuum();
+}
+
 export function syncSingleMemoryToDb(ctx: MemoryStoreContext, memory: Memory): void {
   const db = ctx.graphDb();
   if (!db) return;
@@ -711,12 +753,9 @@ export function writeReopenedToDb(
 
 /** Every row her.db has of the notes `ids`: fact, edges, vectors and both search indexes. */
 export function deleteRowsOfNotes(db: HerStore, ids: readonly string[]): void {
-  if (db.hasTable("memory_facts")) db.deleteRowsOf("memory_facts", "id", ids);
+  for (const table of NOTE_TABLES) if (db.hasTable(table)) db.deleteRowsOf(table, "id", ids);
   if (db.hasTable("memory_edges")) db.deleteRowsOf("memory_edges", "fact_id", ids);
   forgetOpenedEdges(db);
-  if (db.hasTable("memory_words")) db.deleteRowsOf("memory_words", "id", ids);
-  if (db.hasTable("memory_trigrams")) db.deleteRowsOf("memory_trigrams", "id", ids);
-  if (db.hasTable("memory_vectors")) db.deleteRowsOf("memory_vectors", "id", ids);
 }
 
 /** How many vectors her.db has of the notes `ids`: an erasure says how many it took out. */
