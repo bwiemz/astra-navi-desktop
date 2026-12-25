@@ -8,12 +8,11 @@ import { normalizePosix } from "./pathPatterns.ts";
  * Which folders on disk the user's own wildcard rules ("any folder called taxes") name, looked up
  * for a command that reads a whole folder.
  *
- * A project's own files are looked at first and every time anew (but for a few seconds, so the
- * parts of one line and a command put again share one look). The folders package managers fill
- * hold most of a project's entries and hardly ever change: they come last, and what was found is
- * kept until the folder itself changes. A look never holds the event loop for long, and it is
- * waited for only so long: what is not known by then is said to be unknown, never taken for
- * clear.
+ * Every look goes through all of the folder, as anyone may have made a private one in it since the
+ * last. What it need not do again is read the names in a folder the disk says has not changed.
+ * A project's own files come first, and the folders package managers fill, which hold most of its
+ * entries, last. A look never holds the event loop for long, and it is waited for only so long:
+ * what is not known by then is said to be unknown, never taken for clear.
  */
 
 /** A folder or file one of the user's rules names. */
@@ -57,6 +56,11 @@ export interface FolderLook {
   counts?(below: readonly string[], place: PrivatePlace): boolean;
   /** When to stop waiting (`performance.now()` time). */
   until: number;
+  /**
+   * What was seen since then still counts, so that the parts of one line share a look
+   * (`performance.now()` time); without it nothing does.
+   */
+  since?: number;
 }
 
 export interface PrivateFolderOptions {
@@ -83,9 +87,12 @@ const MAX_LINKS = 20_000;
 const READS_AT_ONCE = 8;
 /** The longest one stretch of matching names may hold the event loop. */
 export const STRETCH_MS = 6;
-const OWN_KEPT_MS = 15_000;
-const DEPENDENCY_KEPT_MS = 5 * 60_000;
-const MAX_KEPT = 256;
+/** How long the names in a folder are kept at most: not every disk says when one changed. */
+const KEPT_MS = 5 * 60_000;
+const MAX_KEPT_FOLDERS = 20_000;
+/** Disks tell the time of a change to two seconds at worst: another may follow in the same tick. */
+const TICK_MS = 2_000;
+const MAX_LOOKS = 256;
 
 /** The pattern of the rule that names a path, in the spelling paths are compared in. */
 export type PlaceMatcher = (path: string) => string | null;
@@ -105,8 +112,28 @@ export function segmentsBelow(path: string, dir: string): string[] {
   return path === dir ? [] : path.slice(dir === "/" ? 1 : dir.length + 1).split("/");
 }
 
-/** One look through a folder, shared by everyone who asks about it while it is going on. */
+/** What there is in one folder, as far as a look needs to know. */
+interface Listing {
+  changed: Changed;
+  readAt: number;
+  entries: number;
+  /** Names of folders that are not private themselves. */
+  folders: readonly string[];
+  links: readonly string[];
+  private: readonly { name: string; folder: boolean; pattern: string }[];
+}
+
+/** When a folder last changed, and which one it is. */
+interface Changed {
+  names: number;
+  /** Also moves when the time above is set back, as unpacking an archive does. */
+  anything: number;
+  file: number;
+}
+
+/** One look through a folder, shared by the parts of a line that ask about it. */
 class Look {
+  readonly beganAt = performance.now();
   readonly places: PrivatePlace[] = [];
   /** Package folders met on the way: left out here, each has a look of its own. */
   readonly dependencies: string[] = [];
@@ -114,7 +141,9 @@ class Look {
   readonly links: string[] = [];
   done = false;
   complete = true;
-  endedAt = 0;
+  stopped = false;
+  /** Until when someone may still wait for it. */
+  wantedUntil = 0;
   private waiting: (() => void)[] = [];
 
   wake(): void {
@@ -133,8 +162,8 @@ class Look {
 }
 
 export class PrivateFolders {
-  private readonly own = new Map<string, Look>();
-  private readonly dependencies = new Map<string, { look: Look; changedAt: number }>();
+  private readonly looks = new Map<string, Look>();
+  private readonly listings = new Map<string, Listing>();
   private readonly match: PlaceMatcher;
   private readonly caseInsensitive: boolean;
   private readonly maxEntries: number;
@@ -147,16 +176,12 @@ export class PrivateFolders {
     this.maxEntries = options.maxEntries ?? MAX_ENTRIES;
   }
 
-  /** Forgets what is known of the user's own folders: something may have changed them. */
-  forget(): void {
-    this.own.clear();
-  }
-
   /** Looks through `root`; `from` is the path `look.counts` is given places below. */
   async under(root: string, from: string, look: FolderLook): Promise<PrivatePlacesFound> {
     // Looking a name up on another machine offers it the account's sign-in: never done.
     if (nameOnAnotherMachineSync(root) !== null) return { places: [], complete: false };
-    const own = this.ownLook(root, look.maxDepth);
+    const { since = performance.now() } = look;
+    const own = this.lookAt(root, since, look.until, look.maxDepth);
     const places: PrivatePlace[] = [];
     let complete = await this.collect(own, from, look, places);
     if (places.length > 0) return { places, complete };
@@ -164,8 +189,7 @@ export class PrivateFolders {
       look.repository === undefined ? null : await ignoredFolders(look.repository, root);
     const inside = own.dependencies.filter((folder) => !ignored?.has(basename(folder)));
     // Begun together, so that each is known sooner than one after the other.
-    const looks = await Promise.all(inside.map((folder) => this.dependencyLook(folder)));
-    for (const dependency of looks) {
+    for (const dependency of inside.map((folder) => this.lookAt(folder, since, look.until))) {
       complete = (await this.collect(dependency, from, look, places)) && complete;
       if (places.length > 0) break;
     }
@@ -175,17 +199,21 @@ export class PrivateFolders {
   /** The links below `root`, those in the folders of package managers last. */
   async linksUnder(
     root: string,
-    { maxDepth, until }: Pick<FolderLook, "maxDepth" | "until">,
+    {
+      maxDepth,
+      until,
+      since = performance.now(),
+    }: Pick<FolderLook, "maxDepth" | "until" | "since">,
   ): Promise<{ links: string[]; complete: boolean }> {
     if (nameOnAnotherMachineSync(root) !== null) return { links: [], complete: false };
-    const own = this.ownLook(root, maxDepth);
+    const own = this.lookAt(root, since, until, maxDepth);
     const ended = async (look: Look): Promise<boolean> => {
       while (!look.done && performance.now() < until) await look.news(until);
       return look.done && look.complete;
     };
     let complete = await ended(own);
     const links = [...own.links];
-    for (const look of await Promise.all(own.dependencies.map((dir) => this.dependencyLook(dir)))) {
+    for (const look of own.dependencies.map((dir) => this.lookAt(dir, since, until))) {
       complete = (await ended(look)) && complete;
       links.push(...look.links);
     }
@@ -212,32 +240,70 @@ export class PrivateFolders {
     }
   }
 
-  private ownLook(root: string, maxDepth: number | undefined): Look {
-    const key = `${maxDepth ?? ""}\0${root}`;
-    const known = this.own.get(key);
-    if (known && (!known.done || performance.now() - known.endedAt < OWN_KEPT_MS)) return known;
+  /** A look through `root` begun at `since` or later. */
+  private lookAt(
+    root: string,
+    since: number,
+    until: number,
+    maxDepth = Number.POSITIVE_INFINITY,
+  ): Look {
+    const key = `${maxDepth}\0${root}`;
+    const known = this.looks.get(key);
+    if (known && known.beganAt >= since) {
+      known.wantedUntil = Math.max(known.wantedUntil, until);
+      return known;
+    }
+    // One that took too long for whoever asked gives way, so they do not pile up.
+    if (known && performance.now() > known.wantedUntil) known.stopped = true;
     const look = new Look();
-    keepNewest(this.own, MAX_KEPT);
-    this.own.set(key, look);
-    void this.run(look, root, maxDepth ?? Number.POSITIVE_INFINITY, isInDependency(root));
+    look.wantedUntil = until;
+    keepNewest(this.looks, MAX_LOOKS);
+    this.looks.set(key, look);
+    void this.run(look, root, maxDepth, isInDependency(root));
     return look;
   }
 
-  private async dependencyLook(folder: string): Promise<Look> {
-    const changedAt = (await stat(folder).catch(() => null))?.mtimeMs ?? 0;
-    const known = this.dependencies.get(folder);
-    if (
-      known &&
-      known.changedAt === changedAt &&
-      (!known.look.done || performance.now() - known.look.endedAt < DEPENDENCY_KEPT_MS)
-    ) {
-      return known.look;
+  /** What is in `dir`, read anew only when it has changed. */
+  private async listing(dir: string): Promise<Listing> {
+    const now = Date.now();
+    const known = this.listings.get(dir);
+    if (known && now - known.readAt < KEPT_MS) {
+      const changed = await changeOf(dir);
+      if (changed && isSameChange(changed, known.changed)) return known;
     }
-    const look = new Look();
-    keepNewest(this.dependencies, MAX_KEPT);
-    this.dependencies.set(folder, { look, changedAt });
-    void this.run(look, folder, Number.POSITIVE_INFINITY, true);
-    return look;
+    // A folder that cannot be opened cannot be read by her commands either.
+    const [changed, entries] = await Promise.all([
+      changeOf(dir),
+      readdir(dir, { withFileTypes: true }).catch(() => []),
+    ]);
+    const base = this.normal(dir);
+    const prefix = base === "/" ? "/" : `${base}/`;
+    const folders: string[] = [];
+    const links: string[] = [];
+    const found: { name: string; folder: boolean; pattern: string }[] = [];
+    for (const [index, entry] of entries.entries()) {
+      if ((index & 63) === 0) await this.breathe();
+      const { name } = entry;
+      const folder = entry.isDirectory();
+      const pattern = this.match(prefix + (this.caseInsensitive ? name.toLowerCase() : name));
+      if (pattern !== null) found.push({ name, folder, pattern });
+      else if (folder) folders.push(name);
+      else if (entry.isSymbolicLink()) links.push(name);
+    }
+    const listing: Listing = {
+      changed: changed ?? { names: 0, anything: 0, file: 0 },
+      readAt: now,
+      entries: entries.length,
+      folders,
+      links,
+      private: found,
+    };
+    this.listings.delete(dir);
+    if (changed && changed.names > 0 && now - Math.max(changed.names, changed.anything) > TICK_MS) {
+      keepNewest(this.listings, MAX_KEPT_FOLDERS);
+      this.listings.set(dir, listing);
+    }
+    return listing;
   }
 
   /** Lets everything else have its turn once names were matched for `STRETCH_MS` on end. */
@@ -268,42 +334,40 @@ export class PrivateFolders {
     const full = (): boolean => entriesSeen >= this.maxEntries || look.places.length >= MAX_PLACES;
 
     const readOne = async ({ dir, depth, inDependency }: (typeof queue)[number]): Promise<void> => {
-      // A folder that cannot be opened cannot be read by her commands either.
-      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      const listing = await this.listing(dir);
+      if (look.stopped) return;
+      entriesSeen += listing.entries;
       const inGit = dir.endsWith(".git");
-      const base = this.normal(dir);
-      const prefix = base === "/" ? "/" : `${base}/`;
-      for (const [index, entry] of entries.entries()) {
-        if ((index & 63) === 0) await this.breathe();
-        if (full()) {
-          look.complete = false;
-          return;
-        }
-        entriesSeen += 1;
-        const { name } = entry;
-        const folder = entry.isDirectory();
-        const path = prefix + (this.caseInsensitive ? name.toLowerCase() : name);
-        const pattern = this.match(path);
-        if (pattern !== null) {
-          const written = join(dir, name).replaceAll(sep, "/");
-          look.places.push({ path, written, folder, pattern, inDependency });
-          look.wake();
-        } else if (entry.isSymbolicLink()) {
-          look.links.push(join(dir, name));
-        } else if (folder && depth < maxDepth) {
-          if (inGit && GIT_NAME_FOLDERS.has(name)) continue;
-          const child = { dir: join(dir, name), depth: depth + 1, inDependency };
-          if (inDependency || !isDependencyName(name)) queue.push(child);
-          else if (maxDepth === Number.POSITIVE_INFINITY) look.dependencies.push(child.dir);
-          else queue.push({ ...child, inDependency: true });
-        }
+      for (const { name, folder, pattern } of listing.private) {
+        const written = join(dir, name);
+        look.places.push({
+          path: this.normal(written),
+          written: written.replaceAll(sep, "/"),
+          folder,
+          pattern,
+          inDependency,
+        });
+      }
+      if (listing.private.length > 0) look.wake();
+      if (full()) {
+        look.complete = false;
+        return;
+      }
+      for (const name of listing.links) look.links.push(join(dir, name));
+      if (depth >= maxDepth) return;
+      for (const name of listing.folders) {
+        if (inGit && GIT_NAME_FOLDERS.has(name)) continue;
+        const child = { dir: join(dir, name), depth: depth + 1, inDependency };
+        if (inDependency || !isDependencyName(name)) queue.push(child);
+        else if (maxDepth === Number.POSITIVE_INFINITY) look.dependencies.push(child.dir);
+        else queue.push({ ...child, inDependency: true });
       }
     };
 
     // Level by level, so a private folder near the top is met before the rest is read.
     await new Promise<void>((resolve) => {
       const more = (): void => {
-        while (reading < READS_AT_ONCE && next < queue.length && !full()) {
+        while (reading < READS_AT_ONCE && next < queue.length && !full() && !look.stopped) {
           const item = queue[next];
           next += 1;
           if (!item) continue;
@@ -318,11 +382,19 @@ export class PrivateFolders {
       this.stretchBegan = performance.now();
       more();
     });
-    if (next < queue.length) look.complete = false;
+    if (next < queue.length || look.stopped) look.complete = false;
     look.done = true;
-    look.endedAt = performance.now();
     look.wake();
   }
+}
+
+async function changeOf(dir: string): Promise<Changed | null> {
+  const found = await stat(dir).catch(() => null);
+  return found && { names: found.mtimeMs, anything: found.ctimeMs, file: found.ino };
+}
+
+function isSameChange(a: Changed, b: Changed): boolean {
+  return a.names === b.names && a.anything === b.anything && a.file === b.file;
 }
 
 /** Whether a path goes through a package manager's folder or git's own. */

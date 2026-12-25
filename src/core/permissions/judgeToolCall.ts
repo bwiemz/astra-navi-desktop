@@ -60,8 +60,6 @@ async function evaluateCoreVerdict(
   }
   const ruled = await evaluateRuleVerdict(toolName, input, context);
   const verdict = doubt === null ? ruled : askedForPrivacy(ruled, doubt.notice);
-  // Whatever may change files may also make a folder the privacy rules name.
-  if (verdict.decision !== "allow") context.exclusionPolicy?.forgetFolders();
   return seq?.stepUpRequired ? withSequenceStepUp(verdict, seq, toolName) : verdict;
 }
 
