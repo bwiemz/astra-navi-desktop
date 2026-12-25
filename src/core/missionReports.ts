@@ -1,8 +1,8 @@
 import { scrubCredentialTokens } from "./credentialScrub.ts";
 import { splitRawLines, stripEol } from "./editableText.ts";
-import { NUMBER_SOURCE, QUOTED, readCount, readLineScope, spansInclude } from "./missionLineRefs.ts";
+import { NUMBER_SOURCE, QUOTED, readCount, readLineScope, spansInclude, TAKEN } from "./missionLineRefs.ts";
 import type { ReportLineKind, ReportLineSelection } from "./missionSurgicalEdits.ts";
-import { findSettings, plainKey, readSettings, settingName, settingsFormat, settingText, type Setting } from "./settingsText.ts";
+import { findSettings, plainKey, readSettings, settingName, settingsFormat, settingsInside, type Setting } from "./settingsText.ts";
 
 /**
  * Reports a mission writes from a file (`src/core/missionReports.ts`): what the goal asks for, and
@@ -37,7 +37,7 @@ export function isPlaceholderReportContent(text: string): boolean {
 export interface ReportWish {
   readonly extractKeys?: readonly string[];
   readonly extractPattern?: string;
-  readonly select?: ReportLineSelection;
+  readonly select?: ReportLineSelection | readonly ReportLineSelection[];
 }
 
 const LEAD_WORDS_RE = /^(?:(?:the|a|an|all|every|each|its|their|exact|actual|current|just|only|value|values|of|from|this|that|these|those)\s+)+/i;
@@ -51,7 +51,12 @@ const PROBLEM_LINES_RE = new RegExp(
   "i",
 );
 const MATCHING_LINES_RE = /^lines?\s+(?:containing|with|mentioning|including|matching|that\s+(?:contains?|mentions?|includes?|says?|has|have))\s+(?:the\s+(?:word|text)\s+)?(.+)$/i;
-const TRAILING_NOUN_RE = /\s+(?:values?|fields?|keys?|numbers?|settings?|propert(?:y|ies)|entr(?:y|ies)|parameters?|variables?|strings?)$/i;
+/** "all TODO comments": marks people leave in a text. */
+const MARKS_RE = /^(TODO|FIXME|HACK|XXX)(?:s|\s+(?:comments?|notes?|items?|lines?|entries|marks?))?$/i;
+const ONLY_END_RE = /^(?:first|last|latest|final|top|bottom)$/i;
+/** "the port in the web section" is web.port. */
+const IN_SECTION_RE = /^(.+?)\s+(?:in|from|of|under|inside|within)\s+(?:the\s+)?\[?([\w .-]+?)\]?\s+(?:section|block|group)$/i;
+const TRAILING_NOUN_RE = /\s+(?:sections?|blocks?|groups?|values?|fields?|keys?|numbers?|settings?|propert(?:y|ies)|entr(?:y|ies)|parameters?|variables?|strings?)$/i;
 const ALL_SETTINGS_RE = /^(?:settings?|config(?:uration)?|options?|values?|keys?|variables?|fields?|parameters?)$/i;
 
 export const MAX_REPORT_KEYS = 16;
@@ -71,31 +76,48 @@ export function readReportWish(phrase: string, masked: string): ReportWish {
 
   const matching = MATCHING_LINES_RE.exec(plain);
   if (matching?.[1]) return { extractPattern: unquote(matching[1]) };
-  const lines = readLineScope(`on ${plain}`);
-  if (/^lines?\s+(?:#|\d|\w+\b)/i.test(plain) && lines.spans.length > 0 && !lines.problem) {
-    return { select: { kinds: ["lines"], spans: lines.spans } };
-  }
-  const some = LINES_RE.exec(plain);
-  if (some) {
-    if (!some[1] && !some[2]) return {};
-    return { select: pickOf(["lines"], some[1], some[2], /^line$/i.test(plain.split(/\s+/).pop() ?? "")) };
-  }
+  const mark = MARKS_RE.exec(plain);
+  if (mark?.[1]) return { extractPattern: mark[1] };
+  if (/^lines?$/i.test(plain)) return {};
   const parts = splitList(text, mask).map((p) => p.replace(LEAD_WORDS_RE, "").trim()).filter(Boolean);
-  const problems = parts.map((p) => PROBLEM_LINES_RE.exec(p));
-  if (problems.length > 0 && problems.every((m) => m !== null)) {
-    const kinds = problems.map((m): ReportLineKind => (m?.[3] ? "errors" : m?.[4] ? "warnings" : "failures"));
-    const first = problems[0];
-    const single = parts.length === 1 && /(?:error|exception|warning|failure|message|line)$/i.test(parts[0] ?? "");
-    return {
-      ...(parts.length === 1 ? { extractKeys: parts } : {}),
-      select: pickOf([...new Set(kinds)], first?.[1], first?.[2], single),
-    };
-  }
+  const whole = selectionOf(plain);
+  if (whole) return { ...(whole.kinds.includes("lines") ? {} : { extractKeys: [plain] }), select: whole };
+  const selections = readSelections(parts);
+  if (selections) return { select: selections.length === 1 && selections[0] ? selections[0] : selections };
   // "name and email of the users": the words after "of" say where all of them are.
   const last = /^(.+?)\s+of\s+(?:the\s+|all\s+(?:the\s+)?|each\s+|every\s+)?(.+)$/i.exec(parts[parts.length - 1] ?? "");
   const owner = last?.[2] && !/^files?$/i.test(last[2]) ? `${last[2]} ` : "";
-  const keys = parts.map((p, i) => (i === parts.length - 1 && last ? (last[1] ?? p) : p)).map((p) => `${owner}${unquote(p)}`);
+  const keys = parts.map((p, i) => (i === parts.length - 1 && last ? (last[1] ?? p) : p)).map((p) => {
+    const inSection = IN_SECTION_RE.exec(p);
+    return inSection ? `${inSection[2] ?? ""} ${unquote(inSection[1] ?? "")}` : `${owner}${unquote(p)}`;
+  });
   return keys.length > 0 ? { extractKeys: [...new Set(keys)] } : {};
+}
+
+/** "the last 3 errors", "first line", "lines 2-4", "second line": lines, not names of settings. */
+function selectionOf(part: string): ReportLineSelection | null {
+  const some = LINES_RE.exec(part);
+  if (some && (some[1] || some[2])) return pickOf(["lines"], some[1], some[2], /line$/i.test(part));
+  const lines = readLineScope(`on ${part}`);
+  if (lines.spans.length > 0 && !lines.problem && new RegExp(`^[\\s${TAKEN}]*$`).test(lines.rest)) return { kinds: ["lines"], spans: lines.spans };
+  const m = PROBLEM_LINES_RE.exec(part);
+  if (!m) return null;
+  return pickOf([m[3] ? "errors" : m[4] ? "warnings" : "failures"], m[1], m[2], /(?:error|exception|warning|failure|message|line)$/i.test(part));
+}
+
+/** What each part of a list selects, or null when one of them is no line. */
+function readSelections(parts: readonly string[]): ReportLineSelection[] | null {
+  const noun = /\S+$/.exec(parts[parts.length - 1] ?? "")?.[0] ?? "";
+  // "The first and last error": both are about errors.
+  const full = parts.map((p) => (ONLY_END_RE.test(p) && noun ? `${p} ${noun}` : p));
+  const all = full.map(selectionOf);
+  if (all.length < 2 || !all.every((s) => s !== null)) return null;
+  const [first, ...others] = all;
+  if (!first || others.some((s) => s.end !== undefined || s.spans !== undefined) || first.spans) return all;
+  // "The last 3 errors and warnings" are three lines, "the last error and warning" one of each.
+  const isOneOfEach = first.end !== undefined && first.count === 1 && !full.some((p) => /s$/i.test(p));
+  if (isOneOfEach) return all.map((s) => ({ ...first, kinds: s.kinds }));
+  return [{ ...first, kinds: [...new Set(all.flatMap((s) => s.kinds))] }];
 }
 
 function pickOf(
@@ -174,20 +196,80 @@ interface Entry {
   readonly hidden: boolean;
 }
 
-function entryOf(setting: Setting, all: readonly Setting[]): Entry {
-  const key = settingName(setting);
-  const value = capped(settingText(setting, all).trim());
-  const own = setting.path[setting.path.length - 1] ?? key;
-  // Hidden by the name it goes by as well as by what it looks like.
+const HIDDEN = "[hidden]";
+const ALWAYS_SECRET_RE = /^(?:.*[_.-])?(?:credentials?|creds|pass(?:word|phrase|code|wort)s?|passwd|pwds?|secrets?|pins?|kennwort)$/i;
+
+/**
+ * A value as it may be shown. The names it stands under count as much as its own: in
+ * "passwords: { alice: ... }" and "api_keys: [...]" it is the outer one that says what it is.
+ */
+function safeValue(path: readonly string[], value: string): string {
+  if (!value) return value;
+  const names = path.filter((seg) => !/^\[\d+\]$/.test(seg));
+  const own = names[names.length - 1] ?? "";
+  const alone = scrubCredentialTokens(`x: ${value}`).slice(3);
+  // A count such as "max_tokens: 4096" is no token.
+  const isPlain = /^(?:[-+]?[\d.,]+|true|false|yes|no|on|off|null|none)$/i.test(value);
+  const isSecretName = (name: string): boolean => {
+    if (ALWAYS_SECRET_RE.test(name)) return !/^(?:true|false|yes|no|on|off|null|none)$/i.test(value);
+    if (isPlain) return false;
+    return [name, name.replace(/s$/i, "")].some((n) => scrubCredentialTokens(`${n}: ${value}`).slice(n.length + 2) !== alone);
+  };
+  if (names.some(isSecretName)) return HIDDEN;
   const prefix = `${own}: `;
   const said = scrubCredentialTokens(`${prefix}${value}`);
-  const safe = said.startsWith(prefix) ? said.slice(prefix.length) : "[hidden]";
-  return { key, value: safe, hidden: safe !== value };
+  if (!said.startsWith(prefix)) return HIDDEN;
+  const shown = said.slice(prefix.length);
+  // "correct horse": when the start of it is hidden, the rest belongs to it.
+  return shown !== value && /^\[(?:hidden|redacted)/.test(shown) ? HIDDEN : shown;
+}
+
+const SECRET_IN_PROSE_RE =
+  /\b((?:pass(?:word|phrase|code|wort)|kennwort|pwd|pin(?:[\s-]?code)?|secret|(?:api|access)[\s_-]?(?:key|token|code)|token)(?:\s+(?:is|was|ist|lautet)\s*:?\s+|\s*[:=]\s*))(["'`]?)([^\s"'`]{4,})/gi;
+
+/** A line as it may be shown: "the wifi password is hunter2" says it in words. */
+function safeLine(text: string): string {
+  return scrubCredentialTokens(text).replace(SECRET_IN_PROSE_RE, (all: string, lead: string, quote: string, value: string) => {
+    const word = value.replace(/[.,;:!?)]+$/, "");
+    const isWord = !quote && /^[\p{L}-]*$/u.test(word) && !/\p{Ll}\p{Lu}/u.test(word);
+    const isCount = /^token/i.test(lead) && /^[\d.,]+$/.test(word);
+    return isWord || isCount || word.length < 4 || word.startsWith("[") ? all : `${lead}${quote}${HIDDEN}${value.slice(word.length)}`;
+  });
+}
+
+function entryOf(setting: Setting, all: readonly Setting[]): Entry {
+  const key = settingName(setting);
+  const value = setting.value.trim();
+  const inside = !value && (setting.kind === "group" || setting.kind === "list") ? settingsInside(setting, all) : [];
+  if (inside.length === 0) {
+    const safe = safeValue(setting.path, value);
+    return { key, value: capped(safe), hidden: safe !== value };
+  }
+  const parts = inside.map((s) => ({ name: settingName({ ...s, path: s.path.slice(setting.path.length) }), value: s.value, safe: safeValue(s.path, s.value) }));
+  return { key, value: capped(parts.map((p) => `${p.name} = ${p.safe}`).join(", ")), hidden: parts.some((p) => p.safe !== p.value) };
 }
 
 function entryLines(entry: Entry): string[] {
   if (!entry.value.includes("\n")) return [`- ${entry.key}: ${entry.value || "(empty)"}`];
   return [`- ${entry.key}:`, ...entry.value.split(/\r?\n/).map((l) => `  ${l}`)];
+}
+
+type SourceLine = { readonly line: number; readonly text: string };
+
+/** The lines one wish is about; `problem` when they are not all there. */
+function pickLines(lines: readonly SourceLine[], wish: ReportLineSelection): { readonly lines: readonly SourceLine[]; readonly problem?: string } {
+  const { kinds, spans } = wish;
+  if (spans && spans.length > 0) {
+    const last = Math.max(...spans.map(([, to]) => to));
+    if (last > lines.length) return { lines: [], problem: `{source} has only ${lines.length} lines` };
+    return { lines: lines.filter((l) => l.text && spansInclude(spans, l.line)) };
+  }
+  const what = list(kinds);
+  const all = lines.filter((l) => l.text && (kinds.includes("lines") || (!NONE_OF_THEM_RE.test(l.text) && kinds.some((k) => k !== "lines" && LINE_KIND_RE[k].test(l.text)))));
+  if (all.length === 0) return { lines: [], problem: `I found no ${what} in {source}` };
+  const count = wish.count ?? all.length;
+  const hits = wish.end === "last" ? all.slice(-count) : all.slice(0, count);
+  return { lines: hits, ...(wish.count !== undefined && hits.length < wish.count ? { problem: `{source} has only ${hits.length} ${what}` } : {}) };
 }
 
 /**
@@ -200,7 +282,7 @@ export function extractValuesFromSourceText(
   destPath: string,
   extractKeys?: readonly string[],
   extractPattern?: string,
-  select?: ReportLineSelection,
+  select?: ReportLineSelection | readonly ReportLineSelection[],
 ): ExtractReportResult {
   const format = settingsFormat(sourcePath);
   const keys = (extractKeys ?? []).map((k) => k.trim()).filter(Boolean);
@@ -224,10 +306,10 @@ export function extractValuesFromSourceText(
   };
 
   const allSettings = (): ExtractReportResult | null => {
-    const entries = settings.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value)).filter((s) => !/^\[\d+\]$/.test(s.path[s.path.length - 1] ?? "")).map((s) => entryOf(s, settings));
-    if (entries.length === 0) return null;
-    const kept = entries.slice(0, MAX_SELECTED_LINES);
-    const left = entries.length - kept.length;
+    const single = settings.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value) && !/^\[\d+\]$/.test(s.path[s.path.length - 1] ?? ""));
+    if (single.length === 0) return null;
+    const kept = single.slice(0, MAX_SELECTED_LINES).map((s) => entryOf(s, settings));
+    const left = single.length - kept.length;
     if (left > 0) notes.push(`${left} more settings of "${sourcePath}" do not fit and are left out.`);
     return finish(kept, [...kept.flatMap(entryLines), ...(left > 0 ? ["", `(${left} more settings are not shown.)`] : [])]);
   };
@@ -265,7 +347,7 @@ export function extractValuesFromSourceText(
     if (entries.every((e) => e.hidden)) {
       return {
         ok: false,
-        error: `${list(entries.map((e) => `"${e.key}"`))} in "${sourcePath}" looks like a secret. I don't copy secrets into reports.`,
+        error: `${list(entries.slice(0, 4).map((e) => `"${e.key}"`))} in "${sourcePath}" ${entries.length === 1 ? "looks like a secret" : "look like secrets"}. I don't copy secrets into reports.`,
       };
     }
     if (missing.length > 0) notes.push(`Not found in "${sourcePath}": ${missing.join(", ")}. The report says so.`);
@@ -280,9 +362,8 @@ export function extractValuesFromSourceText(
 
   const fromLines = (picked: readonly { readonly line: number; readonly text: string }[], after: readonly string[] = [], before: readonly string[] = []): ExtractReportResult => {
     const entries = picked.map((l): Entry => {
-      const value = capped(l.text);
-      const safe = scrubCredentialTokens(value);
-      return { key: `line_${l.line}`, value: safe, hidden: safe !== value };
+      const safe = safeLine(l.text);
+      return { key: `line_${l.line}`, value: capped(safe), hidden: safe !== l.text };
     });
     return finish(entries, [...before, ...entries.map((e) => (asReport ? `- ${e.value}` : e.value)), ...after]);
   };
@@ -301,24 +382,18 @@ export function extractValuesFromSourceText(
   }
 
   if (select) {
-    const { kinds, spans } = select;
-    if (spans && spans.length > 0) {
-      const hits = lines.filter((l) => spansInclude(spans, l.line));
-      const last = Math.max(...spans.map(([, to]) => to));
-      if (hits.length === 0 || last > lines.length) return { ok: false, error: `"${sourcePath}" has only ${lines.length} lines.` };
-      return enough(hits, "lines");
+    const wishes = "kinds" in select ? [select] : select;
+    const picked = new Map<number, { readonly line: number; readonly text: string }>();
+    const problems: string[] = [];
+    for (const wish of wishes) {
+      const hits = pickLines(lines, wish);
+      if (hits.problem) problems.push(hits.problem);
+      for (const hit of hits.lines) picked.set(hit.line, hit);
     }
-    const what = list(kinds);
-    const all = kinds.includes("lines")
-      ? filled
-      : filled.filter((l) => !NONE_OF_THEM_RE.test(l.text) && kinds.some((k) => k !== "lines" && LINE_KIND_RE[k].test(l.text)));
-    if (all.length === 0) return { ok: false, error: `I found no ${what} in "${sourcePath}", so there is nothing to report.` };
-    const count = select.count ?? all.length;
-    const hits = select.end === "last" ? all.slice(-count) : all.slice(0, count);
-    if (select.count !== undefined && hits.length < select.count) {
-      notes.push(`"${sourcePath}" has only ${hits.length} ${what}.`);
-    }
-    return enough(hits, what);
+    const said = problems.map((p) => p.replace("{source}", `"${sourcePath}"`));
+    if (picked.size === 0) return { ok: false, error: `${said[0] ?? `I found nothing in "${sourcePath}"`}, so there is nothing to report.` };
+    notes.push(...said.map((p) => `${p}.`));
+    return enough([...picked.values()].sort((a, b) => a.line - b.line), list([...new Set(wishes.flatMap((w) => w.kinds))]));
   }
 
   // The whole file: its settings, or its lines when they fit, else those that say how things went.

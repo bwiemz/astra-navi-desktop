@@ -388,15 +388,14 @@ export function findSettings(settings: readonly Setting[], wanted: string): Sett
   return { found: plural, all: plural.length > 0 };
 }
 
-/** What a setting holds, in one text; the settings below it for a group. */
-export function settingText(setting: Setting, all: readonly Setting[]): string {
-  if (setting.value || (setting.kind !== "group" && setting.kind !== "list")) return setting.value;
+/** The settings with a value that a section, an object or a list holds, each of them once. */
+export function settingsInside(setting: Setting, all: readonly Setting[]): Setting[] {
   const depth = setting.path.length;
-  return all
-    .filter((s) => s !== setting && s.path.length > depth && setting.path.every((seg, i) => s.path[i] === seg))
-    .filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value !== "") && !(isIndex(s.path[s.path.length - 1] ?? "") && all.some((p) => p.kind === "list" && p.value !== "" && p.path.length === s.path.length - 1 && p.path.every((seg, i) => s.path[i] === seg))))
-    .map((s) => `${settingName({ ...s, path: s.path.slice(depth) })} = ${s.value}`)
-    .join(", ");
+  const inside = all.filter((s) => s !== setting && s.path.length > depth && setting.path.every((seg, i) => s.path[i] === seg));
+  const pathOf = (path: readonly string[]): string => JSON.stringify(path);
+  // A list whose text is known stands for its entries.
+  const lists = new Set([setting, ...inside].filter((s) => s.kind === "list" && s.value !== "").map((s) => pathOf(s.path)));
+  return inside.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value !== "") && !(isIndex(s.path[s.path.length - 1] ?? "") && lists.has(pathOf(s.path.slice(0, -1)))));
 }
 
 const NUMBER_RE = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;

@@ -2,9 +2,15 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
+import { executeConfinedWorkspaceResearch } from "../src/core/durableHtnWorkers.ts";
+import { DurableHtnEngine, type HtnLeafNodeSpec } from "../src/core/durableHtnEngine.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
-import { isSandboxMissing } from "../src/core/missionStaging.ts";
+import { sha256Text } from "../src/core/missionDiff.ts";
+import { rulesAgainstReading } from "../src/core/missionGoalSteps.ts";
+import { isSandboxMissing, stagedChangeState } from "../src/core/missionStaging.ts";
+import { createDisposableWorkspaceRoot } from "./helpers/disposableMissionWorkspace.ts";
 import { git, makeMissionRig, runGoal, type MissionRig, type MissionRigOptions } from "./helpers/missionGoalRun.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -65,6 +71,40 @@ describe("a mission only says it is done when something was done", () => {
     expect(done.mission?.state).toBe("COMPLETED");
     expect(rig.read("a.txt")).toBe("bar\n");
   });
+
+  it("does not call a stored mission done when it only looked and skipped the rest", async () => {
+    const base = createDisposableWorkspaceRoot("astra-stored-");
+    const encryptedStore = new EncryptedStore({ dataDir: base, key: Buffer.alloc(32, 0x42) });
+    const engine = new DurableHtnEngine({ dataDir: base, encryptedStore });
+    const finish = async (nodes: readonly HtnLeafNodeSpec[]): Promise<string> => {
+      const { missionId } = await engine.createMission({ title: "t", goal: "Tidy the project", nodes, approvedByUser: true, maxDurationMs: 3_600_000, maxTokens: 10_000, maxLanCalls: 1, maxRetriesPerNode: 1, allowedWriteRoots: [base] });
+      let state = "";
+      for (let i = 0; i < 6 && !["COMPLETED", "NOTHING_DONE"].includes(state); i += 1) {
+        ({ state } = await engine.stepMission(missionId, (ctx) => ({ ok: true, summary: ctx.nodeTitle, actionSignature: ctx.nodeId, ...(ctx.nodeId === "idle" ? { skipped: true } : {}) })));
+      }
+      return state;
+    };
+    const look: HtnLeafNodeSpec = { nodeId: "look", title: "Look", capability: "read_only_research", estimatedDurationMs: 1_000 };
+    const build: HtnLeafNodeSpec = { nodeId: "idle", title: "Build", capability: "build_fix", dependsOn: ["look"], estimatedDurationMs: 1_000 };
+    try {
+      expect(await finish([look, build])).toBe("NOTHING_DONE");
+      expect(await finish([look])).toBe("COMPLETED");
+      expect(await finish([look, { ...build, nodeId: "run" }])).toBe("COMPLETED");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("does not count looking when something else was asked, and says so when it was not", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const sent = await runGoal(rig, "Check a.txt and email it to Bob");
+    expect(sent.mission?.state).toBe("NOTHING_DONE");
+    expect(sent.mission?.haltReason).toMatch(/Nothing was published or sent/);
+    const read = await runGoal(rig, "Read a.txt");
+    expect(read.mission?.state).toBe("COMPLETED");
+    expect(read.last.message).toMatch(/I only looked/);
+    expect((await runGoal(rig, "Read a.txt and replace foo with bar in a.txt")).last.message).toBe("All steps are done.");
+  });
 });
 
 describe("every approval card says what will happen", () => {
@@ -93,6 +133,19 @@ describe("every approval card says what will happen", () => {
     }
   });
 
+  it("is announced in words the person knows, not by the names inside Astra", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const { missionId = "" } = await rig.ctrl.createMission({ goal: "Replace foo with bar in a.txt" });
+    const said: string[] = [(await rig.ctrl.stepMission(missionId)).message];
+    const nodeId = (await rig.ctrl.getSnapshot()).missions[0]?.pendingApprovalNodeId ?? "";
+    await rig.ctrl.resolveApproval({ missionId, nodeId, decision: "approve" });
+    said.push((await rig.ctrl.stepMission(missionId)).message, (await rig.ctrl.stepMission(missionId)).message);
+    expect(said[0]).toMatch(/^"[^"]*a\.txt" waits for your approval/);
+    expect(said[1]).toMatch(/^Step "[^"]*a\.txt" is done/);
+    expect(said[2]).toBe("All steps are done.");
+    expect(said.join(" ")).not.toMatch(/node-\d|[A-Z]+_[A-Z]+/);
+  });
+
   it("shows the command and says that its effect can't be shown", async () => {
     const rig = rigWith({ files: { "ok.mjs": "process.exit(0)\n" } });
     const { cards, mission } = await runGoal(rig, "Run node ok.mjs");
@@ -101,6 +154,40 @@ describe("every approval card says what will happen", () => {
     expect(mission?.state).toBe("COMPLETED");
   }, testLimit(20_000));
 
+  it("is followed by the reason when the step keeps failing, in words the person knows", async () => {
+    const rig = rigWith({ files: { "bad.mjs": "process.exit(3)\n" } });
+    const { mission, cards } = await runGoal(rig, "Run node bad.mjs");
+    expect(cards.length).toBeGreaterThan(0);
+    expect(mission?.state).toBe("HALTED_LOOP_BREAKER");
+    expect(mission?.haltReason).toMatch(/^Step "[^"]*node bad\.mjs" failed again .*so I stopped: .*code 3/);
+    expect(`${mission?.haltReason ?? ""} ${mission?.nodes.map((n) => n.title).join(" ") ?? ""}`).not.toMatch(/node-\d|hash|replan/i);
+  }, testLimit(60_000));
+
+  it("opens no file that the goal says not to read, for a report or while it looks around", async () => {
+    const files = { "a.txt": "zebra one\n", "notes.txt": "zebra private\n" };
+    const refused = rigWith({ files });
+    const { created, mission } = await runGoal(refused, "Don't read notes.txt. Write a summary of it to b.md");
+    expect(created.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(created.message).toContain(`Your goal says "Don't read notes.txt"`);
+    // Only the refusal has a result; the step that reads the file never ran.
+    expect(mission?.nodes.map((n) => [n.capability, n.state, n.lastOutputSummary !== null])).toEqual([
+      ["read_only_research", "pending", false],
+      ["CodeAct", "pending", false],
+      ["ui_verify", "pending", false],
+      ["CodeAct", "failed", true],
+    ]);
+
+    const root = refused.ws;
+    const seen = async (goal: string): Promise<string> => {
+      const ruleFor = rulesAgainstReading(goal);
+      const looked = await executeConfinedWorkspaceResearch({ workspaceRoot: root, query: "zebra", mayRead: (path) => ruleFor(path) === undefined });
+      return JSON.stringify([looked.highlights, looked.receipts, looked.filesScanned]);
+    };
+    expect(await seen("Find zebra. Don't read notes.txt.")).not.toMatch(/private|notes\.txt/);
+    expect(await seen("Find zebra. Don't read notes.txt.")).toContain("zebra one");
+    expect(await seen("Find zebra. Don't change notes.txt.")).toContain("zebra private");
+  });
+
   it("names the part of the goal that will not be done, on the card and at the end", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const { cards, mission } = await runGoal(rig, "Replace foo with bar in a.txt and book a flight");
@@ -108,6 +195,19 @@ describe("every approval card says what will happen", () => {
     expect(mission?.state).toBe("COMPLETED");
     expect(mission?.haltReason).toContain("book a flight");
   });
+
+  it("says that the edit keeps a rule about lines, and that a command may break a rule about files", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\nfoo\n", "ok.mjs": "process.exit(0)\n" } });
+    const edit = await runGoal(rig, "Replace foo with bar in a.txt. Don't touch line 2.");
+    expect(edit.cards[0]?.notes).toEqual(['This step keeps to what your goal says: "Don\'t touch line 2".']);
+    expect(rig.read("a.txt")).toBe("bar\nfoo\n");
+    const command = await runGoal(rig, "Run node ok.mjs. Don't touch line 2 and the docs folder.");
+    expect(command.cards[0]?.notes?.join(" ")).toMatch(/Your goal also says "Don't touch line 2" and "Don't touch the docs folder"\. I can't be sure/);
+    const file = await runGoal(rig, "Replace foo with baz in a.txt. Don't touch the docs folder.");
+    expect(file.cards[0]?.notes).toBeUndefined();
+    const plain = await runGoal(rig, "Run node ok.mjs. Don't run npm install.");
+    expect(plain.cards[0]?.notes).toBeUndefined();
+  }, testLimit(20_000));
 });
 
 describe("the words behind a command", () => {
@@ -264,6 +364,18 @@ describe("a missing sandbox", () => {
   });
 });
 
+describe("a staged change after Astra was restarted", () => {
+  const expected = { beforeSha256: sha256Text("foo\n"), afterSha256: sha256Text("bar\n") };
+  const state = (now: string | null): string => stagedChangeState(null, { stagedProposalId: "p1" }, expected, now);
+
+  it("is judged by the file alone", () => {
+    expect(state("bar\n")).toBe("applied");
+    expect(state("foo\n")).toBe("lost");
+    expect(state("bar\nmine\n")).toBe("different");
+    expect(state(null)).toBe("different");
+  });
+});
+
 // The stand-in for the sandbox is a shell script that only Linux uses.
 describe.skipIf(process.platform !== "linux")("in a git project", () => {
   const files = { "demo.txt": "foo\nx\n" };
@@ -286,6 +398,25 @@ describe.skipIf(process.platform !== "linux")("in a git project", () => {
     const done = await rig.ctrl.stepMission(id);
     expect(done.snapshot.missions.find((m) => m.missionId === id)?.state).toBe("COMPLETED");
     expect(rig.read("demo.txt")).toBe("bar\nx\n");
+  }, testLimit(30_000));
+
+  it("is done when the applied file was edited again by the person", async () => {
+    const rig = rigWith({ files, git: true });
+    const { mission } = await runGoal(rig, "Replace foo with bar in demo.txt");
+    const registry = rig.pool?.getCowRegistry();
+    const [proposal] = registry?.listProposals() ?? [];
+    await registry?.approveAndApply(proposal?.proposalId ?? "", { ownerConfirmed: true, expectedDiffDigest: proposal?.diffDigest ?? "" });
+    rig.write("demo.txt", "bar\nx\nmy own line\n");
+    const last = await rig.ctrl.stepMission(mission?.missionId ?? "");
+    expect(last.snapshot.missions[0]?.state).toBe("COMPLETED");
+    expect(rig.read("demo.txt")).toBe("bar\nx\nmy own line\n");
+  }, testLimit(30_000));
+
+  it("keeps waiting when the file is edited but the change is not applied", async () => {
+    const rig = rigWith({ files, git: true });
+    const { mission } = await runGoal(rig, "Replace foo with bar in demo.txt");
+    rig.write("demo.txt", "foo\nx\nmy own line\n");
+    expect((await rig.ctrl.stepMission(mission?.missionId ?? "")).code).toBe("WAITING_FOR_APPLY");
   }, testLimit(30_000));
 
   it("stops without a claim of success when the person discards the change", async () => {

@@ -40,6 +40,7 @@ import {
   isPlaceholderReportContent,
   type SurgicalFileEdit,
 } from "./goalMissionDecomposer.ts";
+import { rulesAgainstReading } from "./missionGoalSteps.ts";
 import { alreadyDoneReason, cannotDoReason, nothingToDoReason } from "./durableHtnApproval.ts";
 import { splitRawLines, stripEol } from "./editableText.ts";
 import { sha256Text } from "./missionDiff.ts";
@@ -119,6 +120,8 @@ export async function executeConfinedWorkspaceResearch(params: {
   readonly targetDir?: string;
   readonly query: string;
   readonly exclusionPolicy?: ExclusionPolicy;
+  /** Files the goal says not to read, by their path in the workspace. */
+  readonly mayRead?: (relativePath: string) => boolean;
   readonly maxFiles?: number;
   readonly maxMatches?: number;
   readonly signal?: AbortSignal;
@@ -180,7 +183,7 @@ export async function executeConfinedWorkspaceResearch(params: {
         queue.push(fullPath);
         continue;
       }
-      if (!lst.isFile()) continue;
+      if (!lst.isFile() || params.mayRead?.(relPath) === false) continue;
 
       filesScanned += 1;
       if (sampledPaths.length < 6) sampledPaths.push(relPath);
@@ -438,6 +441,8 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
     const goalText = asString(ctx.scopedInputs["goal"], 240) ?? ctx.nodeTitle;
     const trustedGoal = ctx.missionGoal ?? goalText;
     const missionConstraints = extractMissionConstraints(trustedGoal);
+    const ruleAgainstReading = rulesAgainstReading(trustedGoal);
+    const mayRead = (relativePath: string): boolean => ruleAgainstReading(relativePath) === undefined;
     const exclusionPolicy = deps.getExclusionPolicy?.();
     const pool = deps.getSubWorkerPool?.() ?? null;
     const signature = `${ctx.capability}:${phase}`;
@@ -520,6 +525,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
               workspaceRoot: allowedRoot,
               query,
               exclusionPolicy,
+              mayRead,
               signal: wCtx.signal,
             });
             capturedReceipts = [...inspected.receipts];
@@ -561,6 +567,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
         workspaceRoot: allowedRoot,
         query,
         exclusionPolicy,
+        mayRead,
       });
       return buildVerifiedLeafOutcome({
         ok: true,
@@ -763,8 +770,17 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
               { tool: "read_file", target: artifactPath },
             );
           }
-          if (state === "applied") {
-            const detail = `sha256=${sha256Text(diskText ?? "").slice(0, 12)}, applied by you`;
+          if (state === "different") {
+            return followUpOutcome(
+              { kind: "discarded" },
+              `${artifactRel} was changed while my change to it waited, and Astra was restarted since, so I can't tell whether you applied it. I stopped here and left the file as it is.`,
+              signature,
+              started,
+              { tool: "read_file", target: artifactPath },
+            );
+          }
+          if (state === "applied" || state === "edited_since") {
+            const detail = state === "applied" ? `sha256=${sha256Text(diskText ?? "").slice(0, 12)}, applied by you` : "applied by you; the file has other changes too, which are not mine";
             return buildVerifiedLeafOutcome({
               ok: true,
               rawSummary: `Verified content and diff of ${artifactPath} (${detail}).`,
@@ -829,6 +845,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
         workspaceRoot: allowedRoot,
         query: "index.html renderer ui",
         exclusionPolicy,
+        mayRead,
         maxFiles: 80,
       });
       return buildVerifiedLeafOutcome({
@@ -1212,7 +1229,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
       return skippedOutcome(
         phase === "external_submit"
           ? "Nothing was published or sent: the goal names no command for it. To have it done, name the command, for example: Run npm run release."
-          : `Skipped "${ctx.nodeTitle}" (${ctx.capability}): no executable script, edits, command, missionStep, or artifactPath was supplied.`,
+          : `"${ctx.nodeTitle}" had nothing to do: no file change and no command belongs to it.`,
         signature,
         started,
       );

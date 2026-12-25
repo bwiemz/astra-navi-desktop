@@ -1,0 +1,216 @@
+import { describe, expect, it } from "vitest";
+import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
+import { extractMentionedFiles, extractMissionConstraints } from "../src/core/missionConstraints.ts";
+import { goalOnFile, goalResult } from "./helpers/missionGoalText.ts";
+
+const leftOut = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"];
+const outcome = (goal: string): string => {
+  const { nodes } = decomposeNaturalLanguageGoal({ goal });
+  for (const { scopedInputs } of nodes) {
+    const reason = (scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason;
+    if (reason) return `REFUSED ${reason}`;
+    if (scopedInputs?.["phase"] === "needs_clearer_goal") return `REFUSED ${String(scopedInputs["reason"])}`;
+  }
+  return nodes.map((n) => String(n.scopedInputs?.["command"] ?? n.scopedInputs?.["phase"] ?? n.capability)).join(" ");
+};
+
+describe("two changes in one sentence", () => {
+  const files = { "a.txt": "foo\nqux\nfoo\nqux\n", "b.txt": "foo\nqux\n" };
+
+  it.each([
+    "Replace foo with bar and qux with quux in a.txt",
+    "Replace foo with bar in a.txt and qux with quux in b.txt",
+    "On line 2 of a.txt replace foo with bar and on line 4 replace foo with baz",
+    "Replace foo with bar on line 1 and foo with baz on line 3 of a.txt",
+    "Replace foo with bar on line 1 of a.txt and with baz on line 3",
+    "Change line 2 of a.txt to foo on line 3",
+  ])("changes nothing and asks for one step each: %s", (goal) => {
+    expect(goalResult(goal, files)).toMatch(/^REFUSED .*more than one change/);
+  });
+
+  it("does both when they are two steps, and one change in two files", () => {
+    expect(goalResult("Replace foo with bar in a.txt and replace qux with quux in b.txt", files)).toEqual({ "a.txt": "bar\nqux\nbar\nqux\n", "b.txt": "foo\nquux\n" });
+    expect(goalResult("Replace foo with bar in a.txt and b.txt", files)).toEqual({ "a.txt": "bar\nqux\nbar\nqux\n", "b.txt": "bar\nqux\n" });
+  });
+
+  it.each([
+    ["Replace foo with salt and pepper in c.txt", "foo\n", "salt and pepper\n"],
+    ['Replace foo with "bar and qux with quux" in c.txt', "foo\n", "bar and qux with quux\n"],
+    ['Replace "salt and pepper" with sugar in c.txt', "salt and pepper\n", "sugar\n"],
+    ["Set title to Rock and Roll in c.ini", "title = x\n", "title = Rock and Roll\n"],
+  ])("keeps an 'and' that belongs to the text: %s", (goal, before, after) => {
+    expect(goalOnFile(goal, goal.includes("c.ini") ? "c.ini" : "c.txt", before)).toBe(after);
+  });
+});
+
+describe("two texts or files in one sentence", () => {
+  it.each(['Write "x" to c.txt and "y" to d.txt', 'Write "x" to c.txt and then "y" to d.txt', 'Append "x" to c.txt and "y" to d.txt'])("writes nothing when they belong to different files: %s", (goal) => {
+    expect(goalResult(goal, {})).toMatch(/^REFUSED \S/);
+  });
+
+  it.each([
+    ['Create c.txt with "one" and "two"', "one\ntwo"],
+    ['Create c.txt with the lines "one", "two" and "three"', "one\ntwo\nthree"],
+    ['Write "one and two" to c.txt', "one and two"],
+  ])("writes every text it was given: %s", (goal, text) => {
+    expect(goalResult(goal, {})).toEqual({ "c.txt": text });
+  });
+
+  it("adds what is quoted, never the words that describe a line of another file", () => {
+    expect(goalOnFile('Append "gamma" and "delta" to c.txt', "c.txt", "beta\n")).toBe("beta\ngamma\ndelta\n");
+    expect(goalOnFile("Append the last error from server.log to c.txt", "c.txt", "beta\n")).toMatch(/^REFUSED .*server\.log/);
+    expect(goalOnFile('Append "the last error from server.log" to c.txt', "c.txt", "beta\n")).toBe("beta\nthe last error from server.log\n");
+  });
+});
+
+describe("the names of files", () => {
+  it.each(["büro.txt", "über.txt", "日本.txt", "заметки.txt", "docs/résumé.md"])("may have letters of any language: %s", (name) => {
+    expect(extractMentionedFiles(`Read ${name} please`)).toEqual([name]);
+    expect(goalOnFile(`Replace foo with bar in ${name}`, name, "foo\n")).toBe("bar\n");
+    expect(goalResult(`Write "x" to ${name}`, {})).toEqual({ [name]: "x" });
+    expect(extractMissionConstraints(`Don't touch ${name}`).forbiddenWritePaths).toEqual([name]);
+  });
+
+  it("may have spaces inside quotes, and backslashes between folders", () => {
+    expect(goalOnFile('Replace foo with bar in "my notes.txt"', "my notes.txt", "foo\n")).toBe("bar\n");
+    expect(goalOnFile("Replace foo with bar in config\\app.ini", "config/app.ini", "a = foo\n")).toBe("a = bar\n");
+    expect(goalResult('Replace foo with bar in "my notes.txt". Don\'t touch "my notes.txt".', { "my notes.txt": "foo\n" })).toMatch(/^REFUSED .*forbids/);
+    expect(goalOnFile('Replace "foo" with "see my notes.txt" in a.txt', "a.txt", "foo\n")).toBe("see my notes.txt\n");
+  });
+
+  it.each([
+    ["Replace foo with bar in data (1).txt", /in quotes, such as "data \(1\)\.txt"/],
+    ["Replace foo with bar in *.txt", /one by one, not "\*\.txt"/],
+  ])("are never cut to a part that also is a name: %s", (goal, reason) => {
+    expect(goalResult(goal, { ".txt": "foo\n" })).toMatch(reason);
+  });
+});
+
+describe("words around an edit that must not stop it", () => {
+  it.each(["and save it", "and save the file", "and save the changes", "and let me know when it is done", "and tell me"])("are no step of their own: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt ${words}`, "a.txt", "foo\n")).toBe("bar\n");
+    expect(leftOut(`Replace foo with bar in a.txt ${words}`)).toBeUndefined();
+  });
+
+  it.each(["make sure it works", "commit the change"])("are named as not done: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt and ${words}`, "a.txt", "foo\n")).toBe("bar\n");
+    expect(leftOut(`Replace foo with bar in a.txt and ${words}`)).toEqual([words]);
+  });
+
+  it.each(["The file has 4 lines.", "It is a short file.", "And run the tests."])("leave the edit as it is, and are named on its card: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt. ${words}`, "a.txt", "foo\n")).toBe("bar\n");
+    expect(leftOut(`Replace foo with bar in a.txt. ${words}`)).toHaveLength(1);
+  });
+
+  it.each(["as well as b.txt", ", same for b.txt", ", b.txt too", "and add a line at the end saying done", ". The last line should stay."])("stop it when they may change what it is about: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt ${words}`, "a.txt", "foo\n")).toMatch(/^REFUSED \S/);
+  });
+
+  it("may say where a line is added when that is the end", () => {
+    expect(goalOnFile('Append "x" to a.txt on a new line', "a.txt", "foo\n")).toBe("foo\nx\n");
+    expect(goalOnFile('Insert "x" as a new line after line 1 in a.txt', "a.txt", "foo\n")).toMatch(/^REFUSED .*not in between/);
+  });
+
+  it("still save what was found into the file that is named", () => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal: "Extract version from package.json and save it to report.md" });
+    expect(nodes.filter((n) => n.capability === "CodeAct").flatMap((n) => n.scopedInputs?.["edits"] ?? [])).toEqual([expect.objectContaining({ op: "extract_report", relativePath: "report.md", sourcePath: "package.json" })]);
+  });
+});
+
+describe("goals a mission has no result for", () => {
+  it.each([
+    "What is the version in package.json?",
+    "Summarize README.md",
+    "List the files",
+    "Count the lines in a.txt and tell me",
+    "Check types",
+    "Run the tests",
+    "Read README.md and improve it",
+    "Check app.js for bugs and fix them",
+    "Check README.md for typos and correct them",
+    "Find all TODO comments and list them in todo.md",
+    "Read notes.txt and translate it to German in notes-de.txt",
+    "Run npm test and save the output to report.md",
+    "Run npm test and write the results to test-results.txt",
+  ])("are refused with what to write instead: %s", (goal) => {
+    expect(outcome(goal)).toMatch(/^REFUSED .*(?:For example|for example|the mission itself shows)/i);
+  });
+
+  it.each([
+    ["Read notes.txt", "scope_audit"],
+    ["Search for TODO in the project", "scope_audit"],
+    ["Inspect materials.py; never run anything", "scope_audit"],
+    ["Run npm test", "npm test"],
+    ["Run npm run build", "npm run build"],
+  ])("but looking and running are done when that is all: %s", (goal, does) => {
+    expect(outcome(goal)).toContain(does);
+    expect(outcome(goal)).not.toMatch(/REFUSED/);
+  });
+
+  it.each([
+    "Summarize a.txt in b.md",
+    "Summarize a.txt and save it to b.md",
+    "Read a.txt and summarize its contents in b.md",
+    "Never delete a.txt; summarize it in b.md",
+    "Read a.txt. Write a summary of it to b.md",
+  ])("but an answer that has a file to go to is a report: %s", (goal) => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.filter((n) => n.capability === "CodeAct").flatMap((n) => n.scopedInputs?.["edits"] ?? [])).toEqual([expect.objectContaining({ op: "extract_report", relativePath: "b.md", sourcePath: "a.txt" })]);
+  });
+
+  const refusals = (goal: string): string[] =>
+    decomposeNaturalLanguageGoal({ goal }).nodes.flatMap((n) => (n.scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason ?? []);
+
+  it("reads no file that the goal says not to read, however the report is asked for", () => {
+    for (const goal of [
+      "Don't read a.txt. Write a summary of it to b.md",
+      "Don't read a.txt. Write a summary of a.txt to b.md",
+      "Never open a.txt; summarize it in b.md",
+      "Don't change or read a.txt. Create b.md with port from a.txt",
+      "Don't read a.txt but write a summary of a.txt to b.md",
+      "Don't read any files. Write a summary of a.txt to b.md",
+      "Avoid reading .txt files. Write a summary of a.txt to b.md",
+      "Don't read anything except c.txt. Write a summary of a.txt to b.md",
+      "Read a.txt and c.txt. Don't open a.txt.",
+    ]) {
+      expect(refusals(goal), goal).toEqual([expect.stringMatching(/^Your goal says ".*", and I would have to read "a\.txt"/)]);
+    }
+    expect(refusals("Write a summary of private/a.txt to b.md. Never look inside the private folder.")).toEqual([expect.stringContaining('"private/a.txt"')]);
+  });
+
+  it.each([
+    "Don't read c.txt. Write a summary of a.txt to b.md",
+    "Without reading c.txt, write a summary of a.txt to b.md",
+    "Don't read anything except a.txt. Write a summary of a.txt to b.md",
+    "Don't read any file but a.txt; write a summary of a.txt to b.md",
+    "Don't read any other files. Write a summary of a.txt to b.md",
+    "Don't just read a.txt; write a summary of it to b.md",
+    "Don't open b.md. Write a summary of a.txt to b.md",
+    "Avoid reading .env files. Write a summary of a.txt to b.md",
+    "Don't touch a.txt. Write a summary of it to b.md",
+    "Read a.txt. Never touch c.txt. Write a summary of it to b.md",
+  ])("still reads the file that may be read: %s", (goal) => {
+    expect(refusals(goal)).toEqual([]);
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.filter((n) => n.capability === "CodeAct").flatMap((n) => n.scopedInputs?.["edits"] ?? [])).toEqual([expect.objectContaining({ relativePath: "b.md", sourcePath: "a.txt" })]);
+  });
+
+  it("does not take a source for the file to write to", () => {
+    expect(goalResult("Summarize the errors in build.log", { "build.log": "error: x\n" })).toMatch(/^REFUSED .*Write a summary of build\.log/);
+    expect(goalOnFile('Write "a summary of it" to a.txt', "a.txt", "")).toBe("a summary of it");
+  });
+
+  it.each([
+    ["Check a.txt and replace foo with bar in a.txt", "foo\n", "bar\n"],
+    ["Open a.txt and replace foo with bar", "foo\n", "bar\n"],
+    ["Look at a.txt and replace foo with bar", "foo\n", "bar\n"],
+  ])("and looking before a change is part of it: %s", (goal, before, after) => {
+    expect(goalOnFile(goal, "a.txt", before)).toBe(after);
+    expect(leftOut(goal)).toBeUndefined();
+  });
+
+  it("does not take the name of a file for a command to run", () => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal: 'Write "ok" to test-results.txt' });
+    expect(nodes.some((n) => n.scopedInputs?.["command"] !== undefined)).toBe(false);
+  });
+});

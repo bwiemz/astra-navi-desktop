@@ -74,7 +74,8 @@ export function stagedRecord(proposal: BuildFixCowProposal, change: PlannedChang
 /** Git may write its own line endings when it applies a diff (core.autocrlf). */
 const withoutCrSha = (text: string): string => sha256Text(text.replaceAll("\r\n", "\n"));
 
-export type StagedChangeState = "applied" | "waiting" | "discarded" | "lost" | "different";
+/** "edited_since": applied, and the file was changed again after that. */
+export type StagedChangeState = "applied" | "edited_since" | "waiting" | "discarded" | "lost" | "different";
 
 /** What became of a staged change, judged by the file first and the proposal second. */
 export function stagedChangeState(
@@ -87,7 +88,7 @@ export function stagedChangeState(
   const id = typeof record["stagedProposalId"] === "string" ? record["stagedProposalId"] : "";
   const proposal = pool?.getCowRegistry().getProposal(id) ?? null;
   if (proposal?.status === "applied") {
-    return now !== null && withoutCrSha(now) === record["afterSha256WithoutCr"] ? "applied" : "different";
+    return now !== null && withoutCrSha(now) === record["afterSha256WithoutCr"] ? "applied" : "edited_since";
   }
   if (proposal?.status === "pending_review") return "waiting";
   if (proposal) return "discarded";
