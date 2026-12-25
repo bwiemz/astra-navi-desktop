@@ -24,6 +24,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **"Can it be undone?" is answered with a yes only where the undo puts everything back.** The question and the copies come from one plan now. A name with `%20` in it or a space at its end is copied and put back as it is written (before, a copy of another place was made and the undo said it had worked). A new folder, a new link, a link in a file's place and a changed mode are taken back too, as long as nothing of yours came in since; an undo never writes through a link. `sed -i` with a `*` in its suffix names the file it really makes. Where a command also changes something no copy is kept of, the question says "I can't tell. Treat it as a no.", and the undo names that place. A file with a second name elsewhere is marked as such.
+- **What an undo says** is the same everywhere (question chip, Activity, phone, voice, `safety.undo`): what was put back, what was not and why. It never says "Undone" when nothing was. A task that could be undone only in part is no longer shown as undone and can be tried again.
 - **Phone page:** Each thing she does was applied twice, so "Looking up the weather" turned into "She is thinking" at once. A slow answer from the PC no longer wipes the talk that was just handed over from it. Talking for longer than a minute no longer fills the conversation with error messages: what was said up to then is sent, with one sentence about it.
 
 ### Removed
