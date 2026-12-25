@@ -490,20 +490,20 @@ const QUOTES = /["\u201c\u201d\u201e\u00ab\u00bb>]/;
 const SAYS_ONE = /\bone\b/i;
 
 /**
- * True when a note differs from the older one only by a denial, or by "one", and he says just
- * that in this message: "Actually I don't like jazz". Such a note has no word the older one
- * lacks, and so none that could show that the change is his. No other word may stand beside it:
- * "my wife doesn't like jazz" and "I don't like jazz before noon" say something else. Nor is
- * it known who speaks in a message that quotes or reports someone.
+ * True when a note differs from the older one only by a denial, by "one", or in that it is about
+ * him, and he says just that in this message: "Actually I don't like jazz", "I play chess, not my
+ * wife". Such a note has no word the older one lacks, and so none that shows the change is his.
+ * No other word may stand beside it: "my wife doesn't like jazz" and "I don't like jazz before
+ * noon" say something else. Nor is it known who speaks in a message that quotes or reports
+ * someone.
  */
 export function saysTheChange(
   oldText: string,
   newText: string,
   addressTerms: readonly string[],
   message: string,
+  said: OwnerMessage,
 ): boolean {
-  const nowOne = SAYS_ONE.test(newText) && !SAYS_ONE.test(oldText);
-  if (!nowOne && !mayDisagree(newText, oldText)) return false;
   const userNames = userNamesFrom(addressTerms);
   const note = readTelling(newText, userNames);
   if (!note) return false;
@@ -513,6 +513,13 @@ export function saysTheChange(
       .sort()
       .join(" ");
   const asNoted = told(newText);
+  const nowOne = SAYS_ONE.test(newText) && !SAYS_ONE.test(oldText);
+  const isChange =
+    nowOne ||
+    mayDisagree(newText, oldText) ||
+    (told(readTelling(oldText, userNames)?.says ?? "") === asNoted &&
+      namesTheWrongOne(oldText, newText, addressTerms, said));
+  if (!isChange) return false;
   const sentences = sentencesOf(message);
   if (sentences.some((one) => QUOTES.test(one) || isReported(one, userNames))) return false;
   return sentences

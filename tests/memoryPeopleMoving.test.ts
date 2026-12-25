@@ -1347,6 +1347,13 @@ describe("remember, when it is not told which note is corrected", () => {
     ["Captain's car is red", "Actually my car isn't red", "Captain's car is not red"],
     ["Kim lives in Bern", "Actually Kim doesn't live in Bern", "Kim does not live in Bern"],
     ["Captain has two Teslas", "Actually I have one Tesla", "Captain has one Tesla"],
+    // Nor has a note about himself a word that the one about another lacks.
+    [
+      "Captain's husband speaks Greek",
+      "Actually I speak Greek, not my husband",
+      "Captain speaks Greek",
+    ],
+    ["Captain's EEG is on Friday", "No, the EEG is on Monday", "Captain's EEG is on Monday"],
     // "Also" goes with the denial, and adds nothing to the older note.
     ["Captain eats meat", "I also don't eat meat anymore", "Captain does not eat meat anymore"],
     ["Captain takes Aspirin", "I also stopped taking Aspirin", "Captain stopped taking Aspirin"],
@@ -1534,6 +1541,7 @@ describe("remember, when it is not told which note is corrected", () => {
     ],
     ["Jo lives in Bern", "Actually Kim lives in Bern as well", "Kim lives in Bern"],
     ["Tom drives a BMW", "Actually Ben also drives a BMW", "Ben drives a BMW"],
+    ["Captain's husband speaks Greek", "Actually I speak Greek, too", "Captain speaks Greek"],
     ["Kim lent Captain a drill", "Actually Jo lent me a drill as well", "Jo lent Captain a drill"],
     ["Rex is a Beagle", "Actually not only Rex, Max is a Beagle too", "Max is a Beagle"],
     [
@@ -1638,6 +1646,11 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain's brother has three BMWs",
     ],
     ["Captain has 2 Kindles", "Actually the office has 5 Kindles", "The office has 5 Kindles"],
+    [
+      "Captain's dentist appointment is on Friday",
+      "No, the doctor appointment is on Monday",
+      "Captain's doctor appointment is on Monday",
+    ],
     ["Ruth owes Captain 10 EUR", "Actually Omar owes me 20 EUR", "Omar owes Captain 20 EUR"],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
@@ -1701,6 +1714,12 @@ describe("remember, when it is not told which note is corrected", () => {
     ["Captain likes jazz", "Actually if I don't like jazz, so what", "Captain does not like jazz"],
     ["Captain likes jazz", "Actually I like jazz", "Captain does not like jazz"],
     ["Captain has two Teslas", "Actually I have a Tesla", "Captain has one Tesla"],
+    // His Turkish still holds.
+    [
+      "Captain's husband speaks Greek and Turkish",
+      "Actually I speak Greek, not my husband",
+      "Captain speaks Greek",
+    ],
     [
       "Captain's MRI is on Tuesday at 9",
       "Actually the MRI is on Tuesday",
@@ -1722,7 +1741,7 @@ describe("remember, when it is not told which note is corrected", () => {
   it("asks about the note he names as wrong when her words are not plainly his", async () => {
     const older = "Captain's husband speaks Greek";
     const hint = "If this corrects it";
-    const named = "Actually I speak Greek, not my husband";
+    const named = "Actually I speak Greek since school, not my husband";
     const { gone, answer } = await setsAside("fact", older, named, "Captain speaks Greek");
     expect(gone).toBe(false);
     expect(answer).toContain(hint);

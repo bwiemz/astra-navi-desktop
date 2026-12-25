@@ -125,7 +125,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             : input.text;
           const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
           const ownerCorrectionCue =
-            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|no[,.]\s+the|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
               latestOwnerNorm,
             );
           const mangledHexReplaces =
@@ -301,6 +301,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                       cleanInput.text,
                       addressTerms,
                       latestOwnerNorm,
+                      ownerMessage,
                     ),
                   },
                 }
