@@ -210,6 +210,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
             text: sentence,
             language,
             ...(context?.soundAheadMs ? { soundAheadMs: context.soundAheadMs } : {}),
+            ...(context?.continues ? { continues: true } : {}),
             ...(context?.signal ? { signal: context.signal } : {}),
           });
           for await (const part of parts) {

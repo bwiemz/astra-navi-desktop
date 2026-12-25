@@ -10,7 +10,8 @@ import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../src/core/voice/experimentalMultilingualVoice.ts";
 import { hasRecognizedSpeechText, Listener } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
-import { Speaker, ThinkBlockStripper } from "../src/core/voice/speaker.ts";
+import { SettledReply, settledText } from "../src/core/voice/settledReply.ts";
+import { Speaker } from "../src/core/voice/speaker.ts";
 import {
   computeProsodyModulation,
   createVoiceController,
@@ -112,7 +113,7 @@ afterEach(async () => {
 
 describe("V-1 & A-1: True Streaming TTS, <think> Stripping, Chunk Resilience & AudioContext Visemes", () => {
   it("strips <think>...</think> blocks across split deltas and unclosed tags BEFORE SentenceSplitter", () => {
-    const stripper = new ThinkBlockStripper();
+    const stripper = new SettledReply();
     const parts = [
       "Hello ",
       "<thi",
@@ -122,9 +123,9 @@ describe("V-1 & A-1: True Streaming TTS, <think> Stripping, Chunk Resilience & A
     ];
     let visible = "";
     for (const part of parts) {
-      visible += stripper.push(part);
+      visible += settledText(stripper.push(part));
     }
-    visible += stripper.flush();
+    visible += settledText(stripper.end());
     expect(visible).toBe("Hello Captain! ");
   });
 

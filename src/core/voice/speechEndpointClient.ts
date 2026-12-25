@@ -9,6 +9,7 @@ import type { SpeechContext, VoiceBackend } from "./backend.ts";
 import { describeVoiceBackendEngine } from "./osSpeechVoice.ts";
 import { floatToPcm16le } from "./pcm16.ts";
 import { findFirstAudibleSampleIndex } from "./speaker.ts";
+import { SpeechPace } from "./speechCuts.ts";
 
 /**
  * Phase v8.1 Track 1 — Streaming Talker Transport & Endpoint Capability Probe
@@ -626,6 +627,8 @@ export class Apache20StreamingPcmTalker {
   private readonly getVoiceBackendFn: (() => VoiceBackend | null) | null;
   private readonly sampleRate: number;
   private readonly pendingFrames: Float32Array[] = [];
+  /** By the voice's label: the daemon hands out a new object for the same voice each time. */
+  private readonly paces = new Map<string, SpeechPace>();
 
   constructor(
     options: {
@@ -667,6 +670,12 @@ export class Apache20StreamingPcmTalker {
   /** Returns the honest human-readable engine label for the active local `VoiceBackend`. */
   getActiveEngineName(): string {
     return describeVoiceBackendEngine(this.getVoiceBackend());
+  }
+
+  /** Milliseconds the active voice may well take for `text`; endless while that is unknown. */
+  expectedMs(text: string): number {
+    const label = this.getVoiceBackend()?.label ?? "";
+    return this.paces.get(label)?.expect(text) ?? Number.POSITIVE_INFINITY;
   }
 
   /** Immediately zeroes and drains any queued PCM frames (synchronous `< 1 ms` barge-in stop). */
@@ -801,6 +810,7 @@ export class Apache20StreamingPcmTalker {
     try {
       const pacingMs = Math.max(0, Math.min(25, Math.trunc(options.framePacingMs ?? 0)));
       const lang: LanguageCode = options.language ?? "en";
+      const beganAtMs = performance.now();
       if (typeof activeBackend.synthesizeStream === "function") {
         const prosody = { speedScale: options.prosody.tempo, mood: options.prosody.mood };
         for await (const chunk of activeBackend.synthesizeStream(
@@ -843,6 +853,11 @@ export class Apache20StreamingPcmTalker {
       }
 
       const completedAtMs = performance.now();
+      if (!options.signal.aborted && totalSamples > 0) {
+        const pace = this.paces.get(activeBackend.label) ?? new SpeechPace();
+        this.paces.set(activeBackend.label, pace);
+        pace.note(options.text, completedAtMs - beganAtMs);
+      }
       const audible = !options.signal.aborted && totalSamples > 0 && firstAudibleAtMs !== null;
       return {
         ok: !options.signal.aborted && totalSamples > 0,

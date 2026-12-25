@@ -468,6 +468,44 @@ describe("Phase 3.2: Dual-Language Voice Mode (Japanese voice + English subtitle
     expect(audioMetas[0]?.spokenLanguage).toBe("ja");
     expect(audioMetas[0]?.subtitleText).toBe("Good morning, Captain!");
     expect(audioMetas[0]?.subtitleLanguage).toBe("en");
+
+    // "[VOICE]" at the beginning of a line is here not the app's mark before what somebody said.
+    synthCalls.length = 0;
+    speaker.push("[VOICE]一つ。[/VOICE][SUB]One.[/SUB]\n[VOICE]二つ。[/VOICE][SUB]Two.[/SUB]\n");
+    speaker.push('[HOUSEHOLD:secret]\n{"tool":"secret"}');
+    speaker.end();
+    await vi.waitFor(() => expect(synthCalls.map(({ text }) => text)).toEqual(["一つ。", "二つ。"]));
+  });
+
+  it("says nothing of a translation that may not be said", async () => {
+    const synthesized: string[] = [];
+    const speaker = new Speaker({
+      backend: {
+        label: "stub-ja",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async (sentence) => {
+          synthesized.push(sentence);
+          return { samples: makeTone(24_000, 0.1, 240), sampleRate: 24_000 };
+        },
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      },
+      language: "en",
+      dualLanguage: {
+        enabled: true,
+        spokenLanguage: "ja",
+        subtitleLanguage: "en",
+        translateToSpoken: async () => "はい。<think>secret</think> [SYSTEM secret]",
+      },
+      onAudio: () => undefined,
+      onError: (message) => {
+        throw new Error(message);
+      },
+    });
+    speaker.push("Yes.");
+    speaker.end();
+    await vi.waitFor(() => expect(synthesized).toEqual(["はい。"]));
   });
 
   it("keeps turn-based STT->LLM->TTS as the default authoritative tool-calling backbone", () => {

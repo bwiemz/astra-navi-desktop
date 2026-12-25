@@ -10,8 +10,9 @@ import {
   type StreamingTtsTierSelectionResult,
 } from "../../core/voice/expressiveGpuTts.ts";
 import type { ReadBackMemory } from "../../core/voice/readBack.ts";
-import type { Speaker, ThinkBlockStripper } from "../../core/voice/speaker.ts";
-import { writtenOutLineFor, type SentenceSplitter } from "../../core/voice/speechText.ts";
+import type { SettledReply, SettledStretch } from "../../core/voice/settledReply.ts";
+import type { Speaker } from "../../core/voice/speaker.ts";
+import { writtenOutLineFor } from "../../core/voice/speechText.ts";
 import type { BrainEvent, HoldListenerState, Mood } from "../../shared/ipc.ts";
 import type { CallHushingSignal } from "../../shared/nativeVoiceIpc.ts";
 import type { VoiceControllerDeps } from "../voiceControl.ts";
@@ -23,8 +24,7 @@ export interface BrainEventSpeechContext {
   deps: VoiceControllerDeps;
   utteranceBus: ReceiptBoundUtteranceBus;
   readBack: ReadBackMemory;
-  busThinkStripper: ThinkBlockStripper;
-  busSentenceSplitter: SentenceSplitter;
+  busReply: SettledReply;
   pendingPermissionIds: Set<string>;
   busNowMs: () => number;
   getSpeaker: () => Speaker | null;
@@ -68,12 +68,11 @@ export interface BrainEventSpeechContext {
   setConversationOpenUntil: (ts: number) => void;
   setCurrentMood: (mood: Mood) => void;
   currentStreamingTtsTier: () => StreamingTtsTierSelectionResult;
-  emitGatedReplySentence: (sentence: string) => void;
+  /** Has what is settled of the reply spoken. */
+  takeBusReplyText: (settled: readonly SettledStretch[]) => void;
   /** A reply is coming that she will speak: her voice may be loaded meanwhile. */
   wakeVoice?: () => void;
   beginDuplexSpeechTurn?: (turnId: string) => void;
-  hasActiveVerifiedIncrementalSpeech?: () => boolean;
-  pushVerifiedIncrementalSpeech?: (delta: string) => void;
   endDuplexSpeechTurn?: () => void;
   playMicroFiller: (kind: MicroFillerKind) => boolean;
   setToldListenerState: (state: HoldListenerState | null) => void;
@@ -83,8 +82,7 @@ export interface BrainEventSpeechContext {
 }
 
 export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: BrainEvent): void {
-  const { deps, utteranceBus, readBack, busThinkStripper, busSentenceSplitter, pendingPermissionIds } =
-    ctx;
+  const { deps, utteranceBus, readBack, busReply, pendingPermissionIds } = ctx;
   const speaker = ctx.getSpeaker();
   const voiceBackend = ctx.getVoiceBackend();
 
@@ -230,25 +228,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
             ? voiceBackend.activeStreamingProfile()
             : ctx.currentStreamingTtsTier().selected.id;
         const safeDelta = sanitizeStreamingTtsDelta(event.delta, activeTier);
-        if (safeDelta) {
-          const visible = busThinkStripper.push(safeDelta);
-          if (visible) {
-            const activeTurnId = ctx.getActiveVoiceBusTurnId();
-            if (activeTurnId) {
-              utteranceBus.recordTurnMilestone(activeTurnId, {
-                firstLlmTokenAtMs: ctx.busNowMs(),
-              });
-            }
-            speaker?.noteReplyText(visible);
-            if (ctx.hasActiveVerifiedIncrementalSpeech?.()) {
-              ctx.pushVerifiedIncrementalSpeech?.(visible);
-            } else {
-              for (const sentence of busSentenceSplitter.push(visible)) {
-                ctx.emitGatedReplySentence(sentence);
-              }
-            }
-          }
-        }
+        if (safeDelta) ctx.takeBusReplyText(busReply.push(safeDelta));
       }
       readBack.noteText(event.delta);
       break;
