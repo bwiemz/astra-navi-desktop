@@ -8,12 +8,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
-
-function stripIpcError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback;
-}
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 export function showInferenceBackend(view: SettingsView): void {
   const inf = view.inference;
@@ -178,7 +173,7 @@ export function wireInferenceBackend(save: (patch: SettingsPatch) => Promise<boo
         }
       })
       .catch((error: unknown) => {
-        testStatus.textContent = stripIpcError(error, "Could not test server.");
+        testStatus.textContent = ipcErrorText(error, "Could not test server.");
         stamp("Connection failed", true);
       })
       .finally(() => {

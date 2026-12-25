@@ -197,13 +197,14 @@ describe("Phase v6.1 Track 2: Unified 'Review & Share Beta Report' Drawer & Zero
     openPage = await openSettingsPage({ install: "new" });
     await openPage.settle();
 
-    // 1. Hardware-Fit badge renders immediately on Wizard Step 1; ZERO cold-boot local-server probes!
+    // 1. How well a brain fits is known at once; ZERO cold-boot local-server probes!
+    openPage.query("#wiz-more").setAttribute("open", "");
     expect(openPage.calls("onboarding:discover-local-servers")).toHaveLength(0);
     expect(openPage.calls("onboarding:hardware-fit").length).toBeGreaterThan(0);
     const fitBadgeText = openPage.text("wiz-hw-fit-badge");
-    expect(["Fits 100% in VRAM", "Partial RAM offload", "Use local server"]).toContain(fitBadgeText);
+    expect(["Fits well", "Works, but slower", "Too big for this PC"]).toContain(fitBadgeText);
 
-    // 2. Clicking Scan 127.0.0.1 Local Servers explicitly triggers discovery IPC
+    // 2. Only the click on "Look for them" looks for programs with a brain on this PC
     openPage.click("wiz-discover-local-btn");
     await openPage.settle();
     expect(openPage.calls("onboarding:discover-local-servers")).toHaveLength(1);

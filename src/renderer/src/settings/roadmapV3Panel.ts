@@ -73,10 +73,14 @@ export function mountRoadmapV3Panels(
     save: (patch: SettingsPatch) => Promise<boolean>;
     onViewUpdated?: (view: SettingsView) => void;
     autoLoad?: boolean;
+    /** The two places are on different pages; without this both are filled. */
+    part?: "runtime" | "memory";
   },
 ): RoadmapV3PanelsHandle {
-  const runtimeHost = document.getElementById("roadmap-v3-runtime-root");
-  const memoryHost = document.getElementById("autobiographical-memory-root");
+  const runtimeHost =
+    options.part === "memory" ? null : document.getElementById("roadmap-v3-runtime-root");
+  const memoryHost =
+    options.part === "runtime" ? null : document.getElementById("autobiographical-memory-root");
 
   let strictToggle: HTMLInputElement | null = null;
   let probeToggle: HTMLInputElement | null = null;
@@ -310,6 +314,7 @@ export function mountRoadmapV3Panels(
     const skillActions = el("div", "backup-actions");
     skillRollbackSelect = el("select");
     skillRollbackSelect.id = "skill-evolution-select";
+    skillRollbackSelect.setAttribute("aria-label", "Skill to take back");
     skillRollbackSelect.hidden = true;
     skillRollbackSelect.addEventListener("change", () => {
       if (skillRollbackBtn) {

@@ -143,14 +143,11 @@ interface StageHudModuleLike {
 }
 
 interface ControlCenterTabsModuleLike {
-  clearPersistedControlCenterTab(): void;
   readPersistedControlCenterTab(): string | null;
-  wireControlCenterTabs(): {
-    getActiveTab(): string;
-    selectTab(tab: string): string;
-    isQuickJumpOpen(): boolean;
-    searchQuickJump(query: string): { id: string; tabId: string; title: string }[];
-  };
+  wireControlCenterTabs(options: {
+    onOpen: (tabs: readonly string[]) => void;
+    turnAdvancedOn: () => void;
+  }): { getActiveTab(): string; selectTab(tab: string): string };
 }
 
 async function importStageModule(): Promise<StageModuleLike> {
@@ -759,62 +756,38 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
     }
   });
 
-  it("4. removes legacy #sections atomically, preserves default 'all' + ?tab=companion persistence, and provides textContent-only Ctrl+K quick-jump across all 6 tabs", async () => {
+  it("4. shows everything without an address, opens the first page for the app, and goes on where it was left", async () => {
     const ccMod = await importControlCenterTabsModule();
     const settingsHtml = readFileSync(resolve(ROOT, "src/renderer/settings.html"), "utf8");
     expect(settingsHtml).not.toContain('id="sections"');
     expect(settingsHtml).toMatch(/linux[- ]only/i);
+    const built: string[] = [];
+    const options = {
+      onOpen: (tabs: readonly string[]) => void built.push(...tabs),
+      turnAdvancedOn: () => undefined,
+    };
 
-    // 4a. Default launch (no ?tab= query): defaults strictly to "all", cc-tab-all active, zero #sections crash
+    // 4a. Without ?tab= every page is shown, one below the other
     const domDefault = mountDomSandbox("https://local.test/settings.html", settingsHtml);
     try {
-      ccMod.clearPersistedControlCenterTab();
-      const cc = ccMod.wireControlCenterTabs();
+      const cc = ccMod.wireControlCenterTabs(options);
       expect(cc.getActiveTab()).toBe("all");
       expect(domDefault.win.document.getElementById("cc-tab-all")?.getAttribute("aria-selected")).toBe(
         "true",
       );
-      expect(domDefault.win.document.getElementById("sections")).toBeNull();
-
-      // Ctrl+K opens quick-jump palette and searches across ALL 6 Control Center tabs & sections
-      expect(cc.isQuickJumpOpen()).toBe(false);
-      domDefault.win.document.dispatchEvent(
-        new domDefault.win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(cc.isQuickJumpOpen()).toBe(true);
-
-      const tailscaleHits = cc.searchQuickJump("Tailscale");
-      expect(tailscaleHits.some((e) => e.tabId === "devices")).toBe(true);
-      const pluginsHits = cc.searchQuickJump("Plugins");
-      expect(pluginsHits.some((e) => e.tabId === "safety")).toBe(true);
-      const xrayHits = cc.searchQuickJump("X-Ray");
-      expect(xrayHits.some((e) => e.tabId === "developer")).toBe(true);
-
-      // Typing in input + pressing Enter jumps to the matched tab & closes palette
-      const qjInput = domDefault.win.document.getElementById("cc-quick-jump-input") as unknown as {
-        value: string;
-        dispatchEvent(ev: unknown): boolean;
-      };
-      qjInput.value = "Brain";
-      qjInput.dispatchEvent(new domDefault.win.Event("input", { bubbles: true }));
-      qjInput.dispatchEvent(new domDefault.win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-      expect(cc.isQuickJumpOpen()).toBe(false);
-      expect(cc.getActiveTab()).toBe("brain");
-
-      // Re-selecting cc-tab-all works cleanly
-      cc.selectTab("all");
-      expect(cc.getActiveTab()).toBe("all");
+      expect(new Set(built).size).toBe(15);
     } finally {
       domDefault.cleanup();
     }
 
-    // 4b. Production ?tab=companion launch defaults to "companion" and persists/restores last-selected tab
+    // 4b. The app opens ?tab=companion: only that page is built, and the last one is remembered
+    built.length = 0;
     const domFirst = mountDomSandbox("https://local.test/settings.html?tab=companion", settingsHtml);
     let savedStorageValue: string | null;
     try {
-      ccMod.clearPersistedControlCenterTab();
-      const cc1 = ccMod.wireControlCenterTabs();
+      const cc1 = ccMod.wireControlCenterTabs(options);
       expect(cc1.getActiveTab()).toBe("companion");
+      expect(built).toEqual(["companion"]);
       cc1.selectTab("memory");
       expect(ccMod.readPersistedControlCenterTab()).toBe("memory");
       savedStorageValue = domFirst.win.localStorage.getItem("astra.controlCenter.lastTab");
@@ -827,12 +800,11 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
       if (savedStorageValue) {
         domSecond.win.localStorage.setItem("astra.controlCenter.lastTab", savedStorageValue);
       }
-      const cc2 = ccMod.wireControlCenterTabs();
+      const cc2 = ccMod.wireControlCenterTabs(options);
       expect(cc2.getActiveTab()).toBe("memory");
-      // cc-tab-all stays selectable even in ?tab=companion launches
+      // "Everything on one page" can be chosen here too
       cc2.selectTab("all");
       expect(cc2.getActiveTab()).toBe("all");
-      ccMod.clearPersistedControlCenterTab();
     } finally {
       domSecond.cleanup();
     }

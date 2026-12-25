@@ -388,14 +388,17 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     const tabsMod = (await import(
       /* @vite-ignore */ join(ROOT, "src/renderer/src/settings/controlCenterTabs.ts")
     )) as {
-      CONTROL_CENTER_TABS: readonly { id: string; mountAnchors: readonly string[] }[];
+      resolveTabForSection: (sectionId: string) => string | null;
     };
-    const byId = new Map(tabsMod.CONTROL_CENTER_TABS.map((t) => [t.id, t.mountAnchors]));
-    expect(byId.get("brain")).toContain("cloud-cascade-root");
-    expect(byId.get("safety")).toContain("agency-controls-root");
-    expect(byId.get("memory")).toContain("scrapbook-timeline-root");
-    expect(byId.get("developer")).toContain("turn-xray-root");
-    expect(byId.get("developer")).toContain("doctor-status-root");
+    const { document: page } = new Window();
+    page.documentElement.innerHTML = SETTINGS_HTML;
+    const pageOf = (anchor: string): string | null =>
+      tabsMod.resolveTabForSection(page.getElementById(anchor)?.closest("main > .panel")?.id ?? "");
+    expect(pageOf("cloud-cascade-root")).toBe("engine");
+    expect(pageOf("agency-controls-root")).toBe("rules");
+    expect(pageOf("scrapbook-timeline-root")).toBe("memory");
+    expect(pageOf("turn-xray-root")).toBe("developer");
+    expect(pageOf("doctor-status-root")).toBe("developer");
   });
 
   it("contains zero unsafe HTML sinks across every Phase 3 Settings UI module", () => {

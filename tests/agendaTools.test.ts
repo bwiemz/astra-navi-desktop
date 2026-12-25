@@ -1607,8 +1607,8 @@ describe("the agenda's settings", () => {
     ]) {
       expect(page, id).toContain(`id="${id}"`);
     }
-    expect(page).toContain("<h2>Her agenda</h2>");
-    const script = await source("src/renderer/src/settings.ts");
+    expect(page).toContain("<h2>Calendars</h2>");
+    const script = await readModuleTree(ROOT, "src/renderer/src/settings.ts");
     expect(script).toContain(".addCalendar({ name: name.value, source: source.value })");
     expect(script).toContain('source.value = "";');
     expect(script).toContain("headsUpMinutes: Number(control.value),");

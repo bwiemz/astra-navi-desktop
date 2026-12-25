@@ -22,7 +22,6 @@ import {
   computeSubtitleOverlayBounds,
   dedupeSubtitleOverlap,
   DEFAULT_LIVE_SUBTITLES_CONFIG,
-  DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
   isCrossTrackEchoDuplicate,
   isHallucinatedSubtitle,
   normalizeSubtitleText,
@@ -875,9 +874,7 @@ describe("Live Subtitles — Click-Through Overlay, KWin Wayland Helper & Settin
     expect(settingsPage.config.value.liveSubtitles.mode).toBe("ja-en");
     expect(settingsPage.config.value.liveSubtitles.dualLine).toBe(true);
     expect(settingsPage.config.value.liveSubtitles.includeMicInCalls).toBe(false);
-    expect(settingsPage.byId("liveSubtitles-status").textContent).toContain(
-      DEFAULT_LIVE_SUBTITLES_OFF_DETAIL,
-    );
+    expect(settingsPage.byId("liveSubtitles-status").textContent).toBe("");
     expect(settingsPage.input("liveSubtitles-includeMicInCalls").disabled).toBe(true);
 
     // Toggle Live Subtitles ON and switch to Calls mode.
