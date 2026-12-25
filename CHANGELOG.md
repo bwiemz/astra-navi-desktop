@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked, and the widget leads to the question instead of answering it.
 - **Watch app:** What waits has a page of its own with the whole command before the answers; a command the watch does not know in full, or that is too long for it, is answered on the phone. All texts in English, Japanese and Chinese.
 
+### Fixed
+
+- **Downloading her brain:** Cancel and Pause hold when they are pressed right after Go on, so nothing is fetched behind his back. A download goes on while her model is let go, for example when the language is changed, and choosing another brain pauses it instead of showing a failure.
+
 ### Removed
 
 - **Watch app:** The Wear OS tile and the watch face complication. Neither could show anything on a real watch without androidx libraries that this app does not have. The tile in the watch's quick settings stays.

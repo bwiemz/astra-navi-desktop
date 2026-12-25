@@ -156,11 +156,14 @@ export function watchForGame(host: ModelLoaderHost): void {
 export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promise<void> {
   host.cancelIdleUnload();
   host.getDownloadAbort()?.abort();
-  host.setDownloadPausedByUser(false);
-  host.getBgDownloadAbort()?.abort();
-  const bgDownloadPromise = host.getBgDownloadPromise();
-  if (bgDownloadPromise) await bgDownloadPromise.catch(() => undefined);
   const loading = host.getLoading();
+  // A brain's download needs no model in memory and goes on without one. The end of the app stops
+  // it, and so does a load that may be waiting for it.
+  if (loading !== null || host.isDisposed()) {
+    host.setDownloadPausedByUser(false);
+    host.getBgDownloadAbort()?.abort();
+    await host.getBgDownloadPromise()?.catch(() => undefined);
+  }
   if (loading) await loading.catch(() => undefined);
   // Whoever owns a piece of side work closes it when told to stop; wait for that.
   await host.stopSideWorks();
@@ -432,8 +435,13 @@ export async function loadLocalModel(
   }
 
   const bgDownload = host.getBgDownloadPromise();
-  if (bgDownload) {
+  // A brain that is here answers while another one is still on its way.
+  if (bgDownload && !(await isDownloaded(chosen))) {
     await bgDownload.catch(() => undefined);
+    // It may have ended because he chose another brain: this one is not fetched any more.
+    if (host.getOptions().choice !== options.choice || host.isDisposed()) {
+      throw new Error("Loading was cancelled.");
+    }
   }
 
   // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain

@@ -24,6 +24,8 @@ export interface DownloadManagerHost {
   getDownloadAbort(): AbortController | null;
   getDownloadPausedByUser(): boolean;
   setDownloadPausedByUser(paused: boolean): void;
+  /** Notes a start or a pause; the answer tells whether nothing else was asked for since. */
+  noteDownloadAsked(): () => boolean;
   getLastDownloadChoice(): BrainChoice | undefined;
   setLastDownloadChoice(choice: BrainChoice | undefined): void;
 }
@@ -164,18 +166,13 @@ export async function startBackgroundDownload(
   const options = host.getOptions();
   const target = choice ?? options.choice;
   host.setLastDownloadChoice(target);
-  const currentState = host.getDlState();
-  if (
-    host.getBgDownloadPromise() &&
-    currentState.tier === String(target) &&
-    currentState.state === "downloading"
-  ) {
+  const running = host.getBgDownloadAbort();
+  if (running && !running.signal.aborted && host.getDlState().tier === String(target)) {
     return host.downloadState();
   }
-  const existingAbort = host.getBgDownloadAbort();
-  if (existingAbort) {
-    host.setDownloadPausedByUser(false);
-    existingAbort.abort();
+  const stillAsked = host.noteDownloadAsked();
+  if (running) {
+    running.abort();
     await host.getBgDownloadPromise()?.catch(() => undefined);
   }
 
@@ -183,7 +180,11 @@ export async function startBackgroundDownload(
   const dlSpec = chosen.download;
   const totalBytes = dlSpec?.sizeBytes ?? 0;
   const disk = await probeDiskSpace(host.getOptions().modelsDir, totalBytes);
-  if (await isDownloaded(chosen)) {
+  const isHere = await isDownloaded(chosen);
+  // Paused, or asked for once more, while the old one ended and the disk was read: a second
+  // download beside the one that was asked for last could not be paused.
+  if (!stillAsked()) return host.downloadState();
+  if (isHere) {
     const readyState: ModelDownloadState = {
       state: "ready",
       tier: String(target),
@@ -268,7 +269,9 @@ export async function startBackgroundDownload(
       host.emitDownloadState(doneState);
       return doneState;
     } catch (error) {
-      if (abort.signal.aborted && host.getDownloadPausedByUser()) {
+      // Stopped because she was given another brain: it waits like one he paused, and did not fail.
+      const makesWay = host.getOptions().choice !== target;
+      if (abort.signal.aborted && (host.getDownloadPausedByUser() || makesWay)) {
         const pausedState: ModelDownloadState = {
           ...host.getDlState(),
           state: "paused",
@@ -324,6 +327,7 @@ export async function startBackgroundDownload(
 
 /** Pauses an in-progress background or active model download while preserving `.part` bytes. */
 export function pauseDownload(host: DownloadManagerHost): ModelDownloadState {
+  host.noteDownloadAsked();
   const dlState = host.getDlState();
   const bgAbort = host.getBgDownloadAbort();
   const dlAbort = host.getDownloadAbort();

@@ -8,7 +8,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEngine, type ModelDownloadState } from "../src/core/engine.ts";
 import type * as models from "../src/core/models.ts";
-import { BRAIN_MODELS, type BrainModel, type ResolvedModel } from "../src/core/models.ts";
+import {
+  BRAIN_MODELS,
+  type BrainChoice,
+  type BrainModel,
+  type ResolvedModel,
+} from "../src/core/models.ts";
 import { verifiedMarkerPath } from "../src/core/pinnedDigest.ts";
 
 /**
@@ -107,12 +112,14 @@ async function serveModel(
   return { url: `http://127.0.0.1:${port}/${BRAIN_MODELS.small.fileName}`, ranges };
 }
 
-async function makeEngine(): Promise<{ engine: LocalEngine; modelPath: string }> {
+async function makeEngine(
+  choice: BrainChoice = "small",
+): Promise<{ engine: LocalEngine; modelPath: string }> {
   const modelsDir = await mkdtemp(join(tmpdir(), "astra-pinned-brain-"));
   cleanups.push(() => rm(modelsDir, { recursive: true, force: true }));
   const engine = new LocalEngine({
     modelsDir,
-    choice: "small",
+    choice,
     contextSize: 2048,
     idleUnloadMs: 0,
     onStatus: () => undefined,
@@ -225,5 +232,96 @@ describe("the brain download checks its pinned SHA-256 on the engine's own path"
     expect(stub.loadModelCalls).toBeGreaterThan(0);
     expect(existsSync(verifiedMarkerPath(modelPath))).toBe(true);
     expect(server.ranges).toEqual([]);
+  });
+});
+
+describe("what stops the download of a brain, and what does not", () => {
+  const FIRST = 100_000;
+
+  /** A download of which the first bytes are on the disk; the rest comes when it is asked again. */
+  async function begun(choice?: BrainChoice): Promise<{
+    engine: LocalEngine;
+    modelPath: string;
+    ranges: (string | null)[];
+  }> {
+    const payload = randomBytes(256 * 1024);
+    const server = await serveModel(payload, FIRST);
+    stub.model = { url: server.url, sha256: sha256(payload), sizeBytes: payload.length };
+    const { engine, modelPath } = await makeEngine(choice);
+    await engine.startBackgroundDownload("small");
+    await vi.waitFor(async () => {
+      expect((await stat(`${modelPath}.part`)).size).toBe(FIRST);
+    });
+    return { engine, modelPath, ranges: server.ranges };
+  }
+
+  /** A brain of his own, which is on this PC. */
+  async function ownBrain(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-own-brain-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, "own.gguf");
+    await writeFile(path, "a brain of his own");
+    return path;
+  }
+
+  it("goes on when the model is let go, and when the same brain is chosen", async () => {
+    const own = await ownBrain();
+    const { engine, ranges } = await begun(own);
+    // As a new language does it, or a game that wants the memory.
+    await engine.unload();
+    expect(engine.downloadState()).toMatchObject({ state: "downloading", error: null });
+    await engine.setChoice("small");
+    expect(engine.downloadState()).toMatchObject({ state: "downloading", error: null });
+    expect(ranges).toEqual([null]);
+  });
+
+  it("waits, and did not fail, when another brain is chosen, and goes on from there", async () => {
+    const { engine, modelPath, ranges } = await begun();
+    await engine.setChoice(await ownBrain());
+    expect(await settled(engine)).toMatchObject({ state: "paused", tier: "small", error: null });
+    expect((await stat(`${modelPath}.part`)).size).toBe(FIRST);
+
+    await engine.startBackgroundDownload("small");
+    expect((await settled(engine)).state).toBe("ready");
+    expect(ranges).toEqual([null, `bytes=${FIRST}-`]);
+  });
+
+  it("stays paused when Pause was pressed last, also right after Go on", async () => {
+    const { engine, ranges } = await begun();
+    engine.pauseDownload();
+    const goingOn = engine.resumeDownload();
+    engine.pauseDownload();
+    await goingOn;
+    expect((await settled(engine)).state).toBe("paused");
+    expect(ranges).toEqual([null]);
+  });
+
+  it("is one download however often Go on is pressed", async () => {
+    const { engine, ranges } = await begun();
+    engine.pauseDownload();
+    await Promise.all([engine.resumeDownload(), engine.resumeDownload()]);
+    expect((await settled(engine)).state).toBe("ready");
+    expect(ranges).toEqual([null, `bytes=${FIRST}-`]);
+  });
+
+  it("does not keep a brain that is here waiting", async () => {
+    const { engine } = await begun(await ownBrain());
+    await expect((engine as unknown as EngineInternals).nativeLocalSession("sys")).rejects.toThrow(
+      "test: stopped before llama.cpp loads the model",
+    );
+    expect(engine.downloadState().state).toBe("downloading");
+  });
+
+  it("is not taken up again by a message that waited for it, once another brain is chosen", async () => {
+    const { engine, ranges } = await begun();
+    const waiting = (engine as unknown as EngineInternals).nativeLocalSession("sys");
+    const ended = expect(waiting).rejects.toThrow("Loading was cancelled.");
+    await vi.waitFor(() => {
+      expect((engine as unknown as { loading: unknown }).loading).not.toBeNull();
+    });
+    await engine.setChoice(await ownBrain());
+    await ended;
+    expect(engine.downloadState()).toMatchObject({ state: "paused", tier: "small" });
+    expect(ranges).toEqual([null]);
   });
 });
