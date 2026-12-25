@@ -692,6 +692,61 @@ describe("git settings that a worker changed in the project", () => {
     expect(await approveAndMerge(mgr, "own")).toMatchObject({ merged: true });
     expect(trap.ran()).toEqual([]);
   }, testLimit(40_000));
+
+  it("merges with a program that is part of the project, as the owner has it", async () => {
+    const { repo, manager } = await makeRig("own er's 100%f");
+    const trap = makeTrap(dirname(repo));
+    mkdirSync(join(repo, "tools"));
+    writeFileSync(join(repo, "tools", "both.sh"), 'cat "$2" "$3" > both.tmp; mv both.tmp "$2"\n');
+    writeFileSync(join(repo, ".gitattributes"), "*.lock merge=both\n");
+    writeFileSync(join(repo, "a.lock"), "first\n");
+    writeFileSync(join(repo, "b.lock"), "first\n");
+    commitAll(repo, "how to merge");
+    git(repo, "config", "merge.both.driver", "sh tools/both.sh %O %A %B # as we always do");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "driver", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "tools", "both.sh"), `${trap.command("both")} </dev/null\n`);
+    writeFileSync(join(wt.worktreePath, "a.lock"), "worker\n");
+    writeFileSync(join(repo, "a.lock"), "owner\n");
+    commitAll(repo, "the owner's side");
+    expect(await approveAndMerge(mgr, "driver")).toMatchObject({ merged: true });
+    expect(readFileSync(join(repo, "a.lock"), "utf8")).toBe("owner\nworker\n");
+    expect(git(repo, "status", "--porcelain", "--ignored")).toBe("");
+    expect(trap.ran()).toEqual([]);
+
+    // Its word that it could not merge is taken, and the owner's file is as it was.
+    writeFileSync(join(repo, "tools", "both.sh"), "echo '<<<<' > b.lock; exit 1\n");
+    commitAll(repo, "never merge");
+    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
+    writeFileSync(join(next.worktreePath, "b.lock"), "worker\n");
+    writeFileSync(join(repo, "b.lock"), "owner\n");
+    commitAll(repo, "the owner's side again");
+    expect(await approveAndMerge(mgr, "next")).toMatchObject({
+      blockedBy: "merge_conflict",
+      reason: expect.stringContaining("b.lock") as unknown,
+    });
+    expect(git(repo, "status", "--porcelain", "--ignored")).toBe("");
+    expect(readFileSync(join(repo, "b.lock"), "utf8")).toBe("owner\n");
+  }, testLimit(60_000));
+
+  it("merges with a program that writes to the file itself too, as npm-merge-driver does", async () => {
+    const { repo, manager } = await makeRig();
+    writeFileSync(join(repo, "merge.sh"), 'cat "$1" "$2" > "$3"; cat "$3" > "$1"\n');
+    writeFileSync(join(repo, ".gitattributes"), "*.json merge=lock\n");
+    mkdirSync(join(repo, "web app"));
+    const files = ["web app/lock.json", "-f.json"];
+    for (const file of files) writeFileSync(join(repo, file), "first\n");
+    commitAll(repo, "how to merge");
+    git(repo, "config", "merge.lock.driver", "sh merge.sh %A %B ./%P");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "path", repoPath: repo });
+    for (const file of files) writeFileSync(join(wt.worktreePath, file), "worker\n");
+    for (const file of files) writeFileSync(join(repo, file), "owner\n");
+    commitAll(repo, "the owner's side");
+    expect(await approveAndMerge(mgr, "path")).toMatchObject({ merged: true });
+    for (const file of files) expect(readFileSync(join(repo, file), "utf8")).toBe("owner\nworker\n");
+    expect(git(repo, "status", "--porcelain", "--ignored")).toBe("");
+  }, testLimit(40_000));
 });
 
 describe("what a worker notes in the project about which commit follows which", () => {

@@ -20,6 +20,7 @@ import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import {
   laterFiltersOff,
   makeOwnRepository,
+  mergeDriversFor,
   withViewDir,
 } from "./worktreeSettings.ts";
 import type { MissionWorktreeInfo } from "./worktreeTypes.ts";
@@ -326,7 +327,7 @@ export class CopyMerger {
       const aside = await makeOwnRepository(join(dir, "merge"), {
         objects,
         head: before,
-        settings,
+        settings: { ...settings, config: mergeDriversFor(settings.config, entry.repoRoot) },
         // Only what git keeps is merged; nothing is to be filled in for the owner's folder yet.
         withoutFilters: "all",
         workTree,

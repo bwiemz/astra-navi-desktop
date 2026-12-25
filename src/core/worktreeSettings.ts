@@ -292,6 +292,34 @@ export function filtersForCopy(
   return { config: ours, unusable };
 }
 
+/**
+ * The project's own programs for merging a kind of file, to run in the owner's folder as they do
+ * when he merges there himself. A program that is part of the project is found there, and not
+ * where the merge is made. Git hands it three files by name; they go along, and the result back.
+ *
+ * Some also write the result to the file itself (`%P`), as npm-merge-driver does, since git is
+ * about to do that anyway. Here it is not yet: the file is then put back as it was.
+ */
+export function mergeDriversFor(config: readonly GitSetting[], repoRoot: string): GitSetting[] {
+  return config.map((setting) => {
+    const { key, value } = setting;
+    if (!/^merge\..+\.driver$/s.test(key) || !value) return setting;
+    const command = [
+      `astra_from=$PWD; ${inOwnersFolder(repoRoot)}`,
+      `astra_own=$astra_from/.astra-own`,
+      `if [ -f ./%P ]; then cp -p ./%P "$astra_own" || exit 1; fi`,
+      `cp "$astra_from"/%O "$astra_from"/%A "$astra_from"/%B . || exit 1`,
+      "(",
+      value,
+      ")",
+      'astra_result=$?; cp %A "$astra_from"/%A; rm -f %O %A %B',
+      `if [ -f "$astra_own" ]; then cmp -s "$astra_own" ./%P || cp -p "$astra_own" ./%P; fi`,
+      'rm -f "$astra_own"; exit $astra_result',
+    ];
+    return { key, value: command.join("\n") };
+  });
+}
+
 /** Settings as a git config file. A section may come more than once. */
 function configText(settings: readonly GitSetting[]): string {
   const quoted = (text: string): string =>
