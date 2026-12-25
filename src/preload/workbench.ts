@@ -71,6 +71,7 @@ import type {
   ToolCatalogWorkbenchBridge,
 } from "../shared/v70ToolCatalogIpc.ts";
 import type {
+  SubWorkerCowAcceptProgramsRequest,
   SubWorkerCowActionResult,
   SubWorkerCowApproveApplyRequest,
   SubWorkerCowCodeActRequest,
@@ -397,6 +398,11 @@ const subWorkerCow: SubWorkerCowWorkbenchBridge = {
     ipcRenderer.invoke(
       "subworker-cow:cleanup-isolated-worktree",
       missionId,
+    ) as Promise<SubWorkerCowActionResult>,
+  acceptProjectPrograms: (request: SubWorkerCowAcceptProgramsRequest) =>
+    ipcRenderer.invoke(
+      "subworker-cow:accept-project-programs",
+      request,
     ) as Promise<SubWorkerCowActionResult>,
   runCodeAct: (request: SubWorkerCowCodeActRequest) =>
     ipcRenderer.invoke("subworker-cow:run-codeact", request) as Promise<SubWorkerCowActionResult>,
