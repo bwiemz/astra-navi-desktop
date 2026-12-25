@@ -1091,8 +1091,8 @@ export class UpdateFloorStore {
     releaseVersion?: string;
     minInstalledVersion?: string;
     lastManifestIssuedAt: string;
-    /** A newer listed release could not be verified, so this one is not the newest there is. */
-    passedOverNewer?: boolean;
+    /** This release is not known to be the newest one published (see `advanceUpdateFloor`). */
+    notNewest?: boolean;
   }): Promise<UpdateFloorState> {
     if (!Number.isSafeInteger(next.sequenceNumber) || next.sequenceNumber < 1) {
       throw new Error("Update floor sequenceNumber must be a positive integer.");
@@ -1125,7 +1125,7 @@ export class UpdateFloorStore {
           ...(next.minInstalledVersion !== undefined
             ? { installedVersion: next.minInstalledVersion }
             : {}),
-          passedOverNewer: next.passedOverNewer === true,
+          notNewest: next.notNewest === true,
         },
       ),
       updatedAt: new Date(this.nowMs()).toISOString(),

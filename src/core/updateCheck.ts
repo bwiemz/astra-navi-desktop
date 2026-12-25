@@ -934,6 +934,7 @@ function declaredAppVersion(manifest: unknown): string | null {
   return typeof version === "string" && parseSemverFull(version.trim()) ? version.trim() : null;
 }
 
+type VerifiedManifest = Extract<VerifySignedRuntimeManifestResult, { ok: true }>;
 type CandidateFailure = { ok: false; errorCode: string; reason: string };
 
 /** Why a release is passed over, in words for the person who pressed the button. */
@@ -1178,9 +1179,7 @@ export async function checkSignedRuntimeUpdate(
 
     // An unreadable floor stops the check: without it nothing shows that a release is not old.
     const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
-    const verifyCandidate = (
-      json: unknown,
-    ): Extract<VerifySignedRuntimeManifestResult, { ok: true }> | CandidateFailure => {
+    const verifyCandidate = (json: unknown): VerifiedManifest | CandidateFailure => {
       const result = verifySignedRuntimeManifest(json, {
         currentVersion: options.currentVersion,
         trustedPublicKeysPem: options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
@@ -1202,7 +1201,7 @@ export async function checkSignedRuntimeUpdate(
     };
     const checkListedRelease = async (
       release: ListedRelease,
-    ): Promise<ReturnType<typeof verifyCandidate>> => {
+    ): Promise<VerifiedManifest | CandidateFailure> => {
       try {
         const got = await fetchManifestWithPinnedRedirects(
           `${PINNED_RELEASES_BASE}/download/${release.tag}/runtime-manifest.json`,
@@ -1228,14 +1227,18 @@ export async function checkSignedRuntimeUpdate(
       }
     };
 
-    let verified = newer ? await checkListedRelease(newer) : latest.ok ? verifyCandidate(latest.json) : latest;
+    const checkedLatest = latest.ok ? verifyCandidate(latest.json) : latest;
+    let verified = checkedLatest;
     let passedOverNewer = false;
-    if (!verified.ok && newer) {
-      const fallback = latest.ok ? verifyCandidate(latest.json) : latest;
-      if (!fallback.ok) return failed(verified);
-      notices.push(`The newer release v${newer.version} is not offered because ${plainSkipReason(verified)}.`);
-      passedOverNewer = true;
-      verified = fallback;
+    if (newer) {
+      const checked = await checkListedRelease(newer);
+      if (checked.ok) {
+        verified = checked;
+      } else {
+        if (!checkedLatest.ok) return failed(checked);
+        notices.push(`The newer release v${newer.version} is not offered because ${plainSkipReason(checked)}.`);
+        passedOverNewer = true;
+      }
     }
     if (listUnreadable) {
       const couldNotRead = "GitHub's list of releases could not be read, so newer test releases were not checked.";
@@ -1252,12 +1255,18 @@ export async function checkSignedRuntimeUpdate(
     }
     if (!verified.ok) return failed(verified);
 
-    if (options.floorStore && options.recordFloor !== false) {
-      await options.floorStore.advanceFloor({
-        ...manifestFloorEntry(verified.manifest),
-        minInstalledVersion: options.currentVersion,
-        passedOverNewer,
-      });
+    const { floorStore } = options;
+    if (floorStore && options.recordFloor !== false) {
+      const record = (seen: VerifiedManifest, notNewest: boolean): Promise<UpdateFloorState> =>
+        floorStore.advanceFloor({
+          ...manifestFloorEntry(seen.manifest),
+          minInstalledVersion: options.currentVersion,
+          notNewest,
+        });
+      // The stable release was seen too, even when a pre-release is offered: an older stable one
+      // is refused from now on.
+      if (checkedLatest.ok && checkedLatest !== verified) await record(checkedLatest, true);
+      await record(verified, passedOverNewer || listUnreadable);
     }
 
     const runtimePlatform = normalizeRuntimePlatform(options.platform ?? process.platform);
