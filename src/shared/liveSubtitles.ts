@@ -973,6 +973,28 @@ export function resolveSubtitleCharacterHud(
   };
 }
 
+const HUD_LABELS: Readonly<Record<CharacterState, string>> = {
+  idle: "Ready",
+  listening: "Listening",
+  thinking: "Thinking",
+  working: "Working",
+  waiting_approval: "Needs your answer",
+  drafted_only: "Draft ready",
+  verified_complete: "Checked",
+  error_alert: "Needs a look",
+  recap: "Summary",
+  speaking: "Speaking",
+};
+
+/** What the caption line shows about her: one label, and the words without that label again. */
+export function subtitleHudWords(hud: Pick<SubtitleCharacterHudState, "state" | "badge" | "text">): {
+  label: string;
+  words: string;
+} {
+  const words = hud.text.startsWith(hud.badge) ? hud.text.slice(hud.badge.length) : hud.text;
+  return { label: hud.state ? HUD_LABELS[hud.state] : "", words: words.trim() };
+}
+
 /**
  * Builds a complete `LiveSubtitlesOverlayPayload` from a `CharacterStateFrame`, automatically
  * keeping the HUD visible with self-explanatory captions whenever the avatar is hidden.

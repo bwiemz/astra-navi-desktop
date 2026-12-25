@@ -1244,6 +1244,9 @@ interface StateModalityPreset {
   buildFallback: (detail?: string) => string;
 }
 
+/** A detail that already ends in a question mark or a full stop gets no second one. */
+const sentence = (detail: string): string => (/[.?!…]$/.test(detail) ? detail : `${detail}.`);
+
 const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
   idle: {
     gaze: { target: "user", weight: 0.35 },
@@ -1284,7 +1287,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Working on task",
     buildFallback: (detail) =>
       detail
-        ? `[Working] Astra is working: ${detail}.`
+        ? `[Working] Astra is working: ${sentence(detail)}`
         : "[Working] Astra is running your task.",
   },
   waiting_approval: {
@@ -1295,7 +1298,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Waiting for your approval",
     buildFallback: (detail) =>
       detail
-        ? `[Approval needed] Action paused for your decision: ${detail}.`
+        ? `[Approval needed] Stopped until you answer: ${sentence(detail)}`
         : "[Approval needed] An action is paused and waiting for your approval.",
   },
   drafted_only: {
@@ -1306,7 +1309,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Draft prepared — not sent yet",
     buildFallback: (detail) =>
       detail
-        ? `[Draft ready] Draft prepared (not sent yet): ${detail}. Review before sending.`
+        ? `[Draft ready] Draft prepared (not sent yet): ${sentence(detail)} Review before sending.`
         : "[Draft ready] Draft prepared (not sent yet). Review before sending.",
   },
   verified_complete: {
@@ -1317,7 +1320,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Completed and verified",
     buildFallback: (detail) =>
       detail
-        ? `[Verified] Confirmed complete: ${detail}.`
+        ? `[Verified] Confirmed complete: ${sentence(detail)}`
         : "[Verified] Action completed and verified.",
   },
   error_alert: {
@@ -1328,7 +1331,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Needs your attention",
     buildFallback: (detail) =>
       detail
-        ? `[Attention] Issue detected: ${detail}.`
+        ? `[Attention] Issue detected: ${sentence(detail)}`
         : "[Attention] Something needs your attention.",
   },
   recap: {
@@ -1338,7 +1341,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     badge: "[Recap]",
     defaultText: "Catching you up",
     buildFallback: (detail) =>
-      detail ? `[Recap] Summary ready: ${detail}.` : "[Recap] Your recap summary is ready.",
+      detail ? `[Recap] Summary ready: ${sentence(detail)}` : "[Recap] Your recap summary is ready.",
   },
   speaking: {
     gaze: { target: "user", weight: 0.9 },

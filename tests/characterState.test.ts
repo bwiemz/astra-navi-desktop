@@ -520,7 +520,7 @@ describe("Avatar-Hidden Mode (avatarVisible: false) — Coherent Subtitles HUD &
     expect(dom.stageEl.dataset["voiceCue"]).toBe("listen_chime");
     expect(dom.pillEl.hidden).toBe(false);
     expect(dom.pillEl.dataset["avatarHidden"]).toBe("true");
-    expect(dom.pillEl.children[0]?.textContent).toBe("[Listening]");
+    expect(dom.pillEl.children[0]?.textContent).toBe("Listening");
     expect(dom.pillEl.children[1]?.textContent).toContain("listening");
     expect(subs.getSubtitlesDebugSnapshot().avatarVisible).toBe(false);
     expect(subs.getSubtitlesDebugSnapshot().characterHud.forceOverlayVisible).toBe(true);
@@ -535,7 +535,7 @@ describe("Avatar-Hidden Mode (avatarVisible: false) — Coherent Subtitles HUD &
       title: "Send invoice email to Acme",
     });
     subs.renderSubtitlesOverlay(createCharacterStateSubtitlePayload(approvalFrame));
-    expect(dom.pillEl.children[0]?.textContent).toBe("[Approval needed]");
+    expect(dom.pillEl.children[0]?.textContent).toBe("Needs your answer");
     expect(dom.pillEl.children[1]?.textContent).toContain("Send invoice email to Acme");
     expect(dom.pillEl.dataset["voiceCue"]).toBe("approval_ping");
 
@@ -549,7 +549,7 @@ describe("Avatar-Hidden Mode (avatarVisible: false) — Coherent Subtitles HUD &
     const draftFrame = machine.dispatch({ type: "turn_completed", ledger: draftLedger });
     subs.renderSubtitlesOverlay(createCharacterStateSubtitlePayload(draftFrame));
     expect(dom.pillEl.dataset["state"]).toBe("drafted_only");
-    expect(dom.pillEl.children[0]?.textContent).toBe("[Draft ready]");
+    expect(dom.pillEl.children[0]?.textContent).toBe("Draft ready");
     expect(dom.pillEl.children[1]?.textContent).toContain("not sent yet");
 
     // 4. Verified complete while avatar hidden -> verified_chime + crisp prosody + [Verified] badge!
@@ -562,7 +562,7 @@ describe("Avatar-Hidden Mode (avatarVisible: false) — Coherent Subtitles HUD &
     const verifiedFrame = machine.dispatch({ type: "turn_completed", ledger: sentLedger });
     subs.renderSubtitlesOverlay(createCharacterStateSubtitlePayload(verifiedFrame));
     expect(dom.pillEl.dataset["state"]).toBe("verified_complete");
-    expect(dom.pillEl.children[0]?.textContent).toBe("[Verified]");
+    expect(dom.pillEl.children[0]?.textContent).toBe("Checked");
     expect(dom.pillEl.children[1]?.textContent).toContain("Confirmed complete");
 
     // 5. Return to idle while avatar hidden & no captions -> overlay hides cleanly

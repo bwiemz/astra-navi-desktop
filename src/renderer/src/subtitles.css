@@ -1,9 +1,9 @@
 @import "./theme.css";
 
 /*
-  Live captions over whatever is on screen, games included: deep-space glass cards with
-  starlight text and a dark text shadow, so a line stays readable on any frame. Who is
-  speaking is a coloured rail: cyan for the other side, her pink for you.
+  Captions over whatever is on the screen, films and games included. The ground is almost solid,
+  because behind it can be snow or night: the words keep at least 4.5:1 on both. Who speaks is
+  said in words, and shown as a bar at the side: cyan for the others, her pink for you.
 */
 
 *,
@@ -22,21 +22,30 @@ body {
   height: 100%;
   overflow: hidden;
   background: transparent;
+  color: var(--text);
   font-family:
     var(--font-body), "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
-  -webkit-font-smoothing: antialiased;
+}
+
+p {
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 .subtitles-stage {
-  width: 100%;
-  height: 100%;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
   align-items: center;
-  padding: 8px 18px 10px;
+  justify-content: flex-end;
+  gap: var(--s-2);
+  width: 100%;
+  height: 100%;
+  padding: var(--s-2) var(--s-4) var(--s-3);
   opacity: 0;
-  transition: opacity 220ms ease;
+  transition: opacity var(--calm) ease;
 }
 
 .subtitles-stage[data-visible="true"][data-has-captions="true"] {
@@ -44,162 +53,118 @@ body {
 }
 
 .subtitles-stack {
-  width: 100%;
-  max-width: 920px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  width: 100%;
+}
+
+.subtitle-card,
+.subtitles-character-pill {
+  max-width: 100%;
+  border-radius: var(--r-l);
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--line-strong), var(--lift-small);
 }
 
 .subtitle-card {
-  max-width: 100%;
-  padding: 9px 18px 10px;
-  border-radius: 10px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 6%, transparent), transparent 50%), color-mix(in srgb, var(--bg) 88%, transparent);
-  border: 1px solid var(--edge);
-  box-shadow:
-    var(--lift),
-    inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
-  backdrop-filter: blur(8px);
+  padding: 9px 20px 11px;
   text-align: center;
-  transition:
-    opacity 180ms ease,
-    transform 180ms ease;
 }
 
-.subtitle-card.interim {
-  opacity: 0.86;
-  border-color: var(--hull-line);
+.subtitle-card[data-no-room] {
+  visibility: hidden;
+}
+
+.subtitle-card:is(.speaker-remote, .speaker-local) {
+  text-align: left;
 }
 
 .subtitle-card.speaker-remote {
-  text-align: left;
-  border-left: 3px solid var(--holo);
+  border-left: 4px solid var(--accent);
 }
 
 .subtitle-card.speaker-local {
-  text-align: left;
-  border-left: 3px solid var(--aurora);
+  border-left: 4px solid var(--hers);
 }
 
 .subtitle-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 3px;
+  color: var(--text-2);
+  font-size: var(--t-meta);
+  line-height: 1.4;
 }
 
-.subtitle-speaker-badge {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-family: var(--font-display);
-  font-size: 0.71875rem;
-  font-weight: 600;
+.speaker-remote .subtitle-meta {
+  color: var(--accent);
 }
 
-.subtitle-speaker-badge.remote {
-  background: var(--holo-soft);
-  color: var(--holo);
-  border: 1px solid var(--edge-strong);
-}
-
-.subtitle-speaker-badge.local {
-  background: var(--aurora-soft);
-  color: var(--aurora);
-  border: 1px solid color-mix(in srgb, var(--hers-fill) 55%, transparent);
-}
-
-.subtitle-lang-tag {
-  font-family: var(--font-display);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  color: var(--nebula);
+.speaker-local .subtitle-meta {
+  color: var(--hers);
 }
 
 .subtitle-original {
-  margin: 0 0 3px;
-  font-size: 0.875rem;
-  line-height: 1.35;
-  font-weight: 500;
-  color: var(--nebula);
-  text-shadow: 0 1px 3px var(--bg);
+  color: var(--text-2);
+  font-size: var(--t-body);
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
 .subtitle-primary {
-  margin: 0;
-  font-size: 1.25rem;
-  line-height: 1.34;
-  font-weight: 800;
-  color: var(--starlight);
-  text-shadow:
-    0 1px 3px var(--bg),
-    0 0 10px color-mix(in srgb, var(--bg) 50%, transparent);
+  font-size: 1.375rem;
+  font-weight: var(--w-strong);
+  line-height: 1.35;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+/* Words that may still change. */
+.subtitle-card.interim .subtitle-primary {
+  color: var(--text-2);
 }
 
 .subtitles-character-pill {
-  max-width: 920px;
-  margin-bottom: 8px;
-  padding: 7px 14px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--void-glass);
-  border: 1px solid var(--edge);
-  box-shadow: var(--lift);
-  color: var(--starlight);
-  font-size: 0.8125rem;
-  line-height: 1.3;
-}
-
-.subtitles-character-pill[hidden] {
-  display: none;
-}
-
-.subtitles-character-pill[data-avatar-hidden="true"] {
-  border-radius: 10px;
-  padding: 9px 16px;
-  font-size: 0.875rem;
-  border-color: var(--edge-strong);
-}
-
-.subtitles-character-pill[data-state="drafted_only"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 65%, transparent);
-}
-
-.subtitles-character-pill[data-state="verified_complete"] {
-  border-color: color-mix(in srgb, var(--ok-dot) 65%, transparent);
-}
-
-.subtitles-character-pill[data-state="waiting_approval"] {
-  border-color: color-mix(in srgb, var(--hers-fill) 70%, transparent);
-}
-
-.subtitles-character-pill[data-state="error_alert"] {
-  border-color: color-mix(in srgb, var(--danger) 75%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--s-3);
+  padding: 9px 18px;
+  font-size: var(--t-body);
+  line-height: 1.4;
 }
 
 .subtitle-state-badge {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-family: var(--font-display);
-  font-size: 0.71875rem;
-  font-weight: 600;
-  background: var(--holo-soft);
-  color: var(--holo);
+  flex: none;
+  color: var(--accent);
+  font-weight: var(--w-strong);
+}
+
+[data-state="waiting_approval"] .subtitle-state-badge,
+[data-state="drafted_only"] .subtitle-state-badge {
+  color: var(--warn);
+}
+
+[data-state="verified_complete"] .subtitle-state-badge {
+  color: var(--ok);
+}
+
+[data-state="error_alert"] .subtitle-state-badge {
+  color: var(--danger);
 }
 
 .subtitle-state-text {
-  font-weight: 800;
-  color: var(--starlight);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .subtitle-state-detail {
-  font-weight: 500;
-  color: var(--nebula);
+  min-width: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .subtitles-stage {
+    transition: none;
+  }
 }
