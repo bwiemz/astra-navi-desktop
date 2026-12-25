@@ -376,6 +376,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ repairHints: RepairHintSink | null = null;
   /** @internal */ repairAsideTaken: string | null = null;
   /** @internal */ repairAsideAgain: string | null = null;
+  /** @internal */ callAlreadyRan: string | null = null;
   /** @internal */ turnsSinceTool = 99;
   /** @internal */ turnRefused = false;
   /** @internal */ toolsDone = 0;

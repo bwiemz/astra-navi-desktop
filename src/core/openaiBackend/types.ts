@@ -117,6 +117,20 @@ export type BeforeModelStepHook = (
   ctx: BeforeModelStepContext,
 ) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
 
+/**
+ * What the caller knows about its tools, for a session whose model can change partway through
+ * a reply (a Home Cluster peer that drops out) and which then holds back calls that already ran.
+ */
+export interface RepeatedCallRules {
+  /** True for a tool that changes nothing, going by what its own server declares about it. */
+  onlyLooks(toolName: string): boolean;
+  /**
+   * Runs a call that already ran once in this reply only if the user says yes to it now,
+   * whatever they allowed before. `reason` is what they are told.
+   */
+  askFirst(reason: string, run: () => Promise<unknown>): Promise<unknown>;
+}
+
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
   maxParallelFunctionCalls?: number;
@@ -159,6 +173,8 @@ export interface ChatSessionPromptOptions {
   onStepTextCommitted?: (text: string) => void;
   /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
   omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Without these, a call held back after the model changed stays blocked for the whole reply. */
+  repeatedCalls?: RepeatedCallRules;
   /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
   handsOff?: boolean;
   /** Callback invoked with the frozen WhisperInject `AudioTaintContext` when audio input runs. */

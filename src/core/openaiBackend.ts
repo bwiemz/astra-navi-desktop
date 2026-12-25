@@ -80,6 +80,7 @@ import type {
   OpenAiProbeResult,
   OpenAiToolNameMap,
   OpenAiToolSpec,
+  RepeatedCallRules,
   WireMessage,
 } from "./openaiBackend/types.ts";
 
@@ -115,6 +116,7 @@ export {
   type OpenAiServerPreset,
   type OpenAiToolNameMap,
   type OpenAiToolSpec,
+  type RepeatedCallRules,
 };
 
 /**

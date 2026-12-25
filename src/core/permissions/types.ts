@@ -105,6 +105,8 @@ export interface PolicyContext {
   counterfactualDomContext?: StructuredDomA11yContext;
   approvalBudget?: ApprovalBudgetCircuitBreaker;
   previewOnly?: boolean;
+  /** Set while a call that already ran in this reply is made again: what the user is told. */
+  alreadyRan?: string;
 }
 
 export interface CommandJudgment {
