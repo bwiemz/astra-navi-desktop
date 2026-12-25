@@ -28,6 +28,7 @@ import {
   RELATED_MEANING,
   sharedWordShare,
 } from "../memoryProvenance.ts";
+import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
 import { filterSupersededMemories } from "../recall.ts";
@@ -578,9 +579,16 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             rawFound.map((memory) => ({ memory })),
             host.memory.all(),
             queryForSupersede,
-          ).map((entry) => entry.memory);
+            host.userAddress?.(),
+          );
           return found.length > 0
-            ? found.map(formatMemory).join("\n")
+            ? found
+                .map(({ memory, age }) =>
+                  age?.outdated
+                    ? `${formatMemory(memory)} ${describeNoteAge(age)}`
+                    : formatMemory(memory),
+                )
+                .join("\n")
             : "Nothing saved matches that.";
         },
       ),
