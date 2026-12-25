@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
@@ -521,11 +521,21 @@ describe("F2.5 E2E Sync & F2.6 Open Export + Daemon Memory Subsystem", () => {
         /not found/i,
       );
 
+      // What she has in mind for this talk holds the old words until she is told to read again.
+      const readAgain = vi.fn();
+      const brain = vi
+        .spyOn(daemon, "getBrain")
+        .mockReturnValue({ markInstructionsDirty: readAgain } as never);
       const editRes = await client.call<{ text: string }>("memory.edit", {
         id: saved.memory.id,
         text: "Primary storage pool uses ZFS mirror on NVMe",
       });
       expect(editRes.text).toContain("NVMe");
+      expect(readAgain).toHaveBeenCalledTimes(1);
+      const passing = await mem.save({ kind: "fact", text: "The bin goes out on Tuesday." });
+      await client.call("memory.forget", { id: passing.memory.id });
+      expect(readAgain).toHaveBeenCalledTimes(2);
+      brain.mockRestore();
 
       const epRes = await client.call<{ episodes: { summary: string }[] }>("memory.episodes", {
         participant: "Dave",

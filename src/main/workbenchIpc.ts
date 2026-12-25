@@ -50,6 +50,7 @@ import { createSubWorkerCowIpc } from "./subWorkerCowIpc.ts";
 import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
 import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createHomeClusterIpc } from "./homeClusterIpc.ts";
+import { createEverydayIpc, type EverydayIpcDeps } from "./everydayIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
 import { createVHarnessIpc } from "./vharnessIpc.ts";
 import { createProjectLoraDgmIpc } from "./projectLoraDgmIpc.ts";
@@ -129,6 +130,8 @@ export interface WorkbenchDeps {
   repairClock?: RepairClock;
   /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
   codeFixCall?: MissionControlDeps["codeFixCall"];
+  /** Her daemon's RPCs for reminders, watches, activity and answers to a task's question. */
+  everydayCall?: EverydayIpcDeps["everydayCall"];
   /** True while her daemon runs inside the app: the card offers Restart now only then. */
   daemonEmbedded?(): boolean;
   /** Appearance and text size of the app's pages. */
@@ -145,6 +148,8 @@ export interface WorkbenchController {
   activeTab(): WorkbenchTab;
   /** Tells the open page her repair log changed, so its Repair log card reads it again. */
   repairsChanged(): void;
+  /** Tells the open page that a task or a question changed, so it reads them again. */
+  workChanged(): void;
 }
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -340,6 +345,15 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     isAuthorizedSender: fromWorkbenchWindow,
   });
 
+  const everydayIpc = createEverydayIpc({
+    everydayCall: deps.everydayCall,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+
+  function tell(channel: string): void {
+    if (wbWindow && !wbWindow.isDestroyed() && pageReady) wbWindow.webContents.send(channel);
+  }
+
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
   }
@@ -409,6 +423,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     omniShadowIpc.registerIpc();
     roomTwinIpc.registerIpc();
     roboticsSafetyIpc.registerIpc();
+    everydayIpc.registerIpc();
   }
 
   return {
@@ -417,10 +432,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     registerIpc,
     fromWorkbenchWindow,
     activeTab: () => currentTab,
-    repairsChanged: () => {
-      if (wbWindow && !wbWindow.isDestroyed() && pageReady) {
-        wbWindow.webContents.send("workbench:repairs-changed");
-      }
-    },
+    repairsChanged: () => tell("workbench:repairs-changed"),
+    workChanged: () => tell("workbench:work-changed"),
   };
 }

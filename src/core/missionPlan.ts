@@ -411,6 +411,7 @@ export class MissionBoard {
           await writeFileDurably(file, snapshot);
         }
         this.announceSavedCancels(cancelsCovered);
+        this.deps.onSaved?.();
       });
     return this.saveChain;
   }

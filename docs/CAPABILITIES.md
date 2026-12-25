@@ -18,7 +18,7 @@ claim is mapped to exact code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
   drop your own **VRM 1.0** (VRoid Studio), **MMD** (`.pmx`/`.pmd`), or **2D layered sprite**
   character, plus `.vrma`/`.vmd` motion clips, rim lighting, outline weight, and framing presets.
 - **How to use it:** Hover over Astra for **Emotes**, **Tune**, **Auto-Frame**, **Avatar-Only**,
-  and **Click-Through Lock**, or open **Settings → Companion** / **Workbench → Avatar Studio**.
+  and **Click-Through Lock**, or open **Settings → Companion** / **Workbench → Lab → Her stage**.
 
 ### Natural Interruptible Full-Duplex Voice
 - **What it does:** Talk hands-free with local wake word (`"Astra"`), local speech recognition
@@ -117,14 +117,15 @@ Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/cor
 - **Durable HTN Missions (`CLM-200`):** Run multi-step background missions backed by SQLite-WAL
   checkpoints, Ed25519-signed scope envelopes, anti-meltdown loop breakers, and `< 800 ms`
   **WebDreamer/WMA lookahead** that warns before irreversible external actions. You type the goal in
-  the Workbench under **Missions**, one step per sentence. Each step that changes a file or runs a
-  command shows what it will do and asks first. In a git project a change waits under
-  **Sub-Worker & CoW Diff** until you apply it.
-- **Optional Power-User Workbench (`src/renderer/workbench.html`):** Consolidates **Missions**,
-  **Memory Graph**, **Policy Composer**, **Turn X-Ray**, **Audio & AEC**, **Avatar Studio**,
-  **Extensions & Sync**, **Browser Tools (WebMCP)**, **Project Timeline**, **Personal Fleet DAG**,
-  **Tool Catalog & Search**, **Sub-Worker CoW Diff**, **Home Cluster**, and **Credentials &
-  Presence** into one clean secondary window whenever you want deep visibility.
+  the Workbench under **Tasks** with **New task**, one step per sentence. Each step that changes a
+  file or runs a command shows what it will do and asks first. In a git project a change waits under
+  **Lab**, **Helpers**, until you apply it.
+- **Workbench (`src/renderer/workbench.html`):** Four everyday pages: **Tasks** (what she works on,
+  with her questions and your answers), **Memory** (read, correct and forget what she knows),
+  **Automations** (coming reminders to put off or delete, what she keeps watch on, to pause or
+  delete) and **Activity** (what she did, with undo where a copy from before is kept). The expert
+  tools, such as the camera and light of her stage, browser tools, project history, helpers, several
+  PCs and keys, are folded away under **Lab**, each with one line on what it is for.
 - **Isolated Virtual Workspaces & Sub-Workers:** Confines background research, build-fix, and
   UI-verify sub-workers inside Linux `xvfb`/`kwin-xwayland` + `bwrap` sandboxes with CoW diff
   review (`CLM-178`). On Windows, `windows-constrained` offers explicit opt-in Win32 Job Object

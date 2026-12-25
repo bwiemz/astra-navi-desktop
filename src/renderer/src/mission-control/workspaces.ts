@@ -5,6 +5,7 @@ import type {
   WorkspaceState,
   WorkspaceStatus,
 } from "../../../core/isolatedWorkspace.ts";
+import { button, el } from "../workbench/dom.ts";
 
 export interface WorkspaceViewItem {
   id: string;
@@ -31,17 +32,12 @@ export interface WorkspacesPanelHandlers {
   onError?(message: string): void;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
+const STATE_WORDS: Partial<Record<WorkspaceState, string>> = {
+  user_watching: "You are watching",
+  user_takeover: "You have the mouse",
+};
 
+/** A second desktop of her own, where she can click without taking his mouse away. */
 export function renderWorkspacesPanel(
   container: HTMLElement,
   workspaces: readonly WorkspaceViewItem[],
@@ -49,28 +45,27 @@ export function renderWorkspacesPanel(
   framesByWorkspaceId: Readonly<Record<string, WorkspaceFrame>> = {},
 ): void {
   container.replaceChildren();
-  const card = el("section", "card");
+  const card = el("section", "pane-card");
   card.dataset.panel = "isolated-workspaces";
 
   const header = el("div", "card-header");
   const info = el("div");
-  info.appendChild(el("h2", "card-title", "Isolated Virtual Workspaces"));
+  info.appendChild(el("h2", "card-title", "Her own screen"));
   info.appendChild(
     el(
       "p",
       "muted",
-      `${workspaces.length} active virtual display(s) · watch live, take over input, or hand back cleanly`,
+      "A desktop of her own, so that she can click and type without taking your mouse. You can watch, take over and give it back.",
     ),
   );
   header.appendChild(info);
 
   if (handlers.onCreate) {
     const onCreate = handlers.onCreate;
-    const createBtn = el("button", "btn-primary", "New Virtual Workspace");
-    createBtn.type = "button";
+    const createBtn = button("Open a screen for her");
     createBtn.addEventListener("click", () => {
       createBtn.disabled = true;
-      void onCreate(`Agent Workspace ${workspaces.length + 1}`).finally(() => {
+      void onCreate(`Her screen ${workspaces.length + 1}`).finally(() => {
         createBtn.disabled = false;
       });
     });
@@ -79,7 +74,7 @@ export function renderWorkspacesPanel(
   card.appendChild(header);
 
   if (workspaces.length === 0) {
-    card.appendChild(el("p", "muted", "No isolated virtual workspaces running."));
+    card.appendChild(el("p", "muted", "No screen is open."));
     container.appendChild(card);
     return;
   }
@@ -94,11 +89,14 @@ export function renderWorkspacesPanel(
       el(
         "strong",
         "",
-        `${ws.name} (${ws.backend}${ws.display ? ` · ${ws.display}` : ""}${ws.waylandDisplay ? ` · ${ws.waylandDisplay}` : ""})`,
+        ws.name,
       ),
     );
-    top.appendChild(el("span", `badge ${ws.control}`, `${ws.state} · ${ws.control}`));
+    top.appendChild(el("span", `badge ${ws.control}`, STATE_WORDS[ws.state] ?? "She works here"));
     item.appendChild(top);
+    item.appendChild(
+      el("p", "muted", [ws.backend, ws.display, ws.waylandDisplay].filter(Boolean).join(" · ")),
+    );
 
     const runWsAction = (btn: HTMLButtonElement, fn: () => Promise<void>): void => {
       btn.disabled = true;
@@ -112,8 +110,7 @@ export function renderWorkspacesPanel(
     };
 
     const actions = el("div", "btn-row");
-    const watchBtn = el("button", "", "Watch");
-    watchBtn.type = "button";
+    const watchBtn = button("Watch");
     watchBtn.disabled = ws.state === "user_takeover";
     watchBtn.addEventListener("click", () => {
       runWsAction(watchBtn, () => handlers.onWatch(ws.id));
@@ -121,23 +118,20 @@ export function renderWorkspacesPanel(
     actions.appendChild(watchBtn);
 
     if (ws.control !== "user_control") {
-      const takeoverBtn = el("button", "btn-primary", "Take Over");
-      takeoverBtn.type = "button";
+      const takeoverBtn = button("Take over");
       takeoverBtn.addEventListener("click", () => {
         runWsAction(takeoverBtn, () => handlers.onTakeover(ws.id));
       });
       actions.appendChild(takeoverBtn);
     } else {
-      const handbackBtn = el("button", "btn-ok", "Hand Back to Agent");
-      handbackBtn.type = "button";
+      const handbackBtn = button("Give it back to her", "btn btn-main");
       handbackBtn.addEventListener("click", () => {
         runWsAction(handbackBtn, () => handlers.onHandback(ws.id));
       });
       actions.appendChild(handbackBtn);
     }
 
-    const stopBtn = el("button", "btn-danger", "Stop");
-    stopBtn.type = "button";
+    const stopBtn = button("Close it", "btn btn-danger");
     stopBtn.addEventListener("click", () => {
       runWsAction(stopBtn, () => handlers.onStop(ws.id));
     });
@@ -151,7 +145,7 @@ export function renderWorkspacesPanel(
     if (shouldShowPreview) {
       const previewWrap = el("div", "workspace-preview");
       const img = document.createElement("img");
-      img.alt = `Live virtual display for ${ws.name}`;
+      img.alt = `Picture of ${ws.name}`;
       img.width = Math.min(640, ws.width);
       const initialFrame = framesByWorkspaceId[ws.id];
       if (initialFrame) {

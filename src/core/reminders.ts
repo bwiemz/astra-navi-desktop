@@ -431,10 +431,11 @@ export class ReminderStore {
   /**
    * Moves a reminder to a new time, new words, or both. It keeps its id, `createdAt` and
    * whether it repeats; blank words keep the old words. Not saved means not moved.
+   * With `onlyNext` a daily one is put off this once and comes back at its usual time.
    */
   async reschedule(
     id: string,
-    change: { due?: Date; text?: string },
+    change: { due?: Date; text?: string; onlyNext?: boolean },
   ): Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }> {
     await this.ensureLoaded();
     // A one-off that has fired is gone from the list, so it is not found, never re-added.
@@ -449,7 +450,7 @@ export class ReminderStore {
     };
     reminder.dueAt = after.dueAt;
     reminder.text = after.text;
-    if (reminder.daily && change.due) {
+    if (reminder.daily && change.due && change.onlyNext !== true) {
       this.dailyTimes.set(id, `${two(change.due.getHours())}:${two(change.due.getMinutes())}`);
     }
     try {
@@ -499,7 +500,8 @@ export class ReminderStore {
         const anchor = new Date(Math.max(dueAt, now - 86_400_000));
         let year = anchor.getFullYear();
         let month = anchor.getMonth();
-        let day = anchor.getDate() + (dueAt >= now - 86_400_000 ? 1 : 0);
+        // From the day it was due on: one put off past midnight still comes that evening.
+        let day = anchor.getDate();
         let next = new Date(year, month, day, targetH, targetM, 0, 0);
         while (next.getTime() <= now) {
           day += 1;

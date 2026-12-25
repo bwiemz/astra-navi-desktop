@@ -196,6 +196,8 @@ export function handleAttachedAuxEvent(
     getLiveSubtitlesController: () => LiveSubtitlesController | null;
     voice: VoiceController;
     repairChanged: (change: unknown) => void;
+    /** A task or a question about one changed: the Workbench reads them again. */
+    workChanged: () => void;
     refreshAttachedSnapshots: () => Promise<void>;
   },
 ): void {
@@ -255,6 +257,8 @@ export function handleAttachedAuxEvent(
     deps.voice.setMuted(next);
   } else if (ev.event === "chat:forgotten") {
     deps.sendToWindow("chat:forgotten");
+  } else if (ev.event === "work:changed") {
+    deps.workChanged();
   } else if (ev.event === "repair:changed") {
     deps.repairChanged(ev.params);
   } else if (

@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Workbench:** Four everyday pages in plain words: Tasks (each one says how it stands, a stopped one why and what to do, and her question sits in the step it is about, with the same rules as everywhere else), Memory (read, correct and forget in place), Automations and Activity (what she did, newest first, with undo where a copy from before is kept). The 19 expert tools are folded away under Lab, each with one line on what it is for. A live update no longer takes the page away from under you.
+- **Automations:** Coming reminders in a list, to put off by 10 minutes, an hour or a day, or to delete. What she keeps watch on reads as a sentence and can be paused; a paused one still ends with its week.
+- **Subtitles and coach:** In the look of the rest of the app, on a ground that is readable over anything, and they follow the text size. The coach's card says how to stop.
+- **Memory:** Correcting or forgetting a note also reaches the talk that is going on, and works while the app is attached to her background service.
 - **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, written words that wait on the phone when the PC cannot take them, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked. The widget, and the notification about another way for a mission step, lead to the question instead of answering it.
 - **Watch app:** What waits has a page of its own with the whole command before the answers; a command the watch does not know in full, or that is too long for it, is answered on the phone. All texts in English, Japanese and Chinese.
 

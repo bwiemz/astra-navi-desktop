@@ -49,7 +49,7 @@ describe("drawings in the workbench", () => {
       edges: [],
       findings: [],
     };
-    renderPolicyReplayPanel(root, graph, [], [], [], {});
+    renderPolicyReplayPanel(root, graph, [], [], {});
     const text = root.querySelector("svg text");
     expect(text?.textContent).toBe("Ask before deleting");
     expect(text?.closest("svg")?.getAttribute("width")).toMatch(/^[\d.]+rem$/);

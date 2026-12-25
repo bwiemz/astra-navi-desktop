@@ -22,8 +22,9 @@ import {
   type WorkspaceStatus,
 } from "../core/isolatedWorkspace.ts";
 import { WorkflowSpecSchema } from "../core/workflowRecorder.ts";
-import { explainWhyRemembered, inferMemorySource } from "../core/learned.ts";
-import type { MemoryKind, MemoryStore } from "../core/memory.ts";
+import { memoryInspectorItem } from "../core/learned.ts";
+import { MEMORY_KINDS, type MemoryKind, type MemoryStore } from "../core/memory.ts";
+import type { EverydayMethod } from "../shared/everyday.ts";
 import type { ApprovalCard, ApprovalDesk } from "../core/missionApproval.ts";
 import { getDefaultMissionInbox, type MissionInboxStore } from "../core/missionInbox.ts";
 import {
@@ -32,6 +33,8 @@ import {
   type DurableMission,
   type MissionBoard,
 } from "../core/missionPlan.ts";
+import { taskStop } from "../core/missionWords.ts";
+import { cardFacts } from "../core/questionFacts.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
 import type { PolicyContext } from "../core/permissions.ts";
@@ -604,6 +607,38 @@ function thrownSentence(error: unknown): string {
   return said === "" ? CODE_FIX_NOT_SENT : said;
 }
 
+const memoryList = z.object({
+  ok: z.boolean(),
+  memories: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.enum(MEMORY_KINDS),
+      text: z.string(),
+      points: z.array(z.string()),
+      tags: z.array(z.string()),
+      createdAt: z.string(),
+      updatedAt: z.string(),
+      hits: z.number(),
+      pinned: z.boolean(),
+      whyRemembered: z.string().optional(),
+      namespace: z.string().optional(),
+    }),
+  ),
+});
+const memoryAnswer = z.object({
+  ok: z.boolean().optional(),
+  message: z.string().optional(),
+  removed: z.boolean().optional(),
+});
+const NOTE_ADDED = "She will remember that.";
+const NOTE_MERGED = "She knew this already, and has put the two together.";
+const NOTE_CORRECTED = "Corrected.";
+const NOTE_PINNED = "She always keeps this in mind now.";
+const NOTE_UNPINNED = "She only thinks of this when it fits.";
+const NOTE_FORGOTTEN = "Forgotten.";
+const NOTE_GONE = "This is not there any more.";
+const MEMORY_AWAY = "Her memory can't be reached right now. Try again in a moment.";
+
 export interface MissionControlSnapshotDeps {
   config: ConfigStore;
   board(): MissionBoard | null;
@@ -641,6 +676,8 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   /** Quits the app cleanly, through its shutdown, and starts it again (Restart now, R56). */
   relaunchApp?(): void;
   runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
+  /** Her daemon's RPCs, for her memory while she runs outside this app. */
+  everydayCall?(method: EverydayMethod, params: Record<string, unknown>): Promise<unknown>;
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
 }
@@ -727,6 +764,7 @@ export function buildMissionControlSnapshot(
     missions?: readonly DurableMission[];
     pendingCards?: readonly ApprovalCard[];
     missionInbox?: MissionInboxSnapshot | null;
+    memories?: MemoryInspectorItem[];
   },
 ): MissionControlM4Snapshot {
   const pendingCards = remoteOverride?.pendingCards ?? deps.approvalDesk()?.allCards() ?? [];
@@ -781,7 +819,19 @@ export function buildMissionControlSnapshot(
       edges: buildMissionDagEdges(mission.steps),
       thread: [...(mission.thread ?? [])].slice(-25),
       pendingApprovalId,
-      pendingApprovalFacts: pendingCard?.facts ?? null,
+      // A background service of an older version sends no facts: then she cannot tell.
+      pendingApprovalFacts: pendingCard
+        ? (pendingCard.facts ??
+          cardFacts({
+            title: pendingCard.title,
+            command: pendingCard.command,
+            sensitive: pendingCard.sensitive === true,
+            ...(pendingCard.where === "this PC" ? {} : { elsewhere: pendingCard.where }),
+          }))
+        : null,
+      pendingApprovalSensitive: pendingCard?.sensitive === true,
+      pendingApprovalStep: pendingCard?.step ?? null,
+      stop: taskStop(mission),
       canApprove: pendingApprovalId !== null && mission.state === "awaiting_approval",
       canPauseOrCancel,
       canResume,
@@ -789,20 +839,8 @@ export function buildMissionControlSnapshot(
     };
   });
 
-  const memories: MemoryInspectorItem[] = (deps.memoryStore()?.all() ?? []).map((mem) => ({
-    id: mem.id,
-    kind: mem.kind,
-    text: mem.text,
-    points: [...mem.points],
-    tags: [...mem.tags],
-    createdAt: mem.createdAt,
-    updatedAt: mem.updatedAt,
-    hits: mem.hits,
-    pinned: Boolean(mem.pinned),
-    source: inferMemorySource(mem),
-    whyRemembered: explainWhyRemembered(mem),
-    ...(mem.namespace ? { namespace: mem.namespace } : {}),
-  }));
+  const memories: MemoryInspectorItem[] =
+    remoteOverride?.memories ?? (deps.memoryStore()?.all() ?? []).map(memoryInspectorItem);
 
   const episodic = deps.episodic();
   const episodes: EpisodeInspectorItem[] = (episodic?.listRecent(60) ?? []).map((ep) => ({
@@ -942,6 +980,34 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
     return deps.isAuthorizedSender ? deps.isAuthorizedSender(event) : false;
   }
 
+  /** Her notes, from the background service this app is attached to. */
+  async function remoteMemories(): Promise<MemoryInspectorItem[] | null> {
+    const list = memoryList.safeParse(
+      await deps.everydayCall?.("memory.list", {}).catch(() => null),
+    );
+    return list.success && list.data.ok ? list.data.memories : null;
+  }
+
+  async function askHerMemory(
+    method: "memory.add" | "memory.edit" | "memory.forget",
+    params: Record<string, unknown>,
+    done: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    if (!deps.everydayCall) return { ok: false, message: MEMORY_AWAY };
+    let answer: unknown;
+    try {
+      answer = await deps.everydayCall(method, params);
+    } catch (error) {
+      const gone = error instanceof Error && /not found/i.test(error.message);
+      return { ok: false, message: gone ? NOTE_GONE : MEMORY_AWAY };
+    }
+    // Correcting answers with the note, forgetting with what became of it, adding in words.
+    const read = memoryAnswer.safeParse(answer);
+    if (!read.success) return { ok: false, message: MEMORY_AWAY };
+    if (read.data.removed === false) return { ok: false, message: NOTE_GONE };
+    return { ok: read.data.ok ?? true, message: read.data.message ?? done };
+  }
+
   function defaultPolicyContext(): PolicyContext {
     return (
       deps.brain()?.standingPolicy() ?? {
@@ -1046,13 +1112,15 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           const remoteSnapshot = Promise.all([
             remote.listMissions().catch(() => null),
             localInbox ? Promise.resolve(null) : remote.getMissionInbox().catch(() => null),
-          ]).then(([remoteMissions, remoteInbox]) =>
+            deps.memoryStore() ? Promise.resolve(null) : remoteMemories(),
+          ]).then(([remoteMissions, remoteInbox, memories]) =>
             buildMissionControlSnapshot(
               deps,
               new Date(),
               cachedWorkflowViews,
-              remoteMissions || remoteInbox?.inbox
+              remoteMissions || remoteInbox?.inbox || memories
                 ? {
+                    ...(memories ? { memories } : {}),
                     ...(remoteMissions
                       ? {
                           missions: remoteMissions.missions,
@@ -1457,21 +1525,25 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       ): Promise<{ ok: boolean; message: string }> => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const memStore = deps.memoryStore();
-        if (!memStore) return { ok: false, message: "Memory store unavailable." };
         const cleanText = typeof input?.text === "string" ? input.text.trim() : "";
-        if (!cleanText) return { ok: false, message: "Memory text cannot be empty." };
+        if (!cleanText) return { ok: false, message: "Write what she should remember first." };
+        if (!memStore) {
+          return input.id
+            ? askHerMemory("memory.edit", { id: input.id, text: cleanText }, NOTE_CORRECTED)
+            : askHerMemory("memory.add", { kind: input.kind, text: cleanText }, NOTE_ADDED);
+        }
 
         if (input.id) {
           const updated = await memStore.update(input.id, cleanText);
-          if (!updated) return { ok: false, message: "Memory entry not found." };
+          if (!updated) return { ok: false, message: NOTE_GONE };
           void deps.recall()?.warm().catch(() => undefined);
           deps.brain()?.markInstructionsDirty();
-          return { ok: true, message: "Updated memory entry." };
+          return { ok: true, message: NOTE_CORRECTED };
         }
         const saved = await memStore.save({ kind: input.kind, text: cleanText });
         void deps.recall()?.warm().catch(() => undefined);
         deps.brain()?.markInstructionsDirty();
-        return { ok: true, message: saved.merged ? "Merged into existing memory." : "Saved new memory." };
+        return { ok: true, message: saved.merged ? NOTE_MERGED : NOTE_ADDED };
       },
     );
 
@@ -1480,11 +1552,17 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (event, id: string, pinned: boolean): Promise<{ ok: boolean; message: string }> => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const memStore = deps.memoryStore();
-        if (!memStore) return { ok: false, message: "Memory store unavailable." };
+        if (!memStore) {
+          return askHerMemory(
+            "memory.edit",
+            { id, pinned: Boolean(pinned) },
+            pinned ? NOTE_PINNED : NOTE_UNPINNED,
+          );
+        }
         const updated = await memStore.pin(id, Boolean(pinned));
-        if (!updated) return { ok: false, message: "Memory entry not found." };
+        if (!updated) return { ok: false, message: NOTE_GONE };
         deps.brain()?.markInstructionsDirty();
-        return { ok: true, message: updated.pinned ? "Pinned memory." : "Unpinned memory." };
+        return { ok: true, message: updated.pinned ? NOTE_PINNED : NOTE_UNPINNED };
       },
     );
 
@@ -1493,13 +1571,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (event, id: string): Promise<{ ok: boolean; message: string }> => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const memStore = deps.memoryStore();
-        if (!memStore) return { ok: false, message: "Memory store unavailable." };
+        if (!memStore) return askHerMemory("memory.forget", { id }, NOTE_FORGOTTEN);
         const removed = await memStore.forget(id);
         if (removed) {
           deps.recall()?.drop([id]);
           deps.brain()?.markInstructionsDirty();
         }
-        return { ok: removed, message: removed ? "Deleted memory entry." : "Memory entry not found." };
+        return { ok: removed, message: removed ? NOTE_FORGOTTEN : NOTE_GONE };
       },
     );
 
@@ -1508,9 +1586,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       (event, id: number): { ok: boolean; message: string } => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const episodic = deps.episodic();
-        if (!episodic) return { ok: false, message: "Episodic graph unavailable." };
+        if (!episodic) return { ok: false, message: "This can't be reached from here right now." };
         const ok = episodic.deleteEpisode(id);
-        return { ok, message: ok ? "Deleted episode." : "Episode not found." };
+        return { ok, message: ok ? "Forgotten." : NOTE_GONE };
       },
     );
 

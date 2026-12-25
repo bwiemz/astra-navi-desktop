@@ -286,11 +286,10 @@ describe("MissionInboxStore", () => {
     );
 
     const text = container.textContent ?? "";
-    expect(text).toContain("Mission Inbox");
     expect(text).toContain("Migrate shaders");
-    expect(text).toContain("What Astra verified");
+    expect(text).toContain("What she checked");
     expect(text).toContain("HLSL validated");
-    expect(text).toContain("Next decision needed");
+    expect(text).toContain("Needs your answer");
     expect(text).toContain("Save compiled PSO cache?");
 
     const buttons = Array.from(container.querySelectorAll("button")) as unknown as HTMLButtonElement[];

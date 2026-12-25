@@ -4,17 +4,21 @@ import type {
   EpisodeThresholdView,
   MemoryInspectorItem,
 } from "../../../shared/missionControl.ts";
+import {
+  button,
+  confirmInPlace,
+  drawUnlessTyping,
+  el,
+  emptyState,
+  fold,
+  keepPlace,
+  onPress,
+  pagedList,
+  setChildren,
+  whenWords,
+} from "../workbench/dom.ts";
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
+/** The Memory page: what she knows about him, to read, correct and forget where it stands. */
 
 export interface MemoryPanelHandlers {
   onUpsertMemory(input: { id?: string; kind: MemoryKind; text: string }): Promise<void>;
@@ -23,8 +27,293 @@ export interface MemoryPanelHandlers {
   onDeleteEpisode(id: number): Promise<void>;
 }
 
-let searchText = "";
-let kindFilter = "all";
+const KIND_WORDS: Record<MemoryKind, string> = {
+  profile: "About you",
+  preference: "How you like things",
+  project: "What you work on",
+  fact: "Your PC and your world",
+  episode: "Done together",
+  topic: "What you two talk about",
+  skill: "What she learned to do",
+};
+/** The kinds he can write himself; the rest she works out. */
+const OWN_KINDS = ["profile", "preference", "project", "fact", "episode"] as const;
+
+/** Exactly what is gone and what is not: nothing else may be promised here. */
+export const FORGET_NOTE_WORDS =
+  "She forgets this for good: the note, its older versions, what it was linked to, and its copies in her backups. It can't be brought back. What you said in the chat stays there until you clear the chat.";
+const FORGET_EVENT_WORDS = "She forgets this moment for good. It can't be brought back.";
+
+interface MemoryData {
+  readonly memories: readonly MemoryInspectorItem[];
+  readonly episodes: readonly EpisodeInspectorItem[];
+  readonly thresholds: readonly EpisodeThresholdView[];
+  readonly handlers: MemoryPanelHandlers;
+}
+
+interface MemoryPage {
+  update(data: MemoryData): void;
+}
+
+const pages = new WeakMap<HTMLElement, MemoryPage>();
+
+function kindSelect(kinds: readonly MemoryKind[], label: string): HTMLSelectElement {
+  const select = el("select", "select");
+  select.setAttribute("aria-label", label);
+  for (const kind of kinds) {
+    const option = el("option", "", KIND_WORDS[kind]);
+    option.value = kind;
+    select.appendChild(option);
+  }
+  return select;
+}
+
+/** A field with its words and "Save": empty is refused in words, not by a dead button. */
+function noteField(value: string, label: string): HTMLTextAreaElement {
+  const field = el("textarea", "input");
+  field.rows = 3;
+  field.maxLength = 2_000;
+  field.setAttribute("aria-label", label);
+  field.value = value;
+  field.addEventListener("input", () => field.setCustomValidity(""));
+  return field;
+}
+function filled(field: HTMLTextAreaElement): string | null {
+  const text = field.value.trim();
+  if (text) return text;
+  field.setCustomValidity("Write what she should remember first.");
+  field.reportValidity();
+  return null;
+}
+
+function createMemoryPage(container: HTMLElement): MemoryPage {
+  let data: MemoryData | null = null;
+  let query = "";
+  let filter = "all";
+  let drawn = "";
+
+  const page = el("div", "page-in");
+  const bar = el("div", "toolbar");
+  const search = el("input", "input grow");
+  search.type = "search";
+  search.placeholder = "Search what she knows";
+  search.setAttribute("aria-label", "Search what she knows");
+  const filterSelect = el("select", "select");
+  filterSelect.setAttribute("aria-label", "Show only");
+  for (const [value, words] of [
+    ["all", "Everything"],
+    ["pinned", "Always in mind"],
+    ...Object.entries(KIND_WORDS),
+  ] as const) {
+    const option = el("option", "", words);
+    option.value = value;
+    filterSelect.appendChild(option);
+  }
+  const addButton = button("Add a note", "btn", "plus");
+  addButton.setAttribute("aria-expanded", "false");
+  bar.append(search, filterSelect, addButton);
+
+  const addBox = el("form", "add-note");
+  addBox.hidden = true;
+  const newText = noteField("", "What she should remember");
+  newText.placeholder = "For example: I take my coffee without sugar.";
+  const newKind = kindSelect(OWN_KINDS, "What it is about");
+  newKind.value = "fact";
+  const saveNew = button("Remember this", "btn btn-main");
+  const cancelNew = button("Cancel");
+  const addActions = el("div", "actions");
+  addActions.append(cancelNew, saveNew);
+  addBox.append(newText, newKind, addActions);
+  addBox.addEventListener("submit", (event) => event.preventDefault());
+
+  const count = el("p", "sub list-count");
+  count.setAttribute("role", "status");
+  const notes = el("div");
+  const eventsHost = el("section", "group");
+  const expert = fold("Technical details");
+  const expertBody = el("div", "tech-body");
+  expert.appendChild(expertBody);
+  page.append(bar, addBox, count, notes, eventsHost, expert);
+  container.replaceChildren(page);
+
+  const openAdd = (open: boolean): void => {
+    addBox.hidden = !open;
+    addButton.setAttribute("aria-expanded", String(open));
+    (open ? newText : addButton).focus();
+  };
+  addButton.addEventListener("click", () => openAdd(addBox.hidden !== false));
+  cancelNew.addEventListener("click", () => openAdd(false));
+  onPress(saveNew, async () => {
+    const text = filled(newText);
+    if (text === null || !data) return;
+    await data.handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text });
+    newText.value = "";
+    openAdd(false);
+  });
+
+  const noteRow = (note: MemoryInspectorItem): HTMLElement => {
+    const row = el("article", "row note");
+    row.dataset.id = note.id;
+    const words = el("div", "row-words");
+    words.append(
+      el("p", "note-text", note.text),
+      el("p", "sub", [KIND_WORDS[note.kind] ?? note.kind, ...(note.pinned ? ["always in mind"] : [])].join(", ")),
+    );
+    const actions = el("div", "row-actions");
+    const edit = button("Correct", "btn btn-plain");
+    const pin = button(note.pinned ? "Stop keeping in mind" : "Always keep in mind", "btn btn-plain");
+    const forget = button("Forget", "btn btn-danger");
+    for (const [node, verb] of [[edit, "Correct"], [pin, pin.textContent], [forget, "Forget"]] as const) {
+      node.setAttribute("aria-label", `${verb}: ${note.text.slice(0, 80)}`);
+    }
+    onPress(pin, async () => data?.handlers.onPinMemory(note.id, !note.pinned));
+    forget.addEventListener("click", () =>
+      confirmInPlace(forget, row, { words: FORGET_NOTE_WORDS, yes: "Forget it" }, async () =>
+        data?.handlers.onDeleteMemory(note.id),
+      ),
+    );
+    edit.addEventListener("click", () => {
+      const field = noteField(note.text, "Correct this note");
+      const save = button("Save", "btn btn-main");
+      const cancel = button("Cancel");
+      const editActions = el("div", "actions");
+      editActions.append(cancel, save);
+      const box = el("div", "edit-note");
+      box.append(field, editActions);
+      const back = (): void => {
+        row.replaceChildren(words, actions);
+        edit.focus({ preventScroll: true });
+      };
+      cancel.addEventListener("click", back);
+      box.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") back();
+      });
+      onPress(save, async () => {
+        const text = filled(field);
+        if (text === null) return;
+        await data?.handlers.onUpsertMemory({ id: note.id, kind: note.kind, text });
+        // A correction that could not be saved leaves his words in the field.
+      });
+      row.replaceChildren(box);
+      field.focus();
+    });
+    actions.append(edit, pin, forget);
+    row.append(words, actions);
+    if (note.whyRemembered) {
+      const why = fold("How does she know this?", "fold why");
+      why.appendChild(el("p", "sub", note.whyRemembered));
+      words.appendChild(why);
+    }
+    return row;
+  };
+
+  const eventRow = (event: EpisodeInspectorItem): HTMLElement => {
+    const row = el("article", "row");
+    row.dataset.id = `event-${event.id}`;
+    const words = el("div", "row-words");
+    words.append(el("p", "note-text", event.summary), el("p", "sub", whenWords(event.at)));
+    const forget = button("Forget", "btn btn-danger");
+    forget.setAttribute("aria-label", `Forget: ${event.summary.slice(0, 80)}`);
+    forget.addEventListener("click", () =>
+      confirmInPlace(forget, row, { words: FORGET_EVENT_WORDS, yes: "Forget it" }, async () =>
+        data?.handlers.onDeleteEpisode(event.id),
+      ),
+    );
+    const actions = el("div", "row-actions");
+    actions.appendChild(forget);
+    row.append(words, actions);
+    return row;
+  };
+
+  const draw = (): void => {
+    if (!data) return;
+    const { memories, episodes, thresholds } = data;
+    const asked = query.trim().toLowerCase();
+    const found = memories
+      .filter((note) => {
+        if (filter === "pinned" ? !note.pinned : filter !== "all" && note.kind !== filter) return false;
+        return (
+          !asked ||
+          note.text.toLowerCase().includes(asked) ||
+          note.tags.some((tag) => tag.toLowerCase().includes(asked)) ||
+          (note.namespace?.toLowerCase().includes(asked) ?? false)
+        );
+      })
+      // What she always has in mind first, then what is newest.
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+    const narrowed = asked !== "" || filter !== "all";
+    count.textContent =
+      memories.length === 0
+        ? ""
+        : narrowed
+          ? `${found.length} of ${memories.length} notes`
+          : memories.length === 1
+            ? "1 note"
+            : `${memories.length} notes`;
+    count.hidden = memories.length === 0;
+    if (memories.length === 0) {
+      setChildren(notes, [
+        emptyState(
+          "star",
+          "She has no notes yet",
+          'She remembers what matters while you talk. You can also tell her: "Remember that I take my coffee without sugar", or add a note here.',
+        ),
+      ]);
+    } else if (found.length === 0) {
+      setChildren(notes, [emptyState("ask", "Nothing found", "Try another word, or show everything.")]);
+    } else {
+      setChildren(notes, [pagedList(notes, found, noteRow)]);
+    }
+
+    const events = episodes.filter(
+      (event) =>
+        !asked ||
+        event.summary.toLowerCase().includes(asked) ||
+        event.contextBucket.toLowerCase().includes(asked) ||
+        event.activeApp.toLowerCase().includes(asked),
+    );
+    eventsHost.hidden = events.length === 0;
+    if (events.length > 0) {
+      eventsHost.replaceChildren(
+        el("h2", "", "Moments she noticed"),
+        pagedList(eventsHost, events, eventRow, "rows", 10),
+      );
+    }
+
+    expert.hidden = thresholds.length === 0;
+    expertBody.replaceChildren(
+      el("p", "sub", "How sure she must be before she acts or speaks up, for each situation."),
+      ...thresholds.map((entry) =>
+        el(
+          "p",
+          "mono",
+          `${entry.contextBucket}: act ${entry.tauAct.toFixed(2)}, speak ${entry.tauSpeak.toFixed(2)} (${entry.sampleCount} samples, reward ${entry.emaReward.toFixed(2)})`,
+        ),
+      ),
+    );
+  };
+
+  search.addEventListener("input", () => {
+    query = search.value;
+    delete notes.dataset.shown;
+    draw();
+  });
+  filterSelect.addEventListener("change", () => {
+    filter = filterSelect.value;
+    delete notes.dataset.shown;
+    draw();
+  });
+
+  return {
+    update(next) {
+      data = next;
+      const signature = JSON.stringify([next.memories, next.episodes, next.thresholds]);
+      if (signature === drawn) return;
+      drawn = signature;
+      drawUnlessTyping(notes, () => keepPlace(page, draw));
+    },
+  };
+}
 
 export function renderMemoryPanel(
   container: HTMLElement,
@@ -33,246 +322,10 @@ export function renderMemoryPanel(
   thresholds: readonly EpisodeThresholdView[],
   handlers: MemoryPanelHandlers,
 ): void {
-  container.replaceChildren();
-
-  // Add / filter bar
-  const topCard = el("div", "card");
-  const toolbar = el("div", "toolbar");
-
-  const searchInput = document.createElement("input");
-  searchInput.type = "search";
-  searchInput.placeholder = "Search facts, tags, episodic summaries, or context buckets…";
-  searchInput.value = searchText;
-
-  const kindSelect = document.createElement("select");
-  kindSelect.setAttribute("aria-label", "Filter memories by kind");
-  for (const opt of [
-    "all",
-    "pinned-only",
-    "profile",
-    "preference",
-    "project",
-    "fact",
-    "topic",
-    "skill",
-    "episode",
-  ]) {
-    const o = document.createElement("option");
-    o.value = opt;
-    o.textContent = opt === "all" ? "All kinds" : opt === "pinned-only" ? "Pinned only" : opt;
-    if (opt === kindFilter) o.selected = true;
-    kindSelect.appendChild(o);
+  let page = pages.get(container);
+  if (!page) {
+    page = createMemoryPage(container);
+    pages.set(container, page);
   }
-
-  const newKind = document.createElement("select");
-  newKind.setAttribute("aria-label", "New memory kind");
-  for (const k of ["fact", "preference", "profile", "project", "episode"] as const) {
-    const o = document.createElement("option");
-    o.value = k;
-    o.textContent = k;
-    newKind.appendChild(o);
-  }
-
-  const newText = document.createElement("input");
-  newText.type = "text";
-  newText.placeholder = "Add new fact or preference directly…";
-
-  const addBtn = el("button", "btn-primary", "Add Memory");
-  addBtn.type = "button";
-  addBtn.addEventListener("click", () => {
-    const text = newText.value.trim();
-    if (!text) {
-      newText.setCustomValidity("Enter memory text before adding.");
-      newText.reportValidity();
-      return;
-    }
-    newText.setCustomValidity("");
-    addBtn.disabled = true;
-    void Promise.resolve(handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text }))
-      .finally(() => {
-        addBtn.disabled = false;
-      });
-  });
-  newText.addEventListener("input", () => newText.setCustomValidity(""));
-
-  toolbar.append(searchInput, kindSelect, newKind, newText, addBtn);
-  topCard.appendChild(toolbar);
-  container.appendChild(topCard);
-
-  const listsGrid = el("div", "grid-2");
-
-  const memCard = el("div", "card");
-  memCard.appendChild(el("h2", "card-title", `Semantic Memories (${memories.length})`));
-  const memList = el("div");
-  memCard.appendChild(memList);
-
-  const epCard = el("div", "card");
-  epCard.appendChild(
-    el(
-      "h2",
-      "card-title",
-      `Episodic Events (${episodes.length}) & Context Buckets (${thresholds.length})`,
-    ),
-  );
-  const epList = el("div");
-  epCard.appendChild(epList);
-
-  listsGrid.append(memCard, epCard);
-  container.appendChild(listsGrid);
-
-  const renderFiltered = (): void => {
-    const q = searchText.trim().toLowerCase();
-    memList.replaceChildren();
-    const filteredMem = memories.filter((m) => {
-      if (kindFilter === "pinned-only" && !m.pinned) return false;
-      if (kindFilter !== "all" && kindFilter !== "pinned-only" && m.kind !== kindFilter) return false;
-      if (!q) return true;
-      return (
-        m.text.toLowerCase().includes(q) ||
-        m.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (m.namespace?.toLowerCase().includes(q) ?? false)
-      );
-    });
-
-    if (filteredMem.length === 0) {
-      memList.appendChild(el("p", "muted", "No matching memories."));
-    } else {
-      for (const mem of filteredMem) {
-        const row = el("div", "list-row");
-        const top = el("div", "list-row-top");
-        const badges = el("div", "btn-row");
-        badges.appendChild(el("span", "badge", mem.kind));
-        if (mem.pinned) badges.appendChild(el("span", "badge pinned", "pinned"));
-        badges.appendChild(el("span", "muted", `hits: ${mem.hits}`));
-        top.appendChild(badges);
-
-        const actions = el("div", "btn-row");
-        const pinBtn = el("button", "", mem.pinned ? "Unpin" : "Pin");
-        pinBtn.type = "button";
-        pinBtn.addEventListener("click", () => {
-          pinBtn.disabled = true;
-          void Promise.resolve(handlers.onPinMemory(mem.id, !mem.pinned)).finally(() => {
-            pinBtn.disabled = false;
-          });
-        });
-
-        const editBtn = el("button", "", "Edit");
-        editBtn.type = "button";
-
-        const delBtn = el("button", "btn-danger", "Delete");
-        delBtn.type = "button";
-        delBtn.addEventListener("click", () => {
-          delBtn.disabled = true;
-          void Promise.resolve(handlers.onDeleteMemory(mem.id)).finally(() => {
-            delBtn.disabled = false;
-          });
-        });
-
-        actions.append(pinBtn, editBtn, delBtn);
-        top.appendChild(actions);
-        row.appendChild(top);
-
-        const textEl = el("div", "", mem.text);
-        row.appendChild(textEl);
-
-        if (mem.whyRemembered) {
-          const details = document.createElement("details");
-          const summary = document.createElement("summary");
-          summary.className = "muted";
-          summary.textContent = "Why do you remember this?";
-          const why = el("div", "muted", mem.whyRemembered);
-          details.append(summary, why);
-          row.appendChild(details);
-        }
-
-        editBtn.addEventListener("click", () => {
-          const input = document.createElement("textarea");
-          input.rows = 2;
-          input.setAttribute("aria-label", "Edit memory text");
-          input.style.width = "100%";
-          input.value = mem.text;
-          const saveBtn = el("button", "btn-ok", "Save");
-          saveBtn.type = "button";
-          saveBtn.addEventListener("click", () => {
-            const next = input.value.trim();
-            if (!next) {
-              input.setCustomValidity("Memory text cannot be empty.");
-              input.reportValidity();
-              return;
-            }
-            input.setCustomValidity("");
-            saveBtn.disabled = true;
-            void Promise.resolve(handlers.onUpsertMemory({ id: mem.id, kind: mem.kind, text: next })).finally(
-              () => {
-                saveBtn.disabled = false;
-              },
-            );
-          });
-          input.addEventListener("input", () => input.setCustomValidity(""));
-          row.replaceChildren(top, input, saveBtn);
-        });
-
-        memList.appendChild(row);
-      }
-    }
-
-    epList.replaceChildren();
-    if (thresholds.length > 0) {
-      const threshTitle = el("h3", "card-title", "Adaptive Context Thresholds (tauAct / tauSpeak)");
-      epList.appendChild(threshTitle);
-      for (const th of thresholds) {
-        if (q && !th.contextBucket.toLowerCase().includes(q)) continue;
-        const row = el("div", "list-row");
-        row.appendChild(
-          el(
-            "div",
-            "",
-            `${th.contextBucket} — tauAct=${th.tauAct.toFixed(2)}, tauSpeak=${th.tauSpeak.toFixed(2)} (samples=${th.sampleCount}, ema=${th.emaReward.toFixed(2)})`,
-          ),
-        );
-        epList.appendChild(row);
-      }
-    }
-
-    const filteredEp = episodes.filter(
-      (ep) =>
-        !q ||
-        ep.summary.toLowerCase().includes(q) ||
-        ep.contextBucket.toLowerCase().includes(q) ||
-        ep.activeApp.toLowerCase().includes(q),
-    );
-    if (filteredEp.length === 0) {
-      epList.appendChild(el("p", "muted", "No matching episodic records."));
-    } else {
-      for (const ep of filteredEp) {
-        const row = el("div", "list-row");
-        const top = el("div", "list-row-top");
-        top.appendChild(el("span", "badge", `${ep.kind} · ${ep.contextBucket}`));
-        const delBtn = el("button", "btn-danger", "Delete");
-        delBtn.type = "button";
-        delBtn.addEventListener("click", () => {
-          delBtn.disabled = true;
-          void Promise.resolve(handlers.onDeleteEpisode(ep.id)).finally(() => {
-            delBtn.disabled = false;
-          });
-        });
-        top.appendChild(delBtn);
-        row.appendChild(top);
-        row.appendChild(el("div", "", ep.summary));
-        row.appendChild(el("div", "muted", `${ep.at.slice(0, 19).replace("T", " ")} · app=${ep.activeApp}`));
-        epList.appendChild(row);
-      }
-    }
-  };
-
-  searchInput.addEventListener("input", () => {
-    searchText = searchInput.value;
-    renderFiltered();
-  });
-  kindSelect.addEventListener("change", () => {
-    kindFilter = kindSelect.value;
-    renderFiltered();
-  });
-
-  renderFiltered();
+  page.update({ memories, episodes, thresholds, handlers });
 }

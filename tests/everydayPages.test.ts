@@ -1,0 +1,442 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ActionLog, type ActionEntry } from "../src/core/actionLog.ts";
+import { ApprovalDesk } from "../src/core/missionApproval.ts";
+import type { MissionStep } from "../src/core/missionPlan/types.ts";
+import type { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { taskStop } from "../src/core/missionWords.ts";
+import { ReminderStore, type Reminder } from "../src/core/reminders.ts";
+import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
+import { makeOrder, orderSentence, StandingOrders } from "../src/core/standingOrders.ts";
+import {
+  buildEverydayRpcHandlers,
+  snoozedUntil,
+  type EverydayRpcDeps,
+} from "../src/daemon/handlers/everydayRpc.ts";
+
+const CTX = { emitEvent: () => undefined };
+
+function entry(change: Partial<ActionEntry>): ActionEntry {
+  return {
+    at: "2026-12-24T10:00:00.000Z",
+    tool: "read_file",
+    detail: "notes.txt",
+    outcome: "done",
+    asked: false,
+    by: "her",
+    ...change,
+  };
+}
+
+describe("the everyday pages' own RPCs", () => {
+  let dir: string;
+  let stores: ReminderStore[];
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "astra-everyday-"));
+    stores = [];
+  });
+  afterEach(async () => {
+    vi.useRealTimers();
+    for (const store of stores) {
+      store.stop();
+      await store.flush();
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function rpc(deps: Partial<EverydayRpcDeps>) {
+    const handlers = buildEverydayRpcHandlers({
+      getReminders: () => null,
+      getStandingOrders: () => null,
+      getActionLog: () => null,
+      getSnapshotUndo: () => null,
+      getApprovalDesk: () => null,
+      getMemory: () => null,
+      notesChanged: () => undefined,
+      verifyHardwareApprovalGate: () => Promise.resolve(true),
+      broadcast: () => undefined,
+      ...deps,
+    });
+    return (method: keyof typeof handlers, params: Record<string, unknown> = {}): Promise<unknown> =>
+      Promise.resolve(handlers[method](params, CTX));
+  }
+
+  function reminderStore(onDue: (reminder: Reminder) => void = () => undefined): ReminderStore {
+    const store = new ReminderStore(join(dir, "reminders.json"), onDue);
+    stores.push(store);
+    return store;
+  }
+
+  describe("reminders", () => {
+    it("lists what is coming, soonest first, and nothing else about them", async () => {
+      const store = reminderStore();
+      await store.add("water the plants", new Date(Date.now() + 2 * 3_600_000));
+      await store.add("call home", new Date(Date.now() + 3_600_000));
+      const list = (await rpc({ getReminders: () => store })("reminders.list")) as {
+        ok: boolean;
+        reminders: Record<string, unknown>[];
+      };
+      expect(list.ok).toBe(true);
+      expect(list.reminders.map((item) => item["text"])).toEqual(["call home", "water the plants"]);
+      expect(Object.keys(list.reminders[0] ?? {}).sort()).toEqual(["daily", "dueAt", "id", "text"]);
+    });
+
+    it("says it could not read them, which is not the same as none", async () => {
+      expect(await rpc({})("reminders.list")).toEqual({ ok: false, reminders: [] });
+      expect(await rpc({ getReminders: () => reminderStore() })("reminders.list")).toEqual({
+        ok: true,
+        reminders: [],
+      });
+    });
+
+    it("puts one off from when it was due, or from now when that is over", () => {
+      const now = new Date(2026, 11, 24, 12, 0, 0);
+      const due = new Date(2026, 11, 24, 15, 0, 0).toISOString();
+      expect(snoozedUntil(due, "10m", now)).toEqual(new Date(2026, 11, 24, 15, 10, 0));
+      expect(snoozedUntil(due, "1h", now)).toEqual(new Date(2026, 11, 24, 16, 0, 0));
+      expect(snoozedUntil(due, "1d", now)).toEqual(new Date(2026, 11, 25, 15, 0, 0));
+      const late = new Date(2026, 11, 24, 9, 0, 0).toISOString();
+      expect(snoozedUntil(late, "10m", now)).toEqual(new Date(2026, 11, 24, 12, 10, 0));
+    });
+
+    it("moves and deletes the one that was named, and says when it is gone", async () => {
+      const store = reminderStore();
+      const keep = await store.add("keep me", new Date(Date.now() + 3_600_000));
+      const { id, dueAt } = await store.add("call home", new Date(Date.now() + 7_200_000));
+      const call = rpc({ getReminders: () => store });
+      expect(await call("reminders.snooze", { id, by: "1h" })).toMatchObject({ ok: true });
+      const moved = store.list().find((item) => item.id === id);
+      expect(Date.parse(moved?.dueAt ?? "")).toBe(Date.parse(dueAt) + 3_600_000);
+
+      expect(await call("reminders.snooze", { id, by: "a week" })).toMatchObject({ ok: false });
+      expect(await call("reminders.cancel", { id })).toMatchObject({ ok: true });
+      expect(await call("reminders.cancel", { id })).toMatchObject({ ok: false });
+      expect(await call("reminders.snooze", { id, by: "1h" })).toMatchObject({ ok: false });
+      expect(store.list().map((item) => item.id)).toEqual([keep.id]);
+    });
+
+    it("puts a daily one off this once: past midnight, and still back that same evening", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      vi.setSystemTime(new Date(2026, 11, 24, 22, 0, 0));
+      const due: string[] = [];
+      const store = reminderStore((reminder) => due.push(reminder.dueAt));
+      await store.start();
+      const { id } = await store.add("lock the door", new Date(2026, 11, 24, 23, 30, 0), true);
+      expect(
+        await rpc({ getReminders: () => store })("reminders.snooze", { id, by: "1h" }),
+      ).toMatchObject({ ok: true });
+
+      await vi.advanceTimersByTimeAsync(2 * 3_600_000 + 31 * 60_000);
+      expect(due).toEqual([new Date(2026, 11, 25, 0, 30, 0).toISOString()]);
+      expect(store.list()[0]?.dueAt).toBe(new Date(2026, 11, 25, 23, 30, 0).toISOString());
+    });
+
+    it("a daily one that he moves for good keeps its new time", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      vi.setSystemTime(new Date(2026, 11, 24, 8, 0, 0));
+      const store = reminderStore();
+      await store.start();
+      const { id } = await store.add("vitamins", new Date(2026, 11, 24, 9, 0, 0), true);
+      await store.reschedule(id, { due: new Date(2026, 11, 24, 10, 0, 0) });
+      await vi.advanceTimersByTimeAsync(2 * 3_600_000 + 60_000);
+      expect(store.list()[0]?.dueAt).toBe(new Date(2026, 11, 25, 10, 0, 0).toISOString());
+    });
+  });
+
+  describe("what she keeps watch on", () => {
+    const order = (change: { everyMinutes?: number; repeat?: boolean } = {}) => {
+      const made = makeOrder(
+        { title: "disk nearly full", command: "df -h /", tellWhen: "above", value: "90", ...change },
+        [],
+        new Date(),
+      );
+      if ("problem" in made) throw new Error(made.problem);
+      return made.order;
+    };
+
+    it("reads as a sentence", () => {
+      expect(orderSentence(order({ everyMinutes: 30 }))).toBe(
+        "Every 30 minutes she runs `df -h /` on this PC and tells you once the number in the answer goes above 90.",
+      );
+      expect(orderSentence(order({ everyMinutes: 60, repeat: true }))).toContain("Every hour she");
+      expect(orderSentence(order({ everyMinutes: 60, repeat: true }))).toContain(
+        "tells you each time",
+      );
+      expect(orderSentence(order({ everyMinutes: 1440 }))).toContain("Once a day she");
+    });
+
+    it("pauses, goes on and is deleted by its id", async () => {
+      const orders = new StandingOrders(join(dir, "orders.json"), {
+        read: () => Promise.resolve({ ok: true, text: "10" }),
+        onNews: () => undefined,
+      });
+      const kept = order();
+      await orders.add(kept);
+      const call = rpc({ getStandingOrders: () => orders });
+      expect(await call("orders.setPaused", { id: kept.id, paused: true })).toMatchObject({
+        ok: true,
+      });
+      expect(await call("orders.list")).toMatchObject({
+        ok: true,
+        orders: [{ id: kept.id, paused: true, endsAt: kept.expiresAt }],
+      });
+      expect(await call("orders.setPaused", { id: kept.id, paused: "no" })).toMatchObject({
+        ok: false,
+      });
+      expect(await call("orders.setPaused", { id: kept.id, paused: false })).toMatchObject({
+        ok: true,
+      });
+      expect(orders.list()[0]?.paused).toBe(false);
+      expect(await call("orders.cancel", { id: kept.id })).toMatchObject({ ok: true });
+      expect(await call("orders.setPaused", { id: kept.id, paused: true })).toMatchObject({
+        ok: false,
+      });
+      expect(await call("orders.list")).toEqual({ ok: true, orders: [] });
+    });
+  });
+
+  describe("what she did", () => {
+    async function withOneChange() {
+      const home = join(dir, "home");
+      await mkdir(home, { recursive: true });
+      const log = new ActionLog(join(dir, "actions.jsonl"));
+      const undo = new SnapshotUndoManager({
+        snapshotRoot: join(dir, "snapshots"),
+        unsealedForTestsOnly: true,
+        enableNativeSnapshots: false,
+        home,
+        actionLog: log,
+      });
+      const file = join(home, "list.txt");
+      await writeFile(file, "before");
+      const taken = await undo.capturePreChange({
+        tool: "write_file",
+        paths: [file],
+        reason: "write list.txt",
+        workspace: home,
+      });
+      await writeFile(file, "after");
+      await undo.recordPostChange(taken.snapshotId);
+      log.add(entry({ tool: "write_file", detail: file, snapshotId: taken.snapshotId }));
+      return { log, undo, file, snapshotId: taken.snapshotId };
+    }
+
+    it("shows her record newest first, a page at a time, and says when there is more", async () => {
+      const log = new ActionLog(join(dir, "actions.jsonl"));
+      for (let n = 1; n <= 5; n += 1) log.add(entry({ detail: `file ${n}` }));
+      const call = rpc({ getActionLog: () => log });
+      const page = (await call("activity.list", { limit: 2 })) as {
+        entries: { detail: string; undo?: unknown }[];
+        more: boolean;
+      };
+      expect(page.entries.map((item) => item.detail)).toEqual(["file 5", "file 4"]);
+      expect(page.more).toBe(true);
+      expect(page.entries.every((item) => item.undo === undefined)).toBe(true);
+      expect(await call("activity.list", { limit: 50 })).toMatchObject({ more: false });
+      expect(await rpc({})("activity.list")).toEqual({ ok: false, entries: [], more: false });
+    });
+
+    it("offers undo only where a copy from before is kept, once, and does it", async () => {
+      const { log, undo, file, snapshotId } = await withOneChange();
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      expect(await call("activity.list")).toMatchObject({
+        entries: [{ tool: "write_file", undo: { id: snapshotId, state: "possible" } }],
+      });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: true,
+        message: "Undone. One file is as before.",
+      });
+      expect(await readFile(file, "utf8")).toBe("before");
+      const after = (await call("activity.list")) as { entries: { tool: string; undo?: unknown }[] };
+      expect(after.entries.find((item) => item.tool === "write_file")?.undo).toEqual({
+        id: snapshotId,
+        state: "undone",
+      });
+      expect(after.entries.find((item) => item.tool === "snapshot_undo")?.undo).toBeUndefined();
+    });
+
+    it("leaves a file alone that he changed since, and says so", async () => {
+      const { log, undo, file, snapshotId } = await withOneChange();
+      await writeFile(file, "his own words");
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message: "Nothing was undone: the files were changed again since then.",
+      });
+      expect(await readFile(file, "utf8")).toBe("his own words");
+    });
+
+    it("undoes nothing that is not on her record", async () => {
+      const { undo, file, snapshotId } = await withOneChange();
+      const empty = new ActionLog(join(dir, "other.jsonl"));
+      const call = rpc({ getActionLog: () => empty, getSnapshotUndo: () => undo });
+      expect(await call("activity.undo", { id: snapshotId })).toMatchObject({ ok: false });
+      expect(await call("activity.undo", { id: "../../etc" })).toMatchObject({ ok: false });
+      expect(await readFile(file, "utf8")).toBe("after");
+    });
+  });
+
+  describe("her notes, for a window that is not on her own computer", () => {
+    it("lists them and leaves out what his privacy rules hide", async () => {
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+      const seen = await memory.save({ kind: "fact", text: "The router stands in the hall." });
+      const hidden = await memory.save({ kind: "fact", text: "A private thing." });
+      const list = async (): Promise<string[]> => {
+        const answer = (await rpc({ getMemory: () => memory })("memory.list")) as {
+          ok: boolean;
+          memories: { id: string }[];
+        };
+        expect(answer.ok).toBe(true);
+        return answer.memories.map((note) => note.id);
+      };
+      expect((await list()).sort()).toEqual([seen.memory.id, hidden.memory.id].sort());
+      memory.setExclusionPolicy({
+        isMemoryExcluded: (note: { id?: string }) => note.id === hidden.memory.id,
+      } as unknown as ExclusionPolicy);
+      expect(await list()).toEqual([seen.memory.id]);
+      expect(await rpc({})("memory.list")).toEqual({ ok: false, memories: [] });
+    });
+
+    it("adds one, says when she knew it already, and refuses an empty one or an unknown kind", async () => {
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+      let told = 0;
+      const call = rpc({ getMemory: () => memory, notesChanged: () => (told += 1) });
+      expect(await call("memory.add", { kind: "fact", text: "The bin goes out on Tuesday." })).toMatchObject({ ok: true });
+      expect(memory.all().map((note) => note.text)).toEqual(["The bin goes out on Tuesday."]);
+      expect(told, "she must read her notes again").toBe(1);
+      expect(await call("memory.add", { kind: "fact", text: "The bin goes out on Tuesday." })).toMatchObject({ ok: true });
+      expect(memory.all()).toHaveLength(1);
+      expect(await call("memory.add", { kind: "fact", text: "  " })).toMatchObject({ ok: false });
+      expect(await call("memory.add", { kind: "skill", text: "x" })).toMatchObject({ ok: false });
+      expect(memory.all()).toHaveLength(1);
+    });
+  });
+
+  describe("his answer to a task's question", () => {
+    const step: MissionStep = {
+      title: "Copy the photos",
+      where: "here",
+      whereName: "this PC",
+      command: "cp -r photos /mnt/backup",
+      state: "asking",
+      retries: 0,
+      tried: 0,
+      output: "",
+      finishedAt: null,
+      approved: null,
+    } as unknown as MissionStep;
+
+    function put(sensitive: boolean) {
+      const desk = new ApprovalDesk({ showAtPc: () => new Promise(() => undefined) });
+      const answered = desk.ask(
+        {
+          mission: { id: "m-1", title: "Photos", steps: [step, step] },
+          step,
+          index: 0,
+          reason: "It writes files.",
+          sensitive,
+        } as unknown as Parameters<ApprovalDesk["ask"]>[0],
+        new AbortController().signal,
+      );
+      const id = desk.allCards()[0]?.id ?? "";
+      return { desk, answered, id };
+    }
+
+    it("goes to the question he was shown, yes or no, and only once", async () => {
+      for (const allowed of [true, false]) {
+        const { desk, answered, id } = put(false);
+        const told: string[] = [];
+        const call = rpc({ getApprovalDesk: () => desk, broadcast: (event) => told.push(event) });
+        expect(await call("question.answer", { id: "another", allowed })).toMatchObject({
+          ok: false,
+        });
+        expect(await call("question.answer", { id, allowed: "yes" })).toMatchObject({ ok: false });
+        expect(desk.allCards()).toHaveLength(1);
+        expect(await call("question.answer", { id, allowed })).toMatchObject({ ok: true });
+        expect(await answered).toEqual({ allowed, by: { from: "pc" } });
+        expect(told).toContain("approval:answered");
+        expect(await call("question.answer", { id, allowed })).toMatchObject({ ok: false });
+      }
+    });
+
+    it("needs his security key for a yes to a sensitive step, not for a no", async () => {
+      const refused = put(true);
+      const verifyHardwareApprovalGate = vi.fn(() => Promise.resolve(false));
+      const call = rpc({ getApprovalDesk: () => refused.desk, verifyHardwareApprovalGate });
+      expect(await call("question.answer", { id: refused.id, allowed: true })).toMatchObject({
+        ok: false,
+      });
+      expect(refused.desk.allCards()).toHaveLength(1);
+      expect(verifyHardwareApprovalGate).toHaveBeenCalledWith(refused.id);
+      expect(await call("question.answer", { id: refused.id, allowed: false })).toMatchObject({
+        ok: true,
+      });
+      expect(await refused.answered).toMatchObject({ allowed: false });
+    });
+  });
+});
+
+describe("why a task stands still", () => {
+  const stopped = (change: { note?: string; state?: string; output?: string } = {}) =>
+    taskStop({
+      state: "blocked",
+      note: change.note ?? null,
+      steps:
+        change.state === undefined
+          ? []
+          : ([{ state: "done", output: "" }, { state: change.state, output: change.output ?? "" }] as
+              unknown as MissionStep[]),
+    });
+
+  it("says nothing while it runs, waits for an answer or is over", () => {
+    for (const state of ["planned", "awaiting_approval", "running", "completed", "cancelled"]) {
+      expect(
+        taskStop({ state: state as "running", note: "x", steps: [] }),
+      ).toBeNull();
+    }
+  });
+
+  it("tells a pause from a failure", () => {
+    expect(stopped({ note: "Paused from Mission Control." })).toMatchObject({
+      kind: "paused",
+      name: "Paused",
+    });
+    expect(stopped({ state: "failed", output: "boom" })).toMatchObject({
+      kind: "trouble",
+      name: "Did not work",
+      button: "Try again",
+    });
+  });
+
+  it("names the cause it knows, in everyday words, and never the program's own", () => {
+    expect(
+      stopped({ state: "failed", output: "cp: write error: No space left on device" })?.sentence,
+    ).toBe("There is no room left on the disk.");
+    expect(
+      stopped({ state: "failed", output: "bash: ffmpeg: command not found" })?.sentence,
+    ).toContain("not there");
+    expect(stopped({ state: "failed", output: "rm: Permission denied" })?.sentence).toContain(
+      "did not let her",
+    );
+    const other = stopped({ state: "failed", output: "segfault at 0x0 secret-token-123" });
+    expect(JSON.stringify(other)).not.toContain("0x0");
+    expect(JSON.stringify(other)).not.toContain("secret-token");
+  });
+
+  it("tells his no from a rule's no, and an interrupted step from both", () => {
+    expect(stopped({ state: "refused", note: "You said no to step 2 of …" })).toMatchObject({
+      kind: "paused",
+      name: "Stopped",
+    });
+    expect(stopped({ state: "refused", note: "Step 2 … is not allowed: …" })).toMatchObject({
+      kind: "trouble",
+    });
+    expect(stopped({ state: "interrupted" })).toMatchObject({ name: "Interrupted" });
+  });
+});

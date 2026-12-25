@@ -3122,6 +3122,7 @@ export async function exerciseDaemon(
     baseline: null,
     held: null,
     lastCheckedAt: null,
+    paused: false,
   });
   let seenGame: string | null = CANARY.game;
   let clock = Date.parse(CANARY_TIME.game);

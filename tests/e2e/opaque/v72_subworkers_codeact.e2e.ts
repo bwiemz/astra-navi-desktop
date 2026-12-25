@@ -491,7 +491,7 @@ describe("Phase v7.2 Track 2 Dual-Mode E2E: Workbench Sub-Worker & CoW Diff + WA
 
         await wbCdp.eval(`document.getElementById('tab-subworkers').click()`);
         await wbCdp.waitFor<boolean>(
-          `!document.getElementById('panel-subworkers').hidden && document.getElementById('wb-title')?.textContent === 'Sub-Worker & CoW Diff'`,
+          `!document.getElementById('panel-subworkers').hidden && document.getElementById('wb-title')?.textContent === 'Helpers' && Boolean(document.getElementById('subworker-vram-decode-badge'))`,
           15_000,
           "Sub-Worker & CoW Diff tab active",
         );

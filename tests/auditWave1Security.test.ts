@@ -170,6 +170,7 @@ describe("Wave A #2: lazy-loading prevents CLI/early-startup overwrites", () => 
       baseline: null,
       held: false,
       lastCheckedAt: null,
+      paused: false,
     });
 
     const b1 = new MissionBoard({
@@ -214,6 +215,7 @@ describe("Wave A #2: lazy-loading prevents CLI/early-startup overwrites", () => 
       baseline: null,
       held: false,
       lastCheckedAt: null,
+      paused: false,
     });
     await o2.start();
     o2.dispose();

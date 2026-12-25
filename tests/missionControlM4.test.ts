@@ -85,6 +85,7 @@ class FakeElement {
     this.listeners.set(type, list);
   }
 
+  scrollIntoView(): void {}
   getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
     return { left: 0, top: 0, width: 640, height: 360 };
   }
@@ -383,7 +384,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       },
     );
     const runBtn = wfRoot.findAll(
-      (el) => el.tagName === "button" && el.textContent === "Run Script",
+      (el) => el.tagName === "button" && el.textContent === "Run it now",
     )[0];
     runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     expect(runIds).toEqual(["wf-1"]);
@@ -467,7 +468,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     await new Promise((r) => setTimeout(r, 20));
 
     const pauseBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Pause")[0];
-    const runBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Run Script")[0];
+    const runBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Run it now")[0];
     expect(pauseBtn).toBeDefined();
     expect(runBtn).toBeDefined();
 
@@ -662,7 +663,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       },
     );
     const ratifyBtn = wfRoot.findAll(
-      (el) => el.tagName === "button" && el.textContent === "Ratify",
+      (el) => el.tagName === "button" && el.textContent === "Allow this task",
     )[0];
     expect(ratifyBtn).toBeDefined();
     ratifyBtn?.listeners.get("click")?.forEach((fn) => fn({}));
@@ -1056,12 +1057,10 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
           edges: unknown[];
           findings: unknown[];
         },
-        orders: unknown[],
         skills: unknown[],
         turns: unknown[],
         handlers: {
           onVerifyPolicies: () => Promise<unknown>;
-          onCancelOrder: (id: string) => Promise<void>;
           onSkillAction: (id: string, action: "ratify" | "revoke") => Promise<void>;
           onRunReplay: (bundlePath?: string) => Promise<unknown>;
         },
@@ -1078,7 +1077,6 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         edges: [],
         findings: [],
       },
-      [],
       [
         {
           id: "sk-1",
@@ -1098,7 +1096,6 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
           edges: [],
           findings: [],
         }),
-        onCancelOrder: async () => undefined,
         onSkillAction: async () => undefined,
         onRunReplay: async () => ({ ok: true, message: "ok" }),
       },

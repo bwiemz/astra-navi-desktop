@@ -433,8 +433,13 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
   );
   void missions.restorePersistedWorktrees().catch(() => undefined);
 
+  const workChanged = (): void => {
+    uiBridge.onWorkChanged?.();
+    deps.getIpcServer()?.broadcastEvent("work:changed", {});
+  };
   const approvalDesk = new ApprovalDesk({
     showAtPc: async (card, sensitive, signal) => {
+      workChanged();
       let decision: boolean | null;
       if (uiBridge.onAskUserStep) {
         decision = await uiBridge.onAskUserStep(card, sensitive, signal);
@@ -479,6 +484,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     },
     gameOn: () => (gameWatch?.current()?.game ?? null) !== null,
     onAnswered: (card, allowed, by) => {
+      workChanged();
       deps.characterState.dispatch({
         type: "approval_resolved",
         id: card.id,
@@ -581,6 +587,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         void deps.getMissionInbox()?.syncFromMission(pinned).catch(() => undefined);
       }
     },
+    onSaved: workChanged,
     onRecoveryCleared: (missionId, reason) => {
       void deps.getMissionInbox()
         ?.expireRecoveryProposalsForMission(missionId, `mission:${reason}`)

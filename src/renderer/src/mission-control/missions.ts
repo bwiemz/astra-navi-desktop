@@ -1,13 +1,33 @@
 import type { WorkspaceFrame, WorkspaceInputEvent } from "../../../core/isolatedWorkspace.ts";
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
+import type { RepairLogView } from "../../../shared/repairEvents.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
+import { button, drawUnlessTyping, el, emptyState, setChildren } from "../workbench/dom.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
-import { drawingOf } from "./drawing.ts";
-import { rememberMissionGoalField, renderDurableHtnPanel, type DurableHtnPanelActions } from "./durableHtnPanel.ts";
+import {
+  renderDurableHtnPanel,
+  type DurableHtnPanelActions,
+  type GoalView,
+} from "./durableHtnPanel.ts";
 import { renderMissionInboxPanel } from "./missionInbox.ts";
+import { createTaskDetail, type TaskDetail } from "./taskDetail.ts";
+import {
+  createTaskList,
+  goalEntries,
+  openDecision,
+  repairEntry,
+  taskEntry,
+  type TaskEntry,
+} from "./taskList.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
+
+/**
+ * The Tasks page: what she works on, in a list on the left, and the one he picked on the right.
+ * The page is made once and then only changed where something is new, so a live update takes
+ * nothing away from him: not the task he is reading, not the scroll, not the focus.
+ */
 
 /** Extracts printable diff text from `mc:mission-action` `workflow:diff` (`WorkflowDiffResult` or string). */
 export function extractWorkflowDiffText(result: unknown): string {
@@ -30,11 +50,17 @@ export interface MissionsPanelExtraData {
   workflows?: readonly WorkflowViewItem[];
   durableHtn?: DurableHtnSnapshotView | null;
   durableHtnActions?: DurableHtnPanelActions;
+  /** Her repair log, and the element its owner draws it into. */
+  repairs?: { readonly log: RepairLogView; readonly host: HTMLElement };
+  /** His answer to the question he was shown, by the question's own id. */
+  onAnswer?: (questionId: string, allowed: boolean) => Promise<{ ok: boolean; message: string }>;
   onCaptureWorkspaceFrame?: (id: string) => Promise<WorkspaceFrame | null>;
   onSendWorkspaceInput?: (id: string, event: WorkspaceInputEvent) => Promise<void>;
   onDiffWorkflow?: (id: string, fromVersion: number, toVersion: number) => Promise<string>;
   onError?: (message: string) => void;
 }
+
+type OnAction = (id: string, action: MissionControlAction) => Promise<void>;
 
 interface MissionControlBridgeApi {
   getSnapshot?: () => Promise<{
@@ -68,319 +94,341 @@ function getMissionControlApi(): MissionControlBridgeApi | undefined {
   return win?.workbench?.missionControl ?? win?.missionControl;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
+const NEW = "new";
+const EMPTY = "empty";
+type PaneName = "inbox" | "jobs" | "saved" | "screens" | "repairs";
+const PANES: readonly PaneName[] = ["inbox", "jobs", "saved", "screens", "repairs"];
+
+interface TasksPage {
+  update(missions: readonly MissionDagView[], onAction: OnAction, extra: MissionsPanelExtraData): void;
+  select(key: string): void;
+  showQuestion(): void;
 }
 
-function buildDagSvg(mission: MissionDagView): HTMLElement {
-  const wrap = el("div", "dag-svg");
-  const svgNs = "http://www.w3.org/2000/svg";
-  const nodeWidth = 175;
-  const nodeHeight = 52;
-  const gap = 36;
-  const width = Math.max(360, mission.nodes.length * (nodeWidth + gap) + 20);
-  const svg = drawingOf(width, 82, `DAG for ${mission.title}`);
+const pages = new WeakMap<HTMLElement, TasksPage>();
 
-  mission.edges.forEach((edge) => {
-    const x1 = 16 + edge.fromStep * (nodeWidth + gap) + nodeWidth;
-    const x2 = 16 + edge.toStep * (nodeWidth + gap);
-    const y = 14 + nodeHeight / 2;
-    const line = document.createElementNS(svgNs, "line");
-    line.setAttribute("x1", String(x1));
-    line.setAttribute("y1", String(y));
-    line.setAttribute("x2", String(x2));
-    line.setAttribute("y2", String(y));
-    line.setAttribute("stroke", edge.relation === "retry-gate" ? "#f59e0b" : "#38bdf8");
-    line.setAttribute("stroke-width", "2");
-    svg.appendChild(line);
+const many = (count: number, one: string, more: string): string =>
+  count === 0 ? "None" : count === 1 ? `1 ${one}` : `${count} ${more}`;
+
+function createTasksPage(container: HTMLElement): TasksPage {
+  let missions: readonly MissionDagView[] = [];
+  let onAction: OnAction = async () => undefined;
+  let extra: MissionsPanelExtraData = {};
+  let selected = "";
+  /** He chose what is shown: then it stays, whatever else becomes more pressing. */
+  let chosen = false;
+  let detail: { id: string; view: TaskDetail } | null = null;
+
+  const split = el("div", "split");
+  const pane = el("div", "task-pane");
+  const goalHost = el("div", "detail detail-body");
+  const emptyHost = el("div", "detail detail-body");
+  const paneHost = (name: PaneName): HTMLElement => {
+    const host = el("div", "detail detail-body");
+    host.dataset.pane = name;
+    return host;
+  };
+  const hosts: Record<PaneName, HTMLElement> = {
+    inbox: paneHost("inbox"),
+    jobs: paneHost("jobs"),
+    saved: paneHost("saved"),
+    screens: paneHost("screens"),
+    repairs: paneHost("repairs"),
+  };
+  const list = createTaskList((key) => {
+    chosen = true;
+    show(key);
   });
+  const newTask = button("New task", "btn btn-main", "plus");
+  newTask.addEventListener("click", () => select(NEW));
+  emptyHost.append(
+    emptyState(
+      "tasks",
+      "No tasks yet",
+      'Tell her in the chat what you need, for example "Tidy my downloads folder" or "Remind me tomorrow at nine". What takes more than one step shows up here, and you can watch it, pause it or stop it.',
+    ),
+  );
+  emptyHost.append(newTask);
+  split.append(list.root, pane);
+  container.replaceChildren(split);
 
-  mission.nodes.forEach((node, idx) => {
-    const x = 16 + idx * (nodeWidth + gap);
-    const y = 14;
-    const rect = document.createElementNS(svgNs, "rect");
-    rect.setAttribute("x", String(x));
-    rect.setAttribute("y", String(y));
-    rect.setAttribute("width", String(nodeWidth));
-    rect.setAttribute("height", String(nodeHeight));
-    rect.setAttribute("rx", "6");
-    rect.setAttribute("fill", "#0f172a");
-    rect.setAttribute(
-      "stroke",
-      node.state === "done"
-        ? "#22c55e"
-        : node.state === "failed" || node.state === "refused"
-          ? "#ef4444"
-          : node.state === "asking"
-            ? "#f59e0b"
-            : "#38bdf8",
-    );
-    rect.setAttribute("stroke-width", "1.5");
-    svg.appendChild(rect);
-
-    const title = document.createElementNS(svgNs, "text");
-    title.setAttribute("x", String(x + 8));
-    title.setAttribute("y", String(y + 20));
-    title.setAttribute("fill", "#e2e8f0");
-    title.setAttribute("font-size", "11");
-    title.textContent = `${idx + 1}. ${node.title.slice(0, 22)}`;
-    svg.appendChild(title);
-
-    const sub = document.createElementNS(svgNs, "text");
-    sub.setAttribute("x", String(x + 8));
-    sub.setAttribute("y", String(y + 38));
-    sub.setAttribute("fill", "#94a3b8");
-    sub.setAttribute("font-size", "10");
-    sub.textContent = `${node.state} · ${node.whereName.slice(0, 16)}`;
-    svg.appendChild(sub);
-  });
-
-  wrap.appendChild(svg);
-  return wrap;
-}
-
-export function renderMissionsPanel(
-  container: HTMLElement,
-  missions: readonly MissionDagView[],
-  onAction: (id: string, action: MissionControlAction) => Promise<void>,
-  extra?: MissionsPanelExtraData,
-): void {
-  rememberMissionGoalField();
-  container.replaceChildren();
-  const durableHtnHost = el("div");
-  container.appendChild(durableHtnHost);
-  const inboxHost = el("div");
-  container.appendChild(inboxHost);
-  const missionsSection = el("div");
-  if (missions.length === 0) {
-    const empty = el("div", "card");
-    empty.appendChild(el("p", "muted", "No durable multi-step missions recorded yet."));
-    missionsSection.appendChild(empty);
-  } else {
-    for (const mission of missions) {
-      const card = el("article", "card");
-      const header = el("div", "card-header");
-      const info = el("div");
-      info.appendChild(el("h2", "card-title", mission.title));
-      info.appendChild(
-        el(
-          "p",
-          "muted",
-          `${mission.goal}${mission.wakeDescription ? ` · Wake: ${mission.wakeDescription}` : ""}`,
-        ),
-      );
-      header.appendChild(info);
-
-      const right = el("div", "btn-row");
-      right.appendChild(el("span", `badge ${mission.state}`, mission.state));
-
-      const addBtn = (
-        label: string,
-        action: MissionControlAction,
-        enabled: boolean,
-        cls = "",
-      ): void => {
-        if (!enabled) return;
-        const btn = el("button", cls, label);
-        btn.type = "button";
-        btn.addEventListener("click", () => {
-          btn.disabled = true;
-          void Promise.resolve(onAction(mission.id, action)).finally(() => {
-            btn.disabled = false;
-          });
-        });
-        right.appendChild(btn);
-      };
-
-      addBtn("Approve Step", "approve", mission.canApprove, "btn-ok");
-      addBtn("Pause", "pause", mission.canPauseOrCancel && mission.state !== "blocked");
-      addBtn("Resume", "resume", mission.canResume, "btn-primary");
-      addBtn("Rollback Checkpoint", "rollback", mission.canRollback);
-      addBtn("Cancel", "cancel", mission.canPauseOrCancel, "btn-danger");
-
-      header.appendChild(right);
-      card.appendChild(header);
-
-      if (mission.note) {
-        card.appendChild(el("p", "muted", `Status note: ${mission.note}`));
-      }
-
-      if (mission.nodes.length > 0) {
-        card.appendChild(buildDagSvg(mission));
-      }
-
-      const stepsWrap = el("div", "step-list");
-      for (const step of mission.nodes) {
-        const item = el("div", "step-item");
-        const top = el("div", "list-row-top");
-        top.appendChild(
-          el("strong", "", `Step ${step.index + 1}: ${step.title} (${step.whereName})`),
-        );
-        top.appendChild(el("span", `badge ${step.state}`, step.state));
-        item.appendChild(top);
-        item.appendChild(el("div", "muted", `Command: ${step.command}`));
-        if (step.approvedSummary) {
-          item.appendChild(el("div", "muted", step.approvedSummary));
-        }
-        if (step.outputPreview) {
-          const pre = el("pre", "code-box", step.outputPreview);
-          item.appendChild(pre);
-        }
-        if (step.diffPreview) {
-          const details = document.createElement("details");
-          const sum = el("summary", "muted", "Inspect step output / diff");
-          details.appendChild(sum);
-          details.appendChild(el("pre", "code-box", step.diffPreview));
-          item.appendChild(details);
-        }
-        stepsWrap.appendChild(item);
-      }
-      card.appendChild(stepsWrap);
-
-      if (mission.thread.length > 0) {
-        const details = document.createElement("details");
-        details.appendChild(
-          el("summary", "muted", `Checkpoint Timeline (${mission.thread.length} events)`),
-        );
-        for (const entry of mission.thread) {
-          details.appendChild(
-            el("div", "muted", `[${entry.at.slice(0, 19).replace("T", " ")}] ${entry.kind}: ${entry.text}`),
-          );
-        }
-        card.appendChild(details);
-      }
-
-      missionsSection.appendChild(card);
-    }
-  }
-  container.appendChild(missionsSection);
-
-  const queueHost = el("div");
-  const wsHost = el("div");
-  const wfHost = el("div");
-  container.append(queueHost, wsHost, wfHost);
-
-  const dispatchMultiplex = async (id: string, prefixedAction: string): Promise<void> => {
-    if (typeof onAction === "function") {
-      await onAction(id, prefixedAction as MissionControlAction);
-      return;
-    }
-    const api = getMissionControlApi();
-    if (api?.actMission) {
-      await api.actMission(id, prefixedAction);
-    }
+  const signatures = new Map<string, string>();
+  const changed = (part: string, value: unknown): boolean => {
+    const signature = JSON.stringify(value) ?? "";
+    if (signatures.get(part) === signature) return false;
+    signatures.set(part, signature);
+    return true;
   };
 
-  const renderExtra = (data: MissionsPanelExtraData): void => {
-    if (data.durableHtn !== undefined || data.durableHtnActions) {
-      renderDurableHtnPanel(durableHtnHost, data.durableHtn, data.durableHtnActions);
+  const dispatch = async (id: string, action: string): Promise<void> => {
+    await onAction(id, action as MissionControlAction);
+  };
+
+  const entries = (): TaskEntry[] => {
+    const now = new Date();
+    const decision = openDecision(extra.missionInbox, missions);
+    const all = [
+      ...missions.map((mission) => taskEntry(mission, now)),
+      ...goalEntries(extra.durableHtn),
+    ];
+    const more: TaskEntry[] = [];
+    const add = (key: PaneName, title: string, sub: string, icon: TaskEntry["icon"]): void => {
+      more.push({ key, group: "more", tone: "calm", icon, title, sub });
+    };
+    if (extra.missionInbox) {
+      if (decision) {
+        all.unshift({
+          key: "inbox",
+          group: "waiting",
+          icon: "ask",
+          tone: "warn",
+          title: decision.prompt,
+          sub: "Needs your answer",
+        });
+      } else {
+        add("inbox", "What she checked", many(extra.missionInbox.verifiedOutcomes.length, "result", "results"), "check");
+      }
     }
-    if (data.missionInbox) {
-      renderMissionInboxPanel(inboxHost, data.missionInbox, {
-        onWhereWereWe: (id) => dispatchMultiplex(id, "inbox:where_were_we"),
-        onStop: (id) => dispatchMultiplex(id, "inbox:stop"),
-        onUndo: (id) => dispatchMultiplex(id, "inbox:undo"),
-        onDecide: (id, { decisionId, allow, option }) =>
-          dispatchMultiplex(
-            id,
-            `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
-          ),
+    if (extra.agentQueue) {
+      const open = extra.agentQueue.filter(
+        (job) => job.state !== "done" && job.state !== "failed" && job.state !== "cancelled",
+      );
+      add("jobs", "Background jobs", open.length === 0 ? "None open" : `${open.length} open`, "clock");
+    }
+    if (extra.workflows) {
+      add("saved", "Saved tasks", many(extra.workflows.length, "task", "tasks"), "star");
+    }
+    if (extra.workspaces) {
+      add("screens", "Her own screen", extra.workspaces.length === 0 ? "Not open" : `${extra.workspaces.length} open`, "pc");
+    }
+    if (extra.repairs) {
+      const entry = repairEntry(extra.repairs.log);
+      (entry.group === "more" ? more : all).push(entry);
+    }
+    return [...all, ...more];
+  };
+
+  /** Shows one thing on the right; the others stay in the page, out of sight. */
+  const show = (key: string): void => {
+    const all = entries();
+    const known = key === NEW || all.some((entry) => entry.key === key);
+    if (!known) {
+      chosen = false;
+      const order = ["waiting", "running", "stopped", "finished"] as const;
+      const first = order.map((group) => all.find((entry) => entry.group === group)).find(Boolean);
+      key = first?.key ?? EMPTY;
+    }
+    selected = key;
+    list.update(all, selected);
+
+    let opened = false;
+    const mission = key.startsWith("task:")
+      ? missions.find((entry) => `task:${entry.id}` === key)
+      : undefined;
+    if (mission) {
+      if (detail?.id !== mission.id) {
+        opened = true;
+        detail = {
+          id: mission.id,
+          view: createTaskDetail({
+            act: (action) => onAction(mission.id, action),
+            answer: async (questionId, allowed) =>
+              (await extra.onAnswer?.(questionId, allowed)) ?? {
+                ok: false,
+                message: "This can't be answered here.",
+              },
+          }),
+        };
+      }
+      detail.view.update(mission);
+    } else {
+      detail = null;
+    }
+
+    if (extra.durableHtn !== undefined || extra.durableHtnActions) {
+      const view: GoalView = key.startsWith("goal:") ? { missionId: key.slice(5) } : "new";
+      if (changed("goals", [view, extra.durableHtn])) {
+        const { durableHtn, durableHtnActions } = extra;
+        drawUnlessTyping(goalHost, () => {
+          renderDurableHtnPanel(
+            goalHost,
+            durableHtn,
+            durableHtnActions && {
+              ...durableHtnActions,
+              onCreated: (result) => {
+                const id = result.missionId ?? result.snapshot.missions.at(-1)?.missionId;
+                if (id !== undefined) selected = `goal:${id}`;
+              },
+            },
+            view,
+          );
+        });
+      }
+    }
+    setChildren(pane, [
+      ...(detail ? [detail.view.root] : []),
+      goalHost,
+      emptyHost,
+      ...PANES.map((name) => hosts[name]),
+    ]);
+    goalHost.hidden = key !== NEW && !key.startsWith("goal:");
+    emptyHost.hidden = key !== EMPTY;
+    for (const name of PANES) hosts[name].hidden = key !== name;
+    if (opened) detail?.view.showQuestion();
+  };
+
+  const drawPanels = (): void => {
+    if (extra.missionInbox) {
+      const inbox = extra.missionInbox;
+      // A question that a task on this page asks is not asked a second time here.
+      const decision = openDecision(inbox, missions);
+      const drawn = { ...inbox, nextDecision: decision };
+      if (changed("inbox", drawn)) {
+        renderMissionInboxPanel(hosts.inbox, drawn, {
+          onWhereWereWe: (id) => dispatch(id, "inbox:where_were_we"),
+          onStop: (id) => dispatch(id, "inbox:stop"),
+          onUndo: (id) => dispatch(id, "inbox:undo"),
+          onDecide: (id, { decisionId, allow, option }) =>
+            dispatch(
+              id,
+              `inbox:decide:${allow ? "allow" : "deny"}:${encodeURIComponent(decisionId)}:${encodeURIComponent(option)}`,
+            ),
+        });
+      }
+    }
+    if (extra.agentQueue && changed("jobs", extra.agentQueue)) {
+      const jobs = extra.agentQueue;
+      drawUnlessTyping(hosts.jobs, () => {
+        renderAgentQueuePanel(hosts.jobs, jobs, {
+          onPause: (id) => dispatch(id, "queue:pause"),
+          onResume: (id) => dispatch(id, "queue:resume"),
+          onCancel: (id) => dispatch(id, "queue:cancel"),
+          onEnqueue: (title, priority) => dispatch(title, `queue:enqueue:${priority}`),
+        });
       });
     }
-    if (data.agentQueue) {
-      renderAgentQueuePanel(queueHost, data.agentQueue, {
-        onPause: (id) => dispatchMultiplex(id, "queue:pause"),
-        onResume: (id) => dispatchMultiplex(id, "queue:resume"),
-        onCancel: (id) => dispatchMultiplex(id, "queue:cancel"),
-        onEnqueue: (title, priority) => dispatchMultiplex(title, `queue:enqueue:${priority}`),
-      });
-    }
-    if (data.workspaces) {
+    if (extra.workspaces && changed("screens", extra.workspaces)) {
       const api = getMissionControlApi();
       const onCaptureFrame =
-        data.onCaptureWorkspaceFrame ??
+        extra.onCaptureWorkspaceFrame ??
         (api?.captureWorkspaceFrame
           ? async (id: string) => {
               const res = await api.captureWorkspaceFrame?.(id);
               if (res && !res.ok) {
-                data.onError?.(res.message ?? "Could not capture workspace frame.");
+                extra.onError?.(res.message ?? "Her screen can't be shown right now.");
                 return null;
               }
               return res?.frame ?? null;
             }
           : undefined);
       const onSendInput =
-        data.onSendWorkspaceInput ??
+        extra.onSendWorkspaceInput ??
         (api?.sendWorkspaceInput
           ? async (id: string, ev: WorkspaceInputEvent) => {
               const res = await api.sendWorkspaceInput?.(id, ev);
               if (res && !res.ok) {
-                data.onError?.(res.message || "Could not forward workspace input.");
+                extra.onError?.(res.message || "That did not reach her screen.");
               }
             }
           : undefined);
-      renderWorkspacesPanel(wsHost, data.workspaces, {
-        onCreate: (name) => dispatchMultiplex(name, "workspace:create"),
-        onWatch: (id) => dispatchMultiplex(id, "workspace:watch"),
-        onTakeover: (id) => dispatchMultiplex(id, "workspace:takeover"),
-        onHandback: (id) => dispatchMultiplex(id, "workspace:handback"),
-        onStop: (id) => dispatchMultiplex(id, "workspace:stop"),
+      renderWorkspacesPanel(hosts.screens, extra.workspaces, {
+        onCreate: (name) => dispatch(name, "workspace:create"),
+        onWatch: (id) => dispatch(id, "workspace:watch"),
+        onTakeover: (id) => dispatch(id, "workspace:takeover"),
+        onHandback: (id) => dispatch(id, "workspace:handback"),
+        onStop: (id) => dispatch(id, "workspace:stop"),
         ...(onCaptureFrame ? { onCaptureFrame } : {}),
         ...(onSendInput ? { onSendInput } : {}),
-        ...(data.onError ? { onError: data.onError } : {}),
+        ...(extra.onError ? { onError: extra.onError } : {}),
       });
     }
-    if (data.workflows) {
+    // Drawn anew only when a saved task changed: its Stop button belongs to a run that goes on.
+    if (extra.workflows && changed("saved", extra.workflows)) {
       const api = getMissionControlApi();
       const onDiff =
-        data.onDiffWorkflow ??
+        extra.onDiffWorkflow ??
         (api?.actMission
           ? async (id: string, fromVersion: number, toVersion: number) => {
               const res = await api.actMission?.(id, `workflow:diff:${fromVersion}:${toVersion}`);
               if (!res) return "";
               if (!res.ok) {
-                data.onError?.(res.message || "Could not diff workflow versions.");
+                extra.onError?.(res.message || "The two versions can't be compared right now.");
                 return "";
               }
               return extractWorkflowDiffText(res.result);
             }
           : undefined);
-      renderWorkflowsPanel(wfHost, data.workflows, {
-        onRun: (id) => dispatchMultiplex(id, "workflow:run"),
-        onCancel: (id) => dispatchMultiplex(id, "workflow:cancel"),
-        onRatify: (id) => dispatchMultiplex(id, "workflow:ratify"),
-        onRemove: (id) => dispatchMultiplex(id, "workflow:remove"),
-        onExport: (id) => dispatchMultiplex(id, "workflow:export"),
+      renderWorkflowsPanel(hosts.saved, extra.workflows, {
+        onRun: (id) => dispatch(id, "workflow:run"),
+        onCancel: (id) => dispatch(id, "workflow:cancel"),
+        onRatify: (id) => dispatch(id, "workflow:ratify"),
+        onRemove: (id) => dispatch(id, "workflow:remove"),
+        onExport: (id) => dispatch(id, "workflow:export"),
         ...(onDiff ? { onDiff } : {}),
       });
     }
+    if (extra.repairs) setChildren(hosts.repairs, [extra.repairs.host]);
   };
 
-  if (extra) {
-    renderExtra(extra);
-    return;
+  const select = (key: string): void => {
+    chosen = true;
+    show(key);
+    if (key !== NEW) return;
+    const field = Array.from(goalHost.querySelectorAll("textarea"))[0];
+    field?.focus();
+  };
+
+  return {
+    update(nextMissions, nextOnAction, nextExtra) {
+      missions = nextMissions;
+      onAction = nextOnAction;
+      extra = nextExtra;
+      drawPanels();
+      // Nothing was chosen yet and there was nothing to show: something may have come since.
+      show(!chosen && selected === EMPTY ? "" : selected);
+    },
+    select,
+    showQuestion: () => detail?.view.showQuestion(),
+  };
+}
+
+export function renderMissionsPanel(
+  container: HTMLElement,
+  missions: readonly MissionDagView[],
+  onAction: OnAction,
+  extra?: MissionsPanelExtraData,
+): void {
+  let page = pages.get(container);
+  if (!page) {
+    page = createTasksPage(container);
+    pages.set(container, page);
   }
+  const current = page;
+  current.update(missions, onAction, extra ?? {});
+  if (extra) return;
 
   const mcApi = getMissionControlApi();
-  if (mcApi?.getSnapshot) {
-    void mcApi
-      .getSnapshot()
-      .then((snap) => {
-        if (!snap) return;
-        renderExtra({
-          missionInbox: snap.missionInbox,
-          agentQueue: snap.agentQueue,
-          workspaces: snap.workspaces,
-          workflows: snap.workflows,
-        });
-      })
-      .catch(() => undefined);
-  }
+  if (!mcApi?.getSnapshot) return;
+  void mcApi
+    .getSnapshot()
+    .then((snap) => {
+      if (!snap) return;
+      current.update(missions, onAction, {
+        ...(snap.missionInbox ? { missionInbox: snap.missionInbox } : {}),
+        ...(snap.agentQueue ? { agentQueue: snap.agentQueue } : {}),
+        ...(snap.workspaces ? { workspaces: snap.workspaces } : {}),
+        ...(snap.workflows ? { workflows: snap.workflows } : {}),
+      });
+    })
+    .catch(() => undefined);
+}
+
+/** Goes to the open task's question, for when he comes back to the page. */
+export function showOpenQuestion(container: HTMLElement): void {
+  pages.get(container)?.showQuestion();
+}
+
+/** "New task" at the top of the page: the form for a goal in his project. */
+export function openNewTask(container: HTMLElement): void {
+  pages.get(container)?.select(NEW);
 }

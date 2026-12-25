@@ -18,6 +18,7 @@ import { VaultRagIndex, type VaultReindexStats } from "../../core/vaultRag.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
 import { type DaemonRpcContext, type DaemonRpcHandler } from "../ipcServer.ts";
 import { collectDaemonSubsystemHealth } from "../handlers/evolutionSdftHandlers.ts";
+import { buildEverydayRpcHandlers } from "../handlers/everydayRpc.ts";
 import type { RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
 import type { ChatSendInput, ChatSendResult } from "../handlers/chatHoldHandlers.ts";
 
@@ -951,6 +952,24 @@ export function buildDaemonCoreRpcHandlersFromSelf(self: DaemonRuntimeHost, extr
       evolutionSdft: self.evolutionSdft,
       buildWatch: self.buildWatch,
       theseTwo: self.theseTwo,
-      extraHandlers,
+      extraHandlers: {
+        ...buildEverydayRpcHandlers({
+          getReminders: () => self.reminders,
+          getStandingOrders: () => self.orders,
+          getActionLog: () => self.actions,
+          getSnapshotUndo: () =>
+            self.brain?.getSafetyServices().snapshotUndo ?? self.safetyHandle?.snapshotUndo ?? null,
+          getApprovalDesk: () => self.approvalDesk,
+          getMemory: () => self.memoryStore,
+          notesChanged: () => {
+            void self.recall?.warm().catch(() => undefined);
+            self.brain?.markInstructionsDirty();
+          },
+          verifyHardwareApprovalGate: (cardId) =>
+            self.v5Handlers.hardwareAuthConcierge.hasActiveHardwareApprovalOrUnlockedPolicy(cardId),
+          broadcast: (event, params) => self.ipcServer?.broadcastEvent(event, params),
+        }),
+        ...extraHandlers,
+      },
     });
   }

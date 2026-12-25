@@ -1,3 +1,5 @@
+import { button, el, onPress } from "../workbench/dom.ts";
+
 export interface WorkflowViewItem {
   id: string;
   slug: string;
@@ -20,41 +22,38 @@ export interface WorkflowsPanelHandlers {
   onExport(id: string): Promise<void>;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
+const STATUS_WORDS: Record<string, string> = {
+  proposed: "Waits for your OK",
+  active: "Ready",
+  needs_recalibration: "Needs a look: something it uses has changed",
+  revoked: "Switched off",
+};
 
+/** Things she learned to do by steps: run again without her brain, exactly as saved. */
 export function renderWorkflowsPanel(
   container: HTMLElement,
   workflows: readonly WorkflowViewItem[],
   handlers: WorkflowsPanelHandlers,
 ): void {
   container.replaceChildren();
-  const card = el("section", "card");
+  const card = el("section", "pane-card");
   card.dataset.panel = "deterministic-workflows";
 
   const header = el("div", "card-header");
   const info = el("div");
-  info.appendChild(el("h2", "card-title", "Deterministic Script Workflows"));
+  info.appendChild(el("h2", "card-title", "Saved tasks"));
   info.appendChild(
     el(
       "p",
       "muted",
-      `${workflows.length} recorded workflow(s) · replays at script speed (0 AI calls) until a check drifts`,
+      "Things you taught her once. She does them again step by step, quickly and always the same way.",
     ),
   );
   header.appendChild(info);
   card.appendChild(header);
 
   if (workflows.length === 0) {
-    card.appendChild(el("p", "muted", "No deterministic workflows recorded yet."));
+    card.appendChild(el("p", "muted", "No saved tasks yet. When she did something well, tell her: save this as a task."));
     container.appendChild(card);
     return;
   }
@@ -66,18 +65,19 @@ export function renderWorkflowsPanel(
 
     const top = el("div", "list-row-top");
     top.appendChild(
-      el("strong", "", `${wf.name} (v${wf.version} · ${wf.stepCount} step(s) · ${wf.mode})`),
+      el("strong", "", wf.name),
     );
-    top.appendChild(el("span", `badge ${wf.status}`, wf.status));
+    top.appendChild(el("span", `badge ${wf.status}`, STATUS_WORDS[wf.status] ?? wf.status));
     item.appendChild(top);
+    item.appendChild(
+      el("p", "muted", `${wf.stepCount === 1 ? "1 step" : `${wf.stepCount} steps`}, version ${wf.version}`),
+    );
 
     const actions = el("div", "btn-row");
-    const runBtn = el("button", "btn-primary", "Run Script");
-    runBtn.type = "button";
+    const runBtn = button("Run it now");
     // Stop is there while a run started here is going.
-    const stopBtn = handlers.onCancel ? el("button", "btn-danger", "Stop") : null;
+    const stopBtn = handlers.onCancel ? button("Stop", "btn btn-danger") : null;
     if (stopBtn) {
-      stopBtn.type = "button";
       stopBtn.disabled = true;
       const onCancel = handlers.onCancel;
       stopBtn.addEventListener("click", () => {
@@ -98,21 +98,14 @@ export function renderWorkflowsPanel(
 
     if (wf.status === "proposed" && handlers.onRatify) {
       const onRatify = handlers.onRatify;
-      const ratifyBtn = el("button", "btn-ok", "Ratify");
-      ratifyBtn.type = "button";
-      ratifyBtn.addEventListener("click", () => {
-        ratifyBtn.disabled = true;
-        void onRatify(wf.id).finally(() => {
-          ratifyBtn.disabled = false;
-        });
-      });
+      const ratifyBtn = button("Allow this task", "btn btn-main");
+      onPress(ratifyBtn, () => onRatify(wf.id));
       actions.appendChild(ratifyBtn);
     }
 
     if (handlers.onRemove) {
       const onRemove = handlers.onRemove;
-      const removeBtn = el("button", "btn-danger", "Remove");
-      removeBtn.type = "button";
+      const removeBtn = button("Remove", "btn btn-danger");
       // Remove deletes an approved task, so the first click only arms it; it disarms after
       // a few seconds so a stray click later does not finish the job.
       let armTimer: ReturnType<typeof setTimeout> | null = null;
@@ -141,17 +134,16 @@ export function renderWorkflowsPanel(
 
     if (wf.version > 1 && handlers.onDiff) {
       const onDiff = handlers.onDiff;
-      const diffBtn = el("button", "", `Diff v${wf.version - 1}..v${wf.version}`);
-      diffBtn.type = "button";
+      const diffBtn = button("What changed last");
       diffBtn.addEventListener("click", () => {
         diffBtn.disabled = true;
         void onDiff(wf.id, wf.version - 1, wf.version)
           .then((text) => {
-            diffPre.textContent = text || "(no differences)";
+            diffPre.textContent = text || "Nothing changed between the last two versions.";
             diffPre.hidden = false;
           })
           .catch((err: unknown) => {
-            diffPre.textContent = `Could not load diff: ${err instanceof Error ? err.message : String(err)}`;
+            diffPre.textContent = `This can't be shown right now: ${err instanceof Error ? err.message : String(err)}`;
             diffPre.hidden = false;
           })
           .finally(() => {
@@ -161,14 +153,8 @@ export function renderWorkflowsPanel(
       actions.appendChild(diffBtn);
     }
 
-    const exportBtn = el("button", "", "Export Signed Bundle");
-    exportBtn.type = "button";
-    exportBtn.addEventListener("click", () => {
-      exportBtn.disabled = true;
-      void handlers.onExport(wf.id).finally(() => {
-        exportBtn.disabled = false;
-      });
-    });
+    const exportBtn = button("Save as a file");
+    onPress(exportBtn, () => handlers.onExport(wf.id));
     actions.appendChild(exportBtn);
 
     item.appendChild(actions);
