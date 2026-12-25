@@ -9,6 +9,7 @@ import {
 } from "./contextFolding.ts";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
+import { TOOL_REPORTED_FAILURE_PATTERN } from "./toolFailureWords.ts";
 
 /**
  * Canonical shared agentic tool loop across every inference backend (OpenAI-compatible,
@@ -439,8 +440,10 @@ export function parseToolCallArguments(
 const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
   /^(?:The user said no\b|Not done\.|Refused\b|Closed-world resolver rejected\b)/i;
 
-const FAILED_TOOL_RESULT_RE =
-  /^(?:That failed(?::| at step \d+ of \d+)|Error:|Failed to\b|Could not\b|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/i;
+const FAILED_TOOL_RESULT_RE = new RegExp(
+  String.raw`^(?:${TOOL_REPORTED_FAILURE_PATTERN}|Error:|Failed to\b|Could not\b)`,
+  "i",
+);
 
 const INLINE_TOOL_CALL_MARKUP_RE =
   /<tool_call\b|<\/tool_call>|<function=|<\|\s*tool_call\b|<\|\s*call\s*\|>/i;
