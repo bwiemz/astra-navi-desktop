@@ -848,6 +848,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       getDistributedFabric: () => null,
       getManagedLlamaServer: () => null,
       getEffectiveInferenceLocality: () => ({ leavesMachine: false }),
+      fasterReplies: { buildRpcHandlers: () => ({}), removeWithoutBrain: async () => {} },
     } as never);
 
     await expect(
