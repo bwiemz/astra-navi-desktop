@@ -100,7 +100,7 @@ for (const group of SAME_THING) {
 function deedsSaid(clause: string): SaidDeed[] {
   const text = clause
     .trim()
-    .replace(/[.!…]+$/, "")
+    .replace(/(?<![.!…])[.!…]+$/, "")
     // "I closed it, Tom": whom she speaks to.
     .replace(/,\s*\p{Lu}\p{L}+$/u, "")
     .replace(BACK_ON_RE, "$1 $3 $2")

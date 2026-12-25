@@ -1,5 +1,4 @@
 import "./style.css";
-import type { AiReportCategory } from "../../core/aiReport.ts";
 import type {
   AichanBridge,
   AppState,
@@ -72,6 +71,7 @@ import {
   type Detail,
   type EntryInProgress,
 } from "./main/logController.ts";
+import { wireAiReportDialog } from "./main/aiReportDialog.ts";
 import { createFailureCard } from "./main/failureCard.ts";
 import { icon } from "./main/icons.ts";
 import { createLiveSteps } from "./main/liveSteps.ts";
@@ -998,13 +998,20 @@ const loadHistory = (): Promise<void> => logCtrl.loadHistory();
 const finishEntry = (): void => logCtrl.finishEntry();
 const relabelDays = (): void => logCtrl.relabelDays();
 let forgettingInProgress = false;
+const aiReport = wireAiReportDialog({
+  reply,
+  forgetting: () => forgettingInProgress,
+  beforeOpening: closeLiveOverflowMenu,
+  save: (report) => bridge.reportAiOutput(report),
+  openLink: (url) => bridge.openLink(url),
+});
 
 async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   if (forgettingInProgress) return;
   forgettingInProgress = true;
   // Reset & close the AI report dialog IMMEDIATELY before awaiting forget IPC so a concurrent
   // Save click during Forget cannot write the forgotten turn's excerpt to disk.
-  resetAiReportDialog();
+  aiReport.reset();
   if (lastProactiveReplyAt !== null) {
     bridge.reportProactiveReaction?.("undo", {
       delayMs: Math.max(0, Date.now() - lastProactiveReplyAt),
@@ -1073,19 +1080,17 @@ function forgetLive(): void {
 
 /** Something said was erased on purpose: the page lets go of it all, and asks for what is left. */
 function forgetLog(): void {
-  resetAiReportDialog();
+  aiReport.reset();
   if (!entryInProgress) forgetLive();
   logCtrl.resetLogState();
   if (logOpen) void loadHistory();
 }
 
-let resetAiReportDialog: () => void = () => undefined;
-let refreshAiReportOnNewReply: () => void = () => undefined;
 
 /** Clears what is live. In the panel a finished reply is already in the list above. */
 function clearLive(): void {
   // Never wipe an open AI report dialog on log-panel idle or log open; explicit Forget handles hard resets.
-  refreshAiReportOnNewReply();
+  aiReport.refreshOnNewReply();
   setReply("");
   setHeard(null);
   liveSteps.clear();
@@ -1357,7 +1362,7 @@ function onBrainEvent(event: BrainEvent): void {
     case "reply-start":
       hasReceivedReply = true;
       renderWakeUpGreeting();
-      refreshAiReportOnNewReply();
+      aiReport.refreshOnNewReply();
       // A nod only when a tool of hers really did something (G32), and none beside an error card (G37).
       if (replyStartTally.take(event.cardError === true) === "success") {
         stage?.applyToolOutcomeChoreography?.("success");
@@ -1718,131 +1723,6 @@ async function applyState(state: AppState): Promise<void> {
   }
 }
 
-function wireAiReportDialog(): void {
-  const openBtn = document.getElementById("live-report-output");
-  const dialogEl = document.getElementById("ai-report-dialog");
-  const categoryEl = document.getElementById("ai-report-category") as HTMLSelectElement | null;
-  const detailsEl = document.getElementById("ai-report-details") as HTMLTextAreaElement | null;
-  const includeBox = document.getElementById("ai-report-include-excerpt") as HTMLInputElement | null;
-  const saveBtn = document.getElementById("ai-report-save") as HTMLButtonElement | null;
-  const githubBtn = document.getElementById("ai-report-github") as HTMLButtonElement | null;
-  const closeBtn = document.getElementById("ai-report-close");
-  const statusEl = document.getElementById("ai-report-status");
-  if (!openBtn || !dialogEl || !categoryEl || !detailsEl || !includeBox || !saveBtn) return;
-
-  let lastIssueUrl = "";
-  let snapshotReply = "";
-  let snapshotHeard = "";
-  let inFlight = false;
-  let lastSavedKey = "";
-  let reportGeneration = 0;
-  const buildReportKey = (): string =>
-    `${categoryEl.value}\0${includeBox.checked ? "1" : "0"}\0${detailsEl.value.trim()}\0${snapshotReply}\0${snapshotHeard}`;
-  const markReportDirty = (): void => {
-    lastSavedKey = "";
-    if (!inFlight && !forgettingInProgress) saveBtn.disabled = false;
-  };
-  detailsEl.addEventListener("input", markReportDirty);
-  categoryEl.addEventListener("change", markReportDirty);
-  includeBox.addEventListener("change", markReportDirty);
-
-  resetAiReportDialog = (): void => {
-    reportGeneration += 1;
-    dialogEl.hidden = true;
-    snapshotReply = "";
-    snapshotHeard = "";
-    lastIssueUrl = "";
-    lastSavedKey = "";
-    detailsEl.value = "";
-    if (statusEl) statusEl.textContent = "";
-    if (githubBtn) githubBtn.hidden = true;
-    if (!inFlight) saveBtn.disabled = forgettingInProgress;
-  };
-  refreshAiReportOnNewReply = (): void => {
-    // Only refresh when the dialog is closed so incoming proactive reminders/events or log-panel
-    // idle transitions never close the dialog or wipe a note the user is currently typing. Once
-    // closed, also clear any abandoned typed note so it never carries over to the next reply.
-    if (!dialogEl.hidden) return;
-    snapshotReply = "";
-    snapshotHeard = "";
-    lastIssueUrl = "";
-    lastSavedKey = "";
-    detailsEl.value = "";
-    if (statusEl) statusEl.textContent = "";
-    if (githubBtn) githubBtn.hidden = true;
-  };
-  openBtn.addEventListener("click", () => {
-    closeLiveOverflowMenu();
-    if (forgettingInProgress) return;
-    dialogEl.hidden = !dialogEl.hidden;
-    if (!dialogEl.hidden) {
-      // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
-      // new replies arriving while the user types a note never overwrite what they reported.
-      snapshotReply = plainWords(reply);
-      // His words only: the muted "heard as" note is the window's, not his.
-      const heardCopy = document.getElementById("heard")?.cloneNode(true) as
-        | HTMLElement
-        | undefined;
-      heardCopy?.querySelector(".heard-raw")?.remove();
-      snapshotHeard = heardCopy?.textContent ?? "";
-      lastSavedKey = "";
-      if (!inFlight) saveBtn.disabled = false;
-      if (statusEl) statusEl.textContent = "";
-      if (githubBtn) githubBtn.hidden = true;
-      lastIssueUrl = "";
-      detailsEl.focus();
-    }
-  });
-  closeBtn?.addEventListener("click", () => {
-    dialogEl.hidden = true;
-  });
-  githubBtn?.addEventListener("click", () => {
-    if (lastIssueUrl) bridge.openLink(lastIssueUrl);
-  });
-  saveBtn.addEventListener("click", () => {
-    if (inFlight || forgettingInProgress) return;
-    const reportKey = buildReportKey();
-    if (lastSavedKey && reportKey === lastSavedKey) {
-      if (statusEl) statusEl.textContent = "Already saved. Change something to save another one.";
-      return;
-    }
-    const genAtClick = reportGeneration;
-    inFlight = true;
-    saveBtn.disabled = true;
-    if (statusEl) statusEl.textContent = "Saving…";
-    void bridge
-      .reportAiOutput({
-        category: categoryEl.value as AiReportCategory,
-        note: detailsEl.value.trim(),
-        includeExcerpt: includeBox.checked,
-        replyExcerpt: snapshotReply,
-        userPromptExcerpt: snapshotHeard,
-      })
-      .then((res) => {
-        if (genAtClick !== reportGeneration) return;
-        if (res.ok) {
-          lastIssueUrl = res.issueUrl;
-          lastSavedKey = buildReportKey();
-          if (githubBtn) githubBtn.hidden = false;
-          if (statusEl) statusEl.textContent = `Saved on this PC: ${res.filePath}`;
-          detailsEl.value = "";
-          // Update key after clearing textarea so a second immediate Save click cannot write a duplicate.
-          lastSavedKey = buildReportKey();
-        } else if (statusEl) {
-          statusEl.textContent = res.error;
-        }
-      })
-      .catch((error: unknown) => {
-        if (genAtClick !== reportGeneration) return;
-        if (statusEl) statusEl.textContent = error instanceof Error ? error.message : String(error);
-      })
-      .finally(() => {
-        inFlight = false;
-        saveBtn.disabled = forgettingInProgress;
-      });
-  });
-}
-
 async function start(): Promise<void> {
   setVoiceState("off");
   logToggle.title = "Your conversation (Ctrl+L)";
@@ -1943,7 +1823,6 @@ async function start(): Promise<void> {
   });
   wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
-  wireAiReportDialog();
   const mcpElicitationModal = mountMcpElicitationModal(bridge);
   const reflexHudOverlay = mountReflexHudOverlay(bridge);
   new ResizeObserver(updateLayout).observe(balloon);
