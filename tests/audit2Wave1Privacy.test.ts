@@ -33,6 +33,7 @@ import { buildCloudCascadeRpcHandlers } from "../src/daemon/handlers/cloudCascad
 import { createProjectGraphHandlers } from "../src/daemon/handlers/projectGraphHandlers.ts";
 import { buildSyncConnectorsRpcHandlers } from "../src/daemon/handlers/syncConnectorsRpc.ts";
 import {
+  loadBrainHistory,
   previewBrainConversationErasure,
   purgeBrainConversationForErasure,
   saveBrainHistory,
@@ -480,6 +481,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       visualTaint: null,
       sessionReadLocalOnly: false,
       turnsBegun: 0,
+      conversationsStarted: 0,
       savedTasks: new SavedTaskJournal(),
       ownerWordsThisConversation: [
         { words: `Hello about ${CANARY}`, turn: 1 },
@@ -504,6 +506,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       interrupt: () => undefined,
       whenIdle: async () => undefined,
       loadSavedConversationOnce: async () => undefined,
+      loadHistory: () => loadBrainHistory(brainRuntime as never),
       getSessionPrivacyState: () => ({ lanOwnerHandoffBlocked: false }),
       getHistoryDocument: () => convDoc,
       saveHistory: () => saveBrainHistory(brainRuntime as never),

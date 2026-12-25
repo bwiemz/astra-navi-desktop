@@ -41,6 +41,8 @@ const RULE = `Never mention ${GONE} at dinner.`;
 const busy = new Set<string>();
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown>)[] = [];
+/** What the disk holds is looked at past the other program. */
+const readPastOthers = EncryptedStore.prototype.readEncrypted;
 /** What the model of each daemon answers. */
 const scripts = new WeakMap<AstraDaemon, ReturnType<typeof scriptModel>>();
 
@@ -206,16 +208,13 @@ async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; t
   const [key] = dataKeysOf(rig);
   const enc = new EncryptedStore({ dataDir: rig.dataDir, key: present(key) });
   const files: string[] = [];
-  const open = [...busy];
-  busy.clear(); // what the disk holds is looked at past the other program
   for (const file of readdirSync(rig.dataDir).filter((other) => other.endsWith(".enc"))) {
-    const text = await enc.readEncrypted(file).then(
+    const text = await readPastOthers.call(enc, file).then(
       (bytes) => bytes.toString("latin1"),
       () => "",
     );
     if (text.replaceAll(RULE, "").includes(name)) files.push(file.replace(/\.enc$/, ""));
   }
-  for (const file of open) busy.add(file);
   const tables: string[] = [];
   const db = new DatabaseSync(join(rig.dataDir, "her.db"), { readOnly: true });
   try {
@@ -621,6 +620,70 @@ describe("'forget that last message' that she could not finish before she closed
   );
 
   it(
+    "takes no conversation with it when what is left of it can't be read at her start",
+    async () => {
+      const { rig, daemon } = await rigged();
+      await closedUnfinished(rig, daemon);
+      busy.clear();
+      busy.add(NOTED);
+      const again = await start(rig);
+      // As long as another program has it, nothing is done without it.
+      await new Promise((later) => setTimeout(later, 400));
+      expect(existsSync(join(rig.dataDir, NOTED))).toBe(true);
+      const prompts: string[] = [];
+      present(scripts.get(again)).onPrompt = ({ text }) => {
+        prompts.push(text);
+        return Promise.resolve("Good morning.");
+      };
+      await say(again, "Good morning, what is on today?");
+      expect((await whereOnDisk(rig, "boil an egg")).files).toContain("conversation");
+
+      busy.clear();
+      await vi.waitFor(async () => {
+        expect(existsSync(join(rig.dataDir, NOTED))).toBe(false);
+        expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      }, 10_000);
+      await present(again.getBrain()).saveChain;
+      // Nor is it in what she recalled for the message he sent before then.
+      expect(prompts.join()).toContain(GONE);
+      for (const words of ["boil an egg", "what is on today"]) {
+        expect((await whereOnDisk(rig, words)).files, words).toContain("conversation");
+      }
+      expect(said(again)).toEqual([FIRST, "Good morning, what is on today?"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "is still finished when the name in it is erased before she closes",
+    async () => {
+      const { rig, daemon } = await rigged();
+      const earlier = `I have a dentist appointment with ${STAYS} tomorrow`;
+      await say(daemon, earlier);
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, LAST);
+      busy.add("open-loops.enc");
+      vi.spyOn(RetryWhenFree.prototype, "schedule").mockReturnValue(undefined);
+      const { waiting } = await present(daemon.getBrain()).forgetLastTurn();
+      expect(waiting).toEqual(["unfinished matters"]);
+      await erase(daemon, GONE);
+      // What it waits for is told apart by no word of his.
+      expect((await whereOnDisk(rig, "interview")).files).toEqual(["open-loops"]);
+      await daemon.stop();
+      vi.mocked(RetryWhenFree.prototype.schedule).mockRestore();
+
+      busy.clear();
+      const again = await start(rig);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect((await whereOnDisk(rig, STAYS)).files).toEqual(
+        expect.arrayContaining(["conversation", "open-loops"]),
+      );
+      expect(said(again)).toEqual([earlier]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
     "waits on when the files are still busy then, and asked again takes no other message",
     async () => {
       const { rig, daemon } = await rigged();
@@ -704,7 +767,8 @@ describe("'forget that last message' that she could not finish before she closed
         busy.add("open-loops.enc");
         vi.spyOn(RetryWhenFree.prototype, "schedule").mockReturnValue(undefined);
         await present(daemon.getBrain()).forgetLastTurn();
-        expect((await whereOnDisk(rig, GONE)).files).toContain("forget-later");
+        expect(existsSync(join(rig.dataDir, NOTED))).toBe(true);
+        expect((await whereOnDisk(rig, GONE)).files).toEqual(["open-loops"]);
         const again = (): Promise<unknown> =>
           forgetAll ? rpc(daemon, "chat.forgetAll", {}) : erase(daemon, GONE);
         // She took it out of memory with the message; that it is still in the file is said.

@@ -8,7 +8,8 @@ import type { Memory, MessagesBehind } from "./schemas.ts";
  * is known by a digest: the words themselves stay in the note alone.
  */
 
-const markOf = (text: string): string =>
+/** What tells a text from another without giving it away. */
+export const markOf = (text: string): string =>
   createHash("sha256").update(normalize(text)).digest("hex").slice(0, 16);
 
 const marksOf = (note: Memory): Set<string> =>

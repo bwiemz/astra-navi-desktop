@@ -26,7 +26,7 @@ const FILE = "forget-later.enc";
 const LEFT: ForgetLeft = {
   since: "2026-12-24T09:00:00.000Z",
   until: Date.parse("2026-12-24T09:05:00.000Z"),
-  said: "Call Marten",
+  marks: ["0123456789abcdef"],
   left: ["journal", "companionState"],
 };
 const busy = (): Promise<never> =>
@@ -41,14 +41,12 @@ describe("ForgetsLeft", () => {
     expect(existsSync(join(dir, FILE))).toBe(false);
     await before.keep([LEFT]);
     expect([before.goesOnWith(LEFT.since), before.goesOnWith(undefined)]).toEqual([true, false]);
-    expect(before.holdsWords).toBe(true);
 
     const after = open();
     expect(await after.takeUp()).toEqual([LEFT]);
     expect(await after.takeUp()).toEqual([]);
     const { since, until } = LEFT;
     await after.keep([{ since, until, left: ["journal"] }]);
-    expect(after.holdsWords).toBe(false);
     await after.keep([]);
     expect(existsSync(join(dir, FILE))).toBe(false);
     expect(after.goesOnWith(LEFT.since)).toBe(false);
@@ -62,8 +60,10 @@ describe("ForgetsLeft", () => {
     const read = vi.spyOn(enc, "readEncrypted").mockImplementation(busy);
     const after = open();
     await expect(after.takeUp()).rejects.toThrow("EBUSY");
-    expect(after.holdsWords).toBe(true); // for all she knows
-    await expect(after.keep([{ ...LEFT, left: ["notes"] }])).rejects.toThrow(FILE);
+    // Nor is it deleted for having nothing to keep.
+    for (const forgets of [[{ ...LEFT, left: ["notes"] }], []]) {
+      await expect(after.keep(forgets)).rejects.toThrow(FILE);
+    }
     read.mockRestore();
     expect(await after.takeUp()).toEqual([LEFT]);
     expect(readdirSync(dir).filter((name) => name.startsWith("forget-later"))).toEqual([FILE]);
