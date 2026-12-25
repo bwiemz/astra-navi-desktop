@@ -68,7 +68,10 @@ final class WatchQuestionTests: XCTestCase {
         let cut = idea(command: String(repeating: "a", count: HybridRecoveryProposal.previewLimit))
         XCTAssertTrue(cut.mayBeCutShort)
         XCTAssertFalse(idea(command: String(repeating: "a", count: 499)).mayBeCutShort)
-        XCTAssertEqual(WatchQuestion(.recovery(cut)).place, .atThePC)
+        XCTAssertEqual(WatchQuestion(.recovery(cut)).place, .wholeAtThePC)
+        // What only the PC may decide says so, however long it is.
+        let secret = idea(command: cut.proposedCommandPreview, pcOnly: true)
+        XCTAssertEqual(WatchQuestion(.recovery(secret)).place, .atThePC)
 
         // Refused before anything is sent: this store has nothing to send with.
         let store = StationCredentialStore(secrets: NothingKept())
