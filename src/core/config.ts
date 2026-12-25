@@ -272,6 +272,8 @@ export const ConfigSchema = z.object({
   tier10: Tier10ConfigSchema,
   /** One-time migration marker for checking pre-existing `tier10.microSandbox` availability. */
   microSandboxChecked: z.boolean().default(false),
+  /** One-time migration marker for a single slot an older version saved on its own. */
+  singleSlotChecked: z.boolean().default(false),
   /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
   wave2: Wave2ConfigSchema,
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
@@ -380,6 +382,7 @@ function newConfig(): Config {
   const defaults = ConfigSchema.parse({});
   return {
     ...defaults,
+    singleSlotChecked: true,
     offline: { ...defaults.offline, autoDetectDefaultOff: true },
     providers: {
       ...defaults.providers,
@@ -606,14 +609,15 @@ export class ConfigStore {
     }
     // ONE-TIME: an older version wrote a single slot whenever the managed server was switched in
     // Settings, which offers no slot count, while an unsaved setup ran two. It goes to two once;
-    // a one written into the file later is kept.
-    const managed = this.current.inference.managedLlamaServer;
-    if (managed && managed.singleSlotChosen !== true && managed.parallelSlots === 1) {
+    // the marker is set without a one too, so that a one the owner writes later is kept.
+    if (this.current.singleSlotChecked !== true) {
+      const { inference } = this.current;
+      const managed = inference.managedLlamaServer;
       await this.update({
-        inference: {
-          ...this.current.inference,
-          managedLlamaServer: { ...managed, parallelSlots: 2, singleSlotChosen: true },
-        },
+        singleSlotChecked: true,
+        ...(managed?.parallelSlots === 1
+          ? { inference: { ...inference, managedLlamaServer: { ...managed, parallelSlots: 2 } } }
+          : {}),
       });
     }
     // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.
