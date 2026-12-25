@@ -29,7 +29,7 @@ export interface Setting {
 }
 
 const FORMAT_BY_EXTENSION: Readonly<Record<string, SettingsFormat>> = {
-  json: "json", jsonc: "json", webmanifest: "json", uproject: "json", uplugin: "json", asmdef: "json",
+  json: "json", jsonc: "json", json5: "json", webmanifest: "json", uproject: "json", uplugin: "json", asmdef: "json",
   yml: "yaml", yaml: "yaml", meta: "yaml", unity: "yaml", prefab: "yaml", asset: "yaml", mat: "yaml",
   toml: "toml", lock: "toml",
   env: "env",
@@ -120,7 +120,7 @@ function readJsonSettings(text: string): Setting[] | null {
       at += 1;
       add(open === "[" ? "list" : "group", onlyPlain ? plain.join(", ") : "", "");
     } else {
-      const literal = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(at, at + 64))?.[0];
+      const literal = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(at, at + 64))?.[0];
       if (literal === undefined) fail();
       at += (literal ?? "").length;
       add("value", literal ?? "", "");
@@ -156,6 +156,16 @@ interface ValueSpot {
 
 const REST_AFTER_QUOTED_RE = /^\s*[,;)]*\s*(?:(?:#|;|\/\/|\/\*|--).*)?$/;
 
+/**
+ * What stands behind a value and is no part of it. A comment needs a space before it: "a#b" and
+ * "https://x" are values. Right behind the "=" it needs one after it: "#00ff00" is a colour.
+ */
+const COMMENT_RE = {
+  yaml: /(?:^|\s)#.*$/,
+  ini: /(?:\s(?:[#;]|\/\/|\/\*)|^(?:[#;]|\/\/)(?=\s|$)).*$/,
+  other: /(?:\s#|^#(?=\s|$)).*$/,
+} as const;
+
 /** Reads one value that starts at `start` and may go on to `limit` (the end of its line). */
 function valueSpot(text: string, start: number, limit: number, format: SettingsFormat): ValueSpot {
   const first = text[start] ?? "";
@@ -168,14 +178,7 @@ function valueSpot(text: string, start: number, limit: number, format: SettingsF
     }
   }
   let raw = text.slice(start, limit);
-  // A comment needs a space before it: "a#b" and "https://x" are values.
-  const comment =
-    format === "yaml" || format === "toml" || format === "env"
-      ? /(?:^|\s)#.*$/
-      : format === "text"
-        ? null
-        : /\s(?:#|;|\/\/|\/\*).*$/;
-  if (comment) raw = raw.replace(comment, "");
+  if (format !== "text") raw = raw.replace(COMMENT_RE[format === "yaml" || format === "ini" ? format : "other"], "");
   raw = raw.trimEnd();
   return { end: start + raw.length, value: raw, quote: "" };
 }
@@ -229,6 +232,8 @@ const YAML_KEY_RE = /^(\s*)((?:-\s+)*)(?:"([^"]+)"|'([^']+)'|([^\s#:'"{}[\],&*!|
 const YAML_ITEM_RE = /^(\s*)-(?=\s|$)\s*/;
 const YAML_BLOCK_RE = /^[|>][+-]?\d*[+-]?\s*(?:#.*)?$/;
 
+const indentOf = (line: string): number => line.length - line.trimStart().length;
+
 function readYamlSettings(text: string): Setting[] {
   const out: Setting[] = [];
   const parents: { indent: number; name: string; at: number }[] = [];
@@ -240,7 +245,7 @@ function readYamlSettings(text: string): Setting[] {
     if (!block) return;
     const owner = out[block.at];
     const used = block.lines.filter((l) => l.trim());
-    const dent = Math.min(...used.map((l) => /^\s*/.exec(l)?.[0].length ?? 0));
+    const dent = Math.min(...used.map(indentOf));
     const shown = used.length > 0 ? block.lines.map((l) => l.slice(dent)).join(block.folded ? " " : "\n").trim() : "";
     if (owner) out[block.at] = { ...owner, value: shown };
     block = null;
@@ -255,7 +260,7 @@ function readYamlSettings(text: string): Setting[] {
     const lineStart = at;
     at += raw.length;
     const body = raw.slice(0, raw.length - lineEnding(raw).length);
-    const indent = /^\s*/.exec(body)?.[0].length ?? 0;
+    const indent = indentOf(body);
     if (block) {
       if (!body.trim() || indent > block.indent) {
         block.lines.push(body);
@@ -337,7 +342,8 @@ function singular(name: string): string {
   return name.replace(/s$/, "");
 }
 
-function isIndex(segment: string): boolean {
+/** "[2]" in a path is a place in a list. */
+export function isIndex(segment: string): boolean {
   return /^\[\d+\]$/.test(segment);
 }
 
@@ -398,8 +404,10 @@ export function settingsInside(setting: Setting, all: readonly Setting[]): Setti
   return inside.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value !== "") && !(isIndex(s.path[s.path.length - 1] ?? "") && lists.has(pathOf(s.path.slice(0, -1)))));
 }
 
-const NUMBER_RE = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const WORD_LITERAL_RE = /^(?:true|false|null)$/;
+/** "007" and "+49123" are read as other numbers, or not at all. */
+const NOT_AS_WRITTEN_RE = /^(?:\+[\d.]|-?0\d)[\d.eE+-]*$/;
 
 /**
  * The text that puts `value` where a setting's value stands, in that file's own way of writing it:
@@ -410,8 +418,8 @@ export function writeSettingValue(
   value: string,
   format: SettingsFormat,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string } {
-  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value);
   const { quote } = setting;
+  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value);
   if (format === "code") return writeCodeValue(setting, value);
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
   if (quote === '"') {
@@ -425,7 +433,7 @@ export function writeSettingValue(
     case "toml":
       return { ok: true, text: literal && value !== "null" ? value : JSON.stringify(value) };
     case "yaml":
-      return { ok: true, text: value === "" || /^[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) ? JSON.stringify(value) : value };
+      return { ok: true, text: value === "" || /^(?!-\d+(?:\.\d+)?$)[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) || (NOT_AS_WRITTEN_RE.test(value) && !NOT_AS_WRITTEN_RE.test(setting.value)) ? JSON.stringify(value) : value };
     case "env":
       return { ok: true, text: /[\s#"'$`]/.test(value) ? JSON.stringify(value) : value };
     default:
