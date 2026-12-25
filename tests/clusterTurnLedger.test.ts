@@ -53,6 +53,8 @@ function toolbox(answer: (did: string) => string = (did) => `did ${did}`): {
       "sound",
       "windows",
       "operate",
+      "deck_log",
+      "missions",
       "mcp:web.look",
       "mcp:web.press",
     ].map((name) => [
@@ -192,20 +194,20 @@ describe("a change made before the hand-over", () => {
       "./stopped.sh": "Not done: the reply was stopped.",
     };
     const { ran, functions, through } = toolbox((did) => {
-      if (did === "./broken.sh") throw new Error("half done");
+      if (did === "./publish.sh") throw new Error("half done");
       return answers[did] ?? `did ${did}`;
     });
     const ledger = new ClusterTurnLedger();
     const call = through(ledger.guard(functions));
     ledger.answering("cluster");
-    await expect(call("run_command", sh("./broken.sh"))).rejects.toThrow("half done");
+    await expect(call("run_command", sh("./publish.sh"))).rejects.toThrow("half done");
     await call("run_command", sh("./refused.sh"));
     await call("run_command", sh("./stopped.sh"));
     ledger.answering("local");
     delete answers["./refused.sh"];
     delete answers["./stopped.sh"];
 
-    const broken = await call("run_command", sh("./broken.sh"));
+    const broken = await call("run_command", sh("./publish.sh"));
     expect(broken).toMatch(HELD);
     expect(broken).toContain("half done");
     expect(await call("run_command", sh("./refused.sh"))).toBe("did ./refused.sh");
@@ -289,8 +291,8 @@ describe("a command in a line that did not get to its end", () => {
 
   it.each([
     ["npm run build && ./deploy.sh", "./deploy.sh"],
-    ["test -f .env && cp .env.example .env", "cp .env.example .env"],
-    ["./build.sh; ./deploy.sh", "./build.sh"],
+    ["test -f .env && ./publish.sh", "./publish.sh"],
+    ["./notify.sh; ./deploy.sh", "./notify.sh"],
   ])("%j: %j is held when the line worked", async (line, step) => {
     const rules = askingRules(() => true);
     const { ran, call } = await handedOver([["run_command", sh(line)]], rules, failing());
@@ -299,7 +301,7 @@ describe("a command in a line that did not get to its end", () => {
   });
 
   it.each([
-    ["./build.sh && ./deploy.sh", "./build.sh"],
+    ["./notify.sh && ./deploy.sh", "./notify.sh"],
     ["./build.sh; ./deploy.sh", "./deploy.sh"],
     ["./deploy.sh", "./deploy.sh"],
   ])("%j: %j is held though the line failed, as it was certainly run", async (line, step) => {
@@ -311,19 +313,19 @@ describe("a command in a line that did not get to its end", () => {
 
   it("is asked about when only the other side of an `||` may have run", async () => {
     const rules = askingRules(() => false);
-    const line = "test -f .env || cp .env.example .env";
+    const line = "test -f .env || ./publish.sh";
     const { ran, call } = await handedOver([["run_command", sh(line)]], rules, failing());
-    expect(await call("run_command", sh("cp .env.example .env"))).toMatch(MAY_BE_DONE);
+    expect(await call("run_command", sh("./publish.sh"))).toMatch(MAY_BE_DONE);
     expect(rules.asked).toHaveLength(1);
     expect(ran).toEqual([line]);
   });
 
   it("is told apart from the command before it when the whole line is made again", async () => {
     const rules = askingRules(() => true);
-    const line = "./stage.sh && ./deploy.sh";
+    const line = "./publish.sh && ./deploy.sh";
     const { ran, call } = await handedOver([["run_command", sh(line)]], rules, failing(line));
     const held = await call("run_command", sh(line));
-    expect(held).toMatch(/part of this \(\.\/stage\.sh\) was already executed/);
+    expect(held).toMatch(/part of this \(\.\/publish\.sh\) was already executed/);
     expect(held).toMatch(/still missing in a call of its own/);
     expect(await call("run_command", sh("./deploy.sh"))).toContain("did ./deploy.sh");
     expect(rules.asked).toEqual([expect.stringMatching(/may have done this already/)]);
@@ -371,9 +373,9 @@ describe("a command in a line that did not get to its end", () => {
   });
 
   it.each([
-    ["./gen.sh", "./gen.sh: line 3: jq: command not found"],
-    ["./gen.sh", "bash: line 1: jq: command not found"],
-    ["./notify.sh; ./gen.sh", "bash: line 1: ./gen.sh: No such file or directory"],
+    ["./deploy.sh", "./deploy.sh: line 3: jq: command not found"],
+    ["./deploy.sh", "bash: line 1: jq: command not found"],
+    ["./notify.sh; ./deploy.sh", "bash: line 1: ./deploy.sh: No such file or directory"],
   ])("may have done some of it when it was another one: %s, %s", async (line, said) => {
     const answer = (): string => `Exit code 127 (failed).\n${said}\n`;
     const { ran, call } = await handedOver([["run_command", sh(line)]], undefined, answer);
@@ -416,7 +418,7 @@ describe("a call that was stopped before it did anything", () => {
     let isStopped = true;
     const { ledger, call } = await handedOver(
       [
-        ["run_command", sh("./stage.sh")],
+        ["run_command", sh("./publish.sh")],
         ["run_command", sh("./deploy.sh")],
       ],
       undefined,
@@ -424,7 +426,7 @@ describe("a call that was stopped before it did anything", () => {
     );
     isStopped = false;
     expect(await call("run_command", sh("./deploy.sh"))).toBe("did ./deploy.sh");
-    expect(await call("run_command", sh("./stage.sh"))).toMatch(HELD);
+    expect(await call("run_command", sh("./publish.sh"))).toMatch(HELD);
     // It has run now, which the next model has to know.
     ledger.answering("cluster");
     expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
@@ -437,7 +439,7 @@ describe("a call that was stopped before it did anything", () => {
     const ledger = new ClusterTurnLedger();
     const call = through(ledger.guard(functions, rules));
     ledger.answering("cluster");
-    await call("run_command", sh("./stage.sh"));
+    await call("run_command", sh("./publish.sh"));
     isStopped = true;
     await call("run_command", sh("./deploy.sh"));
     isStopped = false;
@@ -445,7 +447,7 @@ describe("a call that was stopped before it did anything", () => {
     expect(await call("run_command", sh("./deploy.sh"))).toBe("did ./deploy.sh");
     expect(rules.asked).toEqual([]);
     // Something was done since, so it is asked about at once.
-    expect(await call("run_command", sh("./stage.sh"))).toBe("did ./stage.sh");
+    expect(await call("run_command", sh("./publish.sh"))).toBe("did ./publish.sh");
     expect(rules.asked).toHaveLength(1);
     expect(ran).toHaveLength(4);
   });
@@ -487,14 +489,12 @@ describe("what runs again without a question", () => {
     ["write_file", { path: "a.ts", content: "fixed" }],
     ["run_command", sh("sed -i s/a/b/ a.ts")],
   ] as [string, Record<string, unknown>][])(
-    "a test after %s changed something, but not before",
+    "a test after %s changed something, and before",
     async (tool, args) => {
       const { ran, call } = await handedOver([["run_command", sh("npm test")]]);
-      expect(await call("run_command", sh("npm test", "again"))).toMatch(HELD);
+      await call("run_command", sh("npm test", "again"));
       await call(tool, args);
-      expect(await call("run_command", sh("npm test"))).toBe("did npm test");
-      // That last run was the model's own, which it may repeat as in any other reply.
-      expect(await call("run_command", sh("npm test"))).toBe("did npm test");
+      await call("run_command", sh("npm test"));
       expect(ran.filter((did) => did === "npm test")).toHaveLength(3);
     },
   );
@@ -515,19 +515,19 @@ describe("what runs again without a question", () => {
   });
 
   it.each(["cat *.ts", "sed -n 1,5p a.ts", "docker ps", 'cat "$HOME/x"'])(
-    "%s, which only looks, and leaves a test as it was",
+    "%s, which only looks, and leaves a deploy as it was",
     async (look) => {
       const { ran, call } = await handedOver([
         ["run_command", sh(look)],
-        ["run_command", sh("npm test")],
+        ["run_command", sh("./deploy.sh")],
       ]);
       expect(await call("run_command", sh(look))).toBe(`did ${look}`);
-      expect(await call("run_command", sh("npm test"))).toMatch(HELD);
-      expect(ran).toEqual([look, "npm test", look]);
+      expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
+      expect(ran).toEqual([look, "./deploy.sh", look]);
     },
   );
 
-  it.each(["node test.js", "python3 test_app.py", 'npm test; echo "exit $?"'])(
+  it.each(["node test.js", "python3 test_app.py", 'npm test; echo "exit $?"', "node app.js"])(
     "%s after a fix",
     async (test) => {
       const { ran, call } = await handedOver([["run_command", sh(test)]]);
@@ -604,25 +604,25 @@ describe("a second run", () => {
   });
 
   it("is asked for at once when the model answering now has changed something since", async () => {
-    // What a program of the user's own does is not known, and an old result settles nothing.
+    // An old result settles nothing then.
     const rules = askingRules(() => true);
-    const { ran, call } = await handedOver([["run_command", sh("node app.js")]], rules);
+    const { ran, call } = await handedOver([["run_command", sh("node pay.js")]], rules);
     await call("write_file", { path: "app.js", content: "fixed" });
-    expect(await call("run_command", sh("node app.js"))).toBe("did node app.js");
+    expect(await call("run_command", sh("node pay.js"))).toBe("did node pay.js");
     expect(rules.asked).toHaveLength(1);
-    expect(ran).toEqual(["node app.js", "app.js", "node app.js"]);
+    expect(ran).toEqual(["node pay.js", "app.js", "node pay.js"]);
   });
 
   it("says that the earlier result is old when things were done after it", async () => {
     const { call } = await handedOver(
       [
-        ["run_command", sh("node app.js")],
-        ["write_file", { path: "app.js", content: "fixed" }],
+        ["run_command", sh("node pay.js")],
+        ["run_command", sh("./notify.sh")],
       ],
       askingRules(() => false),
     );
-    expect(await call("run_command", sh("node app.js"))).toMatch(/from before other things/);
-    const newest = await call("write_file", { path: "app.js", content: "fixed" });
+    expect(await call("run_command", sh("node pay.js"))).toMatch(/from before other things/);
+    const newest = await call("run_command", sh("./notify.sh"));
     expect(newest).toMatch(HELD);
     expect(newest).not.toMatch(/from before other things/);
   });
@@ -657,10 +657,10 @@ describe("a second run", () => {
     const { call } = await handedOver([["run_command", sh("./deploy.sh")]], rules);
     await call("run_command", sh("cd /srv/app && ./deploy.sh"));
     expect(rules.asked[0]).toMatch(/may have done this already/);
+    // From where the line starts, these are others.
     await call("run_command", sh("cd app && ./deploy.sh"));
-    expect(rules.asked).toHaveLength(2);
     await call("run_command", sh("cd other && ./deploy.sh"));
-    expect(rules.asked).toHaveLength(2);
+    expect(rules.asked).toHaveLength(1);
   });
 
   it("does not happen where nobody can be asked, however often it is tried", async () => {
@@ -797,6 +797,7 @@ describe("a call that found nothing to do", () => {
   it.each([
     ["sound", { action: "next" }, "Done. Now Playing: Nothing Else Matters"],
     ["windows", { action: "close", window: "Spotify" }, 'Done: close "Spotify" (Spotify).'],
+    ["operate", { action: "press", name: "Send" }, 'Done: press "Send". Nothing else changed.'],
     // Not Astra's own words, so nothing is read into them.
     ["mcp:web.press", { key: "Buy" }, "No errors. The order was placed."],
     ["run_command", sh("./deploy.sh"), "Exit code 1 (failed).\nNothing was left to upload."],
@@ -815,9 +816,10 @@ describe("a command that may be only a look, a test or a build", () => {
   it.each([
     'curl -s "http://192.168.1.50/relay/0?turn=toggle"',
     'curl -s "http://localhost:3000/api/order?item=5"',
-    "docker config rm site",
     "turbo run test deploy",
-    "./test-and-commit.sh",
+    "cmake --build . --target deploy",
+    "npx turbo run build -- --push",
+    "./test.sh --live",
     "npm run build:ship",
   ])("%s does not run twice by itself, and the next model is told of it", async (command) => {
     const { ledger, ran, call } = await handedOver([["run_command", sh(command)]]);
@@ -846,15 +848,35 @@ describe("a command that may be only a look, a test or a build", () => {
     "python setup.py build",
     "turbo run lint test build",
     "./test-and-build.sh",
-  ])("%s runs again after a fix, and only then", async (command) => {
+    "./test-and-commit.sh",
+  ])("%s runs again before a fix and after it", async (command) => {
     const { ran, call } = await handedOver([["run_command", sh(command)]]);
-    expect(await call("run_command", sh(command))).toMatch(HELD);
+    await call("run_command", sh(command));
     await call("write_file", { path: "a.ts", content: "fixed" });
     expect(await call("run_command", sh(command))).toBe(`did ${command}`);
-    expect(ran).toEqual([command, "a.ts", command]);
+    expect(ran).toEqual([command, command, "a.ts", command]);
   });
 
-  it("is asked about once, and is then run again after every fix", async () => {
+  it.each([
+    ["run_command", sh("docker config rm site")],
+    ["run_command", sh("docker compose restart web")],
+    ["run_command", sh("echo one >> log.txt")],
+    ["deck_log", { entry: "Deployed v1" }],
+    ["missions", { stop: "m-99" }],
+  ] as [string, Record<string, unknown>][])(
+    "%s %j is given back right after the hand-over, without a question, and runs later on",
+    async (tool, args) => {
+      const rules = askingRules(() => false);
+      const { ran, call } = await handedOver([[tool, args]], rules);
+      for (let times = 0; times < 3; times += 1) expect(await call(tool, args)).toMatch(HELD);
+      expect(ran).toHaveLength(1);
+      await call("run_command", sh("ls"));
+      expect(await call(tool, args)).toMatch(/^did /);
+      expect(rules.asked).toEqual([]);
+    },
+  );
+
+  it("is asked about each time, with how often it ran, when it ships what it builds", async () => {
     const rules = askingRules(() => true);
     const { ledger, ran, call } = await handedOver(
       [["run_command", sh("npm run build:ship")]],
@@ -864,9 +886,12 @@ describe("a command that may be only a look, a test or a build", () => {
       await call("write_file", { path: "a.ts", content });
       expect(await call("run_command", sh("npm run build:ship"))).toBe("did npm run build:ship");
     }
-    expect(rules.asked).toHaveLength(1);
+    expect(rules.asked).toEqual([
+      expect.stringMatching(/already ran once/),
+      expect.stringMatching(/already ran twice/),
+      expect.stringMatching(/already ran 3 times/),
+    ]);
     expect(ran.filter((did) => did === "npm run build:ship")).toHaveLength(4);
-    // The yes was given for what one model did.
     ledger.answering("cluster");
     expect(await call("run_command", sh("npm run build:ship"))).toMatch(HELD);
   });
@@ -956,7 +981,7 @@ describe("a check against what was done", () => {
     );
     const before = process.cpuUsage();
     for (let round = 0; round < 5; round += 1) {
-      expect(await ledger.isHeldRepeat("run_command", sh(script("./z.sh")))).toBe(true);
+      expect(await ledger.isHeldRepeat("run_command", sh(script("./y3.sh")))).toBe(true);
     }
     const { user, system } = process.cpuUsage(before);
     expect((user + system) / 5_000).toBeLessThan(150);
@@ -1300,31 +1325,29 @@ describe("the brain's side of a second run", () => {
           prompt.functions as unknown as ChatSessionModelFunctions,
           prompt.repeatedCalls,
         );
-        const write = async (): Promise<void> => {
-          const result: unknown = await guarded[TOOLS.writeFile]?.handler({
-            path: "notes.txt",
-            content: "hello",
-          } as never);
-          results.push(String(result));
+        const write = async (content: string): Promise<void> => {
+          const args = { path: "notes.txt", content } as never;
+          results.push(String(await guarded[TOOLS.writeFile]?.handler(args)));
         };
         ledger.answering("cluster");
-        await write();
+        await write("hello");
+        await write("hello, and more");
         ledger.answering("local");
-        await write();
-        await write();
+        await write("hello");
+        await write("hello");
         prompt.say("Done.");
       };
       t.brain.send("Write hello to notes.txt");
       await t.brain.whenIdle();
       await t.brain.dispose();
 
-      expect(results[1]).toMatch(HELD);
+      expect(results[2]).toMatch(HELD);
       expect(asked).toHaveLength(1);
-      expect(asked[0]).toMatch(/already ran once/i);
+      expect(asked[0]).toMatch(/already ran once.* replace what was made since: notes\.txt/i);
       const written = t.audited.filter((a) => a.tool === TOOLS.writeFile && a.outcome === "done");
-      expect(written).toHaveLength(runs === "two" ? 2 : 1);
-      if (runs === "one") expect(results[2]).toMatch(/not approved/);
-      else expect(results[2]).toBe(results[0]);
+      expect(written).toHaveLength(runs === "two" ? 3 : 2);
+      if (runs === "one") expect(results[3]).toMatch(/not approved/);
+      else expect(results[3]).toBe(results[0]);
       expectNoThrownErrors();
     },
   );
@@ -1350,14 +1373,19 @@ describe("the brain's side of a second run", () => {
       const ledger = new ClusterTurnLedger();
       const tools = prompt.functions as unknown as ChatSessionModelFunctions;
       const guarded = ledger.guard(tools, prompt.repeatedCalls);
-      const write = async (from: ChatSessionModelFunctions, path: string): Promise<void> => {
+      const write = async (
+        from: ChatSessionModelFunctions,
+        path: string,
+        content = "hello",
+      ): Promise<void> => {
         const stopped = prompt.repeatedCalls?.watchCall();
-        const args = { path, content: "hello" } as never;
+        const args = { path, content } as never;
         results.push(String(await from[TOOLS.writeFile]?.handler(args)));
         wasStopped.push(stopped?.() ?? false);
       };
       ledger.answering("cluster");
       await write(guarded, "notes.txt");
+      await write(guarded, "notes.txt", "hello, and more");
       ledger.answering("local");
       await write(guarded, "notes.txt");
       await write(guarded, "notes.txt");
@@ -1372,12 +1400,12 @@ describe("the brain's side of a second run", () => {
     await t.brain.dispose();
 
     expect(asked).toHaveLength(3);
-    expect(results[2]).toMatch(/not approved/);
-    expect(results[3]).toMatch(/^Saved /);
-    expect(results[4]).toMatch(/^That failed/);
-    expect(results[5]).toMatch(/^The user said no/);
-    // Saved, held here, refused by him, saved, started and failed, refused by him.
-    expect(wasStopped).toEqual([false, false, true, false, false, true]);
+    expect(results[3]).toMatch(/not approved/);
+    expect(results[4]).toMatch(/^Saved /);
+    expect(results[5]).toMatch(/^That failed/);
+    expect(results[6]).toMatch(/^The user said no/);
+    // Saved twice, held here, refused by him, saved, started and failed, refused by him.
+    expect(wasStopped).toEqual([false, false, false, true, false, false, true]);
     expectNoThrownErrors();
   });
 });

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import { ToolLoopGuard } from "../src/core/grammarGuard.ts";
-import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
+import { extractRequestedRepeatCount, timesAskedForDeed } from "../src/core/repeatRequest.ts";
 import {
   buildToolActionDedupKey,
   DEFAULT_MAX_TOOL_STEPS,
@@ -615,5 +615,15 @@ describe("a job that was cut off", () => {
     guard.startOver();
     for (let time = 0; time < 3; time += 1) expect(look()).toBe(true);
     expect(look()).toBe(false);
+  });
+
+  it.each([
+    ["Pay it twice please", ["pay"], 2],
+    ["pay anna three times, and then deploy", ["pay"], 3],
+    ["pay anna three times, and then deploy", ["deploy"], 1],
+    ["deploy it", ["deploy"], 1],
+    ["test it twice", ["deploy"], 1],
+  ])("%j asks for %j %i times", (request, named, times) => {
+    expect(timesAskedForDeed(request, named)).toBe(times);
   });
 });

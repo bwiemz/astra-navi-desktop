@@ -15,7 +15,7 @@ import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
-import { extractRequestedRepeatCount } from "../repeatRequest.ts";
+import { extractRequestedRepeatCount, timesAskedForDeed } from "../repeatRequest.ts";
 import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import {
   MARKS_TAINT_SOURCE,
@@ -489,7 +489,12 @@ export async function assembleToolsAndPromptPhase(
       }),
   );
   // Outside the loop guard: a job started over from the top is no loop, and is told what is done.
-  const functions = ctx.repeatedCalls.ledger.guard(hardened, ctx.repeatedCalls);
+  const functions = ctx.repeatedCalls.ledger.guard(hardened, {
+    ...ctx.repeatedCalls,
+    timesAskedFor: (named) =>
+      timesAskedForDeed(brain.requestOwnWords || ctx.effectiveMessageText, named),
+    onCut: () => loopGuard.startOver(),
+  });
   if (signal.aborted) return { earlyReturn: true };
   ctx.functions = functions;
   brain.offeredNow = Object.keys(functions);

@@ -6,6 +6,8 @@
  * work until six" and "skip this song and mute the notifications until lunch" ask for one of each.
  */
 
+import { wordsIn } from "./commandWords.ts";
+
 type Asked = "next" | "previous" | "ring" | "send" | "remind";
 
 const ASKED_FOR_BY: Readonly<Record<string, Asked>> = {
@@ -220,4 +222,16 @@ export function extractRequestedRepeatCount(
     askedBefore ||= names;
   }
   return count;
+}
+
+/** In the name of a deed these do not say which one it is. */
+const NO_DEED_NAME = /^(?:code|for|http|real|run|set|start|the|to)$/;
+
+/** How often he asks for the deed that `named` are the words of; 1 where he does not name it. */
+export function timesAskedForDeed(request: string, named: readonly string[]): number {
+  const stems = named.filter((word) => !NO_DEED_NAME.test(word)).map((word) => word.slice(0, 5));
+  const naming = request
+    .split(CLAUSE_END_RE)
+    .filter((clause) => wordsIn(clause).some((word) => stems.some((stem) => word.startsWith(stem))));
+  return Math.max(1, ...naming.map((clause) => extractRequestedRepeatCount(clause, "", {})));
 }
