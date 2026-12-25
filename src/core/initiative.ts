@@ -23,8 +23,19 @@ import { playTime } from "./gameWatch.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import { toldInWords, type ToldInWords } from "./toldInWords.ts";
-import { listOfWords, takeOut, type WordsKept } from "./wordsKept.ts";
+import { listOfWords, takeOut, type KeptWords, type WordsKept } from "./wordsKept.ts";
 import type { DetailItem } from "../shared/ipc.ts";
+
+/** Whether what she holds with these words, since `heldAt`, goes. */
+type HeldGoes = (words: KeptWords, heldAt?: string) => boolean;
+
+/** The words of one thing held for later, wherever it waits. */
+export function wordsHeld(
+  { text, plain }: { text: string; plain?: string | undefined },
+  seen: readonly VisualCaptureTarget[] = [],
+): KeptWords {
+  return [text, plain, ...seen.map(({ title }) => title)];
+}
 
 export interface ProactiveDeliveryRecord {
   episodeId: number | null;
@@ -1729,17 +1740,10 @@ export class Initiative {
    * or waiting for her to be free. A summary that tells several held things goes whole; those of
    * them that stay are not told by it, so they are held no longer either.
    */
-  dropHeld(goes: (words: readonly string[], heldAt?: string) => boolean): number {
+  dropHeld(goes: HeldGoes): number {
     return this.withHeld(() => {
-      const gone = (event: Queued): boolean =>
-        goes(
-          [event.text, event.plain ?? ""],
-          this.heldRecords.get(event.heldIds?.[0] ?? "")?.heldAt,
-        );
-      const untold = [...this.held.filter(gone), ...this.waiting.filter(gone)];
-      const digested =
-        this.arbiter?.dropHeld((item) => goes([item.text, item.plain], item.queuedAt)) ?? [];
-      const inHand = this.inHand.filter(gone);
+      const { untold, inHand } = this.untoldThat(goes);
+      const digested = this.arbiter?.dropHeld((item) => this.digestedGoes(item, goes)) ?? [];
       for (const event of inHand) this.erasedInHand.add(event);
       if (untold.length + digested.length + inHand.length === 0) return 0;
       this.held.splice(
@@ -1754,6 +1758,8 @@ export class Initiative {
       );
       for (const event of untold) {
         for (const key of keysOf(event)) this.lastRaised.delete(key);
+      }
+      for (const event of [...untold, ...inHand]) {
         for (const id of event.heldIds ?? []) this.heldRecords.delete(id);
       }
       for (const id of digested) {
@@ -1764,6 +1770,31 @@ export class Initiative {
       this.heldEdits += 1;
       return untold.length + digested.length + inHand.length;
     });
+  }
+
+  /** The words of what `dropHeld` would take. */
+  findHeld(goes: HeldGoes): string[] {
+    const { untold, inHand } = this.untoldThat(goes);
+    const digested = (this.arbiter?.heldState().items ?? []).filter((item) =>
+      this.digestedGoes(item, goes),
+    );
+    return [...untold, ...inHand, ...digested].map(({ text, plain }) => plain ?? text);
+  }
+
+  private digestedGoes(item: DigestItem, goes: HeldGoes): boolean {
+    return goes(wordsHeld(item, this.digestMarks.get(item.id)?.seenOnScreen), item.queuedAt);
+  }
+
+  private untoldThat(goes: HeldGoes): { untold: Queued[]; inHand: Queued[] } {
+    const gone = (event: Queued): boolean =>
+      goes(
+        wordsHeld(event, event.seenOnScreen),
+        this.heldRecords.get(event.heldIds?.[0] ?? "")?.heldAt,
+      );
+    return {
+      untold: [...this.held.filter(gone), ...this.waiting.filter(gone)],
+      inHand: this.inHand.filter((event) => !this.erasedInHand.has(event) && gone(event)),
+    };
   }
 
   private refundTacticalSlot(event: Queued): void {
@@ -1786,6 +1817,7 @@ export class Initiative {
     this.draining = true;
     try {
       while (this.waiting.length > 0) {
+        this.inHand = [];
         const tacticalOnlyWaiting = this.waiting.every((entry) => entry.kind === "tactical");
         if (!tacticalOnlyWaiting) {
           // Measured on a clock that never jumps, so a changed system time cannot stall this.
@@ -2029,6 +2061,7 @@ export class Initiative {
       }
     } finally {
       this.draining = false;
+      this.inHand = [];
     }
   }
 }

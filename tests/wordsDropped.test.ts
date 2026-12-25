@@ -11,7 +11,14 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { Initiative, type InitiativeDeps } from "../src/core/initiative.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
 import { wordsInText } from "../src/core/wordsInRows.ts";
-import { allWords, goes, listOfWords, logOfWords, textsIn } from "../src/core/wordsKept.ts";
+import {
+  allWords,
+  goes,
+  listOfWords,
+  logOfWords,
+  textsIn,
+  type KeptWords,
+} from "../src/core/wordsKept.ts";
 import {
   describeKeptPlaces,
   describeUncheckedCopies,
@@ -247,19 +254,38 @@ describe("what she is about to tell", () => {
     };
     return { arbiter, initiative, told, raise, free: () => free() };
   }
-  const holds = (word: string) => (words: readonly string[]) =>
-    words.some((text) => text.includes(word));
+  const holds = (word: string) => (words: KeptWords) => words.some((text) => text?.includes(word));
 
   it("is not told once it is erased, and the rest that waited with it is", async () => {
     const { initiative, told, raise, free } = rig(IDLE);
     raise("Call Marten");
     raise("Call Anna");
     await Promise.resolve();
+    // A preview names what is only waiting for its turn as well.
+    expect(initiative.findHeld(holds("Marten"))).toEqual(["Call Marten"]);
     expect(initiative.dropHeld(holds("Marten"))).toBe(1);
+    expect(initiative.findHeld(holds("Marten"))).toEqual([]);
     free();
     await vi.waitFor(() => expect(told.join()).toContain("Call Anna"));
     expect(told.join()).not.toContain("Marten");
     expect(initiative.dropHeld(holds("Marten"))).toBe(0);
+    // What he was told is held no longer.
+    await vi.waitFor(() => expect(initiative.findHeld(holds("Anna"))).toEqual([]));
+  });
+
+  it("goes for the title of a window it was seen in, too", () => {
+    const { arbiter, initiative } = rig({ ...IDLE, inMeeting: true });
+    const seenOnScreen = [{ source: "front_window" as const, title: "Letter to Marten" }];
+    initiative.raise({
+      kind: "alert",
+      requested: false,
+      key: "1",
+      text: "It is due",
+      seenOnScreen,
+    });
+    expect(initiative.findHeld(holds("Marten"))).toEqual(["It is due"]);
+    expect(initiative.dropHeld(holds("Marten"))).toBe(1);
+    expect(arbiter.queuedCount).toBe(0);
   });
 
   it("leaves the digest without the item, and the others in it", () => {
@@ -268,6 +294,7 @@ describe("what she is about to tell", () => {
       initiative.raise({ kind: "alert", requested: false, key: name, text: `${name} wrote` });
     }
     expect(arbiter.queuedCount).toBe(2);
+    expect(initiative.findHeld(holds("Marten"))).toEqual(["Marten wrote"]);
     expect(initiative.dropHeld(holds("Marten"))).toBe(1);
     expect(arbiter.queuedDigest().map(({ text }) => text)).toEqual(["Anna wrote"]);
     expect(JSON.stringify(initiative.heldState())).not.toContain("Marten");

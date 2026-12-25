@@ -77,8 +77,11 @@ async function start(rig: Rig): Promise<AstraDaemon> {
     Promise.resolve(texts.map(() => Float32Array.from([0.25, -0.5, 0.75, -1])));
   const script = scriptModel(daemon);
   scripts.set(daemon, script);
-  script.onPrompt = ({ text }) =>
-    Promise.resolve(`Noted: ${[GONE, STAYS].filter((name) => text.includes(name)).join()}.`);
+  // To his own words only: her notes on what he said before stand below them.
+  script.onPrompt = ({ text }) => {
+    const [said = ""] = text.split("\n");
+    return Promise.resolve(`Noted: ${[GONE, STAYS].filter((name) => said.includes(name)).join()}.`);
+  };
   return daemon;
 }
 
@@ -111,7 +114,8 @@ async function countIn(daemon: AstraDaemon, name: string): Promise<Record<string
 async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   const tomorrow = new Date(Date.now() + 86_400_000);
   const words = `call ${name} about the boat`;
-  await say(daemon, `I still have to ${words} tomorrow.`);
+  const matter = name === GONE ? "a job interview with" : "a presentation for";
+  await say(daemon, `I have ${matter} ${name} tomorrow`);
   await present(daemon.getReminders()).add(words, tomorrow);
   await present(daemon.getAgenda()).add(words, tomorrow, null, false);
   present(daemon.getFastVoiceTimers()).setTimer(3_600_000, words);
@@ -160,23 +164,25 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   new DreamingJournal(daemon.getStore()).record({ kind: "promotion", summary: words });
   const senses = present(inside.companionSenses);
   senses.configure({ notificationsEnabled: true });
+  senses.setDndState({ manualDnd: true }); // so that it waits for him, and is not told meanwhile
   senses.receiveNotification(
     { app: "Messages", title: name, text: words },
     { id: "phone-1", name: "His phone" },
   );
   const { bridge } = inside.syncConnectors.ensureSyncSubsystem();
-  await bridge.ingestOfflinePhoneTurns({
+  const id = name.replace(" ", "-");
+  const heard = await bridge.ingestOfflinePhoneTurns({
     deviceId: "phone-1",
     turns: [
-      { id: `turn-${name}`, said: words, reply: `Yes, ${name}.`, at: new Date().toISOString() },
+      { id: `turn-${id}`, said: words, reply: `Yes, ${name}.`, at: new Date().toISOString() },
     ],
   });
   const published = bridge.publishOpenLoop({
-    id: `loop-${name.replace(" ", "-")}`,
+    id: `loop-${id}`,
     topic: words,
     expiresAt: tomorrow.toISOString(),
   });
-  expect(published.ok).toBe(true);
+  expect([heard.accepted, published.ok]).toEqual([1, true]);
 }
 
 /** The files and tables of a stopped or running data folder that hold `name`, opened. */
@@ -184,6 +190,8 @@ async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; t
   const [key] = dataKeysOf(rig);
   const enc = new EncryptedStore({ dataDir: rig.dataDir, key: present(key) });
   const files: string[] = [];
+  const open = [...busy];
+  busy.clear(); // what the disk holds is looked at past the other program
   for (const file of readdirSync(rig.dataDir).filter((other) => other.endsWith(".enc"))) {
     const text = await enc.readEncrypted(file).then(
       (bytes) => bytes.toString("latin1"),
@@ -191,6 +199,7 @@ async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; t
     );
     if (text.includes(name)) files.push(file.replace(/\.enc$/, ""));
   }
+  for (const file of open) busy.add(file);
   const tables: string[] = [];
   const db = new DatabaseSync(join(rig.dataDir, "her.db"), { readOnly: true });
   try {

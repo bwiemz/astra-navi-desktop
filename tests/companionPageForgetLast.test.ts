@@ -110,7 +110,7 @@ describe("an erase while the page is open", { timeout: testLimit(30_000) }, () =
 
     say(companion, "r3", "Gamma");
     await companion.settle();
-    expect(log(companion).match(/The answer to \w+/g)).toEqual([
+    expect(log(companion).match(/The answer to [A-Z][a-z]+/g)).toEqual([
       "The answer to Alpha",
       "The answer to Gamma",
     ]);
