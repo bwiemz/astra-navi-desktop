@@ -343,7 +343,8 @@ export async function filtersInCopy(
  * where the merge is made. Git hands it three files by name; they go along, and the result back.
  *
  * Some also write the result to the file itself (`%P`), as npm-merge-driver does, since git is
- * about to do that anyway. Here it is not yet: the file is then put back as it was.
+ * about to do that anyway. Here it is not yet: the file is then put back as it was, and taken
+ * away again where there was none.
  */
 export function mergeDriversFor(config: readonly GitSetting[], repoRoot: string): GitSetting[] {
   return config.map((setting) => {
@@ -351,14 +352,16 @@ export function mergeDriversFor(config: readonly GitSetting[], repoRoot: string)
     if (!/^merge\..+\.driver$/s.test(key) || !value) return setting;
     const command = [
       `astra_from=$PWD; ${inOwnersFolder(repoRoot)}`,
-      `astra_own=$astra_from/.astra-own`,
+      `astra_own=$astra_from/.astra-own; astra_was=1`,
       `if [ -f ./%P ]; then cp -p ./%P "$astra_own" || exit 1; fi`,
+      `[ -e ./%P ] || [ -L ./%P ] || astra_was=`,
       `cp "$astra_from"/%O "$astra_from"/%A "$astra_from"/%B . || exit 1`,
       "(",
       value,
       ")",
       'astra_result=$?; cp %A "$astra_from"/%A; rm -f %O %A %B',
       `if [ -f "$astra_own" ]; then cmp -s "$astra_own" ./%P || cp -p "$astra_own" ./%P; fi`,
+      `[ -n "$astra_was" ] || rm -f ./%P`,
       'rm -f "$astra_own"; exit $astra_result',
     ];
     return { key, value: command.join("\n") };
