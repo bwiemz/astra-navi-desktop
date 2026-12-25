@@ -15,6 +15,7 @@ import {
   type StationAlert,
   type StationDeps,
 } from "../src/core/station.ts";
+import { Taken } from "../src/core/station/httpShared.ts";
 import { encodeWav16kMono, MAX_VOICE_BYTES } from "../src/core/voiceWav.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { KEY_WITHIN_MS, SESSION_IDLE_MS, WRONG_TRIES_ALLOWED } from "../src/core/stationAccount.ts";
@@ -823,9 +824,18 @@ describe("talking to her from a device", () => {
     expect(said).toHaveLength(3);
     // Without an id, or with something that is none, nothing is taken for a repeat.
     for (const none of [undefined, "", "1", 7, { id }, "a b c d e f g h", "x".repeat(65)]) {
+      harness.clock.now += 61_000;
+      said.length = 0;
       expect(await say(two.token, { text: "again", id: none })).toBe(202);
+      expect(await say(two.token, { text: "again", id: none })).toBe(202);
+      expect(said).toEqual(["again", "again"]);
     }
-    expect(said).toHaveLength(10);
+  });
+
+  it("remembers the last messages it took, and no more than it has room for", () => {
+    const taken = new Taken(3);
+    for (const key of ["a", "b", "c", "c", "d"]) taken.add(key);
+    expect(["a", "b", "c", "d"].filter((key) => taken.has(key))).toEqual(["b", "c", "d"]);
   });
 
   it("refuses an empty message, one that is too long, and one that is not text", async () => {

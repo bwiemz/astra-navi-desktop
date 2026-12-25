@@ -699,7 +699,8 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
   it("says once that an utterance is full, keeps what fitted in, and takes the next one", async () => {
     const heard: { turnId: string; frames: number }[] = [];
     const { port, pinHex, pairAndSignIn } = await setupStation({
-      onVoiceStreamTurn: (turn) => void heard.push({ turnId: turn.turnId, frames: turn.frames.length }),
+      onVoiceStreamTurn: (turn) =>
+        void heard.push({ turnId: turn.turnId, frames: turn.frames.length }),
     });
     const owner = await pairAndSignIn("Owner Phone", "owner", "owner-1");
     const conn = await openTestWss({
@@ -714,7 +715,14 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
 
     const errors: unknown[] = [];
     const talk = async (turnId: string, frames: number): Promise<void> => {
-      ws.sendJson({ type: "start", turnId, codec: "opus", sampleRate: 48_000, frameMs: 20, raw: true });
+      ws.sendJson({
+        type: "start",
+        turnId,
+        codec: "opus",
+        sampleRate: 48_000,
+        frameMs: 20,
+        raw: true,
+      });
       for (let i = 0; i < frames; i += 1) ws.sendBinary(Buffer.from([0x78, 0x01, 0x02]));
       ws.sendJson({ type: "end", turnId });
       for (;;) {

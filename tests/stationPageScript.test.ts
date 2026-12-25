@@ -4191,7 +4191,9 @@ describe("her words on the page", () => {
       "(evil.example)",
     ]);
     // Signs that turn the reading direction stay inside the link and never reach the host.
-    expect(words.all("to").some((one) => /[\u202a-\u202e\u2066-\u2069]/.test(one.textContent))).toBe(false);
+    expect(
+      words.all("to").some((one) => /[\u202a-\u202e\u2066-\u2069]/.test(one.textContent)),
+    ).toBe(false);
     expect(STATION_STYLE).toMatch(/\.rich a,\s*\.rich \.to \{\s*unicode-bidi: isolate;/);
   });
 
@@ -4327,7 +4329,10 @@ describe("talking to her from the page", () => {
   });
 
   const lines = (page: Page): string[] =>
-    page.byId("thread").all("trouble").map((one) => one.textContent);
+    page
+      .byId("thread")
+      .all("trouble")
+      .map((one) => one.textContent);
 
   it("listens for a minute at a time, says so before, and sends what it heard", async () => {
     const { page, did } = await inApp();
@@ -4368,7 +4373,10 @@ describe("talking to her from the page", () => {
   const inBrowser = async (): Promise<{ page: Page; mic: ReturnType<typeof fakeMicrophone> }> => {
     const mic = fakeMicrophone();
     const page = openPage({ paired: true, ...mic.extras });
-    page.answers["POST /api/voice/ticket"] = () => ({ status: 200, data: { ok: true, ticket: "t".repeat(30) } });
+    page.answers["POST /api/voice/ticket"] = () => ({
+      status: 200,
+      data: { ok: true, ticket: "t".repeat(30) },
+    });
     await settle();
     await page.signIn();
     await greeted(page);
@@ -4419,7 +4427,9 @@ describe("talking to her from the page", () => {
 
   it("claims to have heard nothing when the microphone was never opened", async () => {
     const mic = fakeMicrophone();
-    mic.extras.navigatorExtras["mediaDevices"] = { getUserMedia: () => new Promise(() => undefined) };
+    mic.extras.navigatorExtras["mediaDevices"] = {
+      getUserMedia: () => new Promise(() => undefined),
+    };
     const page = openPage({ paired: true, ...mic.extras });
     await settle();
     await page.signIn();
@@ -4822,7 +4832,12 @@ describe("one line above the message box, and the sheets", () => {
   it("lets nothing overtake a message that waits", async () => {
     const page = openPage({
       paired: true,
-      stored: { "aichan.station.outbox": JSON.stringify([{ id: "1", text: "first" }, { id: "2", text: "second" }]) },
+      stored: {
+        "aichan.station.outbox": JSON.stringify([
+          { id: "1", text: "first" },
+          { id: "2", text: "second" },
+        ]),
+      },
     });
     await settle();
     await page.signIn();
@@ -4855,7 +4870,9 @@ describe("one line above the message box, and the sheets", () => {
     page.byId("say").value = "one";
     page.byId("say-form").fire("submit");
     await settle();
-    const ids = page.asked.filter((asked) => asked.path === "/say").map((asked) => String(asked.body["id"]));
+    const ids = page.asked
+      .filter((asked) => asked.path === "/say")
+      .map((asked) => String(asked.body["id"]));
     expect(ids).toHaveLength(3);
     for (const id of ids) expect(id).toMatch(/^[\w-]{8,64}$/);
     expect(ids[1]).toBe(ids[0]);
@@ -4864,7 +4881,10 @@ describe("one line above the message box, and the sheets", () => {
   });
 
   it("pushes no waiting message out for a new one", async () => {
-    const items = Array.from({ length: 20 }, (_, at) => ({ id: String(at), text: `message ${at}` }));
+    const items = Array.from({ length: 20 }, (_, at) => ({
+      id: String(at),
+      text: `message ${at}`,
+    }));
     const page = openPage({
       paired: true,
       stored: { "aichan.station.outbox": JSON.stringify(items) },
@@ -4880,11 +4900,16 @@ describe("one line above the message box, and the sheets", () => {
       page.byId("say").value = text;
       page.byId("say-form").fire("submit");
     }
-    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual(
-      items.map((item) => item.text),
-    );
+    expect(
+      page
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent),
+    ).toEqual(items.map((item) => item.text));
     expect(page.byId("say").value).toBe("one too many");
-    expect(page.byId("thread").all("trouble")[0]?.textContent).toContain("This one stays in the box.");
+    expect(page.byId("thread").all("trouble")[0]?.textContent).toContain(
+      "This one stays in the box.",
+    );
   });
 
   it("tries again by itself, with growing pauses, what the PC did not take", async () => {
@@ -4907,7 +4932,12 @@ describe("one line above the message box, and the sheets", () => {
     // Not a flood, however long it goes on.
     await vi.advanceTimersByTimeAsync(600_000);
     expect(said(page).length).toBeLessThan(20);
-    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual(["one"]);
+    expect(
+      page
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent),
+    ).toEqual(["one"]);
 
     // While there is no stream from the PC nothing is tried; the next one starts it again.
     const tried = said(page).length;
