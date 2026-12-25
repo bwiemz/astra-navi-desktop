@@ -86,6 +86,10 @@ const PIECE_BY_PIECE: ReadonlySet<string> = flagNames("add checkout restore rese
 const ONLY_PATHS: ReadonlySet<string> = flagNames("add commit status restore");
 /** Subcommands that copy what is in the repository to somewhere the rules may not cover. */
 const COPIES: ReadonlySet<string> = flagNames("fast-export bundle");
+/** Subcommands of which each is read in its own way. */
+const OTHERS: ReadonlySet<string> = flagNames(
+  "annotate archive blame cat-file format-patch grep ls-files range-diff rev-parse",
+);
 /** Subcommands that show nothing of what is in the files, or only what is asked for above. */
 const SHOWS_NONE: ReadonlySet<string> = flagNames(
   `add am apply bisect branch bugreport check-attr check-ignore check-mailmap check-ref-format
@@ -99,6 +103,16 @@ const SHOWS_NONE: ReadonlySet<string> = flagNames(
    unpack-objects update-index update-ref update-server-info var verify-commit verify-pack
    verify-tag version worktree write-tree`,
 );
+/** Flags of `ls-files` with which it names what it was told of, or what it could be. */
+const LISTING: ReadonlySet<string> = flagNames(
+  `c cached m modified d deleted o others z s stage u unmerged t v f exclude-standard full-name
+   deduplicate error-unmatch abbrev eol`,
+);
+/** Whether git itself has a command of that name. */
+export function isSubcommand(name: string): boolean {
+  const known = [SHOW_CHANGES, MAY_SHOW_CHANGES, COPIES, SHOWS_NONE];
+  return known.some((some) => some.has(name)) || OTHERS.has(name);
+}
 /** Subcommands that compare or search the files of the work tree, besides what git has kept. */
 const IN_WORK_TREE: ReadonlySet<string> = flagNames(
   "diff difftool diff-files diff-index grep status add commit checkout restore reset stash",
@@ -132,12 +146,21 @@ export interface GitSetting {
   variable: (name: string) => string | undefined;
   /** What may be another way by then: the files, or what git keeps as well. */
   changed: "nothing" | "files" | "everything";
+  /** True when it may have been told of files that it is told to ignore. */
+  tookIgnored: boolean;
   /** Takes what a step costs from what may be worked out for one line; throws at its end. */
   spend: (work: number) => void;
 }
 
+/** What git shows that is one of the names it prints, given from `folder`. */
+export interface GitList {
+  folder: string;
+  operands: readonly Operand[];
+}
+
 export interface GitReading extends FileReading {
   subcommand: string;
+  list?: GitList;
   /** True when there is none where the line says it is: if the line makes it, who knows of what. */
   isNew?: boolean;
 }
@@ -177,6 +200,14 @@ function ledInto(top: string, spend: GitSetting["spend"]): (word: string) => str
     }
     return word;
   };
+}
+
+/** Whether git is told of files with this that it is otherwise told to ignore. */
+export function takesIgnored(subcommand: string, line: readonly string[]): boolean {
+  const read = new ReadArgs(line, {});
+  if (subcommand === "add" || subcommand === "stage") return read.has("f", "force");
+  if (subcommand === "stash") return read.has("a", "all");
+  return subcommand === "update-index";
 }
 
 export function gitReading(line: readonly string[], setting: GitSetting): GitReading {
@@ -246,7 +277,8 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
   // With only the repository named, the folder git runs in is taken for its work tree.
   const top = tree ?? (kept === null ? natural : folder);
   const rest = args.slice(at + 1).map(ledInto(top, spend));
-  const own: Repository = { folder, loose, home, top, magic, changed, spend };
+  const { tookIgnored } = setting;
+  const own: Repository = { folder, loose, home, top, magic, changed, tookIgnored, spend };
   const way = relative(setting.workspace, setting.folder);
   // What the shell's variables say is not on the line, and nothing goes to another drive.
   const isTold = variable("GIT_DIR") !== undefined || variable("GIT_WORK_TREE") !== undefined;
@@ -282,6 +314,7 @@ interface Repository {
   top: string;
   magic: ReadonlySet<PathspecMagic>;
   changed: GitSetting["changed"];
+  tookIgnored: boolean;
   spend: GitSetting["spend"];
   /** Where git keeps what it knows, when the line says so. */
   gitDir?: string;
@@ -340,7 +373,7 @@ class GitCommand {
     this.start = start;
   }
 
-  reading(): FileReading {
+  reading(): Omit<GitReading, "subcommand"> {
     const { subcommand, args } = this;
     if (subcommand === "rev-parse") {
       return {
@@ -349,8 +382,9 @@ class GitCommand {
       };
     }
     if (subcommand === "ls-files") {
-      const paths = new ReadArgs(args, { short: "xX", long: flagNames("exclude exclude-from") });
-      return { operands: [], prints: this.namesIn(paths.operands) };
+      const read = new ReadArgs(args, { short: "xX", long: flagNames("exclude exclude-from") });
+      const list = this.listed(read);
+      return { operands: [], prints: this.namesIn(read.operands), ...(list ? { list } : {}) };
     }
     if (subcommand === "grep") return { operands: this.grep() };
     if (subcommand === "archive") {
@@ -405,11 +439,31 @@ class GitCommand {
       const { specs } = this.words(read);
       // It names files from the top, wherever it runs.
       const isHere = this.at.folder === this.at.top || read.has("relative");
-      const prints = read.has("name-only") ? this.namesIn(isHere ? specs : []) : undefined;
-      return { operands: this.changes(), ...(prints ? { prints } : {}) };
+      const operands = this.changes();
+      if (!read.has("name-only")) return { operands };
+      const prints = this.namesIn(isHere ? specs : []);
+      if (!subcommand.startsWith("diff-") && subcommand !== "diff") return { operands, prints };
+      const named = this.eachReading(read, (words) => this.changed(read, words, ""));
+      const folder = read.has("relative") ? this.at.folder : this.at.top;
+      return { operands, prints, list: { folder, operands: named } };
     }
     // Any other is a name someone gave to a command (`alias.d = diff`), or to a program.
     return { operands: subcommand === "" || SHOWS_NONE.has(subcommand) ? [] : this.anythingKept() };
+  }
+
+  /** What `ls-files` names, as something git shows; null when git is not to be asked for it. */
+  private listed(read: ReadArgs): GitList | null {
+    const { folder, top, loose, changed } = this.at;
+    const others = read.has("o", "others");
+    const isKnown =
+      read.items.every((item) => "operand" in item || LISTING.has(item.flag)) &&
+      (folder === top || !read.has("full-name")) &&
+      // Of the files it was not told of there may be others by then.
+      (!others || (read.has("exclude-standard") && changed === "nothing"));
+    if (loose || !isKnown) return null;
+    const names = namesOnly(this.kept.held(others));
+    const limits = this.limits(read.operands, null, ".");
+    return { folder, operands: this.shows(names, limits, { command: null }) };
   }
 
   /** The files a list of names is about, for what is done with them next. */
@@ -504,8 +558,15 @@ class GitCommand {
     const last = (flags: readonly string[]): number =>
       read.items.findLastIndex((item) => "flag" in item && flags.includes(item.flag));
     const patched = last(isStash ? STASH_PATCH_FLAGS : PATCH_FLAGS);
+    // With only the names asked for git leaves out the patch, whichever comes last, unless it is
+    // told in between to show nothing (`-s`, or any beginning of `--no-patch`).
+    const isNames =
+      read.has("name-only", "name-status") &&
+      !read.items.some((item) => "flag" in item && /^(?:L|s|no-.*)$/.test(item.flag));
     const shows =
-      patched === -1 ? byItself && last(OUTLINE_FLAGS) === -1 : patched > last(NO_PATCH);
+      patched === -1
+        ? byItself && last(OUTLINE_FLAGS) === -1
+        : patched > last(NO_PATCH) && !isNames;
     if (shows) {
       const lines = read.values("L").filter((range) => range.includes(":"));
       if (lines.length > 0) {
@@ -618,7 +679,8 @@ class GitCommand {
         const limits = this.limits(specs, null, ".");
         if (outside && revisions.length === 0) {
           const operands = this.onDisk(specs, limits);
-          return [...named, ...operands.map((one) => (ignored ? { ...one, ignored } : one))];
+          const how = ignored ? { ignored } : { notIgnored: true as const };
+          return [...named, ...operands.map((one) => ({ ...one, ...how }))];
         }
         const names =
           revisions.length > 0

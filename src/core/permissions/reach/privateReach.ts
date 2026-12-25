@@ -1,10 +1,11 @@
-import { basename, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExclusionPolicy } from "../../exclusionPolicy.ts";
 import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFolders.ts";
 import { commandReach, type Lookup } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
-import { findKeptPrivate } from "./keptFiles.ts";
+import { findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
+import { lookUp } from "./onDisk.ts";
 import {
   ANY,
   MAX_PATH_LENGTH,
@@ -172,11 +173,43 @@ async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): 
   return onDisk(policy, lookup, wait);
 }
 
+/** Of so many private places it is found out whether git is told to ignore them. */
+const MOST_IGNORED = 8;
+
 async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
+  const { path, rest } = lookup;
+  // Where to start is known only without a wildcard, and that is gone through at any rate.
+  const notIgnored = lookup.notIgnored && rest.length === 0;
+  const ignored = new Set<string>();
+  for (;;) {
+    const { finding, at } = await placeOnDisk(policy, lookup, wait, ignored);
+    if (at === null || !notIgnored || ignored.size === MOST_IGNORED) return finding;
+    if (hasOtherRules(at) || !(await isIgnoredBelow(path, at, wait.until))) return finding;
+    ignored.add(at);
+  }
+}
+
+/** Whether a file that is not git's may say what is left out at a path, or that it is not. */
+function hasOtherRules(path: string): boolean {
+  const folder = dirname(path);
+  if (folder === path) return false;
+  const files = [".ignore", ".fdignore", ".rgignore"];
+  return files.some((name) => lookUp(join(folder, name)) !== "nothing") || hasOtherRules(folder);
+}
+
+/** The first private place that is taken in, but for the `ignored` ones, and where it is. */
+async function placeOnDisk(
+  policy: ExclusionPolicy,
+  lookup: Lookup,
+  wait: Wait,
+  ignored: ReadonlySet<string>,
+): Promise<{ finding: Finding; at: string | null }> {
   const { path, rest, whole, maxDepth, repository, unsure, mayAppear } = lookup;
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
-  if (maxDepth === 0 || (rest.length === 0 && !whole)) return { answer: "no" };
+  if (maxDepth === 0 || (rest.length === 0 && !whole)) {
+    return { finding: { answer: "no" }, at: null };
+  }
   const taken = takenBy(lookup, policy.ignoresCase);
   const deepest = maxDepth === undefined ? undefined : maxDepth + rest.length;
   const levels = guessed || whole ? deepest : rest.length;
@@ -190,7 +223,7 @@ async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Prom
     followsLinks,
     ...(mayAppear ? { mayAppear } : {}),
     counts: (below, place) => {
-      const answer = taken(below, place);
+      const answer = ignored.has(place.written) ? "no" : taken(below, place);
       if (answer !== "no") answers.set(place, answer);
       return answer !== "no";
     },
@@ -199,15 +232,14 @@ async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Prom
     answers.get(place) === "yes" && !place.inDependency && !place.absent && unsure !== true;
   const place = places.find(isSure) ?? places[0];
   if (place) {
+    const { pattern, written } = place;
+    const named = shownPath(path, place.path);
     return {
-      answer: "private",
-      sure: isSure(place),
-      place: shownPath(path, place.path),
-      pattern: place.pattern,
-      folder,
+      finding: { answer: "private", sure: isSure(place), place: named, pattern, folder },
+      at: written,
     };
   }
-  return complete ? { answer: "no" } : { answer: "unknown", folder };
+  return { finding: complete ? { answer: "no" } : { answer: "unknown", folder }, at: null };
 }
 
 /** Whether a private file is among those git shows, which git knows and the disk does not. */
