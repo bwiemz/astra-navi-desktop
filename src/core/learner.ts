@@ -1,10 +1,14 @@
-import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
-import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "./erasureLiveSurfaces.ts";
-import { compileErasureTokenMatcher } from "./memory/policy.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import {
+  journalTurnText,
+  type LiveSurfaceExcerpt,
+  type LiveSurfacePreview,
+  type OwnerWordsPurgeResult,
+} from "./erasureLiveSurfaces.ts";
+import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
+import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   isHeldForReview,
@@ -439,9 +443,14 @@ export class Learner {
   private running: Promise<Learned | null> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private disposed = false;
-  private loadFailed = false;
+  /** The saved journal was busy when it was to be read: it is read, and joined to hers, before a save. */
+  private loadDeferred = false;
+  /** He asked for the saved journal to be forgotten and it was busy: the next save writes over it. */
+  private clearDeferred = false;
   private readonly pendingErasureTokenSets: string[][] = [];
   private readonly journal: SealedDocument;
+  /** Finishes an erase, or a clear, that a busy file held up. */
+  private readonly saveRetry = new RetryWhenFree(() => this.enqueue(() => this.save()));
 
   constructor(deps: LearnerDeps) {
     this.deps = deps;
@@ -454,41 +463,57 @@ export class Learner {
     for (const tokens of this.pendingErasureTokenSets) {
       const matcher = compileErasureTokenMatcher(tokens);
       if (matcher.tokens.length === 0) continue;
-      current = current.filter((turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`));
+      current = current.filter((turn) => !matcher.matches(journalTurnText(turn)));
     }
     return current;
   }
 
-  /** Reads back what an earlier session had not written up yet. */
-  async load(): Promise<void> {
+  /**
+   * The turns of the journal on disk, or null when there are none to read: there is no journal,
+   * or the one there does not open or is not one she can read (damaged, or written by a newer
+   * version). Such a copy is moved aside by the next save, and she goes on with a new journal.
+   * Throws only while the file cannot be read for now (in use, or her key is locked).
+   */
+  private async readSaved(): Promise<JournalTurn[] | null> {
     let text: string | null;
     try {
       text = await this.journal.read();
     } catch (error) {
-      this.loadFailed = true;
-      console.warn("[learner] could not read the journal:", error);
-      return;
+      if (this.journal.hasTransientReadFailure()) throw error;
+      console.warn("[learner] could not read the journal; starting a new one:", error);
+      return null;
     }
-    if (text === null) {
-      this.loadFailed = false;
-      return;
-    }
-    let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
+    if (text === null) return null;
     try {
-      parsed = JournalSchema.safeParse(JSON.parse(text));
+      const parsed = JournalSchema.safeParse(JSON.parse(text));
+      if (parsed.success) return parsed.data.turns;
+      console.warn("[learner] the journal is not in a usable form; starting a new one.");
     } catch (error) {
       console.warn("[learner] could not read the journal:", error);
-      parsed = null;
     }
-    this.loadFailed = false;
-    if (parsed?.success) {
-      this.turns = this.applyPendingErasures(parsed.data.turns).slice(-MAX_TURNS);
-      return;
-    }
-    // It opened but is not a journal she can read (damaged, or written by a newer version):
-    // she starts a new one, and the next save keeps his copy beside it.
-    if (parsed) console.warn("[learner] the journal is not in a usable form; starting a new one.");
     this.journal.keepAsideOnNextWrite();
+    return null;
+  }
+
+  /** Reads back what an earlier session had not written up yet. */
+  async load(): Promise<void> {
+    try {
+      const saved = await this.readSaved();
+      this.loadDeferred = false;
+      if (saved) this.turns = this.applyPendingErasures(saved).slice(-MAX_TURNS);
+    } catch (error) {
+      this.loadDeferred = true;
+      console.warn("[learner] the journal cannot be read for now:", error);
+    }
+  }
+
+  /** Joins the saved turns to hers when they could not be read at start. */
+  private joinSaved(saved: readonly JournalTurn[]): void {
+    const known = new Set(this.turns.map((turn) => `${turn.at}|${turn.said}`));
+    const earlier = this.applyPendingErasures([...saved]).filter(
+      (turn) => !known.has(`${turn.at}|${turn.said}`),
+    );
+    this.turns = [...earlier, ...this.turns].slice(-MAX_TURNS);
   }
 
   /** How many exchanges are waiting to be written up. */
@@ -534,6 +559,12 @@ export class Learner {
     this.working?.abort();
   }
 
+  /** Stops any writing-up, and resolves once nothing more is learned from it. */
+  async settle(): Promise<void> {
+    this.busy();
+    await this.running?.catch(() => undefined);
+  }
+
   /** The conversation has gone quiet: write things up if it stays that way. */
   rest(): void {
     if (this.disposed || this.turns.length === 0) return;
@@ -561,7 +592,7 @@ export class Learner {
     for (let i = 0; i < this.turns.length; i += 1) {
       const turn = this.turns[i];
       if (!turn) continue;
-      const hay = `${turn.said} ${turn.reply ?? ""}`;
+      const hay = journalTurnText(turn);
       if (matcher.matches(hay)) {
         count += 1;
         if (excerpts.length < 5) {
@@ -576,115 +607,81 @@ export class Learner {
     return { count, excerpts };
   }
 
-  /** Purges matching turns from memory and re-seals `journal.enc`, stopping any in-flight reflection. */
-  async purgeJournalForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult> {
+  /**
+   * Purges matching turns from memory and `journal.enc`, stopping any in-flight reflection.
+   * `executed` is false only while the saved journal cannot be read or written (in use, or her
+   * key is locked): the erase is then done when it is read back.
+   */
+  async purgeJournalForErasure(matchTokens: readonly string[]): Promise<OwnerWordsPurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-    this.busy();
-    await this.running?.catch(() => undefined);
-    await this.saveChain.catch(() => undefined);
+    await this.settle();
+    const keep = (turn: JournalTurn): boolean => !matcher.matches(journalTurnText(turn));
 
-    const beforeMem = this.turns.length;
-    this.turns = this.turns.filter((turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`));
-    let purgedCount = beforeMem - this.turns.length;
-
-    const hasDiskJournal =
-      this.loadFailed ||
-      this.journal.hasTransientReadFailure() ||
-      this.journal.sealed ||
-      existsSync(this.journal.plainFile);
-
-    if (hasDiskJournal) {
-      let diskText: string | null;
+    return this.enqueue(async () => {
+      const mine = this.turns.filter(keep);
+      const erased = this.turns.filter((turn) => !keep(turn));
+      const erasedTexts = new Set(erased.map((turn) => turn.said));
+      let purgedCount = erased.length;
+      this.turns = mine;
       try {
-        diskText = await this.journal.read();
-      } catch {
-        // journal.enc is busy/locked/unreadable: record pending erasure and report honestly as NOT done.
+        if (this.clearDeferred) {
+          await this.save();
+        } else {
+          const saved = (await this.readSaved()) ?? [];
+          const erasedOnDisk = saved.filter((turn) => !keep(turn));
+          for (const turn of erasedOnDisk) erasedTexts.add(turn.said);
+          if (this.loadDeferred) {
+            this.joinSaved(saved.filter(keep));
+            this.loadDeferred = false;
+          }
+          purgedCount = Math.max(purgedCount, erasedOnDisk.length);
+          // A copy she could not read is moved aside by this write, and looked through there.
+          if (purgedCount > 0 || this.journal.movesAsideOnNextWrite) await this.write();
+        }
+        purgedCount += await this.journal.dropKeptAside((text) => savedTextMatches(matcher, text));
+        const left = ((await this.readSaved()) ?? []).filter((turn) => !keep(turn)).length;
+        const residualCount = Math.max(left, this.turns.filter((turn) => !keep(turn)).length);
+        return {
+          executed: residualCount === 0,
+          purgedCount,
+          residualCount,
+          erasedTexts: [...erasedTexts],
+        };
+      } catch (error) {
+        console.warn("[learner] the journal could not be erased from for now:", error);
         this.pendingErasureTokenSets.push([...matcher.tokens]);
-        const memResidual = this.previewJournalErasure(matchTokens).count;
-        return { executed: false, purgedCount, residualCount: Math.max(memResidual, 1) };
+        this.saveRetry.schedule();
+        return { executed: false, purgedCount, residualCount: 1, erasedTexts: [...erasedTexts] };
       }
-
-      if (diskText !== null) {
-        let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
-        try {
-          parsed = JournalSchema.safeParse(JSON.parse(diskText));
-        } catch {
-          parsed = null;
-        }
-        if (!parsed?.success) {
-          this.pendingErasureTokenSets.push([...matcher.tokens]);
-          const memResidual = this.previewJournalErasure(matchTokens).count;
-          return { executed: false, purgedCount, residualCount: Math.max(memResidual, 1) };
-        }
-        const diskTurns = parsed.data.turns;
-        const keptDiskTurns = diskTurns.filter(
-          (turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`),
-        );
-        const diskPurged = diskTurns.length - keptDiskTurns.length;
-        if (this.loadFailed) {
-          // Recover non-matching earlier on-disk turns that were skipped when load() hit a busy lock.
-          const memKeys = new Set(this.turns.map((t) => `${t.at}|${t.said}`));
-          const recovered = keptDiskTurns.filter((t) => !memKeys.has(`${t.at}|${t.said}`));
-          this.turns = this.applyPendingErasures([...recovered, ...this.turns]).slice(-MAX_TURNS);
-          this.loadFailed = false;
-        }
-        if (diskPurged > 0 || purgedCount > 0) {
-          purgedCount = Math.max(purgedCount, diskPurged);
-          try {
-            await this.journal.write(JSON.stringify({ version: 1, turns: this.turns }));
-          } catch {
-            this.pendingErasureTokenSets.push([...matcher.tokens]);
-            return { executed: false, purgedCount: 0, residualCount: Math.max(diskPurged, 1) };
-          }
-        }
-        // Final on-disk verification pass.
-        try {
-          const finalText = await this.journal.read();
-          if (finalText !== null) {
-            const finalParsed = JournalSchema.safeParse(JSON.parse(finalText));
-            if (!finalParsed.success) {
-              return { executed: false, purgedCount, residualCount: 1 };
-            }
-            const diskResidual = finalParsed.data.turns.filter((turn) =>
-              matcher.matches(`${turn.said} ${turn.reply ?? ""}`),
-            ).length;
-            const memResidual = this.previewJournalErasure(matchTokens).count;
-            return {
-              executed: diskResidual === 0 && memResidual === 0,
-              purgedCount,
-              residualCount: Math.max(diskResidual, memResidual),
-            };
-          }
-        } catch {
-          return { executed: false, purgedCount, residualCount: 1 };
-        }
-      } else {
-        this.loadFailed = false;
-        if (purgedCount > 0) {
-          await this.persist();
-        }
-      }
-    } else if (purgedCount > 0) {
-      await this.persist();
-    }
-
-    const residualCount = this.previewJournalErasure(matchTokens).count;
-    return { executed: true, purgedCount, residualCount };
+    });
   }
 
-  /** Forgets the journal without writing it up, waiting for any in-flight reflection first. */
+  /**
+   * Forgets the journal without writing it up, waiting for any in-flight reflection first. The
+   * saved one is written over whether or not it could be read; while it is in use this throws,
+   * and it is written over once it is free.
+   */
   async clear(): Promise<void> {
-    this.busy();
-    await this.running?.catch(() => undefined);
-    this.turns = [];
-    await this.persist();
+    await this.settle();
+    try {
+      // In its turn: a save under way may join what it read to hers.
+      await this.enqueue(() => {
+        this.turns = [];
+        this.clearDeferred = true;
+        return this.save();
+      });
+    } catch (error) {
+      this.saveRetry.schedule();
+      throw error;
+    }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.busy();
-    await this.running?.catch(() => undefined);
+    this.saveRetry.stop();
+    await this.settle();
+    if (this.clearDeferred || this.pendingErasureTokenSets.length > 0) void this.persist();
     await this.saveChain;
   }
 
@@ -1106,37 +1103,46 @@ export class Learner {
     return lines.join("\n");
   }
 
+  /** Runs `work` after every journal save asked for before it. */
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.saveChain.then(work);
+    this.saveChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private write(): Promise<void> {
+    return this.journal.write(JSON.stringify({ version: 1, turns: this.turns }));
+  }
+
+  private async save(): Promise<void> {
+    if (this.clearDeferred) {
+      await this.journal.replace(JSON.stringify({ version: 1, turns: this.turns }));
+      this.clearDeferred = false;
+      this.loadDeferred = false;
+    } else {
+      if (this.loadDeferred || this.journal.hasTransientReadFailure()) {
+        const saved = await this.readSaved();
+        // Turns saved earlier are joined to hers first, never written over unread.
+        if (saved && this.loadDeferred) this.joinSaved(saved);
+        this.loadDeferred = false;
+      }
+      await this.write();
+      for (const tokens of this.pendingErasureTokenSets) {
+        const matcher = compileErasureTokenMatcher(tokens);
+        await this.journal.dropKeptAside((text) => savedTextMatches(matcher, text));
+      }
+    }
+    this.pendingErasureTokenSets.length = 0;
+    this.saveRetry.settle();
+  }
+
   private persist(): Promise<void> {
-    const journal = this.journal;
-    this.saveChain = this.saveChain
-      .then(async () => {
-        if (this.loadFailed || journal.hasTransientReadFailure()) {
-          // Do not clobber older on-disk turns while the startup lock has not yet been reconciled.
-          const diskText = await journal.read();
-          if (diskText !== null) {
-            let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
-            try {
-              parsed = JournalSchema.safeParse(JSON.parse(diskText));
-            } catch {
-              parsed = null;
-            }
-            if (parsed?.success) {
-              const memKeys = new Set(this.turns.map((t) => `${t.at}|${t.said}`));
-              const recovered = this.applyPendingErasures(parsed.data.turns).filter(
-                (t) => !memKeys.has(`${t.at}|${t.said}`),
-              );
-              this.turns = [...recovered, ...this.turns].slice(-MAX_TURNS);
-            } else {
-              journal.keepAsideOnNextWrite();
-            }
-          }
-          this.loadFailed = false;
-        }
-        const payload = JSON.stringify({ version: 1, turns: this.turns });
-        await journal.write(payload);
-      })
-      .catch((error: unknown) => console.warn("[learner] could not save the journal:", error));
-    return this.saveChain;
+    return this.enqueue(() => this.save()).catch((error: unknown) =>
+      console.warn("[learner] could not save the journal:", error),
+    );
   }
 
   /** Settles once every journal save asked for so far is written (or has failed and been said). */

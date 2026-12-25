@@ -1,0 +1,499 @@
+import { readFileSync } from "node:fs";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { COMPANION_STATE_SEALED_FILE, CompanionStateStore } from "../src/core/companionState.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { Learner, type JournalTurn } from "../src/core/learner.ts";
+import type { MemoryStore } from "../src/core/memory.ts";
+import type { Recall } from "../src/core/recall.ts";
+import type { DaemonIpcServer } from "../src/daemon/ipcServer.ts";
+import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import { asideCopies, expectKeptAsideOnce, sealedRig } from "./helpers/sealedAside.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+import { dataKeysOf, makeRig, newDaemon, rpc, scriptModel, type Rig } from "./helpers/zpDataDir.ts";
+
+const NAME = "Marten Holt";
+const JOURNAL = "journal.enc";
+const CONVERSATION = "conversation.enc";
+const clean = { readOutsideText: false, turnOfferedMcp: false, visualTaint: false };
+
+/** The sealed files another program has open: neither read nor written until taken out again. */
+const busy = new Set<string>();
+const dirs: string[] = [];
+const cleanups: (() => Promise<unknown>)[] = [];
+
+beforeEach(() => {
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const refusal = (): Promise<never> =>
+    Promise.reject(Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" }));
+  const { readEncrypted, writeEncrypted } = EncryptedStore.prototype;
+  vi.spyOn(EncryptedStore.prototype, "readEncrypted").mockImplementation(function (
+    this: EncryptedStore,
+    ...args
+  ) {
+    return busy.has(args[0]) ? refusal() : readEncrypted.apply(this, args);
+  });
+  vi.spyOn(EncryptedStore.prototype, "writeEncrypted").mockImplementation(function (
+    this: EncryptedStore,
+    ...args
+  ) {
+    return busy.has(args[0]) ? refusal() : writeEncrypted.apply(this, args);
+  });
+});
+
+afterEach(async () => {
+  busy.clear();
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+async function sealedFolder(): Promise<{ dir: string; enc: EncryptedStore }> {
+  const rig = await sealedRig();
+  cleanups.push(rig.cleanup);
+  return rig;
+}
+
+function textOf(enc: EncryptedStore, name: string): string {
+  return enc.readEncryptedSync(name).toString("utf8");
+}
+
+const turn = (said: string, more: Partial<JournalTurn> = {}): JournalTurn => ({
+  at: new Date().toISOString(),
+  said,
+  reply: "Noted.",
+  did: [],
+  readOutsideText: false,
+  ...more,
+});
+
+describe("her journal, when its file is damaged or in use", () => {
+  const journalist = async (rig: { dir: string; enc: EncryptedStore }): Promise<Learner> => {
+    const learner = new Learner({
+      memory: {} as MemoryStore,
+      recall: {} as Recall,
+      ask: async () => null,
+      journalFile: join(rig.dir, "journal.json"),
+      encryptedStore: rig.enc,
+      quietMs: 60_000,
+    });
+    cleanups.push(() => learner.dispose());
+    await learner.load();
+    return learner;
+  };
+  const journal = (...turns: JournalTurn[]): string => JSON.stringify({ version: 1, turns });
+
+  it("sets a file that does not open aside, and later sessions read the new one back", async () => {
+    const rig = await sealedFolder();
+    await writeFile(join(rig.dir, JOURNAL), "not one of her sealed files");
+    const original = readFileSync(join(rig.dir, JOURNAL));
+
+    const first = await journalist(rig);
+    first.record(turn("Anna Berg visits on Friday"));
+    first.record(turn(`${NAME} is diabetic`));
+    await first.flush();
+    expectKeptAsideOnce(rig.dir, JOURNAL, original);
+
+    const second = await journalist(rig);
+    expect(second.waiting).toBe(2);
+    expect(await second.purgeJournalForErasure([NAME])).toMatchObject({
+      executed: true,
+      purgedCount: 1,
+      residualCount: 0,
+      erasedTexts: [`${NAME} is diabetic`],
+    });
+    expect(textOf(rig.enc, JOURNAL)).toContain("Anna Berg");
+    expect(textOf(rig.enc, JOURNAL)).not.toContain(NAME);
+    // Nobody can read what a copy that does not open holds, so it stays his to look into.
+    expectKeptAsideOnce(rig.dir, JOURNAL, original);
+  });
+
+  it("does the same with one that opens but does not parse, and erases inside the copy", async () => {
+    for (const [saved, stays] of [
+      [`{"version":1,"turns":[{"said":"${NAME} is diabetic"`, false],
+      [JSON.stringify({ version: 99, turns: [], about: "Anna Berg" }), true],
+    ] as const) {
+      const rig = await sealedFolder();
+      await rig.enc.writeEncrypted(JOURNAL, saved);
+      const learner = await journalist(rig);
+      learner.record(turn("Good morning"));
+      await learner.flush();
+      expect(asideCopies(rig.dir, JOURNAL)).toHaveLength(1);
+      expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({
+        executed: true,
+        purgedCount: stays ? 0 : 1,
+        residualCount: 0,
+      });
+      expect(asideCopies(rig.dir, JOURNAL)).toHaveLength(stays ? 1 : 0);
+      expect(textOf(rig.enc, JOURNAL)).toContain("Good morning");
+    }
+  });
+
+  it("erases right after a start on a damaged file, before anything was written", async () => {
+    const rig = await sealedFolder();
+    await rig.enc.writeEncrypted(JOURNAL, `{"turns": "${NAME}"`);
+    const learner = await journalist(rig);
+    expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({
+      executed: true,
+      residualCount: 0,
+    });
+    expect(asideCopies(rig.dir, JOURNAL)).toEqual([]);
+  });
+
+  it("never sets a good one aside, and leaves it alone when nothing in it is erased", async () => {
+    const rig = await sealedFolder();
+    await rig.enc.writeEncrypted(JOURNAL, journal(turn("Anna Berg visits on Friday")));
+    const before = readFileSync(join(rig.dir, JOURNAL));
+    const learner = await journalist(rig);
+    expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({
+      executed: true,
+      purgedCount: 0,
+      residualCount: 0,
+    });
+    expect(readFileSync(join(rig.dir, JOURNAL)).equals(before)).toBe(true);
+    expect(asideCopies(rig.dir, JOURNAL)).toEqual([]);
+  });
+
+  it(
+    "only waits while the file is in use: nothing is lost, and the erase is finished",
+    async () => {
+      const rig = await sealedFolder();
+      await rig.enc.writeEncrypted(
+        JOURNAL,
+        journal(turn("Anna Berg visits on Friday"), turn(`${NAME} is diabetic`)),
+      );
+      const before = readFileSync(join(rig.dir, JOURNAL));
+      busy.add(JOURNAL);
+      const learner = await journalist(rig);
+      learner.record(turn("How do I boil an egg?"));
+      await learner.flush();
+      expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({
+        executed: false,
+        residualCount: 1,
+      });
+      expect(readFileSync(join(rig.dir, JOURNAL)).equals(before)).toBe(true);
+
+      busy.clear();
+      await vi.waitFor(() => expect(textOf(rig.enc, JOURNAL)).not.toContain(NAME), 5_000);
+      expect(textOf(rig.enc, JOURNAL)).toContain("Anna Berg");
+      expect(textOf(rig.enc, JOURNAL)).toContain("boil an egg");
+      expect(asideCopies(rig.dir, JOURNAL)).toEqual([]);
+    },
+    testLimit(20_000),
+  );
+
+  it("erases a turn where only what she did names him", async () => {
+    const rig = await sealedFolder();
+    const learner = await journalist(rig);
+    learner.record(
+      turn("Look it up", { did: [{ tool: "recall", detail: `about ${NAME}`, ok: true }] }),
+    );
+    learner.record(turn("Thanks"));
+    await learner.flush();
+    expect(learner.previewJournalErasure([NAME]).count).toBe(1);
+    expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({ purgedCount: 1 });
+    expect(textOf(rig.enc, JOURNAL)).not.toContain(NAME);
+    expect(textOf(rig.enc, JOURNAL)).toContain("Thanks");
+  });
+});
+
+describe("her sense of how things stand, when its file is in use at start", () => {
+  const FILE = COMPANION_STATE_SEALED_FILE;
+  const open = (
+    rig: { dir: string; enc: EncryptedStore },
+    loadRetryDelaysMs = [60_000],
+  ): CompanionStateStore => {
+    const store = new CompanionStateStore(join(rig.dir, "companion-state.json"), {
+      encryptedStore: rig.enc,
+      loadRetryDelaysMs,
+    });
+    cleanups.push(() => {
+      store.dispose();
+      return store.flush();
+    });
+    return store;
+  };
+  const saved = (enc: EncryptedStore): Record<string, unknown> =>
+    JSON.parse(textOf(enc, FILE)) as Record<string, unknown>;
+  /** A folder with a state of some weeks in it, and a store that found it in use. */
+  async function startWhileBusy(loadRetryDelaysMs?: number[]): Promise<{
+    rig: { dir: string; enc: EncryptedStore };
+    store: CompanionStateStore;
+  }> {
+    const rig = await sealedFolder();
+    const earlier = open(rig);
+    await earlier.load();
+    await earlier.update({
+      ...clean,
+      recentTopic: `visiting ${NAME}`,
+      rapportStyle: "dry humour",
+      trustTier: "trusted",
+    });
+    busy.add(FILE);
+    const store = open(rig, loadRetryDelaysMs);
+    await store.load();
+    expect(store.isLoadDeferred).toBe(true);
+    return { rig, store };
+  }
+
+  it(
+    "writes what it joined once the file is free, without waiting for another message",
+    async () => {
+      const { rig, store } = await startWhileBusy([20]);
+      await store.update({ ...clean, recentTopic: "a new bicycle" }).catch(() => undefined);
+      busy.clear();
+      await vi.waitFor(() => expect(saved(rig.enc)["recentTopic"]).toBe("a new bicycle"), 5_000);
+      expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", rapportStyle: "dry humour" });
+    },
+    testLimit(20_000),
+  );
+
+  it("takes back only the last message on 'forget that'", async () => {
+    const { rig, store } = await startWhileBusy();
+    await store
+      .update({ ...clean, recentTopic: "a new bicycle", turnId: "t1" })
+      .catch(() => undefined);
+    busy.clear();
+    await store.load();
+    expect(await store.rollbackLastTurn("t1")).toBe(true);
+    const after = {
+      recentTopic: `visiting ${NAME}`,
+      trustTier: "trusted",
+      rapportStyle: "dry humour",
+    };
+    expect(store.snapshot()).toMatchObject(after);
+    expect(saved(rig.enc)).toMatchObject(after);
+  });
+
+  it("erases from the file and from what 'forget that' brings back, and keeps the rest", async () => {
+    const { rig, store } = await startWhileBusy();
+    await store
+      .update({ ...clean, recentTopic: "a new bicycle", turnId: "t1" })
+      .catch(() => undefined);
+    busy.clear();
+    expect(await store.purgeForErasure([NAME])).toEqual({
+      executed: true,
+      purgedCount: 1,
+      residualCount: 0,
+    });
+    expect(textOf(rig.enc, FILE)).not.toContain(NAME);
+    await store.rollbackLastTurn("t1");
+    expect(textOf(rig.enc, FILE)).not.toContain(NAME);
+    expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", rapportStyle: "dry humour" });
+  });
+
+  it(
+    "says an erase is not done while the file is in use, and finishes it after",
+    async () => {
+      const { rig, store } = await startWhileBusy([20]);
+      expect(await store.purgeForErasure([NAME])).toMatchObject({
+        executed: false,
+        residualCount: 1,
+      });
+      expect(saved(rig.enc)["recentTopic"]).toContain(NAME);
+      busy.clear();
+      await vi.waitFor(() => expect(textOf(rig.enc, FILE)).not.toContain(NAME), 5_000);
+      expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", rapportStyle: "dry humour" });
+    },
+    testLimit(20_000),
+  );
+
+  it("does not write a state it never read over the saved one", async () => {
+    const { rig } = await startWhileBusy();
+    busy.clear();
+    const store = open(rig);
+    expect(await store.purgeForErasure([NAME])).toMatchObject({ executed: true, purgedCount: 1 });
+    expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", recentTopic: null });
+  });
+
+  it(
+    "forgets all of it once the file is free, whatever it holds",
+    async () => {
+      const { rig, store } = await startWhileBusy([20]);
+      await expect(store.forget()).rejects.toThrow("EBUSY");
+      expect(store.snapshot()).toMatchObject({ trustTier: "new", recentTopic: null });
+      busy.clear();
+      await vi.waitFor(() => expect(saved(rig.enc)["trustTier"]).toBe("new"), 5_000);
+      expect(textOf(rig.enc, FILE)).not.toContain(NAME);
+    },
+    testLimit(20_000),
+  );
+
+  it("tries once more at her stop", async () => {
+    const { rig, store } = await startWhileBusy();
+    await expect(store.forget()).rejects.toThrow("EBUSY");
+    store.dispose();
+    busy.clear();
+    await store.flush();
+    expect(saved(rig.enc)["trustTier"]).toBe("new");
+  });
+});
+
+describe("the daemon, with a file in use or damaged", () => {
+  async function start(rig: Rig): Promise<AstraDaemon> {
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    const recall = daemon.getRecall() as unknown as {
+      embedder: { embed(texts: string[]): Promise<Float32Array[]> };
+    };
+    recall.embedder.embed = (texts) =>
+      Promise.resolve(texts.map(() => Float32Array.from([0.25, -0.5, 0.75, -1])));
+    return daemon;
+  }
+  async function rigged(): Promise<{ rig: Rig; daemon: AstraDaemon; enc: EncryptedStore }> {
+    const rig = await makeRig("astra-forget-busy-", dirs);
+    const daemon = await start(rig);
+    const [key] = dataKeysOf(rig);
+    if (!key) throw new Error("The daemon made no data key.");
+    return { rig, daemon, enc: new EncryptedStore({ dataDir: rig.dataDir, key }) };
+  }
+  async function say(daemon: AstraDaemon, text: string): Promise<void> {
+    const brain = daemon.getBrain();
+    if (!brain) throw new Error("The daemon has no brain.");
+    brain.send(text);
+    await brain.whenIdle();
+    await brain.saveChain;
+    await daemon.getArchive()?.whenKept();
+  }
+  const pastTurns = (daemon: AstraDaemon): number =>
+    daemon.getStore()?.one<{ n: number }>("SELECT COUNT(*) AS n FROM turns")?.n ?? -1;
+
+  it(
+    "forgets everything else when files are in use, names them, and finishes when they are free",
+    async () => {
+      const { daemon, enc } = await rigged();
+      scriptModel(daemon);
+      await say(daemon, `${NAME} is diabetic`);
+      expect(pastTurns(daemon)).toBe(1);
+      const files = [CONVERSATION, JOURNAL, COMPANION_STATE_SEALED_FILE];
+      for (const file of files) expect(textOf(enc, file)).toContain(NAME);
+      // Where his words end is saved with the message, for an erase to tell them from her notes.
+      expect(JSON.parse(textOf(enc, CONVERSATION))).toMatchObject({
+        items: [
+          { text: expect.stringMatching(new RegExp(`^${NAME} is diabetic\\n`)) as string },
+          {},
+        ],
+        turnTaints: [{ ownChars: `${NAME} is diabetic`.length }],
+      });
+
+      const events: string[] = [];
+      vi.spyOn(daemon, "getIpcServer").mockReturnValue({
+        broadcastEvent: (event: string) => events.push(event),
+      } as unknown as DaemonIpcServer);
+      for (const file of files) busy.add(file);
+      await expect(rpc(daemon, "chat.forgetAll", {})).rejects.toThrow(
+        /the conversation, her journal and her sense of how things stand.*finished as soon as/,
+      );
+      // What a window shows is gone either way.
+      expect(events).toContain("chat:forgotten");
+      expect(pastTurns(daemon)).toBe(0);
+
+      busy.clear();
+      await vi.waitFor(() => {
+        for (const file of files) expect(textOf(enc, file)).not.toContain(NAME);
+      }, 10_000);
+      expect(files.flatMap((file) => asideCopies(enc.dataDir, file))).toEqual([]);
+      await expect(daemon.forgetPastExchanges()).resolves.toBeUndefined();
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "finishes an erase in the saved conversation when it is free, and keeps the other turns",
+    async () => {
+      const { rig, daemon, enc } = await rigged();
+      scriptModel(daemon);
+      await say(daemon, "Anna Berg visits on Friday");
+      await say(daemon, `${NAME} is diabetic`);
+      await daemon.stop();
+
+      busy.add(CONVERSATION);
+      const later = await start(rig);
+      scriptModel(later);
+      await say(later, "How do I boil an egg?");
+      const brain = later.getBrain();
+      expect(await brain?.purgeConversationForErasure([NAME])).toMatchObject({ executed: false });
+      busy.clear();
+      await vi.waitFor(() => expect(textOf(enc, CONVERSATION)).not.toContain(NAME), 10_000);
+      expect(textOf(enc, CONVERSATION)).toContain("Anna Berg");
+      expect(textOf(enc, CONVERSATION)).toContain("boil an egg");
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "joins the saved conversation before erasing when the file has become free by then",
+    async () => {
+      const { rig, daemon, enc } = await rigged();
+      scriptModel(daemon);
+      await say(daemon, "Anna Berg visits on Friday");
+      await say(daemon, `${NAME} is diabetic`);
+      await daemon.stop();
+
+      busy.add(CONVERSATION);
+      const later = await start(rig);
+      scriptModel(later);
+      await say(later, "How do I boil an egg?");
+      busy.clear();
+      expect(await later.getBrain()?.purgeConversationForErasure([NAME])).toMatchObject({
+        executed: true,
+        residualCount: 0,
+      });
+      expect(textOf(enc, CONVERSATION)).not.toContain(NAME);
+      expect(textOf(enc, CONVERSATION)).toContain("Anna Berg");
+      expect(textOf(enc, CONVERSATION)).toContain("boil an egg");
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "erases a message whose reply is still being written, wherever it would have been kept",
+    async () => {
+      const { daemon, enc } = await rigged();
+      const script = scriptModel(daemon);
+      let answered: (reply: string) => void = () => undefined;
+      const asked = new Promise<void>((resolve) => {
+        script.onPrompt = () => {
+          resolve();
+          return new Promise<string>((done) => {
+            answered = done;
+          });
+        };
+      });
+      daemon.getBrain()?.send(`${NAME} is diabetic`);
+      await asked;
+      const erased = rpc(daemon, "memory.erasureCascade", {
+        matchTokens: [NAME],
+        reason: "he asked",
+      });
+      answered("Noted.");
+      await erased;
+      await daemon.getBrain()?.whenIdle();
+      await daemon.getArchive()?.whenKept();
+      expect(pastTurns(daemon)).toBe(0);
+      expect(textOf(enc, CONVERSATION)).not.toContain(NAME);
+      expect(daemon.getBrain()?.held).toBe(false);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "starts with a damaged journal, and keeps it beside the new one",
+    async () => {
+      const { rig, daemon, enc } = await rigged();
+      scriptModel(daemon);
+      await say(daemon, "Anna Berg visits on Friday");
+      await daemon.stop();
+      await writeFile(join(rig.dataDir, JOURNAL), "not one of her sealed files");
+
+      const later = await start(rig);
+      scriptModel(later);
+      await say(later, "How do I boil an egg?");
+      await later.getLearner()?.flush();
+      expect(textOf(enc, JOURNAL)).toContain("boil an egg");
+    },
+    testLimit(30_000),
+  );
+});

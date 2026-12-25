@@ -201,6 +201,7 @@ export async function confirmAndForgetConversations(deps: {
         "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
     });
     if (response !== 0) return;
+    // When it cannot finish, the daemon itself says what the window should let go of.
     await deps.attachedClient.forgetConversations();
     deps.sendToWindow("chat:forgotten");
     return;
@@ -220,8 +221,12 @@ export async function confirmAndForgetConversations(deps: {
       "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
   });
   if (response !== 0) return;
-  await deps.daemon?.forgetPastExchanges();
-  deps.sendToWindow("chat:forgotten");
+  try {
+    await deps.daemon?.forgetPastExchanges();
+  } finally {
+    // Also when a file still in use is named: what the window shows is forgotten either way.
+    deps.sendToWindow("chat:forgotten");
+  }
 }
 
 export async function setQuietForOneHourHelper(deps: {

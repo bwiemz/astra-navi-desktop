@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { KeyUnavailableError, type EncryptedStore } from "./encryptedStore.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "./erasureLiveSurfaces.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -8,9 +8,9 @@ import {
   MemoryContractError,
   type ProvenanceClass,
 } from "./memory.ts";
-import { compileErasureTokenMatcher } from "./memory/policy.ts";
+import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
-import { isTransientSealedReadError, SealedDocument } from "./sealedFile.ts";
+import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 const COMPANION_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000] as const;
@@ -34,6 +34,17 @@ const COMPANION_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_0
 
 /** Per-turn aside prefix injected strictly into local user turns (never system prompt, never cloud). */
 export const RAPPORT_MARK = "[rapport]";
+
+const RAPPORT_OPENING = "Local continuity (";
+
+/**
+ * Closes what a `[rapport]` line says of him and begins its fixed end. The slots before it are
+ * free text (a topic may hold brackets, commas and line breaks), so a reader looks for this.
+ */
+export const RAPPORT_MANNER =
+  "). Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.";
+
+const RAPPORT_CALLBACK = ' Optional callback if it fits naturally (at most once today): "';
 
 /** Sealed filename inside `EncryptedStore`'s data directory. */
 export const COMPANION_STATE_SEALED_FILE = "companion-state.enc";
@@ -277,8 +288,125 @@ const PLAYFUL_CUE_RE =
 const WARM_CUE_RE =
   /\b(?:thank\s+you|thanks|appreciate|grateful|glad|nice\s+work|awesome\s+job|you're\s+the\s+best)\b|(?:ありがとう|助かった|感謝|谢谢|感谢|太棒了)/i;
 
-const HIGHLIGHT_PHRASE_RE =
-  /\b((?:shipped|merged|landed|deployed|released|fixed|solved|debugging|stuck\s+on|building|refactoring|implementing|testing|working\s+on)\s+[A-Za-z0-9#._:/ -]{2,48})/i;
+const PHRASE_OPENING =
+  "(?:shipped|merged|landed|deployed|released|fixed|solved|debugging|stuck\\s+on|building|refactoring|implementing|testing|working\\s+on)\\s";
+const MAX_PHRASE_REST = 48;
+const HIGHLIGHT_PHRASE_RE = new RegExp(
+  `\\b(${PHRASE_OPENING}+[\\p{L}\\p{M}\\p{N}#._:/'’ -]{2,${MAX_PHRASE_REST}})`,
+  "iu",
+);
+
+const OPENS_A_PHRASE_RE = new RegExp(`^${PHRASE_OPENING}`, "i");
+/** The characters a phrase could have in versions that ended it at any other ("Zoë", "O'Hara"). */
+const OLD_PHRASE_CHAR_RE = /[A-Za-z0-9#._:/ -]/;
+/** The shortest slot a phrase's limit can have cut, and the shortest a slot's own limit can. */
+const SHORTEST_CUT_PHRASE = "fixed ".length + MAX_PHRASE_REST - 1;
+const SHORTEST_CUT_SLOT = MAX_RECENT_TOPIC_CHARS - 1;
+
+/**
+ * What a `[rapport]` line says of him: its topic, style, recent moments and callback, one entry
+ * each. A line that is not built as `formatRapportAside` builds it is returned whole.
+ */
+export function rapportSlots(line: string): string[] {
+  const said = line.startsWith(RAPPORT_MARK) ? line.slice(RAPPORT_MARK.length).trim() : line;
+  const end = said.lastIndexOf(RAPPORT_MANNER);
+  if (!said.startsWith(RAPPORT_OPENING) || end === -1) {
+    return [said.replace(/^Local continuity \((?:(?:mood|energy|rapport)=\w+(?:, )?)*/, "")];
+  }
+  const slots = said
+    .slice(RAPPORT_OPENING.length, end)
+    .replace(/^mood=\w+, energy=\w+, rapport=\w+(?:, )?/, "")
+    .split(
+      /(?:^|, )(?:topic|style)=|(?:^|, )recent=(?:win|frustration|milestone):|; (?:win|frustration|milestone):/,
+    );
+  const after = said.slice(end + RAPPORT_MANNER.length);
+  if (after.startsWith(RAPPORT_CALLBACK)) {
+    slots.push(after.slice(RAPPORT_CALLBACK.length).replace(/"\.$/, ""));
+  } else {
+    slots.push(after);
+  }
+  return slots.filter((slot) => slot.trim() !== "");
+}
+
+/** Whether a slot was cut off inside a term: it ends with the beginning of it. */
+function endsInsideTerm(slot: string, token: string): boolean {
+  const said = slot.trim().toLowerCase();
+  const phrase = OPENS_A_PHRASE_RE.test(said);
+  const full = said.length >= (phrase ? SHORTEST_CUT_PHRASE : SHORTEST_CUT_SLOT);
+  if (!phrase && !full) return false;
+  const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token);
+  for (let length = token.length - 1; length >= 2; length -= 1) {
+    const beginning = token.slice(0, length).trimEnd();
+    if (!said.endsWith(beginning)) continue;
+    const before = said.slice(0, said.length - beginning.length);
+    if (!cjk && /[\p{L}\p{N}_]$/u.test(before)) continue;
+    if (full && (cjk || beginning.length >= 3)) return true;
+    if (phrase && !OLD_PHRASE_CHAR_RE.test(token[length] ?? "")) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether what she keeps in a slot holds a term that is erased: the term, the beginning of one
+ * it was cut off in, or words taken from a message that is erased (`erasedTexts`).
+ */
+export function slotHoldsErased(
+  slot: string,
+  matcher: { readonly tokens: readonly string[]; matches(haystack: string): boolean },
+  erasedTexts: readonly string[] = [],
+): boolean {
+  if (matcher.matches(slot) || matcher.tokens.some((token) => endsInsideTerm(slot, token))) {
+    return true;
+  }
+  const said = slot.trim().toLowerCase();
+  return (
+    said.length >= 3 &&
+    erasedTexts.some(
+      (text) =>
+        extractConciseTopicOrHighlight(text, MAX_HIGHLIGHT_CHARS)?.toLowerCase().startsWith(said) ===
+        true,
+    )
+  );
+}
+
+/** The parts of a companion state that hold words of his, as they are in a saved file. */
+export interface CompanionSlots {
+  recentTopic?: string | null;
+  rapportStyle?: string | null;
+  recentHighlights?: { id?: string; summary?: string }[];
+  runningJokes?: { id?: string; label?: string }[];
+}
+
+/** A copy of `state` without each slot that `holds` what is erased, and what those were. */
+export function eraseCompanionSlots<T extends CompanionSlots>(
+  state: T,
+  holds: (slot: string) => boolean,
+): { next: T; count: number; excerpts: LiveSurfaceExcerpt[] } {
+  const next = { ...state };
+  const excerpts: LiveSurfaceExcerpt[] = [];
+  let count = 0;
+  const gone = (id: string, slot: string | null | undefined): boolean => {
+    if (!slot || !holds(slot)) return false;
+    count += 1;
+    if (excerpts.length < 5) {
+      excerpts.push({
+        surface: "companion_state",
+        id: `companion:${id}`,
+        snippet: withoutSecrets(slot.replace(/\s+/g, " ").trim()).slice(0, 120),
+      });
+    }
+    return true;
+  };
+  if (gone("recentTopic", next.recentTopic)) next.recentTopic = null;
+  if (gone("rapportStyle", next.rapportStyle)) next.rapportStyle = null;
+  if (Array.isArray(next.recentHighlights)) {
+    next.recentHighlights = next.recentHighlights.filter((h) => !gone(`highlight:${h.id}`, h.summary));
+  }
+  if (Array.isArray(next.runningJokes)) {
+    next.runningJokes = next.runningJokes.filter((j) => !gone(`joke:${j.id}`, j.label));
+  }
+  return { next, count, excerpts };
+}
 
 const PULSE_SMUGGLE_RE = /\[context-pulse[^\]]*\]|<\/?untrusted_context[^>]*>/i;
 
@@ -679,17 +807,26 @@ function trustTierForCleanTurns(turns: number, current: CompanionTrustTier): Com
   return rank[earned] > rank[current] ? earned : current;
 }
 
+interface PendingErasure {
+  /** Whether a slot holds what is erased. */
+  holds(slot: string): boolean;
+  /** The same of a whole saved file, whatever shape it has. */
+  holdsText(text: string): boolean;
+}
+
 export class CompanionStateStore {
   private readonly doc: SealedDocument;
   private readonly now: () => Date;
-  private readonly loadRetryDelaysMs: readonly number[];
   private state: CompanionStateData;
   private loaded = false;
   private loadDeferred = false;
+  /** He asked for all of it to be forgotten and the file was busy: the next save writes over it. */
+  private forgetDeferred = false;
+  /** Erases the file was too busy for: done on what it holds before that is joined to hers. */
+  private pendingErasures: PendingErasure[] = [];
   private loadPromise: Promise<CompanionStateData> | null = null;
-  private retryTimer: NodeJS.Timeout | null = null;
-  private retryAttempt = 0;
-  private disposed = false;
+  /** Finishes a load, an erase or a forget that a busy file held up. */
+  private readonly retry: RetryWhenFree;
   private previousSnapshot: { turnId: string | null; state: CompanionStateData } | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -703,7 +840,10 @@ export class CompanionStateStore {
     } = {},
   ) {
     this.now = options.now ?? (() => new Date());
-    this.loadRetryDelaysMs = options.loadRetryDelaysMs ?? COMPANION_LOAD_RETRY_DELAYS_MS;
+    this.retry = new RetryWhenFree(
+      () => this.persist(),
+      options.loadRetryDelaysMs ?? COMPANION_LOAD_RETRY_DELAYS_MS,
+    );
     this.doc = new SealedDocument(
       plainFile,
       options.encryptedStore ?? null,
@@ -722,34 +862,9 @@ export class CompanionStateStore {
     return this.loadDeferred;
   }
 
-  private clearRetryTimer(): void {
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
-  }
-
-  private scheduleLoadRetry(): void {
-    this.clearRetryTimer();
-    if (this.disposed || this.loaded) return;
-    const capDelay =
-      this.loadRetryDelaysMs.length > 0
-        ? (this.loadRetryDelaysMs[this.loadRetryDelaysMs.length - 1] ?? 30_000)
-        : 30_000;
-    const delay =
-      this.retryAttempt < this.loadRetryDelaysMs.length
-        ? (this.loadRetryDelaysMs[this.retryAttempt] ?? capDelay)
-        : capDelay;
-    this.retryAttempt += 1;
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      void this.load().catch(() => undefined);
-    }, delay);
-    this.retryTimer.unref?.();
-  }
-
   /** Stops any background retry timer (called on daemon/app teardown). */
   dispose(): void {
-    this.disposed = true;
-    this.clearRetryTimer();
+    this.retry.stop();
   }
 
   private mergeRecoveredDiskIntoCurrent(
@@ -802,53 +917,91 @@ export class CompanionStateStore {
   }
 
   /**
+   * What is saved: the state, and its slots as they stand in the file (one she no longer uses,
+   * an expired moment, is still there to erase). Both null when there is nothing she can read:
+   * no file, or one that does not open or parse (damaged, or written by a newer version), which
+   * the next save keeps aside. Throws only while the file cannot be read for now (in use, or
+   * her key is locked).
+   */
+  private async readSaved(): Promise<{
+    state: CompanionStateData | null;
+    slots: CompanionSlots | null;
+  }> {
+    const none = { state: null, slots: null };
+    let raw: string | null;
+    try {
+      raw = await this.doc.read();
+    } catch (error) {
+      if (this.doc.hasTransientReadFailure()) throw error;
+      console.warn("[companion-state] the saved companion state does not open; starting afresh:", error);
+      return none;
+    }
+    if (raw === null) return none;
+    try {
+      const saved: unknown = JSON.parse(raw);
+      const state = parsePersistedState(saved, this.now());
+      if (state) return { state, slots: saved as CompanionSlots };
+    } catch {
+      // not JSON: kept aside as well
+    }
+    this.doc.keepAsideOnNextWrite();
+    return none;
+  }
+
+  /**
+   * Joins what is saved to what she took in while the file was busy. What a "forget that" goes
+   * back to is joined the same way: it takes back the last message, never what was saved before.
+   */
+  private joinSaved(saved: CompanionStateData | null): void {
+    this.loaded = true;
+    this.loadDeferred = false;
+    if (!saved) return;
+    const kept = this.pendingErasures.reduce(
+      (state, { holds }) => eraseCompanionSlots(state, holds).next,
+      saved,
+    );
+    this.state = this.mergeRecoveredDiskIntoCurrent(kept, this.state);
+    if (this.previousSnapshot) {
+      this.previousSnapshot = {
+        ...this.previousSnapshot,
+        state: this.mergeRecoveredDiskIntoCurrent(kept, this.previousSnapshot.state),
+      };
+    }
+  }
+
+  /**
    * Loads sealed state from disk (starts clean if no file exists yet).
    * Tolerates transient lock errors (`EBUSY`/`EAGAIN`/key unavailable) at startup by deferring
    * and retrying in the background without crashing daemon startup or overwriting on-disk state.
    */
   async load(): Promise<CompanionStateData> {
-    if (this.loadPromise) return this.loadPromise;
-    this.loadPromise = (async (): Promise<CompanionStateData> => {
-      let raw: string | null;
+    this.loadPromise ??= this.enqueue(async () => {
+      if (this.forgetDeferred) return this.snapshot();
+      const joining = this.loadDeferred;
       try {
-        raw = await this.doc.read();
+        const { state } = await this.readSaved();
+        if (joining) this.joinSaved(state);
+        else if (state) this.state = state;
+        this.loaded = true;
       } catch (error) {
-        if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) {
-          this.loadDeferred = true;
-          this.loaded = false;
-          console.warn(
-            "[companion-state] saved companion state temporarily unreadable; will retry.",
-            error,
-          );
-          this.scheduleLoadRetry();
-          return this.snapshot();
-        }
-        throw error;
+        this.loadDeferred = true;
+        this.loaded = false;
+        console.warn(
+          "[companion-state] saved companion state temporarily unreadable; will retry.",
+          error,
+        );
+        this.retry.schedule();
+        return this.snapshot();
       }
-      if (raw !== null) {
-        let parsed: CompanionStateData | null;
-        try {
-          parsed = parsePersistedState(JSON.parse(raw), this.now());
-        } catch {
-          parsed = null;
-        }
-        if (parsed) {
-          this.state = this.loadDeferred
-            ? this.mergeRecoveredDiskIntoCurrent(parsed, this.state)
-            : parsed;
-        } else {
-          // It opened but is not something she can read (damaged, or written by a newer
-          // version): she starts empty, and the next save keeps his copy beside the new one.
-          this.state = defaultState(this.now());
-          this.doc.keepAsideOnNextWrite();
-        }
+      if (!joining) return this.snapshot();
+      try {
+        await this.save();
+      } catch (error) {
+        console.warn("[companion-state] could not save the companion state yet:", error);
+        this.retry.schedule();
       }
-      this.loaded = true;
-      this.loadDeferred = false;
-      this.retryAttempt = 0;
-      this.clearRetryTimer();
       return this.snapshot();
-    })().finally(() => {
+    }).finally(() => {
       this.loadPromise = null;
     });
     return this.loadPromise;
@@ -1180,7 +1333,7 @@ export class CompanionStateStore {
     if (changed) {
       next.updatedAt = peerIsNewer ? peerUpdatedAtRaw : now.toISOString();
       this.state = next;
-      await this.persist(this.state);
+      await this.persist();
     }
 
     return {
@@ -1201,43 +1354,43 @@ export class CompanionStateStore {
     }
   }
 
-  /** Waits for any queued sealed persistence write to finish cleanly. */
+  /** Waits for the saves asked for, and tries once more what a busy file still holds up. */
   async flush(): Promise<void> {
-    await this.writeChain.catch(() => undefined);
+    await this.writeChain;
+    if (!this.loadDeferred && !this.forgetDeferred && this.pendingErasures.length === 0) return;
+    await this.persist().catch((error: unknown) =>
+      console.warn("[companion-state] could not save the companion state:", error),
+    );
   }
 
-  private persist(next: CompanionStateData, options: { allowClobberDeferred?: boolean } = {}): Promise<void> {
-    this.writeChain = this.writeChain
-      .catch(() => undefined)
-      .then(async () => {
-        let toWrite = next;
-        if (!options.allowClobberDeferred && (this.loadDeferred || this.doc.hasTransientReadFailure())) {
-          // Reconcile the previously locked on-disk file before writing so we never overwrite
-          // persisted continuity state with an empty startup shell.
-          const diskRaw = await this.doc.read();
-          if (diskRaw !== null) {
-            let parsed: CompanionStateData | null;
-            try {
-              parsed = parsePersistedState(JSON.parse(diskRaw), this.now());
-            } catch {
-              parsed = null;
-            }
-            if (parsed) {
-              toWrite = this.mergeRecoveredDiskIntoCurrent(parsed, next);
-              this.state = toWrite;
-            } else {
-              this.doc.keepAsideOnNextWrite();
-            }
-          }
-          this.loaded = true;
-          this.loadDeferred = false;
-          this.retryAttempt = 0;
-          this.clearRetryTimer();
-        }
-        const payload = `${JSON.stringify(toWrite, null, 2)}\n`;
-        await this.doc.write(payload);
-      });
-    return this.writeChain;
+  /** Runs `work` after everything asked of the file before it. */
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(work);
+    this.writeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private persist(): Promise<void> {
+    return this.enqueue(() => this.save());
+  }
+
+  private async save(): Promise<void> {
+    const text = (): string => `${JSON.stringify(this.state, null, 2)}\n`;
+    if (this.forgetDeferred) {
+      await this.doc.replace(text());
+      this.forgetDeferred = false;
+    } else {
+      // Never writes over saved state it has not read yet: that is joined to hers first.
+      if (!this.loaded) this.joinSaved((await this.readSaved()).state);
+      else if (this.doc.hasTransientReadFailure()) await this.readSaved();
+      await this.doc.write(text());
+      for (const { holdsText } of this.pendingErasures) await this.doc.dropKeptAside(holdsText);
+    }
+    this.pendingErasures = [];
+    this.retry.settle();
   }
 
   /**
@@ -1370,7 +1523,7 @@ export class CompanionStateStore {
     const prior = cloneState(this.state);
     this.state = next;
     this.previousSnapshot = { turnId: input.turnId ?? null, state: prior };
-    await this.persist(this.state);
+    await this.persist();
     return this.snapshot();
   }
 
@@ -1454,7 +1607,7 @@ export class CompanionStateStore {
     next.updatedAt = this.now().toISOString();
     this.state = next;
     this.previousSnapshot = { turnId: options.turnId ?? null, state: prior };
-    await this.persist(this.state);
+    await this.persist();
     return { incremented: true, state: this.snapshot() };
   }
 
@@ -1469,24 +1622,38 @@ export class CompanionStateStore {
     }
     this.state = cloneState(this.previousSnapshot.state);
     this.previousSnapshot = null;
-    await this.persist(this.state);
+    await this.persist();
     return true;
   }
 
   /**
    * Atomically forgets either specific matching affective continuity slots or the entire
-   * companion continuity profile (wired to Forget controls).
+   * companion continuity profile (wired to Forget controls). Throws while the file is in use;
+   * the entire profile is then forgotten once it is free, whatever it holds.
    */
   async forget(options: { matchingText?: string } = {}): Promise<boolean> {
     const needle = options.matchingText?.trim().toLowerCase() ?? "";
     if (!needle) {
-      this.state = defaultState(this.now());
-      this.previousSnapshot = null;
-      this.loaded = true;
-      this.loadDeferred = false;
-      this.clearRetryTimer();
-      await this.persist(this.state, { allowClobberDeferred: true });
+      try {
+        // In its turn: a load under way would bring what it read back.
+        await this.enqueue(() => {
+          this.state = defaultState(this.now());
+          this.previousSnapshot = null;
+          this.loaded = true;
+          this.loadDeferred = false;
+          this.forgetDeferred = true;
+          return this.save();
+        });
+      } catch (error) {
+        this.retry.schedule();
+        throw error;
+      }
       return true;
+    }
+
+    if (!this.loaded) await this.load();
+    if (this.loadDeferred) {
+      throw new Error("What she keeps of him is in use by another program. Try again in a moment.");
     }
 
     let changed = false;
@@ -1515,84 +1682,66 @@ export class CompanionStateStore {
     next.updatedAt = this.now().toISOString();
     this.state = next;
     this.previousSnapshot = null;
-    await this.persist(this.state);
+    await this.persist();
     return true;
   }
 
   /** Previews whole-term matches across persisted affective continuity slots without mutating. */
   previewForErasure(matchTokens: readonly string[]): LiveSurfacePreview {
     const matcher = compileErasureTokenMatcher(matchTokens);
-    if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-    const excerpts: LiveSurfaceExcerpt[] = [];
-    let count = 0;
-    const note = (id: string, text: string): void => {
-      count += 1;
-      if (excerpts.length < 5) {
-        excerpts.push({
-          surface: "companion_state",
-          id,
-          snippet: withoutSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 120),
-        });
-      }
-    };
-    if (this.state.recentTopic && matcher.matches(this.state.recentTopic)) {
-      note("companion:recentTopic", this.state.recentTopic);
-    }
-    if (this.state.rapportStyle && matcher.matches(this.state.rapportStyle)) {
-      note("companion:rapportStyle", this.state.rapportStyle);
-    }
-    for (const h of this.state.recentHighlights) {
-      if (matcher.matches(h.summary)) note(`companion:highlight:${h.id}`, h.summary);
-    }
-    for (const j of this.state.runningJokes) {
-      if (matcher.matches(j.label)) note(`companion:joke:${j.id}`, j.label);
-    }
+    const { count, excerpts } = eraseCompanionSlots(this.state, (slot) =>
+      slotHoldsErased(slot, matcher),
+    );
     return { count, excerpts };
   }
 
-  /** Purges whole-term matches across affective continuity slots and re-seals `companion-state.enc`. */
-  async purgeForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult> {
+  /**
+   * Erases each slot that holds a term, or was made from one of `erasedTexts` (messages erased
+   * with it), from what she knows, from what a "forget that" would bring back, and from
+   * `companion-state.enc`. `executed` is false only while that file cannot be read or written;
+   * the erase is then done on what it holds once it is free.
+   */
+  async purgeForErasure(
+    matchTokens: readonly string[],
+    erasedTexts: readonly string[] = [],
+  ): Promise<LiveSurfacePurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-    if (this.loadDeferred || this.doc.hasTransientReadFailure()) {
-      await this.load();
-      if (this.loadDeferred || this.doc.hasTransientReadFailure()) {
-        const memResidual = this.previewForErasure(matchTokens).count;
-        return { executed: false, purgedCount: 0, residualCount: Math.max(memResidual, 1) };
+    const holds = (slot: string): boolean => slotHoldsErased(slot, matcher, erasedTexts);
+    const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
+    const onDisk = async (): Promise<{ state: CompanionStateData | null; count: number }> => {
+      const { state, slots } = await this.readSaved();
+      return { state, count: slots ? eraseCompanionSlots(slots, holds).count : 0 };
+    };
+    return this.enqueue(async () => {
+      const mine = eraseCompanionSlots(this.state, holds);
+      let purgedCount = mine.count;
+      if (mine.count > 0) this.state = { ...mine.next, updatedAt: this.now().toISOString() };
+      if (this.previousSnapshot) {
+        const { next } = eraseCompanionSlots(this.previousSnapshot.state, holds);
+        this.previousSnapshot = { ...this.previousSnapshot, state: next };
       }
-    }
-    const next = cloneState(this.state);
-    let purgedCount = 0;
-    if (next.recentTopic && matcher.matches(next.recentTopic)) {
-      next.recentTopic = null;
-      purgedCount += 1;
-    }
-    if (next.rapportStyle && matcher.matches(next.rapportStyle)) {
-      next.rapportStyle = null;
-      purgedCount += 1;
-    }
-    next.recentHighlights = next.recentHighlights.filter((h) => {
-      if (matcher.matches(h.summary)) {
-        purgedCount += 1;
-        return false;
+      this.pendingErasures.push({ holds, holdsText });
+      try {
+        if (this.forgetDeferred) {
+          await this.save();
+        } else {
+          const deferred = this.loadDeferred;
+          const saved = await onDisk();
+          purgedCount = Math.max(purgedCount, saved.count);
+          if (!this.loaded) this.joinSaved(saved.state);
+          if (deferred || purgedCount > 0 || this.doc.movesAsideOnNextWrite) await this.save();
+          else await this.doc.dropKeptAside(holdsText);
+        }
+        const residualCount = (await onDisk()).count;
+        this.pendingErasures = [];
+        return { executed: residualCount === 0, purgedCount, residualCount };
+      } catch (error) {
+        console.warn("[companion-state] could not be erased from for now:", error);
+        this.retry.schedule();
+        return { executed: false, purgedCount, residualCount: 1 };
       }
-      return true;
     });
-    next.runningJokes = next.runningJokes.filter((j) => {
-      if (matcher.matches(j.label)) {
-        purgedCount += 1;
-        return false;
-      }
-      return true;
-    });
-    if (purgedCount > 0) {
-      next.updatedAt = this.now().toISOString();
-      this.state = next;
-      this.previousSnapshot = null;
-      await this.persist(this.state);
-    }
-    const residualCount = this.previewForErasure(matchTokens).count;
-    return { executed: true, purgedCount, residualCount };
   }
 
   /**
@@ -1647,19 +1796,17 @@ export class CompanionStateStore {
         )[0];
       if (candidate) {
         usedJokeId = candidate.id;
-        jokeClause = ` Optional callback if it fits naturally (at most once today): "${candidate.label}".`;
+        jokeClause = `${RAPPORT_CALLBACK}${candidate.label}".`;
         if (options.consumeJoke !== false) {
           this.state.lastJokeUsedDate = today;
           candidate.lastUsedDate = today;
           this.state.updatedAt = now.toISOString();
-          void this.persist(this.state).catch(() => undefined);
+          void this.persist().catch(() => undefined);
         }
       }
     }
 
-    const line =
-      `${RAPPORT_MARK} Local continuity (${details.join(", ")}). ` +
-      `Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.${jokeClause}`;
+    const line = `${RAPPORT_MARK} ${RAPPORT_OPENING}${details.join(", ")}${RAPPORT_MANNER}${jokeClause}`;
     return { line, usedJokeId };
   }
 }
