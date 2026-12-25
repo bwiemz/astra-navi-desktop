@@ -260,6 +260,97 @@ describe("the iPhone and iPad app", () => {
     );
   });
 
+  it("treats a pairing that ends on the page as one that ends in the settings", async () => {
+    const home = await app("AstraStationApp.swift");
+    const said = /private func pageSaid\([\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
+    const unpaired = said.slice(said.indexOf("case .unpaired:"));
+    expect(unpaired).toContain("dropWhatThePCSaid()");
+    expect(unpaired).toContain("PhoneWatchRelay.shared.pushForget()");
+    const drop = /private func dropWhatThePCSaid\(\) \{[\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
+    for (const part of [
+      "continuity.forget()",
+      "presence.forgetAnswers()",
+      "CompanionWidgetSnapshot(displayStatus: .offline).save()",
+      "endCurrentActivity()",
+    ]) {
+      expect(drop, part).toContain(part);
+    }
+    // The page of a PC that is not the paired one any more ends nothing and signs nobody in.
+    const view = await app("StationWebView.swift");
+    expect(view).toMatch(
+      /guard await StationCredentialStore\.shared\.forget\(from: from\) else \{ return \}/,
+    );
+    expect(view).toMatch(
+      /let isIn = await StationCredentialStore\.shared\.take\(handOver, from: from\)\s*if isIn \{ then\(\) \}/,
+    );
+  });
+
+  it("takes no answer of a PC that is no longer the paired one", async () => {
+    // Everything that asks the PC and keeps or shows the answer reads the number of the pairing
+    // before it asks, and compares it after the answer.
+    const places: [string, string, RegExp, string][] = [
+      ["AstraStation", "CompanionContinuityModel.swift", /await client\.\w+\(/, "store"],
+      ["AstraStation", "PresenceReporter.swift", /await client\.\w+\(/, "credentialStore"],
+      ["AstraStation", "AstraStationApp.swift", /await client\.fetchCompanionState\(/, "store"],
+      ["AstraStation", "AstraAppIntents.swift", /await client\.fetchCompanionState\(/, "store"],
+      [
+        "AstraWatchStation",
+        "WatchStationView.swift",
+        /await approvalClient\.fetchCompanionState\(/,
+        "credentialStore",
+      ],
+    ];
+    for (const [target, file, asks, store] of places) {
+      const functions = [
+        ...(await swift(target, file)).matchAll(/^ {4}(?:\w+ )*func (\w+)\([\s\S]*?\n {4}\}\n/gm),
+      ].filter(([body]) => asks.test(body));
+      expect(functions.length, file).toBeGreaterThan(0);
+      for (const [body, name] of functions) {
+        const before = body.indexOf(`let pairing = await ${store}.pairingNumber`);
+        const asked = body.search(asks);
+        const after = body.lastIndexOf(`await ${store}.pairingNumber == pairing`);
+        expect(before, `${file} ${name}`).toBeGreaterThanOrEqual(0);
+        expect(before, `${file} ${name}`).toBeLessThan(asked);
+        expect(after, `${file} ${name}`).toBeGreaterThan(asked);
+      }
+    }
+    // The watch is told a PC and its token from one reading, never one with the other's.
+    const home = await app("AstraStationApp.swift");
+    expect(home).toMatch(
+      /if let credentials = await store\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
+    );
+    expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
+  });
+
+  it("sends what waits when it can, and promises no more than that", async () => {
+    const home = await app("AstraStationApp.swift");
+    const body = (name: string): string =>
+      new RegExp(`private func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(home)?.[0] ?? "";
+    // The app comes to the front, its owner unlocks it, the page is there again.
+    for (const moment of ["sceneChanged", "unlocked"]) {
+      expect(body(moment), moment).toContain("sendWaiting()");
+    }
+    expect(body("pageChanged")).toMatch(/case \.ready:\s*(?:\/\/[^\n]*\s*)*sendWaiting\(\)/);
+    // Only for the phone's owner, in front of the app, and only under a sign-in.
+    const send = body("sendWaiting");
+    expect(send).toContain("guard isPaired, isUnlocked, currentPhase == .active else { return }");
+    expect(send).toContain("credentials()?.session != nil");
+    expect(body("sendOutbox")).toMatch(/flushed\.heldBack == nil[\s\S]*tryAgainLater\(\)/);
+
+    // Without a sign-in nothing goes out, and none survives a restart: each promise says so.
+    const states = await app("StationStateViews.swift");
+    const intents = await app("AstraAppIntents.swift");
+    const ask = /struct AskAstraIntent[\s\S]*?\n\}\n/.exec(intents)?.[0] ?? "";
+    const settings = await app("CompanionSettingsView.swift");
+    for (const source of [states, ask, settings]) {
+      const promises = [...source.matchAll(/"([^"]*\b(?:go|goes) out\b[^"]*)"/g)].map(
+        (found) => found[1],
+      );
+      expect(promises.length).toBeGreaterThan(0);
+      for (const promise of promises) expect(promise).toMatch(/you are signed in/);
+    }
+  });
+
   it("covers what it shows in the app switcher and locks again after a while", async () => {
     const home = await app("AstraStationApp.swift");
     expect(home.match(/\.overlay \{ appSwitcherCover \}/g)).toHaveLength(2);

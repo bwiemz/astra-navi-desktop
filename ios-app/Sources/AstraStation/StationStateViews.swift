@@ -132,8 +132,8 @@ struct StationUnreachableView: View {
                 AstraCard {
                     AstraNote(
                         text: waitingMessages == 1
-                            ? "1 message is waiting to be sent."
-                            : "\(waitingMessages) messages are waiting to be sent.",
+                            ? "1 message is waiting. It goes out once you are signed in again."
+                            : "\(waitingMessages) messages are waiting. They go out once you are signed in again.",
                         tone: .plain
                     )
                 }
@@ -167,7 +167,7 @@ struct StationUnreachableView: View {
     private var words: String {
         switch reason {
         case .noAnswer:
-            return "Your PC may be off or asleep. Messages go out by themselves when it's back."
+            return "Your PC may be off or asleep."
         case .otherCertificate:
             return "Something answers at its address with another fingerprint. Nothing was sent. If your PC was set up anew, unpair it in the settings below and scan a new code."
         case .pageStopped:

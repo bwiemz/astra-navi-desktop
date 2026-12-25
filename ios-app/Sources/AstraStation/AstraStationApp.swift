@@ -46,6 +46,8 @@ struct StationHomeView: View {
     private static let locksAfter: TimeInterval = 5 * 60
 
     @Environment(\.scenePhase) private var scenePhase
+    /// The same, for what runs later: a closure keeps the environment of when it was made.
+    @State private var currentPhase: ScenePhase = .inactive
     @StateObject private var presence = PresenceReporter()
     @StateObject private var page = StationPageModel()
     @StateObject private var pairing = StationPairingModel()
@@ -76,6 +78,9 @@ struct StationHomeView: View {
     /// kept them all for later: said here.
     @State private var outboxRefusals: String?
     @State private var waitingMessages = 0
+    /// The next try to send what waits, and how many in a row didn't get through.
+    @State private var nextTry: Task<Void, Never>?
+    @State private var failedTries = 0
     @State private var hint: String?
     @State private var voice: StationCompanionBridge.VoiceState = .idle
     @State private var liveMood: AstraMood = .neutral
@@ -359,6 +364,11 @@ struct StationHomeView: View {
             pageNumber += 1
             nextSheet = nil
             sheet = nil
+            // A shortcut may have read the address of the PC before a moment ago.
+            await StationCredentialStore.shared.setStation(
+                address: paired.addressText,
+                pinHex: paired.pinHex
+            )
         }
     }
 
@@ -388,9 +398,15 @@ struct StationHomeView: View {
         }
     }
 
-    /// What the widget, the watch and the lock screen know of a PC goes with it.
+    /// What the app, the widget and the lock screen know of a PC goes with it. What was asked
+    /// for before and is answered later is dropped by whoever asked (`pairingNumber`).
     private func dropWhatThePCSaid() {
+        nextTry?.cancel()
+        nextTry = nil
+        failedTries = 0
+        outboxRefusals = nil
         continuity.forget()
+        presence.forgetAnswers()
         mission = nil
         liveMood = .neutral
         voice = .idle
@@ -465,17 +481,21 @@ struct StationHomeView: View {
         case .paired:
             break
         case .unpaired:
-            // The page forgot its pairing. The address stays, so a new code can be typed there.
-            continuity.forget()
-            voice = .idle
-            syncLiveActivity()
+            // The page forgot its pairing, or the PC no longer knows this phone. The address
+            // stays, so a new code can be typed there, and so do the messages that wait for this
+            // PC: another one never gets them.
+            dropWhatThePCSaid()
+            #if canImport(WatchConnectivity)
+            PhoneWatchRelay.shared.pushForget()
+            #endif
         }
     }
 
     private func pageChanged() {
         switch page.phase {
         case .ready:
-            break
+            // The PC answers.
+            sendWaiting()
         case .loading, .unreachable:
             if voice != .idle {
                 voice = .idle
@@ -521,6 +541,7 @@ struct StationHomeView: View {
     // MARK: - the app comes and goes
 
     private func start() async {
+        if currentPhase == .inactive { currentPhase = scenePhase }
         syncNonSecretPairingToAppGroup()
         await StationCredentialStore.shared.setStation(address: stationUrlString, pinHex: stationCertSha256)
         if isPaired, presence.enabled { presence.start() }
@@ -529,6 +550,7 @@ struct StationHomeView: View {
     }
 
     private func sceneChanged(to phase: ScenePhase) {
+        currentPhase = phase
         switch phase {
         case .background:
             if leftAt == nil { leftAt = Date() }
@@ -541,6 +563,7 @@ struct StationHomeView: View {
             leftAt = nil
             page.cameToFront()
             talkIfAsked()
+            sendWaiting()
         default:
             break
         }
@@ -556,7 +579,7 @@ struct StationHomeView: View {
     private func syncLiveActivity() {
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
-            let phase = scenePhase
+            let phase = currentPhase
             let isTalking = voice != .idle && phase != .background
             let mission = self.mission
             let mood = liveMood
@@ -573,29 +596,24 @@ struct StationHomeView: View {
         #endif
     }
 
-    /// Sends queued outbox items + offline turns, refreshes continuity/recovery/widget snapshots,
-    /// and relays updated session context to a paired Apple Watch.
+    // MARK: - sending what waits
+
+    /// Somebody signed in, or asked for it: sends what waits, then gets the news for the app and
+    /// its widget and hands the sign-in on to the watch.
     private func sendQueued() {
         syncNonSecretPairingToAppGroup()
         talkIfAsked()
-        let address = stationUrlString
-        let pinHex = stationCertSha256
-        let queue = outbox
         let client = self.client
         Task { @MainActor in
             let store = StationCredentialStore.shared
-            await store.setStation(address: address, pinHex: pinHex)
-
-            // Flush offline turns first via batch sync, then remaining FIFO outbox items.
-            _ = await client.flushOfflineTurns(from: queue, using: store)
-            let flushed = await queue.flush(using: store)
-            if let notice = flushed.notice {
-                outboxRefusals = notice
-            }
-            waitingMessages = await queue.list().count
+            let pairing = await store.pairingNumber
+            await sendOutbox(saysWhatHoldsItBack: true)
+            guard await store.pairingNumber == pairing else { return }
 
             let pendingCard = await continuity.refreshPending()
-            if case let .ok(state) = await client.fetchCompanionState(requireSession: false, using: store) {
+            let news = await client.fetchCompanionState(requireSession: false, using: store)
+            guard await store.pairingNumber == pairing else { return }
+            if case let .ok(state) = news {
                 CompanionWidgetSnapshot(from: state, pendingHandoff: pendingCard).save()
                 liveMood = state.astraMood
                 mission = state.activeMission
@@ -608,15 +626,63 @@ struct StationHomeView: View {
             await continuity.refreshProposals()
 
             #if canImport(WatchConnectivity)
-            if let creds = await store.credentials() {
-                PhoneWatchRelay.shared.pushCredentials(
-                    address: address,
-                    pinHex: pinHex,
-                    deviceToken: creds.deviceToken,
-                    session: creds.session
-                )
+            if let credentials = await store.credentials() {
+                PhoneWatchRelay.shared.push(credentials)
             }
             #endif
+        }
+    }
+
+    /// Sends what waits as soon as it can: somebody is signed in, the phone's owner is in front
+    /// of the app, and the PC answers. While it doesn't, the app tries again by itself.
+    private func sendWaiting() {
+        nextTry?.cancel()
+        nextTry = nil
+        guard isPaired, isUnlocked, currentPhase == .active else { return }
+        Task { @MainActor in
+            let waiting = await outbox.list()
+            guard !waiting.isEmpty,
+                  await StationCredentialStore.shared.credentials()?.session != nil
+            else {
+                return
+            }
+            // The person asked for nothing now. That they have to sign in again is the page's
+            // to say, and what waits is sent then.
+            await sendOutbox(saysWhatHoldsItBack: false)
+        }
+    }
+
+    private func sendOutbox(saysWhatHoldsItBack: Bool) async {
+        let store = StationCredentialStore.shared
+        let queue = outbox
+        let pairing = await store.pairingNumber
+        // Offline turns first, in one go, then the rest in the order it was kept.
+        _ = await client.flushOfflineTurns(from: queue, using: store)
+        let flushed = await queue.flush(using: store)
+        let left = await queue.list().count
+        waitingMessages = left
+        guard await store.pairingNumber == pairing else { return }
+        let words = saysWhatHoldsItBack ? flushed.notice : flushed.refusalSummary
+        if let notice = words {
+            outboxRefusals = notice
+        }
+        // Held back for a sign-in or an account: trying again soon would change nothing.
+        guard left > 0, flushed.heldBack == nil else {
+            failedTries = 0
+            return
+        }
+        failedTries += 1
+        tryAgainLater()
+    }
+
+    private func tryAgainLater() {
+        nextTry?.cancel()
+        let seconds = StationReconnect.wait(afterFailures: failedTries)
+        nextTry = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            nextTry = nil
+            sendWaiting()
         }
     }
 
@@ -660,6 +726,7 @@ struct StationHomeView: View {
             readHeldLink()
         }
         talkIfAsked()
+        sendWaiting()
     }
 }
 
@@ -703,21 +770,24 @@ final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         session.activate()
     }
 
-    func pushCredentials(address: String, pinHex: String, deviceToken: String, session: String?) {
+    /// Tells the watch which PC is paired and, while it is near, how to reach it. All of it is
+    /// from one reading of the store: a token never travels with the name of another PC.
+    func push(_ credentials: StationCredentials) {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        guard let address = credentials.address.url(path: "/")?.absoluteString else { return }
         // Only non-secret pairing metadata is written to persistent applicationContext.
         let publicContext: [String: Any] = [
             "stationAddress": address,
-            "stationPinSha256": pinHex,
+            "stationPinSha256": credentials.pin.hex,
         ]
         try? WCSession.default.updateApplicationContext(publicContext)
 
         // Live sign-in hand-over travels ONLY in-memory via encrypted sendMessage while reachable.
         guard WCSession.default.isReachable else { return }
         var livePayload = publicContext
-        livePayload["session"] = session ?? ""
-        if session != nil {
-            livePayload["token"] = deviceToken
+        livePayload["session"] = credentials.session ?? ""
+        if credentials.session != nil {
+            livePayload["token"] = credentials.deviceToken
         }
         WCSession.default.sendMessage(livePayload, replyHandler: nil, errorHandler: nil)
     }

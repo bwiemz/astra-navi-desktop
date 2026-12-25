@@ -38,7 +38,7 @@ public struct AstraStationIntents: AppIntentsPackage {}
 public struct AskAstraIntent: AppIntent {
     public static var title: LocalizedStringResource = "Ask Astra Navi"
     public static var description = IntentDescription(
-        "Sends her a message over your own PC, or keeps it until your PC can be reached."
+        "Sends her a message over your own PC, or keeps it on this phone until Astra is open here and your PC answers."
     )
 
     @Parameter(title: "Prompt")
@@ -68,7 +68,7 @@ public struct AskAstraIntent: AppIntent {
             return .result(dialog: "\(message)")
         }
         if saved != nil {
-            return .result(dialog: "Kept on this phone. It goes out when your PC can be reached.")
+            return .result(dialog: "Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
         }
         return .result(dialog: "Say what Astra should hear.")
     }
@@ -129,6 +129,7 @@ public struct QuickMissionStatusIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = StationCredentialStore.shared
         await AstraIntentStationConfig.syncAddressAndPin(into: store)
+        let pairing = await store.pairingNumber
         let client = WatchApprovalClient()
         let outcome = await client.fetchCompanionState(requireSession: false, using: store)
 
@@ -141,10 +142,12 @@ public struct QuickMissionStatusIntent: AppIntent {
                 pendingHandoff = nil
             }
             let snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
-            snapshot.save()
-            #if canImport(WidgetKit)
-            WidgetCenter.shared.reloadAllTimelines()
-            #endif
+            if await store.pairingNumber == pairing {
+                snapshot.save()
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+            }
             if snapshot.pendingRecoveryCount > 0, snapshot.pendingRecoveryPcOnly {
                 return .result(dialog: "She found a way on. Answer this at your PC.")
             }
@@ -186,6 +189,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = StationCredentialStore.shared
         await AstraIntentStationConfig.syncAddressAndPin(into: store)
+        let pairing = await store.pairingNumber
         guard let credentials = await store.credentials() else {
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         }
@@ -233,10 +237,12 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
                     presenceState: currentSnapshot.presenceState,
                     updatedAt: Date()
                 )
-                updated.save()
-                #if canImport(WidgetKit)
-                WidgetCenter.shared.reloadAllTimelines()
-                #endif
+                if await store.pairingNumber == pairing {
+                    updated.save()
+                    #if canImport(WidgetKit)
+                    WidgetCenter.shared.reloadAllTimelines()
+                    #endif
+                }
                 return .result(dialog: nextPaused ? "She keeps quiet now." : "She speaks up again.")
             }
             if http.statusCode == 401 {

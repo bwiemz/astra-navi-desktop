@@ -105,6 +105,13 @@ public final class PresenceReporter: NSObject, ObservableObject {
         centralManager = nil
     }
 
+    /// What a PC answered goes when its pairing ends.
+    func forgetAnswers() {
+        currentState = .unknown
+        lastAction = "Idle"
+        welcomeBackSummary = nil
+    }
+
     /// Pins the current Wi-Fi router's SHA-256 BSSID hash as the home network (never stores raw BSSID).
     public func registerCurrentWifiAsHome() async {
         guard let hash = await currentWifiBssidHash() else {
@@ -141,6 +148,7 @@ public final class PresenceReporter: NSObject, ObservableObject {
         immediate: Bool = false
     ) async {
         let deviceName = UIDevice.current.name
+        let pairing = await credentialStore.pairingNumber
         let outcome = await client.report(
             state: state,
             source: source,
@@ -149,6 +157,7 @@ public final class PresenceReporter: NSObject, ObservableObject {
             immediate: immediate ? true : nil,
             using: credentialStore
         )
+        guard await credentialStore.pairingNumber == pairing else { return }
 
         switch outcome {
         case let .reported(response):

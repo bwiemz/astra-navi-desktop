@@ -1,5 +1,40 @@
 import Foundation
 
+/// The device token as it is kept: in one item with the fingerprint of the PC that gave it. It is
+/// written in one step, so a token is never there beside another PC's name.
+struct KeptDeviceToken: Equatable, Sendable {
+    let token: String
+    /// Nil for the token an earlier build left, which did not write down whose it is.
+    let owner: StationPin?
+
+    init(token: String, owner: StationPin?) {
+        self.token = token
+        self.owner = owner
+    }
+
+    /// Reads what is kept. Nil for nothing, and for anything that is not a device token.
+    init?(_ kept: String?) {
+        let parts: [String] = (kept ?? "")
+            .split(separator: " ", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard let token = parts.last, StationSecretShape.isDeviceToken(token) else { return nil }
+        switch parts.count {
+        case 1:
+            self.init(token: token, owner: nil)
+        case 2:
+            guard let owner = StationPin(parts[0]) else { return nil }
+            self.init(token: token, owner: owner)
+        default:
+            return nil
+        }
+    }
+
+    var text: String {
+        guard let owner else { return token }
+        return "\(owner.hex) \(token)"
+    }
+}
+
 /// The one place the app keeps what it reaches the Station with, shared by the web view
 /// (which is where the user pairs and signs in) and by everything native that sends: the
 /// offline outbox, Shortcuts.
@@ -13,14 +48,18 @@ import Foundation
 ///   here can sign in by itself: the name and password are typed on the Station's page and
 ///   are never stored, so a new session only ever arrives from that page.
 public actor StationCredentialStore: StationSessionSource {
-    /// The Keychain item the device token is kept under.
+    /// The Keychain item the device token is kept under, with the PC it is for
+    /// (`KeptDeviceToken`).
     public static let deviceTokenName = "device-token"
-    /// The Keychain item that says whose the device token is: that PC's certificate
-    /// fingerprint. Not a secret, but kept where the token is, so that neither is there alone.
-    public static let tokenOwnerName = "device-token-pc"
 
     /// The app's own: backed by the Keychain.
     public static let shared = StationCredentialStore(secrets: KeychainSecretStore())
+
+    /// Which pairing this is: counted up when one ends, because another PC takes its place or
+    /// none does. An answer may arrive after the pairing it was asked under is over. Whoever waits
+    /// for one compares the number of before with the one of after, and shows, keeps and hands on
+    /// nothing of a PC that is no longer this phone's.
+    public private(set) var pairingNumber = 0
 
     private let secrets: any SecretStore
     private let backoff: Backoff
@@ -43,6 +82,7 @@ public actor StationCredentialStore: StationSessionSource {
         if newAddress != address || newPin != pin {
             session = nil
         }
+        if newPin != pin { pairingNumber += 1 }
         address = newAddress
         pin = newPin
     }
@@ -52,18 +92,21 @@ public actor StationCredentialStore: StationSessionSource {
     /// over right after is safe. True when something was over: what else was kept for that PC
     /// has to go too.
     public func follow(address text: String, pinHex: String) -> Bool {
+        // After a new start only the token says which PC it was; without a token, only the pin.
+        let before = KeptDeviceToken(secrets.read(Self.deviceTokenName))?.owner ?? pin
         setStation(address: text, pinHex: pinHex)
-        let owner = secrets.read(Self.tokenOwnerName)
-        let isAnotherPCs = owner != nil && pin != nil && owner != pin?.hex
-        guard text.isEmpty || isAnotherPCs else { return false }
+        let isAnother = before != nil && pin != nil && before != pin
+        guard text.isEmpty || isAnother else { return false }
         forget()
         return true
     }
 
     /// The device token, if the PC with this certificate gave it.
     public static func deviceToken(for pin: StationPin, in secrets: any SecretStore) -> String? {
-        guard secrets.read(tokenOwnerName) == pin.hex else { return nil }
-        return secrets.read(deviceTokenName)
+        guard let kept = KeptDeviceToken(secrets.read(deviceTokenName)), kept.owner == pin else {
+            return nil
+        }
+        return kept.token
     }
 
     /// What the Station's page hands over when its user signs in or out (see
@@ -72,22 +115,23 @@ public actor StationCredentialStore: StationSessionSource {
     ///
     /// `giver` is the PC whose page said it. A page may still speak while another PC is being
     /// paired: what it says then is about a pairing that is over, and changes nothing.
-    public func take(_ handOver: StationPageBridge.HandOver, from giver: StationPin? = nil) {
-        guard giver == nil || giver == pin else { return }
-        guard let newSession = handOver.session, let token = handOver.deviceToken else {
-            session = nil
-            return
-        }
-        guard StationSecretShape.isSession(newSession), StationSecretShape.isDeviceToken(token) else {
-            session = nil
-            return
-        }
-        guard keep(token, for: pin) else {
-            // Without the token the session is no use: stay signed out.
-            session = nil
-            return
+    ///
+    /// True when it signed somebody in.
+    @discardableResult
+    public func take(_ handOver: StationPageBridge.HandOver, from giver: StationPin? = nil) -> Bool {
+        guard giver == nil || giver == pin else { return false }
+        session = nil
+        guard let newSession = handOver.session,
+              let token = handOver.deviceToken,
+              StationSecretShape.isSession(newSession),
+              StationSecretShape.isDeviceToken(token),
+              // Without the token the session is no use: stay signed out.
+              keep(token, for: pin)
+        else {
+            return false
         }
         session = newSession
+        return true
     }
 
     /// The page is paired with `token`, before anybody has signed in. A session opened under
@@ -104,6 +148,7 @@ public actor StationCredentialStore: StationSessionSource {
     /// False, and nothing changed, when a part is not what it should be.
     public func adopt(address newAddress: StationAddress, pin newPin: StationPin, deviceToken: String) -> Bool {
         guard StationSecretShape.isDeviceToken(deviceToken), keep(deviceToken, for: newPin) else { return false }
+        if newPin != pin { pairingNumber += 1 }
         address = newAddress
         pin = newPin
         session = nil
@@ -113,19 +158,19 @@ public actor StationCredentialStore: StationSessionSource {
     private func keep(_ token: String, for owner: StationPin?) -> Bool {
         guard let owner else { return false }
         if Self.deviceToken(for: owner, in: secrets) == token { return true }
-        // No owner while it is changed: a token is never there beside another PC's name.
-        guard secrets.remove(Self.tokenOwnerName) else { return false }
-        return secrets.write(token, for: Self.deviceTokenName)
-            && secrets.write(owner.hex, for: Self.tokenOwnerName)
+        let kept = KeptDeviceToken(token: token, owner: owner)
+        return secrets.write(kept.text, for: Self.deviceTokenName)
     }
 
     /// Forgets the pairing: the device token and whatever session there was. `giver` as in
-    /// `take`.
-    public func forget(from giver: StationPin? = nil) {
-        guard giver == nil || giver == pin else { return }
+    /// `take`: false, and nothing forgotten, when it is not the paired PC.
+    @discardableResult
+    public func forget(from giver: StationPin? = nil) -> Bool {
+        guard giver == nil || giver == pin else { return false }
+        pairingNumber += 1
         session = nil
         secrets.remove(Self.deviceTokenName)
-        secrets.remove(Self.tokenOwnerName)
+        return true
     }
 
     public func credentials() -> StationCredentials? {
