@@ -2,6 +2,7 @@ package app.astranavi.station;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import app.astranavi.core.QuestionFacts;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.File;
 import java.util.ArrayList;
@@ -286,11 +287,7 @@ final class CompanionStateStore {
                     ed.putString(KEY_APPROVAL_ID, clip(first.optString("id", ""), 48));
                     String title = first.optString("title", first.optString("summary", ""));
                     ed.putString(KEY_APPROVAL_TITLE, clip(title, 80));
-                    boolean pcOnly =
-                            first.optBoolean("pcOnly", false)
-                                    || first.optBoolean("sensitive", false)
-                                    || first.optBoolean("missionResume", false);
-                    ed.putBoolean(KEY_APPROVAL_PC_ONLY, pcOnly);
+                    ed.putBoolean(KEY_APPROVAL_PC_ONLY, QuestionFacts.onlyAtPc(first));
                 }
             } else {
                 ed.putString(KEY_APPROVAL_ID, "")
@@ -343,9 +340,7 @@ final class CompanionStateStore {
                 int totalSteps = Math.max(stepNum, firstRecovery.optInt("totalSteps", stepNum));
                 int attempt = Math.max(1, Math.min(2, firstRecovery.optInt("recoveryAttempt", 1)));
                 int maxAttempts = Math.max(1, Math.min(2, firstRecovery.optInt("maxAttempts", 2)));
-                boolean pcOnly =
-                        firstRecovery.optBoolean("pcOnly", false)
-                                || firstRecovery.optBoolean("sensitive", false);
+                boolean pcOnly = QuestionFacts.onlyAtPc(firstRecovery);
                 String failedTitle = clip(firstRecovery.optString("failedStepTitle", ""), 120);
                 String proposedTitle = clip(firstRecovery.optString("proposedStepTitle", ""), 120);
                 String stepDetail = !proposedTitle.isEmpty() ? proposedTitle : failedTitle;

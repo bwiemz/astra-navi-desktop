@@ -42,6 +42,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         /** What was said is with the PC, and she has not begun to answer. */
         LIVE_WAITING,
         LIVE_SPEAKING,
+        /** She gave no answer, and what is written says why. The connection is still open. */
+        LIVE_QUIET,
         LIVE_DONE
     }
 
@@ -246,6 +248,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 mood = Portrait.Mood.HERE;
                 below = start;
                 break;
+            case LIVE_QUIET:
             case READY:
             default:
                 line = R.string.ptt_state_ready;
@@ -389,10 +392,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 to(State.LIVE_SPEAKING, "");
                 break;
             case INTERRUPTED:
-                to(State.LIVE_DONE, activity.getString(R.string.ptt_state_interrupted));
-                break;
-            case DONE:
-                to(State.LIVE_DONE, "");
+                to(State.LIVE_QUIET, activity.getString(R.string.ptt_state_interrupted));
                 break;
             case NOT_PAIRED:
                 to(State.READY, activity.getString(R.string.ptt_not_paired));
@@ -403,12 +403,31 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 if (activity.screens.top() == this) activity.screens.redraw();
                 break;
             case UNREACHABLE:
-                to(State.READY, activity.getString(R.string.ptt_unreachable));
+                if (!keepAnswer()) to(State.READY, activity.getString(R.string.ptt_unreachable));
                 break;
             case CLOSED:
             default:
-                if (state != State.READY) to(State.READY, "");
+                if (!keepAnswer() && state != State.READY) to(State.READY, "");
                 break;
+        }
+    }
+
+    /** What she said is still to be read when the connection ends after it. */
+    private boolean keepAnswer() {
+        if (state != State.LIVE_DONE || words.isEmpty()) return false;
+        to(State.REPLIED, words);
+        return true;
+    }
+
+    /** The PC sends her words when she has said them; those that it only writes come on her page. */
+    @Override
+    public void answered(String heard, String reply) {
+        if (!reply.isEmpty() || state == State.LIVE_SPEAKING) {
+            to(State.LIVE_DONE, reply);
+        } else if (heard.isEmpty()) {
+            to(State.LIVE_QUIET, activity.getString(R.string.ptt_voice_unclear));
+        } else {
+            to(State.LIVE_DONE, activity.getString(R.string.ptt_heard_you));
         }
     }
 
