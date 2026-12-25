@@ -1891,6 +1891,8 @@ export async function openWorkbenchPage(
       visualGrounder: () => daemon.getVisualGrounder(),
       actionTransactionRunner: () => daemon.getActionTransactionRunner(),
       reach: () => daemon.getReach(),
+      durableHtn: () => daemon.getDurableHtn(),
+      everydayCall: (method, params) => daemon.invokeRpc(method, params),
       ...(await options.deps?.({ config, dataDir, daemon })),
     });
     controller.registerIpc();

@@ -1,0 +1,421 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MissionDagView } from "../src/shared/missionControl.ts";
+import type { MissionInboxSnapshot } from "../src/shared/missionInbox.ts";
+import { SENT, UNDO, type QuestionFacts } from "../src/shared/questionFacts.ts";
+import {
+  buttonNamed,
+  noteScrolls,
+  openTestPage,
+  rendererModule,
+  watchTheScreen,
+  type HTMLElementLike,
+  type TestPage,
+} from "./helpers/workbenchDom.ts";
+
+let page: TestPage;
+beforeEach(() => {
+  page = openTestPage();
+});
+afterEach(() => page.close());
+
+const facts = (patch: Partial<QuestionFacts> = {}): QuestionFacts => ({
+  version: 1,
+  title: "Delete 37 files in Pictures",
+  herWords: null,
+  touches: { text: "37 files in Pictures", places: ["Pictures"], count: 37 },
+  undo: { ...UNDO.gone, detail: null },
+  sent: { ...SENT.nothing, hosts: [] },
+  exact: {
+    kind: "command",
+    label: "Exactly what will run",
+    text: "rm -rf --exclude=keep ~/Pictures/doubles",
+  },
+  pcOnly: false,
+  pcOnlyReason: null,
+  privateData: false,
+  warnings: [],
+  ...patch,
+});
+
+type StepState = MissionDagView["nodes"][number]["state"];
+function task(id: string, patch: Partial<MissionDagView> = {}, states: StepState[] = ["done", "waiting"]): MissionDagView {
+  return {
+    id,
+    title: `Task ${id}`,
+    goal: `Goal of ${id}`,
+    state: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    finishedAt: null,
+    note: null,
+    yieldToGames: true,
+    pinnedToDevices: false,
+    wakeDescription: null,
+    nodes: states.map((state, index) => ({
+      index,
+      title: `Step ${index + 1}`,
+      where: "here",
+      whereName: "this PC",
+      command: `echo ${index}`,
+      state,
+      output: "",
+      dependsOn: [],
+      tried: 0,
+      retries: 0,
+      finishedAt: null,
+      artifacts: [],
+    })) as unknown as MissionDagView["nodes"],
+    edges: [],
+    thread: [],
+    pendingApprovalId: null,
+    pendingApprovalFacts: null,
+    pendingApprovalStep: null,
+    pendingApprovalSensitive: false,
+    stop: null,
+    canApprove: false,
+    canPauseOrCancel: true,
+    canResume: false,
+    canRollback: false,
+    ...patch,
+  };
+}
+const asking = (id: string): MissionDagView =>
+  task(
+    id,
+    {
+      state: "awaiting_approval",
+      pendingApprovalId: `ask-${id}`,
+      pendingApprovalFacts: facts(),
+      pendingApprovalStep: 2,
+      canApprove: true,
+    },
+    ["done", "asking", "waiting"],
+  );
+
+interface Entry {
+  group: string;
+  title: string;
+  sub: string;
+  progress?: { done: number; total: number };
+}
+interface ListModule {
+  taskEntry(view: MissionDagView, now?: Date): Entry;
+  countQuestions(tasks: readonly MissionDagView[], goals: unknown, inbox: unknown): number;
+  openDecision(inbox: unknown, tasks: readonly MissionDagView[]): { id: string } | null;
+}
+interface PageModule {
+  renderMissionsPanel(
+    host: HTMLElementLike,
+    tasks: readonly MissionDagView[],
+    onAction: (id: string, action: string) => Promise<void>,
+    extra?: Record<string, unknown>,
+  ): void;
+}
+interface CardModule {
+  ANSWER_GUARD_MS: number;
+  createQuestionCard(
+    question: { facts: QuestionFacts; sensitive: boolean; alsoExact?: QuestionFacts["exact"] },
+    answer: (allowed: boolean) => Promise<{ ok: boolean; message: string }>,
+    now?: () => number,
+  ): HTMLElementLike;
+}
+
+const inbox = (nextDecision: Record<string, unknown> | null): MissionInboxSnapshot =>
+  ({
+    activeMissionId: null,
+    objective: null,
+    verifiedOutcomes: [],
+    nextDecision,
+  }) as unknown as MissionInboxSnapshot;
+
+describe("a task in the list", () => {
+  it("says in plain words where it stands", async () => {
+    const { taskEntry } = await rendererModule<ListModule>("mission-control/taskList.ts");
+    const now = new Date("2026-12-02T10:00:00.000Z");
+    expect(taskEntry(asking("a"), now)).toMatchObject({
+      group: "waiting",
+      sub: "Needs your answer. Step 2 of 3",
+    });
+    expect(taskEntry(task("b"), now)).toMatchObject({
+      group: "running",
+      sub: "Working. Step 2 of 2: Step 2",
+      progress: { done: 1, total: 2 },
+    });
+    expect(
+      taskEntry(
+        task("c", {
+          state: "blocked",
+          stop: {
+            kind: "trouble",
+            name: "Did not work",
+            sentence: "The disk is full.",
+            suggestion: "Make some room, then press Try again.",
+            button: "Try again",
+          },
+        }),
+        now,
+      ),
+    ).toMatchObject({ group: "stopped", sub: "Did not work. The disk is full." });
+    expect(
+      taskEntry(task("d", { state: "completed", finishedAt: "2026-12-02T08:00:00.000Z" }), now),
+    ).toMatchObject({ group: "finished", sub: "Done, today" });
+  });
+
+  it("counts a question once, though the inbox and the task both carry it", async () => {
+    const { countQuestions, openDecision } = await rendererModule<ListModule>("mission-control/taskList.ts");
+    const same = inbox({ id: "d-1", approvalId: "ask-a", prompt: "Allow?", options: [] });
+    const other = inbox({ id: "d-2", prompt: "Which folder?", options: [] });
+    const answered = inbox({ id: "d-3", prompt: "Which folder?", options: [], resolvedAt: "2026-12-01" });
+    expect(openDecision(same, [asking("a")])).toBeNull();
+    expect(countQuestions([asking("a")], null, same)).toBe(1);
+    expect(openDecision(other, [asking("a")])?.id).toBe("d-2");
+    expect(countQuestions([asking("a")], null, other)).toBe(2);
+    expect(countQuestions([task("b")], null, answered)).toBe(0);
+  });
+});
+
+describe("the Tasks page", () => {
+  const draw = async (
+    tasks: readonly MissionDagView[],
+    extra: Record<string, unknown> = {},
+    onAction: (id: string, action: string) => Promise<void> = async () => undefined,
+  ): Promise<void> => {
+    const { renderMissionsPanel } = await rendererModule<PageModule>("mission-control/missions.ts");
+    renderMissionsPanel(page.root, tasks, onAction, extra);
+  };
+  const shownTitle = (): string | null | undefined =>
+    page.root.querySelector(".task-pane .detail:not([hidden]) h2")?.textContent;
+
+  it("opens on the task that waits for him, and says what to do first when there is none", async () => {
+    await draw([task("running"), asking("waits")]);
+    expect(shownTitle()).toBe("Task waits");
+    expect([...page.root.querySelectorAll(".task-list h2")].map((node) => node.textContent)).toEqual([
+      "Waiting for you",
+      "Running",
+    ]);
+
+    await draw([]);
+    const empty = page.root.querySelector(".task-pane .detail:not([hidden])");
+    expect(empty?.textContent).toContain("No tasks yet");
+    expect(empty?.textContent).toContain("Tell her in the chat");
+
+    // Work that comes later is shown by itself: he chose nothing yet.
+    await draw([task("later")]);
+    expect(shownTitle()).toBe("Task later");
+  });
+
+  it("keeps what he reads, his place and the same elements while updates arrive", async () => {
+    const screen = watchTheScreen();
+    await draw([task("one"), asking("two")]);
+    const lines = (): HTMLElementLike[] => [...page.root.querySelectorAll(".task")];
+    lines()[1]?.click();
+    lines()[1]?.focus();
+    expect(shownTitle()).toBe("Task one");
+    const [first, second] = lines();
+    const detail = page.root.querySelector(".task-pane .detail:not([hidden])");
+    const body = detail?.querySelector(".detail-body");
+    if (!body) throw new Error("no body");
+    body.scrollTop = 40;
+
+    await draw([task("one", {}, ["done", "done"]), asking("two"), asking("three")]);
+    expect(shownTitle(), "a new question does not take the page over").toBe("Task one");
+    expect(lines()).toHaveLength(3);
+    expect(lines()[0]).toBe(first);
+    expect(lines()[2]).toBe(second);
+    expect(page.win.document.activeElement).toBe(second);
+    expect(page.root.querySelector(".task-pane .detail:not([hidden])")).toBe(detail);
+    expect(body.scrollTop).toBe(40);
+
+    // The question he is reading is the same card after an update that does not touch it.
+    first?.click();
+    const card = page.root.querySelector(".ask");
+    screen.show();
+    await draw([task("one", {}, ["done", "failed"]), asking("two"), asking("three")]);
+    expect(page.root.querySelector(".ask")).toBe(card);
+    expect(card?.dataset["read"]).toBe("yes");
+  });
+
+  it("goes to her question when a task is opened, and never while he reads", async () => {
+    const seen = noteScrolls(page);
+    await draw([task("one"), asking("two")]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.split(" ")).toContain("ask");
+
+    await draw([task("one", {}, ["done", "done"]), asking("two")]);
+    expect(seen, "an update moves nothing").toHaveLength(1);
+
+    page.root.querySelectorAll(".task")[1]?.click();
+    await draw([asking("one"), asking("two")]);
+    expect(shownTitle()).toBe("Task one");
+    expect(seen, "nor does a question that comes while he reads").toHaveLength(1);
+  });
+
+  it("offers one way to go on with a stopped task", async () => {
+    const labels = (): (string | null)[] =>
+      [...page.root.querySelectorAll(".task-pane .detail:not([hidden]) .detail-foot button")].map(
+        (node) => node.textContent,
+      );
+    const both = { canResume: true, canRollback: true, canPauseOrCancel: true, state: "blocked" } as const;
+    await draw([task("stopped", both, ["done", "failed", "waiting"])]);
+    expect(labels()).toEqual(["Go on", "Stop task"]);
+
+    // With every step done, doing the last one again is something else than going on.
+    await draw([task("over", both, ["done", "done"])]);
+    expect(labels()).toEqual(["Go on", "Do the last step again", "Stop task"]);
+
+    await draw([task("busy", { canRollback: true }, ["done", "running"])]);
+    expect(labels()).toEqual(["Pause", "Start this step over", "Stop task"]);
+  });
+
+  it("goes to the next thing when the task he looked at is gone", async () => {
+    await draw([asking("two"), task("one")]);
+    await draw([task("one")]);
+    expect(shownTitle()).toBe("Task one");
+  });
+
+  it("answers the question he was shown, by its own id", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const answers: [string, boolean][] = [];
+      await draw([asking("two")], {
+        onAnswer: async (id: string, allowed: boolean) => {
+          answers.push([id, allowed]);
+          return { ok: true, message: "Done." };
+        },
+      });
+      vi.advanceTimersByTime(1_000);
+      buttonNamed(page.root, "Don't allow").click();
+      expect(answers).toEqual([["ask-two", false]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("draws 2,000 tasks as a short list and leaves unchanged lines alone", async () => {
+    const many = Array.from({ length: 2_000 }, (_, at) =>
+      task(`t${at}`, { state: "completed", finishedAt: "2026-12-01T10:00:00.000Z" }, ["done"]),
+    );
+    await draw(many);
+    const lines = (): HTMLElementLike[] => [...page.root.querySelectorAll(".task")];
+    expect(lines()).toHaveLength(40);
+    const more = page.root.querySelector(".task-more");
+    expect(more?.textContent).toBe("Show more (1960 left)");
+    const before = lines();
+    more?.click();
+    expect(lines()).toHaveLength(80);
+    expect(lines().slice(0, 40)).toEqual(before);
+    await draw(many);
+    expect(lines(), "how far he opened it stays").toHaveLength(80);
+  });
+});
+
+describe("the question card", () => {
+  const card = async (
+    patch: Partial<QuestionFacts> = {},
+    options: { sensitive?: boolean; alsoExact?: QuestionFacts["exact"]; ok?: boolean } = {},
+  ) => {
+    const { createQuestionCard, ANSWER_GUARD_MS } =
+      await rendererModule<CardModule>("workbench/questionCard.ts");
+    let clock = 0;
+    const answers: boolean[] = [];
+    const root = createQuestionCard(
+      {
+        facts: facts(patch),
+        sensitive: options.sensitive ?? false,
+        ...(options.alsoExact ? { alsoExact: options.alsoExact } : {}),
+      },
+      async (allowed) => {
+        answers.push(allowed);
+        return options.ok === false ? { ok: false, message: "Try again." } : { ok: true, message: "Done." };
+      },
+      () => clock,
+    );
+    (page.root as unknown as { appendChild(node: unknown): void }).appendChild(root);
+    const press = (name: string, detail = 1): void => {
+      buttonNamed(root, name).dispatchEvent(
+        new page.win.MouseEvent("click", { bubbles: true, detail } as never),
+      );
+    };
+    return { root, answers, press, guard: ANSWER_GUARD_MS, wait: (ms: number) => (clock += ms) };
+  };
+
+  it("puts Don't allow left, shows the whole command and says what cannot be undone", async () => {
+    const { root } = await card();
+    expect([...root.querySelectorAll(".actions button")].map((node) => node.textContent)).toEqual([
+      "Don't allow",
+      "Allow once",
+    ]);
+    expect(root.querySelector("pre")?.textContent).toBe(facts().exact.text);
+    expect([...root.querySelectorAll("pre .word")].map((node) => node.textContent)).toContain(
+      "--exclude=keep",
+    );
+    const undo = root.querySelector(".facts .is-final");
+    expect(undo?.textContent).toContain(UNDO.gone.text);
+    expect(buttonNamed(root, "Allow once").className, "never the inviting button").not.toContain("btn-main");
+  });
+
+  it("allows only after the end was on the screen, and not by a tap already under way", async () => {
+    const screen = watchTheScreen();
+    const { root, answers, press, guard, wait } = await card();
+    wait(10_000);
+    press("Allow once");
+    expect(answers).toEqual([]);
+    expect(root.textContent).toContain("Read to the end first");
+    expect(root.dataset["read"]).toBe("no");
+
+    screen.show();
+    expect(root.dataset["read"]).toBe("yes");
+    wait(guard - 1);
+    press("Allow once");
+    expect(answers).toEqual([]);
+    wait(1);
+    press("Allow once");
+    press("Allow once");
+    expect(answers, "one press, one answer").toEqual([true]);
+  });
+
+  it("takes a no at once, though the command was not read", async () => {
+    watchTheScreen();
+    const { answers, press, guard, wait } = await card();
+    press("Don't allow");
+    expect(answers, "not in the first moment").toEqual([]);
+    wait(guard);
+    press("Don't allow");
+    expect(answers).toEqual([false]);
+  });
+
+  it("does not take a yes by key for what is high-impact, and takes it for the rest", async () => {
+    const high = await card({}, { sensitive: true });
+    high.wait(1_000);
+    high.press("Allow once", 0);
+    expect(high.answers).toEqual([]);
+    expect(high.root.textContent).toContain("needs the mouse");
+    high.press("Allow once", 1);
+    expect(high.answers).toEqual([true]);
+
+    const plain = await card();
+    plain.wait(1_000);
+    plain.press("Allow once", 0);
+    expect(plain.answers).toEqual([true]);
+  });
+
+  it("can be answered again when the answer did not get through", async () => {
+    const { root, answers, press, wait } = await card({}, { ok: false });
+    wait(1_000);
+    press("Allow once");
+    await vi.waitFor(() => expect(root.textContent).toContain("Try again."));
+    press("Don't allow");
+    expect(answers).toEqual([true, false]);
+  });
+
+  it("shows a command and a change whole, each in its own box", async () => {
+    const change = "--- a/config.ts\n+++ b/config.ts\n@@ -1 +1 @@\n-timeout=10\n+timeout=30";
+    const { root } = await card(
+      {},
+      { alsoExact: { kind: "change", label: "Exactly what will change", text: change } },
+    );
+    expect(root.querySelectorAll("pre")).toHaveLength(2);
+    expect([...root.querySelectorAll(".diff-line")].map((node) => node.textContent).join("\n")).toBe(change);
+    expect(root.querySelector(".diff-add")?.textContent).toBe("+timeout=30");
+    expect(root.querySelector(".diff-del")?.textContent).toBe("-timeout=10");
+  });
+});

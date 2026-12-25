@@ -1,3 +1,5 @@
+import { ACTION_WORDS, QUESTION_WORDS } from "../../../shared/plainWords.ts";
+import { SENT, UNDO, type QuestionFacts } from "../../../shared/questionFacts.ts";
 import type {
   DurableDagNodeState,
   DurableHtnActionResult,
@@ -7,37 +9,26 @@ import type {
   DurableHtnWorkbenchBridge,
   DurableMissionState,
 } from "../../../shared/v83DurableHtnIpc.ts";
+import { button, el, fold } from "../workbench/dom.ts";
+import { icon, type IconName } from "../workbench/icons.ts";
+import { createQuestionCard } from "../workbench/questionCard.ts";
 
 /**
- * Mission Control panel for Roadmap v8 Phase `v8.3` Track 1:
- * *Durable HTN Missions & Lookahead* (`src/renderer/src/mission-control/durableHtnPanel.ts`).
+ * Goals in his project (`Durable HTN Missions & Lookahead`): the form of a new task, and one card
+ * for each goal, both shown on the Tasks page.
  *
- * Strictly zero unsafe DOM HTML sinks (`document.createElement` + `textContent` only).
- * Surfaces:
- * - The goal of a new mission; there is no mission without one
- * - What each step would do, in plain words, before it is approved
- * - Ed25519-signed Verifiable Mission Envelopes & CoW write roots
- * - Verifiable `<= 15 min` HTN DAG leaf nodes & fresh-context capabilities
- * - `AWAITING_USER_APPROVAL` irreversibility suspend gates (Approve / Reject)
- * - `side_effect_ledger`, `idempotency_keys`, and loop-breaker audit counts
- * - `< 800 ms` `WebDreamer`/`WMA` lookahead preview & rolling Brier calibration status
+ * Strictly zero unsafe DOM HTML sinks (`document.createElement` + `textContent` only). There is no
+ * mission without a goal, and a step that changes something is asked about in the words every
+ * question has. Envelope, ledger, idempotency keys, loop breaker and the lookahead's calibration
+ * are under "Technical details".
  */
 
 export interface DurableHtnPanelActions {
   readonly bridge: DurableHtnWorkbenchBridge;
   readonly setStatus: (text: string) => void;
   readonly refresh: () => Promise<void>;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
+  /** A task was made of the goal: the page shows it. */
+  readonly onCreated?: (result: DurableHtnActionResult) => void;
 }
 
 function formatDurationHours(ms: number): string {
@@ -67,17 +58,17 @@ export function rememberMissionGoalField(): void {
   goalField.to = input.selectionEnd;
 }
 
-const MISSION_STATE_LABEL: Record<DurableMissionState, string> = {
+export const MISSION_STATE_LABEL: Record<DurableMissionState, string> = {
   READY: "Ready for the next step",
   RUNNING: "Working",
-  AWAITING_USER_APPROVAL: "Needs your approval",
+  AWAITING_USER_APPROVAL: "Needs your answer",
   PAUSED_THERMAL_GAME_MODE: "Paused while you play",
   WAITING_FOR_APPLY: "Waiting for you to apply a change",
   COMPLETED: "Done",
   NOTHING_DONE: "Nothing was done",
   NEEDS_CLEARER_GOAL: "I need a clearer goal",
   HALTED_ENVELOPE_BUDGET: "Stopped: limit reached",
-  HALTED_LOOP_BREAKER: "Stopped: a step kept failing",
+  HALTED_LOOP_BREAKER: "Did not work: a step kept failing",
   ENVELOPE_VIOLATION_SUSPENDED: "Stopped: not allowed",
   ABORTED_USER_REJECTED: "Stopped by you",
 };
@@ -85,13 +76,13 @@ const MISSION_STATE_LABEL: Record<DurableMissionState, string> = {
 const STEP_STATE_LABEL: Record<DurableDagNodeState, string> = {
   pending: "to do",
   running: "working",
-  awaiting_approval: "needs your approval",
+  awaiting_approval: "needs your answer",
   completed: "done",
   skipped: "nothing to do",
   loop_halted: "stopped",
   replan_replaced: "planned again",
   failed: "failed",
-  rejected: "rejected",
+  rejected: "not allowed",
 };
 
 function badgeClass(state: DurableMissionState): string {
@@ -100,73 +91,309 @@ function badgeClass(state: DurableMissionState): string {
   return state.includes("VIOLATION") || state.includes("HALTED") ? "badge failed" : "badge";
 }
 
-/** What approving the pending step does. Never empty: without a preview it names the step. */
-function approvalCard(m: DurableHtnMissionView): HTMLElement {
+const NO_PREVIEW =
+  "No preview available: she can't show in advance what this step changes. If you are not sure, don't allow it.";
+
+const changeOf = (text: string): QuestionFacts["exact"] => ({
+  kind: "change",
+  label: QUESTION_WORDS.exactChange,
+  text,
+});
+
+/** The step's question in the words every question has. What her planner cannot tell counts as the worse. */
+function approvalFacts(m: DurableHtnMissionView): QuestionFacts {
   const step = m.nodes.find((n) => n.nodeId === m.pendingApprovalNodeId);
   const preview: DurableHtnApprovalPreview = m.pendingApprovalPreview ?? { kind: "other", targetPaths: [], noPreview: true };
-  const box = el("div", "step-item");
-  box.id = `dhtn-approval-preview-${m.missionId}`;
-  box.appendChild(el("strong", "", `Step to approve: ${step?.title ?? m.pendingApprovalNodeId ?? "next step"}`));
-  if (preview.plainSummary) box.appendChild(el("p", "", preview.plainSummary));
-  if (preview.targetPaths.length > 0) box.appendChild(el("div", "muted", `Changes: ${preview.targetPaths.join(", ")}`));
-  if (preview.sourcePaths && preview.sourcePaths.length > 0) {
-    box.appendChild(el("div", "muted", `Reads from: ${preview.sourcePaths.join(", ")}`));
+  const command = preview.exactCommandLine;
+  const change = preview.unifiedDiff;
+  const places = [...preview.targetPaths];
+  return {
+    version: 1,
+    title: preview.plainSummary ?? `Do this step: ${step?.title ?? "the next one"}?`,
+    herWords: preview.plainSummary && step ? step.title : null,
+    touches: {
+      text:
+        places.length > 0
+          ? places.join(", ")
+          : command
+            ? "I can't tell. Look at the command below."
+            : "I can't tell.",
+      places,
+      count: places.length > 0 ? places.length : null,
+    },
+    undo: { ...UNDO.unknown, detail: null },
+    sent: { ...(command || !change ? SENT.unknown : SENT.nothing), hosts: [] },
+    exact: command
+      ? {
+          kind: "command",
+          label: preview.cwd
+            ? `${QUESTION_WORDS.exactCommand}, in ${preview.cwd}`
+            : QUESTION_WORDS.exactCommand,
+          text: command,
+        }
+      : change
+        ? changeOf(change)
+        : { kind: "none", label: "", text: "" },
+    pcOnly: true,
+    pcOnlyReason: null,
+    privateData: false,
+    warnings: [
+      ...(preview.sourcePaths && preview.sourcePaths.length > 0
+        ? [`It reads from: ${preview.sourcePaths.join(", ")}`]
+        : []),
+      ...(preview.diffSummary ? [preview.diffSummary] : []),
+      ...(preview.notes ?? []),
+      ...(preview.warning ? [preview.warning] : []),
+      ...(!command && !change ? [NO_PREVIEW] : []),
+    ],
+  };
+}
+
+type OpenCards = Map<string, { question: string; card: HTMLElement }>;
+/** The cards that are open, by page and goal: a live update must not take one away while he reads. */
+const cardsOf = new WeakMap<HTMLElement, OpenCards>();
+
+function approvalCard(
+  m: DurableHtnMissionView,
+  actions: DurableHtnPanelActions | undefined,
+  openCards: OpenCards,
+): HTMLElement {
+  const nodeId = m.pendingApprovalNodeId ?? "";
+  const question = JSON.stringify([nodeId, m.pendingApprovalPreview ?? null]);
+  const open = openCards.get(m.missionId);
+  if (open?.question === question) return open.card;
+  const card = createQuestionCard(
+    {
+      facts: approvalFacts(m),
+      ...(m.pendingApprovalPreview?.exactCommandLine && m.pendingApprovalPreview.unifiedDiff
+        ? { alsoExact: changeOf(m.pendingApprovalPreview.unifiedDiff) }
+        : {}),
+      sensitive: false,
+      ids: {
+        body: `dhtn-approval-preview-${m.missionId}`,
+        allow: `dhtn-approve-gate-${m.missionId}`,
+        deny: `dhtn-reject-gate-${m.missionId}`,
+      },
+    },
+    async (allowed) => {
+      if (!actions) return { ok: false, message: "This can't be answered here." };
+      const res = await actions.bridge.resolveApproval({
+        missionId: m.missionId,
+        nodeId,
+        decision: allowed ? "approve" : "reject",
+      });
+      actions.setStatus(res.message);
+      if (res.ok) openCards.delete(m.missionId);
+      await actions.refresh();
+      return { ok: res.ok, message: res.message };
+    },
+  );
+  openCards.set(m.missionId, { question, card });
+  return card;
+}
+
+/** What of it is shown: the form of a new task, or one goal. The rest stays in the page, hidden. */
+export type GoalView = "new" | { readonly missionId: string };
+
+/** The expert part: how far ahead she looks, how good that was, and the self-test. */
+function expertDetails(
+  snapshot: DurableHtnSnapshotView,
+  actions: DurableHtnPanelActions | undefined,
+  runAction: (btn: HTMLButtonElement, fn: () => Promise<DurableHtnActionResult>) => Promise<void>,
+): HTMLElement {
+  const details = fold(ACTION_WORDS.technicalDetails);
+  details.id = "dhtn-expert";
+  const box = el("div", "tech-body");
+
+  const tests = el("div", "actions");
+  const lookaheadBtn = button("Test risk check");
+  lookaheadBtn.id = "dhtn-lookahead-btn";
+  const selfTestBtn = button("Run self-test");
+  selfTestBtn.id = "dhtn-selftest-btn";
+  if (actions) {
+    lookaheadBtn.addEventListener("click", () => {
+      void runAction(lookaheadBtn, () => actions.bridge.runLookaheadPreview());
+    });
+    selfTestBtn.addEventListener("click", () => {
+      void runAction(selfTestBtn, () => actions.bridge.runChaosSelfTest());
+    });
+  } else {
+    lookaheadBtn.disabled = true;
+    selfTestBtn.disabled = true;
   }
-  if (preview.exactCommandLine) {
-    if (preview.cwd) box.appendChild(el("div", "muted", `Command, run in ${preview.cwd}:`));
-    const cmdPre = el("pre", "muted", preview.exactCommandLine);
-    cmdPre.id = `dhtn-approval-cmd-${m.missionId}`;
-    box.appendChild(cmdPre);
+  tests.append(lookaheadBtn, selfTestBtn);
+
+  const summaryBar = el("div", "list-row-top");
+  summaryBar.id = "dhtn-ledger-summary";
+  const { storage, lookaheadCalibration: cal } = snapshot;
+  summaryBar.appendChild(
+    el(
+      "span",
+      "muted",
+      `Store: ${storage.sealedFile} (${storage.persisted ? `${storage.sealedBytes} B sealed` : "0 cold-boot writes"}) · ` +
+        `Missions: ${storage.missionCount} · Side-Effect Ledger: ${storage.totalSideEffectsLogged} · Idempotency Keys: ${storage.totalIdempotencyKeys}`,
+    ),
+  );
+  const brierBadge = el(
+    "span",
+    `badge ${cal.pruningAutoDisabled ? "failed" : "done"}`,
+    cal.pruningAutoDisabled
+      ? `WebDreamer Brier ${cal.rollingBrierScore ?? "n/a"} > ${cal.threshold} · PRUNING AUTO-DISABLED`
+      : `WebDreamer Brier ${cal.rollingBrierScore !== null ? cal.rollingBrierScore : "calibrating"} (n=${cal.sampleCount}) · Pruning Active`,
+  );
+  brierBadge.id = "dhtn-brier-badge";
+  summaryBar.appendChild(brierBadge);
+  box.append(tests, summaryBar);
+
+  if (cal.pruningAutoDisabled && actions) {
+    const resetCalBtn = button("Reset Brier Calibration");
+    resetCalBtn.id = "dhtn-reset-brier-btn";
+    resetCalBtn.addEventListener("click", () => {
+      void runAction(resetCalBtn, () => actions.bridge.resetLookaheadCalibration());
+    });
+    box.appendChild(resetCalBtn);
   }
-  if (preview.diffSummary) box.appendChild(el("div", "muted", preview.diffSummary));
-  if (preview.unifiedDiff) {
-    const diffWrap = el("pre", "muted");
-    diffWrap.id = `dhtn-approval-diff-${m.missionId}`;
-    for (const line of preview.unifiedDiff.split("\n")) {
-      const kind =
-        line.startsWith("+") && !line.startsWith("+++")
-          ? " diff-add"
-          : line.startsWith("-") && !line.startsWith("---")
-            ? " diff-del"
-            : line.startsWith("@@")
-              ? " diff-hunk"
-              : "";
-      diffWrap.appendChild(el("div", `diff-line${kind}`, line === "" ? " " : line));
+
+  if (snapshot.lastSelfTestSummary) {
+    const st = el("p", "muted", snapshot.lastSelfTestSummary);
+    st.id = "dhtn-selftest-summary";
+    box.appendChild(st);
+  }
+
+  if (snapshot.lastLookaheadPreview) {
+    const lp = snapshot.lastLookaheadPreview;
+    const lpBox = el("div", "step-item");
+    lpBox.id = "dhtn-lookahead-card";
+    const lpTop = el("div", "list-row-top");
+    lpTop.append(
+      el("strong", "", `WebDreamer/WMA Lookahead (${lp.elapsedMs} ms) — ${lp.toolName} -> ${lp.target}`),
+      el(
+        "span",
+        `badge ${lp.riskLevel === "critical" || lp.riskLevel === "high" ? "failed" : "done"}`,
+        `${lp.riskLevel.toUpperCase()} · p=${lp.hazardProbability} · ${lp.recommendation}`,
+      ),
+    );
+    lpBox.appendChild(lpTop);
+    lpBox.appendChild(el("div", "muted", lp.predictedStateDelta));
+    for (const c of lp.predictedConsequences) lpBox.appendChild(el("div", "muted", `• ${c}`));
+    box.appendChild(lpBox);
+  }
+  details.appendChild(box);
+  return details;
+}
+
+const STEP_LOOK: Record<DurableDagNodeState, { cls: string; mark: IconName | null }> = {
+  pending: { cls: "later", mark: null },
+  running: { cls: "busy", mark: "busy" },
+  awaiting_approval: { cls: "now", mark: "ask" },
+  completed: { cls: "done", mark: "check" },
+  skipped: { cls: "done", mark: "check" },
+  loop_halted: { cls: "failed", mark: "warn" },
+  replan_replaced: { cls: "later", mark: null },
+  failed: { cls: "failed", mark: "warn" },
+  rejected: { cls: "failed", mark: "x" },
+};
+
+function goalCard(
+  m: DurableHtnMissionView,
+  actions: DurableHtnPanelActions | undefined,
+  runAction: (btn: HTMLButtonElement, fn: () => Promise<DurableHtnActionResult>) => Promise<void>,
+  openCards: OpenCards,
+): HTMLElement {
+  const card = el("div", "goal");
+  card.id = `dhtn-mission-${m.missionId}`;
+
+  const head = el("header", "detail-head");
+  const top = el("div", "list-row-top");
+  top.appendChild(el("h2", "", m.title));
+  const stateBadge = el("span", badgeClass(m.state), MISSION_STATE_LABEL[m.state] ?? m.state);
+  stateBadge.id = `dhtn-mission-state-${m.missionId}`;
+  top.appendChild(stateBadge);
+  head.appendChild(top);
+  if (m.goal && m.goal !== m.title) head.appendChild(el("p", "", m.goal));
+  if (m.haltReason || m.violationDetail) {
+    head.appendChild(el("p", "", [m.haltReason, m.violationDetail].filter(Boolean).join(" ")));
+  }
+  card.appendChild(head);
+
+  const steps = el("ol", "track");
+  for (const n of m.nodes) {
+    const look = STEP_LOOK[n.state];
+    const item = el("li", look.cls);
+    const mark = el("span", "mark");
+    if (look.mark) mark.appendChild(icon(look.mark));
+    const said = n.state === "pending" || !n.lastOutputSummary ? "" : `: ${n.lastOutputSummary.slice(0, 300)}`;
+    item.append(mark, el("b", "", n.title), el("span", "sub", `${STEP_STATE_LABEL[n.state] ?? n.state}${said}`));
+    if (m.state === "AWAITING_USER_APPROVAL" && n.nodeId === m.pendingApprovalNodeId) {
+      item.appendChild(approvalCard(m, actions, openCards));
     }
-    box.appendChild(diffWrap);
+    steps.appendChild(item);
   }
-  for (const note of preview.notes ?? []) box.appendChild(el("div", "muted", note));
-  if (preview.warning) box.appendChild(el("div", "muted", preview.warning));
-  if (!preview.exactCommandLine && !preview.unifiedDiff) {
-    box.appendChild(el("p", "muted", "No preview available: I can't show in advance what this step changes. If you are not sure, reject it."));
+  card.appendChild(steps);
+
+  const buttons = el("div", "actions");
+  if (actions && (m.state === "READY" || m.state === "RUNNING" || m.state === "WAITING_FOR_APPLY" || m.state === "PAUSED_THERMAL_GAME_MODE")) {
+    const stepBtn = button(m.state === "WAITING_FOR_APPLY" ? "Check again" : "Do the next step", "btn btn-main");
+    stepBtn.id = `dhtn-step-${m.missionId}`;
+    stepBtn.addEventListener("click", () => {
+      void runAction(stepBtn, () => actions.bridge.stepMission(m.missionId));
+    });
+    buttons.appendChild(stepBtn);
   }
-  return box;
+  if (actions) {
+    const recBtn = button("Check written files", "btn btn-plain");
+    recBtn.id = `dhtn-reconcile-${m.missionId}`;
+    recBtn.addEventListener("click", () => {
+      void runAction(recBtn, () => actions.bridge.reconcileMission(m.missionId));
+    });
+    buttons.appendChild(recBtn);
+  }
+  if (buttons.childElementCount > 0) card.appendChild(buttons);
+
+  const details = fold(ACTION_WORDS.technicalDetails);
+  details.appendChild(
+    el(
+      "div",
+      "muted tech-body",
+      `${m.state} · ${m.missionId} · Ed25519 envelope ${m.envelope.signatureVerified ? "verified" : "INVALID"} (key ${m.envelope.keyId}, sha ${m.envelope.canonicalSha256Prefix}) · ` +
+        `limits: ${formatDurationHours(m.envelope.maxDurationMs)}, ${m.envelope.maxTokens.toLocaleString()} tokens, ${m.envelope.maxRetriesPerNode} retries · ` +
+        `${m.sideEffectLedgerCount} effects, ${m.idempotencyKeyCount} idempotency keys, ${m.loopBreakerTriggerCount} loop-breaker stops`,
+    ),
+  );
+  card.appendChild(details);
+  return card;
 }
 
 export function renderDurableHtnPanel(
   container: HTMLElement,
   snapshot: DurableHtnSnapshotView | null | undefined,
   actions?: DurableHtnPanelActions,
+  view: GoalView = "new",
 ): void {
   rememberMissionGoalField();
-  container.replaceChildren();
+  const openFolds = new Set(
+    Array.from(container.querySelectorAll("details[open]")).map((node) => foldKey(node)),
+  );
+  let openCards = cardsOf.get(container);
+  if (!openCards) {
+    openCards = new Map();
+    cardsOf.set(container, openCards);
+  }
 
-  const root = el("section", "card");
+  const root = el("section", "goals");
   root.id = "durable-htn-root";
-
-  const header = el("div", "card-header");
-  const titleWrap = el("div");
-  titleWrap.appendChild(el("h2", "card-title", "Missions"));
-  titleWrap.appendChild(
+  const form = el("div", "goal-new");
+  form.hidden = view !== "new";
+  form.append(
+    el("h2", "", "New task"),
     el(
       "p",
-      "muted",
-      "Give Astra a goal in your project. It becomes a list of small steps, and every step that changes a file or runs a command asks you first.",
+      "sub",
+      "Tell her in the chat what you need, and she makes a task of it by herself. Or give her a goal in your project here: it becomes a list of small steps, and every step that changes a file or runs a command asks you first.",
     ),
   );
-  header.appendChild(titleWrap);
+  root.appendChild(form);
 
-  const btnRow = el("div", "btn-row");
   const runAction = async (
     btn: HTMLButtonElement,
     fn: () => Promise<DurableHtnActionResult>,
@@ -182,64 +409,38 @@ export function renderDurableHtnPanel(
       btn.disabled = false;
     }
   };
-
-  const lookaheadBtn = el("button", "", "Test risk check");
-  lookaheadBtn.id = "dhtn-lookahead-btn";
-  lookaheadBtn.type = "button";
-  if (actions) {
-    lookaheadBtn.addEventListener("click", () => {
-      void runAction(lookaheadBtn, () => actions.bridge.runLookaheadPreview());
-    });
-  } else {
-    lookaheadBtn.disabled = true;
-  }
-
-  const selfTestBtn = el("button", "", "Run self-test");
-  selfTestBtn.id = "dhtn-selftest-btn";
-  selfTestBtn.type = "button";
-  if (actions) {
-    selfTestBtn.addEventListener("click", () => {
-      void runAction(selfTestBtn, () => actions.bridge.runChaosSelfTest());
-    });
-  } else {
-    selfTestBtn.disabled = true;
-  }
-
-  btnRow.append(lookaheadBtn, selfTestBtn);
-  header.appendChild(btnRow);
-  root.appendChild(header);
+  const finish = (): void => {
+    container.replaceChildren(root);
+    for (const node of container.querySelectorAll("details")) {
+      if (openFolds.has(foldKey(node))) node.open = true;
+    }
+  };
 
   if (!snapshot) {
-    root.appendChild(el("p", "muted", "Missions are not loaded yet."));
-    container.appendChild(root);
+    form.appendChild(el("p", "sub", "Goals can't be read right now."));
+    finish();
     return;
   }
-
   if (snapshot.vaultLocked) {
-    const lockNote = el(
-      "p",
-      "muted",
-      "The vault is locked. Unlock it to see and start missions.",
-    );
+    const lockNote = el("p", "sub", "Her data is locked. Unlock it to see and start tasks.");
     lockNote.id = "dhtn-locked-notice";
-    root.appendChild(lockNote);
-    container.appendChild(root);
+    form.appendChild(lockNote);
+    finish();
     return;
   }
 
   const goalWrap = el("div", "field");
   const goalLabel = el("label", "", "What should Astra do?");
   goalLabel.htmlFor = GOAL_INPUT_ID;
-  const goalInput = el("textarea");
+  const goalInput = el("textarea", "input");
   goalInput.id = GOAL_INPUT_ID;
   goalInput.rows = 3;
   goalInput.maxLength = 2_000;
   goalInput.placeholder = 'For example: Replace "old text" with "new text" in notes.txt. Then run npm test.';
   goalInput.value = goalField.text;
   shownGoalInput = goalInput;
-  const createBtn = el("button", "btn-primary", "Start mission");
+  const createBtn = button("Start this task", "btn btn-main");
   createBtn.id = "dhtn-create-mission-btn";
-  createBtn.type = "button";
   const canCreate = (): boolean => actions !== undefined && goalInput.value.trim() !== "";
   createBtn.disabled = !canCreate();
   goalInput.addEventListener("input", () => {
@@ -254,9 +455,12 @@ export function renderDurableHtnPanel(
         const res = await actions.bridge.createMission({ goal, approvedByUser: true });
         // The text stays when nothing came of it, to be corrected.
         const shown = shownGoalInput;
-        if (res.ok && res.code === "MISSION_CREATED" && (shown?.value ?? goalField.text).trim() === goal) {
-          if (shown) shown.value = "";
-          goalField.text = "";
+        if (res.ok && res.code === "MISSION_CREATED") {
+          if ((shown?.value ?? goalField.text).trim() === goal) {
+            if (shown) shown.value = "";
+            goalField.text = "";
+          }
+          actions.onCreated?.(res);
         }
         return res;
       }).then(() => {
@@ -264,190 +468,36 @@ export function renderDurableHtnPanel(
       });
     });
   }
-  const goalButtons = el("div", "btn-row");
+  const goalButtons = el("div", "actions");
   goalButtons.appendChild(createBtn);
   goalWrap.append(
     goalLabel,
     goalInput,
-    el("span", "muted", "Name the files and write one step per sentence. I can replace text, set a value, change or add a line, write a report from a file, and run a command."),
+    el("span", "sub", "Name the files and write one step per sentence. She can replace text, set a value, change or add a line, write a report from a file, and run a command."),
     goalButtons,
   );
-  root.appendChild(goalWrap);
+  form.append(goalWrap, expertDetails(snapshot, actions, runAction));
 
-  // Storage & Audit Summary Strip
-  const summaryBar = el("div", "list-row-top");
-  summaryBar.id = "dhtn-ledger-summary";
-  summaryBar.appendChild(
-    el(
-      "span",
-      "muted",
-      `Store: ${snapshot.storage.sealedFile} (${snapshot.storage.persisted ? `${snapshot.storage.sealedBytes} B sealed` : "0 cold-boot writes"}) · ` +
-        `Missions: ${snapshot.storage.missionCount} · Side-Effect Ledger: ${snapshot.storage.totalSideEffectsLogged} · Idempotency Keys: ${snapshot.storage.totalIdempotencyKeys}`,
-    ),
-  );
-
-  const cal = snapshot.lookaheadCalibration;
-  const brierBadge = el(
-    "span",
-    `badge ${cal.pruningAutoDisabled ? "failed" : "done"}`,
-    cal.pruningAutoDisabled
-      ? `WebDreamer Brier ${cal.rollingBrierScore ?? "n/a"} > ${cal.threshold} · PRUNING AUTO-DISABLED`
-      : `WebDreamer Brier ${cal.rollingBrierScore !== null ? cal.rollingBrierScore : "calibrating"} (n=${cal.sampleCount}) · Pruning Active`,
-  );
-  brierBadge.id = "dhtn-brier-badge";
-  summaryBar.appendChild(brierBadge);
-  root.appendChild(summaryBar);
-
-  if (cal.pruningAutoDisabled && actions) {
-    const resetCalBtn = el("button", "", "Reset Brier Calibration");
-    resetCalBtn.id = "dhtn-reset-brier-btn";
-    resetCalBtn.type = "button";
-    resetCalBtn.addEventListener("click", () => {
-      void runAction(resetCalBtn, () => actions.bridge.resetLookaheadCalibration());
-    });
-    root.appendChild(resetCalBtn);
+  const list = el("div", "goal-list");
+  list.id = "dhtn-missions-list";
+  for (const m of snapshot.missions) {
+    const card = goalCard(m, actions, runAction, openCards);
+    card.hidden = view === "new" || view.missionId !== m.missionId;
+    list.appendChild(card);
   }
-
-  if (snapshot.lastSelfTestSummary) {
-    const st = el("p", "muted", snapshot.lastSelfTestSummary);
-    st.id = "dhtn-selftest-summary";
-    root.appendChild(st);
+  for (const id of openCards.keys()) {
+    if (!snapshot.missions.some((m) => m.missionId === id)) openCards.delete(id);
   }
-
-  // Last Advisory WebDreamer/WMA Lookahead Preview Card
-  if (snapshot.lastLookaheadPreview) {
-    const lp = snapshot.lastLookaheadPreview;
-    const lpBox = el("div", "step-item");
-    lpBox.id = "dhtn-lookahead-card";
-    const lpTop = el("div", "list-row-top");
-    lpTop.appendChild(
-      el(
-        "strong",
-        "",
-        `WebDreamer/WMA Lookahead (${lp.elapsedMs} ms) — ${lp.toolName} -> ${lp.target}`,
-      ),
-    );
-    lpTop.appendChild(
-      el(
-        "span",
-        `badge ${lp.riskLevel === "critical" || lp.riskLevel === "high" ? "failed" : "done"}`,
-        `${lp.riskLevel.toUpperCase()} · p=${lp.hazardProbability} · ${lp.recommendation}`,
-      ),
-    );
-    lpBox.appendChild(lpTop);
-    lpBox.appendChild(el("div", "muted", lp.predictedStateDelta));
-    for (const c of lp.predictedConsequences) {
-      lpBox.appendChild(el("div", "muted", `• ${c}`));
-    }
-    root.appendChild(lpBox);
-  }
-
-  // Durable HTN Missions List
-  const listWrap = el("div", "step-list");
-  listWrap.id = "dhtn-missions-list";
-  if (snapshot.missions.length === 0) {
-    listWrap.appendChild(
-      el(
-        "p",
-        "muted",
-        "No missions yet. Write a goal above and press \"Start mission\".",
-      ),
-    );
-  } else {
-    for (const m of snapshot.missions) {
-      const mCard = el("div", "step-item");
-      mCard.id = `dhtn-mission-${m.missionId}`;
-
-      const top = el("div", "list-row-top");
-      top.appendChild(el("strong", "", m.title));
-      const stateBadge = el("span", badgeClass(m.state), MISSION_STATE_LABEL[m.state] ?? m.state);
-      stateBadge.id = `dhtn-mission-state-${m.missionId}`;
-      top.appendChild(stateBadge);
-      mCard.appendChild(top);
-      if (m.goal && m.goal !== m.title) mCard.appendChild(el("div", "muted", `Goal: ${m.goal}`));
-      if (m.haltReason || m.violationDetail) {
-        mCard.appendChild(el("p", "", [m.haltReason, m.violationDetail].filter(Boolean).join(" ")));
-      }
-
-      if (m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalNodeId) mCard.appendChild(approvalCard(m));
-
-      const mBtns = el("div", "btn-row");
-      if (actions && (m.state === "READY" || m.state === "RUNNING" || m.state === "WAITING_FOR_APPLY" || m.state === "PAUSED_THERMAL_GAME_MODE")) {
-        const stepBtn = el("button", "btn-primary", m.state === "WAITING_FOR_APPLY" ? "Check again" : "Do the next step");
-        stepBtn.id = `dhtn-step-${m.missionId}`;
-        stepBtn.type = "button";
-        stepBtn.addEventListener("click", () => {
-          void runAction(stepBtn, () => actions.bridge.stepMission(m.missionId));
-        });
-        mBtns.appendChild(stepBtn);
-      }
-      if (actions && m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalNodeId) {
-        const gateNodeId = m.pendingApprovalNodeId;
-        const approveBtn = el("button", "btn-ok", "Approve this step");
-        approveBtn.id = `dhtn-approve-gate-${m.missionId}`;
-        approveBtn.type = "button";
-        approveBtn.addEventListener("click", () => {
-          void runAction(approveBtn, () =>
-            actions.bridge.resolveApproval({
-              missionId: m.missionId,
-              nodeId: gateNodeId,
-              decision: "approve",
-            }),
-          );
-        });
-        const rejectBtn = el("button", "btn-danger", "Reject and stop");
-        rejectBtn.id = `dhtn-reject-gate-${m.missionId}`;
-        rejectBtn.type = "button";
-        rejectBtn.addEventListener("click", () => {
-          void runAction(rejectBtn, () =>
-            actions.bridge.resolveApproval({
-              missionId: m.missionId,
-              nodeId: gateNodeId,
-              decision: "reject",
-            }),
-          );
-        });
-        mBtns.append(approveBtn, rejectBtn);
-      }
-      if (actions) {
-        const recBtn = el("button", "", "Check written files");
-        recBtn.id = `dhtn-reconcile-${m.missionId}`;
-        recBtn.type = "button";
-        recBtn.addEventListener("click", () => {
-          void runAction(recBtn, () => actions.bridge.reconcileMission(m.missionId));
-        });
-        mBtns.appendChild(recBtn);
-      }
-      if (mBtns.childElementCount > 0) mCard.appendChild(mBtns);
-
-      const steps = el("ol");
-      for (const n of m.nodes) {
-        const outcome = n.state === "pending" || !n.lastOutputSummary ? "" : `: ${n.lastOutputSummary.slice(0, 300)}`;
-        steps.appendChild(el("li", "muted", `${n.title} (${STEP_STATE_LABEL[n.state] ?? n.state})${outcome}`));
-      }
-      mCard.appendChild(steps);
-
-      const details = el("details");
-      details.appendChild(el("summary", "muted", "Technical details"));
-      details.appendChild(
-        el(
-          "div",
-          "muted",
-          `${m.state} · ${m.missionId} · Ed25519 envelope ${m.envelope.signatureVerified ? "verified" : "INVALID"} (key ${m.envelope.keyId}, sha ${m.envelope.canonicalSha256Prefix}) · ` +
-            `limits: ${formatDurationHours(m.envelope.maxDurationMs)}, ${m.envelope.maxTokens.toLocaleString()} tokens, ${m.envelope.maxRetriesPerNode} retries · ` +
-            `${m.sideEffectLedgerCount} effects, ${m.idempotencyKeyCount} idempotency keys, ${m.loopBreakerTriggerCount} loop-breaker stops`,
-        ),
-      );
-      mCard.appendChild(details);
-
-      listWrap.appendChild(mCard);
-    }
-  }
-  root.appendChild(listWrap);
-  container.appendChild(root);
+  root.appendChild(list);
+  finish();
   if (goalField.focused) {
     goalField.focused = false;
     goalInput.focus();
     goalInput.setSelectionRange(goalField.from, goalField.to);
   }
+}
+
+/** Names a fold by the card it is in, so that it stays open when the panel is drawn anew. */
+function foldKey(node: Element): string {
+  return node.id || (node.closest("[id]")?.id ?? "");
 }
