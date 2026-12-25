@@ -399,16 +399,30 @@ describe("her brain has one download, which runs only when he asks for it", () =
       expect(await allWrong({ here: [], uses: "auto", wish: null }, sequences, false)).toEqual([]);
       expect(page.refusedRequests).toEqual([]);
     },
-    120_000,
+    180_000,
   );
 
-  it("also while the small brain answers already", async () => {
+  /**
+   * Nothing is on its way at the start, so only these two events change anything there: after any
+   * other one, a sequence goes on as the shorter one without it.
+   */
+  const FIRST = ["Download", "other brain"] as const;
+
+  it.each(FIRST)("also while the small brain answers already: %s", async (first) => {
+    const start: State = { here: ["small"], uses: "small", wish: null };
+    const sequences = sequencesOf(2).map((rest) => [first, ...rest]);
+    expect(await allWrong(start, sequences, false)).toEqual([]);
+  }, 180_000);
+
+  it.each(FIRST)("also when a small brain comes before the better one: %s", async (first) => {
+    const start: State = { here: [], uses: "auto", wish: null };
+    const sequences = sequencesOf(2).map((rest) => [first, ...rest]);
+    expect(await allWrong(start, sequences, true)).toEqual([]);
+  }, 180_000);
+
+  it("also after an event that finds nothing on its way", async () => {
     const start: State = { here: ["small"], uses: "small", wish: null };
     expect(await allWrong(start, sequencesOf(2), false)).toEqual([]);
-  }, 120_000);
-
-  it("also when a small brain comes before the better one", async () => {
-    const start: State = { here: [], uses: "auto", wish: null };
-    expect(await allWrong(start, sequencesOf(2), true)).toEqual([]);
-  }, 120_000);
+    expect(await allWrong({ ...start, here: [], uses: "auto" }, sequencesOf(2), true)).toEqual([]);
+  }, 180_000);
 });

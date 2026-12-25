@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Llama } from "node-llama-cpp";
@@ -248,7 +249,9 @@ export class BrainDownloads {
       arrived: [...this.arrived],
       uses: String(this.host.getOptions().choice),
     };
-    const isOver = state === "complete" && stage2?.phase !== "ready";
+    // Not the end of a download either: a brain whose file was deleted since.
+    const isOver =
+      state === "complete" && (stage2?.phase !== "ready" || !existsSync(stage2.destPath));
     if (!stage2 || isOver || state === "idle" || state === "cancelled") return now;
     const first = stage1 !== null && stage1.phase !== "ready";
     const part = first ? stage1 : stage2;
@@ -299,16 +302,11 @@ export class BrainDownloads {
       part !== null &&
       part.phase !== "ready" &&
       part.destPath === resolve(brain.path);
-    const isBetter = comes(stage2) && !(first && stage1 === null);
-    // The small one on its way to a better one is used as soon as it is here, but only while he
-    // still waits for the two. After another choice of his it is asked for alone.
-    const goesOn =
-      this.wish !== null &&
-      (isBetter || (comes(stage1) && this.host.keeper.read()?.holds === true));
-    if (goesOn) {
+    // The small one of a wish for two is a wish of its own when he asks for it: nothing comes after.
+    if (this.wish && comes(stage2) && !(first && stage1 === null)) {
       this.resume();
       // Asked for again it counts again, whichever brain he chose in the meantime.
-      if (isBetter) await this.remember({ tier: choice, sooner: this.wish?.sooner === true });
+      await this.remember({ tier: choice, sooner: this.wish.sooner });
       return this.state();
     }
     await this.fetch(
