@@ -120,8 +120,11 @@ async function oneTurn(onTurn: Turn, start: Record<string, unknown>): Promise<He
   });
 }
 
-/** The PC's own way from the words to the sound: the turn handler and the duplex voice. */
-function herReply(): Turn {
+/**
+ * The PC's own way from the words to the sound: the turn handler and the duplex voice. `page` gets
+ * what is sent to the conversation the phone shows.
+ */
+function herReply(page: unknown[] = []): Turn {
   const coordinator = new ThinkerTalkerDuplexCoordinator({ enabled: true, voiceBackend: toneVoice() });
   const deps: Partial<StationDeps> = {
     onPtt: async () => ({ reply: "I am fine. And you?" }),
@@ -129,7 +132,11 @@ function herReply(): Turn {
   };
   return (ctx) =>
     handleVoiceStreamTurn(
-      { deps: deps as StationDeps, broadcast: () => undefined, broadcastToTarget: () => undefined },
+      {
+        deps: deps as StationDeps,
+        broadcast: (event) => void page.push(event),
+        broadcastToTarget: (event) => void page.push(event),
+      },
       ctx,
     );
 }
@@ -165,11 +172,14 @@ describe("the sound of a reply is what the station says it is", () => {
     expect(end["reply"]).toBe("I am fine. And you?");
   });
 
-  it("an installed app that sends Opus gets the words and no sound it would decode as Opus", async () => {
-    const { started, audio, end } = await oneTurn(herReply(), { ...OPUS, raw: true });
+  it("an installed app that sends Opus gets no sound it would decode as Opus", async () => {
+    const page: unknown[] = [];
+    const { started, audio, end } = await oneTurn(herReply(page), { ...OPUS, raw: true });
     expect(started["replyCodec"]).toBeUndefined();
     expect(audio).toEqual([]);
     expect(end["reply"]).toBe("I am fine. And you?");
+    // That app drops the words of `reply-end`: the conversation is where they can be read.
+    expect(page).toContainEqual({ type: "text", delta: "I am fine. And you?" });
   });
 
   it.each([
@@ -256,6 +266,32 @@ function slowTurn(onTurn: Turn): SlowPhone {
   phone.push(maskedText({ type: "end", transcript: "go on" }));
   return phone;
 }
+
+describe("the words of a reply on their way to the talker", () => {
+  it("come out as they went in when a talker joins the pieces again", async () => {
+    const streams: AsyncIterable<string>[] = [];
+    const coordinator = {
+      getStatus: () => ({ enabled: true, realTtsBackendAvailable: true }),
+      streamThinkerToTalker: (input: { tokenStream: AsyncIterable<string> }) => {
+        streams.push(input.tokenStream);
+        return Promise.resolve();
+      },
+    } as unknown as ThinkerTalkerDuplexCoordinator;
+    const synthesize = createPhoneDuplexVoiceSynthesizer({ getCoordinator: () => coordinator });
+    const text = "Dr. Smith called at 3 p.m. about it, e.g. the tests.  Call back?\nNow!";
+    await synthesize(text, {
+      codec: "pcm16",
+      sampleRate: 24_000,
+      frameMs: 20,
+      preferZeroVramTts: false,
+      signal: new AbortController().signal,
+    });
+    const pieces: string[] = [];
+    for await (const piece of streams[0] ?? []) pieces.push(piece);
+    expect(pieces.join("")).toBe(text);
+    expect(pieces.length).toBeGreaterThan(2);
+  });
+});
 
 describe("a reply leaves for the phone as fast as it is heard and taken", () => {
   const CHUNK = Buffer.alloc(4_800, 1);

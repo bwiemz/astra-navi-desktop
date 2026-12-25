@@ -111,7 +111,8 @@ export function createPhoneDuplexVoiceSynthesizer(deps: {
     const execPromise = coordinator
       .streamThinkerToTalker({
         turnId,
-        tokenStream: clean.split(/(?<=[.!?。！？])\s+/),
+        // The blanks stay with the text: a talker that joins the pieces again must not lose them.
+        tokenStream: clean.split(/(?<=[.!?。！？])(?=\s)/),
         uncut: { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) },
         language: deps.getLanguage?.() ?? "en",
         suppressDefaultPlaybackCallback: true,
