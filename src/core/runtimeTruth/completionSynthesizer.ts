@@ -33,7 +33,9 @@ function joinNaturalList(items: readonly string[]): string {
 
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
-  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other");
+  // Where `other` stands beside a kind, the kind only says what may be claimed of the call.
+  if (raw.includes("other")) return ["other"];
+  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "unknown");
   if (specific.length > 0) return [...new Set(specific)];
   if (raw.includes("command")) return ["command"];
   if (raw.includes("read_only")) return ["read_only"];
@@ -384,7 +386,7 @@ function formatSingleUnverifiedClaimDenial(
     return "I did not create a reminder (cannot confirm unverified reminder create).";
   }
   if (claim.kind === "reminder_cancel") {
-    return "I did not cancel that reminder (cannot confirm unverified reminder cancel).";
+    return `I did not cancel that ${claim.targets[0] ?? "reminder"} (cannot confirm unverified ${claim.targets[0] ? "cancellation" : "reminder cancel"}).`;
   }
   if (claim.kind === "dnd_toggle") {
     return "I did not change Do Not Disturb (cannot confirm unverified Do Not Disturb toggle).";

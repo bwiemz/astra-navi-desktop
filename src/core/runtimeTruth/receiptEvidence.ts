@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { isReadOnlyCommand } from "../shell.ts";
+import { TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
 import type { TracedCall } from "../trace.ts";
 import {
   addPathTargets,
@@ -80,6 +82,11 @@ export function verifyCommandPostCondition(
   };
 }
 
+const REPORTED_FAILURE_RE = new RegExp(
+  `^(?:${TOOL_REPORTED_FAILURE_PATTERN}|that failed:|error:|failed to\\b|could not\\b|permission denied|exit code [1-9])`,
+  "i",
+);
+
 const DRY_RUN_OUTPUT_RE =
   /^\s*(?:\[?dry[- ]?run\b|simulated\s+dry[- ]?run\b)|"dryRun"\s*:\s*true\b/i;
 
@@ -141,6 +148,9 @@ const AUDIO_VOLUME_CMD_RE =
 const DND_TOGGLE_CMD_RE =
   /\b(?:dunstctl\s+set-paused|makoctl\s+mode|xfconf-query\b[^\n]*do-not-disturb|gsettings\b[^\n]*show-banners|defaults\s+write\b[^\n]*doNotDisturb|kde-inhibit\b[^\n]*--notifications)\b/i;
 
+const SYSTEM_SETTING_CMD_RE =
+  /\b(?:nmcli\s+(?:-\S+\s+)*(?:r(?:adio)?|n(?:etworking)?|c(?:on(?:nection)?)?|d(?:ev(?:ice)?)?)\s+(?:\w+\s+)?(?:on|off|up|down|connect|disconnect|modify)|rfkill\s+(?:block|unblock|toggle)|bluetoothctl\s+(?:-\S+\s+)*(?:power|connect|disconnect|pair|remove|trust|discoverable)|gsettings\s+(?:set|reset)|dconf\s+(?:write|reset|load)|kwriteconfig[56]?|plasma-apply-\w+|lookandfeeltool|xfconf-query\b[^\n]*\s(?:-s|--set|-T|--toggle)|brightnessctl\s+(?:-\S+\s+)*(?:s|set)|blueutil\s+(?:-p|--power|--connect|--disconnect)|networksetup\s+-set\w*|defaults\s+(?:write|delete)|(?:timedatectl|localectl|hostnamectl)\s+set-[\w-]+|powerprofilesctl\s+set|xrandr\b[^\n]*--(?:output|brightness)|osascript\b[^\n]*dark\s+mode|reg(?:\.exe)?\s+(?:add|delete)|Set-ItemProperty)(?=\s|["']|$)/i;
+
 const DND_TOOL_NAME_RE =
   /(?:^|[_.:-])(?:dnd|do_not_disturb|focus_mode|quiet_hours)(?:$|[_.:-])/i;
 
@@ -175,6 +185,31 @@ const REMINDER_CANCEL_ACTIONS = new Set([
   "complete",
 ]);
 
+const CALENDAR_REMOVE_TOOL_NAME_RE = /(?:^|[_.:-])(?:delete|remove|cancel)(?:$|[_.:-])/i;
+
+const CALENDAR_ADD_TOOL_NAME_RE = /(?:^|[_.:-])(?:add|create|insert|new|book|schedule)(?:$|[_.:-])/i;
+
+/** `mcp:<server>.<tool>`, `plugin:…`: a plugin's name carries where it comes from, her own does not. */
+const PLUGIN_TOOL_NAME_RE = /[.:/]|__/;
+
+/** The fields of `missions` that change something; without one it only lists them. */
+const MISSION_CHANGE_KEYS = ["stop", "resume", "pin", "unpin", "note"] as const;
+
+function names(input: Record<string, unknown> | null, key: string): boolean {
+  const value = input?.[key];
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/** `reminders` says what to do by the field that is filled in; with none it only lists them. */
+function remindersEffect(
+  input: Record<string, unknown> | null,
+  action: string,
+): "read_only" | "reminder_cancel" | "reminder_create" {
+  if (names(input, "cancel") || REMINDER_CANCEL_ACTIONS.has(action)) return "reminder_cancel";
+  if (names(input, "move")) return "reminder_create";
+  return action === "" || action === "list" ? "read_only" : "reminder_create";
+}
+
 const DND_MUTATING_NOTIFICATION_ACTIONS = new Set([
   "dnd",
   "do_not_disturb",
@@ -190,7 +225,22 @@ const DND_MUTATING_NOTIFICATION_ACTIONS = new Set([
   "set",
 ]);
 
+/** `git worktree add [-b new] <folder> [branch]`: that branch is checked out in the folder. */
+const GIT_WORKTREE_ADD_CMD_RE = /\bgit\s+(?:-\S+\s+)*worktree\s+add\s+([^\n;|&]+)/i;
+
+function extractWorktreeBranch(cmd: string): string | null {
+  const words = GIT_WORKTREE_ADD_CMD_RE.exec(cmd)?.[1]?.trim().split(/\s+/) ?? [];
+  const named = words.findIndex((word) => word === "-b" || word === "-B");
+  if (named >= 0) return words[named + 1] ? normalizeTargetToken(words[named + 1] ?? "") : null;
+  const [folder, branch] = words.filter((word) => !word.startsWith("-"));
+  // Without a branch, git makes one named after the folder.
+  const checkedOut = branch ?? folder?.split("/").filter(Boolean).at(-1);
+  return checkedOut ? normalizeTargetToken(checkedOut) : null;
+}
+
 function extractGitBranchSwitchTarget(cmd: string): string | null {
+  const worktreeBranch = extractWorktreeBranch(cmd);
+  if (worktreeBranch) return worktreeBranch;
   const m = GIT_BRANCH_SWITCH_CMD_RE.exec(cmd);
   if (!m?.[1]) return null;
   const candidate = m[1].trim();
@@ -203,7 +253,7 @@ function extractGitBranchSwitchTarget(cmd: string): string | null {
 }
 
 const PACKAGE_INSTALL_CMD_RE =
-  /\b(?:npm\s+(?:i|install|ci)|pnpm\s+(?:i|install|add)|yarn\s+(?:install|add)|bun\s+(?:i|install|add)|pip3?\s+install|uv\s+(?:pip\s+install|add)|cargo\s+(?:install|add)|apt(?:-get)?\s+install|brew\s+install|dnf\s+install|pacman\s+-S|choco\s+install|winget\s+install)\b/i;
+  /\b(?:npm\s+(?:i|install|ci)|pnpm\s+(?:i|install|add)|yarn\s+(?:install|add)|bun\s+(?:i|install|add)|pip3?\s+install|uv\s+(?:pip\s+install|add)|cargo\s+(?:install|add)|apt(?:-get)?\s+install|brew\s+install|dnf\s+install|pacman\s+-S|choco\s+install|winget\s+install|make\s+(?:-\S+\s+)*install)\b/i;
 
 const PACKAGE_UNINSTALL_CMD_RE =
   /\b(?:npm\s+(?:uninstall|remove|rm)|pnpm\s+(?:remove|uninstall)|yarn\s+remove|bun\s+remove|pip3?\s+uninstall|cargo\s+uninstall|apt(?:-get)?\s+(?:remove|purge)|brew\s+uninstall|dnf\s+remove|pacman\s+-R|choco\s+uninstall|winget\s+uninstall)\b/i;
@@ -215,7 +265,7 @@ const FORM_SUBMIT_CMD_RE =
   /\b(?:gh\s+(?:pr\s+(?:create|merge|close|approve)|issue\s+(?:create|close)))\b/i;
 
 const BACKUP_SYNC_CMD_RE =
-  /\b(?:rsync|scp|rclone|tar\s+[^\n]*-[a-zA-Z]*c|pg_dump|mysqldump|aws\s+s3\s+(?:cp|sync)|gsutil\s+(?:cp|rsync))\b/i;
+  /\b(?:rsync|scp|rclone|tar\s+[^\n]*-[a-zA-Z]*c|pg_dump|mysqldump|aws\s+s3\s+(?:cp|sync)|gsutil\s+(?:cp|rsync)|wget|curl)\b/i;
 
 const ACCESS_CHANGE_CMD_RE =
   /\b(?:chmod|chown|setfacl|usermod|passwd|gh\s+auth|ssh-keygen|revoke)\b/i;
@@ -263,8 +313,9 @@ const FILE_DELETE_TOOL_NAME_RE =
 
 const FILE_READ_TOOL_NAME_RE = /(?:^|[.:])read_file$/i;
 
+/** `mail.search`, `mcp:repo.list_issues`, `docs__getPage`, `calendar_read`: named for looking. */
 const READ_ONLY_MCP_TOOL_RE =
-  /(?:^|\.)(?:list|get|read|search|find|fetch|query|inspect|describe|show|lookup|stat|count|check_status)[_-]/i;
+  /(?:^|[.:/]|__)(?:list|get|read|search|find|fetch|query|inspect|describe|show|lookup|stat|count|view|status|check_status)(?:[_-]|[A-Z]|$)|[a-z0-9]_(?:read|list|search|status|info)$/;
 
 export function extractReceiptCounts(
   lowerTool: string,
@@ -398,10 +449,94 @@ function parseCallInput(raw: string): Record<string, unknown> | null {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
+    return null;
   } catch {
-    // Non-JSON or truncated input.
+    return fieldsBeforeTheCut(raw);
   }
-  return null;
+}
+
+/** The plain fields a long input still shows: a trace keeps only its first characters. */
+function fieldsBeforeTheCut(raw: string): Record<string, unknown> | null {
+  if (!raw.startsWith("{")) return null;
+  const fields: Record<string, unknown> = {};
+  const field = /[{,]\s*"(\w+)"\s*:\s*(?:"((?:[^"\\]|\\.)*)(?:"|$)|(-?\d[\d.]*|true|false|null)(?=\s*[,}]))/sy;
+  for (let found = field.exec(raw); found; found = field.exec(raw)) {
+    const [, key = "", text, plain = ""] = found;
+    fields[key] =
+      text === undefined ? plain : text.replace(/\\(n|["\\/])/g, (_, char: string) => (char === "n" ? "\n" : char));
+  }
+  return Object.keys(fields).length > 0 ? fields : null;
+}
+
+/** `2>&1` and `> /dev/null` write no file. */
+const WRITES_NOWHERE_RE = /(?:\d|&)?>>?\s*(?:&\d|\/dev\/null\b|nul\b)/gi;
+
+/** What the words of a command say it does. Empty when they say nothing the check knows. */
+function commandKinds(cmd: string): Set<ReceiptActionKind> {
+  const kinds = new Set<ReceiptActionKind>();
+  if (TEST_CMD_RE.test(cmd)) kinds.add("test_run");
+  if (BUILD_CMD_RE.test(cmd)) kinds.add("build_run");
+  for (const sc of extractServiceCommandsFromShell(cmd)) kinds.add(sc.kind);
+  if (FILE_WRITE_CMD_RE.test(cmd.replace(WRITES_NOWHERE_RE, " "))) kinds.add("file_write");
+  if (FILE_DELETE_CMD_RE.test(cmd)) kinds.add("file_delete");
+  if (DEPLOY_CMD_RE.test(cmd)) kinds.add("deploy");
+  if (PUBLISH_RELEASE_CMD_RE.test(cmd)) kinds.add("publish_release");
+  if (GIT_COMMIT_CMD_RE.test(cmd)) kinds.add("git_commit");
+  if (GIT_PUSH_CMD_RE.test(cmd)) kinds.add("git_push");
+  if (extractGitBranchSwitchTarget(cmd)) kinds.add("git_branch_switch");
+  if (MEDIA_CONTROL_CMD_RE.test(cmd)) kinds.add("media_control");
+  if (AUDIO_VOLUME_CMD_RE.test(cmd)) kinds.add("audio_volume");
+  if (SYSTEM_SETTING_CMD_RE.test(cmd)) kinds.add("system_setting");
+  if (DND_TOGGLE_CMD_RE.test(cmd)) {
+    kinds.add("dnd_toggle");
+    kinds.add("system_setting");
+  }
+  if (PACKAGE_INSTALL_CMD_RE.test(cmd)) kinds.add("package_install");
+  if (PACKAGE_UNINSTALL_CMD_RE.test(cmd)) kinds.add("package_uninstall");
+  if (FORM_SUBMIT_CMD_RE.test(cmd)) kinds.add("form_submit");
+  if (BACKUP_SYNC_CMD_RE.test(cmd)) kinds.add("backup_sync");
+  if (ACCESS_CHANGE_CMD_RE.test(cmd)) kinds.add("access_change");
+  if (CACHE_CLEAR_CMD_RE.test(cmd)) kinds.add("cache_clear");
+  if (/\b(?:send|curl\s+-X\s+POST)\b/i.test(cmd)) kinds.add("message_send");
+  return kinds;
+}
+
+/** Where one simple command ends and the next begins, outside quotes. */
+const COMMAND_PARTS_RE = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|&>>?|>&|<&|[^;|&\n"'\\]|["'\\])+/g;
+
+/** Where the output goes. It says nothing about what the command itself does. */
+const REDIRECTION_RE = /(?:\d|&)?>>?\s*(?:&\d|[^\s;|&<>]+)|<\s*[^\s;|&<>]+/g;
+
+/** A request that carries something: what it does is up to whoever answers it. */
+const CURL_SENDS_RE =
+  /\bcurl\b[^\n]*\s(?:-X\s*(?!GET\b|HEAD\b)\w|--request[\s=](?!GET\b|HEAD\b)|-[a-zA-Z]*[dFT]\b|--(?:data|form|json|upload)\b)/;
+
+/** Words that may stand before the program: `FOO=1 sudo -n timeout 5 ls`. */
+const BEFORE_THE_PROGRAM_RE = /^(?:(?:\w+=\S*|sudo|env|time|nohup|command|timeout\s+\S+|nice)\s+(?:-\S+\s+)*)+/;
+
+/**
+ * Commands that only look, for telling what may be claimed of them; nothing is allowed to run on
+ * this. The programs that change a setting are here too: a form of theirs that changes one has
+ * been recognised before this is asked.
+ */
+const ONLY_LOOKS_RE = new RegExp(
+  String.raw`^(?:(?:cd|export|set|source|\.|test|\[|sleep|wait|true|false|exit|jq|yq|less|more|column|tr|awk|nl|tree|seq|printenv|env|ping|dig|nslookup|host|traceroute|ss|netstat|lsof|dmesg|vmstat|iostat|top|htop|acpi|upower|getent|man|tasklist|ipconfig|systeminfo|dir|ver|where|findstr|nmcli|rfkill|bluetoothctl|gsettings|dconf|brightnessctl|blueutil|timedatectl|localectl|hostnamectl|powerprofilesctl|xrandr|networksetup|defaults|reg|xfconf-query|pactl|wpctl|pamixer|amixer|playerctl|mpc|dunstctl|makoctl)(?:\s|$)|(?:ip|ifconfig|iwconfig)(?:\s+-\S+)*(?:\s+\w+)?$|Get-\w+|[\w./-]+\s+(?:-\S+\s+)*(?:[\w-]+\s+)?(?:ps|list|ls|status|show|get|info|logs?|inspect|describe|stats|images|search|view|query|history|is-active|is-enabled|--help|--version|-h)(?:\s|$))`,
+  "i",
+);
+
+/**
+ * The effects of a shell command, with `unknown` as soon as one part of it neither only looks
+ * nor names something above: `./sync-notes.sh` may have done anything.
+ */
+function commandEffects(cmd: string, windows?: boolean): Set<ReceiptActionKind> {
+  const kinds = commandKinds(cmd);
+  if (CURL_SENDS_RE.test(cmd)) kinds.add("unknown");
+  for (const part of cmd.match(COMMAND_PARTS_RE) ?? []) {
+    const alone = part.replace(REDIRECTION_RE, " ").trim().replace(BEFORE_THE_PROGRAM_RE, "");
+    if (alone === "" || /^\w+=\S*$/.test(alone) || commandKinds(alone).size > 0) continue;
+    if (!ONLY_LOOKS_RE.test(alone) && !isReadOnlyCommand(alone, windows)) kinds.add("unknown");
+  }
+  return kinds;
 }
 
 export function classifyReceiptEvidence(
@@ -468,6 +603,9 @@ export function classifyReceiptEvidence(
     } else if (isRemoteWrite) {
       kinds.add("file_write");
       kinds.add("command");
+    } else if (lowerTool === "remote" && (actionArg === "send_file" || actionArg === "fetch_file")) {
+      kinds.add("file_write");
+      kinds.add("backup_sync");
     } else {
       const cmd =
         typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
@@ -478,42 +616,16 @@ export function classifyReceiptEvidence(
           addPathTargets(targets, filePaths, f);
         }
       }
-      if (TEST_CMD_RE.test(cmd)) kinds.add("test_run");
-      if (BUILD_CMD_RE.test(cmd)) kinds.add("build_run");
-      const svcCmds = extractServiceCommandsFromShell(cmd);
-      for (const sc of svcCmds) {
-        kinds.add(sc.kind);
+      for (const sc of extractServiceCommandsFromShell(cmd)) {
         if (sc.service) {
           serviceTargets.add(sc.service);
           targets.add(sc.service);
         }
       }
-      if (FILE_WRITE_CMD_RE.test(cmd)) kinds.add("file_write");
-      if (FILE_DELETE_CMD_RE.test(cmd)) kinds.add("file_delete");
-      if (DEPLOY_CMD_RE.test(cmd)) kinds.add("deploy");
-      if (PUBLISH_RELEASE_CMD_RE.test(cmd)) kinds.add("publish_release");
-      if (GIT_COMMIT_CMD_RE.test(cmd)) kinds.add("git_commit");
-      if (GIT_PUSH_CMD_RE.test(cmd)) kinds.add("git_push");
       const switchedBranch = extractGitBranchSwitchTarget(cmd);
-      if (switchedBranch) {
-        kinds.add("git_branch_switch");
-        targets.add(switchedBranch);
-      }
-      if (MEDIA_CONTROL_CMD_RE.test(cmd)) kinds.add("media_control");
-      if (AUDIO_VOLUME_CMD_RE.test(cmd)) kinds.add("audio_volume");
-      if (DND_TOGGLE_CMD_RE.test(cmd)) {
-        kinds.add("dnd_toggle");
-        kinds.add("system_setting");
-      }
-      if (PACKAGE_INSTALL_CMD_RE.test(cmd)) kinds.add("package_install");
-      if (PACKAGE_UNINSTALL_CMD_RE.test(cmd)) kinds.add("package_uninstall");
-      if (FORM_SUBMIT_CMD_RE.test(cmd)) kinds.add("form_submit");
-      if (BACKUP_SYNC_CMD_RE.test(cmd)) kinds.add("backup_sync");
-      if (ACCESS_CHANGE_CMD_RE.test(cmd)) kinds.add("access_change");
-      if (CACHE_CLEAR_CMD_RE.test(cmd)) kinds.add("cache_clear");
-      if (/\b(?:send|curl\s+-X\s+POST)\b/i.test(cmd)) {
-        kinds.add("message_send");
-      }
+      if (switchedBranch) targets.add(switchedBranch);
+      // Another machine is reached over SSH, whatever system this one runs.
+      for (const kind of commandEffects(cmd, lowerTool === "remote" ? false : undefined)) kinds.add(kind);
     }
   } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_read");
@@ -527,7 +639,7 @@ export function classifyReceiptEvidence(
     } else if (SOUND_MEDIA_CONTROL_ACTIONS.has(actionArg)) {
       kinds.add("media_control");
     } else {
-      kinds.add("other");
+      kinds.add("unknown");
     }
   } else if (lowerTool === "notifications" && DND_MUTATING_NOTIFICATION_ACTIONS.has(actionArg)) {
     kinds.add("dnd_toggle");
@@ -537,16 +649,21 @@ export function classifyReceiptEvidence(
     kinds.add("system_setting");
   } else if (SYSTEM_SETTING_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("system_setting");
-  } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool)) {
+  } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(tool)) {
     kinds.add("read_only");
   } else if (
     (lowerTool === "agenda" && (actionArg === "" || actionArg === "list")) ||
-    (lowerTool === "reminders" && (actionArg === "" || actionArg === "list")) ||
+    (lowerTool === "reminders" && remindersEffect(parsedInput, actionArg) === "read_only") ||
+    (lowerTool === "missions" && !MISSION_CHANGE_KEYS.some((key) => names(parsedInput, key))) ||
     (lowerTool === "phone" && actionArg === "list") ||
     (lowerTool === "windows" && actionArg === "list") ||
+    (lowerTool === "operate" && (actionArg === "controls" || actionArg === "scroll")) ||
     (lowerTool === "clipboard" && actionArg === "read")
   ) {
     kinds.add("read_only");
+  } else if (lowerTool === "missions") {
+    kinds.add("other");
+    if (names(parsedInput, "note")) kinds.add("note_save");
   } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_write");
   } else if (FILE_DELETE_TOOL_NAME_RE.test(lowerTool)) {
@@ -558,20 +675,30 @@ export function classifyReceiptEvidence(
     lowerTool === "set_reminder" ||
     lowerTool === "reminders" ||
     lowerTool === "agenda" ||
+    lowerTool === "keep_watch" ||
+    lowerTool === "watch_build" ||
     CALENDAR_TOOL_NAME_RE.test(lowerTool)
   ) {
+    // `reminder_cancel` is anything taken off her reminders or a calendar, so that taking a thing
+    // off never backs a claim that one was put on, nor the other way round.
     if (
-      (lowerTool === "reminders" || lowerTool === "set_reminder" || lowerTool === "agenda") &&
-      REMINDER_CANCEL_ACTIONS.has(actionArg)
+      REMINDER_CANCEL_ACTIONS.has(actionArg) ||
+      (lowerTool === "reminders" && remindersEffect(parsedInput, actionArg) === "reminder_cancel") ||
+      CALENDAR_REMOVE_TOOL_NAME_RE.test(lowerTool)
     ) {
       kinds.add("reminder_cancel");
     } else {
       kinds.add("reminder_create");
-      if (lowerTool === "agenda" || CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
+      // It reminds her to tell of something, and is no reminder in the list.
+      if (lowerTool === "keep_watch" || lowerTool === "watch_build") kinds.add("other");
+      if (lowerTool === "agenda" || lowerTool === "reminders") kinds.add("calendar_write");
+      if (CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
         kinds.add("calendar_write");
+        // `calendar.update_event` may as well have cancelled it.
+        if (!CALENDAR_ADD_TOOL_NAME_RE.test(`${lowerTool}.${actionArg}`)) kinds.add("unknown");
       }
     }
-  } else if (lowerTool === "remember" || lowerTool === "deck_log") {
+  } else if (lowerTool === "remember" || lowerTool === "deck_log" || lowerTool === "save_task") {
     kinds.add("note_save");
   } else if (lowerTool === "forget") {
     kinds.add("note_delete");
@@ -607,6 +734,7 @@ export function classifyReceiptEvidence(
     kinds.add("message_send");
     if (lowerTool === "phone") {
       recipients.add("phone");
+      if (actionArg === "send_file") kinds.add("backup_sync");
     }
     extractReceiptRecipientsFromResult(result, recipients);
   } else if (/(?:test|spec)/i.test(lowerTool)) {
@@ -625,7 +753,9 @@ export function classifyReceiptEvidence(
     else if (actionArg === "reload") kinds.add("service_reload");
     else kinds.add("service_restart");
   } else {
-    kinds.add("other");
+    // A click or a key press may do anything, and so may a plugin whose name says nothing known.
+    // What her own tools do is known, also where no kind names it.
+    kinds.add(lowerTool === "operate" || PLUGIN_TOOL_NAME_RE.test(lowerTool) ? "unknown" : "other");
   }
 
   const counts = extractReceiptCounts(lowerTool, parsedInput, rawInput, result, kinds);
@@ -676,9 +806,7 @@ export function buildToolReceiptsFromCalls(
       assertions.push(...check.assertions);
       postConditionStatus = check.passed ? "verified" : "failed";
     } else if (call.outcome === "done") {
-      const resultFailed = /^(?:that failed:|error:|failed to\b|could not\b|permission denied|exit code [1-9])/i.test(
-        call.result.trim(),
-      );
+      const resultFailed = REPORTED_FAILURE_RE.test(call.result.trim());
       const draftOnly = evidence.isSendTool && DRAFT_ONLY_OUTPUT_RE.test(call.result);
       if (resultFailed) {
         assertions.push({
