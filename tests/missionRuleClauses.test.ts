@@ -426,7 +426,7 @@ describe("no changes as an instruction or as a description", () => {
     const rules = extractMissionConstraints(goal);
     expect(checkFileMutationAgainstConstraints("utils.ts", "write", rules).allowed).toBe(false);
     expect(checkDeleteAgainstConstraints("utils.ts", rules).allowed).toBe(false);
-    for (const command of ["rm -rf ./*", "git clean -fdx"]) {
+    for (const command of ["rm utils.ts", "git rm utils.ts", "rm -rf ./*"]) {
       expect(checkCommandAgainstConstraints(command, rules).allowed, command).toBe(false);
     }
     expect(checkCommandAgainstConstraints("npm test", rules).allowed).toBe(true);
@@ -472,6 +472,16 @@ describe("no changes as an instruction or as a description", () => {
     expect(rules.unparsedNegativeClauses).toEqual(["delete c.ts"]);
     // The closing "or" settles it.
     expect(extractMissionConstraints("Do not edit b.ts or delete c.ts").forbiddenDeletePaths).toContain("c.ts");
+  });
+
+  it("refuses a command that deletes any file once deletes are banned", () => {
+    for (const command of ["rm notes.txt", "rm -f a/b.txt", "git rm notes.txt", "npm run build && rm -rf dist"]) {
+      expect(commandAllowed("Do not delete files", command), command).toBe(false);
+      expect(commandAllowed("Do not delete backup.txt", command), command).toBe(true);
+    }
+    for (const command of ["rm --help", "git rm --cached notes.txt", "docker run --rm alpine", "npm run rm-old"]) {
+      expect(commandAllowed("Do not delete files", command), command).toBe(true);
+    }
   });
 
   it("holds a ban to the files it names", () => {
@@ -623,6 +633,8 @@ describe("commands started from inside other shell forms", () => {
     "function f { npm test; }; f",
     "case x in x) npm test;; esac",
     "case $x in\n a) echo;;\n b) npm test;;\nesac",
+    "case $x in a | b ) npm test;; esac",
+    'case "$x" in "a b") npm test;; esac',
     "xargs -I{} sh -c 'cd {}; npm test' < list",
     "ls | xargs -n 1 npm test",
     "npm run build & npm test",
@@ -641,6 +653,7 @@ describe("commands started from inside other shell forms", () => {
     "git commit -m 'a) npm test'",
     'git commit -m "fix (b) npm test & more"',
     "echo 'f() { npm test; }'",
+    "echo a) npm test",
     "f() { npm run build; }; f",
     "case $x in a) npm run build;; esac",
     "ls | xargs -n1 cat",
@@ -705,6 +718,17 @@ describe("what a mission does with it", () => {
     const { refused, ran } = await carryOut("Use offline-only mode while fixing the tests", "npm install");
     expect(refused).toMatch(/violates mission constraints/i);
     expect(ran).toEqual([]);
+  });
+
+  it("keeps the file a list of banned acts protects", async () => {
+    for (const goal of ["Do not edit, rename or delete files. Explain utils.ts.", "Don't modify, just explain utils.ts"]) {
+      const { refused, ran } = await carryOut(goal, "rm notes.txt");
+      expect(refused, goal).toMatch(/violates mission constraints/i);
+      expect(ran).toEqual([]);
+    }
+    const { asked, ran } = await carryOut("Do not edit a.ts, then delete notes.txt", "rm notes.txt");
+    expect(ran).toEqual(["rm notes.txt"]);
+    expect(asked).toEqual([]);
   });
 
   it("runs the step where the same words name a feature", async () => {

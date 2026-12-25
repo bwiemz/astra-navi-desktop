@@ -499,8 +499,8 @@ const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!|time(?:\s+
 /** `f() { npm test`, `function f { npm test`: the body runs when `f` does. */
 const SHELL_FUNCTION_LEAD_RE = /^(?:function\s+[\w-]+\s*(?:\(\s*\)\s*)?|[\w-]+\s*\(\s*\)\s*)(?=[{(])(?:\{\s+)?/;
 
-/** `case $x in a) npm test`, and `b) npm test` for the next branch. */
-const SHELL_CASE_BRANCH_RE = /^(?:case\s+.+?\s+in\s+\(?)?[^()'"]*\)\s*(?=\S)/;
+/** `case $x in a) npm test`, and `b) npm test` for the next branch. The label is one word. */
+const SHELL_CASE_BRANCH_RE = /^(?:case\s+.+?\s+in\s+\(?)?(?:[^()'"\s]|"[^"]*"|'[^']*')*\s*\)\s*(?=\S)/;
 
 /** `xargs -n1 npm install` runs `npm install <what it was given>`. */
 function commandRunByXargs(part: string): string | null {
@@ -1789,12 +1789,14 @@ function commandWideDeleteThreatensForbidden(
   ) {
     return "wide workspace delete/reset";
   }
-  const rmMatch = /^(?:rm|unlink|rmdir|del|erase|rd|remove-item)\s+(.+)$/i.exec(norm);
+  const rmMatch = /^(?:rm|unlink|rmdir|del|erase|rd|remove-item|git\s+rm(?!.*\s--cached\b))\s+(.+)$/i.exec(norm);
   if (!rmMatch?.[1]) return null;
   const rawTokens = rmMatch[1]
     .split(/\s+/)
     .map((t) => stripWrappingQuotes(t).trim())
     .filter((t) => t.length > 0 && t !== "--" && !t.startsWith("-") && !/^\/[sqf]$/i.test(t));
+  // "Do not delete files" names no file, so it holds for each one.
+  if (forbidAllDeletes && rawTokens[0] !== undefined) return `deleting "${rawTokens[0]}"`;
   for (const tok of rawTokens) {
     const cleanTok = tok.replace(/\\/g, "/").replace(/^\.\//, "");
     if (tok === "." || tok === "./" || tok === "./*" || tok === "*" || tok === ".." || tok === "/*" || cleanTok === "*" || cleanTok === "") {
