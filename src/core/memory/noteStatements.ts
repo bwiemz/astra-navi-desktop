@@ -1,5 +1,6 @@
 import {
   fold,
+  maybeTheUser,
   partiesBefore,
   SOMEONE,
   tellingWords,
@@ -35,7 +36,10 @@ const UNSETTLED =
 
 /** Words of a life told from its start, or of a made-up one: the move in it may be long past. */
 const LIFE_STORY =
-  /\b(?:born|gr[eo]w(?:ing)?\s+up|raised|childhood|young(?:er)?|aged?|teens?|teenage\w*|(?:early|mid|late|his|her|their|my|our)[\s-]+(?:twenties|thirties|forties|fifties|sixties)|school|college|uni(?:versity)?|stud(?:y|ies|ied|ying)|graduat\w+|degree|apprentice\w*|intern(?:ship)?|ex|war|army|military|first|once|story|novel|film|movie|games?|dream\w*|imagin\w+)\b/i;
+  /\b(?:born|had\s+(?:moved|relocated)|gr[eo]w(?:ing)?\s+up|raised|childhood|young(?:er)?|aged?|teens?|teenage\w*|(?:early|mid|late|his|her|their|my|our)[\s-]+(?:twenties|thirties|forties|fifties|sixties)|school|college|uni(?:versity)?|stud(?:y|ies|ied|ying|ents?)|graduat\w+|degree|apprentice\w*|intern(?:ship)?|ex|war|army|military|first|once|story|novel|film|movie|games?|dream\w*|imagin\w+)\b/i;
+/** Words of a stay that ends, or of a roof for the time being: his home may be elsewhere. */
+const STAY =
+  /\b(?:while|guests?|semesters?|sabbatical|gap\s+year|exchange|erasmus|program(?:me)?|sublet\w*|hotels?|hostels?|airbnb|renovat\w*|refurbish\w*|projects?|assignment|secondment|placement|second\s+(?:home|flat|house))\b/i;
 const WITH_PARENTS =
   /\b(?:parents?|mother|father|mum|mom|dad|grand(?:parents|mother|father|ma|pa))\b/i;
 
@@ -66,8 +70,10 @@ const ON_A_DATE = part(
 const REASON = part(String.raw`(?:because|since|due\s+to)\b.*|as\s+(?:he|she|they|i|we)\b.*`);
 /** What holds now does not take the statement back: "and works at Siemens". */
 const AND_NOW = part(
-  String.raw`and\s+(?:(?:he|she|it|they|i|we|now|currently|really|already|still|also)\s+){0,3}` +
-    String.raw`(?:is|are|am|has|have|(?!(?:was|his|its|this|does|as|always)\b)\p{L}{2,}s)\b.*`,
+  String.raw`and\s+(?:(?:he|she|it|they|I|we|now|currently|really|already|still|also)\s+){0,3}` +
+    // A verb, not a name: "and Paris" is a second home.
+    String.raw`(?:is|are|am|has|have|(?!(?:was|his|its|this|does|as|always)\b)\p{Ll}{2,}s)\b.*`,
+  "u",
 );
 const SOMEONE_ALONG = String.raw`(?:${HIS}\s+(?:(?:two|three|four|new|little|older|younger)\s+)?\p{Ll}[\p{Ll}'’-]*(?:\s+\p{Lu}[\p{L}\p{M}'’-]*)?|\p{Lu}[\p{L}\p{M}'’-]*|(?:two\s+|three\s+)?(?:kids|children|family|friends))`;
 /** "With his wife Mia and their two kids". */
@@ -81,18 +87,25 @@ const PURPOSE = part(
 );
 const FROM_PLACE = part(String.raw`from\s+(?:the\s+)?${NAME}(?:,\s*${NAME})?`, "u");
 const PART_OF_TOWN = new RegExp(String.raw`^\(${NAME}\)`, "u");
-/** "Now lives in Berlin" is about today, whatever is told with it. */
-const TOLD_WITH_NOW = part(String.raw`(?:with|where|after|and|near|close|while|as|which)\b.*`);
+const NEARBY = part(
+  String.raw`(?:near|close\s+to|next\s+to|not\s+far\s+from)\s+[^,;:()]+|` +
+    String.raw`which\s+(?:he|she|they|i|we)\s+(?:really\s+)?(?:likes?|loves?|enjoys?|hates?)`,
+);
+/** "After ten years in Oslo", "after leaving Norway", "after his divorce". */
+const AFTER_A_HOME = part(
+  String.raw`after\s+(?:(?:${COUNT}|\p{Ll}+)\s+years\s+in\s+\p{L}+|(?:leaving|selling|moving)\b[^,;:()]*|` +
+    String.raw`(?:${HIS}\s+)?(?:divorce|separation|breakup|break-up|wedding|retirement))`,
+);
 
 const AFTER_CHANGE: readonly RegExp[] = [RECENTLY, ON_A_DATE, REASON, AND_NOW];
 const AFTER_MOVE: readonly RegExp[] = [...AFTER_CHANGE, COMPANY, PURPOSE, FROM_PLACE, PART_OF_TOWN];
+/** What someone is somewhere "for" now may end there ("for work"), so that is not among them. */
 const AFTER_NOW_LIVES: readonly RegExp[] = [
-  RECENTLY,
-  REASON,
-  AND_NOW,
-  PURPOSE,
+  ...AFTER_CHANGE,
+  COMPANY,
   PART_OF_TOWN,
-  TOLD_WITH_NOW,
+  NEARBY,
+  AFTER_A_HOME,
 ];
 
 /** True when the end of a sentence is made of `known` parts only. */
@@ -252,7 +265,7 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
   // Most sentences with "lives" or "moved" name no place; the rest is only read for those that do.
   if (!match) return [];
   const claims: HomeClaim[] = [];
-  const settled = !UNSETTLED.test(sentence);
+  const settled = !UNSETTLED.test(sentence) && !STAY.test(sentence);
   const lifeStory = LIFE_STORY.test(sentence);
   const withParents = WITH_PARENTS.test(sentence);
   const year = latestYear(sentence, savedMs);
@@ -295,9 +308,11 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
     const folded = foldPlace(place);
     const plain =
       settled &&
-      // His mother may move at any time; that he moved with her is long ago.
-      (tense === "now" ||
-        !(lifeStory || (withParents && parties.some(({ words }) => words.size === 0)))) &&
+      (tense === "now"
+        ? // "Grew up in Leeds and now lives in Berlin", but not "now lives in Berlin for college".
+          !LIFE_STORY.test(rest)
+        : // His mother may move at any time; that he moved with her is long ago.
+          !(lifeStory || (withParents && parties.some(({ words }) => words.size === 0)))) &&
       (himself !== null || how.trim() === "") &&
       // "now lives at Oak Avenue 3" may be a street of the same city.
       where === "in" &&
@@ -348,7 +363,6 @@ function readChange(
   const tail = sentence.slice(match.index + match[0].length);
   const parties = partiesBefore(before, userNames);
   const byUser = parties.length > 0 && parties.every((party) => party === THE_USER);
-  const saidByPronoun = parties.some((party) => party.words.size === 0 && !party.clear);
   // "switched browsers" tells what Chrome is; "switched the workstation" which thing it was on.
   const isSort =
     changed.size === 1 &&
@@ -365,7 +379,7 @@ function readChange(
     to,
     limits,
     plain:
-      !saidByPronoun &&
+      !parties.some(maybeTheUser) &&
       !UNSETTLED.test(sentence) &&
       (endsHere || limits.size > 0) &&
       !holdsPhrase(`${before} ${tail}`, from),
