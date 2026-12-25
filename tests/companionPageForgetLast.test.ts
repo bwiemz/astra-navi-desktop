@@ -61,6 +61,7 @@ describe("Forget the last message", { timeout: testLimit(30_000) }, () => {
     expect(log(companion)).toContain("The answer to Alpha");
     expect(log(companion)).not.toContain("Beta");
     expect(log(companion)).not.toContain("The build passed.");
+    expect(companion.text("reply-aloud")).toBe("");
     expect(companion.isShown("caution")).toBe(false);
   });
 

@@ -1056,8 +1056,7 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
     const res = await bridge.forgetLastTurn();
     if (res.removed) {
       logCtrl.removeLatestTurnNodes();
-      clearLive();
-      if (!logOpen) hideBalloon();
+      forgetLive();
     }
     if (res.waiting) {
       showCaution(
@@ -1109,13 +1108,17 @@ wakeupDismiss?.addEventListener("click", () => {
   renderWakeUpGreeting();
 });
 
+/** Lets go of the last reply where it is on show, and where a screen reader still finds it. */
+function forgetLive(): void {
+  clearLive();
+  replyAloud.textContent = "";
+  if (!logOpen) hideBalloon();
+}
+
 /** Something said was erased on purpose: the page lets go of it all, and asks for what is left. */
 function forgetLog(): void {
   resetAiReportDialog();
-  if (!entryInProgress) {
-    clearLive();
-    hideBalloon();
-  }
+  if (!entryInProgress) forgetLive();
   logCtrl.resetLogState();
   if (logOpen) void loadHistory();
 }
