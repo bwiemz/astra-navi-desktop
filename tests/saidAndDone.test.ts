@@ -403,7 +403,7 @@ describe("the cost of a check", () => {
   const receipts = buildToolReceiptsFromCalls(calls);
 
   it("grows with the text and no faster, whatever is said over and over", () => {
-    const over = ["wi-fi, ", "wi-fi and bluetooth and ", "I turned the ", "the reminder was moved to ", "sent Tom the ", "okay. ", " ", "\t"];
+    const over = ["wi-fi, ", "wi-fi and bluetooth and ", "I turned the ", "the firewall is enabled ", "the reminder was moved to ", "sent Tom the ", "okay. ", " ", "\t"];
     const growths = over.flatMap((words) =>
       [typed, spoken].map((surface) =>
         measureGrowth(

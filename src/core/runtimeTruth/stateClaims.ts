@@ -46,12 +46,13 @@ const SET_BY_SOMEBODY_RE =
 /** "By default", "during takeoff": how it is in general, and not how it is here. */
 const IN_GENERAL_RE = /\b(?:by\s+default|during|(?:in|on|at|for)\s+(?:most|many|some|every|any|airplane|flight))\b/i;
 
-function tellsOfHisDevice(state: string, clause: string, somethingWorked: boolean): boolean {
-  const thing = thingOf(state);
-  if (IN_GENERAL_RE.test(clause)) return false;
-  if (ONLY_ON_A_DEVICE.has(thing)) return true;
-  if (NOT_ONLY_HERE.has(thing) && somethingWorked) return false;
-  return thing !== "brightness" && thing !== "mission" && !/\bplayer\b/i.test(clause) && SET_BY_SOMEBODY_RE.test(clause);
+/** The things whose state the clause tells of his own device. It is read once, however many it names. */
+function thingsOfHisDevice(clause: string, somethingWorked: boolean): (thing: string) => boolean {
+  if (IN_GENERAL_RE.test(clause)) return () => false;
+  const isSetBySomebody = !/\bplayer\b/i.test(clause) && SET_BY_SOMEBODY_RE.test(clause);
+  return (thing) =>
+    ONLY_ON_A_DEVICE.has(thing) ||
+    (isSetBySomebody && thing !== "brightness" && thing !== "mission" && !(NOT_ONLY_HERE.has(thing) && somethingWorked));
 }
 
 /** The states a sentence claims to have been brought about; `after` is the sentence before it. */
@@ -64,14 +65,14 @@ function statesClaimedIn(
   const opened = OPENS_WITH_DONE_RE.test(sentence) || ONLY_DONE_RE.test(after);
   return splitAssertionClauses(normalizeTextForTruthChecks(sentence)).flatMap(({ text, isQuestion }) => {
     if (isQuestion || isHypotheticalClause(text) || ONLY_IF_SO_RE.test(text) || isHonestFailureOrNegation(text)) return [];
+    const said = [...new Set(statesSaidToHold(text))].filter((state) => kindOfState(state) !== undefined);
+    if (said.length === 0) return [];
+    if (ONLY_FOUND_SO_RE.test(text) || /\bstill\b/i.test(text)) return said.filter((state) => state.endsWith(" skipped"));
     const news = opened || tellsNews(text);
-    return statesSaidToHold(text).filter(
+    const isOfHisDevice = thingsOfHisDevice(text, somethingWorked);
+    return said.filter(
       (state) =>
-        kindOfState(state) !== undefined &&
-        (state.endsWith(" skipped") ||
-          ((news || wanted.includes(thingOf(state)) || tellsOfHisDevice(state, text, somethingWorked)) &&
-            !ONLY_FOUND_SO_RE.test(text) &&
-            !/\bstill\b/i.test(text))),
+        news || state.endsWith(" skipped") || wanted.includes(thingOf(state)) || isOfHisDevice(thingOf(state)),
     );
   });
 }
