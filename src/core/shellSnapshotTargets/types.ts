@@ -34,6 +34,8 @@ export interface CommandSnapshotTargetPlan {
   candidates: SnapshotTarget[];
   /** Parts of the line run at the same time (a pipe), so the order is not certain. */
   atOnce?: true;
+  /** Every word that may name a file whose contents it puts somewhere. */
+  reads?: string[];
   reason?: string;
 }
 

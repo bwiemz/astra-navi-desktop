@@ -11,6 +11,7 @@ import {
   realpath,
   rm,
   symlink,
+  truncate,
   unlink,
   utimes,
   writeFile,
@@ -22,6 +23,7 @@ import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { commandQuestionFacts } from "../src/core/questionFacts.ts";
 import { SnapshotUndoManager, type UndoResult } from "../src/core/snapshotUndo.ts";
+import { LOOKED_AT_ONCE } from "../src/core/snapshotUndo/helpers.ts";
 import type { QuestionFacts } from "../src/shared/questionFacts.ts";
 import { PRIVATE_PLACE, undoWords, type UndoOutcome } from "../src/shared/undoWords.ts";
 
@@ -394,6 +396,58 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     }
   });
 
+  it("is over once nothing more can come back, and says the same when asked again", async () => {
+    const her = await herTools();
+    const [b, link] = [join(her.workspace, "b.txt"), join(her.workspace, "to-a")];
+    await her.run("echo new | tee b.txt to-a");
+    const left = [{ path: link, why: "noCopy" }];
+    expect(await her.takeBack()).toMatchObject({
+      ok: false,
+      finished: true,
+      restoredPaths: [b],
+      skippedPaths: left,
+    });
+    const again = await her.takeBack();
+    expect(again).toMatchObject({ ok: false, stopped: "already", skippedPaths: left });
+    expect(undoWords([again])).toBe(
+      'Nothing was undone. Not as before: "to-a" (there was no copy of it).',
+    );
+  });
+
+  it("does not tell of a place that turned out not to lie behind a link", async () => {
+    const her = await herTools();
+    await mkdir(join(her.workspace, "links"));
+    await symlink("../b.txt", join(her.workspace, "links", "to-b"));
+    const before = await everything(her.home);
+    // What is copied has a link in it: the new file could have been one, and was not.
+    await her.run("cp -r links fresh && echo new > fresh/z.txt");
+    expect(await her.takeBack()).toMatchObject({ ok: true, skippedPaths: [] });
+    expect(await everything(her.home)).toEqual(before);
+    // This one was, whatever stands there afterwards.
+    await her.run("cp -r links fresh && echo new > fresh/to-b; rm fresh/to-b; echo x > fresh/to-b");
+    const result = await her.takeBack();
+    expect(result.ok).toBe(false);
+    expect(result.skippedPaths).toMatchObject([
+      { path: join(her.workspace, "fresh", "to-b"), why: "noCopy" },
+    ]);
+  });
+
+  it("looks through a very large folder it keeps no copy of only when it is undone", async () => {
+    const her = await herTools();
+    const modules = join(her.workspace, "sub", "node_modules");
+    await mkdir(modules);
+    for (let at = 0; at <= LOOKED_AT_ONCE; at += 1) await writeFile(join(modules, `${at}.js`), "");
+    await her.run("cp a.txt sub/in.txt && rm -r sub/deep && mv sub sub2 && mv sub2 sub");
+    const record = await her.undo.getSnapshot(her.copy());
+    const left = record?.targets.find(({ path }) => path === join(her.workspace, "sub"));
+    expect(left?.dirOmittedEntries).toMatchObject([{ path: modules }]);
+    expect(left?.dirOmittedEntries?.[0]?.touched).toBeUndefined();
+    expect((await her.takeBack()).skippedPaths).toEqual([]);
+
+    await her.run(`chmod -R go-w sub && cp a.txt sub/node_modules/${LOOKED_AT_ONCE}.js`);
+    expect((await her.takeBack()).skippedPaths).toMatchObject([{ path: modules, why: "noCopy" }]);
+  });
+
   it("tells of what no copy is kept of in a folder only when it was changed", async () => {
     const her = await herTools();
     const project = join(her.workspace, "project");
@@ -607,6 +661,31 @@ describe.runIf(process.platform === "linux")("the rights he gave since are his",
     expect(await everything(her.home)).toEqual(kept);
   });
 
+  it("keeps a new folder on the way that he has given other rights", async () => {
+    const her = await herTools();
+    const [fresh, one, two] = ["fresh", "fresh/one", "fresh/one/two"].map((name) =>
+      join(her.workspace, name),
+    ) as [string, string, string];
+    await her.run("mkdir -p fresh/one/two");
+    await chmod(fresh, 0o711);
+    expect(await her.takeBack()).toMatchObject({
+      ok: false,
+      removedPaths: [two, one],
+      skippedPaths: [{ path: fresh, why: "changed" }],
+    });
+    expect((await lstat(fresh)).mode & 0o777).toBe(0o711);
+  });
+
+  it.runIf(ORDINARY_USER)("does not say he changed a file that she closed herself", async () => {
+    const her = await herTools();
+    await her.run("echo new > fresh && chmod 000 fresh");
+    const result = await her.takeBack();
+    expect(result).toMatchObject({ ok: false, skippedPaths: [{ why: "unsafe" }] });
+    expect(undoWords([result])).toBe(
+      'Nothing was undone. Not as before: "fresh" (it could not be put back safely).',
+    );
+  });
+
   it("leaves a folder closed that it opened to take something out, when it stays", async () => {
     const her = await herTools();
     await discIn(her.workspace);
@@ -672,6 +751,116 @@ describe.runIf(process.platform === "linux")("an undo that did only a part", () 
     await rm(sub, { recursive: true });
     await her.takeBack();
     await expect(lstat(sub)).rejects.toThrow("ENOENT");
+  });
+});
+
+describe.runIf(process.platform === "linux")("what an undo has to copy first", () => {
+  const roomFor = (undo: SnapshotUndoManager, bytes: number): { mockRestore: () => void } =>
+    vi
+      .spyOn(undo as unknown as { roomForCopies: () => Promise<number> }, "roomForCopies")
+      .mockResolvedValue(bytes);
+
+  it("takes back a new folder that holds more than a copy from before may", async () => {
+    const her = await herTools();
+    const project = join(her.workspace, "project");
+    await mkdir(project);
+    for (let at = 0; at < 501; at += 1) await writeFile(join(project, `${at}.txt`), `${at}\n`);
+    const before = await everything(her.home);
+    await her.run("cp -r project project-old && echo hers > a.txt");
+    expect(await her.takeBack()).toMatchObject({ ok: true, finished: true });
+    expect(await everything(her.home)).toEqual(before);
+  });
+
+  it("puts the rest back when there is no room to copy one thing, and that one once there is", async () => {
+    const her = await herTools();
+    const film = join(her.workspace, "film.mkv");
+    await writeFile(film, "f".repeat(5_000));
+    const before = await everything(her.home);
+    await her.run("mkdir fresh && cp film.mkv a.txt fresh && cp b.txt a.txt && cp film.mkv b.txt");
+    const full = roomFor(her.undo, 4_000);
+    const [a, b] = [join(her.workspace, "a.txt"), join(her.workspace, "b.txt")];
+    const fresh = join(her.workspace, "fresh");
+    const first = await her.takeBack();
+    expect(first).toMatchObject({ ok: false, restoredPaths: [a], removedPaths: [] });
+    expect(first.finished).toBeUndefined();
+    expect(first.skippedPaths).toMatchObject([
+      { path: fresh, why: "noNewCopy" },
+      { path: b, why: "noNewCopy" },
+    ]);
+    expect(undoWords([first])).toBe(
+      'Only partly undone: 1 put back. Not as before: "fresh" (no copy of how it is now could be kept first), "b.txt" (no copy of how it is now could be kept first).',
+    );
+    expect(await readdir(fresh)).toEqual(["a.txt", "film.mkv"]);
+    // No half of a copy is kept of what stayed.
+    const kept = await her.undo.getSnapshot(first.preUndoSnapshotId ?? "");
+    expect(kept?.targets.map((target) => target.path)).toEqual([a]);
+    expect(kept?.partial).toBeUndefined();
+
+    full.mockRestore();
+    expect(await her.takeBack()).toMatchObject({ ok: true, finished: true });
+    expect(await everything(her.home)).toEqual(before);
+  });
+
+  it("touches nothing, and keeps no empty copy, when there is room for none of it", async () => {
+    const her = await herTools();
+    await her.run("cp b.txt a.txt");
+    const after = await everything(her.home);
+    roomFor(her.undo, 3);
+    const result = await her.takeBack();
+    expect(result).toMatchObject({ ok: false, stopped: "noNewCopy", restoredPaths: [] });
+    expect(undoWords([result])).toBe(
+      'Nothing was undone. Not as before: "a.txt" (no copy of how it is now could be kept first).',
+    );
+    expect(await everything(her.home)).toEqual(after);
+    expect((await her.undo.listSnapshots()).map((kept) => kept.snapshotId)).toEqual([her.copy()]);
+  });
+
+  it.each([
+    ["a few megabytes", COPY, "cp 5m.bin fresh"],
+    ["a film", CANT_TELL, "cp 300m.bin fresh"],
+    ["a film over a file", CANT_TELL, "cp 300m.bin a.txt"],
+    ["a film into a new folder", CANT_TELL, "mkdir films && cp 300m.bin films"],
+    ["a folder with a film in it", CANT_TELL, "cp -r films fresh"],
+    ["a second name for a film", CANT_TELL, "ln 300m.bin fresh"],
+    ["several that are too large together", CANT_TELL, "cat 200m.bin 200m.bin > fresh"],
+    ["one that is read by <", CANT_TELL, "cat < 300m.bin > fresh"],
+    ["one that is read by a program beside another", CANT_TELL, "cat 300m.bin | tee fresh a.txt"],
+    ["a device without an end", CANT_TELL, "head -c 5G /dev/zero > fresh"],
+    ["the device with nothing in it", COPY, "cat /dev/null > a.txt"],
+    ["a link to a film", COPY, "ln -s 300m.bin fresh"],
+  ])("promises no undo of more than it surely has room for: %s", async (_what, said, command) => {
+    const her = await herTools();
+    await mkdir(join(her.workspace, "films"));
+    for (const [name, megabytes] of [
+      ["5m.bin", 5],
+      ["200m.bin", 200],
+      ["300m.bin", 300],
+      ["films/one.bin", 300],
+    ] as const) {
+      await writeFile(join(her.workspace, name), "");
+      await truncate(join(her.workspace, name), megabytes * 1024 * 1024);
+    }
+    expect(await her.promised(command)).toBe(said);
+  });
+});
+
+describe.runIf(process.platform === "linux")("a variable that is set on its own", () => {
+  it("leaves open where the rest of the line goes", async () => {
+    const her = await herTools();
+    await mkdir(join(her.home, "other"));
+    await writeFile(join(her.home, "other", "n.txt"), "ORIGINAL other\n");
+    const command = `HOME=${join(her.home, "other")} > z.txt; cp a.txt ~/n.txt`;
+    expect(await her.promised(command)).toBe(CANT_TELL);
+    expect(await her.run(command)).toContain("Undo is unavailable for this command");
+    expect(her.copy()).toBe("");
+  });
+
+  it("is what leaves it open, and not that there are two commands", async () => {
+    const her = await herTools();
+    const command = "echo > z.txt; cp a.txt ~/n.txt";
+    expect(await her.promised(command)).toBe(COPY);
+    await her.run(command);
+    expect(await her.takeBack()).toMatchObject({ ok: true });
   });
 });
 
