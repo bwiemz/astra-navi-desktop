@@ -105,6 +105,7 @@ import type {
   CoWorkingWindowCaptureTarget,
   CoWorkingWindowMeta,
   Described,
+  ReadPictureOptions,
   Seen,
   SightCaptureHost,
   SightOptions,
@@ -1401,7 +1402,7 @@ export class Sight {
   async read(
     file: string,
     signal?: AbortSignal,
-    options?: { question?: string; windowTitle?: string },
+    options?: ReadPictureOptions,
   ): Promise<Seen> {
     return sightRead(this.visionHost(), file, signal, options);
   }

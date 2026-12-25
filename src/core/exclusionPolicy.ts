@@ -952,7 +952,7 @@ export function collectPrivacySignalsFromValue(
           if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
           if (isEmailAddressDomainMatch(line, candStart, candidate)) continue;
           if (
-            isBankingHostname(candidate.split(/[/:?#\\]/, 1)[0] ?? "") ||
+            isBankingHostname(candidate.split(/[/:?#\\]/, 1)[0] ?? "", candidate) ||
             options.exclusionPolicy?.isExcluded({ url: candidate })
           ) {
             buckets.urls.add(candidate);

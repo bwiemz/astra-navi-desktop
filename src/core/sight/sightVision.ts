@@ -3,7 +3,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { HelperModelNotDownloadedError } from "../helperModels.ts";
 import { loadSharp } from "../lazySharp.ts";
-import { findPhraseInBoxes } from "../ocr.ts";
+import { findPhraseInBoxes, type OcrBox } from "../ocr.ts";
 import { sanitizeVisualText } from "../riskRules.ts";
 import { buildSomMarks, describeSomMarks, renderSomOverlay } from "../som.ts";
 import { loadFromVerifiedHub } from "../verifiedHub.ts";
@@ -32,7 +32,9 @@ import {
 import type {
   Control,
   Described,
+  ReadPictureOptions,
   Seen,
+  SeenWord,
   SightVisionHost,
   SomSeen,
   TextSpot,
@@ -40,6 +42,36 @@ import type {
   VisualCaptureSource,
   WindowVisualGroundResult,
 } from "./types.ts";
+
+/** Text boxes in a picture's pixels, moved to where they stood on the desktop. */
+function placeWords(
+  boxes: readonly OcrBox[],
+  picture: { x: number; y: number; scaleX: number; scaleY: number },
+): SeenWord[] {
+  return boxes.map((box) => ({
+    text: box.text,
+    left: picture.x + box.left / picture.scaleX,
+    top: picture.y + box.top / picture.scaleY,
+    right: picture.x + box.right / picture.scaleX,
+    bottom: picture.y + box.bottom / picture.scaleY,
+  }));
+}
+
+async function wordsOnDesktop(
+  file: string,
+  boxes: readonly OcrBox[],
+  desktop: NonNullable<ReadPictureOptions["desktop"]>,
+): Promise<SeenWord[]> {
+  if (boxes.length === 0) return [];
+  const sharp = await loadSharp();
+  const { width = desktop.width, height = desktop.height } = await sharp(file).metadata();
+  return placeWords(boxes, {
+    x: desktop.originX ?? 0,
+    y: desktop.originY ?? 0,
+    scaleX: desktop.width > 0 ? width / desktop.width : 1,
+    scaleY: desktop.height > 0 ? height / desktop.height : 1,
+  });
+}
 
 export async function sightLookAtScreen(
 host: SightVisionHost,
@@ -230,6 +262,12 @@ host: SightVisionHost,options: {
       return {
         description: sanitizeVisualText(visual.description, 1200),
         text: sanitizeVisualText(ocr.text, MAX_TEXT_CHARS),
+        words: placeWords(ocr.boxes, {
+          x: (options.desktop.originX ?? 0) + left / scaleX,
+          y: (options.desktop.originY ?? 0) + top / scaleY,
+          scaleX,
+          scaleY,
+        }),
         marks,
         ocrMs: ocr.ms,
         engine: ocr.engine,
@@ -481,7 +519,7 @@ export async function sightRead(
 host: SightVisionHost,
   file: string,
   signal?: AbortSignal,
-  options?: { question?: string; windowTitle?: string },
+  options?: ReadPictureOptions,
 ): Promise<Seen> {
   host.busy += 1;
   if (host.restTimer) clearTimeout(host.restTimer);
@@ -500,6 +538,9 @@ host: SightVisionHost,
     return {
       description: sanitizeVisualText(visual.description, 1200),
       text: sanitizeVisualText(tidyRecognisedText(ocrResult.text), MAX_TEXT_CHARS),
+      ...(options?.desktop
+        ? { words: await wordsOnDesktop(file, ocrResult.boxes, options.desktop) }
+        : {}),
       outsideText: true,
       ...(visual.visionEngine ? { visionEngine: visual.visionEngine } : {}),
       ...(visual.needsDownload ? { descriptionNeedsDownload: true as const } : {}),

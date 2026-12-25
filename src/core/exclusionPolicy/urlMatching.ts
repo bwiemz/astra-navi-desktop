@@ -320,7 +320,7 @@ export function matchesExcludedUrl(rawUrl: string, deps: UrlMatchDeps): boolean 
 
     if (deps.includeLockedBanking !== false) {
       for (const hostLower of hostCandidates) {
-        if (isBankingHostname(hostLower)) return true;
+        if (isBankingHostname(hostLower, whatwgClean)) return true;
       }
     }
 

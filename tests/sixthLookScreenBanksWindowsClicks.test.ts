@@ -1,0 +1,885 @@
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { ToolHost } from "../src/core/agentTools.ts";
+import { addressFromControls, isBrowserWindow } from "../src/core/browserAddress.ts";
+import {
+  actOnWindow,
+  desktopLayout,
+  hitTestFromLayout,
+  listWindows,
+  parseAtspiWindowsJson,
+  parseHyprlandClientsJson,
+  parseSwayTreeJson,
+  type DesktopLayout,
+  type DesktopRunner,
+  type WindowDetail,
+} from "../src/core/desktop.ts";
+import { createDesktopTools } from "../src/core/desktopTools.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import type { Control } from "../src/core/hands.ts";
+import { parseWin32WindowsJson } from "../src/core/platform/windows.ts";
+import { isBankingUrl } from "../src/core/privacyDefaults.ts";
+import type { SeenWord } from "../src/core/sight/types.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+/**
+ * What counts as being on a bank's page, which windows are known, and which one takes a click.
+ * Each rule is held from both sides: what it must catch, and its everyday look-alikes.
+ */
+
+let dir = "";
+let policy: ExclusionPolicy;
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), "astra-sixth-screen-"));
+  policy = new ExclusionPolicy({ home: dir, workspace: dir });
+});
+afterAll(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+const REFUSED = /privacy exclusion rules/i;
+const PAYPAL = "www.paypal.com/myaccount/summary";
+
+function win(o: Partial<WindowDetail> & { app: string }): WindowDetail {
+  return {
+    id: o.app,
+    title: o.app,
+    active: false,
+    minimized: false,
+    pid: 1,
+    fullScreen: false,
+    dialog: false,
+    x: 0,
+    y: 0,
+    width: 1920,
+    height: 1080,
+    ...o,
+  };
+}
+const ordered = (...windows: WindowDetail[]): DesktopLayout => ({
+  windows: windows.map((w, i) => ({ order: windows.length - i, ...w })),
+  width: 1920,
+  height: 1080,
+  stackingOrderReliable: true,
+});
+const field = (name: string, value?: string, kind = "text"): Control => ({
+  n: 1,
+  kind,
+  name,
+  ...(value !== undefined ? { value } : {}),
+});
+/** A piece of read text, 10 units a letter wide, with its middle at `y`. */
+const word = (text: string, x: number, y: number): SeenWord => ({
+  text,
+  left: x,
+  top: y - 8,
+  right: x + text.length * 10,
+  bottom: y + 8,
+});
+
+interface LookOptions {
+  controls?: (title: string) => { controls: Control[]; text: string[] } | null;
+  /** How long a window's controls take, for every window or by title. */
+  delayMs?: number | Readonly<Record<string, number>>;
+  text?: string;
+  words?: SeenWord[];
+  /** Without the window reader every look is at the whole screen. */
+  wholeScreen?: boolean;
+  window?: string;
+}
+
+async function look(
+  layout: DesktopLayout,
+  o: LookOptions = {},
+): Promise<{ said: string; masks: unknown; read: string[]; atOnce: number; pictures: number }> {
+  const read: string[] = [];
+  let reading = 0;
+  let atOnce = 0;
+  const pictures: unknown[] = [];
+  const seen = {
+    description: "",
+    text: o.text ?? "ordinary text on the page",
+    ...(o.words ? { words: o.words } : {}),
+    marks: [],
+    ocrMs: 1,
+    engine: "tesseract",
+  };
+  const sight = {
+    lookAtScreen: async (_signal: unknown, options: { maskRects?: unknown }) => {
+      pictures.push(options.maskRects ?? null);
+      return seen;
+    },
+    ...(o.wholeScreen
+      ? {}
+      : {
+          lookAtWindowWithSom: async (options: { maskRects?: unknown }) => {
+            pictures.push(options.maskRects ?? null);
+            return seen;
+          },
+        }),
+  };
+  const tools = createDesktopTools(toolHost(), {
+    exclusionPolicy: policy,
+    ownApps: ["astra-navi"],
+    scriptDir: dir,
+    sight: sight as never,
+    adapter: {
+      windowManager: { layout: async () => layout },
+      accessibilityTree: {
+        controls: async ({ title }: { title: string }) => {
+          read.push(title);
+          atOnce = Math.max(atOnce, (reading += 1));
+          const wait = typeof o.delayMs === "object" ? (o.delayMs[title] ?? 0) : (o.delayMs ?? 0);
+          if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait).unref());
+          reading -= 1;
+          return o.controls?.(title) ?? null;
+        },
+      },
+    } as never,
+  });
+  const said = String(
+    await tools["look_at_screen"]?.handler?.((o.window ? { window: o.window } : {}) as never),
+  );
+  return { said, masks: pictures[0] ?? null, read, atOnce, pictures: pictures.length };
+}
+
+function toolHost(): ToolHost {
+  return {
+    policy: () => ({ workspace: dir, home: dir, exclusionPolicy: policy }),
+    memory: undefined as never,
+    exclusionPolicy: policy,
+    learnAddresses: () => undefined,
+    noteOutsideText: () => undefined,
+    noteChange: () => undefined,
+    ask: async () => true,
+    activity: () => undefined,
+    ran: () => undefined,
+    step: () => 0,
+    signal: () => new AbortController().signal,
+  };
+}
+
+describe("which sites are banks", () => {
+  it.each([
+    "https://mijn.ing.nl/banking/overzicht",
+    "www.rabobank.nl",
+    "abnamro.nl/mijn",
+    "sparkasse.de",
+    "https://www.sparkasse-bochum.de/de/home.html",
+    "n26.com",
+    "dkb.de",
+    "commerzbank.de",
+    "mabanque.bnpparibas/fr/connexion",
+    "https://www.credit-agricole.fr/",
+    "particuliers.sg.fr",
+    "caixabank.es",
+    "bbva.es",
+    "unicredit.it",
+    "intesasanpaolo.com",
+    "nordea.fi",
+    "danskebank.dk",
+    "dnb.no",
+    "seb.se",
+    "handelsbanken.se",
+    "swedbank.se",
+    "starlingbank.com",
+    "nationwide.co.uk",
+    "lloydsbank.co.uk",
+    "commbank.com.au",
+    "westpac.com.au",
+    "nab.com.au",
+    "anz.com",
+    "smbc.co.jp",
+    "bk.mufg.jp",
+    "direct.jp-bank.japanpost.jp",
+    "rakuten-bank.co.jp",
+    "kbstar.com",
+    "shinhan.com",
+    "dbs.com.sg",
+    "ocbc.com",
+    "uob.com.sg",
+    "itau.com.br",
+    "banco.bradesco",
+    "nubank.com.br",
+    "www2.bancobrasil.bb.com.br",
+    "icbc.com.cn",
+    "ccb.com",
+    "hdfcbank.com",
+    "onlinesbi.sbi",
+    "rbcroyalbank.com",
+    "td.com",
+    "bank.example.com",
+    "https://bank.md/login",
+    "secret.bank.local",
+    "accounts.first.bank",
+  ])("%s is one", (address) => {
+    expect(isBankingUrl(address)).toBe(true);
+    expect(policy.isExcluded({ url: address })).toBe(true);
+  });
+
+  it.each([
+    // Files, which look like an address when nothing stands before them.
+    "bank.ts",
+    "bank.pdf",
+    "bank.py",
+    "banking.md",
+    "bank-account.service.ts",
+    "question-bank.xlsx",
+    "piggy-bank.tsx",
+    // Banks that hold no money.
+    "https://food-bank.org/donate",
+    "blood-bank.org",
+    "databank.worldbank.org",
+    // Names that only end or begin like a bank's.
+    "programming.nl",
+    "https://www.hosting.nl/plans",
+    "mystd.com",
+    "seb.se.example.org",
+    "https://embankment.example/map",
+    "ing.dev",
+    "https://developer.paypal.com/docs",
+  ])("%s is not", (address) => {
+    expect(isBankingUrl(address)).toBe(false);
+    expect(policy.isExcluded({ url: address })).toBe(false);
+  });
+});
+
+describe("where a browser window is", () => {
+  const firefox = win({ app: "firefox", title: "Page - Mozilla Firefox", active: true });
+
+  it.each([
+    "Address and search bar",
+    "Address bar",
+    "Search with Google or enter address",
+    "Adress- und Suchleiste",
+    "Mit Google suchen oder Adresse eingeben",
+    "Barre d'adresse et de recherche",
+    "Barra de direcciones y de búsqueda",
+    "Barra de endereço e pesquisa",
+    "Barra degli indirizzi e di ricerca",
+    "Adres- en zoekbalk",
+    "Адресная строка и строка поиска",
+    "アドレス検索バー",
+    "Google で検索、または URL を入力します",
+    "地址和搜索栏",
+    "使用 Google 搜索，或者输入网址",
+    "주소창 및 검색창",
+  ])("is told by the field named %s", (name) => {
+    expect(addressFromControls([field(name, PAYPAL)], firefox)).toBe(PAYPAL);
+  });
+
+  it.each([
+    ["Button link", "https://www.paypal.com/donate/?id=1"],
+    ["Email address", "service@paypal.com"],
+    ["Input line", "paypal.com"],
+    ["Rename input", "bank.ts"],
+    ["Enter request", "https://api-m.paypal.com/v1"],
+    ["Message to general", "https://www.chase.com"],
+    ["B4", "wise.com"],
+    ["Name", "bank.csv"],
+  ])("is not told by a field named %s", async (name, value) => {
+    expect(addressFromControls([field(name, value)], firefox)).toBeNull();
+    const { said } = await look(ordered(firefox), {
+      controls: () => ({ controls: [field(name, value)], text: [] }),
+    });
+    expect(said).not.toMatch(REFUSED);
+  });
+
+  it("is told by a field at the top of the window whose name says nothing, not by one in the page", () => {
+    const at = (y: number, value: string): Control => ({
+      ...field("Zoek of typ", value),
+      name: "???",
+      rect: { x: 200, y, width: 900, height: 30 },
+    });
+    expect(addressFromControls([at(600, "wise.com"), at(50, PAYPAL)], firefox)).toBe(PAYPAL);
+    expect(addressFromControls([at(600, "wise.com")], firefox)).toBeNull();
+    expect(addressFromControls([at(50, PAYPAL)], win({ app: "Code" }))).toBeNull();
+  });
+
+  it("takes the browser's own bar, not a field of the page with a like name", () => {
+    const controls = [
+      field("Address and search bar", "blog.example.org/wp-admin"),
+      field("Search or type URL", "https://www.paypal.com/donate"),
+    ];
+    expect(addressFromControls(controls, firefox)).toBe("blog.example.org/wp-admin");
+  });
+
+  it("sees through reader and source views, and reads typed words as no address", () => {
+    const of = (value: string): string | null =>
+      addressFromControls([field("Search or enter address", value)], firefox);
+    expect(of("about:reader?url=https%3A%2F%2Fwww.paypal.com%2Fhome")).toBe(
+      "https://www.paypal.com/home",
+    );
+    expect(of("view-source:https://bank.example.com/")).toBe("https://bank.example.com/");
+    expect(of("how to close a paypal.com account")).toBeNull();
+    expect(of("")).toBeNull();
+  });
+
+  it("knows browsers by name, and not every program with such letters in it", () => {
+    const names = ["google-chrome", "org.mozilla.firefox", "Arc", "zen", "org.gnome.Epiphany"];
+    for (const app of [...names, "Opera", "msedge", "brave-browser", "Mullvad Browser"]) {
+      expect(isBrowserWindow({ app, title: "x" }), app).toBe(true);
+    }
+    const others = ["Code", "org.kde.plasmasearch", "Marchive", "Operator", "sqlitebrowser"];
+    for (const app of [...others, "DB Browser for SQLite", "File Browser", "Terminal"]) {
+      expect(isBrowserWindow({ app, title: "x" }), app).toBe(false);
+    }
+  });
+
+  it.each([
+    ["a file list", ["Code", "bank.ts", "index.ts"]],
+    ["search results", ["PayPal", "https://www.paypal.com", "Create a payment button"]],
+    ["a list of sites", ["paypal.com", "wikipedia.org"]],
+    ["a shared file", ["question-bank.xlsx"]],
+  ])("does not follow from the text of a page: %s", async (_what, text) => {
+    const { said, pictures } = await look(ordered(firefox), {
+      controls: () => ({
+        controls: [field("Search with Google or enter address", "example.org/page")],
+        text,
+      }),
+      text: text.join("\n"),
+    });
+    expect(said).not.toMatch(REFUSED);
+    expect(pictures).toBe(1);
+  });
+
+  it("still follows from the address field", async () => {
+    const { said, pictures } = await look(ordered(firefox), {
+      controls: () => ({
+        controls: [field("Search with Google or enter address", "mijn.ing.nl/overzicht")],
+        text: ["Welkom"],
+      }),
+    });
+    expect(said).toMatch(REFUSED);
+    expect(pictures).toBe(0);
+  });
+});
+
+describe("a toolbar read from the picture, when the browser's controls cannot be read", () => {
+  const chrome = win({ app: "google-chrome", title: "Summary - Google Chrome", active: true });
+  // As the reader gives a real Chrome toolbar: icons and buttons share the address's row.
+  const toolbar = (address: string, x = 0): SeenWord[] => [
+    word("@ Summary", x + 49, 20),
+    word(`¢ > C 25 ${address} Pd`, x + 18, 65),
+    word("Balance $4,210.55", x + 10, 185),
+  ];
+
+  it.each([PAYPAL, "bank.example.com/accounts/summary", "paypal.com", "https://n26.com/"])(
+    "refuses the page at %s",
+    async (address) => {
+      for (const wholeScreen of [false, true]) {
+        const { said } = await look(ordered(chrome), { words: toolbar(address), wholeScreen });
+        expect(said, String(wholeScreen)).toMatch(REFUSED);
+        expect(said).not.toContain("4,210.55");
+      }
+    },
+  );
+
+  it("reads a page that names banks below the toolbar, in its tabs or its bookmarks", async () => {
+    const { said } = await look(ordered(chrome), {
+      text: "a page",
+      words: [
+        word("paypal.com", 60, 20),
+        word("¢ > C github.com/acme/app/pull/3/files *", 18, 65),
+        word("wise.com", 20, 100),
+        word("https://www.paypal.com/donate", 300, 400),
+        word("bank.ts", 20, 430),
+      ],
+    });
+    expect(said).not.toMatch(REFUSED);
+  });
+
+  it("looks for the address only where a browser window is", async () => {
+    const editor = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+    const beside = win({ ...chrome, active: false, x: 960, width: 960 });
+    const code = [word("https://www.paypal.com/donate", 20, 60), word("bank.ts", 20, 90)];
+    const harmless = [...code, word("< > C example.org/weather", 980, 65)];
+    const both = ordered(editor, beside);
+    expect((await look(both, { words: harmless, wholeScreen: true })).said).not.toMatch(REFUSED);
+    // The same row of the screen, but the address stands in the browser.
+    const bank = [...code, ...toolbar(PAYPAL, 960)];
+    expect((await look(both, { words: bank, wholeScreen: true })).said).toMatch(REFUSED);
+  });
+
+  it("does not take the editor's text for the toolbar of a browser window behind it", async () => {
+    const editor = win({ app: "Code", title: "notes.md", active: true });
+    const behind = win({ ...chrome, active: false, x: 100, y: 40, width: 800, height: 600 });
+    const words = [word("https://www.paypal.com/donate", 120, 70)];
+    const known = ordered(editor, behind);
+    const unknown = { ...known, stackingOrderReliable: false };
+    for (const layout of [known, unknown]) {
+      expect((await look(layout, { words, wholeScreen: true })).said).not.toMatch(REFUSED);
+    }
+  });
+
+  it("leaves out a browser window whose toolbar is covered, and says so", async () => {
+    const lower = win({ ...chrome, active: false, x: 0, y: 0, width: 1920, height: 1080 });
+    const upper = win({ app: "Code", title: "notes.md", active: true, height: 500 });
+    const { said, masks } = await look(ordered(upper, lower), { wholeScreen: true });
+    expect(masks).toEqual([{ x: 0, y: 500, width: 1920, height: 580 }]);
+    expect(said).toMatch(/address could not be checked/);
+    const told = await look(ordered(upper, lower), {
+      wholeScreen: true,
+      controls: () => ({ controls: [field("Address and search bar", "example.org/a")], text: [] }),
+    });
+    expect(told.masks).toBeNull();
+    expect(told.said).not.toMatch(/address could not be checked/);
+  });
+
+  it("uses the first lines when a reader gives no positions", async () => {
+    const lines = (text: string) => look(ordered(chrome), { text });
+    expect((await lines(`< > C ${PAYPAL} *\nBalance $900`)).said).toMatch(REFUSED);
+    expect((await lines("(5) paypal.com\nBalance $900")).said).toMatch(REFUSED);
+    const article = `Donations\nGo to paypal.com and press the button.\n${"text\n".repeat(5)}${PAYPAL}`;
+    expect((await lines(article)).said).not.toMatch(REFUSED);
+  });
+});
+
+describe("other browser windows during a look", () => {
+  const editor = win({ app: "Code", title: "notes.md", active: true });
+  const chromes = (n: number, o: Partial<WindowDetail> = {}): WindowDetail[] =>
+    Array.from({ length: n }, (_, i) =>
+      win({ app: "google-chrome", id: `c${i}`, title: `Page ${i} - Google Chrome`, ...o }),
+    );
+  /** The controls of a browser on PayPal, for the window titled so; none for the others. */
+  const controls = (title: string) => ({
+    controls: title.startsWith("PayPal") ? [field("Address and search bar", PAYPAL)] : [],
+    text: [],
+  });
+
+  it("reads those on show at the same time", async () => {
+    const small = chromes(6).map((w, i) => ({ ...w, x: i * 300, width: 290, y: 0, height: 400 }));
+    const { read, atOnce } = await look(ordered(...small, editor), {
+      delayMs: 50,
+      controls: () => ({ controls: [field("Address and search bar", "example.org/a")], text: [] }),
+    });
+    expect(read).toHaveLength(7);
+    expect(atOnce).toBe(7);
+  });
+
+  it("does not wait for one that never answers", async () => {
+    const beside = win({ app: "google-chrome", title: "Page - Google Chrome", x: 960, width: 960 });
+    const half = { ...editor, width: 960 };
+    const words = (address: string) => [word(`< > C ${address}`, 980, 65)];
+    for (const [address, refused] of [
+      ["example.org/weather", false],
+      [PAYPAL, true],
+    ] as const) {
+      const at = performance.now();
+      const { said, pictures } = await look(ordered(half, beside), {
+        wholeScreen: true,
+        delayMs: { "Page - Google Chrome": 60_000 },
+        words: words(address),
+      });
+      expect(performance.now() - at).toBeLessThan(20_000);
+      expect(pictures).toBe(1);
+      // What it would not say, its toolbar in the picture does.
+      expect(REFUSED.test(said)).toBe(refused);
+    }
+  }, testLimit(60_000));
+
+  it("neither reads nor masks those behind a maximised editor: KWin, Windows, GNOME", async () => {
+    const raw = [
+      { id: "1", app: "Code", title: "notes.md", active: true },
+      { id: "2", app: "chrome", title: "PayPal: Summary - Google Chrome", active: false },
+      { id: "3", app: "KeePassXC", title: "vault", active: false },
+    ].map((w) => ({
+      ...w,
+      minimized: false,
+      pid: 9,
+      fullScreen: false,
+      dialog: false,
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1040,
+    }));
+    const json = JSON.stringify({ width: 1920, height: 1080, windows: raw });
+    const layouts = {
+      kwin: { ...ordered(...raw), stackingOrderReliable: true },
+      windows: parseWin32WindowsJson(json),
+      gnome: parseAtspiWindowsJson(json),
+    };
+    for (const [name, layout] of Object.entries(layouts)) {
+      for (const wholeScreen of [false, true]) {
+        const { said, masks, read } = await look(layout, { controls, wholeScreen });
+        expect(read, name).toEqual(["notes.md"]);
+        expect(masks, name).toBeNull();
+        expect(said, name).not.toMatch(REFUSED);
+      }
+    }
+  });
+
+  it("masks one on PayPal that lies above or beside the editor", async () => {
+    const json = (front: object, back: object): string =>
+      JSON.stringify({
+        width: 1920,
+        height: 1080,
+        windows: [front, back].map((w) => ({
+          minimized: false,
+          pid: 9,
+          fullScreen: false,
+          dialog: false,
+          y: 0,
+          height: 1080,
+          ...w,
+        })),
+      });
+    const code = { id: "1", app: "Code", title: "notes.md", active: true, x: 0, width: 1920 };
+    const pay = { id: "2", app: "chrome", title: "PayPal - Google Chrome", active: false };
+    // Topmost first: the small window is kept above the editor in use.
+    const above = parseWin32WindowsJson(
+      json({ ...pay, x: 100, y: 100, width: 400, height: 300 }, code),
+    );
+    expect((await look(above, { controls })).masks).toEqual([
+      { x: 100, y: 100, width: 400, height: 300 },
+    ]);
+    const beside = parseWin32WindowsJson(
+      json({ ...code, width: 960 }, { ...pay, x: 960, width: 960 }),
+    );
+    expect((await look(beside, { controls, wholeScreen: true })).masks).toEqual([
+      { x: 960, y: 0, width: 960, height: 1080 },
+    ]);
+  });
+
+  it("does not count on a Windows overlay to hide what is under it", async () => {
+    // Topmost, as big as the screen and see-through: game and driver overlays are listed like this.
+    const layout = parseWin32WindowsJson(
+      JSON.stringify({
+        width: 1920,
+        height: 1080,
+        windows: [
+          { id: "0", app: "NVIDIA Overlay", title: "Overlay", active: false, width: 1920 },
+          { id: "1", app: "Code", title: "notes.md", active: true, width: 960 },
+          { id: "2", app: "KeePassXC", title: "vault", active: false, x: 960, width: 960 },
+        ].map((w) => ({ pid: 9, x: 0, y: 0, height: 1080, ...w })),
+      }),
+    );
+    expect((await look(layout, { wholeScreen: true })).masks).toEqual([
+      { x: 960, y: 0, width: 960, height: 1080 },
+    ]);
+  });
+});
+
+const MONITOR = JSON.stringify([
+  { x: 0, y: 0, width: 1920, height: 1080, activeWorkspace: { id: 1, name: "1" } },
+]);
+interface Client {
+  address: string;
+  class: string;
+  title?: string;
+  workspace?: number | string;
+  at?: [number, number];
+  size?: [number, number];
+  floating?: boolean;
+  pinned?: boolean;
+  fullscreen?: number;
+}
+const clients = (list: readonly Client[]): string =>
+  JSON.stringify(
+    list.map((c, i) => ({
+      mapped: true,
+      hidden: false,
+      pid: 100 + i,
+      title: c.class,
+      at: [0, 0],
+      size: [1920, 1080],
+      floating: false,
+      focusHistoryID: i,
+      ...c,
+      workspace:
+        typeof c.workspace === "string"
+          ? { id: -98, name: c.workspace }
+          : { id: c.workspace ?? 1, name: String(c.workspace ?? 1) },
+    })),
+  );
+
+describe("windows on another workspace", () => {
+  const open: Client[] = [
+    { address: "0x1", class: "Code", title: "notes.md" },
+    { address: "0x2", class: "Spotify", title: "Spotify Premium", workspace: 3 },
+    { address: "0x3", class: "KeePassXC", title: "vault", workspace: 5 },
+  ];
+
+  it("stay in the Hyprland list, can be focused and closed, and are looked at honestly", async () => {
+    const told: string[] = [];
+    let showing = 1;
+    const runner: DesktopRunner = async (_program, args) => {
+      if (args[1] === "clients") return clients(open);
+      if (args[1] === "monitors") {
+        return JSON.stringify([
+          { x: 0, y: 0, width: 1920, height: 1080, activeWorkspace: { id: showing, name: "" } },
+        ]);
+      }
+      if (args[1] === "activewindow") {
+        return JSON.stringify({ address: showing === 1 ? "0x1" : "0x2" });
+      }
+      told.push(args.join(" "));
+      if (args.includes("address:0x2") && args.includes("focuswindow")) showing = 3;
+      return "ok";
+    };
+    const env = { HYPRLAND_INSTANCE_SIGNATURE: "sig" };
+    const pictures = vi.fn(async () => ({ description: "", text: "music", marks: [] }));
+    const tools = createDesktopTools(toolHost(), {
+      exclusionPolicy: policy,
+      ownApps: ["astra-navi"],
+      scriptDir: dir,
+      sight: { lookAtWindowWithSom: pictures, lookAtScreen: pictures } as never,
+      adapter: {
+        windowManager: {
+          layout: () => desktopLayout(dir, { env, runner }),
+          act: (id: string, action: "focus" | "close" | "minimize") =>
+            actOnWindow(dir, id, action, { env, runner }),
+        },
+        accessibilityTree: { controls: async () => null },
+      } as never,
+    });
+    const windows = async (input: object): Promise<string> =>
+      String(await tools["windows"]?.handler?.(input as never));
+    const lookAt = async (window: string): Promise<string> =>
+      String(await tools["look_at_screen"]?.handler?.({ window } as never));
+
+    expect(await listWindows(dir, { env, runner })).toMatchObject([
+      { app: "Code", minimized: false },
+      { app: "Spotify", minimized: true, otherWorkspace: true },
+      { app: "KeePassXC", minimized: true, otherWorkspace: true },
+    ]);
+    const list = await windows({ action: "list" });
+    expect(list).toContain("[in front] notes.md");
+    expect(list).toContain("[on another workspace] Spotify Premium");
+
+    expect(await lookAt("spotify")).toMatch(/Spotify.* is open on another workspace/);
+    expect(pictures).not.toHaveBeenCalled();
+    expect(await windows({ action: "minimize", window: "spotify" })).toMatch(/does not let you/);
+    expect(await windows({ action: "focus", window: "spotify" })).toMatch(/^Done: focus/);
+    expect(await lookAt("spotify")).toContain("music");
+    expect(await windows({ action: "close", window: "keepass" })).toMatch(/^Done: close/);
+    expect(told).toEqual([
+      "dispatch focuswindow address:0x2",
+      "dispatch closewindow address:0x3",
+    ]);
+  });
+
+  it("are skipped for masks and clicks, unlike a window on the same or a pinned one", async () => {
+    const small = { at: [300, 200] as [number, number], size: [700, 500] as [number, number] };
+    const away = parseHyprlandClientsJson(clients(open), MONITOR);
+    expect(hitTestFromLayout(away, 500, 400)?.app).toBe("Code");
+    expect((await look(away)).masks).toBeNull();
+    for (const vault of [
+      { address: "0x3", class: "KeePassXC", floating: true, ...small },
+      { address: "0x3", class: "KeePassXC", floating: true, pinned: true, workspace: 5, ...small },
+    ]) {
+      const here = parseHyprlandClientsJson(
+        clients([{ address: "0x1", class: "Code" }, vault]),
+        MONITOR,
+      );
+      expect(here.windows.map((w) => w.otherWorkspace)).toEqual([undefined, undefined]);
+      expect(hitTestFromLayout(here, 500, 400)?.app).toBe("KeePassXC");
+      expect((await look(here)).masks).toEqual([{ x: 300, y: 200, width: 700, height: 500 }]);
+    }
+  });
+
+  it("picks the one on the screen when several windows fit the words", async () => {
+    const two = parseHyprlandClientsJson(
+      clients([
+        { address: "0x1", class: "kitty", title: "logs", workspace: 4 },
+        { address: "0x2", class: "kitty", title: "shell" },
+      ]),
+      MONITOR,
+    );
+    expect((await look(two, { window: "kitty" })).said).toContain('"shell"');
+  });
+
+  it("are told apart from hidden tabs and the scratchpad on Sway", () => {
+    const con = (id: number, app: string, o: object = {}): object => ({
+      id,
+      type: "con",
+      pid: id,
+      app_id: app,
+      name: app,
+      visible: true,
+      rect: { x: 0, y: 0, width: 1920, height: 1080 },
+      ...o,
+    });
+    const tree = {
+      type: "root",
+      nodes: [
+        {
+          type: "output",
+          name: "__i3",
+          nodes: [
+            {
+              type: "workspace",
+              name: "__i3_scratch",
+              floating_nodes: [con(9, "notes", { type: "floating_con", visible: false })],
+            },
+          ],
+        },
+        {
+          type: "output",
+          name: "DP-1",
+          nodes: [
+            {
+              type: "workspace",
+              name: "1",
+              nodes: [con(1, "code", { focused: true }), con(2, "tab", { visible: false })],
+              floating_nodes: [con(3, "slack", { type: "floating_con" })],
+            },
+            { type: "workspace", name: "5", nodes: [con(4, "spotify", { visible: false })] },
+          ],
+        },
+      ],
+    };
+    const outputs = [{ rect: { x: 0, y: 0, width: 1920, height: 1080 }, current_workspace: "1" }];
+    const layout = parseSwayTreeJson(JSON.stringify(tree), JSON.stringify(outputs));
+    expect(layout.windows.map((w) => [w.app, w.minimized, w.otherWorkspace])).toEqual([
+      ["notes", true, undefined],
+      ["code", false, undefined],
+      ["tab", true, undefined],
+      ["slack", false, undefined],
+      ["spotify", true, true],
+    ]);
+    expect(hitTestFromLayout(layout, 10, 10)?.app).toBe("slack");
+  });
+
+  it("GNOME's minimised windows stay in the list, windows never opened do not", async (context) => {
+    // The desktop's accessibility tree, stood in for by a module of the same name.
+    const stub = join(dir, "gi-stub");
+    await mkdir(join(stub, "gi"), { recursive: true });
+    await writeFile(
+      join(stub, "gi", "__init__.py"),
+      "def require_version(*_): pass\nfrom . import repository\n",
+    );
+    await writeFile(
+      join(stub, "gi", "repository.py"),
+      `
+class Node:
+    def __init__(self, name, role="application", states=(), kids=()):
+        self.name, self.role, self.states, self.kids = name, role, states, kids
+    def get_child_count(self): return len(self.kids)
+    def get_child_at_index(self, i): return self.kids[i]
+    def get_name(self): return self.name
+    def get_role_name(self): return self.role
+    def get_process_id(self): return 7
+    def get_state_set(self): return self
+    def contains(self, state): return state in self.states
+    def get_component_iface(self): return None
+class Atspi:
+    class StateType:
+        SHOWING, VISIBLE, ACTIVE, ICONIFIED = "showing", "visible", "active", "iconified"
+    class CoordType:
+        SCREEN = 0
+    @staticmethod
+    def get_desktop(_):
+        return Node("desktop", kids=[
+            Node("code", kids=[Node("notes.md", "frame", ("showing", "visible", "active"))]),
+            Node("spotify", kids=[Node("Spotify Premium", "frame", ("visible", "iconified"))]),
+            Node("files", kids=[Node("Downloads", "frame", ("visible",))]),
+            Node("gimp", kids=[Node("Preferences", "dialog", ())]),
+        ])
+`,
+    );
+    let python = "";
+    await desktopLayout(dir, {
+      env: { XDG_CURRENT_DESKTOP: "GNOME", WAYLAND_DISPLAY: "wayland-0" },
+      runner: async (_program, args) => {
+        python = args.at(-1) ?? "";
+        return "{}";
+      },
+    });
+    let answer: string;
+    try {
+      const run = `import sys\nsys.path.insert(0, ${JSON.stringify(stub)})\n${python}`;
+      answer = execFileSync("python3", ["-c", run], { encoding: "utf8" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return context.skip();
+      throw error;
+    }
+    const layout = parseAtspiWindowsJson(answer);
+    expect(layout.windows.map((w) => [w.app, w.minimized])).toEqual([
+      ["code", false],
+      ["spotify", true],
+      ["files", true],
+    ]);
+    // Same place as the editor, yet in the way of nothing.
+    expect(hitTestFromLayout(layout, 10, 10)?.app).toBe("code");
+    expect((await look(layout, { window: "spotify" })).said).toMatch(/is minimized, so it is not/);
+  });
+});
+
+describe("the window that takes a click, where the desktop tells no order", () => {
+  const gnome = (...windows: Partial<WindowDetail>[]): DesktopLayout =>
+    parseAtspiWindowsJson(
+      JSON.stringify({ windows: windows.map((w) => win({ app: "Code", ...w })) }),
+    );
+  const code = { app: "Code", title: "notes.md", active: true };
+  const at = (layout: DesktopLayout): string | undefined => hitTestFromLayout(layout, 500, 400)?.app;
+
+  it.each([
+    ["How to open a bank account - YouTube - Google Chrome", "google-chrome"],
+    ["Mail - Mozilla Firefox Private Browsing", "firefox"],
+    ["Weather - Google Chrome", "google-chrome"],
+  ])("is the editor in use, not %s behind it", (title, app) => {
+    for (const size of [{}, { x: 200, y: 100, width: 900, height: 700 }]) {
+      expect(at(gnome({ app, title, ...size }, code))).toBe("Code");
+      expect(at(gnome(code, { app, title, ...size }))).toBe("Code");
+    }
+  });
+
+  it("is a password manager that may lie above the editor, not one that must be hidden", () => {
+    const vault = { app: "KeePassXC", title: "vault" };
+    expect(at(gnome(code, { ...vault, x: 300, y: 200, width: 600, height: 400 }))).toBe("KeePassXC");
+    expect(at(gnome(code, vault))).toBe("Code");
+    // With the editor not in use nothing tells which is on top.
+    expect(at(gnome({ ...code, active: false }, vault))).toBe("KeePassXC");
+  });
+
+  it("is a bank's page when no window at that spot is in use", () => {
+    const bank = { app: "firefox", title: "Accounts | Chase Bank - Mozilla Firefox" };
+    expect(at(gnome({ ...code, active: false }, bank))).toBe("firefox");
+  });
+
+  const hypr = (...list: Client[]): DesktopLayout =>
+    parseHyprlandClientsJson(clients(list), MONITOR, "0x1");
+  const editor: Client = { address: "0x1", class: "Code" };
+  const over = { at: [300, 200] as [number, number], size: [700, 500] as [number, number] };
+
+  it("is what floats, is pinned or opens over a tiled editor on Hyprland", () => {
+    const slack = { address: "0x2", class: "Slack", ...over };
+    expect(at(hypr(editor, { ...slack, floating: true }))).toBe("Slack");
+    expect(at(hypr({ ...slack, floating: true }, editor))).toBe("Slack");
+    expect(at(hypr(editor, { ...slack, floating: true, pinned: true }))).toBe("Slack");
+    const special = JSON.stringify([
+      {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        activeWorkspace: { id: 1, name: "1" },
+        specialWorkspace: { id: -98, name: "special:chat" },
+      },
+    ]);
+    const chat = clients([editor, { ...slack, workspace: "special:chat" }]);
+    expect(at(parseHyprlandClientsJson(chat, special, "0x1"))).toBe("Slack");
+  });
+
+  it("is the floating editor itself, or the one of two floating windows listed last", () => {
+    const floating = { ...editor, floating: true };
+    expect(at(hypr(floating, { address: "0x2", class: "Slack" }))).toBe("Code");
+    const mpv: Client = { address: "0x3", class: "mpv", floating: true, ...over };
+    expect(at(hypr(floating, mpv))).toBe("mpv");
+    expect(at(hypr(mpv, floating))).toBe("Code");
+  });
+
+  it("is a full-screen editor, whatever is tiled underneath", () => {
+    const vault = { address: "0x2", class: "KeePassXC" };
+    for (const fullscreen of [1, 2]) {
+      expect(at(hypr({ ...editor, fullscreen }, vault))).toBe("Code");
+    }
+    // Floating beside a full-screen window: it may have been opened over it.
+    expect(at(hypr({ ...editor, fullscreen: 2 }, { ...vault, floating: true, ...over }))).toBe("KeePassXC");
+  });
+});

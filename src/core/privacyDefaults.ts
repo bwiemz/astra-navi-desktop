@@ -2,10 +2,11 @@
  * Canonical privacy defaults shared across `DataRoutingPolicy`, `ExclusionPolicy`,
  * `ScreenWatch`, `NoticeWatch`, `SpatialContextBinder`, `operateRules`, `multimodal`,
  * and `ruleAudit`. The lists of private apps, private-window titles and banking sites
- * live here only; `tests/privacyListsAgree.test.ts` fails when a consumer decides
- * differently from `isPrivateAppName`, `isPrivateWindowTitle`, `isBankingWindowTitle`
- * or `isBankingUrl`.
+ * (those in `bankingSites.ts`) live here only; `tests/privacyListsAgree.test.ts` fails
+ * when a consumer decides differently from `isPrivateAppName`, `isPrivateWindowTitle`,
+ * `isBankingWindowTitle` or `isBankingUrl`.
  */
+import { BANKING_SITE_DOMAINS } from "./bankingSites.ts";
 
 /** Matched as substrings, in a program's name and in any text. */
 export const CANONICAL_PASSWORD_MANAGER_APPS: readonly string[] = [
@@ -159,49 +160,43 @@ export const CANONICAL_BANKING_WINDOW_TITLE_RE = new RegExp(
   "i",
 );
 
-export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
-  "bankofamerica.com",
-  "chase.com",
-  "wellsfargo.com",
-  "citibank.com",
-  "citi.com",
-  "capitalone.com",
-  "usbank.com",
-  "pnc.com",
-  "tdbank.com",
-  "schwab.com",
-  "fidelity.com",
-  "vanguard.com",
-  "etrade.com",
-  "paypal.com",
-  "venmo.com",
-  "wise.com",
-  "revolut.com",
-  "monzo.com",
-  "ally.com",
-  "americanexpress.com",
-  "discover.com",
-  "hsbc.com",
-  "barclays.co.uk",
-  "barclays.com",
-  "interactivebrokers.com",
-  "robinhood.com",
-  "coinbase.com",
-  "kraken.com",
-  "mint.intuit.com",
-  "turbotax.intuit.com",
-  "quickbooks.intuit.com",
-  "ledger.com",
-  "trezor.io",
-];
+/** Known banking and money sites; each covers its subdomains (`bankingSites.ts` holds the list). */
+export const CANONICAL_BANKING_DOMAINS: readonly string[] = BANKING_SITE_DOMAINS;
+
+const BANKING_DOMAIN_SET: ReadonlySet<string> = new Set(CANONICAL_BANKING_DOMAINS);
+const BANKING_DOMAIN_MAX_LABELS = Math.max(
+  ...CANONICAL_BANKING_DOMAINS.map((domain) => domain.split(".").length),
+);
 
 /**
  * Strict hostname-label regex blocking banking/financial hostnames (e.g. `bank.example.com`,
  * `mail.bank.com`, `secret.bank.local`) without false-positives on unrelated domains
- * like `portal.example.org:8443` or `docs.astranavi.local`.
+ * like `portal.example.org:8443` or `docs.astranavi.local`. The local savings and
+ * cooperative banks of the German-speaking countries (`sparkasse-bochum.de`) are too many to list.
  */
 export const CANONICAL_BANKING_HOST_LABEL_RE =
-  /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
+  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|sparkasse|volksbank|raiffeisenbank)(?:[.-]|$)/i;
+
+/** Banks that hold no money: `food-bank.org`, `question-bank.example`, `image-bank.example`. */
+const NOT_MONEY_BANK_RE =
+  /(?:^|[.-])(?:blood|bone|clothing|data|diaper|egg|exam|eye|food|gene|idea|image|item|job|memory|milk|organ|photo|piggy|power|question|quiz|seed|sperm|test|time|tissue|tool|toy|video|word)-banks?(?=[.-]|$)/gi;
+
+/**
+ * File endings that no site can have, as they are not top-level domains: `bank.ts` in a tab
+ * strip or a sentence is a file.
+ */
+const FILE_ONLY_ENDINGS: ReadonlySet<string> = new Set(
+  `7z apk astro avif bak bash bat bib bmp bz2 c cfg cjs class cmd conf cpp css csv cts cxx dart
+  db deb dll doc docx dylib ejs env epub exe flac fs gif go gql gradle graphql gz h heic hpp htm html
+  ico ini ipynb iso jar java jpeg jpg js json json5 jsonc jsonl jsx kt kts less lock log lua m4a mdx
+  mjs mkv mp3 mp4 mts ods odp odt ogg opus otf parquet patch pdf php png ppt pptx proto ps1 psd
+  r rar rb rpm rst rtf sass scala scss sln sql sqlite sqlite3 sum svelte svg swift tar tex tgz tif
+  tiff toml ts tsv tsx ttf txt vb vue wasm wav webm webmanifest webp woff woff2 xls xlsm xlsx xml xsd
+  xz yaml yml zsh zst`.split(/\s+/),
+);
+
+/** `bank.py` or `banking.md`: endings that are both a kind of file and a real top-level domain. */
+const FILE_OR_SITE_NAME_RE = /^[^.]+\.(?:cc|md|mov|py|rs|sh|zip)$/;
 
 /**
  * `host` without the dots at its end. In place of `replace(/(?<!\.)\.+$/, "")`, which is tried from each
@@ -287,15 +282,28 @@ function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boo
   );
 }
 
-export function isBankingHostname(rawHost: string): boolean {
+/**
+ * True for a bank's hostname. Pass `text` when the name was picked out of it: a name that stands
+ * there alone, with no scheme or path, may be a file (`bank.py`) rather than an address.
+ */
+export function isBankingHostname(rawHost: string, text = ""): boolean {
   const host = trimTrailingDotsLocal(rawHost.trim().toLowerCase());
   if (!host) return false;
-  if (CANONICAL_BANKING_HOST_LABEL_RE.test(host)) return true;
-  return CANONICAL_BANKING_DOMAINS.some((domain) => {
-    if (host === domain) return true;
-    if (!host.endsWith(`.${domain}`)) return false;
-    return !isPublicNonBankingSubdomainOf(host, domain);
-  });
+  if (FILE_ONLY_ENDINGS.has(host.slice(host.lastIndexOf(".") + 1))) return false;
+  const maybeFile = FILE_OR_SITE_NAME_RE.test(host) && text.trim().toLowerCase() === host;
+  if (!maybeFile && CANONICAL_BANKING_HOST_LABEL_RE.test(host.replace(NOT_MONEY_BANK_RE, ""))) {
+    return true;
+  }
+  // Only the last few labels can be a listed name, however many a hostile host holds.
+  let start = host.length;
+  for (let labels = 0; labels < BANKING_DOMAIN_MAX_LABELS && start > 0; labels += 1) {
+    const dot = host.lastIndexOf(".", start - 2);
+    start = dot + 1;
+    const domain = host.slice(start);
+    if (BANKING_DOMAIN_SET.has(domain)) return !isPublicNonBankingSubdomainOf(host, domain);
+    if (dot < 0) break;
+  }
+  return false;
 }
 
 const HEX_BYTE_STICKY_RE = /%[0-9A-Fa-f]{2}/y;
@@ -547,7 +555,7 @@ export function extractHostnameFromUrlLike(rawUrl: string): string | null {
 
 export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
-  return host !== null && isBankingHostname(host);
+  return host !== null && isBankingHostname(host, rawUrl);
 }
 
 const SENSITIVE_MODAL_TITLE_RE =

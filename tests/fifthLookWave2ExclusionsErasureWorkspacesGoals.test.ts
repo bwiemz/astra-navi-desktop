@@ -316,7 +316,7 @@ describe("Wave 2 hardening: exclusions, erasure hidden notes & busy journal, Hyp
     await learner.dispose();
   });
 
-  it("2.3: ignores off-workspace Hyprland windows and resolves GNOME/unreliable-order clicks without list-order flips", async () => {
+  it("2.3: ignores off-workspace Hyprland windows for masks and clicks and resolves GNOME/unreliable-order clicks without list-order flips", async () => {
     const ws = await makeTempDir("astra-w2-ws-");
 
     // Hyprland: Code on workspace 1 (active), KeePassXC on workspace 2 (hidden/other workspace!).
@@ -360,8 +360,9 @@ describe("Wave 2 hardening: exclusions, erasure hidden notes & busy journal, Hyp
       "0x2001",
     );
 
-    // Off-workspace KeePassXC MUST be ignored completely.
-    expect(hyprLayout.windows.map((w) => w.id)).toEqual(["0x2001"]);
+    // Off-workspace KeePassXC stays in the list as not showing, so it can still be named.
+    expect(hyprLayout.windows.map((w) => w.id)).toEqual(["0x2001", "0x2002"]);
+    expect(hyprLayout.windows[1]).toMatchObject({ minimized: true, otherWorkspace: true });
     expect(hitTestFromLayout(hyprLayout, 500, 400)?.id).toBe("0x2001");
 
     // Screen look on workspace 1 MUST NOT mask KeePassXC from workspace 2!

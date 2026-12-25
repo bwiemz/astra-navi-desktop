@@ -633,7 +633,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
-    controls: async (target, words): Promise<ControlList> => {
+    controls: async (target, words, withinMs): Promise<ControlList> => {
       if (
         this.antiCheatGuard?.isVirtualHidLocked() ||
         findProtectedGameTarget(target.app, target.title)
@@ -672,7 +672,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
           // Native helper unavailable / AT-SPI2 bus unreachable / BARE -> clean fallback to Python AT-SPI2.
         }
       }
-      return this.toScreenSpace(await this.requireHands().controls(target, words), target);
+      return this.toScreenSpace(await this.requireHands().controls(target, words, withinMs), target);
     },
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);

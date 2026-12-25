@@ -40,6 +40,8 @@ export interface FakeWindow {
   frameGeometry?: { x: number; y: number; width: number; height: number };
   /** Where the client area is; real KWin always has it, so a window without it is the odd one. */
   clientGeometry?: { x: number; y: number; width: number; height: number };
+  /** On a virtual desktop that is not showing; otherwise the window is on all of them. */
+  onOtherDesktop?: boolean;
   /** Reading its place throws an error that quotes its title, as a failing script might. */
   broken?: boolean;
 }
@@ -251,10 +253,10 @@ export async function startKwinStandIn(
       dialog: w.dialog ?? false,
       transient: false,
       deleted: false,
-      onAllDesktops: true,
+      onAllDesktops: w.onOtherDesktop !== true,
       keepAbove: w.keepAbove ?? false,
       maximizeMode: w.maximizeMode ?? 0,
-      desktops: [],
+      desktops: w.onOtherDesktop ? [{ id: "desktop-2" }] : [],
       output: { name: w.outputName ?? screens[0]?.name ?? "DP-1" },
       get frameGeometry() {
         return rect;

@@ -78,6 +78,7 @@ export interface PlatformAdapter {
     controls(
       target: { pid: number; title: string; app?: string },
       words?: string,
+      withinMs?: number,
     ): Promise<ControlList>;
     press(
       target: { pid: number; title: string; app?: string },

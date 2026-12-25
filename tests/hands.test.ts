@@ -452,6 +452,14 @@ describe("her hands' helper", () => {
     void hands.abilities().catch(() => undefined);
     await flush();
     expect(current().last()["deadline"]).toBeCloseTo(noon + 8, 3);
+    // A look at many windows waits less for each of them, and says so.
+    void hands.controls(TARGET, "", 2_500).catch(() => undefined);
+    await flush();
+    expect(current().last()).toMatchObject({ op: "controls", name: "" });
+    expect(current().last()["deadline"]).toBeCloseTo(noon + 2.5, 3);
+    void hands.controls(TARGET).catch(() => undefined);
+    await flush();
+    expect(current().last()["deadline"]).toBeGreaterThan(noon + 2.5);
     vi.useRealTimers();
     await hands.dispose();
   });
