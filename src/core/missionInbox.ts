@@ -1443,20 +1443,16 @@ export class MissionInboxStore {
         try {
           const result = await undoFn(snapshotId, cloneItem(item));
           results.push(result);
-          // Undone from another place already: what came before it may still be undone.
-          if (result.stopped === "already") {
+          // One that is not all back keeps its place here, to be tried again. What came before it
+          // is undone all the same: an undo leaves alone what is not as that change left it.
+          if (result.ok || result.finished || result.stopped === "already") {
             undoneIds.push(snapshotId);
-            continue;
+          } else if (!result.unchanged) {
+            failureError ??= result.error ?? `Undo failed for snapshot ${snapshotId}.`;
           }
-          if (!result.ok && !result.unchanged) {
-            failureError = result.error ?? `Undo failed for snapshot ${snapshotId}.`;
-            break;
-          }
-          if (result.ok) undoneIds.push(snapshotId);
         } catch (error) {
-          failureError = error instanceof Error ? error.message : String(error);
+          failureError ??= error instanceof Error ? error.message : String(error);
           results.push({ ok: false, restoredPaths: [], removedPaths: [], skippedPaths: [] });
-          break;
         }
       }
 
@@ -1469,7 +1465,8 @@ export class MissionInboxStore {
       };
 
       const summary = `"${item.title}": ${undoWords(results)}`;
-      if (undoneIds.length === 0) {
+      const changedFiles = undoReport.restoredPaths.length + undoReport.removedPaths.length > 0;
+      if (undoneIds.length === 0 && !changedFiles) {
         return {
           ok: false,
           action: "undo",
@@ -1489,7 +1486,7 @@ export class MissionInboxStore {
       }
       item.updatedAt = now;
       item.nextDecision = null;
-      item.lastUndoSummary = summary;
+      item.lastUndoSummary = cleanText(summary);
       this.lastActionableTaskId = item.taskId;
       this.updatedAt = now;
       this.emit();

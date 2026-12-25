@@ -205,7 +205,17 @@ describe("MissionInboxStore", () => {
     expect(await readFile(join(dir, "c.txt"), "utf8")).toBe("his\n");
     expect(await readFile(join(dir, "d.txt"), "utf8")).toBe("before\n");
 
-    const none = await taskOf("none", ids.slice(0, 1));
+    // With his words taken out again, the rest is undone too, and only then all of it.
+    await writeFile(join(dir, "c.txt"), "after\n");
+    expect(await some.undoActiveTask()).toMatchObject({
+      ok: true,
+      message: '"Tidy": Undone. One file is as before.',
+    });
+    expect(some.snapshot().activeObjective?.status).toBe("undone");
+
+    const his = [await change("f.txt")];
+    await writeFile(join(dir, "f.txt"), "his\n");
+    const none = await taskOf("none", his);
     expect(await none.undoActiveTask()).toMatchObject({
       ok: false,
       message: '"Tidy": Nothing was undone: the files were changed again since then.',
@@ -228,6 +238,84 @@ describe("MissionInboxStore", () => {
     const said = await broken.undoActiveTask();
     expect(said).toMatchObject({ ok: false, undo: { snapshotIds: [last] } });
     expect(said.message).toMatch(/^"Tidy": Only partly undone: 1 put back\./);
+  });
+
+  it("finishes a change that was undone only in part, and what came before it at once", async () => {
+    const dir = await tempDir("astra-mission-inbox-undo-part-");
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const text = (name: string): Promise<string> => readFile(join(dir, name), "utf8");
+    const snapshotIds: string[] = [];
+    for (const names of [["old.txt"], ["one.txt", "two.txt"]]) {
+      const paths = names.map((name) => join(dir, name));
+      for (const path of paths) await writeFile(path, "before\n");
+      const { snapshotId } = await undoMgr.capturePreChange({
+        tool: "run_command",
+        paths,
+        reason: "test",
+        workspace: dir,
+      });
+      for (const path of paths) await writeFile(path, "after\n");
+      await undoMgr.recordPostChange(snapshotId);
+      snapshotIds.push(snapshotId);
+    }
+    await writeFile(join(dir, "two.txt"), "his\n");
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json"), snapshotUndo: undoMgr });
+    await inbox.upsertTask({ taskId: "t", title: "Tidy", summary: "", status: "completed", snapshotIds });
+
+    expect(await inbox.undoActiveTask()).toMatchObject({
+      ok: false,
+      message:
+        '"Tidy": Only partly undone: 2 put back. Not as before: "two.txt" (changed again since then).',
+    });
+    expect([await text("old.txt"), await text("one.txt")]).toEqual(["before\n", "before\n"]);
+    expect(inbox.snapshot().activeObjective?.status).toBe("completed");
+    expect(await inbox.undoActiveTask()).toMatchObject({ ok: false });
+    expect(inbox.snapshot().activeObjective?.status).toBe("completed");
+
+    await writeFile(join(dir, "two.txt"), "after\n");
+    expect(await inbox.undoActiveTask()).toMatchObject({ ok: true });
+    expect(await text("two.txt")).toBe("before\n");
+    expect(inbox.snapshot().activeObjective?.status).toBe("undone");
+  });
+
+  it("can still be opened after an undo that had much to say", async () => {
+    const dir = await tempDir("astra-mission-inbox-undo-long-");
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const paths = Array.from({ length: 5 }, (_, at) => join(dir, `${at} ${"long name ".repeat(9)}.txt`));
+    for (const path of paths) await writeFile(path, "before\n");
+    const { snapshotId } = await undoMgr.capturePreChange({
+      tool: "run_command",
+      paths,
+      reason: "test",
+      workspace: dir,
+    });
+    for (const path of paths) await writeFile(path, "after\n");
+    await undoMgr.recordPostChange(snapshotId);
+    for (const path of paths.slice(1)) await writeFile(path, "his\n");
+
+    const file = join(dir, "inbox.json");
+    const inbox = new MissionInboxStore({ file, snapshotUndo: undoMgr });
+    await inbox.upsertTask({ taskId: "other", title: "Another task", summary: "", status: "completed" });
+    await inbox.upsertTask({
+      taskId: "t",
+      title: "Sort the bank statements ".repeat(5),
+      summary: "",
+      status: "completed",
+      snapshotIds: [snapshotId],
+    });
+    const said = await inbox.undoActiveTask({ taskId: "t" });
+    expect(said.message.length).toBeGreaterThan(400);
+    expect(said.message).toMatch(/and 1 more\.$/);
+
+    const reloaded = new MissionInboxStore({ file });
+    await reloaded.load();
+    expect(reloaded.snapshot().items.map((item) => item.taskId).sort()).toEqual(["other", "t"]);
   });
 
   it("resolves approval decisions and forwards to ApprovalDesk callback", async () => {
