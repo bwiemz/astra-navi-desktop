@@ -25,6 +25,12 @@ import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { ftsQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 
+/** The time a page of past exchanges is to end before; anything else asks for the newest ones. */
+export function historyBefore(raw: unknown): string | undefined {
+  const at = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
+  return Number.isNaN(at) ? undefined : new Date(at).toISOString();
+}
+
 /** One exchange as it is kept: what the user said and what she answered. */
 export interface ArchivedTurn {
   at: string;
@@ -700,23 +706,40 @@ export class ConversationArchive {
     await this.writeChain;
   }
 
-  /** The most recent exchanges, oldest first, as they were said: for showing, not for searching. */
-  latest(count: number): ArchivedTurn[] {
-    if (count <= 0) return [];
-    if (this.store) {
-      if (!this.store.isOpen) return [];
-      const rows = this.store.all<Omit<TurnRow, "vector">>(
-        "SELECT id, said, reply, meta FROM turns ORDER BY id DESC LIMIT ?",
-        Math.floor(count),
-      );
-      const shown: ArchivedTurn[] = [];
-      for (const row of rows.reverse()) {
-        const opened = this.openTurnRow(row);
-        if (opened) shown.push({ ...this.turnMeta(row), ...opened });
-      }
-      return shown;
+  /**
+   * The most recent exchanges, oldest first, as they were said: for showing, not for searching.
+   * With `before` (an ISO time) the most recent of those said earlier than that.
+   */
+  latest(count: number, before?: string): ArchivedTurn[] {
+    const wanted = Math.floor(count);
+    if (!(wanted > 0)) return [];
+    if (!this.store) {
+      const said =
+        before === undefined ? this.turns : this.turns.filter((turn) => turn.at < before);
+      return said.slice(-wanted).map(archivedTurn);
     }
-    return this.turns.slice(-Math.floor(count)).map(archivedTurn);
+    if (!this.store.isOpen) return [];
+    const shown: ArchivedTurn[] = [];
+    // The time may be sealed in each row, so the rows are gone through from the newest.
+    for (let below = Number.MAX_SAFE_INTEGER; shown.length < wanted; ) {
+      const rows = this.store.all<Omit<TurnRow, "vector">>(
+        "SELECT id, said, reply, meta FROM turns WHERE id < ? ORDER BY id DESC LIMIT ?",
+        below,
+        wanted,
+      );
+      for (const row of rows) {
+        // The words first: a row this store did not write is passed over, not looked into.
+        const opened = this.openTurnRow(row);
+        if (!opened || shown.length >= wanted) continue;
+        const meta = this.turnMeta(row);
+        if (before === undefined || meta.at < before) shown.push({ ...meta, ...opened });
+      }
+      const last = rows.at(-1);
+      // Without `before` this is one look, as many rows as were asked for.
+      if (before === undefined || last === undefined || rows.length < wanted) break;
+      below = last.id;
+    }
+    return shown.reverse();
   }
 
   /** The past exchanges that best match what is being asked about, best first. */
