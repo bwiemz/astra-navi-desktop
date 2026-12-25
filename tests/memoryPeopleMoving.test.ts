@@ -8,6 +8,7 @@ import type { Embedder } from "../src/core/embedder.ts";
 import { extractImplicitCorrectionTriple } from "../src/core/learner.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
 import { aboutSomeoneElse } from "../src/core/memory/noteParties.ts";
+import { buildMemorySnapshot } from "../src/core/memory/recall.ts";
 import { describeNoteAge, noteSuccession } from "../src/core/memory/noteSuccession.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import {
@@ -122,6 +123,29 @@ describe("a home note and a newer note about a move", () => {
     // The same relative under another word.
     ["Captain's mother lives in Leeds.", "Captain's mum moved to York."],
     ["Captain's parents live in Leeds.", "Captain's mum and dad moved to York."],
+    // Several who share the verb.
+    ["Captain lives in Oslo.", "Captain, Mia and the kids moved to Berlin."],
+    ["Captain lives in Oslo.", "My wife and I have recently moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain and Mia are both now living in Berlin."],
+    // Whatever is told before, the one named right before the verb moved.
+    ["Captain lives in Oslo.", "Captain and Mia are divorced and Captain now lives in Berlin."],
+    ["Mia lives in Oslo.", "Captain and Mia are divorced and Mia now lives in Berlin."],
+    ["Captain lives in Oslo.", "Mia sold the flat and Captain moved to Berlin."],
+    ["Captain lives in Oslo.", "Because of Mia's job, Captain moved to Berlin."],
+    ["Captain lives in Oslo.", "Good news: Captain moved to Berlin!"],
+    ["Captain's sister Anna lives in Paris.", "Captain: my sister Anna moved to Dublin."],
+    ["Captain lives in Oslo.", "Captain, 40 years old, moved to Berlin."],
+    // The app's own notes call him "Owner".
+    ["Owner lives in Oslo.", "Owner moved to Berlin."],
+    ["Captain lives in Oslo.", "Owner moved to Berlin."],
+    ["The owner lives in Oslo.", "The owner moved to Berlin."],
+    // What is told with "now" and leaves it as it is.
+    ["Captain lives in Oslo.", "Captain now lives in Berlin near the river."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin after his divorce."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin and works at Siemens."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin, which he loves."],
+    ["Captain lives in Oslo.", "Captain was a student in Leeds and now lives in Berlin."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin for work."],
   ])("hides the old home when the same person moved: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("hidden");
   });
@@ -153,6 +177,10 @@ describe("a home note and a newer note about a move", () => {
     ["Captain's son lives in Leeds.", "Captain's daughter moved to York."],
     ["Captain lives in Oslo.", "Captain's 60th birthday moved to Berlin."],
     ["Captain lives in Oslo.", "Captain's Friday moved to Berlin."],
+    ["Captain lives in Oslo.", "User: my brother moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain: my sister Anna moved to Berlin."],
+    ["Captain lives in Oslo.", "The owner of the flat moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain and his brother fell out and his brother moved to Berlin."],
   ])("leaves the note alone when someone or something else moved: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("left alone");
   });
@@ -216,6 +244,46 @@ describe("a home note and a newer note about a move", () => {
     ["Captain's kid lives in Leeds.", "Captain's son moved to York."],
     ["Captain's parents live in Leeds.", "Captain's mum moved to York."],
     ["Captain's wife lives in Paris.", "Mia moved to Dublin."],
+    ["Captain's cousin lives in Leeds.", "Captain's cousin moved to York."],
+    ["Captain's girlfriend lives in Leeds.", "Captain's new girlfriend moved to York."],
+    // He is named first, and then someone else moved.
+    ["Captain lives in Oslo.", "Captain and Mia have a daughter, Lena, who now lives in Berlin."],
+    ["Captain lives in Oslo.", "Captain and Mia have a son who moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain and Mia are divorced and she now lives in Berlin."],
+    ["Captain lives in Oslo.", "Captain and Mia broke up and she moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain and Jo are best friends, Jo now lives in Berlin."],
+    ["Captain lives in Oslo.", "Captain and Tom are brothers, and Tom now lives in Berlin."],
+    ["Captain lives in Oslo.", "Captain and Tom sold the company and Tom moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin, Mia stayed and now lives in Paris."],
+    ["Captain lives in Oslo.", "Captain, my brother moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain (his brother moved to Berlin)."],
+    ["Captain and Mia live in Oslo.", "Captain and Mia broke up and she moved to Berlin."],
+    [
+      "Captain's sister Anna lives in Paris.",
+      "Captain's sister Anna and Tom broke up and he moved to Berlin.",
+    ],
+    ["Captain's sister Anna lives in Paris.", "Captain's sister Anna, her husband moved to York."],
+    // True in one setting only.
+    ["Captain lives in Oslo.", "In the game, Captain now lives in Berlin."],
+    ["Captain lives in Oslo.", "On paper, Captain moved to Berlin."],
+    // The owner of a flat is not plainly him.
+    ["Captain lives in Oslo.", "The owner moved to Berlin and rents the flat to Captain."],
+    ["Captain lives in Oslo.", "The new owner moved to Berlin."],
+    ["Captain lives in Oslo.", "The old owner moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain's landlord, the owner, moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain's landlord sold the flat. The new owner lives in Berlin."],
+    ["The owner lives in Oslo.", "The new owner moved to Berlin."],
+    // A stay for a time, with his home perhaps elsewhere.
+    ["Captain lives in Oslo.", "Captain is currently based in Berlin for work."],
+    ["Captain lives in Oslo.", "Captain is currently living in Berlin as an exchange student."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin while his flat is being renovated."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin where he is doing a semester."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin because his flat is being renovated."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin and studies at the TU."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin with a sublet."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin and Paris."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin to work on a short project."],
+    ["Captain lives in Oslo.", "Captain had moved to Berlin."],
   ])("shows both with their dates when it is not certain: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("both dated");
   });
@@ -320,6 +388,8 @@ describe("a newer note that something changed from one thing to another", () => 
     ["Captain's friend Jo uses VS Code.", "Captain switched from VS Code to Zed."],
     ["Captain's wife's bank is Chase.", "Captain switched banks from Chase to Ally."],
     ["Captain has choir on Monday.", "Captain changed classes from Monday to Friday."],
+    ["Captain uses VS Code.", "Captain: my brother switched from VS Code to Zed."],
+    ["Captain uses VS Code.", "Captain and Mia split up and Mia switched from VS Code to Zed."],
   ])("leaves alone what belongs to someone or something else: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("left alone");
   });
@@ -332,6 +402,7 @@ describe("a newer note that something changed from one thing to another", () => 
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed on his laptop."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed in 2019."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed, then back."],
+    ["Captain uses VS Code.", "The owner switched from VS Code to Zed."],
     ["Captain works at Acme in the finance team.", "Captain changed jobs from Acme to Globex."],
   ])("shows both with their dates when only a part may have changed: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("both dated");
@@ -394,6 +465,36 @@ describe("what she is shown", () => {
     ]);
     expect(store.snapshot(4000)).not.toContain("Oslo");
     expect(store.snapshot(4000)).toContain("Berlin");
+  });
+
+  it("knows that he moved when that note is not among the recent ones", async () => {
+    const moved = "Captain moved to Berlin.";
+    for (const old of [
+      { kind: "profile" as const },
+      { kind: "fact" as const, hits: 40 },
+      { kind: "fact" as const, pinned: true },
+    ]) {
+      const notes = [
+        note("old", "Captain lives in Oslo.", OLD_DAY, old),
+        note("moved", moved, NEW_DAY),
+        ...Array.from({ length: 14 }, (_, index) =>
+          note(`later-${index}`, `Captain read book number ${index}.`, "2026-04-01"),
+        ),
+      ];
+      const nowMs = Date.parse("2026-04-02T00:00:00.000Z");
+      const shown = buildMemorySnapshot(notes, "", null, 6000, undefined, "Captain", { nowMs });
+      if (old.kind === "fact" && old.pinned) {
+        expect(shown).toContain("Oslo. (saved 2025-11-01, the home in it has changed since)");
+      } else {
+        expect(shown).not.toContain("Oslo");
+        expect(shown).toContain(moved);
+      }
+      // Without that note there is nothing to mark.
+      const before = notes.filter(({ id }) => id !== "moved");
+      expect(
+        buildMemorySnapshot(before, "", null, 6000, undefined, "Captain", { nowMs }),
+      ).toContain("Captain lives in Oslo. [");
+    }
   });
 
   it("keeps the newer note when there is only room for one", async () => {
@@ -493,11 +594,16 @@ describe("what she is shown", () => {
       ["fact", "Captain switched his editor from VS Code to Zed.", NEW_DAY],
       ["fact", "Captain's sister Anna lives in Paris.", OLD_DAY],
       ["fact", "Captain's sister Anna moved to Dublin.", NEW_DAY],
+      // Three who moved after he did, so the latest moves are none of his.
+      ["fact", "Captain's friend Jo lives in Lisbon.", OLD_DAY],
+      ["fact", "Captain's friend Jo moved to Madrid.", "2026-03-06"],
+      ["fact", "Captain's parents live in Leeds.", OLD_DAY],
+      ["fact", "Captain's parents moved to York.", "2026-03-07"],
     ];
     async function notesFor(
       text: string,
       options: { tainted?: boolean; leavesMachine?: boolean } = {},
-      extra: { given?: readonly string[]; excluded?: string } = {},
+      extra: { given?: readonly string[]; excluded?: string; saidBefore?: string } = {},
     ): Promise<string> {
       const store = await storeWith(NOTES);
       const all = store.all();
@@ -512,7 +618,7 @@ describe("what she is shown", () => {
           engine: {},
         },
         exclusionPolicy: { isMemoryExcluded: ({ text: note }: Memory) => note === extra.excluded },
-        saidBefore: undefined,
+        saidBefore: extra.saidBefore,
         notesGiven: new Set(given),
         text,
         options,
@@ -543,6 +649,49 @@ describe("what she is shown", () => {
       const notes = await notesFor("Where did Anna live before Dublin?");
       expect(notes).toContain("Captain's sister Anna lives in Paris.");
       expect(notes.indexOf("Paris")).toBeLessThan(`${notes}Oslo`.indexOf("Oslo"));
+    });
+
+    it("gives the past of the one he asks about", async () => {
+      for (const [request, wanted] of [
+        ["What was my old address?", "Oslo"],
+        ["Where did I live before?", "Oslo"],
+        ["I need the address I had before moving", "Oslo"],
+        ["Where did my parents live before?", "Leeds"],
+        ["Where did Jo use to live?", "Lisbon"],
+        ["Where did my sister live before?", "Paris"],
+      ] as const) {
+        const notes = await notesFor(request);
+        const old = [...notes.matchAll(/Oslo|Leeds|Lisbon|Paris/g)].map(([place]) => place);
+        expect(old[0], request).toBe(wanted);
+        // At most his own beside it, and none of the others.
+        expect(old.filter((place) => place !== wanted && place !== "Oslo")).toEqual([]);
+        expect(notes, request).not.toContain("VS Code");
+      }
+    });
+
+    it("reads a question that asks on together with the one before it", async () => {
+      const home = "Where do I live?";
+      for (const request of [
+        "And before that?",
+        "And before Berlin?",
+        "What about before Berlin?",
+      ]) {
+        expect(await notesFor(request, {}, { saidBefore: home }), request).toContain("in Oslo.");
+      }
+      const ofAnna = await notesFor(
+        "And before that?",
+        {},
+        { saidBefore: "Where is Anna's home?" },
+      );
+      expect(ofAnna).toMatch(/Paris[^]*/);
+      expect(ofAnna).not.toMatch(/Leeds|Lisbon/);
+      const editor = { saidBefore: "Which editor do I use?" };
+      expect(await notesFor("And before that?", {}, editor)).toContain("uses VS Code");
+      expect(await notesFor("And before that?", {}, editor)).not.toContain("Oslo");
+      // What he said before counts only when he asks on about it.
+      for (const request of ["And before lunch?", "What was the score?", "Did we win?"]) {
+        expect(await notesFor(request, {}, { saidBefore: home }), request).not.toContain("Oslo");
+      }
     });
 
     it("gives none for how things are now, or for a past none of them is about", async () => {
@@ -612,6 +761,22 @@ describe("a question about someone's past", () => {
     "where'd I live before?",
     "Where am I originally from?",
     "What OS was on the main workstation before Arch Linux?",
+    "And before that",
+    "And before Berlin?",
+    "and before berlin?",
+    "What about before Berlin?",
+    "Before Berlin, where was home?",
+    "I need the address I had before moving",
+    "What's the address I had in Oslo?",
+    "The visa form asks for my last three addresses",
+    "The form wants all addresses of the last five years",
+    "places I've lived",
+    "My previous employer's name?",
+    "Do you remember where I was living last year?",
+    "Tell me about my time in Oslo",
+    "Was Oslo my home?",
+    "How many times have I moved?",
+    "Did my address change?",
     "以前どこに住んでいた？",
     "引っ越す前にどこに住んでいたか覚えてる？",
     "我之前住在哪里？",
@@ -645,6 +810,16 @@ describe("a question about someone's past", () => {
     "Is the new home page better than the old home page?",
     "Which restaurants are in the old town?",
     "My old laptop is slow, where do I live?",
+    "And before lunch?",
+    "And before Monday?",
+    "And before the meeting?",
+    "And before John arrives?",
+    "Before Friday, what do I have to finish?",
+    "Before lunch, clear my desk",
+    "Send it to the address I gave you",
+    "How many times have I moved this file?",
+    "Is this my home folder?",
+    "How is my time in June planned?",
     "コミットする前にテストを実行して",
     "寝る前に何を食べるべき？",
     "提交之前请运行测试",
@@ -698,6 +873,8 @@ describe("the recall tool, after he moved", () => {
   it.each([
     ["I need my previous address for a tax form", "previous address", true],
     ["Tell the bank my former address", "address bank", true],
+    ["And before that?", "before that", true],
+    ["And before Berlin?", "home before Berlin", true],
     ["Where do I live?", "where Captain lives", false],
     ["Which address is on file?", "address", false],
   ])("for %s (searching %s) finds the old home: %s", async (said, query, found) => {
@@ -713,7 +890,11 @@ describe("the recall tool, after he moved", () => {
         const at = `${day}T00:00:00.000Z`;
         await memory.save({ kind: "fact", text, createdAt: at, updatedAt: at });
       }
-      const recall = createTools(toolHost(memory, db, dir, said))[TOOLS.recall]?.handler as (
+      const host: ToolHost = {
+        ...toolHost(memory, db, dir, said),
+        ownerWords: () => ["Where do I live?", said],
+      };
+      const recall = createTools(host)[TOOLS.recall]?.handler as (
         input: unknown,
       ) => Promise<string>;
       const answer = await recall({ query });
@@ -812,6 +993,37 @@ describe("remember, when it is not told which note is corrected", () => {
       "I don't play tennis on Monday anymore.",
       "Captain does not play tennis on Monday",
     ],
+    [
+      "Captain drives a Volvo to work",
+      "I don't drive a Volvo because it broke down.",
+      "Captain does not drive a Volvo because it broke down",
+    ],
+    [
+      "Captain drives a Volvo to work",
+      "I don't drive a Volvo, I cycle.",
+      "Captain does not drive a Volvo, he cycles",
+    ],
+    [
+      "Captain drinks coffee every morning",
+      "I quit drinking coffee for health reasons.",
+      "Captain quit drinking coffee for health reasons",
+    ],
+    ["Captain loves spicy food", "I don't like spicy food.", "Captain does not like spicy food"],
+    [
+      "Captain studies physics in Leeds",
+      "I don't study physics.",
+      "Captain does not study physics",
+    ],
+    [
+      "Captain's son Leo goes to Oak School",
+      "Leo doesn't go to Oak School anymore.",
+      "Captain's son Leo does not go to Oak School anymore",
+    ],
+    [
+      "The main server runs Debian",
+      "The main server does not run Debian.",
+      "The main server does not run Debian",
+    ],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
@@ -864,6 +1076,34 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain's father is not allergic to cats",
     ],
     ["Captain's boss is Kim", "My sister isn't Kim.", "Captain's sister is not Kim"],
+    // Another one's relative, another machine, another place, another thing of the kind.
+    ["Captain's mother is a nurse", "Kim's mother is not a nurse.", "Kim's mother is not a nurse"],
+    [
+      "The main server runs Debian",
+      "The backup server does not run Debian.",
+      "The backup server does not run Debian",
+    ],
+    [
+      "Captain uses Firefox at home",
+      "I don't use Firefox at work.",
+      "Captain does not use Firefox at work",
+    ],
+    [
+      "Captain uses Firefox at home",
+      "I no longer use Firefox at work.",
+      "Captain no longer uses Firefox at work",
+    ],
+    [
+      "Captain drinks coffee every morning",
+      "I quit drinking tea in the morning.",
+      "Captain quit drinking tea in the morning",
+    ],
+    [
+      "Captain likes metal music",
+      "I don't like metal chairs.",
+      "Captain does not like metal chairs",
+    ],
+    ["Captain does not like metal chairs", "I like metal music.", "Captain likes metal music"],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
     expect(gone).toBe(false);
@@ -924,6 +1164,12 @@ describe("a switch overheard in conversation", () => {
     ["I want a faster editor so I switched to Zed", "editor", "Zed"],
     ["My brother uses vim, I switched to Zed", "editor", "Zed"],
     ["I switched to Zed, what theme do you like?", "editor", "Zed"],
+    ["I've been using VS Code but switched to Zed", "editor", "Zed"],
+    ["Hey Astra, switched to Zed", "editor", "Zed"],
+    ["You should know I switched to Zed", "editor", "Zed"],
+    ["Could I ask you something, I switched to Zed", "editor", "Zed"],
+    ["Me and Jo switched to Zed", "editor", "Zed"],
+    ["Me and my wife just switched to Zed", "editor", "Zed"],
   ])("is his own: %s", (said, field, value) => {
     expect(extractImplicitCorrectionTriple(said)).toMatchObject({ subject: "owner", field, value });
   });
@@ -944,6 +1190,16 @@ describe("a switch overheard in conversation", () => {
     "My laptop switched to sleep",
     "I moved to Python Street",
     "I live with Jo and switched to a bigger room",
+    "I use VS Code but Jo switched to Zed",
+    "I use VS Code and Jo switched to Zed",
+    "They told me and Jo switched to Zed",
+    "Should I have switched to Zed?",
+    "Should Jo and I have switched to Zed?",
+    "If Jo and I switched to Zed",
+    "He asked if me and Jo switched to Zed",
+    "You should have switched to Zed",
+    "Astra switched to Zed",
+    "I got an email: Acme switched to Slack",
   ])("is not his, or no tool: %s", (said) => {
     expect(extractImplicitCorrectionTriple(said)).toBeNull();
   });
