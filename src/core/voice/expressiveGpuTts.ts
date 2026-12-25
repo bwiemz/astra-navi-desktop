@@ -16,6 +16,7 @@ import type { ResourceGovernor } from "../resourceGovernor.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type {
   ProsodyHints,
+  SpeechContext,
   SpokenAudio,
   SpokenAudioStreamChunk,
   VoiceBackend,
@@ -610,8 +611,9 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     sentence: string,
     language: LanguageCode,
     prosody?: ProsodyHints,
+    context?: SpeechContext,
   ): AsyncGenerator<SpokenAudioStreamChunk> {
-    yield* synthesizeExpressiveStreamImpl(this.synthHooks(), sentence, language, prosody);
+    yield* synthesizeExpressiveStreamImpl(this.synthHooks(), sentence, language, prosody, context);
   }
 
   async rest(): Promise<void> {

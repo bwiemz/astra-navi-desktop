@@ -2,7 +2,14 @@ import type { LanguageCode } from "../../core/languages.ts";
 import { CpuSpanVerifier, isPotentialClaimTriggerToken } from "../../core/runtimeTruth.ts";
 import { shouldHoldSentenceForTruthVerification } from "../../core/streamTruthGate.ts";
 import { hasSupplementalAffirmativeCompletionClaim } from "../../core/unifiedActionVerification.ts";
-import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "../../core/voice/backend.ts";
+import {
+  HEARD_WHOLE,
+  type ProsodyHints,
+  type SpeechContext,
+  type SpokenAudio,
+  type SpokenAudioStreamChunk,
+  type VoiceBackend,
+} from "../../core/voice/backend.ts";
 import type { TalkerPcmChunkEvent } from "../../core/voice/speechEndpointClient.ts";
 import type {
   DiscreteAudioIntakeRecord,
@@ -702,6 +709,7 @@ export class DesktopDuplexSpeechChannel {
       const execPromise = coordinator.streamThinkerToTalker({
         turnId: duplexTurnId,
         tokenStream: [sentence],
+        uncut: HEARD_WHOLE,
         language,
         suppressDefaultPlaybackCallback: true,
         onPcmChunk: (chunk) => {
@@ -742,13 +750,14 @@ export class DesktopDuplexSpeechChannel {
       sentence: string,
       language: LanguageCode,
       prosody?: ProsodyHints,
+      context?: SpeechContext,
     ): AsyncIterable<SpokenAudioStreamChunk> => {
       const streamImpl = async function* (
         self: DesktopDuplexSpeechChannel,
       ): AsyncIterable<SpokenAudioStreamChunk> {
         if (!self.shouldRouteThroughDuplex(base)) {
           if (base.synthesizeStream) {
-            yield* base.synthesizeStream(sentence, language, prosody);
+            yield* base.synthesizeStream(sentence, language, prosody, context);
             return;
           }
           const whole = await base.synthesize(sentence, language);
@@ -773,6 +782,7 @@ export class DesktopDuplexSpeechChannel {
           .streamThinkerToTalker({
             turnId: duplexTurnId,
             tokenStream: [sentence],
+            uncut: context ?? {},
             language,
             suppressDefaultPlaybackCallback: true,
             onPcmChunk: (ev) => queue.push(ev),
@@ -796,11 +806,12 @@ export class DesktopDuplexSpeechChannel {
               chunkIndex: chunk.chunkIndex,
               text: sentence,
               partialPcm: true,
+              ...(chunk.cues ? { cues: chunk.cues } : {}),
             };
           }
           const res = await execPromise;
           if (emitted === 0 && !res.aborted && !res.ok && base.synthesizeStream) {
-            yield* base.synthesizeStream(sentence, language, prosody);
+            yield* base.synthesizeStream(sentence, language, prosody, context);
           }
         } finally {
           self.inFlightPromises.delete(execPromise);
@@ -833,8 +844,8 @@ export class DesktopDuplexSpeechChannel {
       ...(base.modelsMissing ? { modelsMissing: () => base.modelsMissing?.() ?? [] } : {}),
       ...(hasBaseStream
         ? {
-            synthesizeStream: (sentence, language, prosody) =>
-              runDuplexStream(sentence, language, prosody),
+            synthesizeStream: (sentence, language, prosody, context) =>
+              runDuplexStream(sentence, language, prosody, context),
           }
         : {}),
     };

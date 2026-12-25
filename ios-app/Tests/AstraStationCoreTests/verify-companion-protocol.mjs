@@ -271,6 +271,9 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.ok(voiceClientSwift.includes("maxFrameBytes = 65_536"), "VoiceStreamClient must enforce 64 KiB frame cap");
     assert.ok(voiceClientSwift.includes("func sendInterrupt()"), "VoiceStreamClient must support barge-in sendInterrupt()");
     assert.ok(voiceClientSwift.includes("supportsOpusWss"), "VoiceStreamClient must support capability negotiation");
+    assert.ok(voiceClientSwift.includes('case audioChunk(Data, VoiceReplyFormat)'), "Reply audio must carry the format the Station named");
+    assert.ok(voiceClientSwift.includes(String.raw`\"replyCodec\":`), "start must ask for the reply's codec");
+    assert.ok(opusEngineSwift.includes("func enqueuePlayback(_ audio: Data, format: VoiceReplyFormat)"), "OpusAudioEngine must play a reply by its format");
     assert.ok(opusEngineSwift.startsWith("#if os(iOS)"), "OpusAudioEngine.swift must start with #if os(iOS)");
     assert.ok(opusEngineSwift.includes("setVoiceProcessingEnabled(true)"), "OpusAudioEngine must enable VoiceProcessingIO AEC");
     assert.ok(opusEngineSwift.includes("kAudioFormatOpus"), "OpusAudioEngine must use kAudioFormatOpus");

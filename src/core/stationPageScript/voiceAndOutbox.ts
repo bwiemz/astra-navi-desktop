@@ -185,7 +185,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
         var pcmView = new DataView(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2);
         var sampleCount = Math.floor(pcmView.byteLength / 2);
         if (sampleCount <= 0) return;
-        var audioBuf = voicePlaybackCtx.createBuffer(1, sampleCount, 16000);
+        var audioBuf = voicePlaybackCtx.createBuffer(1, sampleCount, voiceReplyRate);
         var ch = audioBuf.getChannelData(0);
         for (var i = 0; i < sampleCount; i += 1) {
           ch[i] = pcmView.getInt16(i * 2, true) / 32768;
@@ -250,6 +250,17 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
       interruptVoiceReply();
     });
   }
+  function voiceStartMessage(turnId, sampleRate) {
+    return JSON.stringify({
+      type: "start",
+      turnId: turnId,
+      codec: "pcm16",
+      sampleRate: sampleRate,
+      frameMs: 20,
+      replyCodec: "pcm16",
+      replySampleRate: 24000
+    });
+  }
   function openVoiceStreamSocket(turnId, sampleRate, onFallback) {
     var WsCtor = window.WebSocket;
     if (typeof WsCtor !== "function" || !token || !session) {
@@ -257,13 +268,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
       return;
     }
     if (voiceWs && voiceWsReady && voiceWs.readyState === 1) {
-      sendVoiceWsPayload(JSON.stringify({
-        type: "start",
-        turnId: turnId,
-        codec: "pcm16",
-        sampleRate: sampleRate,
-        frameMs: 20
-      }));
+      sendVoiceWsPayload(voiceStartMessage(turnId, sampleRate));
       return;
     }
     closeVoiceWs();
@@ -305,13 +310,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
           voiceWsConnecting = false;
           voiceWsReady = true;
           try {
-            sock.send(JSON.stringify({
-              type: "start",
-              turnId: turnId,
-              codec: "pcm16",
-              sampleRate: sampleRate,
-              frameMs: 20
-            }));
+            sock.send(voiceStartMessage(turnId, sampleRate));
           } catch (e) { /* ignore */ }
           flushVoiceWsQueue();
         });
@@ -322,7 +321,9 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
             var msg = null;
             try { msg = JSON.parse(data); } catch (e) { return; }
             if (!msg || typeof msg !== "object") return;
-            if (msg.type === "lane" && msg.lane === "cpu_fast") {
+            if (msg.type === "started") {
+              if (msg.replySampleRate > 0) voiceReplyRate = msg.replySampleRate;
+            } else if (msg.type === "lane" && msg.lane === "cpu_fast") {
               setActivity("thinking", "Voice (0-VRAM Game Mode)");
             } else if (msg.type === "interrupted") {
               stopVoicePlayback();

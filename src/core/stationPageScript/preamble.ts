@@ -163,6 +163,7 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var activeVoiceTurnId = "";
   var voiceTurnSeq = 0;
   var voicePlaybackCtx = null;
+  var voiceReplyRate = 16000;
   var voicePlaybackNextAt = 0;
   var voicePlaybackSources = [];
 

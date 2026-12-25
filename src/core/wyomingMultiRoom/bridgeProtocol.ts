@@ -14,6 +14,7 @@ import {
   pcm16LeToMonoFloat32,
   withDeadline,
 } from "./constantsAndHelpers.ts";
+import { SpeechFrames } from "./speechFrames.ts";
 import type {
   BoundSocketEntry,
   WyomingBridgeEventContext,
@@ -846,6 +847,10 @@ export async function processWyomingBridgeEvent(
         });
         return;
       }
+      const frames = new SpeechFrames(
+        writeEventAsync,
+        () => !socket.destroyed && socket.writable,
+      );
       let synth: { audioPcm: Buffer; format: WyomingAudioFormat };
       try {
         synth = deps.onSynthesize
@@ -854,6 +859,7 @@ export async function processWyomingBridgeEvent(
                 voice: typeof voiceData?.name === "string" ? voiceData.name : undefined,
                 language: typeof voiceData?.language === "string" ? voiceData.language : undefined,
                 remoteAddress: remoteIp,
+                onAudio: (part, format) => frames.push(part, format),
               }),
               deps.requestTimeoutMs,
               "Wyoming synthesize request timed out.",
@@ -863,6 +869,7 @@ export async function processWyomingBridgeEvent(
               format: { rate: 24_000, width: 2, channels: 1 },
             };
       } catch (err) {
+        await frames.breakOff();
         const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
         writeEvent({
           type: "error",
@@ -874,6 +881,7 @@ export async function processWyomingBridgeEvent(
         return;
       }
       if (synth.audioPcm.length > deps.maxTtsAudioBytes) {
+        await frames.breakOff();
         writeEvent({
           type: "error",
           data: {
@@ -883,39 +891,8 @@ export async function processWyomingBridgeEvent(
         });
         return;
       }
-      if (
-        !(await writeEventAsync({
-          type: "audio-start",
-          data: {
-            rate: synth.format.rate,
-            width: synth.format.width,
-            channels: synth.format.channels,
-          },
-        }))
-      ) {
-        return;
-      }
-      const chunkSize = 16_384;
-      for (let off = 0; off < synth.audioPcm.length; off += chunkSize) {
-        const slice = synth.audioPcm.subarray(
-          off,
-          Math.min(synth.audioPcm.length, off + chunkSize),
-        );
-        if (
-          !(await writeEventAsync({
-            type: "audio-chunk",
-            data: {
-              rate: synth.format.rate,
-              width: synth.format.width,
-              channels: synth.format.channels,
-            },
-            payload: slice,
-          }))
-        ) {
-          return;
-        }
-      }
-      await writeEventAsync({ type: "audio-stop" });
+      if (!frames.begun) frames.push(synth.audioPcm, synth.format);
+      await frames.end();
       return;
     }
     default:

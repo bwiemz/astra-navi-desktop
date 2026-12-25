@@ -7,6 +7,7 @@ import type { LanguageCode } from "../../languages.ts";
 import { withoutSecrets } from "../../secrets.ts";
 import type {
   ProsodyHints,
+  SpeechContext,
   SpokenAudio,
   SpokenAudioStreamChunk,
   VoiceBackend,
@@ -93,6 +94,7 @@ export async function *streamFromFallbackImpl(
   sentence: string,
   language: LanguageCode,
   prosody?: ProsodyHints,
+  context?: SpeechContext,
 ): AsyncGenerator<SpokenAudioStreamChunk> {
   const fallbackText = stripTags(sentence, "kokoro-82m");
   if (!fallbackText) return;
@@ -104,7 +106,12 @@ export async function *streamFromFallbackImpl(
   }
   if (typeof fallbackBackend.synthesizeStream === "function") {
     let idx = 0;
-    for await (const chunk of fallbackBackend.synthesizeStream(fallbackText, language, prosody)) {
+    for await (const chunk of fallbackBackend.synthesizeStream(
+      fallbackText,
+      language,
+      prosody,
+      context,
+    )) {
       yield {
         chunkIndex: chunk.chunkIndex ?? idx,
         text: chunk.text ?? fallbackText,
@@ -220,6 +227,7 @@ export async function *synthesizeExpressiveStreamImpl(
   sentence: string,
   language: LanguageCode,
   prosody?: ProsodyHints,
+  context?: SpeechContext,
 ): AsyncGenerator<SpokenAudioStreamChunk> {
   const clean = sentence.trim();
   if (!clean) return;
@@ -236,7 +244,7 @@ export async function *synthesizeExpressiveStreamImpl(
     try {
       const cleanLocal = hooks.stripTags(clean, "qwen3-tts-0.6b") || clean;
       if (typeof hooks.localGpuBackend.synthesizeStream === "function") {
-        for await (const chunk of hooks.localGpuBackend.synthesizeStream(cleanLocal, language, prosody)) {
+        for await (const chunk of hooks.localGpuBackend.synthesizeStream(cleanLocal, language, prosody, context)) {
           if (yieldedLocal === 0) {
             hooks.setRuntimeFallback(null);
             hooks.recordStatus({
@@ -289,7 +297,7 @@ export async function *synthesizeExpressiveStreamImpl(
         eligibility,
       });
       if (yieldedLocal === 0 && hooks.fallbackBackend.supports(language)) {
-        yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody);
+        yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody, context);
         return;
       }
       throw new ExpressiveGpuTtsError("offline-or-unreachable", message);
@@ -303,7 +311,7 @@ export async function *synthesizeExpressiveStreamImpl(
       lastLatencyMs: hooks.getLastLatencyMs(),
       eligibility,
     });
-    yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody);
+    yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody, context);
     return;
   }
 
@@ -320,7 +328,7 @@ export async function *synthesizeExpressiveStreamImpl(
       lastLatencyMs: null,
       eligibility,
     });
-    yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody);
+    yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody, context);
     return;
   }
   const synthUrl = pathCheck.url;
@@ -411,7 +419,7 @@ export async function *synthesizeExpressiveStreamImpl(
 
     // If no expressive audio has started playing yet, seamlessly fall back to local Kokoro-82M!
     if (yieldedChunks === 0 && hooks.fallbackBackend.supports(language)) {
-      yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody);
+      yield* streamFromFallbackImpl(hooks.fallbackBackend, hooks.stripTags, clean, language, prosody, context);
       return;
     }
     throw new ExpressiveGpuTtsError(classified.reason, scrubbedMessage);

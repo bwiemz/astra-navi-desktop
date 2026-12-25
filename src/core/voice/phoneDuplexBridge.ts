@@ -81,13 +81,6 @@ class AsyncBufferQueue implements AsyncIterable<Buffer> {
   }
 }
 
-/** Splits a reply into incremental token chunks so the duplex coordinator emits clauses progressively. */
-function* incrementalWordTokens(text: string): Generator<string> {
-  const tokens = text.match(/\S+\s*/g);
-  if (!tokens) return;
-  for (const tok of tokens) yield tok;
-}
-
 export function createPhoneDuplexVoiceSynthesizer(deps: {
   readonly getCoordinator: () => ThinkerTalkerDuplexCoordinator | null;
   readonly getLanguage?: () => LanguageCode;
@@ -114,14 +107,19 @@ export function createPhoneDuplexVoiceSynthesizer(deps: {
     opts.signal.addEventListener("abort", onAbort, { once: true });
 
     let remainder: Buffer = Buffer.alloc(0);
+    let heardUntil = 0;
     const execPromise = coordinator
       .streamThinkerToTalker({
         turnId,
-        tokenStream: incrementalWordTokens(clean),
+        tokenStream: clean.split(/(?<=[.!?。！？])\s+/),
+        uncut: { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) },
         language: deps.getLanguage?.() ?? "en",
         suppressDefaultPlaybackCallback: true,
         onPcmChunk: (chunk) => {
           if (opts.signal.aborted) return;
+          heardUntil =
+            Math.max(performance.now(), heardUntil) +
+            (chunk.samples.length / chunk.sampleRate) * 1000;
           const encoded = resampleAndEncodePcm16(chunk.samples, chunk.sampleRate, targetRate);
           if (encoded.length === 0) return;
           const combined = remainder.length > 0 ? Buffer.concat([remainder, encoded]) : encoded;

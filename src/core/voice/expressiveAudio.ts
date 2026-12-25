@@ -25,19 +25,28 @@ function estimateAutocorrelationF0(frame: Float32Array, sampleRate: number, rms:
   }
   if (zeroLag <= 1e-8) return 0;
 
+  // Every clause goes through this on the thread that also answers the window, so the peak is
+  // first looked for with every other lag and sample, a quarter of the work, and then placed.
   let bestLag = -1;
   let bestCorr = 0;
-  for (let lag = minLag; lag <= maxLag; lag += 1) {
+  const look = (lag: number, step: number): void => {
     let dot = 0;
     const limit = frame.length - lag;
-    for (let i = 0; i < limit; i += 1) {
+    for (let i = 0; i < limit; i += step) {
       dot += (frame[i] ?? 0) * (frame[i + lag] ?? 0);
     }
-    const corr = dot / zeroLag;
+    const corr = (dot * step) / zeroLag;
     if (corr > bestCorr) {
       bestCorr = corr;
       bestLag = lag;
     }
+  };
+  for (let lag = minLag; lag <= maxLag; lag += 2) look(lag, 2);
+  if (bestLag <= 0) return 0;
+  const near = bestLag;
+  bestCorr = 0;
+  for (let lag = Math.max(minLag, near - 1); lag <= Math.min(maxLag, near + 1); lag += 1) {
+    look(lag, 1);
   }
   if (bestLag <= 0 || bestCorr < 0.35) return 0;
   return sampleRate / bestLag;

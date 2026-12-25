@@ -486,15 +486,31 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: request.voice ?? deps.config.value.voice.name,
         };
       }
-      const spoken = await built.speak({ ...request, text: decision.text });
-      if (!voiceMuteState.voice && hasAudiblePcmSamples(spoken.samples)) {
+      let heard = false;
+      const noteFirstAudio = (samples: Float32Array, sampleRate: number): void => {
+        if (heard || voiceMuteState.voice || !hasAudiblePcmSamples(samples)) return;
+        heard = true;
         bus.recordFirstAudioOut(turnId, performance.now(), {
-          sampleRate: spoken.sampleRate,
-          sampleCount: spoken.samples.length,
+          sampleRate,
+          sampleCount: samples.length,
           hasAudibleAudio: true,
           source: "pcm_synthesized",
         });
-      }
+      };
+      const { onPart } = request;
+      const spoken = await built.speak({
+        ...request,
+        text: decision.text,
+        ...(onPart
+          ? {
+              onPart: (samples: Float32Array, sampleRate: number) => {
+                noteFirstAudio(samples, sampleRate);
+                onPart(samples, sampleRate);
+              },
+            }
+          : {}),
+      });
+      noteFirstAudio(spoken.samples, spoken.sampleRate);
       noteVoiceOk(built);
       return spoken;
     } catch (error) {
@@ -883,18 +899,20 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: voiceName,
           language,
           maxAudioBytes: VOICE_SAY_MAX_AUDIO_BYTES,
+          onPart: (samples) => {
+            const pcm = floatToPcm16le(samples);
+            for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
+              ctx.emitEvent("voice.audio", {
+                pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
+              });
+            }
+          },
         });
-        const pcm = floatToPcm16le(spoken.samples);
-        for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
-          ctx.emitEvent("voice.audio", {
-            pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
-          });
-        }
         return {
           sampleRate: spoken.sampleRate,
           channels: 1,
           width: 2,
-          bytes: pcm.length,
+          bytes: spoken.samples.length * 2,
           durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
           voice: spoken.voice,
         };

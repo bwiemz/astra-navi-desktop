@@ -61,6 +61,47 @@ export type VoiceStreamCodec = "opus" | "pcm16";
 export type VoiceStreamSampleRate = 48_000 | 16_000;
 export type VoiceStreamLane = "default" | "cpu_fast";
 
+/** What her spoken reply is sent as. The PC has no Opus encoder, so it is always PCM16, mono. */
+export interface VoiceReplyFormat {
+  readonly codec: "pcm16";
+  readonly sampleRate: 48_000 | 24_000 | 16_000;
+}
+
+/** Her voice is made at this rate, so nothing is lost or invented on the way. */
+const DEFAULT_REPLY_SAMPLE_RATE = 24_000;
+/**
+ * How much of a reply is sent before its time to be heard. Enough for a stumble of the network;
+ * a phone that is told to be quiet has no more than this on its way.
+ */
+export const VOICE_REPLY_AHEAD_MS = 2_000;
+/** A reply waits while this much is still to leave for the phone, well under the hard limit. */
+const REPLY_OUTBOUND_BYTES = 64 * 1024;
+/** A phone that takes nothing for this long is not coming back for the rest. */
+const REPLY_STALLED_MS = 10_000;
+
+/**
+ * The format of a reply to the turn a `start` message opens, or null when no sound may be sent.
+ * A client that names `replyCodec` is told the format in `started`. An app from before that field
+ * decodes sound as what it sends itself: PCM16 at its own rate is right for one that sends PCM16,
+ * and a framed client reads the codec on each frame. Raw Opus clients would put PCM16 through
+ * their Opus decoder, which is noise at best, so they get the reply's words only.
+ */
+function replyFormatFor(
+  start: Record<string, unknown>,
+  turn: { codec: VoiceStreamCodec; sampleRate: VoiceStreamSampleRate; rawMode: boolean },
+): VoiceReplyFormat | null {
+  if (start["replyCodec"] === "pcm16") {
+    const asked = start["replySampleRate"];
+    const sampleRate =
+      asked === 16_000 || asked === 24_000 || asked === 48_000 ? asked : DEFAULT_REPLY_SAMPLE_RATE;
+    return { codec: "pcm16", sampleRate };
+  }
+  if (turn.codec === "pcm16" || !turn.rawMode) {
+    return { codec: "pcm16", sampleRate: turn.sampleRate };
+  }
+  return null;
+}
+
 export interface RemoteVoiceTurnAuthContext {
   readonly authSource: "remote_voice";
   readonly voiceDerivedProfile: true;
@@ -117,6 +158,8 @@ export interface VoiceStreamTurnContext {
   readonly signal: AbortSignal;
   readonly lane: VoiceStreamLane;
   readonly preferZeroVramTts: boolean;
+  /** What a spoken reply must be made as; null when this client could only play it wrong. */
+  readonly replyFormat: VoiceReplyFormat | null;
   readonly auth: RemoteVoiceTurnAuthContext;
   /** Sends a binary audio chunk back over the stream. Returns false if aborted or closed. */
   sendAudioChunk(
@@ -130,6 +173,7 @@ export interface VoiceStreamTurnContext {
 export interface VoiceStreamTurnResult {
   readonly transcript?: string;
   readonly reply?: string;
+  /** What `audioChunks` hold; with PCM16 they are at the turn's `replyFormat` rate. */
   readonly codec?: VoiceStreamCodec;
   readonly audioChunks?:
     | AsyncIterable<Buffer | Uint8Array>
@@ -522,6 +566,20 @@ function writeHttpRejection(
   killTimer.unref();
 }
 
+/** Resolves after `ms`, or at once when `signal` aborts. */
+function waitOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 interface ActiveVoiceConnection {
   readonly id: string;
   readonly device: PairedDevice;
@@ -539,6 +597,7 @@ interface ActiveVoiceConnection {
   frameMs: number;
   readonly defaultRawMode: boolean;
   rawMode: boolean;
+  replyFormat: VoiceReplyFormat | null;
   frames: VoiceStreamAudioFrame[];
   turnBytes: number;
   nextSeq: number;
@@ -690,6 +749,11 @@ export class StationVoiceStreamServer {
       frameMs: 20,
       defaultRawMode,
       rawMode: defaultRawMode,
+      replyFormat: replyFormatFor({}, {
+        codec: "opus",
+        sampleRate: 48_000,
+        rawMode: defaultRawMode,
+      }),
       frames: [],
       turnBytes: 0,
       nextSeq: 0,
@@ -944,6 +1008,7 @@ export class StationVoiceStreamServer {
       } else {
         conn.rawMode = conn.defaultRawMode;
       }
+      conn.replyFormat = replyFormatFor(msg, conn);
       conn.frames = [];
       conn.turnBytes = 0;
       conn.nextSeq = 0;
@@ -967,6 +1032,12 @@ export class StationVoiceStreamServer {
         frameMs: conn.frameMs,
         raw: conn.rawMode,
         framing: conn.rawMode ? "raw" : "framed",
+        ...(conn.replyFormat
+          ? {
+              replyCodec: conn.replyFormat.codec,
+              replySampleRate: conn.replyFormat.sampleRate,
+            }
+          : {}),
         lane,
       });
       return;
@@ -995,6 +1066,7 @@ export class StationVoiceStreamServer {
       const sampleRate = conn.sampleRate;
       const frameMs = conn.frameMs;
       const rawMode = conn.rawMode;
+      const replyFormat = conn.replyFormat;
       conn.frames = [];
       conn.turnBytes = 0;
       conn.turnId = randomUUID();
@@ -1030,6 +1102,7 @@ export class StationVoiceStreamServer {
         signal: controller.signal,
         lane,
         preferZeroVramTts: gameActive,
+        replyFormat,
         auth,
         sendAudioChunk: (chunk, chunkOpts) => {
           if (conn.closed || controller.signal.aborted) return false;
@@ -1074,11 +1147,20 @@ export class StationVoiceStreamServer {
           transcript: result.transcript,
         });
       }
-      if (result?.audioChunks) {
-        const replyCodec = result.codec ?? ctx.codec;
+      const replyCodec = result?.codec ?? ctx.codec;
+      // A framed client reads the codec on each frame. A raw one decodes everything as what
+      // `started` named, or as Opus when it was named nothing.
+      const understood = !ctx.rawMode || replyCodec === (ctx.replyFormat?.codec ?? "opus");
+      if (result?.audioChunks && understood) {
+        const bytesPerMs = ((ctx.replyFormat?.sampleRate ?? ctx.sampleRate) * 2) / 1000;
+        let heardUntil = 0;
         for await (const chunk of result.audioChunks) {
           if (conn.closed || controller.signal.aborted) return;
+          const earlyMs = heardUntil - performance.now() - VOICE_REPLY_AHEAD_MS;
+          await this.roomFor(conn, earlyMs, controller.signal);
           if (!ctx.sendAudioChunk(chunk, { codec: replyCodec })) return;
+          const lengthMs = replyCodec === "pcm16" ? chunk.byteLength / bytesPerMs : ctx.frameMs;
+          heardUntil = Math.max(performance.now(), heardUntil) + lengthMs;
         }
       }
       if (conn.closed || controller.signal.aborted) return;
@@ -1107,6 +1189,27 @@ export class StationVoiceStreamServer {
         conn.activeTurnAbort = null;
         conn.activeTurnId = null;
       }
+    }
+  }
+
+  /**
+   * Waits `earlyMs`, and until the phone took most of what was sent before. A reply can be made
+   * far faster than it is heard, and a slow connection is no reason to end the call.
+   */
+  private async roomFor(
+    conn: ActiveVoiceConnection,
+    earlyMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (earlyMs > 0) await waitOrAbort(earlyMs, signal);
+    const waiting = (): boolean =>
+      !conn.closed && !signal.aborted && conn.socket.writableLength > REPLY_OUTBOUND_BYTES;
+    for (let waited = 0; waiting(); waited += 20) {
+      if (waited >= REPLY_STALLED_MS) {
+        this.closeConnection(conn, VOICE_WS_CLOSE_BACKPRESSURE, "backpressure", true);
+        return;
+      }
+      await waitOrAbort(20, signal);
     }
   }
 

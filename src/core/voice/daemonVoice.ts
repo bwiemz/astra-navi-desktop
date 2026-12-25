@@ -11,12 +11,11 @@ import {
 } from "../fastVoiceCommands.ts";
 import { LANGUAGE_CODES, LANGUAGES, type LanguageCode } from "../languages.ts";
 import { GIB, type ResourceGovernor } from "../resourceGovernor.ts";
-import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type {
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
 } from "../../shared/nativeVoiceIpc.ts";
-import type { VoiceBackend } from "./backend.ts";
+import { HEARD_WHOLE, type SpeechContext, type VoiceBackend } from "./backend.ts";
 import {
   ExpressiveGpuTtsBackend,
   selectStreamingTtsTier,
@@ -24,7 +23,9 @@ import {
   type StreamingTtsProfileId,
   type StreamingTtsTierSelectionResult,
 } from "./expressiveGpuTts.ts";
-import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoice.ts";
+import { disposeKokoro, kokoroFiles, KOKORO_REPO, type KokoroLikeEngine } from "./kokoroModel.ts";
+import { loadKokoro } from "./kokoroProcess.ts";
+import { ONNX_VOICE_PRESETS, OnnxVoice } from "./onnxVoice.ts";
 
 /**
  * Her voice in the headless daemon: the small Kokoro model (`OnnxVoice`), for whoever asks the
@@ -36,14 +37,6 @@ import { ONNX_VOICE_PRESETS, OnnxVoice, type KokoroLikeEngine } from "./onnxVoic
  * built-in voices. No request can hand it a recording to imitate.
  */
 
-const MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
-/** The files the q8 model is loaded from (each pinned in hubModelPins.ts). */
-const MODEL_FILES = [
-  "config.json",
-  "tokenizer.json",
-  "tokenizer_config.json",
-  "onnx/model_quantized.onnx",
-] as const;
 export const VOICE_MODEL_NAME = "Kokoro-82M";
 export const VOICE_MODEL_SIZE_MB = 92;
 
@@ -132,6 +125,17 @@ export interface SpeechRequest {
   /** Enforce receipt verification for autonomous/model-generated completion claims (default false for direct caller-supplied TTS). */
   enforceToolReceipts?: boolean;
   signal?: AbortSignal;
+  /**
+   * Given every clause as soon as it is made, in order; the whole is returned all the same. It
+   * must only take the sound: the next request waits for this one. A request that fails after some
+   * parts were given is still refused, so what was given is then not all of it.
+   */
+  onPart?: (samples: Float32Array, sampleRate: number) => void;
+  /**
+   * The parts are played as they come. The start of a long first clause may then be cut off to be
+   * heard sooner, which costs a little of its flow.
+   */
+  heardAsMade?: boolean;
 }
 
 export interface Speech {
@@ -237,7 +241,9 @@ export class DaemonVoice {
 
   /** Whether every file the model needs is already in the cache folder on this computer. */
   isOnDisk(): boolean {
-    return MODEL_FILES.every((file) => existsSync(join(this.options.cacheDir, MODEL, file)));
+    return kokoroFiles("q8").every((file) =>
+      existsSync(join(this.options.cacheDir, KOKORO_REPO, file)),
+    );
   }
 
   status(): DaemonVoiceStatus {
@@ -550,16 +556,20 @@ export class DaemonVoice {
     const parts: Float32Array[] = [];
     let total = 0;
     let sampleRate = 24_000;
+    let heardUntil = 0;
+    const context: SpeechContext = request.heardAsMade
+      ? { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) }
+      : HEARD_WHOLE;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
       const stream =
         typeof plan.backend.synthesizeStream === "function"
-          ? plan.backend.synthesizeStream(plan.text, plan.language)
+          ? plan.backend.synthesizeStream(plan.text, plan.language, undefined, context)
           : (async function* () {
               const spoken = await plan.backend.synthesize(plan.text, plan.language);
               yield { chunkIndex: 0, text: plan.text, ...spoken };
             })();
-      for await (const chunk of stream) {
+      const goOn = (): void => {
         if (this.disposed) {
           throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
         }
@@ -570,6 +580,9 @@ export class DaemonVoice {
         ) {
           throw cancelled();
         }
+      };
+      for await (const chunk of stream) {
+        goOn();
         if (parts.length === 0) sampleRate = chunk.sampleRate;
         total += chunk.samples.length;
         if (total > maxSamples) {
@@ -579,6 +592,11 @@ export class DaemonVoice {
           );
         }
         parts.push(chunk.samples);
+        heardUntil =
+          Math.max(performance.now(), heardUntil) + (chunk.samples.length / chunk.sampleRate) * 1000;
+        if (chunk.samples.length > 0) request.onPart?.(chunk.samples, chunk.sampleRate);
+        // Whoever takes the parts may have ended the request: the next clause is then not made.
+        goOn();
       }
       if (total === 0) {
         // Said as a failure: an empty sound handed back would look like speech that worked.
@@ -624,20 +642,10 @@ export class DaemonVoice {
     if (!mayDownload && !this.isOnDisk()) {
       throw new DaemonVoiceError("model_not_downloaded", notDownloadedMessage());
     }
-    // Only the pinned files of the model, each checked against its digest (verifiedHub.ts).
     // Files already here are read and checked without asking anyone; one that is missing or
-    // does not match its pin is fetched only once the user has allowed it. The voices ship
-    // inside the kokoro-js package and are read from disk.
-    const [{ env }, { KokoroTTS }] = await Promise.all([
-      import("@huggingface/transformers"),
-      import("kokoro-js"),
-    ]);
-    const tts = await loadFromVerifiedHub(
-      env,
-      { repos: [MODEL], cacheDir: this.options.cacheDir, mayDownload },
-      () => KokoroTTS.from_pretrained(MODEL, { dtype: "q8", device: "cpu" }),
-    );
-    return tts as unknown as KokoroLikeEngine;
+    // does not match its pin is fetched only once the user has allowed it. The model runs in a
+    // process of its own, so the daemon answers its other clients while she speaks.
+    return loadKokoro({ cacheDir: this.options.cacheDir, quantization: "q8", mayDownload });
   }
 
   /**
@@ -651,9 +659,7 @@ export class DaemonVoice {
     if (loaded) {
       this.freeing = this.freeing.then(async () => {
         try {
-          const engine = await loaded;
-          await engine.dispose?.();
-          await engine.model?.dispose?.();
+          await disposeKokoro(await loaded);
         } catch {
           // A load that failed left nothing to free.
         }

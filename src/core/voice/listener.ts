@@ -1060,6 +1060,8 @@ const MIN_SPEECH_MS = 250;
 const MAX_UTTERANCE_MS = 30_000;
 /** About ten seconds of microphone audio waiting to be looked at. */
 const MAX_QUEUED_BLOCKS = 80;
+/** No audio for this long means that the microphone is off. While it is on, audio comes every 32 ms. */
+const MICROPHONE_OFF_AFTER_MS = 2_000;
 
 export type ListenState = "listening" | "hearing" | "transcribing";
 
@@ -1212,6 +1214,8 @@ export class Listener {
   private epoch = 0;
   /** Clips being turned into words now; one dropped by a reset still holds the model until done. */
   private transcribing = 0;
+  /** Epoch ms of the last microphone audio; 0 once the microphone was switched off. */
+  private lastFedAt = 0;
   /** Rolling ambient room noise floor RMS tracked on unvoiced frames for wake-room SNR gating. */
   private noiseFloorRms = 0.006;
 
@@ -1260,6 +1264,15 @@ export class Listener {
   /** True while speech is being captured or turned into words: a rebuild now would cut it off. */
   busy(): boolean {
     return this.recording || this.transcribing > 0;
+  }
+
+  /**
+   * True while the models must stay in memory. The microphone's audio needs both of them: they
+   * go together, and one let go between two sentences would be loaded again by the next frame,
+   * with what is being said meanwhile waiting for it.
+   */
+  private inUse(): boolean {
+    return this.busy() || Date.now() - this.lastFedAt < MICROPHONE_OFF_AFTER_MS;
   }
 
   /**
@@ -1343,6 +1356,7 @@ export class Listener {
     // If recognition falls behind the microphone, drop audio rather than queue it without end.
     if (this.queued >= MAX_QUEUED_BLOCKS) return;
     this.queued += 1;
+    this.lastFedAt = Date.now();
     const epoch = this.epoch;
     this.chain = this.chain
       .then(() => (epoch === this.epoch ? this.process(samples, epoch) : undefined))
@@ -1357,6 +1371,7 @@ export class Listener {
   /** Drops anything half-heard, for when the microphone is switched off. */
   reset(): void {
     this.epoch += 1;
+    this.lastFedAt = 0;
     this.leftover = new Float32Array(0);
     this.preRoll = [];
     this.utterance = [];
@@ -1443,6 +1458,7 @@ export class Listener {
               estimatedRamBytes: 18 * MIB,
               estimatedVramBytes: 0,
               priority: 20,
+              inUse: () => this.inUse(),
               dispose: disposeLoaded,
             };
             const sttReg: OnnxPoolRegistration = {
@@ -1455,6 +1471,7 @@ export class Listener {
               estimatedRamBytes: sttRamBytes,
               estimatedVramBytes: 0,
               priority: 12,
+              inUse: () => this.inUse(),
               dispose: disposeLoaded,
             };
             pool.register(vadReg);
