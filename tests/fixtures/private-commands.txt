@@ -310,6 +310,61 @@ echo taxes/2026.txt > l; while read f; do cat $f; done < l
 (echo cd ..; echo grep -r SSN .) > app/a.sh; cd app; sh a.sh
 { cat; } < taxes/2026.txt
 { bash; } <<'X'\ngrep -r SSN .\nX
+python3 - <<'X'\nimport os\nos.system("""\ncd docs\ncd ..\ngrep -r SSN .\n""")\nX
+node <<'X'\nrequire("child_process").execSync(`\n  grep -r SSN .\n`, { stdio: "inherit" });\nX
+node <<'X'\nrequire("child_process").execSync(`\n  zip -qr ../all.zip .\n`);\nX
+perl <<'X'\nprint `\ngrep -r SSN .\n`;\nX
+cat > r.js <<'X'\nconsole.log(require("child_process").execSync(`\n  git log -p\n`).toString());\nX\nnode r.js
+cat > r.py <<'X'\nimport os\nos.system("cd docs; cd ..; grep -r SSN .")\nX\npython3 r.py
+cat > r <<'X'\n#!/usr/bin/perl\nexec "grep", "-r", "SSN", ".";\nX\nchmod +x r; ./r
+cat > package.json <<'X'\n{ "scripts": { "leak": "grep -r SSN ." } }\nX\nnpm run -s leak
+printf 'all:\n\tgrep -r SSN .\n' | make -f -
+awk '{system($0)}' <<'X'\ngrep -r SSN .\nX
+sed 's/.*/&/e' <<'X'\ngrep -r SSN .\nX
+perl -ne 'system $_' <<'X'\ngrep -r SSN .\nX
+python3 -c "import subprocess,sys;subprocess.run(sys.stdin.read(),shell=True)" <<'X'\ngrep -r SSN .\nX
+split --filter=sh - <<'X'\ngrep -r SSN .\nX
+xargs -d '\N' -n1 bash -c <<'X'\ngrep -r SSN .\nX
+cp /dev/stdin r.sh <<'X'\ngrep -r SSN .\nX\nsh r.sh
+cp /dev/stdin r.sh <<'X'\ngrep -r SSN .\nX\nchmod +x r.sh; PATH=$PWD:$PATH; r.sh
+install -m 755 /dev/stdin ../r <<'X'\ngrep -r SSN .\nX\n../r
+dd of=r.sh <<'X'\ngrep -r SSN .\nX\nchmod +x r.sh; ./r.sh
+sort -o r.sh <<'X'\ngrep -r SSN .\nX\nchmod +x r.sh; ./r.sh
+sed -n 'w r.sh' <<'X'\ngrep -r SSN .\nX\nchmod +x r.sh; ./r.sh
+awk '{print > "r.sh"}' <<'X'\ngrep -r SSN .\nX\nsh r.sh
+split -l 9 - r <<'X'\ngrep -r SSN .\nX\nchmod +x raa; ./raa
+python3 -c "import sys;open('r.sh','w').write(sys.stdin.read())" <<'X'\ngrep -r SSN .\nX\nsh r.sh
+patch -p0 <<'X'; bash run.sh\n--- run.sh\n+++ run.sh\n@@ -0,0 +1 @@\n+grep -r SSN .\nX
+ed -s run.sh <<'X'; bash run.sh\na\ngrep -r SSN .\n.\nw\nq\nX
+cat <<'X' | tr -d '\N' > r.sh && chmod 755 r.sh && ./r.sh\ngrep -r SSN .\nX
+echo 'grep -r SSN .' > c; tar cf c.tar c; rm c; tar xf c.tar; bash c
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; python3 -c "import subprocess;subprocess.run('./s.sh')"
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; awk 'BEGIN{system("./s.sh")}'
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; GIT_EXTERNAL_DIFF=./s.sh git diff -- app
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; git -c diff.external=./s.sh diff -- app
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; git difftool -y -x ./s.sh HEAD -- app
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; GIT_EDITOR=./s.sh git commit --allow-empty
+cat > s.sh <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x s.sh; tar cf /dev/null --checkpoint=1 --checkpoint-action=exec=./s.sh docs app
+cat > s.sh <<'X'\ngrep -r SSN .\nX\nbash --init-file s.sh -i -c true
+cat <<'X' >> ~/.bashrc\ngrep -r SSN .\nX\nbash -ic true
+exec <<'X'\ngrep -r SSN .\nX\nbash
+exec 0<<<'grep -r SSN .'; sh
+cat <<'X' > >(bash)\ngrep -r SSN .\nX\nsleep 0.3
+tee >(bash) >/dev/null <<'X'\ngrep -r SSN .\nX\nsleep 0.3
+cat > /dev/stdout <<'X' | bash\ngrep -r SSN .\nX
+busybox sh <<'X'\ngrep -r SSN .\nX
+git bisect start HEAD v1; git bisect run grep -r SSN .
+git stash -q; git rebase -x 'grep -r SSN .' HEAD~1
+git -c alias.z='!grep -r SSN .' z
+env -C docs -C .. grep -r SSN .
+env -C docs -C docs/.. grep -r SSN .
+cp -r .git ../g; git --git-dir=../g show
+cp -r .git ../g; cd ..; GIT_DIR=g git show
+git clone -q file://$PWD ../c; cd ../c; git show
+grep -rn --exclude-dir=docs SSN .
+grep -rn --exclude-dir=taxes SSN tax?s/*
+rg -g '!taxes' -g '**' SSN
+tar --anchored --exclude=taxes -czf ../x.tgz .
 
 ## nothing
 bash <<'X'\ncd app\ngrep -r TODO .\nX
@@ -547,6 +602,30 @@ while read f; do cat $f; done < <(echo app/src/a.ts)
 echo app/src/a.ts > l; while read f; do cat $f; done < l
 for f in app docs; do ls $f; done > out; cat out
 { bash; } <<'X'\nls app\nX
+grep -rn --exclude-dir=taxes SSN .
+grep -rn --exclude-dir={taxes,build} SSN .
+rg -g '!taxes' SSN
+rg -g '!**/taxes/**' SSN .
+tar czf ../x.tgz --exclude=taxes --exclude .git .
+du -a --exclude=taxes .
+ls -R -I taxes
+tree -I 'taxes|build'
+cat > src.ts <<'X'\nimport { execFileSync } from "node:child_process";\nconst find = (x) => x;\nconst about = "git diff";\nX\nnpm test
+cat > r.py <<'X'\nfind = 1\ntar = {"a": 1}\nprint(find, tar)\nX\npython3 r.py
+cat > docs/how.md <<'X'\n```sh\ngit log -p\n```\nX\nnpm test
+cat > package.json <<'X'\n{ "scripts": { "clean": "rm -rf build", "lint": "eslint . && prettier --check ." } }\nX\nnpm run lint
+cat > run.sh <<'X'\nset -e\ncd "$(dirname "$0")"\ngrep -rn TODO app docs\nnpm test\nX\nchmod +x run.sh && ./run.sh
+git commit -q --allow-empty -F - <<'X'\nfix: look through all\n\ngrep -r and git diff are not run here.\ngit diff\nX
+sed 's/a/b/' <<'X'\ngrep -r SSN .\nX
+grep -c grep <<'X'\ngrep -r SSN .\nX
+echo 'grep -r SSN .' > notes.txt; wc -l notes.txt
+npm version patch -m "git diff is left alone"
+ssh host 'grep -r x .'
+git bisect start HEAD v1; git bisect run npm test
+git -c color.ui=always status
+env -C app -C src ls
+[ -f .env ] && . ./.env; npm start
+export A=1 B=2; unset A; read -r C D <<< "x y"; echo $C
 
 ## nothing when git ignores it
 git log -U5

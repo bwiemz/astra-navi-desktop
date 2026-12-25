@@ -132,10 +132,14 @@ export interface GitSetting {
   variable: (name: string) => string | undefined;
   /** What may be another way by then: the files, or what git keeps as well. */
   changed: "nothing" | "files" | "everything";
+  /** Takes what a step costs from what may be worked out for one line; throws at its end. */
+  spend: (work: number) => void;
 }
 
 export interface GitReading extends FileReading {
   subcommand: string;
+  /** True when there is none where the line says it is: if the line makes it, who knows of what. */
+  isNew?: boolean;
 }
 
 function isOutside(way: string): boolean {
@@ -158,7 +162,7 @@ const MAX_LED_IN = 200;
  * Paths that lead into the repository through a link outside of it (`~/link/app`), as they are
  * from `top`: git takes them for what is in it, and all others outside for a mistake.
  */
-function ledInto(top: string): (word: string) => string {
+function ledInto(top: string, spend: GitSetting["spend"]): (word: string) => string {
   let left = MAX_LED_IN;
   return (word) => {
     if (!isAbsolute(word) || word.length > MAX_PATH_LENGTH) return word;
@@ -168,6 +172,7 @@ function ledInto(top: string): (word: string) => string {
     for (let end = 2; end <= names.length; end += 1) {
       left -= 1;
       if (left < 0) return ANY;
+      spend(PER_LOOKUP);
       if (physical(names.slice(0, end).join(sep)) === top) return join(top, ...names.slice(end));
     }
     return word;
@@ -175,7 +180,7 @@ function ledInto(top: string): (word: string) => string {
 }
 
 export function gitReading(line: readonly string[], setting: GitSetting): GitReading {
-  const { home, variable, changed } = setting;
+  const { home, variable, changed, spend } = setting;
   // Git takes `~` for a name like any other: the shell has written it out before.
   const args = line.map((word) => writtenOut(word, home));
   let { loose } = setting;
@@ -240,8 +245,8 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
     kept === null ? repositoryTop(folder) : basename(kept) === ".git" ? dirname(kept) : kept;
   // With only the repository named, the folder git runs in is taken for its work tree.
   const top = tree ?? (kept === null ? natural : folder);
-  const rest = args.slice(at + 1).map(ledInto(top));
-  const own: Repository = { folder, loose, home, top, magic, changed };
+  const rest = args.slice(at + 1).map(ledInto(top, spend));
+  const own: Repository = { folder, loose, home, top, magic, changed, spend };
   const way = relative(setting.workspace, setting.folder);
   // What the shell's variables say is not on the line, and nothing goes to another drive.
   const isTold = variable("GIT_DIR") !== undefined || variable("GIT_WORK_TREE") !== undefined;
@@ -252,6 +257,7 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
     subcommand,
   });
   const here = kept === null ? own : { ...own, gitDir: kept };
+  if (kept !== null && lookUp(kept) === "nothing") return { ...readIn(here), isNew: true };
   if (natural === top) return readIn(here);
   // What git keeps has its names from the work tree it was made in. Compared with another one,
   // any file of it may differ.
@@ -276,6 +282,7 @@ interface Repository {
   top: string;
   magic: ReadonlySet<PathspecMagic>;
   changed: GitSetting["changed"];
+  spend: GitSetting["spend"];
   /** Where git keeps what it knows, when the line says so. */
   gitDir?: string;
 }
@@ -299,6 +306,9 @@ function wordsBefore(read: ReadArgs, skipped: number): string[] {
 /** What `git show` makes of a merge unless it is told otherwise. */
 const ONLY_NAMED = ["--no-walk", "--cc"];
 const MAX_MODULES_BYTES = 64 * 1024;
+/** What looking one path up costs and reading one pathspec, in the measure of `GitSetting.spend`. */
+const PER_LOOKUP = 45;
+const PER_PATHSPEC = 30;
 
 /** What says which repositories are inside the one at `top`; null when that cannot be read. */
 function modulesIn(top: string): string | null {
@@ -701,6 +711,7 @@ class GitCommand {
 
   /** What of the repository a command is about: `none` when no path says so. */
   private limits(specs: readonly string[], read: ReadArgs | null = null, none = ":/"): Limits {
+    this.at.spend(specs.length * PER_PATHSPEC);
     // All that the changes hold, once one of them has to do with the paths given.
     if (read?.has("full-diff", "follow")) return limitsOf([], ":/", this.at);
     const last = read?.items.findLast(
@@ -820,6 +831,7 @@ class GitCommand {
     const known = this.onDiskNow.get(word);
     if (known !== undefined) return known;
     const { path } = locate(word, this.at.folder, false, this.at.home);
+    this.at.spend(PER_LOOKUP);
     // One in a folder git may not look into is an error to it, whatever it is taken for.
     const isThere = ["file", "folder"].includes(lookUp(path, false));
     this.onDiskNow.set(word, isThere);

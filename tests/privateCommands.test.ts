@@ -236,6 +236,16 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
       "git diff app docs",
       "git diff --no-index app docs",
       "git status",
+      // Git says that there is no repository, and shows nothing.
+      "git diff",
+      "git diff HEAD~1 -- .",
+      "cd docs; git diff .. ':(top,exclude)taxes'",
+      "git show",
+      "git log -p",
+      "git grep SSN",
+      "git stash show -p",
+      "git format-patch -1 --stdout",
+      "git range-diff v1 main feature",
     ]) {
       expect(await plain.answer(command), command).toBe("nothing");
     }
@@ -289,6 +299,11 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
       "git format-patch --stdout HEAD~1",
       "git diff --cached HEAD~1 -- '*.txt' docs",
       "cd app && git diff",
+      "cd docs; git diff ..",
+      "cd docs; git log -p ..",
+      "cd app/src && cd .. && git grep SSN ..",
+      "git -C docs stash show -p",
+      "cd ..; git --git-dir=ws/.git --work-tree=ws diff",
     ]) {
       const answer = await repository.answer(command);
       const [, offered = ""] = answer.split(" This leaves it out: ");
@@ -301,6 +316,16 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
       });
       expect(ran.stderr, offered).toBe("");
       expect(ran.stdout, offered).not.toMatch(/PRIV/);
+    }
+    // No path leaves anything out of these, or it says too little to be given again.
+    for (const command of [
+      "git log --full-diff -p docs",
+      "git stash list -p",
+      "GIT_DIR=.git git diff",
+    ]) {
+      const answer = await repository.answer(command);
+      expect(answer, command).toMatch(/^Refused/);
+      expect(answer, command).not.toContain("This leaves it out");
     }
   }, 120_000);
 });

@@ -602,7 +602,8 @@ export function fileReading(
     return { operands: [], prints: args.filter((arg) => !arg.startsWith("-")) };
   }
   if (verb === "tee") {
-    return { operands: [], prints: input.names, ...(input.some ? { some: true } : {}) };
+    const operands = args.filter((arg) => !arg.startsWith("-")).map((text) => ({ text }));
+    return { operands, prints: input.names, ...(input.some ? { some: true } : {}) };
   }
   if (verb === "dd") {
     return {

@@ -408,6 +408,7 @@ function* collectCommandRefs(
     const firstRaw = normalizeCliVerb(rawTokenValues[0] ?? "");
     if (SHELL_VAR_DECL_VERBS.has(firstRaw)) {
       for (let i = 1; i < rawTokenValues.length; i += 1) {
+        yield;
         const tok = rawTokenValues[i] ?? "";
         if (tok.startsWith("-")) continue;
         const m = SHELL_VAR_ASSIGN_RE.exec(tok);
@@ -421,6 +422,7 @@ function* collectCommandRefs(
     }
 
     while (startIdx < rawTokenValues.length) {
+      yield;
       const tok = rawTokenValues[startIdx] ?? "";
       const m = SHELL_VAR_ASSIGN_RE.exec(tok);
       if (!m?.[1]) break;
