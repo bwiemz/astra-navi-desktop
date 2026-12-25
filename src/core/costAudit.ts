@@ -4,6 +4,7 @@ import { appendFile, lstat, mkdir, readdir, readFile, rm, type FileHandle } from
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { AstraDaemon, DaemonSubsystemContext } from "../daemon/runtime.ts";
+import { undoWords } from "../shared/undoWords.ts";
 import { GENESIS_HASH } from "./actionLog.ts";
 import type { Brain } from "./brain.ts";
 import { CapabilityGrantStore, type IssueCapabilityGrantInput } from "./capabilityGrants.ts";
@@ -1693,7 +1694,8 @@ export function registerSafetySubsystem(
           unknown
         >;
         const snapshotId = typeof rec["snapshotId"] === "string" ? rec["snapshotId"] : "";
-        return snapshotUndo.undo(snapshotId, { by: "user", asked: false });
+        const result = await snapshotUndo.undo(snapshotId, { by: "user", asked: false });
+        return { ...result, message: undoWords([result]) };
       },
       "safety.audit": (params) => {
         if (!costAudit) {

@@ -23,6 +23,7 @@ import {
   type MissionInboxVerifiedOutcome,
   type WhereWereWeReport,
 } from "../shared/missionInbox.ts";
+import { undoWords } from "../shared/undoWords.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ApprovalAnswerOutcome, ApprovalCard } from "./missionApproval.ts";
@@ -1434,43 +1435,46 @@ export class MissionInboxStore {
 
     if (item.snapshotIds.length > 0 && undoFn) {
       const toUndo = [...item.snapshotIds].reverse();
-      const restoredPaths: string[] = [];
-      const removedPaths: string[] = [];
-      const skippedPaths: { path: string; reason: string }[] = [];
+      const results: Omit<UndoResult, "backend" | "snapshotId">[] = [];
       const undoneIds: string[] = [];
       let failureError: string | undefined;
 
       for (const snapshotId of toUndo) {
         try {
           const result = await undoFn(snapshotId, cloneItem(item));
-          if (!result.ok) {
+          results.push(result);
+          // Undone from another place already: what came before it may still be undone.
+          if (result.stopped === "already") {
+            undoneIds.push(snapshotId);
+            continue;
+          }
+          if (!result.ok && !result.unchanged) {
             failureError = result.error ?? `Undo failed for snapshot ${snapshotId}.`;
             break;
           }
-          undoneIds.push(snapshotId);
-          restoredPaths.push(...result.restoredPaths);
-          removedPaths.push(...result.removedPaths);
-          skippedPaths.push(...result.skippedPaths);
+          if (result.ok) undoneIds.push(snapshotId);
         } catch (error) {
           failureError = error instanceof Error ? error.message : String(error);
+          results.push({ ok: false, restoredPaths: [], removedPaths: [], skippedPaths: [] });
           break;
         }
       }
 
       const undoReport: MissionInboxUndoReport = {
         snapshotIds: undoneIds,
-        restoredPaths,
-        removedPaths,
-        skippedPaths,
+        restoredPaths: results.flatMap((result) => result.restoredPaths),
+        removedPaths: results.flatMap((result) => result.removedPaths),
+        skippedPaths: results.flatMap((result) => result.skippedPaths),
         ...(failureError ? { error: failureError } : {}),
       };
 
-      if (failureError && undoneIds.length === 0) {
+      const summary = `"${item.title}": ${undoWords(results)}`;
+      if (undoneIds.length === 0) {
         return {
           ok: false,
           action: "undo",
           taskId: item.taskId,
-          message: `Could not undo "${item.title}": ${failureError}`,
+          message: summary,
           snapshot: this.snapshot(),
           undo: undoReport,
         };
@@ -1478,15 +1482,13 @@ export class MissionInboxStore {
 
       const now = this.nowIso();
       item.snapshotIds = item.snapshotIds.filter((id) => !undoneIds.includes(id));
-      item.status = "undone";
-      item.undoneAt = now;
+      // A task that is only partly undone is not shown as undone, and can be tried again.
+      if (!failureError) {
+        item.status = "undone";
+        item.undoneAt = now;
+      }
       item.updatedAt = now;
       item.nextDecision = null;
-      const totalChanged = restoredPaths.length + removedPaths.length;
-      const summary =
-        totalChanged > 0
-          ? `Undid "${item.title}": restored ${restoredPaths.length} file(s), removed ${removedPaths.length} file(s).`
-          : `Undid "${item.title}" (${undoneIds.length} snapshot${undoneIds.length === 1 ? "" : "s"}).`;
       item.lastUndoSummary = summary;
       this.lastActionableTaskId = item.taskId;
       this.updatedAt = now;
@@ -1494,10 +1496,10 @@ export class MissionInboxStore {
       await this.persist();
 
       return {
-        ok: !failureError,
+        ok: !failureError && results.some((result) => result.ok),
         action: "undo",
         taskId: item.taskId,
-        message: failureError ? `${summary} Partial error: ${failureError}` : summary,
+        message: summary,
         snapshot: this.snapshot(),
         undo: undoReport,
       };

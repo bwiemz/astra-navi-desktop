@@ -341,6 +341,32 @@ describe("the everyday pages' own RPCs", () => {
       expect(await readFile(file, "utf8")).toBe("his own words");
     });
 
+    it("says what is not as before when only some of it could be put back", async () => {
+      const { log, undo, file } = await withOneChange();
+      const other = join(dir, "home", "other.txt");
+      await writeFile(other, "before");
+      const { snapshotId } = await undo.capturePreChange({
+        tool: "run_command",
+        paths: [file, other],
+        leftOut: [{ path: join(dir, "home", "link"), reason: "It is a link." }],
+        reason: "tidy",
+        workspace: join(dir, "home"),
+      });
+      await writeFile(file, "changed");
+      await writeFile(other, "changed");
+      await undo.recordPostChange(snapshotId);
+      await writeFile(other, "his");
+      log.add(entry({ tool: "run_command", detail: "tidy", snapshotId }));
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message:
+          'Only partly undone: 1 put back. Not as before: "other.txt" (changed again since then), "link" (there was no copy of it).',
+      });
+      expect(await readFile(file, "utf8")).toBe("after");
+      expect(await readFile(other, "utf8")).toBe("his");
+    });
+
     it("undoes nothing that is not on her record", async () => {
       const { undo, file, snapshotId } = await withOneChange();
       const empty = new ActionLog(join(dir, "other.jsonl"));

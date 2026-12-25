@@ -17,6 +17,7 @@ import {
   type ReminderList,
   type SnoozeChoice,
 } from "../../shared/everyday.ts";
+import { undoWords } from "../../shared/undoWords.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /** What these answer themselves; correcting and forgetting a note is the memory subsystem's. */
@@ -212,32 +213,7 @@ export function buildEverydayRpcHandlers(
         return { ok: false, message: "There is no copy from before this change." };
       }
       const result = await undo.undo(id, { asked: true, by: "user" });
-      const back = result.restoredPaths.length + result.removedPaths.length;
-      if (result.ok) {
-        return {
-          ok: true,
-          message: `Undone. ${back === 1 ? "One file is" : `${back} files are`} as before.`,
-        };
-      }
-      const changedSince = result.conflicts?.length ?? 0;
-      if (back === 0) {
-        return {
-          ok: false,
-          message:
-            changedSince > 0
-              ? "Nothing was undone: the files were changed again since then."
-              : "Nothing was undone: the copy from before can't be used.",
-        };
-      }
-      // Those changed since are among the ones left alone.
-      const left = result.skippedPaths.length;
-      return {
-        ok: false,
-        message:
-          left === 0
-            ? `Only partly undone: ${back} put back. The copy from before did not hold everything.`
-            : `Only partly undone: ${back} put back, ${left} left alone${changedSince === left ? " because they were changed again since then" : ""}.`,
-      };
+      return { ok: result.ok, message: undoWords([result]) };
     },
     "memory.list": () => {
       const memory = deps.getMemory();
