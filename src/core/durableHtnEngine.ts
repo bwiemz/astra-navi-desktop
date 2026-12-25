@@ -29,6 +29,8 @@ import {
   checkNetworkAgainstConstraints,
   decomposeNaturalLanguageGoal,
   extractMissionConstraints,
+  fileRulesOpenForStep,
+  lineRulesKeptByStep,
   type GoalDecompositionPlan,
   type MissionNegativeConstraints,
 } from "./goalMissionDecomposer.ts";
@@ -918,7 +920,7 @@ export class DurableHtnEngine {
     }
     const files = this.openFiles(envelope, workerExecutor.getExclusionPolicy?.());
     const askForApproval = (extraNotes: readonly string[] = []): Promise<StepMissionResult> =>
-      this.askForApproval(missionId, nextNode, { envelope, files, earlierSteps: priorNodeSummaries, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
+      this.askForApproval(missionId, nextNode, { envelope, files, earlierSteps: priorNodeSummaries, rules: missionConstraints.rawClauses, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
 
     const cannotDo = cannotDoReason(parsedNodeScopedInputs);
     if (cannotDo !== null && nextNode.irreversible_gate === 1) {
@@ -1341,7 +1343,7 @@ export class DurableHtnEngine {
         state: "READY",
         executedNodeId: nextNode.node_id,
         outcome: "node_skipped",
-        message: `Node "${nextNode.node_id}" skipped (${outcome.summary.slice(0, 120)}).`,
+        message: `Step "${nextNode.title}" was not needed: ${outcome.summary.slice(0, 120)}`,
         mission: this.buildMissionView(missionId),
       };
     }
@@ -1383,7 +1385,7 @@ export class DurableHtnEngine {
         state: "READY",
         executedNodeId: nextNode.node_id,
         outcome: "node_completed",
-        message: `Node "${nextNode.node_id}" completed (${outcome.summary.slice(0, 120)}).`,
+        message: `Step "${nextNode.title}" is done: ${outcome.summary.slice(0, 120)}`,
         mission: this.buildMissionView(missionId),
       };
     }
@@ -1438,7 +1440,7 @@ export class DurableHtnEngine {
     );
     db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
     await this.persist();
-    return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Node "${nextNode.node_id}" scheduled retry ${nextRetries}/${nextNode.max_retries}.`, mission: this.buildMissionView(missionId) };
+    return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Step "${nextNode.title}" did not work; I try it again (${nextRetries} of ${nextNode.max_retries}).`, mission: this.buildMissionView(missionId) };
   }
 
   /** The files a mission's steps may look at, resolved inside its signed folders. */
@@ -1458,17 +1460,22 @@ export class DurableHtnEngine {
       readonly envelope: SignedMissionEnvelope;
       readonly files: MissionFiles;
       readonly earlierSteps: Readonly<Record<string, string>>;
-      /** Restrictions in the goal that no rule could be made of. */
+      /** Every restriction in the goal, in its own words. */
+      readonly rules: readonly string[];
+      /** The ones no rule could be made of. */
       readonly unchecked: readonly string[];
       readonly extraNotes: readonly string[];
     },
   ): Promise<StepMissionResult> {
     const db = this.requireDb();
-    const { unchecked } = context;
+    const kept = lineRulesKeptByStep(context.envelope.payload.goal, inputsOf(node));
+    const unchecked = context.unchecked.filter((rule) => !kept.includes(rule));
+    const open = [...new Set([...unchecked, ...fileRulesOpenForStep(context.rules, inputsOf(node))])];
     const notes = [
       ...context.extraNotes,
-      ...(unchecked.length > 0
-        ? [`Your goal also says ${unchecked.map((c) => `"${c}"`).join(" and ")}. I can't be sure to check that, so please compare it with this step.`]
+      ...(kept.length > 0 ? [`This step keeps to what your goal says: ${kept.map((c) => `"${c}"`).join(" and ")}.`] : []),
+      ...(open.length > 0
+        ? [`Your goal also says ${open.map((c) => `"${c}"`).join(" and ")}. I can't be sure to check that, so please compare it with this step.`]
         : []),
     ];
     let prepared;
@@ -1506,7 +1513,7 @@ export class DurableHtnEngine {
       state: "AWAITING_USER_APPROVAL",
       executedNodeId: node.node_id,
       outcome: "awaiting_user_approval",
-      message: `Node "${node.node_id}" parked in AWAITING_USER_APPROVAL (${unchecked.length > 0 ? "unparsed goal constraint requires owner confirmation" : "pre-execution approval gate"}).`,
+      message: `"${node.title}" waits for your approval. Look at what it will do, then approve or reject it.`,
       mission: this.buildMissionView(missionId),
     };
   }
@@ -1525,17 +1532,31 @@ export class DurableHtnEngine {
 
   /**
    * Ends a mission whose steps are all settled. It counts as completed only when at least one step
-   * did something; preparing and checking steps do not count.
+   * did something. Preparing and checking steps do not count, and neither does looking when there
+   * was something else to do.
    */
   private finishIfSettled(missionId: string, nodeId: string | null): StepMissionResult | null {
     const nodes = this.loadNodes(missionId);
     if (!nodes.every(isSettled)) return null;
-    const didSomething = nodes.some((n) => n.state === "completed" && !isSupportingStep(inputsOf(n)));
+    const own = nodes.filter((n) => !isSupportingStep(inputsOf(n)));
+    const isLooking = (n: DagNodeRow): boolean => {
+      const inputs = inputsOf(n);
+      return n.capability === "read_only_research" ? inputs["phase"] !== "web_search" : n.capability === "ui_verify" && !inputs["stagingOrigin"] && !inputs["artifactPath"];
+    };
+    const done = own.filter((n) => n.state === "completed");
+    const onlyLooked = done.length > 0 && done.every(isLooking);
+    const didSomething = done.length > 0 && !(onlyLooked && own.some((n) => n.state === "skipped" && !isLooking(n)));
     const skipped = nodes
       .filter((n) => n.state === "skipped" && !isSupportingStep(inputsOf(n)))
       .map((n) => n.last_output_summary?.trim() ?? "")
       .filter(Boolean);
-    const notes = [...new Set([...skipped, ...partsNotDone(nodes.map(inputsOf))])].join(" ");
+    const notes = [
+      ...new Set([
+        ...skipped,
+        ...partsNotDone(nodes.map(inputsOf)),
+        ...(onlyLooked && didSomething ? ["I only looked, so nothing was changed. To have what is in a file written down, write for example: Write a summary of notes.txt to report.md."] : []),
+      ]),
+    ].join(" ");
     const state: DurableMissionState = didSomething ? "COMPLETED" : "NOTHING_DONE";
     const reason = didSomething ? notes || null : `Nothing was done. ${notes || "No step had anything to do."}`;
     this.requireDb()

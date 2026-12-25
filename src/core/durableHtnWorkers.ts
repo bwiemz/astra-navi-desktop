@@ -763,8 +763,17 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
               { tool: "read_file", target: artifactPath },
             );
           }
-          if (state === "applied") {
-            const detail = `sha256=${sha256Text(diskText ?? "").slice(0, 12)}, applied by you`;
+          if (state === "different") {
+            return followUpOutcome(
+              { kind: "discarded" },
+              `${artifactRel} was changed while my change to it waited, and Astra was restarted since, so I can't tell whether you applied it. I stopped here and left the file as it is.`,
+              signature,
+              started,
+              { tool: "read_file", target: artifactPath },
+            );
+          }
+          if (state === "applied" || state === "edited_since") {
+            const detail = state === "applied" ? `sha256=${sha256Text(diskText ?? "").slice(0, 12)}, applied by you` : "applied by you; the file has other changes too, which are not mine";
             return buildVerifiedLeafOutcome({
               ok: true,
               rawSummary: `Verified content and diff of ${artifactPath} (${detail}).`,
@@ -1212,7 +1221,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
       return skippedOutcome(
         phase === "external_submit"
           ? "Nothing was published or sent: the goal names no command for it. To have it done, name the command, for example: Run npm run release."
-          : `Skipped "${ctx.nodeTitle}" (${ctx.capability}): no executable script, edits, command, missionStep, or artifactPath was supplied.`,
+          : `"${ctx.nodeTitle}" had nothing to do: no file change and no command belongs to it.`,
         signature,
         started,
       );
