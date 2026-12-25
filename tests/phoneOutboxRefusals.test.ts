@@ -226,9 +226,12 @@ describe("the iOS offline outbox and what the station answers", () => {
       /static let shared = StationCredentialStore\(secrets: KeychainSecretStore\(\)\)/,
     );
     expect(store).toMatch(/private var session: String\?/);
-    // The session is never handed to the secret store: only the device token is.
-    expect(store.match(/secrets\.write\(/g)).toHaveLength(1);
-    expect(store).toMatch(/secrets\.write\(token, for: Self\.deviceTokenName\)/);
+    // The session is never handed to the secret store: only the device token is, and the
+    // fingerprint of the PC it is for.
+    expect([...store.matchAll(/secrets\.write\(([^)]*)\)/g)].map((write) => write[1])).toEqual([
+      "token, for: Self.deviceTokenName",
+      "owner.hex, for: Self.tokenOwnerName",
+    ]);
   });
 
   it("tells the user what was refused, and why the rest waits: in the Siri answer and in the app", async () => {
@@ -438,7 +441,10 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(projectYml).toContain("AstraStatusWidgetExtension:");
     expect(projectYml).toContain("AstraWatchApp:");
 
-    const appEnt = await readFile(join(IOS, "Entitlements", "AstraStationApp.entitlements"), "utf8");
+    const appEnt = await readFile(
+      join(IOS, "Entitlements", "AstraStationApp.entitlements"),
+      "utf8",
+    );
     expect(appEnt).toContain("group.app.astranavi.station");
     expect(appEnt).toContain("com.apple.developer.kernel.increased-memory-limit");
   });

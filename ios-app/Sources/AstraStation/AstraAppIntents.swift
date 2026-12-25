@@ -8,7 +8,7 @@ import WidgetKit
 
 public extension Notification.Name {
     /// Posted when `StartVoicePttIntent` (from WidgetKit, Control Center, Lock Screen, or Action Button)
-    /// opens Astra Station requesting an immediate voice Push-to-Talk session.
+    /// opens the app to talk to her.
     static let astraStartVoicePttRequested = Notification.Name("app.astranavi.station.startVoicePttRequested")
 }
 
@@ -90,13 +90,14 @@ public struct QuickVoiceNoteIntent: AppIntent {
     }
 }
 
-/// Opens Astra Station directly into local voice Push-to-Talk from interactive WidgetKit,
-/// iOS 18 Control Center, Lock Screen controls, or Action Button. Never approves `pcOnly` actions.
+/// Opens the app to talk to her, from interactive WidgetKit, iOS 18 Control Center, Lock Screen
+/// controls, or Action Button. Whether she listens at once is the page's to say, so nothing here
+/// promises it. Never approves `pcOnly` actions.
 @available(iOS 16.0, *)
 public struct StartVoicePttIntent: AppIntent {
     public static var title: LocalizedStringResource = "Talk to Astra"
     public static var description = IntentDescription(
-        "Opens Astra on her page and listens as soon as you are signed in there."
+        "Opens Astra on her page, where you can talk to her once you are signed in."
     )
     public static var openAppWhenRun: Bool = true
 

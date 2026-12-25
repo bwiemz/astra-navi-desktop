@@ -498,11 +498,12 @@ struct StationHomeView: View {
     }
 
     /// "Talk to Astra" from a widget, a control, a shortcut or a link. Only the page can
-    /// listen, and only for somebody who is signed in; until then this says what is missing.
+    /// listen, only for somebody who is signed in, and only if it knows how to start by itself:
+    /// until then this says what is left to do.
     private func talkIfAsked() {
         guard isPaired, isUnlocked, AstraTalkWish.pending.isFresh() else { return }
         guard page.signedIn else {
-            if page.phase == .ready { hint = "Sign in, then she listens." }
+            if page.phase == .ready { hint = "Sign in, then tap the microphone to talk to her." }
             return
         }
         guard AstraTalkWish.pending.take() else { return }

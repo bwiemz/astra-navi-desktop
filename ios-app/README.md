@@ -10,13 +10,13 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    *Set-up:* on the PC open **Settings → Phone** and let it show the pairing code, then scan it in the app. The app asks before it pairs, checks the PC's certificate against the code, and hands the one-time code in itself. Address and fingerprint can be typed in as well, with a button that tests the connection. The pairing is kept in the Keychain and survives a restart; you still sign in with your password each time.
 
-   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Forget this PC** removes the pairing, the waiting messages and what the widgets show from this phone and its watch.
+   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Forget this PC** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC does the same with the one before.
 
    *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. It locks after 5 minutes in the background and is covered in the app switcher.
 
    **`AstraStationCore`** (`Sources/AstraStationCore/`) is cross-platform companion logic (Foundation, Security, CryptoKit only — zero UIKit/SwiftUI/WebKit/AVFoundation/WidgetKit/ActivityKit/FoundationModels/AppIntents), shared across iOS 16+, watchOS 9+, and macOS 13+ (for `swift test`):
    - `StationPin.swift`, `PinnedSessionDelegate.swift` — SHA-256 leaf-certificate pinning (full 64-hex DER digest). Rejects mismatches and redirects fail-closed with no fallback to system trust.
-   - `StationCredentials.swift`, `StationCredentialStore.swift`, `SecretStore.swift` — private-LAN / Tailscale / WireGuard HTTPS address validation, Keychain-only device token (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), in-memory-only sign-in session (`X-Session`).
+   - `StationCredentials.swift`, `StationCredentialStore.swift`, `SecretStore.swift` — private-LAN / Tailscale / WireGuard HTTPS address validation, Keychain-only device token (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, kept with the fingerprint of the PC that gave it and given out for that PC only), in-memory-only sign-in session (`X-Session`).
    - `StationPageBridge.swift` — main-frame-only `WKWebView` sign-in session hand-over script.
    - `StationCompanionBridge.swift` — puts the device token back into the paired Station's page at document start (that origin only), and lets the page open the app's settings.
    - `StationPairing.swift`, `StationReconnect.swift` — reads pairing codes (private addresses and full fingerprints only), hands a code in once over the pinned certificate, and says how long to wait before the next try.
@@ -39,7 +39,7 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
    - `StationWebView.swift`, `StationPageModel.swift`, `OpusAudioEngine.swift`, `QrMeshScannerView.swift`, `PrivateMeshSetupView.swift`, `BiometricStepUpManager.swift`, `HandoffBannerView.swift`, `HybridRecoveryCardView.swift`, `ARDeskBridge.swift`, `PresenceReporter.swift`, `ANCSCompanionView.swift`, `StationDiscovery.swift`, `CameraBorrowBridge.swift`.
 
    **`AstraWatchStation`** (`Sources/AstraWatchStation/`, `#if os(watchOS)`):
-   - `WatchStationView.swift` — Apple Watch SwiftUI Watch Station with Astra's mood face, one page for each question with the whole command (**Don't allow** first, then **Allow once**), Push-to-Talk voice/dictation, watchOS 11 Double Tap (`.handGestureShortcut(.primaryAction)` only talks or goes on from the PC, and never answers a question), and automatic bidirectional `WatchConnectivityBridge.sendRelayRequest(_:)` fallback when the Watch lacks direct Wi-Fi/Tailscale.
+   - `WatchStationView.swift` — Apple Watch SwiftUI Watch Station with Astra's mood face, one page for each question with the whole command (**Don't allow** first, then **Allow once**), Push-to-Talk voice/dictation, watchOS 11 Double Tap (`.handGestureShortcut(.primaryAction)` only talks or goes on from the PC, and never answers a question), the result of an answer on the page it was given on, and automatic bidirectional `WatchConnectivityBridge.sendRelayRequest(_:)` fallback when the Watch lacks direct Wi-Fi/Tailscale.
    - `WatchComplicationWidget.swift` — watchOS Smart Stack & Watch Face Complication widget (`.accessoryCircular`, `.accessoryRectangular`, `.accessoryInline`, `.accessoryCorner`). The phone's Live Activity reaches the watchOS 11 Smart Stack by itself.
    - `WatchTheme.swift`, `WatchMoodFaceView.swift`, `WatchAudioBridge.swift`.
 
