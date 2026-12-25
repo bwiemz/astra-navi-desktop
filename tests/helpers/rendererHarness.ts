@@ -1264,7 +1264,7 @@ async function forgetConversationsOn(
     cancelId: 1,
     message: `Forget all ${archive.count} past exchanges?`,
     detail:
-      "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
+      "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. What she has learned (her notes) is kept. This cannot be undone.",
   });
   if (response !== 0) return;
   // Stops a reply still being written first: it would be put on record again as it ended.

@@ -91,7 +91,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
   const detailsByReply = new Map<string, Detail>();
   const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
   const historyAsked = new Latest();
-  const sessionStartedAt = Date.now();
+  /** Earlier exchanges come from her archive, the ones since are on the page as they happen. */
+  let shownSince = Date.now();
 
   let lastDayKey = "";
   let entriesShown = 0;
@@ -479,7 +480,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       return;
     }
     if (!historyAsked.isLatest(ticket)) return;
-    const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
+    const earlier = past.filter((exchange) => Date.parse(exchange.at) < shownSince);
     if (earlier.length === 0) return;
     const sessionItems = [...logList.children];
     const sessionLastDay = lastDayKey;
@@ -568,6 +569,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     entriesShown = 0;
     lastDayKey = "";
     historyLoaded = false;
+    shownSince = deps.getEntryInProgress()?.at ?? Date.now();
   }
 
   function finishEntry(): void {
@@ -602,10 +604,15 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
 
   function removeLatestTurnNodes(): void {
-    if (latestTurnNodes.length > 0) {
-      for (const node of latestTurnNodes) node.remove();
+    // From his last message on: what she told him herself since then went with it.
+    const said = [...logList.querySelectorAll(".log-said:not(.is-event)")].at(-1);
+    const nodes = [...logList.children];
+    const gone = said ? nodes.slice(nodes.indexOf(said)) : latestTurnNodes;
+    if (gone.length > 0) {
+      for (const node of gone) node.remove();
       latestTurnNodes = [];
-      entriesShown = Math.max(0, entriesShown - 1);
+      const entries = gone.filter((node) => node.classList.contains("log-said")).length;
+      entriesShown = Math.max(0, entriesShown - entries);
       if (logList.lastElementChild?.classList.contains("log-day")) {
         logList.lastElementChild.remove();
       }
