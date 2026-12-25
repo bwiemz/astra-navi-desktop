@@ -22,6 +22,7 @@ import type { MoodStateChannel } from "../../core/moodStream.ts";
 import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import { OsContextEventBus } from "../../core/osEventBus.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
+import { PactlAudioChanges } from "../../core/platform/audioChanges.ts";
 import type { Reach } from "../../core/reach.ts";
 import { createOutcomeHonestyHook, type TurnHookPipeline } from "../../core/turnHooks.ts";
 import {
@@ -248,24 +249,29 @@ export async function bootOsEventBusAndRouter(
     moodChannel,
   } = ctx;
 
+  const callProbe = platformAdapter?.nativeSubstrate
+    ? createNativeSubstrateCallProbe(platformAdapter.nativeSubstrate)
+    : process.platform === "linux"
+      ? new LinuxPactlCallProbe()
+      : undefined;
+  const audioChanges =
+    callProbe instanceof LinuxPactlCallProbe ? new PactlAudioChanges() : undefined;
   const osEventBus = new OsContextEventBus({
     adapter: platformAdapter ?? undefined,
     exclusionPolicy,
     isPhoneOnLan: () => (ctx.getReach()?.station?.devices().length ?? 0) > 0,
     inGame: () => ctx.getGameWatch()?.current()?.game ?? null,
     inGameKnown: () => ctx.getGameWatch()?.answered() ?? false,
+    callHushingSignal: () => callHushingMonitor.getSignal(),
+    ...(audioChanges ? { audioChanges } : {}),
     ...(options.skipBackgroundTimers
       ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
       : {}),
   });
 
-  const callProbe = platformAdapter?.nativeSubstrate
-    ? createNativeSubstrateCallProbe(platformAdapter.nativeSubstrate)
-    : process.platform === "linux"
-      ? new LinuxPactlCallProbe()
-      : undefined;
   const callHushingMonitor = new CallHushingMonitor({
     ...(callProbe ? { probe: callProbe } : {}),
+    ...(audioChanges ? { audioChanges } : {}),
     onSignal: (signal) => {
       osEventBus.updateCallHushing(signal);
       ctx.getIpcServer()?.broadcastEvent(NATIVE_VOICE_IPC_CHANNELS.callHushingSignal, signal);
