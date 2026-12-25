@@ -226,8 +226,8 @@ export function describeWordPlaceCounts(
 
 /** What an erase by words looks for, and where it does not look. */
 export const WHAT_AN_ERASE_LOOKS_FOR =
-  "She looks for exactly these words, in any letter case, also where they are joined to others by signs (marten.holt, Marten_Holt) or run together in a script without spaces. " +
-  "Other forms of a name (an ending, a nickname, another spelling) are not found: erase each of them as well. " +
+  "She looks for exactly these words, in any letter case, also where they are joined by signs (marten.holt, Marten_Holt) or written as one word (martenholt). " +
+  "Other forms of a name (with an ending or a number after it, the last name first, a nickname, another spelling) are not found: erase each of them as well. " +
   "Your own files, their undo copies and backups you saved yourself are not looked through.";
 
 /** Formats an honest project-erasure status line naming only surfaces that actually ran. */
