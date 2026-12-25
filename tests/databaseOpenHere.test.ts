@@ -53,10 +53,12 @@ function look(): { at: string; ids: string[] } {
   return probe.value;
 }
 
+/** The locks on the file, without the number each has in the list: other programs' locks move it. */
 const lockedParts = (): string[] =>
   readFileSync("/proc/locks", "utf8")
     .split("\n")
-    .filter((line) => line.includes(`:${statSync(file).ino} `));
+    .filter((line) => line.includes(`:${statSync(file).ino} `))
+    .map((line) => line.replace(/^\d+: /, ""));
 
 describe("a look into her.db while she has it open", () => {
   it("reads the file itself, with what is still in its log, and changes neither", () => {
