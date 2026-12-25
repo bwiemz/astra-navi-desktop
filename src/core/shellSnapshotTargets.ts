@@ -169,6 +169,8 @@ function addPosixReadingTargets(
       reason: "complex or unparseable shell syntax prevents determining target paths ahead of time",
     };
   }
+  const replaced = replacedProgram(parsed.segments);
+  if (replaced !== null) return replaced;
   for (const redir of parsed.redirectTargets) {
     if (/^~[^/\\]/.test(redir)) {
       return { reason: "other-user home redirection cannot be deterministically snapshotted" };
@@ -205,6 +207,14 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
   if (segments === null) {
     return { reason: "^ % ! ( ), a line break, a quote left open or a backslash before a quote" };
   }
+  const replaced = replacedProgram(
+    segments.map(({ words: [bin = "", ...args], redirects }) => ({
+      bin,
+      args,
+      redirectTargets: redirects.map(({ target }) => target),
+    })),
+  );
+  if (replaced !== null) return replaced;
   for (const { words, redirects, text } of segments) {
     // Every file it names, a file read with `<` among them: copying one changes nothing.
     for (const { target } of redirects) {
@@ -245,6 +255,37 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
       for (const target of plan.targets) {
         if (!found.add(target.path, target.includeIfMissing)) return CONTROL_CHAR;
       }
+    }
+  }
+  return null;
+}
+
+/** The name a program is found by, of a word that may be its file. */
+const programName = (word: string): string =>
+  word
+    .replace(/^of=/, "")
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|com|bat|cmd)$/i, "")
+    .toLowerCase();
+
+/**
+ * Why the line's targets are not known when a part of it writes a file named like the program
+ * of a later part: in a folder on the search path, that file is what runs there, and it can
+ * change anything (`cp x ~/.local/bin/cat && cat a.txt`). Null when no part does.
+ */
+function replacedProgram(
+  segments: readonly { bin: string; args: readonly string[]; redirectTargets: readonly string[] }[],
+): NotDetermined {
+  const placed = new Set<string>();
+  for (const { bin, args, redirectTargets } of segments) {
+    const program = unwrapSegmentForSnapshot(bin, args).bin;
+    if (bin !== "" && (placed.has(programName(bin)) || placed.has(programName(program)))) {
+      return { reason: `"${bin}" may be a file that an earlier part of the line puts there` };
+    }
+    const writes =
+      FILE_MUTATING_SNAPSHOT_BINS.has(program) || program === "sed" || program === "dd";
+    for (const word of writes ? [...args, ...redirectTargets] : redirectTargets) {
+      placed.add(programName(word));
     }
   }
   return null;

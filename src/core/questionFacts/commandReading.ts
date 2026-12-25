@@ -6,6 +6,7 @@ import {
 } from "../shellSnapshotTargets/fileMutatingTargets.ts";
 import {
   READONLY_SNAPSHOT_SAFE_BINS,
+  hasArgumentRule,
   validateReadOnlyBinArgs,
 } from "../shellSnapshotTargets/wrapperAndReadOnly.ts";
 import { ASSIGNMENT, scanShell, shellTokens, type ShellWord } from "../shellWords.ts";
@@ -47,6 +48,8 @@ export interface Deed {
   itself?: true;
   /** It can put a link or another folder where a path in the same line leads. */
   relinks?: true;
+  /** The program that does it; absent for what the shell does itself (a redirection). */
+  program?: string;
 }
 
 export interface CommandReading {
@@ -90,7 +93,7 @@ export function readCommand(
       if (folder === null) return null;
       continue;
     }
-    deeds.push(readPart(part.words, folder, home));
+    deeds.push({ ...readPart(part.words, folder, home), program: part.words[0]?.text ?? "" });
     for (const target of part.writes) {
       const pick = target.dynamic ? null : writtenPick(target.text, folder, home);
       deeds.push(pick ? { kind: "write", picks: [pick], folders: false } : UNKNOWN);
@@ -166,8 +169,6 @@ export function splitLine(command: string): { parts: Part[]; ops: string[] } | n
 const RM_LONG = new Set([
   "--force", "--interactive", "--recursive", "--dir", "--verbose", "--preserve-root", "--one-file-system",
 ]); // prettier-ignore
-/** A name found by a leading wildcard could be an option that makes these write or run something. */
-const OPTIONS_CAN_CHANGE = new Set(["sort", "uniq", "rg", "date"]);
 
 export function readPart(words: readonly ShellWord[], folder: string | null, home: string): Deed {
   const [first, ...rest] = words;
@@ -223,11 +224,14 @@ export function readPart(words: readonly ShellWord[], folder: string | null, hom
     const picks: Pick[] = [];
     for (const word of rest) {
       if (!word.dynamic && word.text.startsWith("-")) continue;
-      const pick = pickOf(word, folder, home, !OPTIONS_CAN_CHANGE.has(program));
-      if (pick === null || pick.namesMayBeOptions) return UNKNOWN;
+      // A name found by a leading wildcard could be an option that makes it write or run something.
+      const pick = pickOf(word, folder, home, !hasArgumentRule(program));
+      if (pick === null) return UNKNOWN;
       picks.push(pick);
     }
-    return validateReadOnlyBinArgs(program, texts) && isReadOnlyWords([program, ...texts])
+    // A wildcard may stand for several names: the second one `uniq` is given, it writes.
+    const given = rest.flatMap(({ text, dynamic }) => (dynamic ? [text, text] : [text]));
+    return validateReadOnlyBinArgs(program, given) && isReadOnlyWords([program, ...given])
       ? { kind: "look", picks, folders: true }
       : UNKNOWN;
   }

@@ -163,9 +163,12 @@ export async function askAboutMissionStepHelper(deps: {
   mainWindow: BaseWindow | null;
 }): Promise<boolean | null> {
   const { card, sensitive, signal, mainWindow } = deps;
+  // Where several places are touched, the first line says that they are listed below it.
+  const places = card.facts?.touches.places ?? [];
   const facts = card.facts
     ? `${questionFactRows(card.facts)
         .map((row) => `${row.label.replace(/[^?]$/, "$&:")} ${row.text}`)
+        .concat(places.length > 1 ? `Places: ${places.join("; ")}` : [])
         .concat(card.facts.warnings)
         .join("\n")}\n\n`
     : "";

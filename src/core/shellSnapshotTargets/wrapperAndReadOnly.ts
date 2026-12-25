@@ -311,8 +311,9 @@ export function unwrapSegmentForSnapshot(
   return { ok: false, bin: curBin, args: curArgs, reason: "excessive wrapper nesting" };
 }
 
-export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): boolean {
-  if (bin === "date") {
+/** Programs that only look, except with some of their words: whether they do with these. */
+const ARGUMENT_RULES: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
+  date: (args) => {
     // Bare digits set the clock, as `-s` does.
     let takesValue = false;
     return args.every((a) => {
@@ -324,18 +325,17 @@ export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): b
       takesValue = /^(?:-[^-dfrI]*[dfr]|--date|--file|--reference)$/.test(a);
       return !/^(?:-[^-dfrI]*s|--s)/.test(a);
     });
-  }
+  },
   // bash works out the name of the variable to fill, which can run a command.
-  if (bin === "printf") return !(args[0] ?? "").startsWith("-v");
-  if (bin === "hostname") {
-    // Given a name, or a file with one, it renames the computer.
-    return args.every((a) =>
+  printf: (args) => !(args[0] ?? "").startsWith("-v"),
+  // Given a name, or a file with one, it renames the computer.
+  hostname: (args) =>
+    args.every((a) =>
       /^(?:-[aAdfiIs]+|--(?:alias|all-fqdns|domain|fqdn|long|ip-address|all-ip-addresses|short))$/.test(a),
-    );
-  }
+    ),
   // Writes a compiled magic file.
-  if (bin === "file") return !args.some((a) => /^(?:-[^-]*C|--com)/.test(a));
-  if (bin === "sort") {
+  file: (args) => !args.some((a) => /^(?:-[^-]*C|--com)/.test(a)),
+  sort: (args) => {
     let pastDD = false;
     for (const a of args) {
       if (!pastDD && a === "--") {
@@ -355,8 +355,8 @@ export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): b
       }
     }
     return true;
-  }
-  if (bin === "uniq") {
+  },
+  uniq: (args) => {
     let pastDD = false;
     let positionals = 0;
     for (let i = 0; i < args.length; i += 1) {
@@ -374,12 +374,18 @@ export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): b
       positionals += 1;
     }
     return positionals <= 1;
-  }
-  if (bin === "rg") {
-    // Each of the two names a program that it runs.
-    return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));
-  }
-  return true;
+  },
+  // Each of the two names a program that it runs.
+  rg: (args) => !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a)),
+};
+
+/** Whether some words make this looking program do more than look. */
+export function hasArgumentRule(bin: string): boolean {
+  return Object.hasOwn(ARGUMENT_RULES, bin);
+}
+
+export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): boolean {
+  return !hasArgumentRule(bin) || ARGUMENT_RULES[bin]?.(args) === true;
 }
 
 export function isSafeGitReadOnlyArgs(args: readonly string[]): boolean {
