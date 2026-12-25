@@ -27,7 +27,8 @@ const FILES = [
   "README.md",
   ".hidden/taxes/k",
   "taxes [2026]/june.txt",
-  "app/[draft]*",
+  // Windows has no such name.
+  ...(process.platform === "win32" ? [] : ["app/[draft]*"]),
 ];
 const FOLDERS = [
   "taxes",

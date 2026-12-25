@@ -103,7 +103,9 @@ describe("the folders a loop may be in", () => {
     const paths = reaches.flatMap(({ choices }) =>
       choices.flat().map(({ path, rest }) => (rest.length > 0 ? `*${path}` : path)),
     );
-    return [...new Set(paths)].filter((path) => !path.endsWith("/ls")).sort();
+    // Windows puts the drive in front and turns the slashes round.
+    const plain = paths.map((path) => path.replace(/(?<=^\*?)[A-Z]:/i, "").replaceAll("\\", "/"));
+    return [...new Set(plain)].filter((path) => !path.endsWith("/ls")).sort();
   };
 
   it("are each of them for the first rounds, and then any there may be", () => {
