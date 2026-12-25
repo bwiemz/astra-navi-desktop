@@ -1,4 +1,5 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { classifyReceiptEvidence } from "./runtimeTruth/receiptEvidence.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
   StreamingToolParamGuardError,
@@ -18,7 +19,7 @@ export { StreamingToolParamGuardError, type StreamingParamGuardFailureKind };
  *    grammars for constrained decoding engines.
  * 3. `validateToolArguments` validates incoming nested arguments deterministically.
  * 4. `StreamingJsonParamGuard` aborts runaway/degenerate JSON parameter token loops mid-stream.
- * 5. `ToolLoopGuard` halts exact repeats, alternating `A -> B -> A -> B` cycles,
+ * 5. `ToolLoopGuard` halts repeats that lead nowhere, alternating `A -> B -> A -> B` cycles,
  *    consecutive failures, and repeated malformed-argument attempts.
  */
 
@@ -540,6 +541,8 @@ export interface ToolLoopGuardOptions {
   perToolMaxConsecutiveFailures?: Readonly<Record<string, number>>;
   maxSchemaFailures?: number;
   maxCallsPerTurn?: number;
+  /** How often in a row his request asks for this call: `Infinity` for "until I say stop". */
+  timesAskedFor?: (tool: string, args: Record<string, unknown>) => number;
 }
 
 const DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES: Readonly<Record<string, number>> = {
@@ -556,11 +559,28 @@ interface RecordedCall {
   key: string;
   ok: boolean;
   schemaInvalid: boolean;
+  /** What it answered, where the caller tells. */
+  result: string | undefined;
+  /** Whether other calls may see something else after it. */
+  changes: boolean;
+  /** Whether it lets time pass, after which a look can show something new. */
+  waits: boolean;
+}
+
+const WAITS_RE = /\b(?:sleep|wait|timeout\s+\/t)\b/i;
+
+/** False only for a call after which every other one answers as before. */
+function mayChangeSomething(tool: string, args: Record<string, unknown>): boolean {
+  if (WAITS_RE.test(String(args["command"] ?? ""))) return true;
+  // Scrolling changes nothing, and yet shows another part of the page.
+  if (tool === "operate") return args["action"] !== "controls";
+  const { actionKinds } = classifyReceiptEvidence(tool, args, JSON.stringify(args), "");
+  return !actionKinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
 }
 
 /**
- * Deterministic loop-breaker inspecting every tool call attempt in a turn:
- * catches exact repeats, `A -> B -> A -> B` alternating ping-pong loops,
+ * Deterministic loop-breaker inspecting every tool call attempt in a turn. A loop leads nowhere:
+ * it repeats a call, or two calls in turn, and gets the answers it had. Caught are such repeats,
  * consecutive same-tool failures, and repeated malformed-argument loops.
  */
 export class ToolLoopGuard {
@@ -569,6 +589,7 @@ export class ToolLoopGuard {
   private readonly perToolMaxConsecutiveFailures: Readonly<Record<string, number>>;
   private readonly maxSchemaFailures: number;
   private readonly maxCallsPerTurn: number;
+  private readonly askedFor: ToolLoopGuardOptions["timesAskedFor"];
   private readonly history: RecordedCall[] = [];
   private _schemaRejections = 0;
   private _loopBreaks = 0;
@@ -581,6 +602,11 @@ export class ToolLoopGuard {
       options.perToolMaxConsecutiveFailures ?? DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES;
     this.maxSchemaFailures = Math.max(1, options.maxSchemaFailures ?? 2);
     this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? DEFAULT_MAX_TOOL_STEPS);
+    this.askedFor = options.timesAskedFor;
+  }
+
+  private timesAskedFor(tool: string, args: unknown): number {
+    return this.askedFor?.(tool, isPlainRecord(args) ? args : {}) ?? 1;
   }
 
   private trip(reason: string): LoopCheckDecision {
@@ -597,23 +623,21 @@ export class ToolLoopGuard {
     }
 
     const sig = `${tool}\u0000${canonicalizeArgs(args)}`;
-    const priorSame = this.history.filter((h) => h.key === sig);
-    if (priorSame.length >= this.maxExactRepeats) {
+    const sinceChange = this.history.slice(this.history.findLastIndex((h) => h.waits || (h.ok && h.changes)) + 1);
+
+    // Asked for five times it is called five times; otherwise the same answer again leads nowhere.
+    const timesInVain = this.timesInVain(sig, sinceChange);
+    if (timesInVain >= Math.max(this.maxExactRepeats, this.timesAskedFor(tool, args))) {
       return this.trip(
-        `Loop guard halted "${tool}": called with identical arguments ${priorSame.length} times already.`,
+        `Loop guard halted "${tool}": called with identical arguments ${timesInVain} times already, ` +
+          "each time with the same answer. This call did nothing: tell the user how often it really ran, no more.",
       );
     }
 
-    // Fail-fast if the model failed twice with identical normalized arguments.
-    const consecutiveSameFailed =
-      this.history.length >= 2 &&
-      this.history[this.history.length - 1]?.key === sig &&
-      !this.history[this.history.length - 1]?.ok &&
-      this.history[this.history.length - 2]?.key === sig &&
-      !this.history[this.history.length - 2]?.ok;
-    if (consecutiveSameFailed) {
+    // Fail-fast if the model failed twice with identical arguments and nothing changed in between.
+    if (sinceChange.filter((h) => h.key === sig && !h.ok).length >= 2) {
       return this.trip(
-        `Loop guard halted "${tool}": failed twice in a row with identical arguments.`,
+        `Loop guard halted "${tool}": failed twice with identical arguments and nothing has changed since.`,
       );
     }
 
@@ -639,12 +663,18 @@ export class ToolLoopGuard {
       );
     }
 
+    // An action and a look may take turns for as long as they show anything new.
+    if (this.isGoingInCircles(DEFAULT_MAX_TOOL_STEPS) && this.history.length >= this.timesAskedFor(tool, args)) {
+      return this.trip(
+        `Loop guard halted "${tool}": the last ${DEFAULT_MAX_TOOL_STEPS} calls all gave an answer you already had.`,
+      );
+    }
+
     // Alternating A -> B -> A -> B oscillation check (`B -> A -> B` in history, now attempting `A` again).
-    if (this.history.length >= 3) {
-      const prev1 = this.history[this.history.length - 1];
-      const prev2 = this.history[this.history.length - 2];
-      const prev3 = this.history[this.history.length - 3];
-      if (prev1 && prev2 && prev3 && sig === prev2.key && prev1.key === prev3.key && prev1.key !== sig) {
+    // "Next song", "what is playing", "next song" is none: the one changes what the other sees.
+    const [prev3, prev2, prev1] = sinceChange.slice(-3);
+    if (prev1 && prev2 && prev3 && sig === prev2.key && prev1.key === prev3.key && prev1.key !== sig) {
+      if (prev1.result === prev3.result) {
         return this.trip(
           `Loop guard halted "${tool}": detected alternating cycle (${prev2.tool} <-> ${prev1.tool}).`,
         );
@@ -654,15 +684,51 @@ export class ToolLoopGuard {
     return { allowed: true };
   }
 
-  recordOutcome(tool: string, args: unknown, outcome: { ok: boolean; schemaInvalid?: boolean }): void {
+  /**
+   * How often this call has come back with the answer it gave last, with nothing in between that
+   * could have made it another. A look counts since the last change, anything else in one run.
+   */
+  private timesInVain(key: string, sinceChange: readonly RecordedCall[]): number {
+    const last = this.history.at(-1);
+    const inOneRun = last?.key === key && last.ok && last.changes;
+    if (inOneRun && last.waits) return 0;
+    const seen = inOneRun
+      ? this.history.slice(this.history.findLastIndex((h) => h.key !== key) + 1)
+      : sinceChange.filter((h) => h.key === key);
+    const latest = seen.at(-1);
+    return seen.length - 1 - seen.findLastIndex((h) => h.ok !== latest?.ok || h.result !== latest.result);
+  }
+
+  recordOutcome(
+    tool: string,
+    args: unknown,
+    outcome: { ok: boolean; schemaInvalid?: boolean; result?: string },
+  ): void {
     const schemaInvalid = outcome.schemaInvalid === true;
     if (schemaInvalid) this._schemaRejections += 1;
+    const input = isPlainRecord(args) ? args : {};
     this.history.push({
       tool,
       key: `${tool}\u0000${canonicalizeArgs(args)}`,
       ok: outcome.ok,
       schemaInvalid,
+      result: outcome.result,
+      changes: mayChangeSomething(tool, input),
+      waits: WAITS_RE.test(String(input["command"] ?? "")),
     });
+  }
+
+  /** True when the last `calls` calls all came back with an answer she already had. */
+  private isGoingInCircles(calls: number): boolean {
+    const before = this.history.length - calls;
+    return (
+      before > 0 &&
+      this.history
+        .slice(before)
+        .every((h, i) =>
+          this.history.slice(0, before + i).some((earlier) => earlier.key === h.key && earlier.result === h.result),
+        )
+    );
   }
 
   stats(): {
@@ -670,12 +736,15 @@ export class ToolLoopGuard {
     schemaRejections: number;
     loopBreaks: number;
     lastBreakReason: string | null;
+    /** The turn may end at its step limit, but is not to be carried on in another one. */
+    goingInCircles: boolean;
   } {
     return {
       totalCalls: this.history.length,
       schemaRejections: this._schemaRejections,
       loopBreaks: this._loopBreaks,
       lastBreakReason: this._lastBreakReason,
+      goingInCircles: this.isGoingInCircles(Math.ceil(this.maxCallsPerTurn / 2)),
     };
   }
 }
@@ -738,7 +807,7 @@ export function hardenFunctionsForGrammar(
         }
         const res = String(await fn.handler(rawInput as never));
         const failed = failedPattern ? failedPattern.test(res) : res.startsWith("That failed:");
-        loopGuard?.recordOutcome(toolName, rawInput, { ok: !failed });
+        loopGuard?.recordOutcome(toolName, rawInput, { ok: !failed, result: res });
         return res;
       },
     };

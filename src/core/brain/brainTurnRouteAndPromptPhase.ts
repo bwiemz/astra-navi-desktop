@@ -15,6 +15,7 @@ import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
+import { extractRequestedRepeatCount } from "../repeatRequest.ts";
 import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import {
   MARKS_TAINT_SOURCE,
@@ -388,7 +389,11 @@ export async function assembleToolsAndPromptPhase(
       : message.away
         ? `${AWAY_MARK} `
         : "";
-  const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
+  const loopGuard = new ToolLoopGuard({
+    maxCallsPerTurn: effectiveMaxToolSteps,
+    timesAskedFor: (tool, args) =>
+      extractRequestedRepeatCount(brain.requestOwnWords || ctx.effectiveMessageText, tool, args),
+  });
   ctx.loopGuard = loopGuard;
   const { every: everyTool, selected: selectedTools } = await toolsForTurn(brain, {
     host,

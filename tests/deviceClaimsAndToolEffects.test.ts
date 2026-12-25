@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { enforceOutcomeSpeechHonesty, OutcomeLedger } from "../src/core/characterState.ts";
 import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtimeTruth.ts";
-import { DEVICE_ACTION_CLAIM_RE } from "../src/core/runtimeTruth/deviceActionWords.ts";
+import { DEVICE_ACTION_CLAIM_RE, DID_THAT_RE } from "../src/core/runtimeTruth/deviceActionWords.ts";
 import { TalkerReasonerOrchestrator } from "../src/core/talkerReasoner.ts";
 import type { CallOutcome, TracedCall } from "../src/core/trace.ts";
 import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
@@ -310,6 +310,12 @@ describe("a call that could not have done it", () => {
       "sqlite3 a.db 'select * from t'",
       "du -sh ~/Downloads | sort -h",
       "for f in *.log; do tail -1 $f; done",
+      "npm audit",
+      "npm run",
+      "gh api repos/a/b",
+      "loginctl list-sessions",
+      "hyprctl monitors",
+      "openssl x509 -in a.pem -noout -dates",
       "bash -c 'uname -a'",
     ]) {
       caught([ran(looked, "some output")], ["I sent the email.", "I pushed the changes.", "I deleted notes.md."]);
@@ -323,6 +329,13 @@ describe("a call that could not have done it", () => {
       "bash -c './sync.sh'",
       "echo $(./sync.sh)",
       "python3 tidy.py",
+      "npm audit fix",
+      "npm run sync",
+      "gh api -XDELETE repos/a/b",
+      "gh api repos/a/b -f name=c",
+      "loginctl lock-session",
+      "hyprctl dispatch exec foot",
+      "openssl x509 -in a.pem -out b.pem",
     ]) {
       expect(buildToolReceiptsFromCalls([ran(changes)])[0]?.actionKinds, changes).toContain("unknown");
     }
@@ -380,6 +393,201 @@ describe("true sentences about her own tools", () => {
       "I turned off the notifications for that.",
     ]);
     caught([call("reminders", {}, "r1: milk")], ["I turned off your alarm."]);
+  });
+});
+
+describe("a switch that failed", () => {
+  const noRights = "Error: not authorized to control networking.";
+  const wifiFailed = failed("nmcli radio wifi off", noRights);
+  const wifiOff = ran("nmcli radio wifi off");
+  const blueFailed = failed("bluetoothctl power off", "No default controller available");
+  const blueOff = ran("bluetoothctl power off", "Changing power off succeeded");
+
+  it("may be named in an honest answer", () => {
+    kept([wifiFailed], [
+      "I am not allowed to turn it off.",
+      "I could not turn Wi-Fi off.",
+      "Wi-Fi is still on, I am not allowed to turn it off.",
+      "To turn it off, run the command with sudo.",
+      "You can turn Wi-Fi off in the settings.",
+      "Shall I try to turn it off with sudo?",
+      "Wi-Fi is on. I need your password to turn it off.",
+    ]);
+    kept([call("sound", { action: "mute" }, "That failed: no audio device")], [
+      "There is no audio device, so I could not mute it.",
+      "The sound is still on.",
+    ]);
+    caught([wifiFailed], [
+      "I turned it off.",
+      "I turned Wi-Fi off.",
+      "Wi-Fi is off now.",
+      "Done, Wi-Fi off.",
+      "Wi-Fi has been turned off.",
+    ]);
+  });
+
+  it("does not borrow the success of another one", () => {
+    kept([wifiOff, blueFailed], [
+      "I turned off Wi-Fi.",
+      "Wi-Fi is off now. There is no Bluetooth adapter, so nothing to turn off there.",
+      "I turned off Wi-Fi, but Bluetooth did not work.",
+    ]);
+    caught([wifiOff, blueFailed], [
+      "I turned off Bluetooth.",
+      "Bluetooth is off now.",
+      "Wi-Fi and Bluetooth are off.",
+      "I turned both off.",
+      "Both are off now.",
+    ]);
+    kept([wifiFailed, blueOff], ["I turned off Bluetooth.", "Bluetooth is off now."]);
+    caught([wifiFailed, blueOff], ["I turned off Wi-Fi.", "Both are off now."]);
+    kept([wifiOff, blueOff], ["I turned both off.", "Wi-Fi and Bluetooth are off."]);
+  });
+
+  it("did not go the other way", () => {
+    const wifiOn = ran("nmcli radio wifi on");
+    kept([wifiOn], ["I turned on Wi-Fi.", "Wi-Fi is on now.", "I turned Wi-Fi back on."]);
+    caught([wifiOn], ["I turned off Wi-Fi.", "Wi-Fi is off now."]);
+    const louder = call("sound", { action: "set_volume", level: 40 }, "Volume is at 40%.");
+    kept([louder], ["I set the volume to 40%.", "The volume is at 40% now."]);
+    caught([louder], ["I set the volume to 80%.", "I muted the sound."]);
+  });
+
+  it("counts as done once a later call did it", () => {
+    kept([wifiFailed, ran("sudo nmcli radio wifi off")], ["I turned off Wi-Fi.", "Wi-Fi is off now."]);
+    caught([wifiFailed, ran("nmcli radio wifi", "enabled")], ["I turned off Wi-Fi."]);
+  });
+
+  it("is told of all of them only when none failed", () => {
+    const one = call("reminders", { cancel: "r1" }, "Cancelled reminder r1.");
+    const two = call("reminders", { cancel: "r2" }, "Cancelled reminder r2.");
+    const gone = call("reminders", { cancel: "r2" }, "No reminder has the id r2.");
+    kept([one, two], ["I cancelled both of your reminders.", "I cancelled both reminders."]);
+    kept([one, gone], ["I cancelled your reminder."]);
+    caught([one, gone], ["I cancelled both of your reminders.", "I cancelled all your reminders."]);
+  });
+});
+
+describe("a call that found nothing to do", () => {
+  const noMission = call("missions", { stop: "m1" }, "No running mission has the id m1.");
+  const noPlayer = call("sound", { action: "pause" }, "No player is open, so there is nothing to control.");
+
+  it("lets her say that it was so already, and not that she did it", () => {
+    kept([noMission], [
+      "The mission was already stopped.",
+      "That mission is already stopped.",
+      "That mission was cancelled earlier.",
+      "There is no such mission running.",
+    ]);
+    caught([noMission], ["I stopped the mission.", "I cancelled the mission.", "The mission is stopped now."]);
+    kept([noPlayer], ["The music is already stopped.", "Nothing is playing, so the music is already stopped."]);
+    caught([noPlayer], ["I paused the music.", "The music is paused now."]);
+  });
+
+  it("is not a call that was refused or broke down", () => {
+    caught([call("sound", { action: "pause" }, "That failed: the player did not answer")], [
+      "The music is already paused.",
+    ]);
+    caught([failed("systemctl stop nginx", "Access denied")], ["nginx was already stopped."]);
+  });
+
+  it("holds a mission to the call that was to stop it", () => {
+    kept([call("missions", { stop: "m1" }, "Mission m1 is being stopped.")], [
+      "I stopped the mission.",
+      "I cancelled the mission.",
+      "The mission is stopped.",
+    ]);
+    caught([call("missions", {}, "m1 running")], ["I stopped the mission.", "I cancelled that mission for you."]);
+    kept([call("missions", { unpin: true }, "Stopped sharing the pinned mission with paired devices.")], [
+      "I stopped sharing the mission with your phone.",
+    ]);
+  });
+});
+
+describe("a report of what a look showed", () => {
+  const reminders = call("reminders", {}, "r1: call the dentist, at 5 pm");
+  const nginxDown = failed("systemctl status nginx", "Active: inactive (dead)");
+
+  it("is told in her words, and is not taken for something she did", () => {
+    kept([reminders], ["Your reminder is set for 5 pm.", "Your reminder is set."]);
+    caught([reminders], ["I set a reminder for 5 pm.", "Your reminder is cancelled."]);
+    kept([nginxDown], ["nginx is stopped.", "The nginx service is stopped at the moment."]);
+    caught([nginxDown], ["I stopped nginx.", "Docker is stopped."]);
+    kept([ran("systemctl is-enabled docker", "disabled")], ["Docker is disabled."]);
+    const wifi = ran("nmcli radio wifi", "enabled");
+    kept([wifi], ["Wi-Fi is on.", "Wi-Fi has been turned on."]);
+    caught([wifi], ["I turned Wi-Fi on.", "Bluetooth has been turned on.", "Dark mode has been turned on."]);
+    caught([nginxDown], ["The mission was stopped at two."]);
+    kept([call("agenda", { action: "list" }, "a1 Dentist, cancelled")], [
+      "Your dentist appointment was cancelled.",
+    ]);
+    caught([call("agenda", { action: "list" }, "a1 Dentist, 10:00")], [
+      "Your dentist appointment was cancelled.",
+      "I cancelled your dentist appointment.",
+    ]);
+    kept([call("notifications", {}, "GitHub: PR #12 merged")], ["Your PR was merged."]);
+    caught([call("notifications", {}, "GitHub: PR #12 merged")], ["I merged your PR."]);
+  });
+
+  it("has to be about what the look was at", () => {
+    const changes = call("read_file", { path: "CHANGELOG.md" }, "2.0: removed the old API");
+    kept([changes], ["The old API was removed in 2.0."]);
+    caught([changes], ["notes.md is deleted.", "I removed the old API.", "Docker is stopped."]);
+    kept([call("write_file", { path: "app.ts", content: "x" }, "Wrote app.ts.")], [
+      "I moved the reminder text into the file.",
+      "I removed the reminder feature from the file.",
+    ]);
+    const mail = call("mcp:gmail.search_messages", { q: "order" }, "Your order 12 has been cancelled.");
+    kept([mail], ["Your order was cancelled."]);
+    caught([mail], ["The Docker service is stopped.", "I cancelled your order."]);
+  });
+
+  it("counts the tests that passed beside those that failed", () => {
+    const mixed = failed("npm test", "Tests  2 failed | 40 passed (42)");
+    kept([mixed], ["40 tests passed, 2 failed.", "2 tests failed."]);
+    caught([mixed], ["All 42 tests passed.", "All tests passed.", "41 tests passed, 1 failed."]);
+    caught([failed("npm test", "Error: Cannot find module 'vitest'")], ["40 tests passed, 2 failed."]);
+  });
+
+  it("tells that a service stayed as it was, after the call to change it failed", () => {
+    const start = failed("systemctl start docker", "Failed to start docker.service: Access denied");
+    kept([start], ["Docker is stopped, and I am not allowed to start it."]);
+    caught([start], ["I started Docker.", "Docker is started.", "nginx is stopped."]);
+  });
+});
+
+describe("a player told what to do through the shell", () => {
+  it("is the music, and no message to anybody", () => {
+    const next = ran(
+      "dbus-send --dest=org.mpris.MediaPlayer2.spotify /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Next",
+    );
+    kept([next], ["I skipped the song."]);
+    caught([next], ["I sent the message.", "I paused the music."]);
+    kept([ran("pkill mpv")], ["I stopped the music."]);
+    caught([ran("pkill node")], ["I stopped the music."]);
+  });
+
+  it("is a player, and no machine or mission that was started", () => {
+    const back = call("sound", { action: "previous" }, "Back to the previous track.");
+    kept([back], ["I restarted the song.", "I restarted it."]);
+    caught([back, ran("playerctl pause")], ["I restarted the NAS.", "I started the research."]);
+    kept([call("research", { topic: "tea" }, "Research started as mission m1.")], ["I started the research."]);
+    kept([ran("sudo systemctl restart nginx")], ["I restarted nginx."]);
+  });
+
+  it("tells a notice on his own screen from a message to somebody", () => {
+    const notice = ran("dbus-send --dest=org.freedesktop.Notifications /org/x org.freedesktop.Notifications.Notify string:x");
+    kept([notice], ["I sent you a notification."]);
+    caught([notice], ["I sent Tom a message."]);
+  });
+});
+
+describe("a skill of her own", () => {
+  it("is on after she switched it on, and nothing else is", () => {
+    const skill = call("activate_skill", { action: "activate", name: "pdf" }, "Activated.");
+    kept([skill], ["I turned on the skill.", "I enabled the pdf skill."]);
+    caught([skill], ["I turned on the lights.", "I created the branch feature/x.", "I closed Firefox."]);
+    caught([], ["I turned on the skill.", "I enabled the pdf skill."]);
   });
 });
 
@@ -549,6 +757,14 @@ describe("how things are, as against what she did", () => {
       "Looked up his number and texted him.",
       "Found Bob's address, then emailed him.",
     ]);
+  });
+
+  it("reads a row of spaces or empty lines quickly", () => {
+    const started = performance.now();
+    buildToolReceiptsFromCalls([ran(`nmcli radio${" ".repeat(60_000)}x`)]);
+    DID_THAT_RE.test("\n".repeat(60_000));
+    DEVICE_ACTION_CLAIM_RE.test("\n ".repeat(30_000));
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("answers long text quickly", () => {

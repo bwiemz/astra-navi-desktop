@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import { doingOfState } from "./deviceStates.ts";
 import {
   GUARD_LINES,
   countDistinctVerifiedEntities,
@@ -290,6 +291,9 @@ function formatSingleUnverifiedClaimDenial(
 
   // English deterministic denial statements: every clause is explicitly negated so
   // synthesized replies self-verify cleanly under `CpuSpanVerifier.verifySync`.
+  if (claim.states && claim.states.length > 0) {
+    return `I did not ${claim.states.map(doingOfState).join(" or ")} (cannot confirm that change).`;
+  }
   if (isServiceClaimKind(claim.kind)) {
     const verb =
       claim.kind === "service_start"

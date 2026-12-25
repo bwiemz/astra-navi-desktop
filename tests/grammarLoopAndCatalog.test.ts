@@ -227,6 +227,89 @@ function failDifferent(guard: ToolLoopGuard, tool: string, n: number): void {
   }
 }
 
+describe("loop guard: a loop repeats calls and gets the answers it had", () => {
+  const next = ["sound", { action: "next" }, "Skipped to the next track."] as const;
+  const playing = ["sound", { action: "now_playing" }, "Playing: Song by ABBA"] as const;
+  const wait = ["run_command", { command: "sleep 5" }, "Exit code 0 (success).\n(no output)"] as const;
+  const log = ["run_command", { command: "cat build.log" }, "Exit code 0 (success).\ncompiling"] as const;
+
+  /** How many of these calls run, one after the other, until the first is halted. */
+  function runs(
+    calls: readonly (readonly [tool: string, args: Record<string, unknown>, result: string, ok?: boolean])[],
+    timesAskedFor?: number,
+    maxCallsPerTurn?: number,
+  ): number {
+    const guard = new ToolLoopGuard({
+      ...(timesAskedFor === undefined ? {} : { timesAskedFor: () => timesAskedFor }),
+      ...(maxCallsPerTurn === undefined ? {} : { maxCallsPerTurn }),
+    });
+    const halted = calls.findIndex(([tool, args, result, ok = true]) => {
+      if (!guard.checkBeforeCall(tool, args).allowed) return true;
+      guard.recordOutcome(tool, args, { ok, result });
+      return false;
+    });
+    return halted === -1 ? calls.length : halted;
+  }
+
+  it("lets an action run as often as he asked, and three times otherwise", () => {
+    const five = Array(5).fill(next) as (typeof next)[];
+    expect(runs(five, 5)).toBe(5);
+    expect(runs(five, Infinity)).toBe(5);
+    expect(runs(five)).toBe(3);
+    expect(runs(five, 1)).toBe(3);
+  });
+
+  it("lets a look and an action take turns", () => {
+    expect(runs([next, playing, next, playing, next, playing, next, playing])).toBe(8);
+    expect(runs([log, wait, log, wait, log, wait, log])).toBe(7);
+    const scroll = ["operate", { action: "scroll", amount: 5 }, "Scrolled."] as const;
+    const look = ["look_at_screen", {}, "a page"] as const;
+    expect(runs([scroll, look, scroll, look, scroll, look, scroll, look])).toBe(8);
+    const checkLater = ["run_command", { command: "sleep 5 && cat build.log" }, "compiling"] as const;
+    expect(runs(Array(8).fill(checkLater) as (typeof checkLater)[])).toBe(8);
+  });
+
+  it("lets a look go on while its answer changes", () => {
+    const changing = Array.from({ length: 8 }, (_, i) => [log[0], log[1], `line ${i}`] as const);
+    expect(runs(changing)).toBe(8);
+    expect(runs([log, log, log, log, log])).toBe(3);
+  });
+
+  it("halts looks that take turns and show the same, and a call that keeps failing", () => {
+    const a = ["read_file", { path: "a" }, "text of a"] as const;
+    const b = ["read_file", { path: "b" }, "text of b"] as const;
+    expect(runs([a, b, a, b, a, b])).toBe(3);
+    const refused = ["edit_file", { path: "a", find: "x" }, "That failed: no such text", false] as const;
+    expect(runs([refused, refused, refused])).toBe(2);
+    expect(runs([refused, a, b, refused, b, refused])).toBeLessThan(6);
+    // Once something was changed, the same call is a new try.
+    const wrote = ["write_file", { path: "a", content: "x" }, "Wrote a."] as const;
+    expect(runs([refused, refused, wrote, refused])).toBe(4);
+  });
+
+  it("ends even an action and a look that never show anything new", () => {
+    const rounds = Array.from({ length: 50 }, (_, i) => (i % 2 === 0 ? next : playing));
+    expect(runs(rounds)).toBe(14);
+    expect(runs(rounds, undefined, 50)).toBe(16);
+    const songs = rounds.map((call, i) => (call === next ? next : ([call[0], call[1], `Song ${i}`] as const)));
+    expect(runs(songs, undefined, 50)).toBe(50);
+    expect(runs(Array(30).fill(next) as (typeof next)[], 30, 50)).toBe(30);
+  });
+
+  it("tells a turn that only went in circles, which is then not carried on", () => {
+    const circling = new ToolLoopGuard({ maxCallsPerTurn: 8 });
+    const working = new ToolLoopGuard({ maxCallsPerTurn: 8 });
+    for (let i = 0; i < 8; i += 1) {
+      const [tool, args, result] = i % 2 === 0 ? log : wait;
+      circling.recordOutcome(tool, args, { ok: true, result });
+      working.recordOutcome(tool, args, { ok: true, result: i % 2 === 0 ? `line ${i}` : result });
+    }
+    expect(circling.stats().goingInCircles).toBe(true);
+    expect(working.stats().goingInCircles).toBe(false);
+    expect(new ToolLoopGuard().stats().goingInCircles).toBe(false);
+  });
+});
+
 describe("loop guard: save_task has its own consecutive-failure limit", () => {
   it("lets a 5th differing save_task draft through after 4 refusals", () => {
     const guard = new ToolLoopGuard();
