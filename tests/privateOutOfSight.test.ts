@@ -11,9 +11,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy, type ExclusionPolicyOptions } from "../src/core/exclusionPolicy.ts";
+import { orderGuard } from "../src/core/orderChecks.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
+import { orderFor } from "../src/core/permissions/requestsAndState.ts";
+import { StandingOrders, makeOrder } from "../src/core/standingOrders.ts";
 
 /**
  * Private folders that are not to be seen where the command runs: they are deeper in, only git
@@ -34,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -383,3 +387,82 @@ describe.runIf(process.platform !== "win32")(
     });
   },
 );
+
+describe("a standing order whose check goes through more than could be looked at", () => {
+  const request = {
+    title: "TODOs",
+    command: "grep -rn TODO .",
+    where: "here",
+    tellWhen: "contains",
+    value: "TODO",
+    everyMinutes: 1,
+    repeat: false,
+  };
+  const check = { kind: "command", where: "here", command: request.command } as const;
+
+  it("is not given up, nor said to be private, for that", async () => {
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // One entry is as far as any look gets.
+    const hurried = rules("**/taxes/**", { folderSearch: { maxEntries: 1 } });
+    await expect(orderGuard(hurried)({ ...check, whereName: "", target: "" })).rejects.toThrow(
+      /could not all be compared with the privacy rules/,
+    );
+    let context = rules("**/taxes/**");
+    let now = new Date("2026-01-05T10:00:00Z");
+    const news: string[] = [];
+    let reads = 0;
+    const orders = new StandingOrders(join(home, "orders.json"), {
+      read: () => {
+        reads += 1;
+        return Promise.resolve({ ok: true, text: "nothing" });
+      },
+      mayLook: (one) => orderGuard(context)(one),
+      onNews: ({ reason }) => news.push(reason ?? "looked"),
+      now: () => now,
+    });
+    const tick = async (): Promise<void> => {
+      now = new Date(now.getTime() + 60_000);
+      orders.tick();
+      await orders.whenQuiet();
+    };
+    await orders.start();
+    const made = makeOrder(request, [], now);
+    if (!("order" in made)) throw new Error(made.problem);
+    await orders.add(made.order);
+    context = hurried;
+    await tick();
+    expect([reads, orders.list().length, news]).toEqual([1, 1, []]);
+    expect(warned).toHaveBeenCalledOnce();
+    context = rules("**/taxes/**");
+    await tick();
+    expect(reads).toBe(2);
+    // A private folder that is really there does end it.
+    put("docs/taxes/2026.txt");
+    context = rules("**/taxes/**");
+    await tick();
+    expect([reads, orders.list().length, news]).toEqual([2, 0, ["stopped"]]);
+    orders.dispose();
+  });
+
+  it("is put to the user, unlike one that reads a private folder", async () => {
+    const input = (): Record<string, unknown> => ({
+      title: request.title,
+      command: request.command,
+      where: "here",
+      tell_me_when: "contains",
+      value: "TODO",
+      every_minutes: 5,
+      repeat: false,
+    });
+    const unsure = input();
+    const hurried = rules("**/taxes/**", { folderSearch: { maxEntries: 1 } });
+    expect(await toolVerdict(TOOLS.keepWatch, unsure, hurried)).toMatchObject({ decision: "ask" });
+    expect(orderFor(unsure)?.title).toBe(request.title);
+    put("docs/taxes/2026.txt");
+    const known = input();
+    expect(await toolVerdict(TOOLS.keepWatch, known, rules("**/taxes/**"))).toEqual({
+      decision: "allow",
+    });
+    expect(orderFor(known)).toBeUndefined();
+  });
+});

@@ -214,7 +214,8 @@ export async function evaluateRuleVerdict(
       if (
         order.check.kind === "command" &&
         order.check.where === "here" &&
-        !(await runsWithoutAskingImpl(order.check.command, context))
+        // One that is not known yet is put to the user: it is judged again before every look.
+        (await runsWithoutAskingImpl(order.check.command, context)) === false
       ) {
         return { decision: "allow" };
       }
