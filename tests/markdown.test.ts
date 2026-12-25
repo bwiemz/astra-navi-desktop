@@ -21,7 +21,7 @@ describe("renderMarkdown", () => {
 
   it("renders bold, code and paragraphs", () => {
     expect(renderMarkdown("**Done.** Run `ls -la`\nnext line\n\nSecond")).toBe(
-      "<p><strong>Done.</strong> Run <code>ls -la</code><br>next line</p><p>Second</p>",
+      '<p><strong>Done.</strong> Run <code>ls <span class="word">-la</span></code><br>next line</p><p>Second</p>',
     );
   });
 
@@ -346,6 +346,37 @@ describe("renderMarkdown", () => {
         .replaceAll("&#39;", "'")
         .replaceAll("&quot;", '"'),
     ).toBe(code);
+  });
+
+  it("keeps an option whole in a sentence too, and lets a word too long for a line go on", () => {
+    const inside = (code: string): string =>
+      /<code>(.*)<\/code>/.exec(renderMarkdown(`run \`${code}\` now`))?.[1] ?? "";
+    const kept = (code: string): (string | undefined)[] =>
+      [...inside(code).matchAll(/<span class="word">(.*?)<\/span>/g)].map((found) => found[1]);
+    const letters = (code: string): string =>
+      inside(code)
+        .replace(/<[^>]*>/g, "")
+        .replaceAll("&#39;", "'")
+        .replaceAll("&quot;", '"')
+        .replaceAll("&lt;", "<")
+        .replaceAll("&amp;", "&");
+
+    expect(kept("tar --exclude='*.raw' -x a-b plain")).toEqual([
+      "--exclude=&#39;*.raw&#39;",
+      "-x",
+      "a-b",
+    ]);
+    // Marks that are written with several letters in the page still count as one.
+    expect(kept(`--x=${"'".repeat(20)}`)).toHaveLength(1);
+    const long = `--exclude-from=/srv/${"x-".repeat(30)}end`;
+    expect(kept(long)).toEqual(["--exclude-from="]);
+    expect(kept(`https://a.example/${"x-".repeat(30)}`)).toEqual([]);
+    expect(kept("-".repeat(40))).toEqual(["-".repeat(30)]);
+    for (const code of [long, "tar --exclude='*.raw' -x", 'a "b-c" && d <e-f', "--", "- a", "-"]) {
+      expect(letters(code)).toBe(code);
+    }
+    const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.rich code \.word \{\s+display: inline-block;\s+max-width: 100%;/);
   });
 
   it("gives each line of code an element of its own, with its line end inside", () => {
