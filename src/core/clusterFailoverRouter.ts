@@ -515,9 +515,13 @@ export async function runModelRouterClusterTurn(deps: {
         onTextChunk: request.onTextChunk,
       });
       // A caller that keeps no ledger could not tell a call that already ran from a new one.
-      localEmittedToolCalls = (localRes.toolCalls ?? []).filter(
-        (call) => request.turnLedger !== undefined || !ledger.isHeldRepeat(call.name, call.params),
-      );
+      localEmittedToolCalls = [];
+      for (const call of localRes.toolCalls ?? []) {
+        const isKept = request.turnLedger !== undefined;
+        if (isKept || !(await ledger.isHeldRepeat(call.name, call.params))) {
+          localEmittedToolCalls.push(call);
+        }
+      }
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =
         localRes.truncatedByLength === true || localRes.finishReason === "length";

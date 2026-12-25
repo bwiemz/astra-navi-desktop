@@ -906,6 +906,24 @@ describe("a line the shell could not read", () => {
   });
 });
 
+describe("a check against what was done", () => {
+  it("costs next to nothing, however long the lines are", async () => {
+    const script = (last: string): string =>
+      [...Array.from({ length: 3_000 }, (_, at) => `echo ${at} > f${at}; ./x${at}.sh`), last].join(
+        "\n",
+      );
+    const { ledger } = await handedOver(
+      Array.from({ length: 14 }, (_, at) => ["run_command", sh(script(`./y${at}.sh`))]),
+    );
+    const before = process.cpuUsage();
+    for (let round = 0; round < 5; round += 1) {
+      expect(await ledger.isHeldRepeat("run_command", sh(script("./z.sh")))).toBe(true);
+    }
+    const { user, system } = process.cpuUsage(before);
+    expect((user + system) / 5_000).toBeLessThan(150);
+  });
+});
+
 describe("the same script by another path", () => {
   it.each([
     "$PWD/deploy.sh",
@@ -1128,6 +1146,33 @@ describe("a Home Cluster reply whose peer drops out", () => {
       for (const command of ["./deploy.sh", "./report.sh", "./notify.sh"]) {
         expect(told).toContain(`did ${command}`);
       }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "does not repeat what an earlier prompt of the same turn did, when the caller keeps the ledger",
+    async () => {
+      const { ran, functions, through } = toolbox();
+      const ledger = new ClusterTurnLedger();
+      const rules = { ...askingRules(() => false), ledger };
+      const { session, seen } = await clusterSession(
+        [peerCalls("./deploy.sh"), (sock) => sse(sock, { content: "Deployed." }, "stop"), drops],
+        async (request) => {
+          const call = through(request.tools ?? ({} as ChatSessionModelFunctions));
+          await call("run_command", sh("./deploy.sh", "from the top"));
+          return { text: await call("run_command", sh("./report.sh")) };
+        },
+      );
+      const options = { functions: ledger.guard(functions, rules), repeatedCalls: rules };
+      await session.prompt("Deploy, then write the report", options);
+      ledger.interrupted();
+      expect(await session.prompt("Go on", options)).toContain("did ./report.sh");
+      expect(ran).toEqual(["./deploy.sh", "./report.sh"]);
+      expect(rules.asked).toEqual([]);
+      const told = JSON.stringify(seen[0]?.messages.at(-1));
+      expect(told).toMatch(/ALREADY executed/);
+      expect(told).toContain("did ./deploy.sh");
     },
     testLimit(30_000),
   );
