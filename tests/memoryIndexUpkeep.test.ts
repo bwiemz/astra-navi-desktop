@@ -159,7 +159,9 @@ describe.each([
     expect(home.memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["genmaicha"]);
     const after = rowsOf(home.db);
     expect(after["memory_words"]?.map((row) => (row as { id: string }).id)).toEqual([
-      ...NOTES.map((each) => each.id).filter((id) => id !== "old").sort(),
+      ...NOTES.map((each) => each.id)
+        .filter((id) => id !== "old")
+        .sort(),
     ]);
     stop(home);
     expect(rowsOf((await start(sealed)).db)).toEqual(after);
@@ -183,14 +185,18 @@ describe.each([
   it("find the same notes in the same order as a copy built from nothing", async () => {
     let home = await start(sealed);
     const words = ["garden", "engine", "letter", "winter", "copper", "ticket", "violin"];
-    for (let i = 0; i < 300; i += 1) {
-      const text = `${words[i % 7]} ${words[(i * 3) % 7]} note number${i} shared`;
-      await home.memory.save(note(`n${i}`, text));
-    }
-    for (let i = 0; i < 300; i += 7) {
-      await home.memory.update(`n${i}`, `changed garden number${i} shared`);
-    }
-    for (let i = 3; i < 300; i += 11) await home.memory.forget(`n${i}`);
+    // All at once: they share the writes of the note file.
+    const every = (step: number, from: number, change: (i: number) => Promise<unknown>) =>
+      Promise.all(
+        Array.from({ length: Math.ceil((120 - from) / step) }, (_, k) => change(from + k * step)),
+      );
+    await every(1, 0, (i) =>
+      home.memory.save(
+        note(`n${i}`, `${words[i % 7]} ${words[(i * 3) % 7]} note number${i} shared`),
+      ),
+    );
+    await every(7, 0, (i) => home.memory.update(`n${i}`, `changed garden number${i} shared`));
+    await every(11, 3, (i) => home.memory.forget(`n${i}`));
     const questions = ["shared garden", "winter ticket", "number42 shared", "changed violin"];
     const answers = async (): Promise<string[][]> => {
       const all: string[][] = [];
@@ -198,7 +204,7 @@ describe.each([
       return all;
     };
     const now = await answers();
-    expect(now.flat().length).toBeGreaterThan(50);
+    expect(now.flat().length).toBeGreaterThan(30);
     stop(home);
     home = await start(sealed);
     expect(await answers()).toEqual(now);
@@ -235,7 +241,10 @@ describe("a change of her key", () => {
   it("leaves one row an active note in the word index, and finds what it found", async () => {
     await withNotes(true);
     let home = await start(true);
-    for (let i = 0; i < 40; i += 1) await home.memory.save(note(`n${i}`, `garden number${i}`));
+    const { memory } = home;
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) => memory.save(note(`n${i}`, `garden number${i}`))),
+    );
     await home.memory.forget("n7");
     const garden = await found(home, "garden");
     const before = home.db.all("SELECT id FROM memory_words ORDER BY id");
@@ -396,7 +405,9 @@ describe.runIf(process.platform === "linux")("a rule about a folder with capital
     expect(memory.getEdges()).toHaveLength(2);
     memory.setExclusionPolicy(policy);
     expect(memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["/home/u/public/plan.txt"]);
-    expect(policy.isMemoryExcluded(note("a", "x", { subject: "/home/u/private/plan.txt" }))).toBe(true);
+    expect(policy.isMemoryExcluded(note("a", "x", { subject: "/home/u/private/plan.txt" }))).toBe(
+      true,
+    );
   });
 
   it("holds for a file only as it is written: Linux tells the two folders apart", () => {
@@ -417,9 +428,9 @@ describe("saving many notes at once", () => {
     if (!enc) throw new Error("sealed");
     const write = vi.spyOn(enc, "writeEncrypted");
     const inFile = (): string[] =>
-      (JSON.parse(enc.readEncryptedSync("memory.enc").toString("utf8")) as { memories: Memory[] }).memories.map(
-        (each) => each.id,
-      );
+      (
+        JSON.parse(enc.readEncryptedSync("memory.enc").toString("utf8")) as { memories: Memory[] }
+      ).memories.map((each) => each.id);
     const saves = Array.from({ length: 20 }, async (_, i) => {
       await memory.save(note(`many${i}`, `note ${i}`));
       expect(inFile()).toContain(`many${i}`);

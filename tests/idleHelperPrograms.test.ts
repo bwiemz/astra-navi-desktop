@@ -48,7 +48,9 @@ function enoent(): Error {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+  });
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -66,13 +68,13 @@ describe("a program that is not installed", () => {
     await expect(unlessAbsent("absent-tool", () => Promise.resolve("there now"))).resolves.toBe(
       "there now",
     );
-    await expect(unlessAbsent("absent-tool", () => Promise.resolve("still"))).resolves.toBe("still");
+    await expect(unlessAbsent("absent-tool", () => Promise.resolve("still"))).resolves.toBe(
+      "still",
+    );
   });
 
   it("is looked for at once where the PATH is another", async () => {
-    await expect(
-      unlessAbsent("moved-tool", () => Promise.reject(enoent())),
-    ).rejects.toThrow();
+    await expect(unlessAbsent("moved-tool", () => Promise.reject(enoent()))).rejects.toThrow();
     const path = process.env["PATH"];
     try {
       process.env["PATH"] = `${path}:/opt/moved`;
