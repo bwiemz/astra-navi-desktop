@@ -33,7 +33,8 @@ import {
   type OnnxSpanVerifierAdapter,
   type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
-import { DEVICE_STATE_RE } from "./runtimeTruth/deviceActionWords.ts";
+import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
+import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import type { TracedCall } from "./trace.ts";
 import {
   globalUnifiedActionVerificationAudit,
@@ -529,7 +530,10 @@ export function shouldHoldSentenceForTruthVerification(
   ) {
     return true;
   }
-  if (options.hasTurnEvidence && DEVICE_STATE_RE.test(sentence)) {
+  if (
+    options.hasTurnEvidence &&
+    (DEVICE_STATE_RE.test(sentence) || statesSaidToHold(sentence).length > 0 || DID_THAT_RE.test(sentence))
+  ) {
     return true;
   }
   if (options.hasAsyncVerifier && isZeroToolActionCandidateSentence(sentence)) {

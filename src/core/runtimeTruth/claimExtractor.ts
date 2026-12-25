@@ -10,6 +10,7 @@ import {
   ACTION_COMPLETION_CLAIM_RE,
   ACTOR_ADVERBS,
   ACTOR_SUBJECT_PRESENT_RE,
+  BARE_PAST_VERB_RE,
   BENIGN_EVERYDAY_BANTER_RE,
   BENIGN_MENTAL_NOTE_RE,
   BUILD_CLAIM_RE,
@@ -21,6 +22,7 @@ import {
   CONDITIONAL_OR_NEGATED_PASSIVE_PREFIX_RE,
   DEPLOY_CLAIM_RE,
   DEPLOY_INHERITED_BARE_RE,
+  DONE_TO_A_PERSON_RE,
   EXISTING_MEMORY_PROVENANCE_RE,
   FILE_DELETE_ACTOR_RE,
   FILE_DELETE_PASSIVE_RE,
@@ -77,7 +79,7 @@ import {
   straightApostrophes,
 } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
-import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, type DeviceActionWords } from "./deviceActionWords.ts";
+import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, PUSHED_BACK_RE } from "./deviceActionWords.ts";
 import {
   extractClaimDirectoryHints,
   extractRawFileTargetsFromText,
@@ -492,8 +494,10 @@ function extractDirectClauseCompletionClaims(
   const directoryHints = extractClaimDirectoryHints(clause, fileTargets);
 
   if (
-    matchNotGuardedByPassivePrefix(NOTE_DELETE_CLAIM_RE, clause) ||
-    (options.inheritedActorSubject && matchNotGuardedByPrefix(NOTE_DELETE_INHERITED_SUBJECTLESS_RE, clause))
+    // "I deleted notes.md" is about the file.
+    fileTargets.length === 0 &&
+    (matchNotGuardedByPassivePrefix(NOTE_DELETE_CLAIM_RE, clause) ||
+      (options.inheritedActorSubject && matchNotGuardedByPrefix(NOTE_DELETE_INHERITED_SUBJECTLESS_RE, clause)))
   ) {
     const minReceiptCount = extractClaimMinCardinality(clause, "note_delete");
     claims.push({
@@ -559,7 +563,7 @@ function extractDirectClauseCompletionClaims(
     (matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, clause) ||
       matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, clause) ||
       matchNotGuardedByPassivePrefix(FILE_DELETE_PASSIVE_RE, clause)) &&
-    !matchNotGuardedByPassivePrefix(NOTE_DELETE_CLAIM_RE, clause);
+    (fileTargets.length > 0 || !matchNotGuardedByPassivePrefix(NOTE_DELETE_CLAIM_RE, clause));
   const isFileWrite =
     !isExistingProvenance &&
     (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
@@ -673,13 +677,18 @@ function extractDirectClauseCompletionClaims(
       directoryHints.length === 0 &&
       writeCounts.length === 0 &&
       !/\bfiles?\b/i.test(clause) &&
-      (/\bsaved\s+(?:it|that|this|both)\b/i.test(clause) ||
+      (/\b(?:(?:saved|wrote|put|noted|logged)\s+(?:it|that|this|both|everything)|updated\s+(?:the|your|my)\s+(?:[\w-]+\s+)?(?:log|notes?|agenda|calendar|journal|list|reminders?))\b/i.test(
+        clause,
+      ) ||
         new RegExp(String.raw`\b(?:it|that|this|all|everything|both)${PASSIVE_AUX_REQUIRED}saved\b`, "i").test(
           clause,
         ));
+    // The clipboard is no file, and `clipboard` is the tool that has it among its targets.
+    const onClipboard = writeFileTargets.length === 0 && /\bclipboard\b/i.test(clause);
     claims.push({
       kind: "file_write",
-      targets: writeFileTargets,
+      targets: onClipboard ? ["clipboard"] : writeFileTargets,
+      ...(onClipboard ? { acceptableKinds: ["other"] } : {}),
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
       ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
       ...(writeMin ? { minReceiptCount: writeMin } : {}),
@@ -755,8 +764,9 @@ function extractDirectClauseCompletionClaims(
     claims.push({ kind: "git_commit", targets: [] });
   }
   if (
-    matchNotGuardedByPassivePrefix(GIT_PUSH_CLAIM_RE, clause) ||
-    (options.inheritedActorSubject && matchNotGuardedByPrefix(GIT_PUSH_INHERITED_BARE_RE, clause))
+    !PUSHED_BACK_RE.test(clause) &&
+    (matchNotGuardedByPassivePrefix(GIT_PUSH_CLAIM_RE, clause) ||
+      (options.inheritedActorSubject && matchNotGuardedByPrefix(GIT_PUSH_INHERITED_BARE_RE, clause)))
   ) {
     claims.push({ kind: "git_push", targets: [] });
   }
@@ -1084,9 +1094,6 @@ function isNonNegatedExecutionClause(clause: string): boolean {
   return false;
 }
 
-/** "…, then un-muted him": what is done to a person is not done to the computer. */
-const DONE_TO_A_PERSON_RE = /^\W*(?:(?:and|then|but|so)\s+)*[\w-]+\s+(?:him\b|her\s*(?:[.,;!?]|$))/i;
-
 export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
   const normalized = normalizeTextForTruthChecks(rawSentence);
   const clauses = splitAssertionClauses(normalized);
@@ -1100,7 +1107,7 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
   let siblingClaimsAllPassed = false;
   const factiveAfterCandidates: AssertionClause[] = [];
   // "He got up, paused the music and answered the door": a verb without a subject belongs to
-  // whoever the sentence is about.
+  // whoever the sentence is about. "He is asleep, so the music has been paused" says who did it no more.
   const aboutSomeoneElse = /^\W*(?:he|she|they)\b/i.test(normalized);
 
   for (const clause of clauses) {
@@ -1111,7 +1118,7 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
     if (
       clause.start > 0 &&
       !seenActorSubject &&
-      (aboutSomeoneElse || DONE_TO_A_PERSON_RE.test(clause.text))
+      ((aboutSomeoneElse && BARE_PAST_VERB_RE.test(clause.text)) || DONE_TO_A_PERSON_RE.test(clause.text))
     ) {
       continue;
     }
@@ -1216,18 +1223,6 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
   }
 
   return { clauses, positiveClauses };
-}
-
-/** True when a clause of the sentence, neither asked nor supposed nor denied, says this state holds. */
-export function assertsDeviceState(rawSentence: string, words: DeviceActionWords): boolean {
-  const state = new RegExp(words.state, "i");
-  return splitAssertionClauses(normalizeTextForTruthChecks(rawSentence)).some(
-    (clause) =>
-      !clause.isQuestion &&
-      !isHypotheticalClause(clause.text) &&
-      !isHonestFailureOrNegation(clause.text) &&
-      matchNotGuardedByPassivePrefix(state, clause.text),
-  );
 }
 
 /**

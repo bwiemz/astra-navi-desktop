@@ -1,17 +1,17 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
-import { analyzeSentenceClauses, assertsDeviceState, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
+import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
-import { DEVICE_ACTION_WORDS } from "./runtimeTruth/deviceActionWords.ts";
 import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
+import { falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import {
   NO_VERIFIED_MEMORY_SENTINEL as NO_VERIFIED_MEMORY_SENTINEL_IMPL,
   shouldAbstainMemoryRecall as shouldAbstainMemoryRecallImpl,
@@ -26,8 +26,8 @@ import {
   GUARD_LINES,
   formatClaimLabel,
   inferReceiptActionKinds,
-  lastAttemptFailed,
   matchClaimAgainstReceipts,
+  unsettledFailures,
 } from "./runtimeTruth/receiptMatching.ts";
 import {
   ZERO_TOOL_EXECUTION_PREMISE as ZERO_TOOL_EXECUTION_PREMISE_IMPL,
@@ -217,10 +217,12 @@ export class CpuSpanVerifier {
     ].join(", ");
     let hasFailedSuccessClaim = false;
     // How a thing is now is no claim, except right after the call that was to make it so failed.
-    const failedChanges = DEVICE_ACTION_WORDS.filter((words) => lastAttemptFailed(receipts, words.kind));
+    const failedChanges = unsettledFailures(receipts);
 
     for (const item of sentences) {
-      const falseState = failedChanges.find((words) => assertsDeviceState(item.sentence, words));
+      const falseState = failedChanges
+        .map((failed) => falseStateAfter(item.sentence, failed, verifiedReceipts.length === 0 || allVerifiedReadOnly))
+        .find(Boolean);
       if (falseState) {
         const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
         hasFailedSuccessClaim ||= allFailed;

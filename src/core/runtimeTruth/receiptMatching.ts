@@ -404,50 +404,96 @@ function receiptMatchesClaimBase(
   return true;
 }
 
+function worked(receipt: VerifiedToolReceipt): boolean {
+  return (
+    receipt.postConditionStatus === "verified" && receipt.callOutcome === "done" && receipt.dryRun !== true
+  );
+}
+
+/**
+ * Her own reminders, agenda and notes are only ever changed by a call that is about them, and tests
+ * only pass where tests ran. A build script that says nothing of the kind did not do these.
+ */
+const NEVER_BY_THE_WAY: ReadonlySet<ReceiptActionKind> = new Set([
+  "reminder_create",
+  "reminder_cancel",
+  "calendar_write",
+  "note_save",
+  "note_delete",
+  "test_run",
+]);
+
+/** Kinds that say how a call was made, and nothing of what it was for. */
+const SAYS_NOTHING_OF_ITS_AIM: ReadonlySet<ReceiptActionKind> = new Set([
+  "command",
+  "read_only",
+  "other",
+  "unknown",
+]);
+
+/** True when a call was made for one of these kinds, as its effects or, unread, its own words say. */
+function aimedAt(receipt: VerifiedToolReceipt, kinds: readonly ReceiptActionKind[]): boolean {
+  const effects = inferReceiptActionKinds(receipt);
+  const aims = effects.includes("unknown") ? [...effects, ...(receipt.namedKinds ?? [])] : effects;
+  return kinds.some((kind) => !SAYS_NOTHING_OF_ITS_AIM.has(kind) && aims.includes(kind));
+}
+
 /**
  * True when a call whose effect the check cannot read (a click, a script, a plugin) may be what
- * did one of these kinds of thing. Then nobody can say that it was not done. The last such call
- * decides: one that was meant to do exactly this, and failed after it, settles that it was not.
+ * did one of these kinds of thing. Then nobody can say that it was not done.
+ *
+ * After a call for exactly this failed or was declined, "cannot tell" is not enough: only a later
+ * call that may be a second try at it counts, one that names the kind or the same target. The
+ * same holds where a thing is never done by the way.
  */
 export function unreadEffectMayBack(
   receipts: readonly VerifiedToolReceipt[],
   kinds: readonly ReceiptActionKind[],
+  targets: readonly string[] = [],
 ): boolean {
-  for (let i = receipts.length - 1; i >= 0; i -= 1) {
-    const receipt = receipts[i];
-    if (!receipt || receipt.dryRun === true) continue;
-    const effects = inferReceiptActionKinds(receipt);
-    if (receipt.postConditionStatus === "verified" && receipt.callOutcome === "done") {
-      if (effects.includes("unknown")) return true;
-    } else if (kinds.some((kind) => effects.includes(kind))) {
-      return false;
-    }
-  }
-  return false;
+  const failedAt = receipts.findLastIndex(
+    (receipt) => receipt.dryRun !== true && !worked(receipt) && aimedAt(receipt, kinds),
+  );
+  const unread = receipts
+    .slice(failedAt + 1)
+    .filter((receipt) => worked(receipt) && inferReceiptActionKinds(receipt).includes("unknown"));
+  if (failedAt < 0 && !kinds.every((kind) => NEVER_BY_THE_WAY.has(kind))) return unread.length > 0;
+  const wanted = targets.map((target) => normalizeTargetToken(target)).filter((target) => target.length > 2);
+  return unread.some(
+    (receipt) =>
+      aimedAt(receipt, kinds) ||
+      wanted.some((target) => (receipt.targets ?? []).some((touched) => touched.includes(target))),
+  );
+}
+
+/** Wi-Fi and Bluetooth are both a system setting, and one says nothing of the other. */
+function setsAnotherThing(one: VerifiedToolReceipt, other: VerifiedToolReceipt): boolean {
+  const thing = (receipt: VerifiedToolReceipt): string | undefined =>
+    receipt.meantState?.slice(0, receipt.meantState.lastIndexOf(" "));
+  const [first, second] = [thing(one), thing(other)];
+  return first !== undefined && second !== undefined && first !== second;
 }
 
 /**
- * True when the last call meant to do this kind of thing did not, and nothing since has either
- * looked again or may have done it another way.
+ * The calls meant to change something that failed or were declined, where nothing since has done
+ * it, may have done it another way, or has looked again: how things are then is known from them.
  */
-export function lastAttemptFailed(
-  receipts: readonly VerifiedToolReceipt[],
-  kind: CompletionClaimKind,
-): boolean {
-  const lookedSince = new Set<string>();
-  for (let i = receipts.length - 1; i >= 0; i -= 1) {
-    const receipt = receipts[i];
-    if (!receipt) continue;
-    const effects = inferReceiptActionKinds(receipt);
-    const worked = receipt.postConditionStatus === "verified" && receipt.callOutcome === "done";
-    if (effects.includes(kind)) return !worked && !lookedSince.has(receipt.tool);
-    if (worked && effects.includes("unknown")) return false;
-    // A command that is nothing more than a command only read.
-    if (worked && effects.every((effect) => effect === "read_only" || effect === "command")) {
-      lookedSince.add(receipt.tool);
-    }
-  }
-  return false;
+export function unsettledFailures(receipts: readonly VerifiedToolReceipt[]): VerifiedToolReceipt[] {
+  return receipts.filter((failed, index) => {
+    if (failed.dryRun === true || worked(failed)) return false;
+    const kinds = inferReceiptActionKinds(failed);
+    return !receipts.slice(index + 1).some((later) => {
+      if (aimedAt(later, kinds)) return !setsAnotherThing(failed, later);
+      if (!worked(later) || later.tool !== failed.tool) return false;
+      const effects = inferReceiptActionKinds(later);
+      if (!kinds.includes("command")) return effects.some((effect) => effect === "read_only" || kinds.includes(effect));
+      // Any command is the same tool, so a second look has to be at the same thing.
+      return (
+        effects.every((effect) => effect === "command") &&
+        kinds.some((kind) => later.namedKinds?.includes(kind) === true && !SAYS_NOTHING_OF_ITS_AIM.has(kind))
+      );
+    });
+  });
 }
 
 export function matchClaimAgainstReceipts(
@@ -460,7 +506,8 @@ export function matchClaimAgainstReceipts(
   const countRead =
     (claim.expectedCounts?.length ?? 0) > 0 &&
     allReceipts.some((r) => receiptMatchesClaimKindOnly(r, claim));
-  return !countRead && unreadEffectMayBack(allReceipts, [claim.kind, ...(claim.acceptableKinds ?? [])])
+  return !countRead &&
+    unreadEffectMayBack(allReceipts, [claim.kind, ...(claim.acceptableKinds ?? [])], claim.targets)
     ? { matched: true }
     : match;
 }

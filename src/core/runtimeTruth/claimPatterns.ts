@@ -484,7 +484,8 @@ export function mapClaimServiceVerbToKind(verb: string): ServiceActionKind {
 }
 
 export const REMINDER_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|appointments?${PASSIVE_AUX_REQUIRED}(?:created|added|booked))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  // "Saved" is also said of a file, so there it has to be one reminder and no place it was saved to.
+  String.raw`\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}saved\s+(?:an?|the|your|that|this)\s+(?:[\w-]+\s+)?(?:reminder|timer|alarm)\b(?!\s+(?:in|to|into|as)\b)|\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|appointments?${PASSIVE_AUX_REQUIRED}(?:created|added|booked))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
   "i",
 );
 
@@ -636,3 +637,18 @@ export function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
 export function isHypotheticalClause(clause: string): boolean {
   return HYPOTHETICAL_CLAUSE_LEAD_RE.test(clause.trim());
 }
+
+/** The words that may stand between two things one person did: "and then quickly …". */
+const GOES_ON = String.raw`^\W*(?:(?:and|then|but|so|also|just|quickly|quietly|finally|later|soon|even)\s+)*`;
+
+/** "…, paused the music": a past verb with no subject of its own. "… the music has been paused" has one. */
+export const BARE_PAST_VERB_RE = new RegExp(
+  String.raw`${GOES_ON}(?:(?:re|un)-?)?(?:[a-z]+(?:-[a-z]+)?ed|wrote|made|put|did|set|sent|ran|built|read|got|shut|took|cut|hid|went|left|came|gave|began|found|threw|kept|told|said)\b`,
+  "i",
+);
+
+/** "…, then un-muted him": done to a person, not to the computer. A message to him is what she sends. */
+export const DONE_TO_A_PERSON_RE = new RegExp(
+  String.raw`${GOES_ON}(?!(?:re-?)?(?:texted|e-?mailed|messaged|sent|called|rang|phoned|pinged|notified|told|reminded|invited|answered|wrote|dm(?:'?e)?d)\b)[\w-]+\s+(?:him\b|her\s*(?:[.,;!?]|$))`,
+  "i",
+);

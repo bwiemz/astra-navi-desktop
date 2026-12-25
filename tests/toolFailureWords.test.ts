@@ -15,6 +15,7 @@ describe("how a tool says that nothing happened", () => {
       "Nothing is watched: build watches are not available.",
       "There is no phone paired with this computer yet.",
       "No player is open, so there is nothing to control.",
+      "That window is excluded by your privacy exclusion rules.",
     ]) {
       expect(looksLikeFailedResult(answer), answer).toBe(true);
       expect(isFailedToolResult(answer), answer).toBe(true);
