@@ -52,6 +52,8 @@ const FIXED_SETTINGS: readonly string[] = [
   "core.quotePath=false",
   // With this on, git marks each file it takes in as one it need not look at again.
   "core.ignoreStat=false",
+  // A second list of which commit follows which, that git takes on trust.
+  "core.commitGraph=false",
 ];
 const FIXED_ARGS: readonly string[] = FIXED_SETTINGS.flatMap((setting) => ["-c", setting]);
 
@@ -66,6 +68,8 @@ const FIXED_ENV: Readonly<Record<string, string>> = {
   GIT_OPTIONAL_LOCKS: "0",
   // `refs/replace` makes git show other content than the one a number stands for.
   GIT_NO_REPLACE_OBJECTS: "1",
+  // `info/grafts` gives a commit other parents than it has. There is no such file.
+  GIT_GRAFT_FILE: "/dev/null/none",
   // Some of git's warnings are read, so they must come in English.
   LANGUAGE: "en",
 };
