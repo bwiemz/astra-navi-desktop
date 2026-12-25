@@ -103,20 +103,23 @@ function readList(masked: string, refs: readonly FoundReference[], from: number)
       const isPlace = PLACE_LEAD_RE.test(masked.slice(at, ref.start)) && VERBS.has(behind) && !END_RE.test(rest(end));
       if (items.length === 0 || (goesOn(end) && !isPlace)) item = { start: at, end, joinedAt, ref, ...(file?.[1] ? { file: file[1] } : {}) };
     } else {
-      const words = [...rest(at).matchAll(/[^\s,;!?()]+/g)];
+      let count = 0;
+      let before = "";
       let end = at;
       let action = false;
       let expected = at;
-      for (const [i, m] of words.entries()) {
+      for (const m of rest(at).matchAll(/[^\s,;!?()]+/g)) {
         const start = at + m.index;
-        if (i >= 10 || !/^\s*$/.test(masked.slice(expected, start)) || masked.slice(expected, start).includes("\n")) break;
+        if (count >= 10 || !/^\s*$/.test(masked.slice(expected, start)) || masked.slice(expected, start).includes("\n")) break;
         const word = m[0].replace(/(?<![.:])[.:]+$/, "");
-        const isVerb = VERBS.has(word.toLowerCase()) && !DETERMINER_RE.test(words[i - 1]?.[0] ?? "");
-        if (ITEM_STOP_RE.test(word) || (isVerb && !(i === 0 && strong))) break;
+        const isVerb = VERBS.has(word.toLowerCase()) && !DETERMINER_RE.test(before);
+        if (ITEM_STOP_RE.test(word) || (isVerb && !(count === 0 && strong))) break;
         if (isVerb) action = true;
         end = start + word.length;
         expected = start + m[0].length;
         if (word !== m[0]) break;
+        count += 1;
+        before = m[0];
       }
       if (end > at && goesOn(end)) item = { start: at, end, joinedAt, ...(action ? { action: true as const } : {}) };
     }

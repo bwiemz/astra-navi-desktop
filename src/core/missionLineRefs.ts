@@ -24,42 +24,49 @@ const CLOSING_QUOTE: Readonly<Record<string, string>> = {
   "\u2018": "\u2019",
 };
 
+/** The first place from a position on where `holds` does, or `length`. For positions that only rise it reads the text once. */
+function nextPlace(length: number, holds: (at: number) => boolean): (from: number) => number {
+  let at = -1;
+  return (from) => {
+    if (at < from) for (at = from; at < length && !holds(at); at += 1);
+    return at;
+  };
+}
+
 /**
- * Index of the quote that closes the one at `open`, or -1. A quote followed by a letter is taken
- * for one inside the text ("say "hi"", 'don't'); a single quote with no better match is an
- * apostrophe.
+ * Finds the quote that closes the one at a place, or -1. A quote followed by a letter is taken for
+ * one inside the text ("say "hi"", 'don't'); a single quote with no better match is an apostrophe.
  */
-function closingQuoteIndex(text: string, open: number): number {
-  const opening = text[open] ?? "";
-  const closing = CLOSING_QUOTE[opening];
-  if (closing === undefined) return -1;
-  const single = opening === "'" || opening === "\u2018";
-  let firstCandidate = -1;
-  for (let i = open + 1; i < text.length; i += 1) {
+function closingQuotes(text: string, closing: string, single: boolean): (open: number) => number {
+  const nextLine = nextPlace(text.length, (at) => text[at] === "\n");
+  const nextQuote = nextPlace(text.length, (at) => text[at] === closing && text[at - 1] !== "\\");
+  const nextGood = nextPlace(text.length, (at) => text[at] === closing && text[at - 1] !== "\\" && /^(?:$|[\s)\]},.;:!?])/.test(text.slice(at + 1, at + 2)));
+  return (open) => {
+    const candidate = nextQuote(open + 1);
+    if (candidate === text.length) return -1;
+    const good = nextGood(open + 1);
     // A text in double quotes may have several lines; an apostrophe must not swallow the next one.
-    if (text[i] === "\n" && (single || firstCandidate >= 0)) break;
-    if (text[i] !== closing || text[i - 1] === "\\") continue;
-    const next = text[i + 1];
-    if (next === undefined || /[\s)\]},.;:!?]/.test(next)) return i;
-    if (firstCandidate < 0) firstCandidate = i;
-  }
-  return single ? -1 : firstCandidate;
+    if (good < nextLine(single ? open + 1 : candidate + 1)) return good;
+    return single ? -1 : candidate;
+  };
 }
 
 /** The text with everything in quotes, quotes included, replaced by `QUOTED`. */
 export function maskQuotedText(text: string): string {
   if (!/["'`\u201C\u2018]/.test(text)) return text;
+  const closers = new Map<string, (open: number) => number>();
   let out = "";
   for (let i = 0; i < text.length; i += 1) {
-    const prev = text[i - 1];
-    const mayOpen = prev === undefined || /[\s([{=:,;>]/.test(prev);
-    const end = mayOpen ? closingQuoteIndex(text, i) : -1;
-    if (end < 0) {
-      out += text[i];
-      continue;
+    const quote = text[i] ?? "";
+    const closing = CLOSING_QUOTE[quote];
+    let end = -1;
+    if (closing !== undefined && (i === 0 || /[\s([{=:,;>]/.test(text[i - 1] ?? ""))) {
+      const close = closers.get(quote) ?? closingQuotes(text, closing, quote === "'" || quote === "\u2018");
+      closers.set(quote, close);
+      end = close(i);
     }
-    out += QUOTED.repeat(end - i + 1);
-    i = end;
+    out += end < 0 ? quote : QUOTED.repeat(end - i + 1);
+    if (end >= 0) i = end;
   }
   return out;
 }

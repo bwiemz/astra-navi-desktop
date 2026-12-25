@@ -28,6 +28,14 @@ const REPEATED: readonly (readonly [what: string, start: string, again: string, 
   ["changes in one step", "", "Change a from b to ", "c in a.txt"],
   ["arrows", "", "Change a -> b ", "in a.txt"],
   ["commands", "", "Run npm test and npm run lint and ", ""],
+  ["words that lead to taking it back", "", "wait ", "x"],
+  ["clauses of one word", "", "ab, ", ""],
+  ["steps without a verb", "Leave ", "1. a\n", " alone"],
+  ["low quotes", "", "\u201Ea\u201C ", ""],
+  ["quotes that never close", "Replace foo with ", "\u201C ", ""],
+  ["quotes with a sign right behind them", "", "`z`=> ", ""],
+  ["labels", "", "this : ", "in a.txt"],
+  ["rules about lines that say nothing", "Set port to ", "lines 1-3 do not =>", " in a.txt"],
 ];
 
 describe("the cost of reading a goal", () => {

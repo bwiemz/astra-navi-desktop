@@ -158,7 +158,8 @@ function workspacePaths(names: Iterable<string | undefined>): string[] {
   return [...found.values()];
 }
 
-const firstGroups = (text: string, re: RegExp): string[] => [...text.matchAll(re)].map((m) => m[1] ?? "");
+/** `matchAll` copies the pattern each time, and most clauses name no path at all. */
+const firstGroups = (text: string, re: RegExp): string[] => (text.search(re) < 0 ? [] : [...text.matchAll(re)].map((m) => m[1] ?? ""));
 
 export function extractMentionedFiles(text: string): string[] {
   return workspacePaths(firstGroups(text, SAFE_RELATIVE_FILE_RE));

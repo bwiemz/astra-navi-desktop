@@ -411,7 +411,7 @@ const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?
 /** "Leaving the first one", "but keep the last foo", "skip the second" */
 const KEEPS_ONE_RE = /^(?:(?:and|but|while)\s+)*(?:(?:keep|leav|preserv|without)\w*\s.*\b(?:first|second|third|last|\d+(?:st|nd|rd|th))\b|(?:keep|leav)\w*\s+one\b(?!\s+(?:cop|backup|eye))|(?:skip|ignor|spar|exclud|omit|except|not|do\s+not|don['\u2019]?t)\w*\s(?:[\w'\u2019]+\s+){0,3}(?:first|second|third|fourth|last|\d+(?:st|nd|rd|th))(?:\s+(?:one|match|occurrence|instance|time|mention|place))?\W*$)/i;
 /** What takes the goal back: "Never mind.", "wait, forget that" */
-const TAKES_BACK_RE = /^(?:(?:actually|and|but|no|oh|sorry|wait|hm+|please)\b\s*,?\s*)*(?:never\s*mind|(?:forget|cancel|scratch|undo|stop|skip|drop)(?:\s+(?:about\s+)?(?:it|that|this|all|everything|the\s+(?:whole\s+)?(?:goal|mission|thing)))?|(?:do\s+not|don['\u2019]?t)(?:\s+(?:do\s+(?:it|that|this|anything)|bother|start))?)\W*$/i;
+const TAKES_BACK_RE = /^(?:(?:actually|and|but|no|oh|sorry|wait|hm+|please)\b[\s,]*)*(?:never\s*mind|(?:forget|cancel|scratch|undo|stop|skip|drop)(?:\s+(?:about\s+)?(?:it|that|this|all|everything|the\s+(?:whole\s+)?(?:goal|mission|thing)))?|(?:do\s+not|don['\u2019]?t)(?:\s+(?:do\s+(?:it|that|this|anything)|bother|start))?)\W*$/i;
 
 /** Why a part of a goal that became no step stops the rest of it, or null when it only tells something. */
 function whyUnclear(words: string): string | null {
@@ -648,6 +648,7 @@ export function decomposeNaturalLanguageGoal(
     }
   };
 
+  const wholeGoal = goal.replace(/[\s.!?]+$/, "").toLowerCase();
   for (const clause of orderedClauses) {
     const filesInClause = extractMentionedFiles(clause);
     if (isNegativeClause(clause)) {
@@ -869,7 +870,7 @@ export function decomposeNaturalLanguageGoal(
       elsewhere.push(clause.slice(0, 160));
       continue;
     }
-    if (clause.toLowerCase() === goal.replace(/[\s.!?]+$/, "").toLowerCase()) continue;
+    if (clause.toLowerCase() === wholeGoal) continue;
     const unclear = whyUnclear(clause);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
     else remarks.push(clause.slice(0, 160));

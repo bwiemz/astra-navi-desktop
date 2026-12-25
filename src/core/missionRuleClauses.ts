@@ -252,7 +252,7 @@ export function plainApostrophes(text: string): string {
 }
 
 const QUOTED =
-  /"[^"\n]*"|`[^`\n]*`|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|(?<![\p{L}\p{N}])'[^'\n]+'(?![\p{L}\p{N}])/gu;
+  /"[^"\n]*"|`[^`\n]*`|\u201c[^\u201c\u201d\n]*\u201d|\u2018[^\u2018\u2019\n]*\u2019|(?<![\p{L}\p{N}])'[^'\n]+'(?![\p{L}\p{N}])/gu;
 /** All a quote may hold to be a term used in its own sense. */
 const QUOTED_TERM = /^(?:please\s+)?(?:(?:make\s+)?no\s+(?:changes|edits|writes|modifications)|(?:offline|read)[\s-]+only(?:\s+mode)?|no\s+(?:network|internet|web)(?:\s+access)?)$/i;
 
@@ -1242,8 +1242,10 @@ export const KEPT_STATE = "(?:exactly\\s+)?(?:as\\s+(?:it|they)\\s+(?:is|are|was
 /** Words for the rest of a file. With any other word ("the other Anna") it may be about what the step changes. */
 export const KEPT_THINGS =
   "(?:(?:the|its|their|all|any|every|other|existing|remaining|rest|others?|else|of|it|in|file|and|or|nothing|anything|everything|lines?|text|contents?|comments?|formatting|format|order|indentation|whitespace|endings|settings?|values?|sections?|keys?|entries|INI|JSON|YAML)\\b[\\s,]*)+";
+/** "Keep the box tidy", "keep the server running": what the work is for. */
+const AIMS = "(?:tidy|clean|neat|short|simple|small|lean|fast|quick|readable|consistent|working|running|alive|online|up|on|available|healthy|safe|secure|stable|current|fresh|updated|up[- ]to[- ]date|in (?:sync|order|shape)|organi[sz]ed|sorted|green)";
 /** "Keep the greeting", "preserving the style": how a change is to be made. "Keep a backup" and "keep only x" are work. */
-const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* (?:mode|[a-z]+-only)\\b|(?=.*\\b${KEPT_ANYWAY}\\b)${KEPT_THINGS}(?:${KEPT_STATE})?$)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`, "i");
+const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* (?:(?:mode|[a-z]+-only)\\b|${AIMS}(?:$| (?:and|but|while|when) ))|(?=.*\\b${KEPT_ANYWAY}\\b)${KEPT_THINGS}(?:${KEPT_STATE})?$)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`, "i");
 const KEEPS_WORK_RE = /^(?:(?:and|but|please) )*(?:keep|leave) (?:an?|only|just) /;
 const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
 
@@ -1404,10 +1406,12 @@ const LIMITS_THE_WORK = new RegExp(
 const PROGRAM_NAMED = new RegExp(`\\b${PROGRAM}\\b`, "i");
 
 /** What one clause of a goal forbids; null when it forbids nothing. */
-export function readBan(sentence: string, before = ""): Ban | null {
+export function readBan(sentence: string, before = "", labels = 0): Ban | null {
+  // Each label is read with all that stands behind it.
+  if (labels > 8) return DOUBT;
   const ban = readUnlabelled(sentence, before);
   const [, label = "", labelled] = ban === null ? (LABELLED.exec(sentence.trim()) ?? []) : [];
-  const under = labelled === undefined ? null : readBan(labelled, before);
+  const under = labelled === undefined ? null : readBan(labelled, before, labels + 1);
   if (under === null) return ban;
   // "Fix the exporter: no files may be overwritten" is one job, and "bug: cannot read x" tells of a fault.
   const named = tokenize(label).map((t) => t.word);
