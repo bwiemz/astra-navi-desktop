@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { aboutSize } from "./helperModels.ts";
 import type { LlamaServerCapabilities } from "./llamaServerBackend/types.ts";
 import {
@@ -26,7 +26,7 @@ const GIB = 1024 ** 3;
 
 export type FasterRepliesState = "on" | "ready" | "offered" | "downloading" | "failed" | "off";
 
-/** What Settings and `model.faster.status` show. */
+/** What Settings and `model.faster.status` show. A download that runs is shown before all else. */
 export interface FasterRepliesStatus {
   readonly state: FasterRepliesState;
   /** What is so and, when her replies are not faster, why. */
@@ -69,7 +69,11 @@ export interface FasterRepliesFacts {
     readonly specType: string | null;
     readonly draftPath: string | null;
   } | null;
-  readonly download: { readonly percent: number } | { readonly failure: string } | null;
+  /** The download that runs, also one for a brain she had before, or how this helper's failed. */
+  readonly download:
+    | { readonly draft: PinnedSpeculativeDraftAsset; readonly percent: number }
+    | { readonly failure: string }
+    | null;
   readonly handsOff: boolean;
   readonly offline: boolean;
   /** Free disk space where the brains are kept, and what the download needs with some to spare. */
@@ -149,26 +153,35 @@ export function serverKnowsDraft(
   }
 }
 
+/** What still counts on a helper once a brain was removed. */
+export interface DraftUses {
+  /** The brains she is set to use: chosen, named in the settings file, or added by the owner. */
+  readonly brains: readonly string[];
+  /** The helper named in the settings file. */
+  readonly draftPath: string;
+}
+
 /**
- * The helpers in `modelsDir` whose brain is no longer on this computer. `otherBrains` are the
- * brain files kept elsewhere (added by the owner).
+ * The helper that belonged to the removed brain and that nothing else on this computer uses, or
+ * null. A brain that is set but not here now (another disk, being downloaded again) still counts.
  */
-export function draftsWithoutBrain(
+export function draftLeftBy(
+  removedBrain: string,
   modelsDir: string,
-  otherBrains: readonly string[],
+  uses: DraftUses,
   fileExists: (path: string) => boolean = existsSync,
-): PinnedSpeculativeDraftAsset[] {
-  const here = [
-    ...brainModels().map((model) => join(modelsDir, model.fileName)),
-    ...otherBrains.filter((path) => path !== ""),
-  ].filter(fileExists);
-  const wanted = new Set(here.map((path) => draftForBrain(path, modelsDir, null)?.draft.id));
-  return PINNED_SPECULATIVE_DRAFT_ASSETS.filter(
-    (asset) =>
-      (OWN_DRAFT_KINDS as readonly string[]).includes(asset.specType) &&
-      !wanted.has(asset.id) &&
-      fileExists(join(modelsDir, asset.fileName)),
-  );
+): PinnedSpeculativeDraftAsset | null {
+  const draftOf = (path: string): PinnedSpeculativeDraftAsset | null =>
+    draftForBrain(path, modelsDir, null, () => false)?.draft ?? null;
+  const left = draftOf(removedBrain);
+  if (!left || basename(uses.draftPath).toLowerCase() === left.fileName.toLowerCase()) return null;
+  const others = [
+    ...brainModels()
+      .map((model) => join(modelsDir, model.fileName))
+      .filter((path) => fileExists(path) || fileExists(`${path}.part`)),
+    ...uses.brains.filter((path) => resolve(path) !== resolve(removedBrain)),
+  ];
+  return others.some((path) => draftOf(path)?.id === left.id) ? null : left;
 }
 
 /** Deletes a helper's file with what was kept beside it (its check, a part of a download). */
@@ -197,8 +210,25 @@ const NOT_HER_SERVER: Readonly<Record<Exclude<FasterRepliesServer, "own-server">
   "stand-in": "Off for now: the built-in engine stands in for llama-server.",
 };
 
+const downloadSize = (draft: PinnedSpeculativeDraftAsset): string =>
+  `${aboutSize(megabytes(draft.sizeBytes))} from Hugging Face`;
+
 export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesStatus {
-  const { draft } = facts;
+  const { draft, download } = facts;
+  if (download && "percent" in download) {
+    const what =
+      download.draft.id === draft?.id
+        ? "Downloading"
+        : "Still downloading the helper model of another brain:";
+    return {
+      state: "downloading",
+      detail: `${what} ${downloadSize(download.draft)}, ${download.percent} % done.`,
+      id: download.draft.id,
+      sizeMb: megabytes(download.draft.sizeBytes),
+      blocked: null,
+      onDisk: false,
+    };
+  }
   const base = {
     id: draft?.id ?? null,
     sizeMb: draft ? megabytes(draft.sizeBytes) : null,
@@ -236,14 +266,6 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
     );
   }
 
-  const size = `${aboutSize(megabytes(draft.sizeBytes))} from Hugging Face`;
-  if (facts.download && "percent" in facts.download) {
-    return {
-      ...base,
-      state: "downloading",
-      detail: `Downloading ${size}: ${facts.download.percent} % done.`,
-    };
-  }
   if (facts.draftOnDisk) {
     if (facts.running?.draftPath && basename(facts.running.draftPath) === draft.fileName) {
       return { ...base, state: "on", detail: `On. ${WHAT_IT_DOES}` };
@@ -257,7 +279,7 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
     };
   }
 
-  const failure = facts.download && "failure" in facts.download ? facts.download.failure : null;
+  const failure = download?.failure ?? null;
   const blocked = whyNotNow(facts);
   return {
     ...base,
@@ -265,7 +287,7 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
     blocked,
     detail: [
       failure === null
-        ? `${WHAT_IT_DOES} It needs a one-time download of ${size}. Nothing is fetched until you say yes.`
+        ? `${WHAT_IT_DOES} It needs a one-time download of ${downloadSize(draft)}. Nothing is fetched until you say yes.`
         : `The download did not finish: ${failure}`,
       ...(blocked === null ? [] : [blocked]),
     ].join(" "),

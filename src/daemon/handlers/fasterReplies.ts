@@ -5,9 +5,10 @@ import {
   deleteDraftFile,
   describeFasterReplies,
   draftForBrain,
-  draftsWithoutBrain,
+  draftLeftBy,
   serverKnowsDraft,
   type DraftForBrain,
+  type FasterRepliesFacts,
   type FasterRepliesServer,
   type FasterRepliesStatus,
 } from "../../core/fasterReplies.ts";
@@ -16,6 +17,7 @@ import {
   type ManagedLlamaServerBackend,
 } from "../../core/llamaServerBackend.ts";
 import { downloadModelResumable, probeDiskSpace } from "../../core/modelBundle.ts";
+import type { PinnedSpeculativeDraftAsset } from "../../core/models.ts";
 import { modelsDir } from "../../core/paths.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -45,16 +47,15 @@ export interface FasterRepliesController {
   allow(id: string, options?: { wait?: boolean }): Promise<FasterRepliesStatus>;
   /** Stops its download, or deletes its file. */
   remove(id: string): Promise<FasterRepliesStatus>;
-  /** Deletes the helpers whose brain is no longer on this computer. */
-  removeWithoutBrain(): Promise<void>;
+  /** The files of the brain in `brainPath` were deleted: its helper goes too, unless still used. */
+  brainRemoved(brainPath: string): Promise<void>;
   /** Stops a download; what it fetched is kept, and a later yes goes on from there. */
   dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
 interface Download {
-  readonly id: string;
-  readonly path: string;
+  readonly draft: PinnedSpeculativeDraftAsset;
   readonly abort: AbortController;
   percent: number;
   failure: string | null;
@@ -65,6 +66,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
   const dir = modelsDir(deps.dataPath);
   /** The download that runs or, once it failed, how the last one ended. */
   let download: Download | null = null;
+  const running = (): Download | null => (download?.failure === null ? download : null);
 
   function serverFor(cfg: Config): {
     server: FasterRepliesServer;
@@ -103,8 +105,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
       found && binaryPath && server === "own-server"
         ? await (deps.probeCapabilities ?? probeLlamaServerCapabilities)(binaryPath)
         : null;
-    const running = deps.getServer()?.status() ?? null;
-    const own = found && download?.id === found.draft.id ? download : null;
+    const serverNow = deps.getServer()?.status() ?? null;
     const disk = await probeDiskSpace(dir, found?.draft.sizeBytes ?? 0);
     return describeFasterReplies({
       server,
@@ -115,21 +116,24 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
       totalVramBytes,
       serverKnowsDraft: found !== null && serverKnowsDraft(found.draft, caps),
       choice: draftChoice(managed),
-      running: running?.running
+      running: serverNow?.running
         ? {
-            specType: running.activeSpecType ?? null,
-            draftPath: running.activeDraftModelPath ?? null,
+            specType: serverNow.activeSpecType ?? null,
+            draftPath: serverNow.activeDraftModelPath ?? null,
           }
         : null,
-      download: own
-        ? own.failure === null
-          ? { percent: own.percent }
-          : { failure: own.failure }
-        : null,
+      download: downloadFacts(found?.draft ?? null),
       handsOff: cfg.handsOff,
       offline: deps.isOffline(),
       disk,
     });
+  }
+
+  function downloadFacts(shown: PinnedSpeculativeDraftAsset | null): FasterRepliesFacts["download"] {
+    if (download === null) return null;
+    const { draft, percent, failure } = download;
+    if (failure === null) return { draft, percent };
+    return draft.id === shown?.id ? { failure } : null;
   }
 
   async function currentDraft(): Promise<DraftForBrain | null> {
@@ -141,6 +145,12 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
     id: string,
     options: { wait?: boolean } = {},
   ): Promise<FasterRepliesStatus> {
+    const other = running();
+    if (other !== null && other.draft.id !== id) {
+      throw new Error(
+        "The helper of another brain is still downloading. Stop it, or try again after that.",
+      );
+    }
     const now = await status();
     if (now.id !== id) {
       throw new Error("Her brain has changed since this was offered. Look at the offer again.");
@@ -148,13 +158,8 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
     if (now.state === "offered" || now.state === "failed") {
       if (now.blocked !== null) throw new Error(now.blocked);
       const found = await currentDraft();
-      if (download !== null && download.failure === null) {
-        if (download.id !== id) {
-          throw new Error("The helper of another brain is still downloading. Try again after that.");
-        }
-      } else if (found?.draft.id === id) {
-        start(found);
-      }
+      // Another yes may have started one while this one looked.
+      if (running() === null && found?.draft.id === id) start(found);
     } else if (now.state === "off") {
       throw new Error(now.detail);
     }
@@ -165,8 +170,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
   function start(found: DraftForBrain): void {
     const { draft, path } = found;
     const run: Download = {
-      id: draft.id,
-      path,
+      draft,
       abort: new AbortController(),
       percent: 0,
       failure: null,
@@ -197,18 +201,25 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
   }
 
   async function remove(id: string): Promise<FasterRepliesStatus> {
-    const found = await currentDraft();
-    if (found?.draft.id !== id) {
+    // A download may belong to a brain she had before: it can be stopped all the same.
+    const draft = download?.draft.id === id ? download.draft : (await currentDraft())?.draft;
+    if (draft?.id !== id) {
       throw new Error("Her brain has changed since this was shown. Look at it again.");
     }
-    if (download?.id === id) {
-      download.abort.abort();
-      await download.done;
-      download = null;
-    }
-    await stopUsing(found.path);
-    await deleteDraftFile(found.path);
+    await discard(draft);
     return status();
+  }
+
+  async function discard(draft: PinnedSpeculativeDraftAsset): Promise<void> {
+    const run = download?.draft.id === draft.id ? download : null;
+    if (run) {
+      run.abort.abort();
+      await run.done;
+      if (download === run) download = null;
+    }
+    const path = join(dir, draft.fileName);
+    await stopUsing(path);
+    await deleteDraftFile(path);
   }
 
   /** A server that runs with the file has it open: Windows would refuse to delete it. */
@@ -223,20 +234,22 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
     await server.stop();
   }
 
-  async function removeWithoutBrain(): Promise<void> {
+  async function brainRemoved(brainPath: string): Promise<void> {
     const cfg = deps.config.value;
-    const elsewhere = [
-      cfg.inference.managedLlamaServer?.modelPath ?? "",
-      ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
-    ];
-    for (const draft of draftsWithoutBrain(dir, elsewhere)) {
-      const path = join(dir, draft.fileName);
-      try {
-        await stopUsing(path);
-        await deleteDraftFile(path);
-      } catch (error) {
-        console.warn(`[models] kept ${draft.fileName}:`, error instanceof Error ? error.message : error);
-      }
+    const managed = cfg.inference.managedLlamaServer;
+    const draft = draftLeftBy(brainPath, dir, {
+      brains: [
+        deps.serverChoice(cfg).modelPath ?? "",
+        managed?.modelPath ?? "",
+        ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
+      ],
+      draftPath: managed?.draftModelPath?.trim() ?? "",
+    });
+    if (!draft) return;
+    try {
+      await discard(draft);
+    } catch (error) {
+      console.warn(`[models] kept ${draft.fileName}:`, error instanceof Error ? error.message : error);
     }
   }
 
@@ -257,7 +270,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
     status,
     allow,
     remove,
-    removeWithoutBrain,
+    brainRemoved,
     dispose,
     buildRpcHandlers: () => ({
       "model.faster.status": () => status(),
