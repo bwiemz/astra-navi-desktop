@@ -137,9 +137,9 @@ import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
 import {
   budgetKindOf,
+  carryOnReport,
   type CarryOnSettled,
   createTurnBudget,
-  cutWhole,
   type TurnBudget,
 } from "./turnBudget.ts";
 import type { TracedCall, TracedCheck } from "./trace.ts";
@@ -210,6 +210,7 @@ import {
   getBrainSessionPrivacyState,
   getBrainTaintSnapshot,
   grantBrainCapability,
+  latchBrainComingIn,
   latchBrainScreenSeen,
   latchBrainTaint,
   noteBrainSubWorkerTaint,
@@ -1000,7 +1001,7 @@ export class Brain implements BrainTurnRuntime {
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
-    this.latchComingIn(options);
+    latchBrainComingIn(this, options);
     this.enqueue({
       text: trimmed,
       spoken: false,
@@ -1017,18 +1018,8 @@ export class Brain implements BrainTurnRuntime {
    */
   tellInWords(words: string, told: readonly ToldInWords[]): void {
     if (this.disposed) return;
-    for (const one of told) this.latchComingIn(one);
+    for (const one of told) latchBrainComingIn(this, one);
     this.enqueue({ text: words, spoken: false, event: true, told });
-  }
-
-  private latchComingIn(from: Pick<ToldInWords, "outsideText" | "seenOnScreen">): void {
-    if (from.outsideText) {
-      this.readOutsideText = true;
-      this.externalOutsideText = true;
-      this.nonPulseOutsideText = true;
-      this.nonPulseLanHandoffBlocked = true;
-    }
-    if (from.seenOnScreen) this.latchScreenSeen(from.seenOnScreen);
   }
 
   /** @internal */
@@ -1918,11 +1909,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */
   reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void {
     if (outcome.status === "cancelled") return;
-    const report =
-      outcome.status === "done"
-        ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
-        : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
-    this.announce(cutWhole(report.replace(/\s+/g, " ").trim(), 300), {
+    this.announce(carryOnReport(title, outcome), {
       outsideText: outcome.readOutsideText || readFromOutside(taint),
     });
   }

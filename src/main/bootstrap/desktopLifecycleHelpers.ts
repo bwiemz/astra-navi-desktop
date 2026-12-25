@@ -164,10 +164,13 @@ export async function askAboutMissionStepHelper(deps: {
 }): Promise<boolean | null> {
   const { card, sensitive, signal, mainWindow } = deps;
   const facts = card.facts
-    ? `\n\n${questionFactRows(card.facts)
+    ? `${questionFactRows(card.facts)
         .map((row) => `${row.label.replace(/[^?]$/, "$&:")} ${row.text}`)
-        .join("\n")}`
+        .concat(card.facts.warnings)
+        .join("\n")}\n\n`
     : "";
+  // The command is hers: set in from the edge and after the facts, no line of it reads as one.
+  const command = card.command.replace(/^/gm, "    ");
   const options: Electron.MessageBoxOptions = {
     type: sensitive ? "warning" : "question",
     buttons: ["Allow this step", "Do not allow"],
@@ -175,7 +178,7 @@ export async function askAboutMissionStepHelper(deps: {
     cancelId: 1,
     title: "Astra Navi: a mission is waiting for you",
     message: `Mission "${card.mission}", step ${card.step} of ${card.steps}: ${card.title}`,
-    detail: `On ${card.where}:\n${card.command}${facts}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
+    detail: `${facts}On ${card.where}:\n${command}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
     noLink: true,
     signal,
   };

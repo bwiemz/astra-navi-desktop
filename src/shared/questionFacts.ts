@@ -23,7 +23,7 @@ export interface SentFact {
   answer: "yes" | "no" | "page" | "unknown";
   text: string;
   tone: FactTone;
-  /** Internet addresses written in the command. There may be others. */
+  /** Where on the internet it certainly goes. Empty is no answer: `text` says what is known. */
   hosts: string[];
 }
 
@@ -79,6 +79,11 @@ export const SENT = {
   internet: { answer: "yes", text: "Yes, to the internet", tone: "plain" },
   people: { answer: "yes", text: "Yes, to other people or a service outside", tone: "plain" },
   otherPc: { answer: "yes", text: "Yes, to your other PC", tone: "plain" },
+  otherPcAndOn: {
+    answer: "yes",
+    text: "Yes, to your other PC, and from there to the internet",
+    tone: "plain",
+  },
   phone: { answer: "yes", text: "Yes, to your phone", tone: "plain" },
   brain: {
     answer: "yes",

@@ -5,6 +5,7 @@ import type {
   ReplayTurnView,
   StandingOrderInspectorItem,
 } from "../../../shared/missionControl.ts";
+import { drawingOf } from "./drawing.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -29,11 +30,7 @@ function buildPolicyGraphSvg(graph: PolicyConflictGraph): HTMLElement {
   const svgNs = "http://www.w3.org/2000/svg";
   const rowH = 38;
   const height = Math.max(120, Math.min(440, graph.nodes.length * rowH + 24));
-  const svg = document.createElementNS(svgNs, "svg");
-  svg.setAttribute("width", "680");
-  svg.setAttribute("height", String(height));
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "Policy conflict graph");
+  const svg = drawingOf(680, height, "Policy conflict graph");
 
   const positions = new Map<string, { x: number; y: number }>();
   const leftNodes = graph.nodes.filter((n) => n.kind === "config");

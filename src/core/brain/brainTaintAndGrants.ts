@@ -27,6 +27,7 @@ import { noteScreenSeen } from "../agentTools.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import type { TaintSnapshot } from "./brainTypes.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 
 /** Creates the `MoodStream` wired to `brain`'s `AgentSpecMonitor`, AI Chaperone, and side marks. */
 export function createBrainMoodStream(brain: BrainTurnRuntime): MoodStream {
@@ -199,18 +200,29 @@ export function grantBrainCapability(
   return grant;
 }
 
+function latchOutsideText(brain: BrainTurnRuntime): void {
+  brain.readOutsideText = true;
+  brain.externalOutsideText = true;
+  brain.nonPulseOutsideText = true;
+  brain.nonPulseLanHandoffBlocked = true;
+}
+
+/** Marks the conversation for something she is told that came from outside or from the screen. */
+export function latchBrainComingIn(
+  brain: BrainTurnRuntime,
+  from: Pick<ToldInWords, "outsideText" | "seenOnScreen">,
+): void {
+  if (from.outsideText) latchOutsideText(brain);
+  if (from.seenOnScreen) latchBrainScreenSeen(brain, from.seenOnScreen);
+}
+
 /** Latches screen-capture visual taint unless all captured windows are allowlisted. */
 export function latchBrainScreenSeen(
   brain: BrainTurnRuntime,
   windows: readonly VisualCaptureTarget[],
 ): void {
   const latch = {
-    noteOutsideText: () => {
-      brain.readOutsideText = true;
-      brain.externalOutsideText = true;
-      brain.nonPulseOutsideText = true;
-      brain.nonPulseLanHandoffBlocked = true;
-    },
+    noteOutsideText: () => latchOutsideText(brain),
     noteVisualTaint: (target: VisualCaptureTarget) => {
       brain.visualTaint = { source: target.app ?? target.source };
     },

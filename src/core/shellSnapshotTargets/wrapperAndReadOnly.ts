@@ -313,8 +313,28 @@ export function unwrapSegmentForSnapshot(
 
 export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): boolean {
   if (bin === "date") {
-    return !args.some((a) => a === "-s" || a === "--set" || a.startsWith("--set="));
+    // Bare digits set the clock, as `-s` does.
+    let takesValue = false;
+    return args.every((a) => {
+      if (takesValue) {
+        takesValue = false;
+        return true;
+      }
+      if (!a.startsWith("-")) return a.startsWith("+");
+      takesValue = /^(?:-[^-dfrI]*[dfr]|--date|--file|--reference)$/.test(a);
+      return !/^(?:-[^-dfrI]*s|--s)/.test(a);
+    });
   }
+  // bash works out the name of the variable to fill, which can run a command.
+  if (bin === "printf") return !(args[0] ?? "").startsWith("-v");
+  if (bin === "hostname") {
+    // Given a name, or a file with one, it renames the computer.
+    return args.every((a) =>
+      /^(?:-[aAdfiIs]+|--(?:alias|all-fqdns|domain|fqdn|long|ip-address|all-ip-addresses|short))$/.test(a),
+    );
+  }
+  // Writes a compiled magic file.
+  if (bin === "file") return !args.some((a) => /^(?:-[^-]*C|--com)/.test(a));
   if (bin === "sort") {
     let pastDD = false;
     for (const a of args) {
@@ -356,7 +376,8 @@ export function validateReadOnlyBinArgs(bin: string, args: readonly string[]): b
     return positionals <= 1;
   }
   if (bin === "rg") {
-    return !args.some((a) => a === "--pre" || a.startsWith("--pre="));
+    // Each of the two names a program that it runs.
+    return !args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));
   }
   return true;
 }
