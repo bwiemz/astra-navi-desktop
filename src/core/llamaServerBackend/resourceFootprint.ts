@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { totalmem } from "node:os";
 import { basename } from "node:path";
 import {
+  catalogModelForServer,
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
   findPinnedSpeculativeDraftByFileName,
@@ -59,6 +60,19 @@ export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()):
   if (safeBytes <= 8 * GIB) return 8;
   if (safeBytes <= 16 * GIB) return 12;
   return 16;
+}
+
+/**
+ * The size of one recurrent state; 0 for a catalog model that has none. A model of the user's own
+ * counts like the catalog brain of about its size.
+ */
+function recurrentStateBytesFor(
+  input: Pick<ManagedLlamaResourceFootprintInput, "modelId" | "modelPath">,
+  modelBytes: number,
+): number {
+  const model = catalogModelForServer(input.modelId, input.modelPath);
+  if (model) return model.attentionLayout?.recurrentStateBytes ?? 0;
+  return modelBytes >= 10 * GIB ? 128 * MIB : 64 * MIB;
 }
 
 /** What a draft adds to each checkpoint: its own sliding window (measured 89 MiB for the 9B pair). */
@@ -334,13 +348,14 @@ export function estimateManagedLlamaResourceFootprint(
   // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
   const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
   // Recurrent-state checkpoints (`--ctx-checkpoints`) live in CPU RAM too, up to this many per slot.
-  // A hybrid model of the user's own has no catalog entry: it counts like the 9B brain.
-  const recurrentStateBytes = catalogModel
-    ? (catalogModel.attentionLayout?.recurrentStateBytes ?? 0)
-    : 64 * MIB;
+  // A brain chosen by name comes as a path alone, so its state is looked up by its file. The card's
+  // side keeps its guess from the file's size: it lies above the measured use of the 9B and the
+  // 27B, and the smaller catalog figure would let in the 27B's draft, whose use nobody measured,
+  // where it is refused now. `parallelSlots` is what the server runs: with MTP it can be two.
+  const recurrentStateBytes = recurrentStateBytesFor(input, modelBytes);
   const ctxCheckpointRamBytes =
     recurrentStateBytes > 0
-      ? effectiveSlots *
+      ? Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1))) *
         Math.max(0, Math.trunc(input.ctxCheckpoints ?? 0)) *
         (recurrentStateBytes + (input.draftModelPath ? DRAFT_CHECKPOINT_STATE_BYTES : 0))
       : 0;

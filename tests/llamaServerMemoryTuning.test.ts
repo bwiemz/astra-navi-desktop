@@ -23,6 +23,7 @@ import {
   findCatalogEntry,
   PINNED_SPECULATIVE_DRAFT_ASSETS,
   resolveSpeculativeDraftForModel,
+  ROLLING_MODEL_CATALOG,
   speculativeDraftVramGb,
 } from "../src/core/models.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
@@ -322,6 +323,44 @@ describe("recurrent-state checkpoints", () => {
     const drafted = footprint("9b", { ctxCheckpoints: 16, draftModelPath: PAIRS["9b"].draft });
     expect(drafted.breakdown.ctxCheckpointRamBytes / 32 / MIB).toBeGreaterThanOrEqual(139.6);
     expect(drafted.breakdown.ctxCheckpointRamBytes / 32 / MIB).toBeLessThan(180);
+  });
+
+  it("counts a brain that comes as a path alone by its own state, not the 9B's", () => {
+    // The app names no `modelId` for a brain chosen by name.
+    const byPath = (
+      file: string,
+      extra: Partial<ManagedLlamaResourceFootprintInput> = {},
+    ): ReturnType<typeof footprint> =>
+      footprint("9b", {
+        modelPath: `/models/${file}`,
+        modelId: undefined,
+        modelBytesOverride: 5 * GIB,
+        ctxCheckpoints: 16,
+        ...extra,
+      });
+    for (const { model } of ROLLING_MODEL_CATALOG) {
+      const state = model.attentionLayout?.recurrentStateBytes ?? 0;
+      expect(byPath(model.fileName).breakdown.ctxCheckpointRamBytes, model.fileName).toBe(
+        2 * 16 * state,
+      );
+    }
+    const big = present(findCatalogEntry("qwen3.8-27b")).model;
+    expect(byPath(big.fileName).breakdown.ctxCheckpointRamBytes).toBe(4096 * MIB);
+    // MTP forces one slot only on a server that cannot keep two.
+    expect(byPath(big.fileName, { mtpEnabled: true }).breakdown.ctxCheckpointRamBytes).toBe(
+      4096 * MIB,
+    );
+    expect(
+      byPath(big.fileName, { mtpEnabled: true, parallelSlots: 1 }).breakdown.ctxCheckpointRamBytes,
+    ).toBe(2048 * MIB);
+    // A file that is in no catalog counts like the catalog brain of its size.
+    const own = (bytes: number): number =>
+      byPath("mine.gguf", { modelBytesOverride: bytes }).breakdown.ctxCheckpointRamBytes / MIB;
+    expect(own(6 * GIB)).toBe(2048);
+    expect(own(19 * GIB)).toBe(4096);
+    // What it takes on the card stays at the larger guess, which decides about drafts.
+    const sized = { modelBytesOverride: big.sizeBytes };
+    expect(byPath(big.fileName, sized).vramBytes).toBeGreaterThan(footprint("27b", sized).vramBytes);
   });
 
   it("leaves WASM plugins their memory on small machines", async () => {
