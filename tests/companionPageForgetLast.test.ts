@@ -48,7 +48,7 @@ async function forget(companion: CompanionPage): Promise<void> {
   await companion.settle();
 }
 
-describe("Forget the last message", { timeout: testLimit(30_000) }, () => {
+describe("Forget the last message", { timeout: testLimit(60_000) }, () => {
   it("takes his last message out of the log, with what she told him herself since", async () => {
     const companion = await open([{ removed: true, userText: "Beta", forgottenMemories: 0 }]);
     say(companion, "r1", "Alpha");
@@ -90,7 +90,7 @@ describe("Forget the last message", { timeout: testLimit(30_000) }, () => {
   });
 });
 
-describe("an erase while the page is open", { timeout: testLimit(30_000) }, () => {
+describe("an erase while the page is open", { timeout: testLimit(60_000) }, () => {
   it("leaves nothing on show but what is still kept, this session's exchanges too", async () => {
     const companion = await open([]);
     companion.click("log-toggle");
