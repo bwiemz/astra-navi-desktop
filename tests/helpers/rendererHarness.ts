@@ -1263,8 +1263,11 @@ async function forgetConversationsOn(
   });
   if (response !== 0) return;
   // Stops a reply still being written first: it would be put on record again as it ended.
-  await daemon.forgetPastExchanges();
-  sendToWindow("chat:forgotten");
+  try {
+    await daemon.forgetPastExchanges();
+  } finally {
+    sendToWindow("chat:forgotten");
+  }
 }
 
 /** On a daemon: each dependency is the call `src/main/index.ts` makes on its own daemon. */

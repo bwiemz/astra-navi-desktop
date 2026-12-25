@@ -683,8 +683,12 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         );
       },
       "chat.forgetAll": async () => {
-        await deps.forgetPastExchanges();
-        deps.getIpcServer()?.broadcastEvent("chat:forgotten", {});
+        try {
+          await deps.forgetPastExchanges();
+        } finally {
+          // Also when a file still in use is named: what a window shows is forgotten either way.
+          deps.getIpcServer()?.broadcastEvent("chat:forgotten", {});
+        }
         return { ok: true };
       },
       "chat.getContextTaint": () => {

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { ConversationArchive } from "../../core/archive.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { CompanionStateStore } from "../../core/companionState.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
@@ -129,6 +130,7 @@ export interface SyncConnectorsHandlerDeps {
   getCompanionState?: () => CompanionStateStore | null;
   getLearner?: () => Learner | null;
   getBrain: () => Brain | null;
+  getArchive?: () => ConversationArchive | null;
   getEngine: () => LocalEngine | null;
   getRecall: () => Recall | null;
   getGameWatch: () => GameWatch | null;
@@ -921,6 +923,23 @@ export function createSyncConnectorsHandlers(
     evalLogPaths?: readonly string[];
     reason: string;
   }): Promise<ErasureCascadeExecutionResult> {
+    // A reply being written, an exchange still being kept or a write-up under way would put the
+    // words back into a store this had already erased them from.
+    const brain = deps.getBrain();
+    const holding = brain !== null && !brain.held;
+    if (holding) await brain.hold();
+    try {
+      await deps.getArchive?.()?.whenKept();
+      await deps.getLearner?.()?.settle();
+      return await eraseWithEverythingStill(input);
+    } finally {
+      if (holding) brain.release();
+    }
+  }
+
+  function eraseWithEverythingStill(
+    input: Parameters<typeof executeErasureCascade>[0],
+  ): Promise<ErasureCascadeExecutionResult> {
     return executeCryptographicErasure({
       targetIds: input.targetIds,
       ...(input.compartmentId ? { compartmentId: input.compartmentId } : {}),

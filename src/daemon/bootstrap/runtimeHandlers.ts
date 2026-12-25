@@ -242,6 +242,7 @@ export function createDaemonRuntimeHandlers(
     getCompanionState: () => daemon.getCompanionState(),
     getLearner: () => daemon.getLearner(),
     getBrain: () => daemon.getBrain(),
+    getArchive: () => daemon.getArchive(),
     getEngine: () => daemon.getEngine(),
     getRecall: () => daemon.getRecall(),
     getGameWatch: () => daemon.getGameWatch(),

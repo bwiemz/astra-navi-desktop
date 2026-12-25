@@ -331,42 +331,71 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
     return next;
   }
 
+/**
+ * Forgets every past exchange, wherever it is kept. One file that another program has open never
+ * keeps the rest from being forgotten: each step is done, and what could not be is then named.
+ * Those with an owner running here are written over by it once the file is free.
+ */
 export async function forgetDaemonPastExchanges(self: DaemonRuntimeHost): Promise<void> {
     const brain = self.brain;
     if (brain?.isTurnActive()) {
       brain.interrupt();
       await brain.whenIdle();
     }
-    if (brain) {
-      await brain.newConversation({ keepLoaded: true });
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "conversation.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "conversation.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    if (self.learner) {
-      await self.learner.clear();
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "journal.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "journal.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    if (self.companionState) {
-      await self.companionState.forget();
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "companion-state.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "companion-state.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    await self.heldForLater?.forget();
-    await self.archive?.clear();
-    self.handoffContinuity?.clearThread();
+    const unfinished: { what: string; error: unknown; finishes: boolean }[] = [];
+    const step = async (
+      what: string,
+      work: () => unknown,
+      finishes = false,
+    ): Promise<void> => {
+      try {
+        await work();
+      } catch (error) {
+        console.warn(`[daemon] ${what} could not be forgotten yet:`, error);
+        unfinished.push({ what, error, finishes });
+      }
+    };
+    const removeFiles = async (stem: string): Promise<void> => {
+      if (!self.dataPath) return;
+      await rm(join(self.dataPath, `${stem}.enc`), { force: true });
+      await rm(join(self.dataPath, `${stem}.json`), { force: true });
+    };
+    const { learner, companionState } = self;
+    await step(
+      "the conversation",
+      () =>
+        brain
+          ? brain.newConversation({ keepLoaded: true, forgetSaved: true })
+          : removeFiles("conversation"),
+      Boolean(brain),
+    );
+    await step(
+      "her journal",
+      () => (learner ? learner.clear() : removeFiles("journal")),
+      Boolean(learner),
+    );
+    await step(
+      "her sense of how things stand between you",
+      () => (companionState ? companionState.forget() : removeFiles("companion-state")),
+      Boolean(companionState),
+    );
+    await step("what she held for later", () => self.heldForLater?.forget());
+    await step("the record of past exchanges", () => self.archive?.clear());
+    await step("the thread carried between devices", () => self.handoffContinuity?.clearThread());
     self.traces.clear();
     self.awayTraces.clear();
-    await Promise.all([self.traceFile.clear(), self.trainingSink.clear()]);
+    await step("the record of her replies", () => self.traceFile.clear());
+    await step("the examples set aside for training", () => self.trainingSink.clear());
+    if (unfinished.length === 0) return;
+    const names = unfinished.map(({ what }) => what);
+    const last = names.pop() ?? "";
+    const list = names.length > 0 ? `${names.join(", ")} and ${last}` : last;
+    throw new Error(
+      unfinished.every(({ finishes }) => finishes)
+        ? `Not everything is forgotten yet: ${list} could not be cleared, because the file cannot be opened right now (another program may be using it). The rest is gone, and this is finished as soon as the file is free. If you close Astra Navi before then, forget them again next time.`
+        : `Not everything is forgotten yet: ${list} could not be cleared. The rest is gone. Try again in a moment.`,
+      { cause: unfinished[0]?.error },
+    );
   }
 
 export async function quiesceDaemonForProfileReplace(self: DaemonRuntimeHost, options: { timeoutMs?: number } = {}): Promise<void> {

@@ -836,6 +836,12 @@ export class ConversationArchive {
     };
   }
 
+  /** Resolves once each exchange handed over so far is kept (or could not be). */
+  async whenKept(): Promise<void> {
+    await Promise.allSettled([...this.adding]);
+    await this.writeChain;
+  }
+
   /** Forgets every past conversation, those still being kept as this is called included. */
   async clear(): Promise<void> {
     this.assertWritable();
