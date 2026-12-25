@@ -13,6 +13,7 @@ import {
   isWebApp,
   judgeToolbar,
   judgeTopLines,
+  mayBeTyped,
   mayLackToolbar,
   toolbarStrip,
   type ToolbarVerdict,
@@ -449,10 +450,13 @@ export function createDesktopTools(
                   ) {
                     return "excluded";
                   }
-                  const address = addressFromControls(list?.controls ?? [], win);
+                  const controls = list?.controls ?? [];
+                  const address = addressFromControls(controls, win);
                   if (address !== null) {
-                    const browserAt = withScheme(address);
-                    return exclusionPolicy.isExcluded({ browserAt }) ? "excluded" : "allowed";
+                    if (exclusionPolicy.isExcluded({ browserAt: withScheme(address) })) return "excluded";
+                    // The page on show may still be the bank its title names.
+                    const isElsewhere = onlyTitleNamesBank(win) && mayBeTyped(address, controls);
+                    return isElsewhere ? "unknown" : "allowed";
                   }
                   // The address the browser link gives was judged with the window's title.
                   return !isBrowserWindow(win) || services.activeBrowserUrl?.(win)

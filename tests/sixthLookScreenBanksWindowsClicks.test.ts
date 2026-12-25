@@ -1161,6 +1161,29 @@ describe("the title of a page", () => {
     }
   });
 
+  it("counts while another address is only being typed: the page on show is still the old one", async () => {
+    const typing = (value: string) => () => ({
+      controls: [{ ...field("Address and search bar", value), focused: true }],
+      text: [],
+    });
+    const editor = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+    for (const wholeScreen of [false, true]) {
+      const bank = ordered(titled("Online banking"));
+      const typed = await look(bank, { controls: typing("youtube.com"), wholeScreen });
+      expect([typed.pictures, typed.said]).toEqual([0, expect.stringMatching(PRIVATE)]);
+      expect((await look(bank, { controls: at("youtube.com"), wholeScreen })).pictures).toBe(1);
+      // A page whose title names no bank is read as ever.
+      const other = await look(ordered(titled("Weather")), { controls: typing("youtube.com"), wholeScreen });
+      expect(other.said).toMatch(/^What is on the screen/);
+    }
+    const beside = titled("Online banking", { active: false, x: 960, width: 960 });
+    const { masks } = await look(ordered(editor, beside), {
+      controls: (title) => (title === beside.title ? typing("youtube.com")() : null),
+      wholeScreen: true,
+    });
+    expect(masks).toEqual([{ x: 960, y: 0, width: 960, height: 1080 }]);
+  });
+
   it("counts for the browser beside the window looked at only while its address is not known", async () => {
     const code = win({ app: "Code", title: "notes.md", active: true, width: 960 });
     const beside = titled("How to open a bank account", { active: false, x: 960, width: 960 });

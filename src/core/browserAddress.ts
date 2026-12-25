@@ -225,6 +225,14 @@ export function addressFromControls(
   return places.size === 1 ? ([...places][0] ?? null) : null;
 }
 
+/**
+ * Whether `address`, taken from these controls, may only be typed and not gone to: the cursor is
+ * still in its field. A browser takes it out of there when it opens the page.
+ */
+export function mayBeTyped(address: string, controls: readonly Control[]): boolean {
+  return controls.some((control) => control.focused === true && placeIn(control) === address);
+}
+
 /** Where a browser window keeps its tabs, address and bookmarks. */
 export function toolbarStrip(win: WindowDetail): ScreenRect {
   const y = win.clientY ?? win.y;
