@@ -356,7 +356,7 @@ export class OnnxVoice implements VoiceBackend {
         : uncut;
       const runGenerate = async (
         clause: string,
-        opts: { voice: string; speed: number },
+        opts: { voice: string; speed: number; signal?: AbortSignal },
       ): Promise<{ audio: Float32Array; sampling_rate: number }> => {
         const generate = () => tts.generate(clause, opts);
         const sound = await (pool ? pool.withLease(this.onnxPoolSessionId, generate) : generate());
@@ -373,11 +373,13 @@ export class OnnxVoice implements VoiceBackend {
       for (let i = 0; i < clauses.length; i += 1) {
         const clause = clauses[i];
         if (!clause) continue;
+        if (context?.signal?.aborted) return;
         try {
           const began = performance.now();
           const audio = await runGenerate(clause, {
             voice: resolved.kokoroVoice,
             speed,
+            ...(context?.signal ? { signal: context.signal } : {}),
           });
           this.noteTime(clause, performance.now() - began);
           const goesOn = i + 1 < clauses.length || context?.continues === true;
@@ -395,6 +397,7 @@ export class OnnxVoice implements VoiceBackend {
           };
         } catch (error) {
           if (error instanceof HelperModelNotDownloadedError) throw error;
+          if (context?.signal?.aborted) return;
           // The clauses after it are still spoken.
           failures.push(error);
         }

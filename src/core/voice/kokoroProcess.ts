@@ -44,8 +44,7 @@ const REST_AFTER_DEATHS_MS = 60_000;
 
 /**
  * How long the process may take before it counts as stuck: for a clause so long, and so much more
- * for each letter of it. A slow computer with a busy processor needs a small part of that. It is
- * counted from when the clause's turn has come.
+ * for each letter of it. A slow computer with a busy processor needs a small part of that.
  */
 const CLAUSE_PATIENCE_MS = 30_000;
 const LETTER_PATIENCE_MS = 1_000;
@@ -64,9 +63,11 @@ class VoiceProcessEnded extends Error {
 }
 
 interface Waiter {
+  id: number;
   resolve(sound: VoiceSound | undefined): void;
   reject(error: Error): void;
-  patienceMs: number;
+  /** Runs out when the process has taken too long over it. */
+  patience: NodeJS.Timeout;
 }
 
 /**
@@ -98,6 +99,9 @@ export function voiceProcessEnv(
  * One voice process and the model in it. It starts again by itself when it is needed and has
  * ended: a request it ended on, or before, is made once more, and only then given up on. One that
  * no longer answers is ended, and counts as that.
+ *
+ * It is given one clause at a time, because it cannot be told to forget one: the others wait here,
+ * where they can still be taken back, and are not lost with it when it ends.
  */
 export class KokoroProcess implements KokoroLikeEngine {
   private readonly load: Omit<KokoroLoad, "mayDownload">;
@@ -110,10 +114,10 @@ export class KokoroProcess implements KokoroLikeEngine {
   /** Settles once the process of the moment has the model; null while there is none. */
   private running: Promise<void> | null = null;
   private loaded = false;
-  /** What was asked and not yet answered, in the order in which the process works it off. */
-  private readonly waiting = new Map<number, Waiter>();
-  /** Runs out when the first of `waiting` has taken too long. */
-  private patience: NodeJS.Timeout | null = null;
+  /** Settles when every clause asked for so far has been made or given up. */
+  private turn: Promise<void> = Promise.resolve();
+  /** What the process has been asked and has not yet answered. */
+  private waiting: Waiter | null = null;
   private lastId = 0;
   private deaths = 0;
   private lastDeathAt = 0;
@@ -148,16 +152,29 @@ export class KokoroProcess implements KokoroLikeEngine {
     return this.retried(() => this.up());
   }
 
-  generate(text: string, options: { voice: string; speed?: number }): Promise<VoiceSound> {
-    return this.retried(async () => {
-      await this.up();
-      const { voice, speed } = options;
-      const patienceMs = CLAUSE_PATIENCE_MS + text.length * LETTER_PATIENCE_MS;
-      const sound = await this.ask({ kind: "say", text, voice, speed }, patienceMs);
-      this.deaths = 0;
-      if (!sound) throw new Error("The process that makes her voice sent no sound.");
-      return sound;
-    });
+  generate(
+    text: string,
+    options: { voice: string; speed?: number; signal?: AbortSignal },
+  ): Promise<VoiceSound> {
+    const { voice, speed, signal } = options;
+    const made = this.turn.then(() =>
+      this.retried(async () => {
+        signal?.throwIfAborted();
+        await this.up();
+        signal?.throwIfAborted();
+        const patienceMs = CLAUSE_PATIENCE_MS + text.length * LETTER_PATIENCE_MS;
+        const sound = await this.ask({ kind: "say", text, voice, speed }, patienceMs);
+        this.deaths = 0;
+        if (!sound) throw new Error("The process that makes her voice sent no sound.");
+        return sound;
+      }),
+    );
+    // Not the sound itself: that would stay in memory until the next clause.
+    this.turn = made.then(
+      () => undefined,
+      () => undefined,
+    );
+    return made;
   }
 
   /** Ends the process for good, whatever it is doing. Settles once it is gone. */
@@ -270,29 +287,19 @@ export class KokoroProcess implements KokoroLikeEngine {
     patienceMs: number,
   ): Promise<VoiceSound | undefined> {
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject, patienceMs: this.patienceMs ?? patienceMs });
-      // Behind others its time has not begun, and asking again and again must not lengthen theirs.
-      if (this.waiting.size === 1) this.watch(child);
+      const patience = setTimeout(() => {
+        this.lose(
+          child,
+          new VoiceProcessEnded(
+            "The process that makes her voice stopped answering, so it was ended.",
+            this.started,
+          ),
+        );
+        child.kill("SIGKILL");
+      }, this.patienceMs ?? patienceMs);
+      this.waiting = { id, resolve, reject, patience };
       this.holdOpen(child);
     });
-  }
-
-  /** Ends a process that takes too long over the first of what it was asked. */
-  private watch(child: ChildProcess): void {
-    if (this.patience) clearTimeout(this.patience);
-    this.patience = null;
-    const [first] = this.waiting.values();
-    if (!first) return;
-    this.patience = setTimeout(() => {
-      this.lose(
-        child,
-        new VoiceProcessEnded(
-          "The process that makes her voice stopped answering, so it was ended.",
-          this.started,
-        ),
-      );
-      child.kill("SIGKILL");
-    }, first.patienceMs);
   }
 
   /** `child` is gone, and not because it was put away. */
@@ -304,10 +311,10 @@ export class KokoroProcess implements KokoroLikeEngine {
   }
 
   private take(answer: VoiceAnswer, child: ChildProcess): void {
-    const waiter = this.waiting.get(answer.id);
-    if (!waiter) return;
-    this.waiting.delete(answer.id);
-    this.watch(child);
+    const waiter = this.waiting;
+    if (waiter?.id !== answer.id) return;
+    clearTimeout(waiter.patience);
+    this.waiting = null;
     this.holdOpen(child);
     if (answer.ok) {
       waiter.resolve(answer.sound);
@@ -320,7 +327,7 @@ export class KokoroProcess implements KokoroLikeEngine {
 
   /** A voice at rest does not keep a program running that has nothing else to do. */
   private holdOpen(child: ChildProcess): void {
-    if (this.waiting.size > 0) {
+    if (this.waiting) {
       child.ref();
       child.channel?.ref();
     } else {
@@ -330,14 +337,14 @@ export class KokoroProcess implements KokoroLikeEngine {
   }
 
   private forget(reason: Error): void {
-    if (this.patience) clearTimeout(this.patience);
-    this.patience = null;
     this.child = null;
     this.running = null;
     this.loaded = false;
-    const waiters = [...this.waiting.values()];
-    this.waiting.clear();
-    for (const waiter of waiters) waiter.reject(reason);
+    const waiter = this.waiting;
+    this.waiting = null;
+    if (!waiter) return;
+    clearTimeout(waiter.patience);
+    waiter.reject(reason);
   }
 }
 
@@ -368,8 +375,14 @@ function finishingFirst(engine: KokoroLikeEngine): KokoroLikeEngine {
   let making: Promise<unknown> = Promise.resolve();
   return {
     generate: (text, options) => {
-      const sound = making.then(() => engine.generate(text, options));
-      making = sound.catch(() => undefined);
+      const sound = making.then(() => {
+        options.signal?.throwIfAborted();
+        return engine.generate(text, options);
+      });
+      making = sound.then(
+        () => undefined,
+        () => undefined,
+      );
       return sound;
     },
     dispose: async () => {

@@ -39,6 +39,8 @@ export interface SpeechContext {
   continues?: boolean;
   /** How much of her speech is made and not yet heard, in milliseconds, as of now. */
   soundAheadMs?: () => number;
+  /** Ends when nobody waits for this speech any more: what is not begun by then is not made. */
+  signal?: AbortSignal;
 }
 
 /** For speech gathered whole before any of it is heard: cutting its start off gains nothing. */

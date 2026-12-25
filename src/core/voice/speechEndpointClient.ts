@@ -807,7 +807,7 @@ export class Apache20StreamingPcmTalker {
           options.text,
           lang,
           prosody,
-          options.context,
+          { ...options.context, signal: options.signal },
         )) {
           if (options.signal.aborted) {
             this.drainAudioBuffer();

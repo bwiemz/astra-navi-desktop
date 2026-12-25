@@ -571,9 +571,11 @@ export class DaemonVoice {
     let total = 0;
     let sampleRate = 24_000;
     let heardUntil = 0;
-    const context: SpeechContext = request.heardAsMade
-      ? { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) }
-      : HEARD_WHOLE;
+    const ofThese = (): number => Math.max(0, heardUntil - performance.now());
+    const context: SpeechContext = {
+      ...(request.heardAsMade ? { soundAheadMs: ofThese } : HEARD_WHOLE),
+      signal: localAbort.signal,
+    };
     let clauses: AsyncIterator<SpokenAudio> | null = null;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
@@ -620,7 +622,9 @@ export class DaemonVoice {
       }
       return { samples, sampleRate, voice: plan.voice };
     } finally {
-      // Not waited for, as above. A clause still being made is thrown away when it is there.
+      // Not waited for, as above: the voice lets go of what it has not begun, so that the next
+      // request waits for one unwanted clause at most.
+      localAbort.abort();
       clauses?.return?.().catch(() => undefined);
       request.signal?.removeEventListener("abort", onExternalAbort);
       if (this.activeAbort === localAbort) this.activeAbort = null;
