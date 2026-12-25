@@ -153,7 +153,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
         talk.removeAllViews();
         live = null;
         List<OfflineTurnQueue.Turn> turns = OfflineTurnQueue.recent(activity, MOST_SHOWN);
-        List<String> outbox = activity.nativeOutbox();
+        List<Outbox.Message> outbox = Outbox.all(activity.prefs);
         if (turns.isEmpty() && outbox.isEmpty() && here.isEmpty()) {
             TextView hello =
                     Ui.body(
@@ -195,9 +195,9 @@ final class OfflineChatScreen implements ScreenStack.Screen {
             Ui.add(talk, words, 8f);
             if (said == running) live = words;
         }
-        for (int i = 0; i < outbox.size(); i++) {
-            talk.addView(mine(outbox.get(i), true));
-            talk.addView(waitingLine(i, outbox.get(i)));
+        for (Outbox.Message message : outbox) {
+            talk.addView(mine(message.text, true));
+            talk.addView(waitingLine(message));
         }
     }
 
@@ -228,7 +228,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
         return line;
     }
 
-    private View waitingLine(int index, String text) {
+    private View waitingLine(Outbox.Message message) {
         LinearLayout line = new LinearLayout(activity);
         line.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         line.addView(Ui.meta(activity, activity.getString(R.string.waiting_to_send)));
@@ -238,7 +238,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                         R.string.remove,
                         Ui.Level.TEXT,
                         view -> {
-                            activity.removeFromNativeOutbox(index, text);
+                            Outbox.drop(activity.prefs, message.id);
                             fill();
                         }));
         return line;

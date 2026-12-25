@@ -26,6 +26,15 @@ final class ForPc {
         }
     }
 
+    /** The PC this phone belongs to now, for words that are not on their way. */
+    static ForPc now() {
+        synchronized (LOCK) {
+            ForPc pc = new ForPc();
+            pc.over = true;
+            return pc;
+        }
+    }
+
     /** How many messages have neither been taken by the PC nor been kept for it. */
     static int underway() {
         synchronized (LOCK) {

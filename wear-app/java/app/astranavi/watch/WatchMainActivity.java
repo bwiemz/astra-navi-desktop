@@ -86,6 +86,9 @@ public final class WatchMainActivity extends Activity {
     private String said;
     /** Written and not sent yet: it stays when sending fails or another page opens. */
     private String draft = "";
+    /** The draft as it was sent last without an answer: sent once more, it is the same message. */
+    private String outgoing = "";
+    private String outgoingId;
     private long lastSeen;
 
     private ImageView homeFace;
@@ -186,6 +189,8 @@ public final class WatchMainActivity extends Activity {
         if (next != Page.HOME && talk == Talk.LISTENING) talkIs(Talk.IDLE);
         EditText writing = findViewById(R.id.watch_message);
         if (writing != null) draft = writing.getText().toString();
+        // Given up. The same words written later are another message.
+        if (!draft.trim().equals(outgoing)) outgoing = "";
         ambientController.rest(frame);
         page = next;
         questionCommand = null;
@@ -937,14 +942,19 @@ public final class WatchMainActivity extends Activity {
             return;
         }
         String pc = WatchStationClient.pairedPc(this);
+        if (!prompt.equals(outgoing)) {
+            outgoing = prompt;
+            outgoingId = WatchStationClient.newMessageId();
+        }
+        String id = outgoingId;
         startSending();
         inBackground(
                 "astra-watch-ptt-text",
                 () -> {
                     WatchStationClient.PttResult direct =
-                            WatchStationClient.sendPushToTalkText(this, prompt, pc);
+                            WatchStationClient.sendPushToTalkText(this, prompt, pc, id);
                     if (WatchStationClient.mayGoOverPhone(direct)
-                            && WearPhoneRelayClient.relayPttText(this, prompt, pc).ok) {
+                            && WearPhoneRelayClient.relayPttText(this, prompt, pc, id).ok) {
                         direct =
                                 new WatchStationClient.PttResult(true, 200, prompt, "", "", null);
                     }
@@ -955,6 +965,7 @@ public final class WatchMainActivity extends Activity {
 
     /** These words have arrived. Others may have been written since. */
     private void sent(String words) {
+        if (words.equals(outgoing)) outgoing = "";
         if (words.equals(draft.trim())) draft = "";
         EditText writing = findViewById(R.id.watch_message);
         if (writing != null && words.equals(writing.getText().toString().trim())) {

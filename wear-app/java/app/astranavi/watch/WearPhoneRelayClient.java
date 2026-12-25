@@ -163,8 +163,11 @@ final class WearPhoneRelayClient {
         return dispatchEnvelope(context, env);
     }
 
-    /** @param pc the PC these words were said to: a phone that belongs to another one refuses them */
-    static RelayAttempt relayPttText(Context context, String text, String pc) {
+    /**
+     * @param pc the PC these words were said to: a phone that belongs to another one refuses them
+     * @param id the one they were sent to the PC with, which may have them without having answered
+     */
+    static RelayAttempt relayPttText(Context context, String text, String pc, String id) {
         if (text == null || text.trim().isEmpty()) {
             return record(
                     context,
@@ -176,7 +179,7 @@ final class WearPhoneRelayClient {
                 meantFor(
                         pc,
                         WatchTalk.hash(context),
-                        buildEnvelope("ptt", "", false, false, clipped, ""));
+                        buildEnvelope("ptt", id, false, false, clipped, ""));
         return dispatchEnvelope(context, env);
     }
 

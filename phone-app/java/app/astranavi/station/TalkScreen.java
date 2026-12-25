@@ -430,7 +430,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native promptLen=" + text.length());
         ForPc pc = ForPc.message();
-        run(() -> settle(pc, () -> askInWriting(text, pc)), "astra-native-ptt-text");
+        Outbox.Message message = Outbox.Message.of(text);
+        run(() -> settle(pc, () -> askInWriting(message, pc)), "astra-native-ptt-text");
     }
 
     /** Asks, and then either way nothing of it is under way any more. */
@@ -445,11 +446,12 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     }
 
     /** Words that cannot be answered now are not lost: they wait on this phone and go out later. */
-    private void askInWriting(String text, ForPc pc) {
+    private void askInWriting(Outbox.Message message, ForPc pc) {
         Reply answer;
         try {
+            JSONObject body = new JSONObject().put("id", message.id).put("text", message.text);
             // The PC takes up to eight seconds, and then says itself that the answer comes later.
-            answer = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 10_000, pc);
+            answer = post(body.put("waitForReplyMs", 8_000), 10_000, pc);
         } catch (Exception err) {
             answer = Reply.failed(err.getClass().getSimpleName());
         }
@@ -461,21 +463,21 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         }
         if (activity.address() != null && reply.needsSignIn && isThere()) {
             // Her page takes what waits here with it as soon as the person has signed in.
-            if (pc.whileStill(() -> activity.enqueueNativeOutbox(text))) {
+            if (pc.whileStill(() -> Outbox.keep(activity.prefs, message))) {
                 show(State.READY, activity.getString(R.string.ptt_sign_in_written));
             }
             return;
         }
         if (!pc.whileStill(() -> markAway(reply.reason))) return;
         if (OnDeviceLlmEngine.findModelFile(activity) == null) {
-            leaveForPc(text, pc);
+            leaveForPc(message, pc);
             return;
         }
         show(State.THINKING, activity.getString(R.string.offline_chat_thinking));
         OnDeviceLlmEngine.ReplyResult res =
                 OnDeviceLlmEngine.generateOfflineReply(
                         activity,
-                        text,
+                        message.text,
                         64,
                         partial -> show(State.THINKING, partial));
         final boolean good = res.ok && !res.reply.isEmpty();
@@ -483,7 +485,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             if (!pc.whileStill(
                     () ->
                             OfflineTurnQueue.enqueue(
-                                    activity, text, res.reply, "offline", res.modelName))) {
+                                    activity, message.text, res.reply, "offline", res.modelName))) {
                 return;
             }
             refreshWidgets();
@@ -504,7 +506,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + " queued="
                         + queued);
         if (!good) {
-            leaveForPc(text, pc);
+            leaveForPc(message, pc);
             return;
         }
         activity.root.post(
@@ -515,9 +517,12 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 });
     }
 
-    /** Keeps the words for the PC and opens the screen that shows them and can take them back. */
-    private void leaveForPc(String text, ForPc pc) {
-        if (!pc.whileStill(() -> activity.enqueueNativeOutbox(text))) return;
+    /**
+     * Keeps the words for the PC and opens the screen that shows them and can take them back. The
+     * PC may have them already, when only its answer did not come: it knows them by their id.
+     */
+    private void leaveForPc(Outbox.Message message, ForPc pc) {
+        if (!pc.whileStill(() -> Outbox.keep(activity.prefs, message))) return;
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;

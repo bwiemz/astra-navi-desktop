@@ -460,8 +460,9 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     token = null;
     session = null;
     clearSignedIn();
+    // What the app keeps stays, for when this phone is paired with the same PC again.
     outboxItems = [];
-    keep(OUTBOX_KEY, null);
+    saveOutbox();
     renderOutbox();
     try { if (app && typeof app.setAlertPolling === "function") app.setAlertPolling(false, ""); } catch (e) { /* ignore */ }
     try { if (app && typeof app.setDeviceToken === "function") app.setDeviceToken(""); } catch (e) { /* ignore */ }

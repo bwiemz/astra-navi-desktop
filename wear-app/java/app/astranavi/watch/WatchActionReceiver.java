@@ -135,13 +135,14 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                 } else if (ACTION_PTT.equals(action)) {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
                                     String pc = WatchStationClient.pairedPc(context);
+                                    String id = WatchStationClient.newMessageId();
                                     WatchStationClient.PttResult res =
                                             WatchStationClient.sendPushToTalkText(
-                                                    context, text, pc);
+                                                    context, text, pc, id);
                                     if (WatchStationClient.mayGoOverPhone(res)) {
                                         WearPhoneRelayClient.RelayAttempt relay =
                                                 WearPhoneRelayClient.relayPttText(
-                                                        context, text, pc);
+                                                        context, text, pc, id);
                                         if (relay.ok) {
                                             res =
                                                     new WatchStationClient.PttResult(
@@ -182,7 +183,8 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                         WearPhoneRelayClient.relayPttText(
                                                 context,
                                                 intent.getStringExtra(EXTRA_TEXT),
-                                                WatchStationClient.pairedPc(context));
+                                                WatchStationClient.pairedPc(context),
+                                                WatchStationClient.newMessageId());
                                     } else if ("dismiss".equals(op)) {
                                         WearPhoneRelayClient.relayDismiss(
                                                 context,

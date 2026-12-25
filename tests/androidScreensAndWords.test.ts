@@ -212,21 +212,23 @@ describe("the microphone is on only while the screen says so", () => {
 
 describe("what a person has written is not lost", () => {
   it("when the PC cannot take it now: every way out of Talk is an answer or the list for the PC", () => {
-    const ask = method(phone("TalkScreen"), "private void askInWriting(String text, ForPc pc)");
+    const ask = method(phone("TalkScreen"), "private void askInWriting(Outbox.Message message, ForPc pc)");
     const ways = ask.replaceAll("if (!activity.alive()) return;", "").split("return;");
     expect(ways.length).toBeGreaterThan(4);
     for (const way of ways.slice(0, -1)) {
       // The one other way out: the phone went to another PC meanwhile, and these words stay behind.
       expect(way).toMatch(
-        /replied\(reply|activity\.enqueueNativeOutbox\(text\)|leaveForPc\(text, pc\)|if \(!pc\.(?:still\(\)\) |whileStill\([^{]*\) *\{?\s*)$/,
+        /replied\(reply|Outbox\.keep\(activity\.prefs, message\)|leaveForPc\(message, pc\)|if \(!pc\.(?:still\(\)\) |whileStill\([^{]*\) *\{?\s*)$/,
       );
     }
     expect(ways.at(-1)).toContain("State.REPLIED");
     expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain(
-      "if (!pc.whileStill(() -> activity.enqueueNativeOutbox(text))) return;",
+      "if (!pc.whileStill(() -> Outbox.keep(activity.prefs, message))) return;",
     );
+    // What is kept has the id it was sent with: the PC may have it although no answer came.
+    expect(ask).toContain('.put("id", message.id).put("text", message.text)');
     // The PC itself takes eight seconds to say that the answer comes later. Hung up on before
-    // that, it would get the same words twice.
+    // that, she would be asked in vain.
     const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+), pc\)/.exec(ask) ?? [];
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
@@ -240,7 +242,7 @@ describe("what a person has written is not lost", () => {
       adopt,
       "if (belongsToAnother(print)) {",
       "ForPc.leave(",
-      "remove(KEY_OUTBOX)",
+      "Outbox.clear(prefs);",
       "OfflineTurnQueue.clearAll(this);",
       // Nor does the phone go on telling what the other PC was working on.
       "CompanionStateStore.forgetPc(this);",
@@ -248,12 +250,12 @@ describe("what a person has written is not lost", () => {
       "} else {",
       "belongTo(at, print);",
     );
-    expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
+    expect(adopt.match(/Outbox\./g)).toHaveLength(1);
     expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
     expect(adopt.match(/forgetPc\(/g)).toHaveLength(1);
     const belong = method(main, "private void belongTo(String at, String print)");
     inOrder(belong, "if (!isPairedWith(at, print)) {", "putString(KEY_FINGERPRINT, print)");
-    expect(belong).not.toMatch(/KEY_OUTBOX|clearAll\(/);
+    expect(belong).not.toMatch(/Outbox\.|clearAll\(/);
     // Both ways of asking say so before the yes, with the number.
     const pairing = phone("PairingFlow");
     for (const question of ["void ask(int before,", "void confirmMeshPairing("]) {
@@ -277,6 +279,17 @@ describe("what a person has written is not lost", () => {
     const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
     expect(method(watch, "private void showWrite(")).toContain("draft");
     expect(method(watch, "private void sent(")).toContain('draft = "";');
+    // Sent again, or by way of the phone, it is the same message to the PC.
+    const send = method(watch, "private void sendTextPttAsync(");
+    inOrder(send, "if (!prompt.equals(outgoing)) {", "newMessageId();", "String id = outgoingId;");
+    inOrder(send, "sendPushToTalkText(this, prompt, pc, id)", "relayPttText(this, prompt, pc, id)");
+    expect(method(watch, "private void sent(")).toContain('if (words.equals(outgoing)) outgoing = "";');
+    // Given up and written anew it is another one, or the PC would answer the first again.
+    inOrder(
+      method(watch, "LinearLayout open(Page next, Runnable back)"),
+      "draft = writing.getText().toString();",
+      'if (!draft.trim().equals(outgoing)) outgoing = "";',
+    );
   });
 
   it("when the phone is turned, or the same screen is asked for again", () => {

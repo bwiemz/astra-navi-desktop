@@ -175,6 +175,9 @@ interface FakeApp {
   stopVoice?(): void;
   cancelVoice?(): void;
   takeNativeOutbox?(): string;
+  waitingMessages?(): string;
+  keepMessage?(id: string, text: string): void;
+  dropMessage?(id: string): void;
   setDeviceToken?(token: string): void;
   openCompanionSettings?(): void;
   openOfflineMode?(): void;
@@ -5526,6 +5529,127 @@ describe("one line above the message box, and the sheets", () => {
     await greeted(again);
     for (let sent = 0; sent < 25; sent += 1) await settle();
     expect(said(again)).toEqual([...kept, ...fromApp]);
+  });
+
+  describe("in an app that keeps what waits", () => {
+    interface Waiting {
+      id: string;
+      text: string;
+    }
+    /** `list` is the app's, as its own screens show and change it too. */
+    function keepingApp(list: Waiting[]): FakeApp {
+      return {
+        ...fakeApp(),
+        waitingMessages: () => JSON.stringify(list),
+        keepMessage: (id, text) => {
+          list.push({ id, text });
+        },
+        dropMessage: (id) => {
+          list.splice(0, list.length, ...list.filter((one) => one.id !== id));
+        },
+        takeNativeOutbox: vi.fn(() => "[]"),
+      };
+    }
+    const shown = (page: Page): string[] =>
+      page
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent);
+    async function away(app: FakeApp): Promise<Page> {
+      const page = openPage({ paired: true, app });
+      await settle();
+      await page.signIn();
+      const stream = await greeted(page);
+      page.down = true;
+      stream.end();
+      await settle();
+      return page;
+    }
+    const write = async (page: Page, text: string): Promise<void> => {
+      page.byId("say").value = text;
+      page.byId("say-form").fire("submit");
+      await settle();
+    };
+
+    it("leaves every message with the app, where the page of another address finds it", async () => {
+      const list: Waiting[] = [];
+      const app = keepingApp(list);
+      const page = await away(app);
+      await write(page, "remind me of the dentist");
+      expect(shown(page)).toEqual(["remind me of the dentist"]);
+      expect(list.map(({ text }) => text)).toEqual(["remind me of the dentist"]);
+      expect(page.storedEver.get("aichan.station.outbox") ?? []).toEqual([]);
+
+      // Nothing of the first page's own store is there at the new address.
+      const { id } = list[0] ?? { id: "" };
+      const moved = openPage({ paired: true, app });
+      await settle();
+      await moved.signIn();
+      expect(shown(moved)).toEqual(["remind me of the dentist"]);
+      await greeted(moved);
+      expect(moved.asked.filter(({ path }) => path === "/say").map(({ body }) => body)).toEqual([
+        { id, text: "remind me of the dentist" },
+      ]);
+      expect(list).toEqual([]);
+      expect(moved.byId("outbox").hidden).toBe(true);
+      expect(app.takeNativeOutbox).not.toHaveBeenCalled();
+    });
+
+    it("hands over what a page kept itself before, once", async () => {
+      const list = [{ id: "from-a-screen", text: "one" }];
+      const stored = { "aichan.station.outbox": JSON.stringify([{ id: "from-the-page", text: "two" }]) };
+      const page = openPage({ paired: true, app: keepingApp(list), stored });
+      await settle();
+      expect(list).toEqual([
+        { id: "from-a-screen", text: "one" },
+        { id: "from-the-page", text: "two" },
+      ]);
+      await page.signIn();
+      await greeted(page);
+      expect(said(page)).toEqual(["one", "two"]);
+      expect(list).toEqual([]);
+    });
+
+    it("sends nothing that was taken back on a screen of the app, and at once what was left there", async () => {
+      const list: Waiting[] = [];
+      const page = await away(keepingApp(list));
+      for (const text of ["never send me", "send me"]) await write(page, text);
+      list.shift();
+      page.down = false;
+      page.byId("retry").click();
+      await settle();
+      await greeted(page);
+      expect(said(page)).toEqual(["send me"]);
+
+      list.push({ id: "from-a-screen", text: "me too" });
+      page.window["astraNaviWaiting"]?.();
+      await settle();
+      expect(said(page)).toEqual(["send me", "me too"]);
+      expect(list).toEqual([]);
+    });
+
+    it("deletes them when the person unpairs the phone or clears the list, and not when the PC does", async () => {
+      const list: Waiting[] = [];
+      const page = await away(keepingApp(list));
+      await write(page, "one");
+      await write(page, "two");
+      page.byId("outbox-clear").click();
+      expect(list).toEqual([]);
+
+      await write(page, "three");
+      page.down = false;
+      page.streamRefusal = { status: 401, data: { error: "This device is not paired with her." } };
+      page.byId("retry").click();
+      await settle();
+      expect(page.byId("pair").hidden).toBe(false);
+      expect(list.map(({ text }) => text)).toEqual(["three"]);
+
+      const again = await away(keepingApp(list));
+      list.push({ id: "from-a-screen", text: "four" });
+      again.byId("forget").click();
+      again.byId("forget").click();
+      expect(list).toEqual([]);
+    });
   });
 
   it("pushes no waiting message out for a new one", async () => {

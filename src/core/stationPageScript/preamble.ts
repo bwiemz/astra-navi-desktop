@@ -132,6 +132,9 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   // The phone app, when this page is inside it: it can keep a key behind the phone's own
   // fingerprint or face check, and hand it back after that check.
   var app = window.AstraNaviApp || window.AiChanApp || null;
+  // Whether what waits for the PC is kept by the app. Its own screens show and take the same
+  // messages, and a page's store is another one at each address of the PC.
+  var appKeeps = !!app && typeof app.waitingMessages === "function";
   var promptedToUnlock = false; // the phone's check is put up by itself once per opening
   var waitingToUnlock = false;  // the app left the foreground while the sign-in screen was up
   var RETRY_BASE_MS = 1000;

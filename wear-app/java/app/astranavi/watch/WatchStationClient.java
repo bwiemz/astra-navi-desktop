@@ -9,6 +9,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
@@ -947,14 +948,20 @@ final class WatchStationClient {
         return prefs(context).getString(KEY_FINGERPRINT, "");
     }
 
+    /** The PC takes words with the same id once, however often and whichever way they come. */
+    static String newMessageId() {
+        return UUID.randomUUID().toString();
+    }
+
     /** @param pc the PC these words were said to; another one never gets them */
-    static PttResult sendPushToTalkText(Context context, String text, String pc) {
+    static PttResult sendPushToTalkText(Context context, String text, String pc, String id) {
         if (text == null || text.trim().isEmpty()) {
             return new PttResult(false, 400, "", "", "neutral", context.getString(R.string.problem_other));
         }
         try {
             JSONObject body =
                     new JSONObject()
+                            .put("id", id)
                             .put("text", text.trim())
                             .put("waitForReplyMs", WAIT_FOR_REPLY_MS);
             return postPttJson(context, body, pc);
@@ -970,6 +977,7 @@ final class WatchStationClient {
         try {
             JSONObject body =
                     new JSONObject()
+                            .put("id", newMessageId())
                             .put("audioBase64", Base64.encodeToString(wavBytes, Base64.NO_WRAP))
                             .put("mimeType", "audio/wav")
                             .put("waitForReplyMs", WAIT_FOR_REPLY_MS);
@@ -994,38 +1002,44 @@ final class WatchStationClient {
         if (talk.isEmpty()) {
             return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
         }
-        HttpsURLConnection conn = null;
-        try {
-            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-            conn = WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt");
-            conn.setReadTimeout(WAIT_FOR_REPLY_MS + 10_000);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setRequestProperty("X-Session", talk);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload);
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        for (boolean again = false; ; again = true) {
+            boolean asked = false;
+            HttpsURLConnection conn = null;
+            try {
+                conn = WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt");
+                conn.setReadTimeout(WAIT_FOR_REPLY_MS + 10_000);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                conn.setRequestProperty("X-Session", talk);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setFixedLengthStreamingMode(payload.length);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(payload);
+                }
+                asked = true;
+                int status = conn.getResponseCode();
+                if (status == 401) {
+                    WatchTalk.ended(context, talk);
+                    return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
+                }
+                if (status < 200 || status >= 300) {
+                    return new PttResult(false, status, "", "", "neutral", context.getString(R.string.problem_other));
+                }
+                JSONObject json = new JSONObject(readBody(conn));
+                String transcript = json.optString("transcript", "");
+                String reply = json.optString("reply", "");
+                String mood = json.optString("mood", "happy");
+                return new PttResult(true, status, transcript, reply, mood, null);
+            } catch (Exception err) {
+                // The PC may have the words and only its answer got lost: asked again, it repeats it.
+                if (asked && !again) continue;
+                return new PttResult(false, 0, "", "", "offline", context.getString(R.string.problem_no_answer));
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-            int status = conn.getResponseCode();
-            if (status == 401) {
-                WatchTalk.ended(context, talk);
-                return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
-            }
-            if (status < 200 || status >= 300) {
-                return new PttResult(false, status, "", "", "neutral", context.getString(R.string.problem_other));
-            }
-            JSONObject json = new JSONObject(readBody(conn));
-            String transcript = json.optString("transcript", "");
-            String reply = json.optString("reply", "");
-            String mood = json.optString("mood", "happy");
-            return new PttResult(true, status, transcript, reply, mood, null);
-        } catch (Exception err) {
-            return new PttResult(false, 0, "", "", "offline", context.getString(R.string.problem_no_answer));
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 

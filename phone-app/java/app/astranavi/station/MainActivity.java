@@ -116,7 +116,6 @@ public final class MainActivity extends Activity {
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
     static final String EXTRA_HANDOFF_NOTIFY_ID = "app.astranavi.station.HANDOFF_NOTIFY_ID";
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
-    private static final String KEY_OUTBOX = "native_outbox";
     private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
     static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
     private static final int REQ_RECORD_AUDIO = 101;
@@ -175,7 +174,6 @@ public final class MainActivity extends Activity {
     private Runnable endChecking;
     /** The app has been off the screen since her page was last told it was in front. */
     private boolean wasAway;
-    private final Object outboxLock = new Object();
     private final VoiceCaptureController voiceCapture = new VoiceCaptureController();
     private WebView voiceTargetPage;
     private boolean pendingVoiceStart;
@@ -722,6 +720,10 @@ public final class MainActivity extends Activity {
                     covered
                             ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                             : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            // The other screens show what waits for the PC too: it may have been changed there.
+            if (!covered) {
+                web.evaluateJavascript("window.astraNaviWaiting && window.astraNaviWaiting()", null);
+            }
         }
         screens.listen(canGoBack());
         attachPttOverlayIfVisible();
@@ -847,9 +849,7 @@ public final class MainActivity extends Activity {
         if (belongsToAnother(print)) {
             ForPc.leave(
                     () -> {
-                        synchronized (outboxLock) {
-                            prefs.edit().remove(KEY_OUTBOX).apply();
-                        }
+                        Outbox.clear(prefs);
                         OfflineTurnQueue.clearAll(this);
                         CompanionStateStore.forgetPc(this);
                         belongTo(at, print);
@@ -1125,6 +1125,8 @@ public final class MainActivity extends Activity {
     private final class Bridge {
         private final WebView page;
         private final String origin;
+        /** What the page keeps or reads here is that PC's, and this phone may leave it any time. */
+        private final ForPc pc = ForPc.now();
 
         Bridge(WebView page, String origin) {
             this.page = page;
@@ -1189,15 +1191,32 @@ public final class MainActivity extends Activity {
             });
         }
 
-        /** Hands queued offline drafts to the web page once back in LAN/VPN range and clears the native box. */
+        /** The messages that wait for the PC, see {@link Outbox#json}. */
+        @JavascriptInterface
+        public String waitingMessages() {
+            String[] all = {"[]"};
+            pc.whileStill(() -> all[0] = Outbox.json(prefs));
+            return all[0];
+        }
+
+        @JavascriptInterface
+        public void keepMessage(String id, String text) {
+            if (id == null || text == null) return;
+            pc.whileStill(() -> Outbox.keep(prefs, new Outbox.Message(id, text)));
+        }
+
+        /** The PC has it, or the person took it back. */
+        @JavascriptInterface
+        public void dropMessage(String id) {
+            pc.whileStill(() -> Outbox.drop(prefs, id));
+        }
+
+        /** Asked by pages up to beta 7 only: they keep what waits themselves. */
         @JavascriptInterface
         public String takeNativeOutbox() {
-            synchronized (outboxLock) {
-                if (prefs.getString(KEY_FINGERPRINT, null) == null) return "[]";
-                String raw = prefs.getString(KEY_OUTBOX, null);
-                prefs.edit().remove(KEY_OUTBOX).apply();
-                return raw != null && raw.startsWith("[") ? raw : "[]";
-            }
+            String[] words = {"[]"};
+            pc.whileStill(() -> words[0] = Outbox.takeWords(prefs));
+            return words[0];
         }
 
         @JavascriptInterface
@@ -2662,9 +2681,7 @@ public final class MainActivity extends Activity {
         PresenceMonitorService.cancel(this);
         ForPc.leave(
                 () -> {
-                    synchronized (outboxLock) {
-                        prefs.edit().clear().apply();
-                    }
+                    prefs.edit().clear().apply();
                     OfflineTurnQueue.clearAll(this);
                 });
         WebStorage.getInstance().deleteAllData();
@@ -2841,15 +2858,14 @@ public final class MainActivity extends Activity {
     }
 
     void enqueueNativeOutbox(String text) {
-        StationUiKit.enqueueNativeOutbox(prefs, KEY_OUTBOX, outboxLock, text);
+        Outbox.keep(prefs, Outbox.Message.of(text));
     }
 
+    /** The words that wait for the PC, oldest first. */
     List<String> nativeOutbox() {
-        return StationUiKit.nativeOutbox(prefs, KEY_OUTBOX, outboxLock);
-    }
-
-    void removeFromNativeOutbox(int index, String text) {
-        StationUiKit.removeFromNativeOutbox(prefs, KEY_OUTBOX, outboxLock, index, text);
+        List<String> words = new ArrayList<>();
+        for (Outbox.Message message : Outbox.all(prefs)) words.add(message.text);
+        return words;
     }
 
     private static String fingerprintOf(android.net.http.SslCertificate certificate) {

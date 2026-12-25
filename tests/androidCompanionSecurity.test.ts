@@ -784,7 +784,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(written.indexOf("if (!WatchTalk.allowed(this)) {")).toBeLessThan(written.indexOf("startSending();"));
 
     // The PC is noted when the words are given, not when they leave.
-    for (const send of ["sendPushToTalkText(this, prompt, pc)", "sendPushToTalkAudio(this, wav, pc)"]) {
+    for (const send of ["sendPushToTalkText(this, prompt, pc, id)", "sendPushToTalkAudio(this, wav, pc)"]) {
       const at = main.indexOf(send);
       expect(at, send).toBeGreaterThan(-1);
       const noted = main.lastIndexOf("String pc = WatchStationClient.pairedPc(this);", at);
@@ -804,7 +804,12 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
     // The phone passes on what the watch said as talk only, and to no other PC.
     const relay = await phoneFile("PhoneWearRelayService");
-    expect(javaMethod(relay, "private static String buildPttJson(")).toContain('.put("talkFor", talkFor)');
+    const passedOn = javaMethod(relay, "private static String buildPttJson(");
+    expect(passedOn).toContain('.put("talkFor", talkFor)');
+    // The PC may have the words from the watch itself already: it knows them by the watch's id.
+    expect(passedOn).toContain('.put("id", id)');
+    expect(relay).toContain("buildPttJson(targetId, text, talkFor)");
+    expect(relay).toContain('String targetId = env.optString("id", "")');
     const unknown = relay.indexOf("if (!TALK_HASH.matcher(talkFor).matches()) {");
     expect(unknown).toBeGreaterThan(-1);
     expect(unknown).toBeLessThan(relay.indexOf("buildPttJson("));
@@ -827,13 +832,18 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
       const start = main.indexOf(way);
       expect(start, way).toBeGreaterThan(-1);
       const body = main.slice(main.indexOf("ForPc.leave(", start), main.indexOf("OfflineTurnQueue.clearAll(this);", start));
-      expect(body, way).toContain("synchronized (outboxLock) {");
+      expect(body, way).toMatch(/Outbox\.clear\(prefs\);|prefs\.edit\(\)\.clear\(\)\.apply\(\);/);
     }
     expect(main.match(/OfflineTurnQueue\.clearAll\(/g)).toHaveLength(2);
     // Every place that keeps words after an answer did not come asks first whose they are.
     const talk = await phoneFile("TalkScreen");
-    expect(talk.match(/(?<!pc\.whileStill\(\(\) -> )activity\.enqueueNativeOutbox\(/g)).toBeNull();
-    expect(talk.match(/activity\.enqueueNativeOutbox\(/g)).toHaveLength(2);
+    expect(talk.match(/(?<!pc\.whileStill\(\(\) -> )Outbox\.keep\(/g)).toBeNull();
+    expect(talk.match(/Outbox\.keep\(/g)).toHaveLength(2);
+    // Nor does her page read or change what waits once the phone has left the PC it came from.
+    const bridge = main.slice(main.indexOf("private final class Bridge {"), main.indexOf("public boolean canPollAlerts()"));
+    expect(bridge).toContain("private final ForPc pc = ForPc.now();");
+    expect(bridge.match(/pc\.whileStill\(\(\) -> (?:\w+\[0\] = )?Outbox\.\w+\(/g)).toHaveLength(4);
+    expect(bridge.match(/(?<!new )Outbox\.\w+\(/g)).toHaveLength(4);
     for (const file of ["TalkScreen", "OfflineChatScreen", "OfflineSttBridge"]) {
       const source = await phoneFile(file);
       for (const kept of source.matchAll(/OfflineTurnQueue\.enqueue\(/g)) {

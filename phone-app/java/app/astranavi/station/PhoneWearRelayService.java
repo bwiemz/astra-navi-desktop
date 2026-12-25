@@ -348,7 +348,7 @@ public final class PhoneWearRelayService extends Service {
                             requestId,
                             "",
                             false,
-                            buildPttJson(text, talkFor)));
+                            buildPttJson(targetId, text, talkFor)));
         }
 
         return recordResult(
@@ -618,10 +618,12 @@ public final class PhoneWearRelayService extends Service {
         }
     }
 
-    private static String buildPttJson(String text, String talkFor) {
+    /** @param id the watch's own for these words: they may have reached the PC without this phone */
+    private static String buildPttJson(String id, String text, String talkFor) {
         try {
             // Talk, and never one of the commands a signed-in phone may say.
             return new JSONObject()
+                    .put("id", id)
                     .put("text", text)
                     .put("talkFor", talkFor)
                     .put("waitForReplyMs", 8_000)
