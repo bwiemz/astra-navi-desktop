@@ -518,7 +518,17 @@ export async function openEngineWorker(
     };
   }
   const loaded = host.getLoaded();
-  if (!loaded) return null;
+  return loaded ? openLocalWorker(host, loaded, instructions, workerOptions) : null;
+}
+
+/** A worker of her own model's, which `loaded` is: see `openEngineWorker`. */
+export async function openLocalWorker(
+  host: SideWorkHost,
+  loaded: Loaded,
+  instructions: string,
+  workerOptions?: { adapterPath?: string | null; contextMax?: number },
+): Promise<EngineWorker> {
+  const sideWorks = host.getSideWorks();
   const stop = new AbortController();
   let finish: () => void = () => undefined;
   const entry: SideWorkEntry = {
@@ -581,6 +591,27 @@ export async function openEngineWorker(
   } catch (error) {
     sideWorks.delete(entry);
     finish();
+    if (host.isResting()) host.restingNow();
     throw error;
   }
+}
+
+/** A worker as a plain session: it stops when its model is let go, and disposing closes it. */
+export function sessionOfWorker(worker: EngineWorker): ChatSessionLike {
+  const session = worker.session as unknown as ChatSessionLike;
+  const stoppedBy = (signal: AbortSignal | undefined): AbortSignal =>
+    signal ? AbortSignal.any([signal, worker.signal]) : worker.signal;
+  return {
+    getChatHistory: () => session.getChatHistory(),
+    setChatHistory: (items) => session.setChatHistory(items),
+    prompt: (text, options) =>
+      session.prompt(text, { ...options, signal: stoppedBy(options?.signal) }),
+    decide: (options, extra) =>
+      session.decide(options, { ...extra, signal: stoppedBy(extra?.signal) }),
+    dispose: () => {
+      worker.close().catch((error: unknown) => {
+        console.warn("[engine] a session beside her conversation could not be closed:", error);
+      });
+    },
+  };
 }
