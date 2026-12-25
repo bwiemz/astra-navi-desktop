@@ -527,3 +527,21 @@ export function compileErasureTokenMatcher(
     },
   };
 }
+
+const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;
+
+/**
+ * Whether saved JSON holds a term, whatever shape it has (a copy she could not read as a record
+ * included). Its escapes are undone first: in `"\nMarten"` the name follows a line break, not an "n".
+ */
+export function savedTextMatches(
+  matcher: { matches(haystack: string): boolean },
+  text: string,
+): boolean {
+  if (matcher.matches(text)) return true;
+  const plain = text.replace(JSON_ESCAPE_RE, (_all, code: string | undefined, sign: string) => {
+    if (code !== undefined) return String.fromCharCode(Number.parseInt(code, 16));
+    return /[bfnrt]/i.test(sign) ? " " : sign;
+  });
+  return matcher.matches(plain);
+}
