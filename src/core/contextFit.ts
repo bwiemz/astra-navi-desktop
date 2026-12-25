@@ -453,6 +453,29 @@ export function estimateTextTokens(text: string): number {
   return text.length === 0 ? 0 : Math.ceil(estimateTextTokensRaw(text));
 }
 
+/**
+ * What is kept for a picture at least, and for one whose size is not known. Vision models read a
+ * square of the picture as one token: 32 by 32 pixels for the ones she comes with (Qwen3.5 and
+ * 3.8), 28 by 28 for a Qwen2.5-VL. A screen of 1,280 by 800 takes 1,002 or 1,336 with the marks
+ * around it.
+ */
+const LEAST_PICTURE_TOKENS = 1_336;
+const PICTURE_SQUARE_PX = 32;
+/** A picture that would take more is made smaller by llama.cpp until it does not. */
+const MOST_PICTURE_TOKENS = 4_096;
+/** Where a PNG names its size: its first 24 bytes, which are 32 letters of base64. */
+const PNG_SIZE = /^data:image\/png;base64,(iVBORw0KGgo[A-Za-z0-9+/]{21})/;
+
+/** What a picture takes of the context, by its size in pixels; the size of its data says nothing. */
+export function estimatePictureTokens(url: string): number {
+  const start = PNG_SIZE.exec(url)?.[1];
+  if (start === undefined) return LEAST_PICTURE_TOKENS;
+  const header = Buffer.from(start, "base64");
+  const squares = (pixels: number): number => Math.ceil(pixels / PICTURE_SQUARE_PX);
+  const tokens = squares(header.readUInt32BE(16)) * squares(header.readUInt32BE(20));
+  return Math.min(MOST_PICTURE_TOKENS, Math.max(LEAST_PICTURE_TOKENS, tokens)) + 2;
+}
+
 function wireContentTokens(content: WireContextMessage["content"]): number {
   if (typeof content === "string") return estimateTextTokensRaw(content);
   if (!Array.isArray(content)) return 0;
@@ -463,8 +486,8 @@ function wireContentTokens(content: WireContextMessage["content"]): number {
       if (typeof rec["text"] === "string") {
         total += estimateTextTokensRaw(rec["text"]);
       } else if (rec["type"] === "image_url") {
-        // Conservative image patch token reservation (~1,024 chars ≈ 293 tokens).
-        total += 1_024 / MESSAGE_CHARS_PER_TOKEN;
+        const url = (rec["image_url"] as { url?: unknown } | undefined)?.url;
+        total += estimatePictureTokens(typeof url === "string" ? url : "");
       } else if (rec["type"] === "input_audio") {
         total += 1_536 / MESSAGE_CHARS_PER_TOKEN;
       }
