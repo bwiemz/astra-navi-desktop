@@ -826,13 +826,13 @@ describe("A-2, A-3a & R-4a: 5-Capsule CPU Hit-Testing, Composed Click-Through, C
     const designedUnavailable = planHonestVoicePreview("perky", false);
     expect(designedUnavailable.patch).toBeNull();
     expect(designedUnavailable.requiresFullVoice).toBe(true);
-    expect(designedUnavailable.statusText).toMatch(/Full Qwen-TTS|built-in ONNX/i);
+    expect(designedUnavailable.statusText).toContain("Her voice stays as it was.");
 
     const builtinOnnxReady = planHonestVoicePreview("bright", false);
     expect(builtinOnnxReady.patch).toEqual({
       voice: { engine: "light", design: "bright" },
     });
-    expect(builtinOnnxReady.statusText).toMatch(/built-in ONNX/i);
+    expect(builtinOnnxReady.statusText).toContain("works without another download");
 
     const fullReady = planHonestVoicePreview("aria", true);
     expect(fullReady.patch).toEqual({ voice: { engine: "full", design: "aria" } });

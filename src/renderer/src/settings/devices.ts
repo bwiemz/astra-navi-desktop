@@ -1,9 +1,97 @@
 import type { QrMatrix } from "../../../core/qrCode.ts";
-import type { SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
+import { TASK_STATE_WORDS } from "../../../shared/plainWords.ts";
+import type { PairingView, SettingsView } from "../../../shared/settings.ts";
+import { bridge, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts";
 
 /** True while the name field holds something the user typed and has not saved. */
 let signInNameTouched = false;
+
+type PairKind = "android" | "browser";
+
+/** The code on the page, until it is used, runs out, or the station closes. */
+let shown: { view: PairingView; known: ReadonlySet<string> } | null = null;
+let clock = 0;
+/** How often the page looks whether the phone has arrived while a code is shown. */
+const LOOK_FOR_PHONE_MS = 4000;
+
+const STEPS: Readonly<Record<PairKind, readonly [string, string, string]>> = {
+  android: [
+    "Open the Astra app on your phone. It is astra-navi.apk on her download page.",
+    "Show the code here and scan it in the app.",
+    "Sign in with your name and password.",
+  ],
+  browser: [
+    "Show the code here and point the phone's camera at it, or scan it in any browser.",
+    "The browser does not know her certificate and warns you. Choose Details (or Advanced), then visit the page anyway.",
+    "Sign in with your name and password.",
+  ],
+};
+
+const CAPTIONS: Readonly<Record<PairKind, string>> = {
+  android: "Scan this in the Astra app, or type the number.",
+  browser: "Scan this with the camera, or type the number on her page.",
+};
+
+function pairKind(): PairKind {
+  const chosen = [...element("pair-kind").querySelectorAll<HTMLInputElement>("input")].find(
+    (choice) => choice.checked,
+  );
+  return chosen?.value === "browser" ? "browser" : "android";
+}
+
+function drawPairing(): void {
+  const kind = pairKind();
+  STEPS[kind].forEach((step, at) => {
+    element(`pair-step-${at + 1}`).textContent = step;
+  });
+  element("pair-qr").hidden = shown === null;
+  element("pair").textContent = shown ? "Show a new code" : "Show a pairing code";
+  if (!shown) {
+    element("pair-code").textContent = "";
+    element("pair-qr-svg").replaceChildren();
+    return;
+  }
+  const { view } = shown;
+  const until = new Date(view.expiresAt).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  element("pair-code").textContent = `${view.code.slice(0, 3)} ${view.code.slice(3)}`;
+  element("pair-code-until").textContent = `It works once, until ${until}.`;
+  element("pair-qr-caption").textContent = CAPTIONS[kind];
+  renderQrSvg(
+    element("pair-qr-svg"),
+    kind === "browser" ? view.browserQrMatrix : view.qrMatrix,
+  );
+}
+
+function forgetCode(): void {
+  window.clearTimeout(clock);
+  shown = null;
+  drawPairing();
+}
+
+/** Once the phone has used the code, the code is gone and its name is said. */
+function noticeNewDevice(devices: SettingsView["station"]["devices"]): void {
+  const arrived = shown ? devices.find((device) => !shown?.known.has(device.id)) : undefined;
+  if (!arrived) return;
+  forgetCode();
+  stamp(`${arrived.name} is connected`);
+}
+
+function watchForPhone(onView: (fresh: SettingsView) => void): void {
+  window.clearTimeout(clock);
+  clock = window.setTimeout(() => {
+    if (!shown) return;
+    if (Date.now() >= shown.view.expiresAt) {
+      forgetCode();
+      stamp("The code has run out. Show a new one.", true);
+      return;
+    }
+    redrawFromSaved(onView);
+    watchForPhone(onView);
+  }, LOOK_FOR_PHONE_MS);
+}
 
 function renderQrSvg(container: HTMLElement, matrix: QrMatrix): void {
   const svgNs = "http://www.w3.org/2000/svg";
@@ -13,7 +101,7 @@ function renderQrSvg(container: HTMLElement, matrix: QrMatrix): void {
   svg.setAttribute("viewBox", `0 0 ${total} ${total}`);
   svg.setAttribute("shape-rendering", "crispEdges");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "QR code for Astra Station pairing");
+  svg.setAttribute("aria-label", "QR code with the pairing code");
 
   const bg = document.createElementNS(svgNs, "rect");
   bg.setAttribute("width", String(total));
@@ -46,7 +134,7 @@ export function showSignIn(view: SettingsView): void {
           ? `; the password was last changed ${new Date(account.changedAt).toLocaleString()}`
           : ""
       }.`
-    : "Not set yet. Until a name and password are set, your paired devices cannot be used.";
+    : "Not chosen yet. Until then, a paired phone cannot use her.";
   const name = element<HTMLInputElement>("signin-name");
   if (!signInNameTouched && document.activeElement !== name) name.value = account.username ?? "";
   element<HTMLButtonElement>("signin-save").textContent = account.set
@@ -73,41 +161,34 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
     /^https:\/\/(\d+\.\d+\.\d+)\.\d+:.*$/,
     "$1.0/24",
   );
-  const letThrough =
-    station.firewall === "ufw"
-      ? ` This PC's firewall (ufw) is on: allow her port once with "sudo ufw allow from ${network} to any port ${station.port} proto tcp".`
-      : station.firewall === "firewalld"
-        ? ` This PC's firewall (firewalld) is on: allow her port once with "sudo firewall-cmd --permanent --add-port=${station.port}/tcp" and then "sudo firewall-cmd --reload".`
-        : station.firewall === "windows-defender" || station.platform === "win32"
-          ? ` On Windows, make sure your Wi-Fi network is set to Private and allow TCP port ${station.port} in Windows Defender Firewall (or run the command under Firewall help below).`
-          : "";
-  const firewallCmd =
+  const byWindows = station.firewall === "windows-defender" || station.platform === "win32";
+  element("pair-firewall-cmd").textContent =
     station.firewall === "ufw"
       ? `sudo ufw allow from ${network || "192.168.0.0/16"} to any port ${station.port} proto tcp`
       : station.firewall === "firewalld"
         ? `sudo firewall-cmd --permanent --add-port=${station.port}/tcp && sudo firewall-cmd --reload`
         : `netsh advfirewall firewall add rule name="Astra Navi Station" dir=in action=allow protocol=TCP localport=${station.port} profile=private`;
-  const firewallDesc =
-    station.firewall === "windows-defender" || station.platform === "win32"
-      ? "Windows Defender Firewall: make sure your Wi-Fi profile is set to Private, or run this in an Administrator Command Prompt / PowerShell:"
-      : station.firewall === "ufw"
-        ? "Ubuntu / ufw firewall detected: allow your local Wi-Fi subnet cleanly with:"
-        : station.firewall === "firewalld"
-          ? "firewalld detected: open only the local Station port with:"
-          : "If your phone times out scanning the QR code, allow incoming TCP on your LAN subnet:";
-  element("pair-firewall-text").textContent = firewallDesc;
-  element("pair-firewall-cmd").textContent = firewallCmd;
+  element("pair-firewall-text").textContent = [
+    "Both must be in the same Wi-Fi.",
+    byWindows
+      ? "Set that Wi-Fi to Private in Windows, then let her through Windows Defender Firewall. This command does it, in a terminal opened as administrator:"
+      : station.firewall === "ufw" || station.firewall === "firewalld"
+        ? `This PC's firewall (${station.firewall}) is on. Let her through once, in a terminal:`
+        : `A firewall on this PC may be in the way: it has to let in TCP port ${station.port}. On Windows, this command does it:`,
+  ].join(" ");
   element("station-note").textContent = open
-    ? `Open this on the other device, https:// included: ${station.addresses.join(" or ")}. Its browser will warn that the certificate is self-made; it is the right one if its fingerprint ends in ${station.fingerprint?.slice(-47) ?? "?"}.${letThrough}`
+    ? "On. Only devices you pair here can use her."
     : station.on
-      ? "Switched on, but this PC has no home-network address right now."
+      ? "On, but this PC is in no home network right now."
       : "Off. Nothing outside this PC can reach her.";
+  element("pair-address").textContent =
+    `Open ${station.addresses.join(" or ")} in the browser of the other device, https:// included, and type the code.`;
+  element("pair-fingerprint").textContent =
+    `Its browser will warn that it does not know the certificate: she made it herself, on this PC. It is hers if its SHA-256 fingerprint ends in ${station.fingerprint?.slice(-47) ?? "?"}.`;
   element("station-pairing").hidden = !open;
-  if (!open) {
-    element("pair-code").textContent = "";
-    element("pair-qr").hidden = true;
-    element("pair-qr-svg").replaceChildren();
-  }
+  element("pair-needs-signin").hidden = view.stationAccount.set;
+  if (!open) forgetCode();
+  else noticeNewDevice(station.devices);
   element("station-devices").hidden = station.devices.length === 0;
   element("devices").replaceChildren(
     ...station.devices.map((device) => {
@@ -141,18 +222,18 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
   const pinnedMission = station.pinnedMission ?? null;
   element("station-missions").hidden = openMissions.length === 0 && pinnedMission === null;
   element("pinned-mission-note").textContent = pinnedMission
-    ? `Sharing "${pinnedMission.title}" (${pinnedMission.state}, ${pinnedMission.done}/${pinnedMission.total} steps) with paired devices. Desktop chat and screen captures stay isolated.`
-    : "No mission is pinned to paired devices.";
+    ? `Your phone can follow "${pinnedMission.title}" (${pinnedMission.done} of ${pinnedMission.total} steps done). It does not see your conversations or your screen.`
+    : "None is shown on your phone.";
   element("pinned-missions").replaceChildren(
     ...openMissions.map((mission) => {
       const item = document.createElement("li");
       const label = document.createElement("span");
-      label.textContent = `${mission.title} [${mission.id}] — ${mission.state}`;
+      label.textContent = `${mission.title} (${TASK_STATE_WORDS[mission.state as keyof typeof TASK_STATE_WORDS]?.name ?? mission.state})`;
       const button = document.createElement("button");
       button.type = "button";
       if (mission.pinned) {
         button.className = "quiet";
-        button.textContent = "Unpin";
+        button.textContent = "Stop showing";
         button.addEventListener("click", () => {
           void bridge
             .pinMission(null)
@@ -163,7 +244,7 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
             .catch((error: unknown) => stamp(ipcErrorText(error, "Not unpinned"), true));
         });
       } else {
-        button.textContent = "Pin to devices";
+        button.textContent = "Show on my phone";
         button.addEventListener("click", () => {
           void bridge
             .pinMission(mission.id)
@@ -230,27 +311,27 @@ export function wireDevices(onView: (fresh: SettingsView) => void): void {
       });
   });
 
-  element<HTMLButtonElement>("pair").addEventListener("click", (event) => {
-    const pairBtn = event.currentTarget as HTMLButtonElement;
-    pairBtn.disabled = true;
-    bridge
-      .pairDevice()
-      .then(({ code, expiresAt, pairingUri, qrMatrix }) => {
-        const until = new Date(expiresAt).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        });
-        element("pair-code").textContent =
-          `Type ${code.slice(0, 3)} ${code.slice(3)} on the other device, or scan the QR code. Good until ${until}.`;
-        renderQrSvg(element("pair-qr-svg"), qrMatrix);
-        const caption = element("pair-qr-caption");
-        caption.textContent = "Scan with Astra Station on Android (valid 5 min)";
-        caption.title = pairingUri;
-        element("pair-qr").hidden = false;
+  drawPairing();
+  for (const choice of element("pair-kind").querySelectorAll<HTMLInputElement>("input")) {
+    choice.addEventListener("change", drawPairing);
+  }
+  element<HTMLButtonElement>("pair-open-signin").addEventListener("click", () => {
+    element("sec-signin").scrollIntoView?.({ block: "start" });
+    element<HTMLInputElement>("signin-name").focus();
+  });
+  const pair = element<HTMLButtonElement>("pair");
+  pair.addEventListener("click", () => {
+    pair.disabled = true;
+    // Who is here already, so that the page can say when the new one arrives.
+    void Promise.all([bridge.pairDevice(), bridge.load()])
+      .then(([view, settings]) => {
+        shown = { view, known: new Set(settings.station.devices.map((device) => device.id)) };
+        drawPairing();
+        watchForPhone(onView);
       })
-      .catch(() => stamp("The station is not open.", true))
+      .catch((error: unknown) => stamp(ipcErrorText(error, "Switch her on for devices first."), true))
       .finally(() => {
-        pairBtn.disabled = false;
+        pair.disabled = false;
       });
   });
 
@@ -259,7 +340,7 @@ export function wireDevices(onView: (fresh: SettingsView) => void): void {
     if (!cmd) return;
     void navigator.clipboard
       ?.writeText(cmd)
-      .then(() => stamp("Copied firewall command"))
-      .catch(() => stamp("Select and copy the command above", true));
+      .then(() => stamp("Copied"))
+      .catch(() => stamp("Mark the command and copy it", true));
   });
 }

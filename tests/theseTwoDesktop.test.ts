@@ -81,7 +81,7 @@ async function tempDir(prefix: string): Promise<string> {
 
 /** The setting's text, exactly as the brief has it. */
 const KEEP_ON_TEXT =
-  "Lets Astra read what you select in Firefox and Konsole when you mark it. Programs use a little more memory and processor while it is on (Firefox: about 35 MB on a long page; no measurable processor time).";
+  "Needed to mark text there. Programs use a little more memory while it is on (Firefox: about 35 MB on a long page; no measurable processor time).";
 
 type MarksCalls = Parameters<typeof buildMarksRpcHandlers>[0];
 
@@ -203,7 +203,7 @@ describe("the setting and the keys", () => {
       }
       expect(settings.isShown("keepAccessibilityOn-row")).toBe(true);
       expect(settings.text("keepAccessibilityOn-row")).toBe(
-        `Keep accessibility on for marking ${KEEP_ON_TEXT}`,
+        `Read what I select in Firefox and Konsole ${KEEP_ON_TEXT}`,
       );
 
       settings.setChecked("keepAccessibilityOn", true);
@@ -373,14 +373,14 @@ describe("the setting and the keys", () => {
         text: "Could not register shortcut: Alt+Shift+M. Another app may already be using it.",
         failed: true,
       });
-      expect(settings.text("hotkey-status")).toBe("Not applied.");
+      expect(settings.text("hotkey-status")).toBe("Not changed.");
 
       settings.fill("hotkey-mark", "Ctrl+Alt+M");
       settings.fill("hotkey-dismiss", "Ctrl+Alt+N");
       settings.click("hotkey-save");
       await settings.settle();
       expect(settings.stamp()).toMatchObject({ text: "Saved", failed: false });
-      expect(settings.text("hotkey-status")).toBe("Active.");
+      expect(settings.text("hotkey-status")).toBe("They work now.");
       expect(settings.config.value.hotkeys).toMatchObject({
         markSelection: "Ctrl+Alt+M",
         dismissMarks: "Ctrl+Alt+N",

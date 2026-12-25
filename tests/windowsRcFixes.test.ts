@@ -334,14 +334,12 @@ describe("Windows 1.0.0-rc Fixes", () => {
     ).toBeNull();
   });
 
-  it("5. Settings layout uses responsive --page-max centering and safe section centering", async () => {
+  it("5. Settings keeps its page at a readable width in the middle, and one column in a narrow window", async () => {
     const css = await readFile(join(import.meta.dirname, "..", "src/renderer/src/settings.css"), "utf8");
-    expect(css).toContain("--page-max: 1120px;");
-    expect(css).toContain("max-width: var(--page-max);");
-    expect(css).toContain("margin-inline: auto;");
-    expect(css).toContain("justify-content: safe center;");
-    expect(css).toContain("@media (min-width: 860px)");
-    expect(css).toContain(".row:not(.switch)");
+    expect(css).toMatch(/\.page > \* \{\s*max-width: 720px;\s*margin-inline: auto;\s*\}/);
+    expect(css).toContain("@media (max-width: 719px)");
+    // A row puts its field under its name where the page itself is narrow, at any text size.
+    expect(css).toMatch(/@container page \(width < [\d.]+rem\)/);
   });
 
   it("6. fixes Windows voice-env path, live OCR v5 URL, FastOcr path resolution, PowerShell env, and ELECTRON_RUN_AS_NODE", async () => {

@@ -161,6 +161,14 @@ export const FAILURE_WORDS: Readonly<Record<ErrorClass, FailureWords>> = {
   },
 };
 
+/** A download, a check for updates or an online service that could not be reached. */
+export const NO_NETWORK_WORDS: FailureWords = {
+  name: "No connection",
+  sentence: "The internet or the other computer did not answer.",
+  suggestion: "Check the connection, then try again.",
+  button: TRY_AGAIN,
+};
+
 /** Refusals that `classifyError` puts in a wider class, but where trying again does not help. */
 export const REFUSAL_WORDS: Readonly<
   Record<GraphicsCardNeed | "offline" | "too-long", FailureWords>

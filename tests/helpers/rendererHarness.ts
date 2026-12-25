@@ -242,6 +242,11 @@ export interface SettingsPageOptions {
    * under the wizard. "new" is the first launch: the wizard is open over the page.
    */
   install?: "new" | "set-up";
+  /**
+   * "all" (the default) shows every page of Settings below one another, so that each control
+   * is there. "one-page" is the window as the app opens it: only the first page is built.
+   */
+  show?: "all" | "one-page";
   /** Run on a real `AstraDaemon`, with the dependencies `src/main/index.ts` gives Settings. */
   daemon?: boolean | Partial<AstraDaemonOptions>;
   /**
@@ -1144,9 +1149,8 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     controller.openSettings();
     const browserWindow = bus.windows.at(-1);
     if (!browserWindow) throw new Error("openSettings() opened no window.");
-    // Production Settings launches on `?tab=companion`, while `openSettingsPage()` keeps the
-    // backwards-compatible `"all"` overview default so every section is immediately accessible.
-    if (browserWindow.loadedUrl) {
+    // The app opens the window with `?tab=companion`, which shows one page at a time.
+    if (browserWindow.loadedUrl && options.show !== "one-page") {
       const parsed = new URL(browserWindow.loadedUrl);
       if (parsed.searchParams.get("tab") === "companion") {
         parsed.searchParams.delete("tab");

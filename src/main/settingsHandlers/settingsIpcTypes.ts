@@ -131,6 +131,8 @@ export interface SettingsIpcDeps {
   fullVoiceReady(): boolean;
   createVoice(): Promise<void>;
   chooseBrain(choice: string): void;
+  /** Resolves when she is not in the middle of a reply. */
+  whenBrainIdle?(): Promise<void>;
   chooseLean(lean: boolean): void;
   chooseLanguage(language: LanguageCode): void;
   chooseVoice(engine: "full" | "light", design: string): void;

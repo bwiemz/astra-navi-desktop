@@ -13,6 +13,7 @@ import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import type { ProactivityV7SnapshotView } from "../../../src/shared/v74ProactivityIpc.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.4 Track 1 Dual-Mode Live Electron & Headless Daemon E2E Proof
@@ -432,6 +433,7 @@ describe("Phase v7.4 Track 1 Dual-Mode E2E: Settings Proactivity & Adaptation (D
         if (!settingsWs) throw new Error("Missing Settings CDP websocket URL");
         settingsCdp = await LoopbackCdpClient.connect(settingsWs);
 
+        await openSettingsPages(settingsCdp, "hearing");
         // Wait for full Settings ESM hydration & Proactivity panel mount
         await settingsCdp.waitFor<boolean>(
           `Boolean(
@@ -453,8 +455,6 @@ describe("Phase v7.4 Track 1 Dual-Mode E2E: Settings Proactivity & Adaptation (D
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const tab = document.getElementById('cc-tab-companion');
-          if (tab) tab.click();
         })()`);
 
         // Wait for initial IPC snapshot hydration

@@ -7,7 +7,7 @@ import { dataDir as defaultDataDir, modelsDir } from "../../core/paths.ts";
 import { resolveSmartTurnV3ModelPath } from "../../core/voice/smartTurnOnnx.ts";
 import { OsSpeechVoice } from "../../core/voice/osSpeechVoice.ts";
 import { ThinkerTalkerDuplexCoordinator } from "../../core/voice/thinkerTalkerDuplex.ts";
-import { buildPairingUri, encodeQrMatrix, type QrMatrix } from "../../core/qrCode.ts";
+import { buildBrowserPairingUrl, buildPairingUri, encodeQrMatrix } from "../../core/qrCode.ts";
 import type { Reach } from "../../core/reach.ts";
 import { whyNotThese, type StationAccount } from "../../core/stationAccount.ts";
 import {
@@ -42,6 +42,7 @@ import {
 import type {
   ExpressiveGpuTtsSettingsPatch,
   ExpressiveGpuTtsSettingsView,
+  PairingView,
   SettingsView,
 } from "../../shared/settings.ts";
 import { StationAccountSchema } from "../settingsSchema.ts";
@@ -217,7 +218,7 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
 
   ipcMain.handle(
     "settings:pair-device",
-    (event): { code: string; expiresAt: number; pairingUri: string; qrMatrix: QrMatrix } => {
+    (event): PairingView => {
       assertSettingsWindow(event);
       const station = deps.reach()?.station;
       if (!station?.running) throw new Error("Switch the station on first.");
@@ -230,10 +231,13 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
         fingerprint,
         code: pairing.code,
       });
+      const browserUrl = buildBrowserPairingUrl({ address, code: pairing.code });
       return {
         ...pairing,
         pairingUri,
         qrMatrix: encodeQrMatrix(pairingUri),
+        browserUrl,
+        browserQrMatrix: encodeQrMatrix(browserUrl),
       };
     },
   );

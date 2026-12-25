@@ -1488,7 +1488,7 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       await controller.dispose();
     });
 
-    it("mounts user-facing Live-Room Voice & Expressive GPU Voice controls in #sec-voice while keeping raw telemetry in #audio-calibration-root", async () => {
+    it("mounts the microphone in #sec-voice and Expressive GPU Voice controls in #sec-hearing while keeping raw telemetry in #audio-calibration-root", async () => {
       const { mountPhase1ControlCenterPanels } = await importRenderer<{
         mountPhase1ControlCenterPanels: (bridge: SettingsBridge) => void;
       }>("src/renderer/src/settings/phase1Panels.ts");
@@ -1567,24 +1567,26 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
         const secVoice = sandbox.window.document.getElementById("sec-voice");
         const devRoot = sandbox.window.document.getElementById("audio-calibration-root");
+        const technical = sandbox.window.document.getElementById("sec-hearing");
         expect(secVoice).not.toBeNull();
+        expect(technical).not.toBeNull();
         expect(devRoot).not.toBeNull();
 
-        // User-facing controls mounted inside #sec-voice
+        // The microphone is for everyone; a voice of the graphics card is under Advanced
         const voiceMic = secVoice?.querySelector("#voice-live-mic-select");
-        const modeSelect = secVoice?.querySelector("#voice-expressive-mode") as unknown as {
+        const modeSelect = technical?.querySelector("#voice-expressive-mode") as unknown as {
           value: string;
           dispatchEvent: (ev: unknown) => boolean;
         } | null;
-        const consent = secVoice?.querySelector("#voice-expressive-consent") as unknown as {
+        const consent = technical?.querySelector("#voice-expressive-consent") as unknown as {
           checked: boolean;
           dispatchEvent: (ev: unknown) => boolean;
         } | null;
-        const endpoint = secVoice?.querySelector("#voice-expressive-endpoint") as unknown as {
+        const endpoint = technical?.querySelector("#voice-expressive-endpoint") as unknown as {
           value: string;
           dispatchEvent: (ev: unknown) => boolean;
         } | null;
-        const pin = secVoice?.querySelector("#voice-expressive-pin") as unknown as {
+        const pin = technical?.querySelector("#voice-expressive-pin") as unknown as {
           value: string;
           dispatchEvent: (ev: unknown) => boolean;
         } | null;
@@ -1598,21 +1600,21 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
         expect(devRoot?.querySelector("#audio-mic-device-select")).not.toBeNull();
         expect(devRoot?.textContent).toContain("Developer Audio Calibration, ERLE & X-Ray Telemetry");
 
-        // R-2 opt-in & LAN TLS pin validation feedback works cleanly in #sec-voice
+        // R-2 opt-in & LAN TLS pin validation feedback works cleanly
         if (modeSelect && consent && endpoint && pin) {
           modeSelect.value = "lan-pinned";
           modeSelect.dispatchEvent(new sandbox.window.Event("change"));
-          expect(secVoice?.textContent).toContain("R-2 user consent");
+          expect(technical?.textContent).toContain("R-2 user consent");
 
           consent.checked = true;
           consent.dispatchEvent(new sandbox.window.Event("change"));
           endpoint.value = "https://192.168.1.50:8443";
           endpoint.dispatchEvent(new sandbox.window.Event("input"));
-          expect(secVoice?.textContent).toContain("64-hex");
+          expect(technical?.textContent).toContain("64-hex");
 
           pin.value = "b".repeat(64);
           pin.dispatchEvent(new sandbox.window.Event("input"));
-          expect(secVoice?.textContent).toContain("Pinned LAN HTTPS");
+          expect(technical?.textContent).toContain("Pinned LAN HTTPS");
         }
       } finally {
         sandbox.cleanup();

@@ -16,6 +16,7 @@ import {
 import { dataDir, modelsDir, supportBundlesDir } from "../../core/paths.ts";
 import { collectConfigRedactionLists } from "../../core/supportBundle.ts";
 import {
+  resolveStage2PrimaryArtifact,
   TwoStageOnboardingManager,
   type TwoStageOnboardingSnapshot,
 } from "../../core/twoStageOnboarding.ts";
@@ -108,9 +109,9 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
         sendToSettingsWindow(ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageProgress, snapshot);
       },
       onActivateModel: async (model) => {
-        if (model.stage === 2 && model.id) {
-          deps.chooseBrain(model.id);
-        }
+        // Choosing a brain cuts off what she is saying: the larger one waits for the end of it.
+        if (model.stage === 2) await deps.whenBrainIdle?.();
+        deps.chooseBrain(model.id);
       },
     });
 
@@ -235,6 +236,8 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
       // Fire background pipeline without blocking IPC response forever; emit live snapshots.
       void twoStageManager
         .start({
+          // The first of the two is a brain she can work with, not only one that answers.
+          stage1Artifact: resolveStage2PrimaryArtifact("small", null),
           primaryTier: typeof req.primaryTier === "string" ? req.primaryTier : "auto",
           totalVramBytes,
         })

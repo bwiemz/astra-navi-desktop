@@ -621,7 +621,7 @@ describe("Hologram Mode — off-axis projection camera, head pose, gaze & Settin
     settingsPage = await openSettingsPage();
     expect(settingsPage.config.value.hologramMode).toBe(false);
     expect(settingsPage.input("hologramMode").checked).toBe(false);
-    expect(settingsPage.text("hologramMode-status")).toContain("Off");
+    expect(settingsPage.text("hologramMode-status")).toBe("");
     expect(settingsPage.byId("hologramMode-status").dataset["state"]).toBe("off");
 
     settingsPage.click("hologramMode");

@@ -970,8 +970,8 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
 
     const settingsCss = await readFile(join(ROOT, "src", "renderer", "src", "settings.css"), "utf8");
     expect(settingsCss).toContain(".voice-studio-field");
-    expect(settingsCss).toContain("#inf-provider");
-    expect(settingsCss).toContain("#wiz-brain-select");
+    // One rule styles every list to choose from, `#inf-provider` and `#wiz-brain-select` too.
+    expect(settingsCss).toMatch(/^:is\(select, [^{]+\{[^}]*background-color: var\(--field\);/m);
 
     const styleCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
     expect(styleCss).toContain("bottom: calc(var(--over-her) + var(--ask-room));");

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
+import { openSettingsPages } from "./helpers/settingsPages.ts";
 
 /**
  * Phase v8.0 Track 1 Dual-Mode E2E Proof (`tests/e2e/v80_pqc_sovereign_recovery.e2e.ts`).
@@ -474,6 +475,7 @@ describe("Phase v8.0 Track 1 Dual-Mode E2E: Settings Sovereign Recovery & PQC Tr
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "stores");
         // 1. Wait for Settings hydration & Sovereign Recovery panel mount
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.sovereignRecovery && document.getElementById('sovereign-recovery-root') && document.getElementById('sovereign-pqc-diag-btn'))",
