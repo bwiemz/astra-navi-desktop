@@ -579,7 +579,8 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             ...new Set([...byMeaning, ...ownerByMeaning, ...byWords, ...ownerByWords]),
           ].slice(0, 8);
           // Two lines: her words for the search and his request are read as separate sentences.
-          const queryForSupersede = `${input.query}\n${host.currentOwnerMessage?.() ?? ""}`.trim();
+          const saidNow = host.currentOwnerMessage?.() ?? "";
+          const queryForSupersede = `${input.query}\n${saidNow}`.trim();
           const userAddress = host.userAddress?.();
           const saved = host.memory.all();
           const found = [
@@ -592,6 +593,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             ...overtakenNotesFor(queryForSupersede, saved, {
               userAddress,
               exclusionPolicy: host.exclusionPolicy ?? null,
+              saidBefore: host.ownerWords?.().findLast((said) => said !== saidNow),
               skip: ({ id }) => rawFound.some((memory) => memory.id === id),
             }),
           ];

@@ -18,7 +18,7 @@ import {
   SIMILAR_MEANING,
   SIMILAR_SHARE,
 } from "../memoryProvenance.ts";
-import { mayDisagree } from "../polarity.ts";
+import { mayDisagree, negationCount } from "../polarity.ts";
 import { cutWhole, oneLine } from "../turnBudget.ts";
 import { PLACEHOLDER_REPLACES, SINGLE_FACT_KINDS } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
@@ -109,6 +109,45 @@ function onAnotherOccasion(oldText: string, newText: string): boolean {
   return lacks(oldText, particulars(newText)) && lacks(newText, particulars(oldText));
 }
 
+/** Words two notes may put differently and still speak of the same thing. */
+const REWORDED = contentWords(
+  "like love enjoy prefer hate dislike avoid want need use have own keep never without rarely " +
+    "hardly longer anymore actually currently really still quit stop stopped gave",
+);
+const WHY = /\b(?:because|since|due\s+to|after|for\s+(?:\p{L}+\s+){0,2}(?:reasons?|health))\b.*/iu;
+const NEXT_STATEMENT =
+  /[,;.]\s|\bbut\b|\band\s+(?=(?:now|no|not|never|does|do|is|are|has|have)\b)/i;
+
+/** What a denial denies, without the reason or what holds in its place. */
+function deniedPart(text: string): string {
+  const parts = text
+    .replace(WHY, "")
+    .split(NEXT_STATEMENT)
+    .filter((part) => negationCount(part) > 0);
+  return parts.length > 0 ? parts.join(" ") : text;
+}
+
+/** True when the first text, or what it denies, speaks of something the second one does not. */
+function saysMore(text: string, than: string, addressTerms: readonly string[]): boolean {
+  const known = contentWords(deniedPart(than), addressTerms);
+  return [...contentWords(deniedPart(text), addressTerms)].some(
+    (word) => !word.startsWith("_") && !known.has(word) && !REWORDED.has(word),
+  );
+}
+
+/**
+ * The newer text with the forms the older one uses: `contentWords` keeps "study" and "studies",
+ * or "go" and "goes", apart.
+ */
+function withFormsOf(oldText: string, newText: string): string {
+  const old = new Set(oldText.toLowerCase().match(/\p{L}+/gu));
+  return newText.replace(/(?<!\p{L})\p{Ll}+(?!\p{L})/gu, (word) => {
+    if (old.has(word)) return word;
+    const forms = [`${word}es`, word.replace(/y$/, "ies"), word.replace(/ies$/, "y")];
+    return [...forms, word.replace(/es$/, "")].find((form) => old.has(form)) ?? word;
+  });
+}
+
 /**
  * How an older note stands to one saved without naming the note it corrects. Taking its place
  * makes her forget it, so words in common are not enough: "Captain's friend Jo moved to Berlin"
@@ -125,7 +164,7 @@ export function standingOf(
   if (openings === "someone else") {
     return { someoneElse: true, related: false, denied: false, sameMatter: false };
   }
-  const inOldWords = withRolesOf(oldText, newText);
+  const inOldWords = withFormsOf(oldText, withRolesOf(oldText, newText));
   const share = sharedWordShare(oldText, inOldWords, addressTerms);
   const related = share >= RELATED_WORD_SHARE;
   const names = new Set(
@@ -133,18 +172,24 @@ export function standingOf(
   );
   const newWords = contentWords(inOldWords, addressTerms);
   const denies = mayDisagree(newText, oldText);
-  const elsewhere = denies && onAnotherOccasion(oldText, newText);
+  const shared = [...contentWords(oldText, addressTerms)].filter(
+    (word) => newWords.has(word) && !names.has(word),
+  );
+  const newSaysMore = saysMore(inOldWords, oldText, addressTerms);
+  // "Uses Firefox at home" and "does not use Firefox at work" can both hold, and so can what is
+  // said of "the main server" and "the backup server".
+  const elsewhere =
+    denies &&
+    (onAnotherOccasion(oldText, newText) ||
+      (newSaysMore && saysMore(oldText, inOldWords, addressTerms)));
+  // "Quit drinking coffee" speaks against "drinks coffee every morning", with every word it has.
+  const sameStatement =
+    share >= SAME_STATEMENT_SHARE || (related && shared.length > 1 && !newSaysMore);
   return {
     someoneElse: false,
     related,
-    denied: share >= SAME_STATEMENT_SHARE && denies && !elsewhere,
-    sameMatter:
-      related &&
-      !elsewhere &&
-      (openings === "renamed" ||
-        [...contentWords(oldText, addressTerms)].some(
-          (word) => newWords.has(word) && !names.has(word),
-        )),
+    denied: sameStatement && denies && !elsewhere,
+    sameMatter: related && !elsewhere && (openings === "renamed" || shared.length > 0),
   };
 }
 

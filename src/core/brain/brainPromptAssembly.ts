@@ -594,6 +594,7 @@ export async function buildTurnNotesHelper(ctx: {
     const overtaken = overtakenNotesFor(trimmed, allMemories, {
       userAddress,
       exclusionPolicy: activeExclusion,
+      saidBefore: ctx.saidBefore,
       skip: (item) => includedIds.has(item.id) || ctx.notesGiven.has(`${item.id}@${item.updatedAt}`),
     });
     if (overtaken.length > 0) sections.push(describeRecalled(overtaken, userAddress));

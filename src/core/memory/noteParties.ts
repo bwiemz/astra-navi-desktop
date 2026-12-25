@@ -12,8 +12,20 @@ export const USER_WORDS = wordSet("captain user owner i we me us myself");
 const SUBJECT_PRONOUNS = wordSet("he she they it who which someone somebody everyone");
 const OTHERS_POSSESSIVES = wordSet("his her their its");
 const DETERMINERS = wordSet("a an the my our your his her their its this that");
-/** "Captain's family moved" may or may not include him. */
-const FAMILY_WORDS = wordSet("family household");
+/** "Captain's family moved" may or may not include him, nor is "the owner" plainly him. */
+const PERHAPS_HIM = wordSet("family household owner new old");
+/** His new girlfriend is not the one he had, though both are his girlfriend. */
+const QUALIFIERS = wordSet("new old");
+/** Relatives and friends of whom one may have many: "Captain's cousin" can be two people. */
+const ONE_OF_MANY = wordSet("friend colleague neighbour cousin aunt uncle niece nephew client");
+
+/** "Mia has a son" tells of Mia, while "Mia has (moved)" only leads up to the verb. */
+const HELPING_VERBS = wordSet("am is are was were be been being has have had having");
+/** Words that may stand between a helping verb and the one it helps. */
+const ADVERBS = wordSet(
+  "both all also just recently now finally later already currently presently officially " +
+    "permanently actually still completely fully entirely since then",
+);
 
 export const TIME_WORDS = wordSet(
   "monday tuesday wednesday thursday friday saturday sunday weekend weekends weekday weekdays " +
@@ -121,6 +133,8 @@ interface NoteWord {
   word: string;
   /** True for a word that stands for the user, alone or as an owner ("Captain's"). */
   user: boolean;
+  /** True after "the", "his", "Captain's", "new": one of a kind, not a name. */
+  determined: boolean;
 }
 
 /** The words of a text, each with whether it means the user. */
@@ -130,11 +144,16 @@ function readWords(text: string, userNames: ReadonlySet<string>): NoteWord[] {
     const word = plainWord(fold(raw));
     const base = withoutOwner(word);
     // How he is addressed is a common word after "the", "his" or "Captain's" ("the skipper").
-    const user = USER_WORDS.has(base) || (userNames.has(base) && !determined);
-    if (!FILLER.has(word) || DETERMINERS.has(word)) {
-      determined = DETERMINERS.has(word) || word.endsWith("'s");
+    const read = {
+      raw,
+      word,
+      user: USER_WORDS.has(base) || (userNames.has(base) && !determined),
+      determined,
+    };
+    if (!FILLER.has(word) || DETERMINERS.has(word) || QUALIFIERS.has(word)) {
+      determined = DETERMINERS.has(word) || QUALIFIERS.has(word) || word.endsWith("'s");
     }
-    return { raw, word, user };
+    return read;
   });
 }
 
@@ -168,42 +187,90 @@ export const THE_USER: Party = {
 /** Someone the words do not tell: "He moved to Lisbon" can mean anyone they talked about. */
 export const SOMEONE: Party = { ...THE_USER, clear: false };
 
+/** Not told who: "he", or "the owner", who may as well be his landlord. */
+export function maybeTheUser(party: Party): boolean {
+  return (
+    party !== THE_USER && party.mayBeUser && [...party.words].every((word) => PERHAPS_HIM.has(word))
+  );
+}
+
+/** What a sentence says between two joints, when it names someone. */
+interface Piece {
+  party: Party;
+  /** True when it tells something of whom it names: "Mia have a son", "his wife separated". */
+  clause: boolean;
+  /** An opening before a comma, such as "After ten years in Oslo" or "In the game". */
+  opening: "aside" | "setting" | null;
+  /** What joins it to the piece before. */
+  joints: readonly string[];
+}
+
+const ASIDE =
+  /^\W*(?:after|since|because|due|thanks|to|for|with|without|following|despite|as|when|once|like|unlike|besides)\b/i;
+/** "In the game", "on paper", "in his head": what follows may be so only there. */
+const SETTING = /^\W*(?:in|on|at|under|according)\b/i;
+
 /** Reads who a few words name, or null when they name nobody ("last week", "has recently"). */
-function partyOf(text: string, userNames: ReadonlySet<string>, hisIsClear: boolean): Party | null {
+function readPiece(
+  text: string,
+  userNames: ReadonlySet<string>,
+  hisIsClear: boolean,
+  joints: readonly string[],
+): Piece | null {
   const words: string[] = [];
   let named = false;
   let userOwns = false;
   let unclear = false;
   let allNames = true;
-  for (const { raw, word, user } of readWords(text, userNames)) {
-    if (user) {
-      if (word.endsWith("'s")) userOwns = true;
+  let someoneNamed = false;
+  let helped = false;
+  let clause = false;
+  let previous = "";
+  for (const { raw, word, user, determined } of readWords(text, userNames)) {
+    const owns = word.endsWith("'s");
+    if (HELPING_VERBS.has(word)) helped = someoneNamed;
+    else if (helped && !ADVERBS.has(word)) clause = true;
+    if (user && !(word === "owner" && determined)) {
+      if (owns) userOwns = true;
       else named = true;
     } else if (SUBJECT_PRONOUNS.has(withoutOwner(word))) {
       unclear = true;
     } else if (OTHERS_POSSESSIVES.has(word)) {
       if (!hisIsClear) unclear = true;
       allNames = false;
-    } else if (!isFiller(word) || (userOwns && isTime(word))) {
+    } else if (
+      !isFiller(word) ||
+      (userOwns && isTime(word)) ||
+      (QUALIFIERS.has(word) && !isTime(previous))
+    ) {
       // "Captain's Friday" is a thing of his, not he himself.
       words.push(word);
-      if (!isCapital(raw)) allNames = false;
+      if (!isCapital(raw)) {
+        allNames = false;
+        // "Mia separated", but not "Mia and her kids" nor "his girlfriend Mia".
+        if (someoneNamed && !ROLES.has(withoutOwner(word)) && !QUALIFIERS.has(word)) clause = true;
+      }
     }
+    if (!owns && (user || ROLES.has(word) || SUBJECT_PRONOUNS.has(word))) someoneNamed = true;
+    if (!owns && isCapital(raw) && !isFiller(word)) someoneNamed = true;
+    previous = word;
   }
   if (words.length === 0) {
     // "Captain's moved": the 's is "has".
     if (!named && !userOwns && !unclear) return null;
-    return unclear ? SOMEONE : THE_USER;
+    return { party: unclear ? SOMEONE : THE_USER, clause, opening: null, joints };
   }
   words.push(withoutOwner(words.pop() ?? ""));
   const bareName = allNames && !userOwns && !words.some((word) => word.endsWith("'s"));
-  return {
+  const party: Party = {
     words: new Set(words),
     // The user named beside other words ("Captain says Jo") leaves open who is meant.
     clear: !unclear && !named,
-    mayBeUser: named || bareName || words.every((word) => FAMILY_WORDS.has(word)),
+    mayBeUser: named || bareName || words.every((word) => PERHAPS_HIM.has(word)),
     bareName,
   };
+  const opening = ASIDE.test(text) ? "aside" : SETTING.test(text) ? "setting" : null;
+  return { party, clause, opening, joints };
 }
 
 /** "Captain says Jo quit and moved to Lisbon": the mover is not the one the sentence opens with. */
@@ -223,44 +290,100 @@ function namesAnother(text: string, userNames: ReadonlySet<string>): boolean {
   });
 }
 
+const JOINT = /\s*([,&()–—]|\b(?:and|then|but)\b)\s*/iu;
+const isAnd = (joint: string): boolean => joint === "and" || joint === "&";
+const inDoubt = (party: Party): Party => ({ ...party, clear: false });
+
+/** The pieces that name someone, and what stands between the last of them and the verb. */
+function readPieces(
+  text: string,
+  userNames: ReadonlySet<string>,
+): { pieces: Piece[]; toVerb: string[] } {
+  const pieces: Piece[] = [];
+  let onlyUserSoFar = false;
+  let joints: string[] = [];
+  // Every other entry is what joins two pieces: a comma, a bracket or "and".
+  text.split(JOINT).forEach((part, index) => {
+    if (index % 2 === 1) {
+      const before = pieces.at(-1);
+      if (before && joints.length === 0 && part !== ",") before.opening = null;
+      joints.push(part.toLowerCase());
+      return;
+    }
+    const piece = readPiece(part, userNames, onlyUserSoFar, joints);
+    if (!piece) return;
+    const { words, clear } = piece.party;
+    onlyUserSoFar = words.size === 0 && clear && (onlyUserSoFar || pieces.length === 0);
+    pieces.push(piece);
+    joints = [];
+  });
+  return { pieces, toVerb: joints };
+}
+
 /**
- * Everyone the words before a verb name; empty when they name nobody. `goesOn` says the
- * sentence already told of a home: "... with Mia and now lives in Paris" is about the same one.
+ * Who does what the verb after `text` says; empty when the words name nobody. Those are the
+ * ones named right before it: one, or several that share it ("Captain, Mia and the kids").
+ * Whoever the sentence tells of earlier is not among them: "Captain and Mia are divorced and
+ * she" (moved). When the verb may go with more than one of them, all are returned as unclear.
+ *
+ * `goesOn` says the sentence already told of a home: "... with Mia and now lives in Paris" is
+ * about the same one.
  */
 export function partiesBefore(
   text: string,
   userNames: ReadonlySet<string>,
   goesOn = false,
 ): Party[] {
-  // Every other entry is what joins two pieces: a comma, a bracket or "and".
-  const pieces = text.split(/\s*([,&()–—:]|\b(?:and|then|but)\b)\s*/iu);
-  const parties: Party[] = [];
-  let onlyUserSoFar = false;
-  let joints: string[] = [];
-  for (let index = 0; index < pieces.length; index += 2) {
-    if (index > 0) joints.push((pieces[index - 1] ?? "").toLowerCase());
-    const party = partyOf(pieces[index] ?? "", userNames, onlyUserSoFar);
-    if (!party) continue;
-    onlyUserSoFar =
-      party.words.size === 0 && party.clear && (onlyUserSoFar || parties.length === 0);
-    // "Captain and Jo's project" is one thing the two of them have.
-    if ([...party.words].some((word) => word.endsWith("'s"))) {
-      parties.forEach((one, at) => (parties[at] = { ...one, clear: false }));
+  // What follows a colon starts anew: "Captain: my brother" (moved).
+  const said = text
+    .split(":")
+    .map((part) => ({ part, ...readPieces(part, userNames) }))
+    .findLast((one) => one.pieces.length > 0);
+  if (!said) return [];
+  const { part, pieces, toVerb } = said;
+  const last = pieces.at(-1);
+  if (!last) return [];
+  const subjects = pieces.filter((piece) => piece.opening === null);
+  const everyone = (subjects.length > 0 ? subjects : pieces).map(({ party }) => party);
+  if (toVerb.some((joint) => /^(?:and|then|but|&)$/.test(joint))) {
+    if (goesOn) return last.clause && last.opening === null ? [inDoubt(last.party)] : [];
+    // "Captain sold the flat and" (moved): "and" takes the verb back to the one who opens it.
+    const opening = readWords(part, userNames).find(({ word }) => !isFiller(word));
+    if (!opening?.user || opening.word.endsWith("'s")) {
+      return pieces.length === 1 ? [last.party] : everyone.map(inDoubt);
     }
-    parties.push(party);
-    joints = [];
+    const another =
+      pieces.length > 1 || SOMEONE_ELSES_STORY.test(part) || namesAnother(part, userNames);
+    return [another ? SOMEONE : THE_USER];
   }
-  const lead = parties[0];
-  // With only a comma or a bracket between, the verb goes with whoever was named right before
-  // it: "Captain has a sister, Anna, now living in Berlin".
-  if (!lead || !joints.some((joint) => /^(?:and|then|but|&)$/.test(joint))) return parties;
-  if (goesOn) return [];
-  // "Captain sold the flat and" (moved): "and" takes the verb back to the one who opens it.
-  const opening = readWords(text, userNames).find(({ word }) => !isFiller(word));
-  if (!opening?.user || opening.word.endsWith("'s")) return [lead];
-  const inDoubt =
-    parties.length > 1 || SOMEONE_ELSES_STORY.test(text) || namesAnother(text, userNames);
-  return [inDoubt ? SOMEONE : THE_USER];
+  // "Captain, Mia and the kids": one "and", and any commas before it.
+  let first = pieces.length - 1;
+  let listed = false;
+  for (; first > 0; first -= 1) {
+    const { joints, clause } = pieces[first] ?? last;
+    const before = pieces[first - 1] ?? last;
+    listed ||= joints.some(isAnd);
+    if (!listed || !joints.every((joint) => joint === "," || isAnd(joint))) break;
+    if (clause || before.clause || before.opening !== null) break;
+  }
+  const movers = pieces.slice(first).map(({ party }) => party);
+  const before = pieces[first - 1];
+  const settled =
+    before === undefined
+      ? true
+      : // A comma after them leaves open whom the verb goes with: "Captain has a sister, Anna,".
+        toVerb.length === 0 && (before.clause || before.opening === "aside");
+  if (!settled) {
+    // "Captain, my brother" (moved), "Captain's sister, a nurse," (moved).
+    const inSetting = pieces.some((piece) => piece.opening === "setting");
+    const onlyHim = !inSetting && everyone.every((party) => party === THE_USER);
+    return onlyHim ? [THE_USER] : everyone.map(inDoubt);
+  }
+  // "Captain and Jo's project" is one thing the two of them have.
+  const shared = movers.findLastIndex(({ words }) =>
+    [...words].some((word) => word.endsWith("'s")),
+  );
+  return movers.map((party, index) => (index < shared ? inDoubt(party) : party));
 }
 
 const TWO_PEOPLE: ReadonlyMap<string, readonly [string, string]> = new Map([
@@ -287,10 +410,12 @@ function compareParties(a: Party, b: Party): Sameness {
     return !user.clear || other.mayBeUser ? "unsure" : "different";
   }
   const shared = [...a.words].filter((word) => b.words.has(word));
-  if (shared.length === a.words.size && shared.length === b.words.size) {
-    return a.clear && b.clear ? "same" : "unsure";
-  }
   const [mine, theirs] = [readRoles(a), readRoles(b)];
+  if (shared.length === a.words.size && shared.length === b.words.size) {
+    const oneOfMany =
+      mine.others.length === 0 && mine.roles.some(({ relation }) => ONE_OF_MANY.has(relation));
+    return a.clear && b.clear && !oneOfMany ? "same" : "unsure";
+  }
   const bothNamed = mine.others.length > 0 && theirs.others.length > 0;
   // "Sister Anna" and "sister Mia" each say what the other does not; "Anna" may be either.
   if (bothNamed) {
@@ -317,7 +442,7 @@ function readRoles({ words }: Party): { roles: Role[]; others: string[] } {
   for (const word of words) {
     const role = ROLES.get(word);
     if (role) roles.push(role);
-    else others.push(word);
+    else if (!QUALIFIERS.has(word)) others.push(word);
   }
   return { roles, others };
 }
@@ -338,6 +463,8 @@ const CJK_LETTER = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 interface OpeningPerson {
   role: Role | null;
   name: string | null;
+  /** Whose relative it is, when not the user's: "kim" for "Kim's mother". */
+  of: string | null;
 }
 
 /** The person other than the user a note opens with ("Captain's friend Jo ..."), if any. */
@@ -358,16 +485,45 @@ export function openingPerson(text: string, userNames: ReadonlySet<string>): Ope
   if (owned) {
     // "Captain's best friend Jo", "Captain's older sister".
     const at = [1, 2, 3].find((index) => roleAt(index) !== null);
-    return at === undefined ? null : { role: roleAt(at), name: nameAt(at + 1) };
+    return at === undefined ? null : { role: roleAt(at), name: nameAt(at + 1), of: null };
   }
   if (first.user) return null;
   // "The neighbour's cat", "Jo moved", but not "Client project Atlas".
   const goesOn = /^(?:no|not|never|will|can|has|is|was|\p{Ll}+(?:s|ed|n't))$/u;
   if (!first.word.endsWith("'s") && !goesOn.test(second?.raw ?? "")) return null;
-  if (roleAt(0)) return { role: roleAt(0), name: null };
+  if (roleAt(0)) return { role: roleAt(0), name: null, of: null };
   // "Zed is Captain's editor now" opens with a thing of his, not with another person.
   const name = words.some(({ user }) => user) ? null : nameAt(0);
-  return name === null ? null : { role: null, name };
+  if (name === null) return null;
+  const relative = first.word.endsWith("'s") ? roleAt(1) : null;
+  return relative ? { role: relative, name: nameAt(2), of: name } : { role: null, name, of: null };
+}
+
+/** How a note stands to the person a question asks about. */
+export type WhoseNote = "asked for" | "his own" | "someone else's";
+
+export function whoseNote(
+  text: string,
+  question: string,
+  userNames: ReadonlySet<string>,
+): WhoseNote {
+  const person = openingPerson(text, userNames);
+  if (!person) return "his own";
+  const isAskedFor = readWords(question, userNames).some(({ word }) => {
+    const role = ROLES.get(withoutOwner(word));
+    if (role && person.role && compareRoles(role, person.role) !== "different") return true;
+    return withoutOwner(word) === person.name;
+  });
+  return isAskedFor ? "asked for" : "someone else's";
+}
+
+/** True for a question about the user's own things, and not about what "she" or "they" did. */
+export function asksAboutUser(question: string, userNames: ReadonlySet<string>): boolean {
+  const words = readWords(question, userNames);
+  return (
+    words.some(({ word, user }) => user || /^(?:my|mine|our|ours)$/.test(word)) &&
+    !words.some(({ word }) => /^(?:he|she|they|him|them|his|her|their)$/.test(word))
+  );
 }
 
 export type Openings = "someone else" | "renamed" | "open";
@@ -394,6 +550,8 @@ export function compareOpenings(a: string, b: string, addressTerms: readonly str
     });
     return mentioned ? "open" : "someone else";
   }
+  // "Kim's mother" is not the user's own.
+  if (one.of !== other.of) return "someone else";
   if (one.name && one.name === other.name) return "open";
   const byName = one.name !== null && other.name !== null;
   if (!byName) {
