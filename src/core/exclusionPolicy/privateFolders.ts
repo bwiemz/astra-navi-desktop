@@ -1,5 +1,5 @@
 import { readFile, readdir, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { nameOnAnotherMachineSync } from "../pathIdentity.ts";
 import { normalizePosix } from "./pathPatterns.ts";
@@ -20,12 +20,21 @@ import { normalizePosix } from "./pathPatterns.ts";
 export interface PrivatePlace {
   /** Slash-separated, in the case the rules are compared in. */
   path: string;
+  /** The same with upper and lower case as they are on disk. */
+  written: string;
   /** False for a single file. */
   folder: boolean;
   /** The rule's pattern, as the user wrote it. */
   pattern: string;
   /** Inside a package manager's folder or git's own, where a match is seldom the user's. */
   inDependency: boolean;
+}
+
+/** A private place told by a name alone. */
+export interface NamedPlace {
+  place: PrivatePlace;
+  /** Its name from the folder it was told below. */
+  below: string;
 }
 
 export interface PrivatePlacesFound {
@@ -42,6 +51,8 @@ export interface FolderLook {
    * of the packages it is told to ignore.
    */
   repository?: string;
+  /** True for a command that goes through the links it meets on the way (`grep -R`). */
+  followsLinks?: boolean;
   /** Whether a place counts, by its path below the folder. The look ends at the first that does. */
   counts?(below: readonly string[], place: PrivatePlace): boolean;
   /** When to stop waiting (`performance.now()` time). */
@@ -68,9 +79,10 @@ const GIT_NAME_FOLDERS: ReadonlySet<string> = new Set(["objects", "refs", "logs"
 
 const MAX_ENTRIES = 400_000;
 const MAX_PLACES = 200;
+const MAX_LINKS = 20_000;
 const READS_AT_ONCE = 8;
 /** The longest one stretch of matching names may hold the event loop. */
-const STRETCH_MS = 6;
+export const STRETCH_MS = 6;
 const OWN_KEPT_MS = 15_000;
 const DEPENDENCY_KEPT_MS = 5 * 60_000;
 const MAX_KEPT = 256;
@@ -98,6 +110,8 @@ class Look {
   readonly places: PrivatePlace[] = [];
   /** Package folders met on the way: left out here, each has a look of its own. */
   readonly dependencies: string[] = [];
+  /** Links met on the way: they are not gone through here. */
+  readonly links: string[] = [];
   done = false;
   complete = true;
   endedAt = 0;
@@ -158,6 +172,26 @@ export class PrivateFolders {
     return { places, complete };
   }
 
+  /** The links below `root`, those in the folders of package managers last. */
+  async linksUnder(
+    root: string,
+    { maxDepth, until }: Pick<FolderLook, "maxDepth" | "until">,
+  ): Promise<{ links: string[]; complete: boolean }> {
+    if (nameOnAnotherMachineSync(root) !== null) return { links: [], complete: false };
+    const own = this.ownLook(root, maxDepth);
+    const ended = async (look: Look): Promise<boolean> => {
+      while (!look.done && performance.now() < until) await look.news(until);
+      return look.done && look.complete;
+    };
+    let complete = await ended(own);
+    const links = [...own.links];
+    for (const look of await Promise.all(own.dependencies.map((dir) => this.dependencyLook(dir)))) {
+      complete = (await ended(look)) && complete;
+      links.push(...look.links);
+    }
+    return { links: links.slice(0, MAX_LINKS), complete: complete && links.length <= MAX_LINKS };
+  }
+
   /** Waits for `running` and adds what it finds. True when it looked at everything. */
   private async collect(
     running: Look,
@@ -185,8 +219,7 @@ export class PrivateFolders {
     const look = new Look();
     keepNewest(this.own, MAX_KEPT);
     this.own.set(key, look);
-    const inDependency = root.split(/[\\/]/).some(isDependencyName);
-    void this.run(look, root, maxDepth ?? Number.POSITIVE_INFINITY, inDependency);
+    void this.run(look, root, maxDepth ?? Number.POSITIVE_INFINITY, isInDependency(root));
     return look;
   }
 
@@ -252,8 +285,11 @@ export class PrivateFolders {
         const path = prefix + (this.caseInsensitive ? name.toLowerCase() : name);
         const pattern = this.match(path);
         if (pattern !== null) {
-          look.places.push({ path, folder, pattern, inDependency });
+          const written = join(dir, name).replaceAll(sep, "/");
+          look.places.push({ path, written, folder, pattern, inDependency });
           look.wake();
+        } else if (entry.isSymbolicLink()) {
+          look.links.push(join(dir, name));
         } else if (folder && depth < maxDepth) {
           if (inGit && GIT_NAME_FOLDERS.has(name)) continue;
           const child = { dir: join(dir, name), depth: depth + 1, inDependency };
@@ -287,6 +323,11 @@ export class PrivateFolders {
     look.endedAt = performance.now();
     look.wake();
   }
+}
+
+/** Whether a path goes through a package manager's folder or git's own. */
+export function isInDependency(path: string): boolean {
+  return path.split(/[\\/]/).some(isDependencyName);
 }
 
 function isDependencyName(name: string): boolean {
