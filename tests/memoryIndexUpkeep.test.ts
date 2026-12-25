@@ -150,11 +150,28 @@ describe.each([
   ];
   it.each(damages)("are written again where $what", async ({ sql }) => {
     await withNotes(sealed);
+    const whole = await start(sealed);
+    // The words are stored the same each time; a text is sealed anew, so it is compared opened.
+    const rows = ({ db, memory, enc }: Home) => ({
+      words: rowsOf(db)["memory_words"],
+      facts: Object.fromEntries(
+        memory
+          .sqlFactsSnapshot()
+          .map(({ id, text, valid_from }) => [
+            id,
+            [enc ? enc.unsealField(text, `fact:${id}:text`) : text, valid_from],
+          ]),
+      ),
+    });
+    const before = rows(whole);
+    stop(whole);
     const raw = new DatabaseSync(join(dir, "her.db"));
     raw.exec(sql);
     raw.close();
 
     const home = await start(sealed);
+    // Before any question: the first one looks after the word index too.
+    expect(rows(home)).toEqual(before);
     expect(await found(home, "genmaicha")).toContain("tea");
     expect(home.memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["genmaicha"]);
     const after = rowsOf(home.db);
@@ -440,6 +457,31 @@ describe("saving many notes at once", () => {
     expect(writes).toBeGreaterThanOrEqual(1);
     expect(writes).toBeLessThanOrEqual(3);
     expect(inFile()).toHaveLength(20);
+  });
+
+  it("writes a note that comes during a write with the next one, not with that", async () => {
+    const { memory, enc } = await start(true);
+    if (!enc) throw new Error("sealed");
+    const real = enc.writeEncrypted.bind(enc);
+    let begun: () => void = () => undefined;
+    let goOn: () => void = () => undefined;
+    const writing = new Promise<void>((resolve) => (begun = resolve));
+    const held = new Promise<void>((resolve) => (goOn = resolve));
+    vi.spyOn(enc, "writeEncrypted").mockImplementationOnce(async (name, content) => {
+      begun();
+      await held;
+      return real(name, content);
+    });
+    const first = memory.save(note("first", "one"));
+    await writing;
+    const second = memory.save(note("second", "two"));
+    goOn();
+    await first;
+    await second;
+    const file = JSON.parse(enc.readEncryptedSync("memory.enc").toString("utf8")) as {
+      memories: Memory[];
+    };
+    expect(file.memories.map((each) => each.id).sort()).toEqual(["first", "second"]);
   });
 
   it("tells every caller whose note did not reach the disk, and writes it with the next", async () => {
