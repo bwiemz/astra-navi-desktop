@@ -307,6 +307,27 @@ describe("her sense of how things stand, when its file is in use at start", () =
     expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", recentTopic: null });
   });
 
+  it("counts a copy it had set aside among what it erased, and leaves one about others", async () => {
+    for (const [about, purgedCount] of [
+      [NAME, 1],
+      ["Anna Berg", 0],
+    ] as const) {
+      const rig = await sealedFolder();
+      await rig.enc.writeEncrypted(FILE, `{"version":1,"recentTopic":"visiting ${about}"`);
+      const store = open(rig);
+      await store.load();
+      await store.update({ ...clean, recentTopic: "a new bicycle" });
+      expect(asideCopies(rig.dir, FILE)).toHaveLength(1);
+      expect(await store.purgeForErasure([NAME])).toEqual({
+        executed: true,
+        purgedCount,
+        residualCount: 0,
+      });
+      expect(asideCopies(rig.dir, FILE)).toHaveLength(1 - purgedCount);
+      expect(saved(rig.enc)["recentTopic"]).toBe("a new bicycle");
+    }
+  });
+
   it(
     "forgets all of it once the file is free, whatever it holds",
     async () => {
