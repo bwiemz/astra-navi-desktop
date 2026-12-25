@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
+import { isBrowserWindow } from "../src/core/browserAddress.ts";
 import {
   parseAtspiWindowsJson,
   type DesktopLayout,
@@ -73,6 +74,39 @@ describe("the title of the page in a toolbar", () => {
     expect(startsTitle("mijn.ing.nl", "ing.nl - Google Chrome")).toBe(false);
     expect(startsTitle("ing.nl", "Overview - Google Chrome")).toBe(false);
     expect(startsTitle("", "ing.nl")).toBe(false);
+  });
+});
+
+describe("a browser with an everyday word for a name", () => {
+  it("is known by the whole name of its window's class", () => {
+    const browsers = ["Arc", "zen", "zen-beta", "app.zen_browser.zen", "Dia", "Comet", "Orion RC"];
+    const operas = [
+      "opera",
+      "Opera",
+      "com.opera.Opera",
+      "opera-stable",
+      "Opera GX",
+      "opera-gx-stable",
+    ];
+    const others = ["msedge", "naver-whale", "Whale", "helium", "Min", "min-browser", "opera.exe"];
+    for (const app of [...browsers, ...operas, ...others]) {
+      expect(isBrowserWindow({ app, title: "Overview" }), app).toBe(true);
+    }
+  });
+
+  it("is no other program with that word in its name, nor the diagram editor Dia", () => {
+    const games = [
+      "Mirror's Edge",
+      "Edge of Eternity",
+      "Arc Raiders",
+      "Opera Omnia",
+      "Whale Trail",
+    ];
+    for (const app of [...games, "Zen Studies", "Minecraft", "Orion Drive", "dia-normal"]) {
+      expect(isBrowserWindow({ app, title: app }), app).toBe(false);
+    }
+    expect(isBrowserWindow({ app: "dia", title: "Diagram1.dia" })).toBe(false);
+    expect(isBrowserWindow({ app: "Arc Raiders", title: "Wiki - Google Chrome" })).toBe(true);
   });
 });
 

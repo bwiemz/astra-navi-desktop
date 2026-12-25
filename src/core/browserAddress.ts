@@ -23,18 +23,24 @@ import { withoutBorder, type ScreenRect } from "./windowStacking.ts";
 const BROWSER_NAME_RE =
   /chrome|chromium|firefox|brave|msedge|microsoft[- ]edge|vivaldi|safari|librewolf|waterfox|floorp|epiphany|gnome[-. ]?web|falkon|konqueror|qutebrowser|midori|pale ?moon|seamonkey|icecat|opera ?gx|thorium|cromite|duckduckgo|ladybird|maxthon|iexplore|chatgpt atlas|(?<!(?:db|sqlite|file|image|photo|data|object)[-_. ]?)browser(?![a-z])/i;
 
-/** Browsers with an everyday word for a name: only as a word of its own ("arc", not "search"). */
+/**
+ * Browsers with an everyday word for a name: only as the whole of it, but for the maker before it
+ * and the edition behind ("com.opera.Opera", "zen-beta"). "Mirror's Edge" and "Arc Raiders" are
+ * games.
+ */
 const BROWSER_WORD_RE =
-  /(?:^|[^\p{L}\p{N}])(?:arc|comet|dia|edge|helium|min|opera|orion|whale|zen)(?:$|[^\p{L}\p{N}])/iu;
+  /^(?:[\w-]+\.)*(?:naver[-_ ])?(?:arc|comet|dia|edge|helium|min|opera|orion|whale|zen)(?:[-_. ](?:air|alpha|beta|bin|browser|canary|dev|developer|exe|gx|neon|next|nightly|one|rc|stable|twilight))*$/i;
+
+/** What the diagram editor Dia has open: it goes by the name of a browser. */
+const DIAGRAM_TITLE_RE = /\.dia(?![\p{L}\p{N}])/iu;
 
 const BROWSER_TITLE_SUFFIX_RE =
   /(?: - | — | \| )(?:Google Chrome|Chromium|Mozilla Firefox|Firefox|Microsoft\u200b? Edge|Brave|Vivaldi|Opera|Safari|LibreWolf|Waterfox|Zen Browser)\s*$/i;
 
 export function isBrowserWindow(win: { app: string; title: string }): boolean {
   const app = win.app.trim();
-  return (
-    BROWSER_NAME_RE.test(app) || BROWSER_WORD_RE.test(app) || BROWSER_TITLE_SUFFIX_RE.test(win.title)
-  );
+  if (BROWSER_NAME_RE.test(app) || BROWSER_TITLE_SUFFIX_RE.test(win.title)) return true;
+  return BROWSER_WORD_RE.test(app) && !DIAGRAM_TITLE_RE.test(win.title);
 }
 
 /** Browsers built on Chromium: they can open a page as an app, in a window without a toolbar. */
