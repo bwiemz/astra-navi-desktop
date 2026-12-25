@@ -248,7 +248,7 @@ interface Site {
 
 /** "Don\u2019t" is "don't": phones and word processors write the curly one. Same length, so offsets hold. */
 export function plainApostrophes(text: string): string {
-  return text.replace(/(?<=\p{L})[\u2019\u02bc](?=\p{L})/gu, "'");
+  return text.replace(/(?<=\p{L})[\u2019\u02bc\u00b4`](?=\p{L})/gu, "'").replace(/\bdo'nt\b/gi, "don't");
 }
 
 const QUOTED =
@@ -1009,10 +1009,10 @@ export function readPartOf(before: string, isFolder: boolean): WriteScope | null
 }
 
 const forms = (list: string): string[] =>
-  list.split(/\s+/).flatMap((w) => [w, `${w}ing`, `${w.replace(/e$/, "")}ing`, `${w}${w.slice(-1)}ing`]);
+  [...words(list)].flatMap((w) => [w, `${w}ing`, `${w.replace(/e$/, "")}ing`, `${w}${w.slice(-1)}ing`]);
 
 /** "some_writes" are one way of writing files, held for the files they name or by a ban on all writes. "Other" acts have no gate at all. */
-export type ActKind = "write" | "some_writes" | "delete" | "command" | "other";
+type ActKind = "write" | "some_writes" | "delete" | "command" | "other";
 
 const ACT_KINDS: ReadonlyMap<string, ActKind> = new Map([
   ...forms("edit modify write change update touch alter patch replace").map((w) => [w, "write"] as const),
@@ -1157,14 +1157,17 @@ const NOT_ALLOWED = /allowed|permitted|wanted|welcome|ok|acceptable|forbidden|pr
 const PATH = "[\"'`]?(?:[\\w.-]+/)*[\\w-]*\\.?[\\w-]+(?:\\.\\w+|/)[\"'`]?";
 /** "a.ts and b.ts must not be changed", "a.ts is off limits" */
 const PATHS_NOT = new RegExp(
-  `^((?:the\\s+file\\s+)?${PATH}(?:\\s*(?:,|and|or|nor|,\\s*and)\\s*${PATH})*)\\s+(?:(?:must|should|may|shall|can|is\\s+to|are\\s+to)\\s*(?:not|never|n't)\\s+${DONE_TO}|(?:is|are)\\s+(?:off[- ]limits|not\\s+to\\s+${DONE_TO}))\\s*$`,
+  `^((?:the\\s+file\\s+)?${PATH}(?:\\s*(?:,|and|or|nor|,\\s*and)\\s*${PATH})*)\\s+(?:(?:(?:must|should|may|shall|can|is\\s+to|are\\s+to)\\s*(?:not|never|n't)|can't)\\s+${DONE_TO}|(?:is|are)\\s+(?:off[- ]limits|not\\s+to\\s+${DONE_TO}))\\s*$`,
   "i",
 );
 
-const LEFT_STATE = "(?:untouched|unchanged|unmodified|alone|intact|the\\s+same|as[\\s-]+is|as\\s+(?:it|they)\\s+(?:is|are|was|were)|byte[\\s-]+identical)";
+const LEFT_STATE = "(?:untouched|unchanged|unmodified|alone|intact|the\\s+same|as[\\s-]+is|(?:as|the\\s+way)\\s+(?:it|they)\\s+(?:is|are|was|were)|byte[\\s-]+identical)";
 /** "a.ts must stay unchanged", "off limits: a.ts", "change nothing else": prohibitions without a "not". */
-const MUST_STAY = new RegExp(`^(.+?)\\s+(?:(?:must|should|shall|(?:has|have|needs?|is|are)\\s+to)\\s+)(?:stay|remain|be\\s+(?:left|kept))\\s+(?:completely\\s+|exactly\\s+)?${LEFT_STATE}\\W*$`, "i");
-const HANDS_OFF = /^(?:off[- ]limits|hands\s+off)\s*:?\s+(.+)$/i;
+const MUST_STAY = new RegExp(`^(.+?)\\s+(?:(?:must|should|shall|(?:has|have|needs?|is|are)\\s+to)\\s+(?:stay|remain|be\\s+(?:left|kept))|stays?|remains?)\\s+(?:completely\\s+|exactly\\s+)?${LEFT_STATE}\\W*$`, "i");
+const HANDS_OFF = new RegExp(
+  `^(?:(?:off[- ]limits|hands\\s+off|(?:stay|keep)\\s+(?:away\\s+from|out\\s+of|off))\\s*:?\\s+(?=(.+))|(?:protect|preserve|not(?:\\s+(?:in|on|to))?)\\s+(?=(${PATH}(?:\\s*(?:,|and|or|&)\\s*${PATH})*)\\W*$))`,
+  "i",
+);
 const NOTHING_ELSE = /^(?:and\s+)?(?:(?:only\s+)?(?:chang|touch|edit|modify|alter|updat|fix|mak|do)(?:e|ing)?\s+|just\s+|with\s+)?(?:nothing\s+else|no\s+other\s+files?|no\s+(?:other|further|more|additional|extra)\s+(?:changes?|edits?|modifications?))\W*$/i;
 
 /**
@@ -1183,7 +1186,7 @@ function plainProhibition(clause: string): string {
   if (wanted) return `do not ${STEMS.get((wanted[2] ?? "").toLowerCase()) ?? "change"} ${wanted[1] ?? "anything"}${rest.slice(wanted[0].length)}`;
   if (NOTHING_ELSE.test(rest)) return "do not change anything else";
   const kept = MUST_STAY.exec(rest) ?? HANDS_OFF.exec(rest);
-  if (kept) return `do not change ${kept[1] ?? ""}`;
+  if (kept) return `do not change ${kept[1] ?? kept[2] ?? ""}`;
   const paths = PATHS_NOT.exec(rest);
   if (paths) return `do not ${STEMS.get((paths[2] ?? paths[3] ?? "").toLowerCase()) ?? "change"} ${paths[1] ?? ""}`;
   const subject = readSubject(rest);
@@ -1255,7 +1258,7 @@ function passiveIsTold(rest: string, opening: string): boolean {
 
 /** "Don't break anything", "without losing any changes": how every job is to be done. */
 const CAUTION =
-  /^(?:do\s+not|without)\s+(?:los(?:e|ing)\b|(?:break|mess(?:ing)?\s+up|ruin|corrupt|damag|wreck|destroy|caus|introduc)(?:e|ing)?\s+(?:up\s+)?(?:anything|everything|things?|it|the\s+(?:build|app|repo|code|project)|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))$)/i;
+  /^(?:do\s+not|without)\s+(?:los(?:e|ing)\s+(?:anything|(?:any|the|my)\s+(?:changes|edits))\b|(?:break|mess(?:ing)?\s+up|ruin|corrupt|damag|wreck|destroy|caus|introduc)(?:e|ing)?\s+(?:up\s+)?(?:anything|everything|things?|it|the\s+(?:build|app|repo|code|project)|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))$)/i;
 const CONDITION_THEN_NOT = new RegExp(`^(?:if|when|whenever|unless|once)\\s[^,]*\\s${NOT}\\s+(?:${[...ACT_KINDS.keys()].join("|")})\\b`, "i");
 const REMINDER = /^do\s+not\s+(?:forget|fail|neglect|omit|miss|skip)\b/i;
 
@@ -1270,6 +1273,22 @@ const NO_THINGS = new RegExp(`^(?:please\\s+)?no\\s+(?:(deletes?|deletions?)|(?=
 const NO_ACTS = /^no\s+(?:(?:git\s+)?commits?|push(?:es|ing)?|deploy(?:s|ments?|ing)|releases?|installs?|installing|downloads?|uploads?|renames?|renaming|new\s+(?:files?|dependencies|packages))$/i;
 /** "Report only", "just an analysis": whether that rules out changes, only the owner can say. */
 const ONLY_THAT = /^(?:(?:just\s+)?an?\s+)?(?:report|review|analysis|audit|summary|explanation|answer|plan)\s+only$/i;
+/** What limits the work in words of its own. Nothing here can hold these, so the owner is asked; for lines a step has to say which. */
+const LIMITS_THE_WORK = new RegExp(
+  "^(?!.*\\blines?\\b)(?:" + [
+    "(?:(?:just|only|this\\s+is)\\s+)*(?:a\\s+)?dry[\\s-]run(?:\\s+only)?$",
+    "stay\\s+(?:on|with|local)\\b",
+    "(?:always\\s+)?(?:ask|check\\s+with|confirm\\s+with|consult)\\s+(?:me\\s+)?(?:first\\s+)?before\\b",
+    `(?:i|we)\\s+(?:(?:do\\s+not|don't)\\s+want\\s.*${PATH}\\s|(?:need|want)\\s.*\\s${LEFT_STATE}$)`,
+    `(?:nothing|only|nobody|no\\s+\\w+)\\s.*\\b(?:may|must|should|shall)\\s+(?:change|${DONE_TO})`,
+    "(?:use\\s+)?no\\s+(?:shell|terminal|sudo|git|telemetry|(?:external|third[- ]party)\\s+\\w+)$",
+    "keep\\s.*\\slocal$",
+    ".*\\b(?:not|never)\\s+leave\\s+(?:this|my|the)\\s+(?:machine|computer|pc|device|laptop|network)\\b",
+    ".*\\s(?:is|are)\\s+off[- ]limits$",
+    `(?:keep\\s+${PATH}|${PATH}(?:\\s+(?:is|are)\\s+(?:protected|locked|frozen)|\\s*:\\s*hands\\s+off))$`,
+  ].join("|") + ")",
+  "i",
+);
 const PROGRAM_NAMED = new RegExp(`\\b${PROGRAM}\\b`, "i");
 
 /** What one clause of a goal forbids; null when it forbids nothing. */
@@ -1295,7 +1314,7 @@ function readUnlabelled(sentence: string, before: string): Ban | null {
   if (CONDITION_THEN_NOT.test(said)) return DOUBT;
   const left = LEAVE.exec(said);
   if (left) return { acts: [changing(left[1] ?? "")], form: "thing" };
-  const plain = plainApostrophes(clause).trim();
+  const plain = plainApostrophes(clause).trim().replace(/^please\s+|,?\s+please$/gi, "");
   const passive = readPassive(plain, opening);
   const told = passive ?? readSubject(plain.replace(RULE_OPENING, ""));
   if (told === "told" || told === "unclear") return told === "told" ? null : DOUBT;
@@ -1310,12 +1329,12 @@ function readUnlabelled(sentence: string, before: string): Ban | null {
     acts.push(...prohibitedActs(noChanges ? behind.replace(new RegExp(`(?:\\b(?:any|the|a|my|your|our|all|other|more|further)\\s+)*\\b${WRITE_NOUNS}`, "gi"), " ") : behind));
     if (acts.length === 0 && (PROGRAM_NAMED.test(behind) || /^skip/i.test(said))) acts.push({ kind: "command", deletions: "kept", object: behind.replace(/^us(?:e|ing)\s+/i, "") });
   }
-  if (acts.length === 0 && (!lead || noChanges !== null)) return null;
+  if (acts.length === 0 && (!lead || noChanges !== null)) return LIMITS_THE_WORK.test(plain) ? DOUBT : null;
   return { acts, form: lead?.[1] ? "gerund" : lead ? "verb" : "thing" };
 }
 
 /** "You can't change anything" may be told of a program as well. */
-const CANT_CHANGE = /^(?:you|we)\s+can(?:not|'t)\s+(?:edit|modify|change|touch|delete|write)\s+(?:anything|(?:any\s+)?files?)\W*$/i;
+const CANT_CHANGE = new RegExp(`^(?:you|we)\\s+can(?:not|'t)\\s+(?:edit|modify|change|touch|delete|write)\\s+(?:anything|(?:any\\s+)?files?|${PATH})\\W*$`, "i");
 
 /** "No need to change anything" may be a rule or only a hint, unless it names one thing that can stay. */
 function allowsNoChange(clause: string): boolean {

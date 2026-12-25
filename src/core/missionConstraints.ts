@@ -111,7 +111,7 @@ const SETS_MODE =
   `(?:${MODE}|(?<=\\b(?:work|stay|remain|keep\\s+(?:it|this|everything))\\s+)offline)(?:\\s+(?:today|now|please|throughout|for\\s+(?:now|this\\s+\\w+)))*`;
 const SETS_MODE_RE = new RegExp(`^${SETS_MODE}$`, "i");
 /** "Offline-only: update a.ts": the rule ends at the colon, and the work starts after it. */
-const RULE_HEADER_RE = new RegExp(`^(?:${SETS_MODE}|(?:(?:please|with|make)\\s+){0,2}no\\s+(?:edits?|writes?|changes?|modifications?))$`, "i");
+const RULE_HEADER_RE = new RegExp(`^(?:${SETS_MODE}|(?:just\\s+)?(?:a\\s+)?dry[\\s-]run(?:\\s+only)?|(?:(?:please|with|make)\\s+){0,2}no\\s+(?:edits?|writes?|changes?|modifications?))$`, "i");
 /** "Stay offline and look for x": the rule ends at "and", which else joins one thing to do to another. */
 const MODE_THEN_WORK_RE = new RegExp(`^(${SETS_MODE})\\s+(?:(?:and|then|but)\\s+|while\\s+(?:(?:you|we|i)\\s+|(?=\\w+ing\\b))|(?=(?:${CHANGES})\\b(?!\\s+(?:of|to|for|and)\\b)))`, "i");
 /** "Replace x with y in a.ts in offline-only mode": how to do the step, said behind it. */
@@ -131,9 +131,10 @@ const SUB_CLAUSE_RE = new RegExp(
       `(?:(?:and\\s+)?then|${ORDER_WORDS}|while\\s+(?:leaving|keeping)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
       `(?:and|but)\\s+(?:(?:make|be)\\s+(?:sure|careful)|ensure|take\\s+care|try)\\s+(?:that\\s+)?(?:you\\s+|we\\s+)?(?:not\\s+to|${NOT_TO})\\b`,
       `(?:and|but)\\s+(?:${NOT_TO}|avoid|leave|keep)\\b`,
+      "but\\s+not\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
       "and\\s+(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)\\b",
       `but\\s+(?:(?:do\\s+)?(?:${CHANGES})|please)\\b`,
-      "and\\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summari[sz]e|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\\b",
+      "and\\s+(?:(?:also|please)\\s+)*(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summari[sz]e|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\\b",
     ].join("|") +
     "))",
   "gi",
@@ -458,7 +459,10 @@ const NAMES_A_MODE_RE = /\b(?:offline|read)[\s-]+only\b/i;
 const SETS_A_MODE_RE = /^(?:(?:offline|read)[\s-]+only|no\s+(?:web|network|internet))\b/i;
 
 /** "Only change a.ts", "change only the docs folder": the whole rest is to stay as it is. */
-const ONLY_THESE_RE = /^(?:please\s+)?(?:only\s+(?:edit|change|modify|touch|update|work\s+(?:on|in))|(?:edit|change|modify|touch|update|work)\s+only(?:\s+(?:on|in))?)\s+(.+)$/i;
+const ONLY_THESE_RE =
+  /^(?:please\s+)?(?:only\s+(?:edit|change|modify|touch|update|work\s+(?:on|in))|(?:edit|change|modify|touch|update|work)\s+only(?:\s+(?:on|in))?|stick\s+to|stay\s+(?:in|within|inside)|(?:limit|confine|restrict)\s+yourself\s+to)\s+(.+)$/i;
+/** "Fix everything but b.ts" */
+const ALL_BUT_RE = /\b(?:everything|anything|all\s+[^,]*?)\s+but\s+(.+)$/i;
 
 /**
  * Extracts explicit negative constraints / prohibitions strictly from the trusted mission goal
@@ -575,17 +579,18 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
         // "In a.ts, replace x with y"; "fix a.ts, b.ts and c.ts"
         if (work.open && item.afterComma && isPlace(before)) work = { ...work, files: namesOnly(behindFirstWord(before)), open: false };
         else if (names.length > 0 && item.afterComma && lastWork) work = { ...lastWork, files: names };
-        if (item.exception) {
+        const allBut = namesOnly(ALL_BUT_RE.exec(whole)?.[1] ?? "");
+        if (item.exception || allBut.length > 0) {
           // "Update everything except a.ts": what the work leaves out stays as it is.
           if (mentioned.length === 0) addUnique(asked, `except ${whole}`);
-          for (const { paths } of [writes, deletes]) for (const path of mentioned) addUnique(paths, path);
+          for (const { paths } of [writes, deletes]) for (const path of item.exception ? mentioned : allBut) addUnique(paths, path);
         } else if (onlyThese.length > 0) {
           addUnique(rawClauses, whole);
           for (const held of [writes, deletes]) {
             held.bans.push({ words: whole, scope: "all" });
             for (const path of onlyThese) addUnique(held.excepted, path);
           }
-        } else if (/^(?:please\s+)?only\b/i.test(whole) && only && work.open) addUnique(asked, whole);
+        } else if (only && (/^(?:please\s+)?only\b/i.test(whole) ? work.open : /^(?:please\s+)?(?:stick|stay|limit|confine|restrict)\b/i.test(whole))) addUnique(asked, whole);
         else if (item.contrastiveAllowance) for (const path of work.files) addUnique(butThese, path);
         else {
           asksForMore ||= work.open && !isPlace(whole);
