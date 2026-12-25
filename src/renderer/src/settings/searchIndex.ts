@@ -31,8 +31,9 @@ export interface SearchEntry {
   readonly words: readonly string[];
 }
 
+/** "push-to-talk" and "push to talk" are the same words. */
 const splitWords = (text: string): string[] =>
-  text.toLowerCase().split(/[^\p{L}\p{N}.+#-]+/u).filter(Boolean);
+  text.toLowerCase().split(/[^\p{L}\p{N}.+#]+/u).filter(Boolean);
 
 const textOf = (element: Element | null | undefined): string =>
   (element?.textContent ?? "").replace(/\s+/g, " ").trim();
