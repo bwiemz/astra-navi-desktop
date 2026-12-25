@@ -141,6 +141,11 @@ export interface SpeechRequest {
    * heard sooner, which costs a little of its flow.
    */
   heardAsMade?: boolean;
+  /**
+   * The same for parts that are played behind other speech: how much of all that is made and not
+   * yet heard, in milliseconds. The start is cut off only when she would fall silent without it.
+   */
+  soundAheadMs?: () => number;
 }
 
 export interface Speech {
@@ -405,6 +410,45 @@ export class DaemonVoice {
   }
 
   /**
+   * The same, given out clause by clause as they are made. Whoever stops taking them ends the
+   * request.
+   */
+  async *speakInParts(request: Omit<SpeechRequest, "onPart">): AsyncGenerator<SpokenAudio> {
+    const nobodyListens = new AbortController();
+    const made: SpokenAudio[] = [];
+    let finished = false;
+    let wake = (): void => undefined;
+    const spoken = this.speak({
+      ...request,
+      signal: AbortSignal.any([
+        nobodyListens.signal,
+        ...(request.signal ? [request.signal] : []),
+      ]),
+      onPart: (samples, sampleRate) => {
+        made.push({ samples, sampleRate });
+        wake();
+      },
+    });
+    const noteEnd = (): void => {
+      finished = true;
+      wake();
+    };
+    spoken.then(noteEnd, noteEnd);
+    try {
+      for (;;) {
+        const part = made.shift();
+        if (part) yield part;
+        else if (finished) break;
+        else await new Promise<void>((resolve) => (wake = resolve));
+      }
+      // Whatever went wrong is told after everything that was made has been given out.
+      await spoken;
+    } finally {
+      nobodyListens.abort();
+    }
+  }
+
+  /**
    * Immediately interrupts active and queued TTS playback (for instant "stop" voice commands).
    * Returns true if any speech was in flight or queued.
    */
@@ -571,9 +615,12 @@ export class DaemonVoice {
     let total = 0;
     let sampleRate = 24_000;
     let heardUntil = 0;
-    const context: SpeechContext = request.heardAsMade
-      ? { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) }
-      : HEARD_WHOLE;
+    const ofThese = (): number => Math.max(0, heardUntil - performance.now());
+    const context: SpeechContext = {
+      ...(request.heardAsMade ? { soundAheadMs: ofThese } : HEARD_WHOLE),
+      ...(request.soundAheadMs ? { soundAheadMs: request.soundAheadMs } : {}),
+      signal: localAbort.signal,
+    };
     let clauses: AsyncIterator<SpokenAudio> | null = null;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
@@ -620,7 +667,9 @@ export class DaemonVoice {
       }
       return { samples, sampleRate, voice: plan.voice };
     } finally {
-      // Not waited for, as above. A clause still being made is thrown away when it is there.
+      // Not waited for, as above: the voice lets go of what it has not begun, so that the next
+      // request waits for one unwanted clause at most.
+      localAbort.abort();
       clauses?.return?.().catch(() => undefined);
       request.signal?.removeEventListener("abort", onExternalAbort);
       if (this.activeAbort === localAbort) this.activeAbort = null;

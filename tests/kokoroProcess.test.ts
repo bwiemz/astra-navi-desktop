@@ -232,6 +232,43 @@ describe("her voice in a process of its own", () => {
     expect(asked()).toEqual(["load", ...texts.map((text) => `say ${text}`)]);
   }, testLimit(40_000));
 
+  it("does not make a clause that was taken back before its turn", async () => {
+    const { engine, asked } = await standIn();
+    const unwanted = new AbortController();
+    const busy = engine.generate("busy 300", VOICE);
+    const takenBack = expect(
+      engine.generate("unwanted", { ...VOICE, signal: unwanted.signal }),
+    ).rejects.toThrow(/abort/);
+    const next = engine.generate("next", { ...VOICE, signal: new AbortController().signal });
+    unwanted.abort();
+    expect((await busy).audio.length).toBe(8);
+    expect((await next).audio.length).toBe(4);
+    await takenBack;
+    expect(asked()).toEqual(["load", "say busy 300", "say next"]);
+  }, 30_000);
+
+  it("does not ask a second time for a clause nobody waits for any more", async () => {
+    const { engine, asked } = await standIn({ patienceMs: 1_500 });
+    const unwanted = new AbortController();
+    const stuck = expect(
+      engine.generate("busy 60000", { ...VOICE, signal: unwanted.signal }),
+    ).rejects.toThrow(/abort/);
+    await vi.waitFor(() => expect(asked()).toContain("say busy 60000"), { timeout: 10_000 });
+    unwanted.abort();
+    expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
+    await stuck;
+    expect(asked()).toEqual(["load", "say busy 60000", "load", "say next"]);
+  }, 30_000);
+
+  it("does not lose the clauses behind one that ends the process every time", async () => {
+    const { engine, asked } = await standIn();
+    const bad = expect(engine.generate("die 9", VOICE)).rejects.toThrow(/ended by itself/);
+    const behind = ["a", "bb"].map((text) => engine.generate(text, VOICE));
+    expect((await Promise.all(behind)).map((sound) => sound.audio.length)).toEqual([1, 2]);
+    await bad;
+    expect(asked()).toEqual(["load", "say die 9", "load", "say die 9", "load", "say a", "say bb"]);
+  }, 30_000);
+
   it("stops trying for a minute after four deaths in a row, then tries again", async () => {
     let clock = 1_000_000;
     const { engine, asked } = await standIn({ now: () => clock });
@@ -347,6 +384,8 @@ describe("who shares the voice process", () => {
     expect(warn).toHaveBeenCalledWith(
       expect.stringMatching(/could not be started .*Her voice runs inside the app instead/),
     );
+    const unwanted = AbortSignal.abort();
+    await expect(engine.generate("No.", { ...VOICE, signal: unwanted })).rejects.toThrow(/abort/);
     // The model here is not taken from under a clause: that is finished first.
     let made = false;
     const last = engine.generate("Goodbye.", VOICE).then((sound) => {

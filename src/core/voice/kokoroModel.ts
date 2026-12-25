@@ -17,9 +17,13 @@ export interface KokoroLikeEngine {
    * nothing has been asked of it since. The next request loads it again.
    */
   isLoaded?: () => boolean;
+  /**
+   * Makes one clause. When `signal` ends, one that has not been begun is not made any more; one
+   * being made cannot be stopped and is finished.
+   */
   generate(
     text: string,
-    options: { voice: string; speed?: number },
+    options: { voice: string; speed?: number; signal?: AbortSignal },
   ): Promise<{ audio: Float32Array; sampling_rate: number }>;
 }
 
