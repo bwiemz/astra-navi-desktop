@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { lstat, readdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { readSmallFile } from "./gitRepoSafety.ts";
@@ -210,6 +211,9 @@ export class CopyRecords {
       ? record?.adminDir === known.record.adminDir
       : record !== null && record.commonDir === (await this.git.commonDirOf(repoRoot));
     if (record === null || !isTheSame) {
+      if (!existsSync(worktreePath)) {
+        throw new Error(`This copy is no longer there: ${worktreePath}.`);
+      }
       throw new Error(
         `The file that ties this copy to your project (.git) was changed or removed, so git can't tell what the worker did. What it wrote is still in ${worktreePath}.`,
       );

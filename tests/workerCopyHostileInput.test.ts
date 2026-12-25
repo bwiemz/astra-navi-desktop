@@ -252,6 +252,16 @@ describe("the copy's own .git file", () => {
     expect(trap.ran()).toEqual([]);
   }, testLimit(40_000));
 
+  it("a copy whose whole folder is gone is called gone, and can be discarded", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "away", repoPath: repo });
+    rmSync(wt.worktreePath, { recursive: true });
+    await expect(mgr.inspectWorktreeDiff("away")).rejects.toThrow(/copy is no longer there/);
+    expect(await mgr.cleanupWorktree("away")).toMatchObject({ ok: true, deletedBranch: true });
+    expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
+  }, testLimit(30_000));
+
   it("discarding a copy leaves the owner's other worktrees alone, one on an unplugged disk too", async () => {
     const { repo, manager } = await makeRig();
     const away = join(repo, "..", "usb", "work");

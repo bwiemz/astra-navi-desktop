@@ -382,6 +382,7 @@ export class CopyReader {
    * that git ignores. Returns the folders that hold files git would pass over without a word.
    */
   private async putBack(view: View, nested: readonly NestedRepository[]): Promise<string[]> {
+    if (nested.length === 0) return [];
     const asBefore: NestedRepository[] = [];
     const checkedOut: NestedRepository[] = [];
     const unclear: string[] = [];
