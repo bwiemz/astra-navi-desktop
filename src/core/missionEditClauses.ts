@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   BINARY_NON_TEXT_EXT_RE,
+  FILE_EXT_PATTERN,
   FILE_PATH_TOKEN_SOURCE,
+  NAME_CHARS,
   PRONOUN_FILE_REF_RE,
   sanitizeRelativeWorkspacePath,
 } from "./missionConstraints.ts";
@@ -46,13 +48,27 @@ interface FileMention {
 }
 
 /** ".env", "config/.env.local", ".gitignore": a name that is all extension. */
-const DOT_FILE_SOURCE = "(?:[a-zA-Z0-9_.-]+/)*\\.[a-zA-Z][\\w-]+(?:\\.[a-zA-Z][\\w-]*)*";
-const FILE_MENTION_RE = new RegExp(`(?<![\\w./\\\\-])(?:${FILE_PATH_TOKEN_SOURCE}|${DOT_FILE_SOURCE})(?=$|[\\s"'\`),;:!?\u201D\u2019]|\\.(?=$|[\\s"'\`),;:!?]))`, "gi");
+const DOT_FILE_SOURCE = `(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w-]+(?:\\.[a-zA-Z][\\w-]*)*`;
+const FILE_MENTION_RE = new RegExp(`(?<![/\\\\)*?${NAME_CHARS}])(?:${FILE_PATH_TOKEN_SOURCE}|${DOT_FILE_SOURCE})(?=$|[\\s"'\`),;:!?\u201D\u2019]|\\.(?=$|[\\s"'\`),;:!?]))`, "gi");
 const LOCATOR_RE =
   /\b(in|into|inside|within|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:the\s+|my\s+|our\s+|a\s+|an\s+)?(?:(?:new\s+)?(?:file|document|config|log|report|summary)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
 
+/** A whole file name in quotes, for names with spaces or brackets in them. */
+const NAME_IN_QUOTES_RE = new RegExp(`^[^\\n"\`:*?<>|]{1,200}\\.(?:${FILE_EXT_PATTERN})$`, "i");
+const NAMES_NEW_FILE_RE = /\b(?:create|make|generate|write)\s+(?:(?:a|the|new)\s+)*(?:file\s+)?(?:called\s+|named\s+)?$/i;
+
 function fileMentions(clause: string, masked: string): FileMention[] {
   const out: FileMention[] = [];
+  for (const m of masked.matchAll(new RegExp(`${QUOTED}+`, "g"))) {
+    const name = clause.slice(m.index + 1, m.index + m[0].length - 1);
+    const before = masked.slice(0, m.index);
+    const locator = LOCATOR_RE.exec(before);
+    if (new RegExp(`^[/\\\\${NAME_CHARS}]*$`).test(name) || !NAME_IN_QUOTES_RE.test(name)) continue;
+    // Anywhere else it is a text that ends in a file name.
+    if (!/^(?:in|into|inside|within|of|on|at|to|onto|from|as)$/i.test(locator?.[1] ?? "") && !NAMES_NEW_FILE_RE.test(before)) continue;
+    const path = sanitizeRelativeWorkspacePath(name);
+    if (path) out.push({ path, start: m.index, end: m.index + m[0].length, quoted: true, locator: (locator?.[1] ?? "").toLowerCase(), locatorStart: locator?.index ?? m.index });
+  }
   for (const m of clause.matchAll(FILE_MENTION_RE)) {
     const path = sanitizeRelativeWorkspacePath(m[0]);
     if (!path) continue;
@@ -76,7 +92,7 @@ function fileMentions(clause: string, masked: string): FileMention[] {
       locatorStart: locator?.index ?? start,
     });
   }
-  return out;
+  return out.sort((a, b) => a.start - b.start);
 }
 
 const JOINS_FILES_RE = /^\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:also\s+)?(?:in\s+|of\s+)?(?:the\s+file\s+)?$/i;
@@ -93,6 +109,22 @@ function targetFiles(mentions: readonly FileMention[], masked: string, places: R
   return out;
 }
 
+const BETWEEN_LISTED_RE = new RegExp(`^(?:[\\s,&${TAKEN}]|\\b(?:and|also|then|in|of|on|at|to|into|the|file|lines?)\\b)*$`, "i");
+const LISTS_RE = /[,&]|\band\b/i;
+
+/**
+ * True when places named apart from each other belong to different changes: "replace a with b in
+ * x.txt and c with d in y.txt". `rest` has everything understood taken out.
+ */
+function namedApart(places: readonly LineSpan[], rest: string, needsJoiner: boolean): boolean {
+  return places.some(([start], i) => {
+    const before = places[i - 1];
+    if (!before || start <= before[1]) return false;
+    const between = rest.slice(before[1], start);
+    return !BETWEEN_LISTED_RE.test(between) || (needsJoiner && !LISTS_RE.test(between));
+  });
+}
+
 function take(text: string, spans: readonly LineSpan[]): string {
   let out = text;
   for (const [start, end] of spans) out = out.slice(0, start) + TAKEN.repeat(end - start) + out.slice(end);
@@ -106,7 +138,9 @@ const EXTRACT_VERBS = "extract|extracting|pull|pulling|copy|copying|collect|coll
 const ADD_VERBS = "append|appending|add|adding|insert|inserting";
 const TAKE_OUT_VERBS = "delete|deleting|remove|removing|erase|erasing|drop|dropping|cut|clear|clearing|move|moving|sort|sorting|duplicate|duplicating";
 
-const firstOf = (verbs: string, text: string): number => new RegExp(`\\b(?:${verbs})\\b`, "i").exec(text)?.index ?? Infinity;
+/** Where a verb stands first; "the change" and "a copy" are things, "make sure" is no change. */
+const firstOf = (verbs: string, text: string): number =>
+  new RegExp(`(?<!\\b(?:the|a|an|this|that|these|those|my|our|your|its|their|any|no|each|every)\\s+)\\b(?:${verbs})\\b(?!\\s+sure\\b)`, "i").exec(text)?.index ?? Infinity;
 
 /** Words that end the new text when it is not in quotes. */
 const AFTER_TEXT_RE = /\s+(?:while|without|preserving|preserve|keeping|leaving|but|so\s+that|and\s+(?:then|keep|leave|preserve|do\s+not|don't|nothing|no\s))\b.*$/i;
@@ -118,12 +152,31 @@ const ALL_OF_RE = /^(?:(?:only|just)\s+)?(?:(?:all|every|each|any)\s+)?(?:(?:the
 
 type Operand =
   | { readonly ok: true; readonly text: string; readonly quoted: boolean; readonly named: boolean; readonly behind: string }
-  | { readonly ok: false };
+  | { readonly ok: false; readonly reason?: string };
 
 /** Words that limit a change in a way this file does not understand. Such a step is refused. */
 const CONDITION_RE = /^(?:(?:but|and)\s+)?(?:only|except|unless|if|when|whenever|where|until|apart\s+from|other\s+than|not)\b/i;
-/** "9000 and host to example.com": a second change inside the new text of the first. */
-const SECOND_CHANGE_RE = /(?:,|\band\b|&)\s*(?:and\s+)?(?:set\s+|the\s+)?[\w.-]+(?:\s*:?=\s*|\s+to\s+)\S/i;
+/** The word between the old and the new text. */
+type Connector = "to" | "into" | "with" | "->";
+/** "9000 and host to example.com", "bar and qux with quux": a second change inside the new text of the first. */
+const SECOND_CHANGE_RES: Readonly<Record<Connector, RegExp>> = {
+  to: secondChange("\\s+to\\s+"),
+  into: secondChange("\\s+(?:in)?to\\s+"),
+  with: secondChange("\\s+(?:with|by)\\s+"),
+  "->": secondChange("\\s*(?:->|=>|\\u2192|\\u21D2)\\s*"),
+};
+function secondChange(connector: string): RegExp {
+  return new RegExp(`(?:[,;&]|\\band\\b)\\s*(?:and\\s+)?(?:set\\s+|the\\s+)?(?:[\\w.-]+(?:\\s*:?=\\s*|\\s+to\\s+)|[^\\s,;]+(?:\\s+[^\\s,;]+){0,2}?${connector})\\S`, "i");
+}
+/** The same behind the place of the first: "... in a.txt and qux with quux". */
+const CHANGE_BEHIND_RE = /^\s*(?:,\s*)?(?:and|&|,)\s+(?:also\s+)?(?:\S+\s+){0,4}?(?:with|by|to|into|->|=>|\u2192)\s+\S/i;
+/** A place in words, at the end of a new text without quotes. */
+const PLACE_IN_WORDS_RE =
+  /\s(?:in|at|on|under|near|inside|within|from|to|below|above|before|after)\s+(?:the\s+|its\s+)?(?:(?:very|first|second|third|last|next|main|page|file|whole|entire)\s+){0,2}(?:titles?|headers?|headings?|headlines?|footers?|sections?|paragraphs?|sentences?|beginning|start|top|bottom|end|middle|body|comments?|functions?|methods?|class|tables?|columns?|rows?|chapters?|introduction|intro)$/i;
+/** Remarks in brackets about how to change something, not part of the new text. */
+const REMARK_RE = /\s*\((case[\s-]?(?:in)?sensitive(?:ly)?|(?:ignor(?:e|ing)|match(?:ing)?)\s+(?:the\s+)?case|whole\s+words?(?:\s+only)?|(?:only|except|if|when|not|but)\s[^()]*)\)$/i;
+const SEVERAL_TEXTS = 'This names more than one text or file. Write one sentence for each. For example: Write "text" to a.txt. Write "other text" to b.txt.';
+const SEVERAL_CHANGES = "This reads like more than one change. Write one step for each, or put the new text in quotes.";
 /** "the first foo": a change is made to every match, so a chosen one can't be honoured. */
 const ONE_OF_MANY_RE = /\b(?:first|second|third|fourth|last|next|final|\d+(?:st|nd|rd|th))\b/i;
 
@@ -138,6 +191,7 @@ function withWordsBehind(result: ClauseEditResult, behind: string, refused: Refu
     const byLine = edit?.op === "replace_text" || edit?.op === "set_value";
     return refused(`I can't follow "${words.slice(0, 120)}". Leave it out${byLine ? `, or name the lines to change, such as "on lines 2-4"` : ""}.`, edit?.relativePath);
   }
+  if (CHANGE_BEHIND_RE.test(behind)) return refused(`${SEVERAL_CHANGES} I could not place "${words.slice(0, 120)}".`, edit?.relativePath);
   return { ...result, leftOver: words };
 }
 
@@ -170,6 +224,11 @@ function operand(clause: string, rest: string, start: number, end: number, side:
   }
   // What was taken out in the middle leaves a gap, not a joined word.
   text = text.replace(/[\s,]*\uE002+[\s,]*/g, " ").trim();
+  const remark = side === "new" ? REMARK_RE.exec(text) : null;
+  if (remark) {
+    behind = `${remark[1] ?? ""} ${behind}`;
+    text = text.slice(0, remark.index);
+  }
   let named = false;
   if (side === "old") {
     text = text.replace(ALL_OF_RE, "");
@@ -182,6 +241,13 @@ function operand(clause: string, rest: string, start: number, end: number, side:
     if (/^(?:nothing|an?\s+empty\s+(?:string|text))$/i.test(text)) return { ok: true, text: "", quoted: true, named: false, behind };
   }
   text = text.trim();
+  if (side === "new") {
+    if (behind && /\s(?:only|just)$/i.test(text)) {
+      return { ok: false, reason: `I can't tell whether "${text.split(/\s+/).pop() ?? ""}" belongs to the new text. If it does, put the new text in quotes: "${text}". If not, leave it out.` };
+    }
+    const place = PLACE_IN_WORDS_RE.exec(text)?.[0].trim();
+    if (place) return { ok: false, reason: `I can find a place only by its line number, not "${place}". Name the line, such as "on line 2", or put the new text in quotes if this is part of it.` };
+  }
   return text ? { ok: true, text, quoted: false, named, behind } : { ok: false };
 }
 
@@ -278,6 +344,10 @@ function readChange(
     return refused(`${scope.problem} Write the line number, such as "on line 2" or "on lines 2-4", or leave the line out to change the whole file.`, files[0]);
   }
   let rest = take(scope.rest, targets.map((t) => [t.locatorStart, t.end] as const));
+  const apart =
+    (files.length > 1 && namedApart(targets.map((t) => [t.locatorStart, t.end] as const), rest, true)) ||
+    (scope.places.length > 1 && namedApart(scope.places, rest, false));
+  if (apart) return refused(`${SEVERAL_CHANGES} For example: Replace "old text" with "new text" on line 2 of ${files[0] ?? "notes.txt"}. Set port to 9000 in ${files[1] ?? files[0] ?? "config.ini"}.`, files[0]);
   // "in the server section": part of the setting's name.
   const section = /\b(?:in|under|of|within|inside)\s+(?:the\s+)?(?:\[([\w .-]+)\]|([\w.-]+))\s+(?:section|block|group)\b/i.exec(rest);
   if (section) rest = take(rest, [[section.index, section.index + section[0].length]]);
@@ -288,13 +358,13 @@ function readChange(
     // "Update notes.txt with the text "hello"" gives the whole file a new text.
     const content = /\bupdat(?:e|ing)\b/i.test(masked) && scope.spans.length === 0 ? explicitContent(clause, masked, mentions) : undefined;
     const [file] = files;
-    if (content !== undefined && file !== undefined && files.length === 1 && !BINARY_NON_TEXT_EXT_RE.test(file)) {
-      const edit: SurgicalFileEdit = { op: "write", relativePath: file, content };
+    if (content !== undefined && !content.apart && file !== undefined && files.length === 1 && !BINARY_NON_TEXT_EXT_RE.test(file)) {
+      const edit: SurgicalFileEdit = { op: "write", relativePath: file, content: content.text };
       return { edit, edits: [edit] };
     }
     return refused(spec.reason, file);
   }
-  if (files.length === 0) return refused(`I need to know which file to change. ${EXAMPLE}`);
+  if (files.length === 0) return refused(`${unreadableName(masked) ?? "I need to know which file to change."} ${EXAMPLE}`);
   const binary = files.find((f) => BINARY_NON_TEXT_EXT_RE.test(f));
   if (binary) return refused(`"${binary}" is not a text file, so I can't edit it.`, binary);
   if (files.length > 1 && scope.spans.length > 0) {
@@ -302,6 +372,15 @@ function readChange(
   }
   const edits = files.map((relativePath) => spec.edit(relativePath));
   return withWordsBehind({ edit: edits[0], edits }, spec.behind, refused);
+}
+
+/** Why a file name in a clause could not be read. */
+function unreadableName(masked: string): string | null {
+  const name = new RegExp(`(?:^|\\s)((?:\\S+\\s+)?\\S*[)\\]*?][^\\s)\\]]*\\.(?:${FILE_EXT_PATTERN}))(?=$|[\\s,;:!?.])`, "i").exec(masked)?.[1];
+  if (!name) return null;
+  return /[*?]/.test(name)
+    ? `I can only change files you name one by one, not "${name.split(/\s+/).pop() ?? name}".`
+    : `Put file names with spaces or brackets in quotes, such as "${name}".`;
 }
 
 type ChangeWords = { readonly edit: (relativePath: string) => SurgicalFileEdit; readonly behind: string } | { readonly reason: string };
@@ -316,12 +395,17 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
   const example = file ? EXAMPLE.replace("notes.txt", file) : EXAMPLE;
   const settingsFile = file ?? "app.ini";
   const severalChanges = {
-    reason: `This reads like more than one change. Write one step for each, or put the new text in quotes. For example: Set port to 9000 in ${settingsFile}. Set host to example.com in ${settingsFile}.`,
+    reason: `${SEVERAL_CHANGES} For example: Set port to 9000 in ${settingsFile}. Set host to example.com in ${settingsFile}.`,
   } as const;
   const oneOfMany = {
     reason: `I change every match, not a chosen one. To change one of them, name its line. ${example}`,
   } as const;
   const unclear = { reason: `I could not tell which text to change into what. ${example}` } as const;
+  const unread = (...sides: readonly Operand[]): { readonly reason: string } => {
+    const why = sides.find((o) => !o.ok && o.reason !== undefined);
+    return why && !why.ok && why.reason !== undefined ? { reason: why.reason } : unclear;
+  };
+  const hasSecond = (next: Operand, connector: Connector): boolean => next.ok && !next.quoted && SECOND_CHANGE_RES[connector].test(next.text);
 
   // "Change line 2 to x": the whole line gets a new text.
   const wholeLine = new RegExp(
@@ -330,8 +414,8 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
   ).exec(rest);
   if (wholeLine && spans.length > 0) {
     const next = operand(clause, rest, ...at(wholeLine, 1), "new");
-    if (!next.ok) return unclear;
-    if (!next.quoted && SECOND_CHANGE_RE.test(next.text)) return severalChanges;
+    if (!next.ok) return unread(next);
+    if (hasSecond(next, "to")) return severalChanges;
     const [span] = spans;
     if (spans.length !== 1 || !span || span[0] !== span[1]) {
       return { reason: `I can give one line a new text at a time, not ${describeSpans(spans)}. Write one step for each line.` };
@@ -349,8 +433,8 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
     const from = m2(arrow, 1);
     const old = operand(clause, rest, ...from, "old");
     const next = operand(clause, rest, ...at(arrow, 2), "new");
-    if (!old.ok || !next.ok) return unclear;
-    if (!next.quoted && SECOND_CHANGE_RE.test(next.text)) return severalChanges;
+    if (!old.ok || !next.ok) return unread(old, next);
+    if (hasSecond(next, "->")) return severalChanges;
     return { behind: next.behind, edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
 
@@ -359,8 +443,8 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
   if (fromTo) {
     const old = operand(clause, rest, ...m2(fromTo, 1), "old");
     const next = operand(clause, rest, ...at(fromTo, 2), "new");
-    if (!old.ok || !next.ok || !old.text) return unclear;
-    if (!next.quoted && SECOND_CHANGE_RE.test(next.text)) return severalChanges;
+    if (!old.ok || !next.ok || !old.text) return unread(old, next);
+    if (hasSecond(next, "to")) return severalChanges;
     const verb = new RegExp(`\\b(?:${EDIT_VERBS}|${REPLACE_VERBS})\\b`, "i").exec(rest);
     const before = verb ? rest.slice(verb.index + verb[0].length, fromTo.index).replaceAll(TAKEN, " ") : "";
     let words = "";
@@ -390,8 +474,8 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
     const old = operand(clause, rest, ...m2(swap, 1), "old");
     if (choosesOne(swap[1] ?? "", old)) return oneOfMany;
     const next = operand(clause, rest, ...at(swap, 2), "new");
-    if (!old.ok || !next.ok || !old.text) return unclear;
-    if (!next.quoted && SECOND_CHANGE_RE.test(next.text)) return severalChanges;
+    if (!old.ok || !next.ok || !old.text) return unread(old, next);
+    if (hasSecond(next, "with") || (!old.quoted && SECOND_CHANGE_RES.with.test(old.text))) return severalChanges;
     return { behind: next.behind, edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
 
@@ -407,8 +491,8 @@ function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[
     const old = operand(clause, rest, ...m2(m, oldGroup), "old");
     if (choosesOne(m[oldGroup] ?? "", old)) return oneOfMany;
     const next = operand(clause, rest, ...at(m, newGroup), "new");
-    if (!old.ok || !next.ok || !old.text) return unclear;
-    if (!next.quoted && SECOND_CHANGE_RE.test(next.text)) return severalChanges;
+    if (!old.ok || !next.ok || !old.text) return unread(old, next);
+    if (hasSecond(next, "into")) return severalChanges;
     if (m === change && old.text.includes("=")) {
       return { behind: next.behind, edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
     }
@@ -449,13 +533,15 @@ function readAddition(
   pronounFile: string | undefined,
   refused: Refuse,
 ): ClauseEditResult | null {
-  const targets = targetFiles(mentions, masked, /^(?:to|into|onto|in|inside|within|of|at|on)$/);
+  const named = targetFiles(mentions, masked, /^(?:to|into|onto)$/);
+  // "Add x to the end of a.txt" adds to a.txt; "add the text of a.txt to b.txt" reads it.
+  const targets = named.length > 0 ? named : targetFiles(mentions, masked, /^(?:in|inside|within|of|at|on)$/);
   const files = [...new Set(targets.map((t) => t.path))];
   if (files.length === 0 && pronounFile) files.push(pronounFile);
   const target = files[0] ?? mentions[0]?.path;
   if (!target) return null;
   let rest = take(masked, targets.map((t) => [t.locatorStart, t.end] as const));
-  const place = /\b(?:(?:at|to)\s+(?:the\s+)?(?:very\s+)?(?:end|bottom)(?:\s+of(?=\s|$|\uE001))?|as\s+(?:the\s+|a\s+)?(?:new\s+)?(?:last|final)\s+line)/i.exec(rest);
+  const place = /\b(?:(?:at|to)\s+(?:the\s+)?(?:very\s+)?(?:end|bottom)(?:\s+of(?=\s|$|\uE001))?|as\s+(?:the\s+|a\s+)?(?:new\s+)?(?:last|final)\s+line|(?:on|in|as)\s+(?:a|its)\s+(?:own|new|separate)\s+line)\b/i.exec(rest);
   if (place) rest = take(rest, [[place.index, place.index + place[0].length]]);
   const scope = readLineScope(rest);
   const inside = /\b(?:before|after|between|above|below|under|(?:top|start|beginning|front|middle)\b)/i.test(rest);
@@ -466,11 +552,17 @@ function readAddition(
   const start = (verb?.index ?? 0) + (verb?.[0].length ?? 0);
   const runs = [...rest.slice(start).matchAll(new RegExp(`${QUOTED}+`, "g"))];
   let content = "";
-  let behind = "";
-  if (runs.length === 1 && runs[0]) {
-    behind = rest.slice(start + runs[0].index + runs[0][0].length).replaceAll(TAKEN, " ");
-    content = clause.slice(start + runs[0].index + 1, start + runs[0].index + runs[0][0].length - 1).replace(/\\(["'`])/g, "$1");
-  } else if (runs.length === 0) {
+  let behind: string;
+  if (runs[0]) {
+    const said = quotedList(clause, `${" ".repeat(start)}${rest.slice(start)}`, start + runs[0].index);
+    if (said.apart || namedApart(targets.map((t) => [t.locatorStart, t.end] as const), rest, true)) return refused(SEVERAL_TEXTS, target);
+    behind = rest.slice(said.end).replaceAll(TAKEN, " ");
+    content = said.text;
+  } else {
+    const source = mentions.find((m) => !files.includes(m.path) && /^(?:from|of|in)$/.test(m.locator));
+    if (source) {
+      return refused(`I can add text you give me to a file, not what is in "${source.path}". To put that into a file of its own, write: Extract last error from ${source.path} into report.md.`, target);
+    }
     const colon = /:\s+([^\n]+)$/.exec(rest);
     // "Append END to a.txt please": the text ends where the place begins.
     const placeAt = colon ? -1 : rest.slice(start).search(new RegExp(`(?<=[^\\s,${TAKEN}][\\s,]*)${TAKEN}`));
@@ -489,6 +581,28 @@ function readAddition(
   return withWordsBehind({ edit: edits[0], edits }, behind, refused);
 }
 
+const unescaped = (text: string): string => text.replace(/\\(["'`])/g, "$1");
+
+/**
+ * The quoted text at `start` with those listed right behind it: "one", "two" and "three" are three
+ * lines. `apart` is set when `masked` holds more quoted text than that.
+ */
+function quotedList(clause: string, masked: string, start: number): { readonly text: string; readonly end: number; readonly apart: boolean } {
+  const texts: string[] = [];
+  let end = start;
+  let apart = false;
+  for (const run of masked.matchAll(new RegExp(`${QUOTED}+`, "g"))) {
+    const isListed = run.index === start || (texts.length > 0 && !apart && /^\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:also\s+)?$/i.test(masked.slice(end, run.index)));
+    if (!isListed) {
+      apart = true;
+      continue;
+    }
+    texts.push(unescaped(clause.slice(run.index + 1, run.index + run[0].length - 1)));
+    end = run.index + run[0].length;
+  }
+  return { text: texts.join("\n"), end, apart };
+}
+
 const EXPLICIT_CONTENT_RE = new RegExp(
   `\\b(?:with|containing|saying|that\\s+(?:says|reads|contains)|reading|including)\\s+(?:only\\s+|just\\s+)?(?:the\\s+)?(?:(?:content|contents|text|words?|line|sentence|message)s?\\s*:?\\s*)?(${QUOTED}+)`,
   "i",
@@ -497,24 +611,29 @@ const EXPLICIT_WORDS_RE = /\b(?:with\s+(?:the\s+)?(?:content|contents|text|words
 const TEXT_REPORT_RE = /\.(?:md|txt|log)$/i;
 const DEFAULT_REPORT = "mission-report.md";
 
+interface ExplicitContent {
+  readonly text: string;
+  /** Set when the step holds other quoted text that belongs to no list with this one. */
+  readonly apart: boolean;
+}
+
 /** The literal text a step gives for a file, in quotes or behind "with the text". */
-function explicitContent(clause: string, masked: string, mentions: readonly FileMention[]): string | undefined {
+function explicitContent(clause: string, masked: string, mentions: readonly FileMention[]): ExplicitContent | undefined {
   let rest = masked;
   // A quoted file name is a file, not content.
   for (const m of mentions) if (m.quoted) rest = take(rest, [[m.start, m.end]]);
-  const inner = (start: number, length: number): string => clause.slice(start + 1, start + length - 1).replace(/\\(["'`])/g, "$1");
   const quotedText = EXPLICIT_CONTENT_RE.exec(rest);
   if (quotedText?.[1]) {
     const end = quotedText.index + quotedText[0].length;
     // Create report.md with "max tokens" from a.json: the quotes hold a name to look up.
     if (mentions.some((m) => m.locator === "from" && m.start > end)) return undefined;
-    return inner(end - quotedText[1].length, quotedText[1].length);
+    return quotedList(clause, rest, end - quotedText[1].length);
   }
   const direct = new RegExp(`\\b(?:write|writing|put|save|saving|record|output|store)\\s+(?:the\\s+)?(?:(?:text|words?|line|sentence)\\s+)?(${QUOTED}+)`, "i").exec(rest);
-  if (direct?.[1]) return inner(direct.index + direct[0].length - direct[1].length, direct[1].length);
+  if (direct?.[1]) return quotedList(clause, rest, direct.index + direct[0].length - direct[1].length);
   const words = EXPLICIT_WORDS_RE.exec(rest);
   if (words?.[1] && !words[1].includes(QUOTED) && !/\s(?:from|of)\s+\S+\.\w/i.test(words[1])) {
-    return clause.slice(words.index + words[0].length - words[1].length, words.index + words[0].length).trim();
+    return { text: clause.slice(words.index + words[0].length - words[1].length, words.index + words[0].length).trim(), apart: false };
   }
   return undefined;
 }
@@ -531,15 +650,20 @@ function readWrite(
   const isDocument = /\bdocument(?:ing)?\b/i.test(masked) && !/\b(?:write|create|save|generate|produce|output|export)\b/i.test(masked);
   if (content !== undefined) {
     const dest = destination(mentions, masked);
-    const source = sourceFile(mentions, dest);
     const target = dest?.path ?? (/\b(?:report|summary|notes?|changelog)\b/i.test(masked) ? DEFAULT_REPORT : pronounFile);
     if (!target) return refused(`I need to know which file to write. For example: Write "text" to notes.txt.`);
-    if (BINARY_NON_TEXT_EXT_RE.test(target)) return refused(`"${target}" is not a text file, so I can't write it.`, target);
-    const edit: SurgicalFileEdit = { op: "write", relativePath: target, content };
+    const targets = dest ? listedFrom(dest, mentions, masked) : [];
+    const files = targets.length > 0 ? [...new Set(targets.map((t) => t.path))] : [target];
+    const others = mentions.filter((m) => !files.includes(m.path));
+    if (content.apart || others.some((m) => /^(?:to|into|onto|as|in)$/.test(m.locator))) return refused(SEVERAL_TEXTS, target);
+    const binary = files.find((f) => BINARY_NON_TEXT_EXT_RE.test(f));
+    if (binary) return refused(`"${binary}" is not a text file, so I can't write it.`, binary);
+    const source = sourceFile(mentions, dest);
+    const edits = files.map((relativePath): SurgicalFileEdit => ({ op: "write", relativePath, content: content.text }));
     // Words behind both the text and the file name belong to neither.
     const last = Math.max(masked.lastIndexOf(QUOTED), ...mentions.map((m) => m.end - 1)) + 1;
     const behind = masked.includes(QUOTED) ? masked.slice(last) : "";
-    return withWordsBehind({ ...(source ? { readSourceFirst: source.path } : {}), edit, edits: [edit] }, behind, refused);
+    return withWordsBehind({ ...(source ? { readSourceFirst: source.path } : {}), edit: edits[0], edits }, behind, refused);
   }
   if (isDocument && !mentions.some((m) => /^(?:to|into|as|in)$/.test(m.locator))) {
     return refused(`I can't write documentation by myself in a mission. Say the text to write, or which file to report on.`, mentions[0]?.path ?? pronounFile);
@@ -557,13 +681,26 @@ function destination(mentions: readonly FileMention[], masked: string): FileMent
   );
 }
 
+/** A file and those listed right behind it: "to c.txt and d.txt". */
+function listedFrom(first: FileMention, mentions: readonly FileMention[], masked: string): FileMention[] {
+  const out = [first];
+  for (const mention of mentions) {
+    const before = out[out.length - 1];
+    if (before && mention.start > before.end && /^\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:also\s+)?(?:(?:to|into|in)\s+)?(?:the\s+file\s+)?$/i.test(masked.slice(before.end, mention.start))) out.push(mention);
+  }
+  return out;
+}
+
 function sourceFile(mentions: readonly FileMention[], dest: FileMention | undefined): FileMention | undefined {
   const others = mentions.filter((m) => m !== dest && m.path.toLowerCase() !== dest?.path.toLowerCase());
-  return others.find((m) => m.locator === "from") ?? others.find((m) => /^(?:of|about|for|in|on|inside|within)$/.test(m.locator));
+  const first = others.find((m) => m.locator === "from") ?? others.find((m) => /^(?:of|about|for|in|on|inside|within)$/.test(m.locator));
+  // "The first error from a.log and the last error from a.log": what is wanted ends at the last.
+  return first && others.filter((m) => m.path === first.path && m.locator === first.locator).pop();
 }
 
 /** The words that say what a report should hold: what stands before "from FILE", past the verb and the destination. */
-function wantedWords(clause: string, masked: string, dest: FileMention | undefined, source: FileMention | undefined): ReturnType<typeof readReportWish> {
+function wantedWords(clause: string, masked: string, dest: FileMention | undefined, source: FileMention | undefined, mentions: readonly FileMention[]): ReturnType<typeof readReportWish> {
+  const placed = mentions.filter((m) => m === dest || (m !== source && m.path === source?.path));
   const end = source ? source.locatorStart : masked.length;
   const lead = new RegExp(`\\b(?:containing|contains|including|includes|with|listing|showing|holding|having)\\s+|\\b(?:${WRITE_VERBS}|${EXTRACT_VERBS})\\s+`, "gi");
   let start = 0;
@@ -579,7 +716,7 @@ function wantedWords(clause: string, masked: string, dest: FileMention | undefin
   let text = "";
   let mask = "";
   for (let i = a; i < b; i += 1) {
-    const taken = dest !== undefined && i >= dest.locatorStart && i < dest.end;
+    const taken = placed.some((m) => i >= m.locatorStart && i < m.end);
     text += taken ? " " : (clause[i] ?? "");
     mask += taken ? " " : (masked[i] ?? "");
   }
@@ -599,9 +736,18 @@ function readReport(
   const dest = destination(mentions, masked);
   const source = sourceFile(mentions, dest);
   const aboutReport = /\b(?:report|summary|summari[sz]e|notes?|changelog|document|analysis|diagnosis|log)\b/i.test(masked);
-  if (extracts && !dest) return null;
+  if (extracts && !dest) {
+    // "List them in todo.md" names where to, not where from.
+    const into = /\b(?:it|them|that|this|those|these)\s+(?:all\s+)?$/i.test(masked.slice(0, mentions[0]?.locatorStart ?? 0)) ? mentions[0]?.path : undefined;
+    return into ? refused(`I need to know which file to read from. For example: Extract errors from build.log into ${into}.`, into) : null;
+  }
   if (extracts && !source) return pronounFile || mentions.length > 1 ? null : refused(`I need to know which file to read from. For example: Extract version from package.json into report.md.`, dest?.path);
 
+  // "from a.log ... from a.log" is one source, two files are two.
+  const second = mentions.find((m) => m !== dest && source && ![dest?.path, source.path].includes(m.path));
+  if (second && source) {
+    return refused(`A report is made from one file and written to one file. This names ${[dest?.path, source.path, second.path].filter(Boolean).map((f) => `"${f}"`).join(", ")}. Write one step for each.`, dest?.path);
+  }
   const target = dest?.path ?? (aboutReport || source ? DEFAULT_REPORT : undefined);
   if (!target) return aboutReport ? null : mentions.length > 0 ? refused(`Say the text to write, in quotes. For example: Write "text" to ${mentions[0]?.path ?? "notes.txt"}.`, mentions[0]?.path) : null;
   if (BINARY_NON_TEXT_EXT_RE.test(target)) return refused(`"${target}" is not a text file, so I can't write it.`, target);
@@ -622,7 +768,7 @@ function readReport(
       ...refused(`"${target}" already exists, and a report would replace all of it. Name a new file, or a report file such as report.md.`, target),
     };
   }
-  const wish = source ? wantedWords(clause, masked, dest, source) : {};
+  const wish = source ? wantedWords(clause, masked, dest, source, mentions) : {};
   if ((wish.extractKeys?.length ?? 0) > MAX_REPORT_KEYS) {
     return refused(`That is more than ${MAX_REPORT_KEYS} things for one report. Ask for fewer, or for a summary of the whole file.`, target);
   }

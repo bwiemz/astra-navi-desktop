@@ -80,7 +80,7 @@ export function readCount(word: string): number {
   return asWord || Number.parseInt(low, 10) || 0;
 }
 
-interface FoundReference {
+export interface FoundReference {
   readonly start: number;
   readonly end: number;
   readonly spans: readonly LineSpan[];
@@ -107,7 +107,8 @@ function spanOf(a: number, b: number): LineSpan {
   return a <= b ? [a, b] : [b, a];
 }
 
-function findNumberedReferences(masked: string): FoundReference[] {
+/** Every "line 3", "lines 2-4", "third line" and "a.txt:12" in a text whose quotes are masked. */
+export function findNumberedReferences(masked: string): FoundReference[] {
   const found: FoundReference[] = [];
   const add = (start: number, end: number, spans: readonly LineSpan[], problem?: string): void => {
     if (found.some((f) => start < f.end && f.start < end)) return;
@@ -165,6 +166,8 @@ function findNumberedReferences(masked: string): FoundReference[] {
 export interface LineScope {
   /** Lines the edit is limited to; none means the whole file. */
   readonly spans: readonly LineSpan[];
+  /** Where in the clause they are named, as offsets, in order. */
+  readonly places: readonly LineSpan[];
   /** Why a line reference could not be used. The edit must then be refused. */
   readonly problem?: string;
   /** The masked clause with the understood references replaced by `TAKEN`. */
@@ -186,8 +189,15 @@ const WHOLE_FILE_LINES_RE = /\b(?:on|in|at|across|from)\s+(?:each|every|any|all)
 const UNNUMBERED_LINE_RE =
   /\b(?:on|in|at|from|after|before|above|below|under|to)\s+(?!line\s+with\b)(?:(?!(?:and|with|to|in|on|at|of|for|from)\b)[\w'-]+\s+){0,4}?lines?\b(?!\s*[=:])/gi;
 /** "the last line" and the like, as the thing that is changed. */
-const LINE_WITHOUT_NUMBER_RE =
+export const LINE_WITHOUT_NUMBER_RE =
   /\b(?:last|final|bottom|top|next|previous|middle|penultimate|empty|blank|right|wrong|appropriate|relevant)(?:\s+(?!line)[\w'-]+)?\s+lines?\b(?!\s*[=:])/i;
+
+/** Places in a text that have a number but are no lines of the file. */
+const OTHER_PLACES = "(?:rows?|pages?|columns?|cols?|paragraphs?|sentences?|sections?|chapters?|slides?|sheets?|cells?|bullets?|items?)";
+const OTHER_PLACE_RE = new RegExp(
+  `\\b(?:on|in|at|from|of)\\s+(?:only\\s+)?(?:the\\s+)?(?:${OTHER_PLACES}\\s*#?${NUMBER_SOURCE}|(?:${ORDINAL_SOURCE}|last|final|next|previous|middle)\\s+${OTHER_PLACES}\\b)`,
+  "i",
+);
 
 function blank(text: string, start: number, end: number): string {
   return text.slice(0, start) + TAKEN.repeat(end - start) + text.slice(end);
@@ -199,6 +209,7 @@ function blank(text: string, start: number, end: number): string {
  */
 export function readLineScope(masked: string): LineScope {
   const spans: LineSpan[] = [];
+  const places: LineSpan[] = [];
   let rest = masked;
   let problem: string | undefined;
   let previousEnd = -1;
@@ -213,6 +224,16 @@ export function readLineScope(masked: string): LineScope {
     const joined = previousEnd >= 0 && /^[\s,]*(?:and|&|,)?\s*(?:on\s+|in\s+)?(?:the\s+)?$/i.test(masked.slice(previousEnd, ref.start));
     const afterFile = words.startsWith(":") || new RegExp(`${FILE_PATH_TOKEN_SOURCE},?\\s+(?:on\\s+|at\\s+)?(?:the\\s+)?$`, "i").test(before);
     const edited = EDITED_BEFORE_RE.test(before) || before.trim() === "";
+    // "(line 3)": nothing but a place in brackets.
+    const opening = /\(\s*(?:(?:only|just|on|in|at)\s+)*(?:the\s+)?$/i.exec(before);
+    const closing = opening && /^\s*(?:only\s*)?\)/i.exec(masked.slice(ref.end));
+    if (opening && closing && !ref.problem) {
+      spans.push(...ref.spans);
+      places.push([opening.index, ref.end + closing[0].length]);
+      rest = blank(rest, opening.index, ref.end + closing[0].length);
+      previousEnd = ref.end + closing[0].length;
+      continue;
+    }
     const located = LOCATED_BEFORE_RE.test(before) || afterFile || joined;
     if (!edited && !located) {
       if (CONTENT_BEFORE_RE.test(before)) continue;
@@ -224,10 +245,13 @@ export function readLineScope(masked: string): LineScope {
       continue;
     }
     spans.push(...ref.spans);
-    const lead = /(?:\b(?:on|in|at|of|from|for|within|inside|between|across)\s+)?(?:(?:only|just)\s+)?(?:the\s+)?$/i.exec(before)?.[0].length ?? 0;
+    // "with bar only on line 2" limits the place; "to read only on line 2" does not have to.
+    const lead =
+      /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|=|:)\s*)\b(?:only|just)\s+)?(?:\b(?:on|in|at|of|from|for|within|inside|between|across)\s+)?(?:(?:only|just)\s+)?(?:the\s+)?$/i.exec(before)?.[0].length ?? 0;
     // "Change line 2 to x": the line itself is what is changed, so the verb keeps its object.
     const start = edited && !LOCATED_BEFORE_RE.test(before) ? ref.start : ref.start - lead;
     rest = blank(rest, start, ref.end);
+    places.push([start, ref.end]);
     previousEnd = ref.end;
   }
   for (const m of rest.matchAll(WHOLE_FILE_LINES_RE)) rest = blank(rest, m.index, m.index + m[0].length);
@@ -235,11 +259,13 @@ export function readLineScope(masked: string): LineScope {
   if (unnumbered && !/^to\b/i.test(unnumbered[0])) {
     problem ??= `I need the number of the line, not "${unnumbered[0].trim()}".`;
   }
+  const other = OTHER_PLACE_RE.exec(rest);
+  if (other) problem ??= `I can find a place only by its line number, not "${other[0].trim()}". If that is part of the text, put the text in quotes.`;
   const vague = LINE_WITHOUT_NUMBER_RE.exec(rest);
   if (vague && spans.length === 0 && !CONTENT_BEFORE_RE.test(rest.slice(0, vague.index).replace(/\b(?:the|an?)\s+$/i, ""))) {
     problem ??= `I need the number of the line, not "${vague[0].trim()}".`;
   }
-  return { spans: mergeSpans(spans), ...(problem ? { problem } : {}), rest };
+  return { spans: mergeSpans(spans), places, ...(problem ? { problem } : {}), rest };
 }
 
 /** Sorted, without overlaps. */
@@ -263,84 +289,4 @@ export function describeSpans(spans: readonly LineSpan[]): string {
   const single = spans.length === 1 && spans[0]?.[0] === spans[0]?.[1];
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : (parts[0] ?? "");
   return `${single ? "line" : "lines"} ${list}`;
-}
-
-export interface LineProtection {
-  readonly spans: readonly LineSpan[];
-  /** The file it is about; every file the goal edits when none was named. */
-  readonly file?: string;
-  readonly words: string;
-}
-
-export interface GoalWithoutLineProtections {
-  readonly protections: readonly LineProtection[];
-  /** The goal with those phrases taken out, for reading the steps and the other rules. */
-  readonly rest: string;
-}
-
-const CONNECTIVE_SOURCE = "(?:[,;]\\s*)?(?:\\b(?:and|but|then|while|also|please|yet|though)\\s+){0,3}";
-const KEEP_SOURCE =
-  "(?:leave|leaving|keep|keeping|preserve|preserving|protect|protecting|skip|skipping|ignore|ignoring|exclude|excluding|omit|omitting|spare|sparing|not|never|except(?:\\s+for)?|other\\s+than|apart\\s+from|besides|save\\s+for)\\s+(?:(?:on|in|at|for|from)\\s+)?";
-const HANDS_OFF_SOURCE =
-  "(?:do\\s+not|don't|don\u2019t|dont|must\\s+not|mustn't|should\\s+not|shouldn't|never|without|avoid|not)\\s+(?:ever\\s+)?(?:touch|chang|edit|modify|alter|updat|replac|delet|remov|overwrit|rewrit|affect|writ|mess\\s+with|break)(?:e|es|ing|ying|y)?\\s+(?:anything\\s+|any\\s+text\\s+|it\\s+|them\\s+)?(?:(?:on|in|at|to|from)\\s+)?";
-const KEPT_TAIL_RE =
-  /^\s+(?:alone|untouched|unchanged|unmodified|unedited|intact|as[\s-]is|as\s+(?:it|they)\s+(?:is|are|was|were)|the\s+(?:way\s+(?:it|they)\s+(?:is|are)|same)|exactly\s+as\s+(?:it|they)\s+(?:is|are)|out(?:\s+of\s+(?:it|this))?|be)\b/i;
-const MUST_STAY_RE =
-  /^\s+(?:must|should|has\s+to|have\s+to|needs?\s+to|is\s+to|are\s+to)\s+(?:(?:stay|remain|be\s+(?:left|kept))(?:\s+(?:the\s+same|as\s+(?:it|they)\s+(?:is|are)|as[\s-]is|unchanged|untouched|alone|intact))?|not\s+(?:be\s+)?(?:chang|touch|edit|modif|alter)(?:e|ed|ied)?)\b/i;
-const OF_FILE_RE = new RegExp(`^\\s*(?:,\\s*)?(?:of|in|from)\\s+["'\`]?(${FILE_PATH_TOKEN_SOURCE})["'\`]?(?![\\w/])`, "i");
-/** What may follow for the phrase to be complete. A list that goes on ("line 3 or config.env") is not. */
-const PHRASE_END_RE = /^\s*(?:$|[.;!?\n)]|,\s*(?!(?:or|nor)\b)|(?:and|but|then|while)\s+(?!\S+\.\w))/i;
-const NEXT_IS_FILE_RE = new RegExp(`^\\s*(?:,|and\\b|or\\b|nor\\b|&)\\s*(?:and\\s+|or\\s+)?["'\`]?${FILE_PATH_TOKEN_SOURCE}`, "i");
-
-/**
- * Takes "leave line 3 alone", "but not on line 1", "without touching line 2" and "line 4 must stay
- * the same" out of a goal. The lines are then kept by the edit itself; read as an ordinary rule,
- * "don't change line 3" would forbid every write.
- */
-export function takeLineProtections(goal: string): GoalWithoutLineProtections {
-  const protections: LineProtection[] = [];
-  const masked = maskQuotedText(goal);
-  const cuts: LineSpan[] = [];
-  const lead = new RegExp(`(?:${CONNECTIVE_SOURCE})?(?:\\b(?:${HANDS_OFF_SOURCE}|${KEEP_SOURCE}))(?:the\\s+)?$`, "i");
-  for (const ref of findNumberedReferences(masked)) {
-    if (ref.spans.some(([from]) => from < 1)) continue;
-    const before = masked.slice(0, ref.start);
-    const after = masked.slice(ref.end);
-    const spoken = lead.exec(before);
-    const stays = MUST_STAY_RE.exec(after);
-    if (!spoken && !stays) continue;
-    let end = ref.end;
-    const takeTail = (re: RegExp): RegExpExecArray | null => {
-      const m = re.exec(masked.slice(end));
-      if (m) end += m[0].length;
-      return m;
-    };
-    const fileBefore = takeTail(OF_FILE_RE);
-    if (!takeTail(MUST_STAY_RE)) takeTail(KEPT_TAIL_RE);
-    const file = (fileBefore ?? takeTail(OF_FILE_RE))?.[1];
-    const start = spoken ? spoken.index : ref.start - (/\bthe\s+$/i.exec(before)?.[0].length ?? 0);
-    const words = goal.slice(start, end).replace(/^[\s,;]+/, "").trim();
-    protections.push({ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words });
-    const following = masked.slice(end);
-    if (PHRASE_END_RE.test(following) && !NEXT_IS_FILE_RE.test(following)) cuts.push([start, end]);
-  }
-  let rest = goal;
-  for (const [start, end] of [...cuts].reverse()) rest = `${rest.slice(0, start)} ${rest.slice(end)}`;
-  if (cuts.length === 0) return { protections, rest: goal };
-  // "Don't change line 3. Replace x": what is left starts with the next sentence.
-  return { protections, rest: rest.replace(/[ \t]{2,}/g, " ").replace(/^[\s.,;:!]+(?:(?:and|but|then|also)\s+)*/i, "").trim() };
-}
-
-/** The protected lines that apply to one file. */
-export function protectedLinesFor(protections: readonly LineProtection[], file: string): LineSpan[] {
-  const wanted = file.toLowerCase();
-  return mergeSpans(
-    protections
-      .filter((p) => {
-        if (p.file === undefined) return true;
-        const named = p.file.toLowerCase();
-        return wanted === named || wanted.endsWith(`/${named}`);
-      })
-      .flatMap((p) => p.spans),
-  );
 }

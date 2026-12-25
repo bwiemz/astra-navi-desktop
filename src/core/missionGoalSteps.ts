@@ -1,5 +1,5 @@
-import { FILE_PATH_TOKEN_SOURCE, isNegativeClause, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
-import { maskQuotedText, NUMBER_SOURCE } from "./missionLineRefs.ts";
+import { FILE_PATH_TOKEN_SOURCE, isNegativeClause, NAME_CHARS, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
+import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE } from "./missionLineRefs.ts";
 
 /**
  * The steps of a goal, one clause each (`src/core/missionGoalSteps.ts`).
@@ -9,7 +9,7 @@ import { maskQuotedText, NUMBER_SOURCE } from "./missionLineRefs.ts";
  * and write a summary to b.md". Those parts are put together again here, and nothing else is.
  */
 
-const FILE = `["'\`]?(?:${FILE_PATH_TOKEN_SOURCE}|(?:[\\w.-]+/)*\\.[a-zA-Z][\\w.-]*)["'\`]?`;
+const FILE = `["'\`]?(?:${FILE_PATH_TOKEN_SOURCE}|(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w.-]*)["'\`]?`;
 const has = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 
 const FILLER = "(?:(?:and|then|also|please|now|next|finally|first|just|afterwards|so)\\s+)*";
@@ -26,7 +26,7 @@ const FILES_ONLY_RE = has(`^(?:and\\s+)?(?:in\\s+)?${FILE}(?:\\s*(?:,|and|&)\\s*
 const NAMES_A_FILE_RE = has(FILE);
 
 const SAVES_IT_RE = has(
-  `^${FILLER}(?:save|write|put|store|record|export|output|copy|append|add)\\s+(?:it|them|that|this|those|these|(?:the|its|their)\\s+(?:results?|output|values?|summary|report|contents?|findings|list))\\s+(?:all\\s+)?(?:in|to|into|as|under)\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`,
+  `^${FILLER}(?:save|write|put|store|record|export|output|copy|append|add|list|collect)\\s+(?:it|them|that|this|those|these|(?:the|its|their)\\s+(?:results?|output|values?|summary|report|contents?|findings|list))\\s+(?:all\\s+)?(?:in|to|into|as|under)\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`,
 );
 const EXTRACT_LEAD_RE = has(`^${FILLER}(?:extract|pull|get|copy|collect|gather|take|list|find|read)\\b`);
 const LOOKS_AT_RE = has(`^${FILLER}(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})[.\\s]*$`);
@@ -34,9 +34,22 @@ const WRITES_ABOUT_IT_RE = has(`^${FILLER}(?:write|create|save|generate|make|pro
 const FINDS_RE = has(`^${FILLER}(?:find|locate|look\\s+for|search\\s+for)\\s+(?:all\\s+|every\\s+|each\\s+)?(?:the\\s+)?(?:occurrences?\\s+of\\s+|(?:word|text)\\s+)?(.+?)(\\s+(?:in|on|inside|within)\\s+.+)?$`);
 const CHANGES_IT_RE = has(`^(${FILLER}(?:replace|change|swap|turn|rename)\\s+)(?:it|them|that|this|those|these|each(?:\\s+of\\s+them)?|all\\s+of\\s+them)(\\s+(?:with|by|to|into)\\s+.+)$`);
 
+const EDIT_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|make|append|add|insert)\\b`);
+
+/** "(line 3)", "line 3 only" and "only on lines 2-4": a part that names lines and nothing else. */
+function onlyLines(part: string): string | null {
+  const masked = maskQuotedText(part);
+  const [ref, more] = findNumberedReferences(masked);
+  if (!ref || more) return null;
+  const around = `${masked.slice(0, ref.start)}|${masked.slice(ref.end)}`;
+  return /^[\s([]*(?:(?:and|but|only|just|on|in|at|the)\s+)*\|\s*(?:only|please)?[\s.)\]]*$/i.test(around) ? part.slice(ref.start, ref.end) : null;
+}
+
 /** Joins two parts of one step, or returns null when they are two steps. */
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
   if (isNegativeClause(before) || isNegativeClause(part)) return null;
+  const lines = EDIT_LEAD_RE.test(before) ? onlyLines(part) : null;
+  if (lines !== null) return `${before.replace(/[.\s]+$/, "")} on ${lines}`;
   const mask = maskQuotedText(before);
   if (PLACE_ONLY_RE.test(before) && !/\b(?:to|with|from)\b/i.test(mask) && CHANGE_LEAD_RE.test(part)) {
     // Two places for one change would be a contradiction, so both parts stay as they are.
@@ -71,10 +84,19 @@ const STEP_BEHIND_PLACE_RE = has(
   "gi",
 );
 
-/** Splits "... in a.txt and email the team": what follows a place and is no other place is a new step. */
+const LOOKS_LEAD_RE = has(`^${FILLER}(?:read|open|find|inspect|check|review|look|scan|audit|analy[sz]e|search|go\\s+through|examine|proofread|summari[sz]e)\\b`);
+const AND_DOES_RE =
+  /\s+(?:and|then)\s+(?:(?:then|also)\s+)?(?=(?:fix|correct|repair|resolve|solve|improve|translate|convert|refactor|rewrite|rephrase|clean|tidy|simplify|shorten|format|reformat|rename|list|copy|move|mark|remove|sort|translate)\b(?!\s*(?:,|and\b|or\b|$)))/i;
+
+/**
+ * Splits "... in a.txt and email the team": what follows a place and is no other place is a new
+ * step. So is what is to be done after looking: "check a.txt for typos and fix them".
+ */
 function splitBehindPlace(text: string): string[] {
   if (RUN_LEAD_RE.test(text)) return [text];
   const mask = maskQuotedText(text);
+  const does = LOOKS_LEAD_RE.test(mask) ? AND_DOES_RE.exec(mask) : null;
+  if (does) return [text.slice(0, does.index), text.slice(does.index + does[0].length)];
   for (const m of mask.matchAll(STEP_BEHIND_PLACE_RE)) {
     const end = m.index + m[0].length;
     const tail = mask.slice(end);
@@ -87,19 +109,29 @@ function splitBehindPlace(text: string): string[] {
 export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
   const out: string[] = [];
   let joinable = false;
-  const segments = splitGoalSegmentsDetailed(goal).flatMap((segment) =>
-    skip.has(segment.text.toLowerCase())
-      ? [{ text: segment.text, commaContinuation: false, restricts: true }]
-      : splitBehindPlace(segment.text.trim()).map((text, i) => ({ text, commaContinuation: segment.commaContinuation && i === 0, restricts: false })),
-  );
+  let restricted = false;
+  const segments = splitGoalSegmentsDetailed(goal).flatMap((segment) => {
+    // "Except a.txt" and "other than a.txt" are an exception to what stands before them.
+    const excepts = segment.contrastiveAllowance === true && !ANY_VERB_LEAD_RE.test(segment.text);
+    return skip.has(segment.text.toLowerCase())
+      ? [{ text: segment.text, commaContinuation: false, restricts: true, excepts }]
+      : splitBehindPlace(segment.text.trim()).map((text, i) => ({ text, commaContinuation: segment.commaContinuation && i === 0, restricts: false, excepts }));
+  });
   for (const segment of segments) {
     const { text } = segment;
     if (!text) continue;
     if (segment.restricts) {
       joinable = false;
+      restricted = true;
       continue;
     }
     const previous = out[out.length - 1];
+    if (segment.excepts) {
+      if (joinable && previous !== undefined) out[out.length - 1] = `${previous} except ${text}`;
+      else if (!restricted) out.push(`except ${text}`);
+      continue;
+    }
+    restricted = false;
     const joined = joinable && previous !== undefined ? joinParts(previous, text, segment.commaContinuation) : null;
     if (joined !== null) {
       out[out.length - 1] = joined;
@@ -107,6 +139,18 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
     }
     // "read a.txt and write a summary to b.md": the second step says nothing about where from.
     const looked = joinable && previous !== undefined ? LOOKS_AT_RE.exec(previous) : null;
+    // "open config.ini and change the port to 9000": so does this one, about where.
+    if (looked?.[1] && CHANGE_LEAD_RE.test(text) && !NAMES_A_FILE_RE.test(text) && !/\b(?:files?|everywhere|folders?|project|it|them)\b/i.test(maskQuotedText(text))) {
+      out.push(`${text.replace(/[.\s]+$/, "")} in ${looked[1]}`);
+      joinable = true;
+      continue;
+    }
+    // "read a.txt and create a summary"
+    if (looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && /\s(?:summary|report|overview)(?:\s+(?:of|about)\s+(?:it|this|that))?[.\s]*$/i.test(text)) {
+      out.push(`${text.replace(/(?:\s+(?:of|about)\s+(?:it|this|that))?[.\s]*$/i, "")} from ${looked[1]}`);
+      joinable = true;
+      continue;
+    }
     out.push(
       looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && !/\b(?:from|of|about|with\s+["'`])/i.test(text) && new RegExp(`\\b(?:to|into|in|as)\\s+${FILE}[.\\s]*$|^${FILLER}\\w+\\s+${FILE}\\s+with\\b`, "i").test(text)
         ? `${text.replace(/[.\s]+$/, "")} from ${looked[1]}`
@@ -128,6 +172,7 @@ const MANNER_RE = has(
       "with\\s+(?:no|minimal)\\b",
       "so\\s+that\\b",
       "(?:be\\s+)?careful(?:ly)?\\b",
+      "save(?:\\s+(?:it|them|everything|(?:the|my|your|all|all\\s+the)\\s+(?:\\w+\\s+)?(?:files?|changes?|edits?|document|work)))?[\\s.!]*$",
       "(?:verif(?:y|ying)|confirm(?:ing)?|double[- ]?check|check)(?:\\s+(?:it|that|them|everything|the\\s+(?:result|file|changes?|contents?|edit)))?[\\s.!]*$",
     ].join("|") +
     ")",
@@ -140,5 +185,7 @@ export function isManner(clause: string): boolean {
 
 /** Words that ask for nothing. */
 export function isFiller(clause: string): boolean {
+  // The end of a mission is always reported.
+  if (/^(?:(?:and|then)\s+)*(?:let\s+me\s+know|tell\s+me|notify\s+me|report\s+back)(?:\s+(?:when|once|if|after|as\s+soon\s+as)\b.*)?[\s.!]*$/i.test(clause)) return true;
   return /^(?:(?:please|thanks?|thank\s+you|cheers|ok(?:ay)?|then|and|also|finally|hello|hi|hey|astra|navi)[\s,.!]*)+$/i.test(clause);
 }

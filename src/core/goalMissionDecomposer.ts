@@ -12,14 +12,18 @@ import {
   detectOutOfWorkspacePathAttempt,
   extractMentionedFiles,
   extractMissionConstraints as extractPlainConstraints,
+  FILE_EXT_PATTERN,
+  FILE_PATH_TOKEN_SOURCE,
   hasAnyNegativeConstraint,
   isNegativeClause,
+  NAME_CHARS,
   PRONOUN_FILE_REF_RE,
   type ConstraintCheckResult,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
 import { goalClauses, isFiller, isManner } from "./missionGoalSteps.ts";
-import { describeSpans, maskQuotedText, protectedLinesFor, takeLineProtections } from "./missionLineRefs.ts";
+import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
+import { describeSpans, maskQuotedText, spansInclude } from "./missionLineRefs.ts";
 import {
   applySurgicalEditToText,
   computeSurgicalDiffSummary,
@@ -71,6 +75,35 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   return { ...constraints, unparsedNegativeClauses: [...constraints.unparsedNegativeClauses, ...protections.map((p) => p.words)] };
 }
 
+/**
+ * The "leave line 3 alone" rules of a goal that the edits of a step keep by themselves. Nobody has
+ * to compare those with the step; for a command, or an edit without them, somebody has to.
+ */
+export function lineRulesKeptByStep(goal: string, scopedInputs: Readonly<Record<string, unknown>>): string[] {
+  const edits = scopedInputs["edits"];
+  if (!Array.isArray(edits) || edits.length === 0 || scopedInputs["command"] !== undefined || scopedInputs["commandSpec"] !== undefined) return [];
+  return takeLineProtections(goal)
+    .protections.filter((rule) =>
+      (edits as readonly unknown[]).every((raw) => {
+        const edit = raw as Partial<SurgicalFileEdit> & { readonly keepLines?: unknown };
+        if (typeof edit.relativePath !== "string") return false;
+        if (protectionsFor([rule], edit.relativePath).length === 0) return true;
+        const keeps = Array.isArray(edit.keepLines) ? (edit.keepLines as readonly (readonly [number, number])[]) : [];
+        return edit.op === "append" ? rule.only === undefined : rule.spans.every(([from, to]) => spansInclude(keeps, from) && spansInclude(keeps, to));
+      }),
+    )
+    .map((rule) => rule.words);
+}
+
+/** Rules about files that a step with a command may break: what a command changes is not known before it ran. */
+export function fileRulesOpenForStep(rules: readonly string[], scopedInputs: Readonly<Record<string, unknown>>): string[] {
+  if (!["command", "commandSpec", "script"].some((key) => scopedInputs[key] !== undefined)) return [];
+  return rules.filter((rule) => {
+    const { forbidAllWrites, forbiddenWritePaths, forbiddenDeletePaths } = extractPlainConstraints(rule);
+    return forbidAllWrites || forbiddenWritePaths.length > 0 || forbiddenDeletePaths.length > 0;
+  });
+}
+
 export type GoalVerificationKind =
   | "receipt_verified"
   | "file_exists"
@@ -118,20 +151,29 @@ const IRREVERSIBLE_EXTERNAL_RE = new RegExp(
 );
 
 const RESEARCH_INTENT_RE =
-  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose)\b/i;
+  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose|look\s+(?:at|through|into)|go\s+through|examine|proofread)\b/i;
 
 const WRITE_OR_EDIT_INTENT_RE =
   /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|extract|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
 
 const LEADS_WITH_LOOKING_RE = new RegExp(
-  `${STEP_LEAD}(?:find|search|inspect|audit|scan|check|locate|analy[sz]e|review|summari[sz]e|count|show|display|open|cat|diagnose|look)\\b`,
+  `${STEP_LEAD}(?:find|search|inspect|audit|scan|check|locate|analy[sz]e|review|summari[sz]e|count|show|display|open|cat|diagnose|look|go\\s+through|examine|proofread)\\b`,
   "i",
 );
 const ASKS_RE = new RegExp(`${STEP_LEAD}(?:what|which|where|how|why|who|when|is|are|does|did|has|have|tell\\s+me|explain|describe)\\b`, "i");
 const LEADS_WITH_RUNNING_RE = new RegExp(`${STEP_LEAD}(?:run|execute|start|launch)\\b`, "i");
 /** Asks for a change of some kind, whether or not a mission can make it. */
 const LEADS_WITH_CHANGING_RE = new RegExp(
-  `${STEP_LEAD}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|write|create|save|generate|produce|record|document|export|put|store|append|add|insert|delete|remove|erase|wipe|drop|clear|move|copy|sort|extract|pull|get|collect|refactor|rewrite|convert|format|merge|split|install|uninstall|upgrade|translate)\\b`,
+  `${STEP_LEAD}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make(?!\\s+sure\\b)|fix|correct|repair|improve|write|create|save|generate|produce|record|document|export|put|store|append|add|insert|delete|remove|erase|wipe|drop|clear|move|copy|sort|extract|pull|get|collect|refactor|rewrite|convert|format|merge|split|install|uninstall|upgrade|translate)\\b`,
+  "i",
+);
+
+/** Wants an answer. A mission has no place to give one, except in a report it writes. */
+const WANTS_ANSWER_RE = new RegExp(`${STEP_LEAD}(?:summari[sz]e|list|count|compare|explain|describe|tell\\s+me|show(?:\\s+me)?|display|let\\s+me\\s+know|report\\s+back)\\b`, "i");
+/** Wants something run, by a name the project may have a command for. */
+const WANTS_COMMAND_RE = new RegExp(`${STEP_LEAD}(?:run|execute|test|build|compile|lint|typecheck|type-check|check\\s+(?:the\\s+)?types?)\\b`, "i");
+const SAVES_OUTPUT_RE = new RegExp(
+  `${STEP_LEAD}(?:save|write|put|store|record|export|output|copy|append|add)\\s+(?:all\\s+)?(?:it|them|that|this|(?:the|its|their|all)\\s+(?:(?:test|build|command|full|complete|whole)\\s+)?(?:results?|outputs?|logs?|errors?|failures?|findings))\\s+(?:in|to|into|as|under)\\b`,
   "i",
 );
 
@@ -206,6 +248,9 @@ function extractResearchQuery(text: string, fallbackFiles: readonly string[]): s
   return text.trim().slice(0, 120) || "workspace";
 }
 
+/** "write it to test-results.txt" asks for no test. */
+const withoutFileNames = (text: string): string => text.replace(new RegExp(FILE_PATH_TOKEN_SOURCE, "gi"), " ");
+
 function extractCommandsFromClause(
   clause: string,
   pkgScripts: Record<string, string>,
@@ -263,23 +308,24 @@ function extractCommandsFromClause(
   }
 
   if (commands.length === 0 && blocked.length === 0) {
-    if (/\btypecheck\b|\bcheck\s+types?\b|\btsc\b/i.test(clause)) {
+    const words = withoutFileNames(clause);
+    if (/\btypecheck\b|\bcheck\s+types?\b|\btsc\b/i.test(words)) {
       if (pkgScripts["typecheck"]) tryAdd("npm run typecheck");
       else if (pkgScripts["check"]) tryAdd("npm run check");
     }
-    if (/\blint\b|\beslint\b/i.test(clause)) {
+    if (/\blint\b|\beslint\b/i.test(words)) {
       if (pkgScripts["lint"]) tryAdd("npm run lint");
     }
-    if (/\b(?:run\s+(?:the\s+)?tests?|test\s+suite|unit\s+tests?|vitest|\btests?\b)\b/i.test(clause)) {
-      if (/\b(?:run|running|execute|executing|verify|tests?|vitest)\b/i.test(clause) && pkgScripts["test"]) {
+    if (/\b(?:run\s+(?:the\s+)?tests?|test\s+suite|unit\s+tests?|vitest|\btests?\b)\b/i.test(words)) {
+      if (/\b(?:run|running|execute|executing|verify|tests?|vitest)\b/i.test(words) && pkgScripts["test"]) {
         tryAdd("npm test");
       }
     }
-    if (/\brun\s+(?:the\s+)?check\b/i.test(clause)) {
+    if (/\brun\s+(?:the\s+)?check\b/i.test(words)) {
       if (pkgScripts["check"]) tryAdd("npm run check");
       else if (pkgScripts["test"]) tryAdd("npm test");
     }
-    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|run\s+(?:the\s+|a\s+)?build|compile)\b/i.test(clause)) {
+    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|run\s+(?:the\s+|a\s+)?build|compile)\b/i.test(words)) {
       if (pkgScripts["build"]) tryAdd("npm run build");
     }
   }
@@ -361,6 +407,26 @@ function reorderTemporalClauses(clauses: string[]): string[] {
   return out;
 }
 
+/** Leads a fragment that has no verb: "docs too", "as well as b.txt", "same for b.txt". */
+const FRAGMENT_LEAD = "(?:(?:and|also|the|plus|likewise|as\\s+well\\s+as|(?:do\\s+)?(?:the\\s+)?same(?:\\s+(?:thing|change))?|in|for|to|with)\\s+)*";
+const FRAGMENT_WITH_FILE_RE = new RegExp(`^${FRAGMENT_LEAD}(?:${FILE_PATH_TOKEN_SOURCE})`, "i");
+/** "It has 4 lines" only tells something; "the last line should stay" does not. */
+const REMARK_ABOUT_LINES_RE = /^(?:(?:and|but)\s+)?(?:it|this|that|there|they|(?:the|my|our)(?:\s+(?!lines?\b)\w+){1,3}?)\s+(?:has|have|is|are|was|were|contains?)\b/i;
+
+/** "the last line", "docs folder too": words that limit or widen another step instead of asking for one. */
+function whyUnclear(words: string): string | null {
+  const masked = maskQuotedText(words);
+  const said = words.slice(0, 160);
+  if (/\blines?\b/i.test(masked) && !REMARK_ABOUT_LINES_RE.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
+    return `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
+  }
+  const isPart = masked !== words || FRAGMENT_WITH_FILE_RE.test(words) || /\b(?:too|either|as\s+well)$/i.test(words) || (LEADS_WITH_CHANGING_RE.test(masked) && /\blines?\b/i.test(masked));
+  return isPart ? `I could not turn "${said}" into a step. ${GOAL_HELP}` : null;
+}
+
+/** "Don't touch the last line": a rule about lines that names none. */
+const RULE_ABOUT_SOME_LINE_RE = /\b(?:last|final|bottom|top|next|previous|middle|penultimate|header|title)\s+(?:\w+\s+)?lines?\b/i;
+
 /** What an edit step is called in the list of steps. */
 function editTitle(edit: SurgicalFileEdit): string {
   const name = edit.relativePath;
@@ -439,6 +505,8 @@ export function decomposeNaturalLanguageGoal(
   const orderedClauses = reorderTemporalClauses(goalClauses(rest, restrictions));
   /** Parts of the goal that become no step. The card and the end of the mission say so. */
   const leftOut: string[] = [];
+  /** The first step that wants something run without saying what. */
+  let withoutCommand: string | undefined;
   const forbidden: string[] = [];
   const detectedIntents: string[] = [];
   const nodes: HtnLeafNodeSpec[] = [];
@@ -488,15 +556,27 @@ export function decomposeNaturalLanguageGoal(
     );
   };
 
+  /** The rules of a goal are read as names without spaces, so for other names the words are compared. */
+  const isNamedInRule = (path: string): boolean =>
+    !new RegExp(`^[/${NAME_CHARS}]*$`).test(path) &&
+    [...constraints.rawClauses, ...constraints.unparsedNegativeClauses].some((c) => c.toLowerCase().includes((path.split("/").pop() ?? path).toLowerCase()));
+
   /** One step to make each change and one to check it, for every file of an understood edit. */
   const planFileEdits = (edits: readonly SurgicalFileEdit[], readSourceFirst: string | undefined, clause: string): void => {
     const allowed = edits.filter((edit) => {
       const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
-      if (checkFileMutationAgainstConstraints(edit.relativePath, opKind, constraints, workspaceRoot).allowed) return true;
+      if (!isNamedInRule(edit.relativePath) && checkFileMutationAgainstConstraints(edit.relativePath, opKind, constraints, workspaceRoot).allowed) return true;
       detectedIntents.push(`blocked_prohibited_write:${edit.relativePath}`);
       return false;
     });
-    if (allowed.length < edits.length) forbidden.push(clause);
+    if (allowed.length === 0) forbidden.push(clause);
+    else for (const edit of edits) if (!allowed.includes(edit)) forbidden.push(`change ${edit.relativePath}`);
+    for (const edit of allowed) {
+      const only = protectionsFor(protections, edit.relativePath).find((p) => p.only !== undefined);
+      if (edit.op !== "append" || !only?.only) continue;
+      refuse(`Your goal says "${only.words}", and a new line at the end is another line. Leave one of the two out.`, clause, edit.relativePath);
+      return;
+    }
     const isRead = nodes.some((n) => n.capability === "read_only_research" && n.scopedInputs?.["query"] === readSourceFirst);
     if (allowed.length > 0 && readSourceFirst && !isRead) {
       stepIndex += 1;
@@ -614,6 +694,12 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
 
+    const behindCommand = nodes.at(-1)?.scopedInputs?.["command"] !== undefined;
+    if (behindCommand && SAVES_OUTPUT_RE.test(clause)) {
+      refuse(`I can't put what a command prints into a file. Leave "${clause.slice(0, 120)}" out: the mission itself shows how the command ended.`, clause, filesInClause[0]);
+      continue;
+    }
+
     const parsedEdit = parseSurgicalEditFromClause(clause, goalSnippet, workspaceRoot, lastMentionedFiles);
     const looksOnly = LEADS_WITH_LOOKING_RE.test(clause);
     // An edit that is fully understood is an edit, whatever words its text holds ("publish", "npm test").
@@ -626,8 +712,13 @@ export function decomposeNaturalLanguageGoal(
         refuse(`"${clause.slice(0, 160)}" both changes a file and runs a command. Write it as two sentences, in the order you want.`, clause, edits[0]?.relativePath);
         continue;
       }
-      planFileEdits(edits, parsedEdit?.readSourceFirst, clause);
       const more = parsedEdit?.leftOver ?? "";
+      const unclear = more && !isManner(more) && !isFiller(more) ? whyUnclear(more) : null;
+      if (unclear !== null) {
+        refuse(unclear, clause, edits[0]?.relativePath);
+        continue;
+      }
+      planFileEdits(edits, parsedEdit?.readSourceFirst, clause);
       if (more && !isManner(more) && !isFiller(more)) leftOut.push(more.slice(0, 160));
       continue;
     }
@@ -828,7 +919,6 @@ export function decomposeNaturalLanguageGoal(
 
     // 4. A change that is not clear enough to make
     if (isFiller(clause)) continue;
-    const behindCommand = nodes.at(-1)?.scopedInputs?.["command"] !== undefined;
     if (behindCommand && filesInClause.length === 0 && ASKS_HOW_IT_WENT_RE.test(clause)) continue;
     if (parsedEdit?.editIntentOnly && !looksOnly && !isManner(clause)) {
       const target = parsedEdit.editIntentOnly.targetPath;
@@ -840,7 +930,8 @@ export function decomposeNaturalLanguageGoal(
         forbidden.push(clause);
         continue;
       }
-      const said = target !== undefined || filesInClause.length > 0 || /\blines?\b/i.test(maskQuotedText(clause)) ? parsedEdit.editIntentOnly.reason : undefined;
+      const aboutFile = target !== undefined || filesInClause.length > 0 || new RegExp(`\\blines?\\b|\\.(?:${FILE_EXT_PATTERN})\\b`, "i").test(maskQuotedText(clause));
+      const said = aboutFile ? parsedEdit.editIntentOnly.reason : undefined;
       refuse(said ?? `I could not turn "${clause.slice(0, 160)}" into a step. ${GOAL_HELP}`, clause, target);
       if (target) lastMentionedFiles = [target];
       continue;
@@ -852,6 +943,12 @@ export function decomposeNaturalLanguageGoal(
         continue;
       }
       refuse(`I could not turn "${clause.slice(0, 160)}" into a step. ${GOAL_HELP}`, clause, filesInClause[0]);
+      continue;
+    }
+
+    if (WANTS_COMMAND_RE.test(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause) && !constraints.forbidAllCommands) {
+      withoutCommand ??= clause;
+      leftOut.push(clause.slice(0, 160));
       continue;
     }
 
@@ -892,7 +989,32 @@ export function decomposeNaturalLanguageGoal(
     }
 
     if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
-    if (!isManner(clause) && clause.toLowerCase() !== goal.toLowerCase()) leftOut.push(clause.slice(0, 160));
+    if (isManner(clause) || clause.toLowerCase() === goal.toLowerCase()) continue;
+    const unclear = whyUnclear(clause);
+    if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
+    else leftOut.push(clause.slice(0, 160));
+  }
+
+  const isEdit = (n: HtnLeafNodeSpec): boolean => Array.isArray(n.scopedInputs?.["edits"]);
+  const vagueRule = constraints.unparsedNegativeClauses.find((c) => !protections.some((p) => p.words === c) && RULE_ABOUT_SOME_LINE_RE.test(maskQuotedText(c)));
+  if (vagueRule !== undefined && nodes.some(isEdit)) {
+    refuse(`I need the number of the line in "${vagueRule.slice(0, 160)}", such as "leave line 3 alone".`, vagueRule);
+  }
+  // Only looking is no result when the goal asked for more than that.
+  const isLooking = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "scope_audit";
+  const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";
+  if (withoutCommand !== undefined && nodes.every((n) => isLooking(n))) {
+    refuse(`I found no command that a mission can run for "${withoutCommand.slice(0, 160)}". Name one, for example: Run npm test.`, withoutCommand);
+  } else if (nodes.length > 0 && nodes.every((n) => isLooking(n) || isExternal(n))) {
+    const question = orderedClauses.find((c) => (WANTS_ANSWER_RE.test(c) || ASKS_RE.test(c)) && !isNegativeClause(c));
+    if (question !== undefined && !nodes.some(isExternal)) {
+      refuse(
+        `A mission changes files, runs commands and writes reports; it has no place to answer "${question.slice(0, 160)}". Ask me in the chat, or have the answer written down, for example: Write a summary of ${lastMentionedFiles[0] ?? "README.md"} to report.md.`,
+        question,
+      );
+    } else if (leftOut[0] !== undefined && !nodes.some(isExternal)) {
+      refuse(`I could not turn "${leftOut[0]}" into a step. ${GOAL_HELP}`, leftOut[0]);
+    }
   }
 
   // No step at all: say so, instead of asking to approve steps that would do nothing.
