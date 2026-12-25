@@ -391,9 +391,6 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             case INTERRUPTED:
                 to(State.LIVE_DONE, activity.getString(R.string.ptt_state_interrupted));
                 break;
-            case DONE:
-                to(State.LIVE_DONE, "");
-                break;
             case NOT_PAIRED:
                 to(State.READY, activity.getString(R.string.ptt_not_paired));
                 break;
@@ -403,13 +400,32 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 if (activity.screens.top() == this) activity.screens.redraw();
                 break;
             case UNREACHABLE:
-                to(State.READY, activity.getString(R.string.ptt_unreachable));
+                if (!keepAnswer()) to(State.READY, activity.getString(R.string.ptt_unreachable));
                 break;
             case CLOSED:
             default:
-                if (state != State.READY) to(State.READY, "");
+                if (!keepAnswer() && state != State.READY) to(State.READY, "");
                 break;
         }
+    }
+
+    /** What she said is still to be read when the connection ends after it. */
+    private boolean keepAnswer() {
+        if (state != State.LIVE_DONE) return false;
+        to(State.REPLIED, words);
+        return true;
+    }
+
+    /** The PC sends her words when she has said them; those that it only writes come on her page. */
+    @Override
+    public void answered(String heard, String reply) {
+        String said = reply;
+        if (said.isEmpty() && state != State.LIVE_SPEAKING) {
+            said =
+                    activity.getString(
+                            heard.isEmpty() ? R.string.ptt_voice_unclear : R.string.ptt_heard_you);
+        }
+        to(State.LIVE_DONE, said);
     }
 
     @Override
