@@ -163,6 +163,9 @@ function httpsRequestRaw(
         method,
         rejectUnauthorized: false,
         headers,
+        // A connection of its own for each request: she closes one that was idle for 5 s, and on a
+        // busy machine signing in takes longer than that.
+        agent: false,
       },
       (res) => {
         const chunks: Buffer[] = [];

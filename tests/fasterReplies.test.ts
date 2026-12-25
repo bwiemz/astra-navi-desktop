@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import {
   describeFasterReplies,
@@ -326,7 +326,10 @@ async function setUp(
   cleanups.push(() => faster.dispose());
   const end = async (error?: Error): Promise<void> => {
     finish?.(error);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const until = Date.now() + 10_000;
+    while ((await faster.status()).state === "downloading" && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   };
   return { faster, config, draftPath, dir, downloads, end, server, state };
 }
@@ -379,7 +382,7 @@ describe("the download, after a yes", () => {
     await faster.allow(DRAFT.id);
     await config.update({ handsOff: true });
     downloads[0]?.onProgress?.({ received: 1, total: DRAFT.sizeBytes });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(async () => expect((await faster.status()).state).toBe("failed"), 10_000);
     expect(await faster.status()).toMatchObject({
       state: "failed",
       detail: expect.stringMatching(/Hands-Off was switched on/) as string,
