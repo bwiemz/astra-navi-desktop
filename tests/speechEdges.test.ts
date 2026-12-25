@@ -139,6 +139,8 @@ describe("trimSilence", () => {
     expect(trimSilence(nothing, RATE, 40)).toBe(nothing);
     const broken = new Float32Array(4_800).fill(Number.NaN);
     expect(trimSilence(broken, RATE, 40)).toBe(broken);
+    const { samples } = clip([{ ms: 300 }, { ms: 300, tone: 0.3 }, { ms: 500 }]);
+    expect(trimSilence(samples, RATE, Number.NaN)).toBe(samples);
   });
 });
 

@@ -227,7 +227,8 @@ export class OnnxVoice implements VoiceBackend {
   }) {
     this.cacheDir = options.cacheDir;
     this.voice = options.voice;
-    this.speed = options.speed;
+    // One that is no number would reach the model, and the length of every pause.
+    this.speed = Number.isFinite(options.speed) ? options.speed : 1;
     this.quantization = options.quantization ?? "q8";
     this.cacheKey = `${resolve(options.cacheDir)}::${this.quantization}`;
     this.usesSharedEngine = options.shareSession ?? options.loadEngine === undefined;

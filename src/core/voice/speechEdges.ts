@@ -91,7 +91,7 @@ export function trimSilence(
   sampleRate: number,
   pauseMs: number,
 ): Float32Array {
-  if (samples.length === 0 || !(sampleRate > 0)) return samples;
+  if (samples.length === 0 || !(sampleRate > 0) || !(pauseMs >= 0)) return samples;
   const sound = soundIn(samples, sampleRate);
   if (!sound) return samples;
   const ms = sampleRate / 1000;
