@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { splitStaticSystemPrefix } from "../contextFolding.ts";
+import { splitStaticSystemPrefix } from "../kvPrefix.ts";
 import { buildOpenAiToolNameMap } from "../openaiBackend.ts";
 import { chatSlotOf } from "./chatSlot.ts";
 import { newStepMetrics } from "./chatStep.ts";

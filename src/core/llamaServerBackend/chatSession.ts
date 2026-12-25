@@ -12,10 +12,9 @@ import {
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
   type ContextFoldStats,
-  type KvPrefixMetrics,
 } from "../contextFolding.ts";
+import { SessionKvPrefixStabilizer, type KvPrefixMetrics } from "../kvPrefix.ts";
 import {
   withScrubbedOmniAudioPayload,
   type OmniAudioInputPayload,

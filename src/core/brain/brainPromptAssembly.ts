@@ -5,7 +5,7 @@ import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
 import { estimateTextTokens } from "../contextFit.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
-import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../contextFolding.ts";
+import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../kvPrefix.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { Machine } from "../fleet.ts";
