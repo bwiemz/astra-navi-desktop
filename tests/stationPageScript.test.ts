@@ -1410,6 +1410,22 @@ describe("a mission's step, asked on the station page", () => {
     expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
   });
 
+  it("gives an answer back at once when the old connection is silent and no new one is to be had", async () => {
+    const page = await openListening();
+    await say(page, { type: "approval", card: card() });
+    page.late["POST /approve"] = new Promise(() => undefined);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    page.down = true;
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    expect(theCard(page).textContent).toContain("Your PC did not answer.");
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
   it("shows the whole of a long command, and one question after another", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
@@ -2738,6 +2754,34 @@ describe("the station page inside the iOS app's web view", () => {
   });
 });
 
+describe("the page opened from the browser's store, before this device is connected", () => {
+  const open = async (controller: object | null, down: boolean): Promise<Page> => {
+    const serviceWorker = { controller, register: () => Promise.resolve() };
+    const page = openPage({ paired: false, down, navigatorExtras: { serviceWorker } });
+    await settle();
+    return page;
+  };
+
+  it("says that the PC does not answer, and stops saying so once it does", async () => {
+    const page = await open({}, true);
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    page.byId("offline-shell-retry").click();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    page.down = false;
+    page.byId("offline-shell-retry").click();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+  });
+
+  it("says nothing with the PC there, and does not even ask without such a store", async () => {
+    expect((await open({}, false)).byId("offline-shell-banner").hidden).toBe(true);
+    const page = await open(null, false);
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+    expect(page.asked.filter((asked) => asked.path === "/manifest.webmanifest")).toHaveLength(0);
+  });
+});
+
 describe("camera borrow and PC commands on the station page", () => {
   const CAM_REQ_ID = "cam_req_0123456789abcdef";
   const CAM_NONCE = "cam_nonce_0123456789abcd";
@@ -2916,6 +2960,84 @@ describe("camera borrow and PC commands on the station page", () => {
     expect(within(declined, "note").textContent).toBe("All right. No photo was taken.");
     await vi.advanceTimersByTimeAsync(4100);
     expect(page.byId("camera-sheet").open).toBe(false);
+  });
+
+  describe("a photo taken in the browser while the connection comes and goes", () => {
+    const PHOTO = "cam_req_eeeeeeeeeeeeeeee";
+    const NOT_WANTED = "Your PC no longer waits for this photo.";
+
+    beforeEach(() => {
+      // A browser that cannot draw the photo smaller, and so sends the file as it is.
+      vi.stubGlobal(
+        "FileReader",
+        class {
+          result = "data:image/jpeg;base64,/9j/4AAQ";
+          onload: () => void = () => undefined;
+          readAsDataURL(): void {
+            this.onload();
+          }
+        },
+      );
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    const takePhoto = async (page: Page): Promise<FakeElement> => {
+      page.answers["POST /api/camera/upload"] = () => ({ status: 200, data: { ok: true } });
+      const card = await asked(page, PHOTO);
+      within(card, "actions").children[1]?.click();
+      return card;
+    };
+    const choose = async (page: Page): Promise<void> => {
+      (page.byId("camera-file") as unknown as { files: unknown[] }).files = [{ type: "image/jpeg" }];
+      page.byId("camera-file").fire("change");
+      await settle();
+    };
+    const reconnect = async (page: Page, stillOpen: string[]): Promise<void> => {
+      page.answers["GET /api/camera/pending"] = () => ({
+        status: 200,
+        data: { requests: stillOpen.map((requestId) => ({ requestId, purpose: "snapshot" })) },
+      });
+      page.byId("retry").click();
+      const stream = page.streams.at(-1);
+      stream?.open();
+      await settle();
+      stream?.send({ type: "hello", device: "Phone" });
+      await settle();
+    };
+
+    it("goes to the request it was taken for, also over a new stream", async () => {
+      const page = await openListening();
+      const card = await takePhoto(page);
+      await reconnect(page, [PHOTO]);
+      await choose(page);
+      expect(sent(page, "/api/camera/upload").map((one) => one.body["requestId"])).toEqual([PHOTO]);
+      expect(within(card, "note").textContent).toBe("Sent. Your PC looks at it and keeps no copy.");
+      expect(page.byId("camera-asks").children).toHaveLength(1);
+    });
+
+    it("says so when the PC gave up meanwhile, and sends nothing", async () => {
+      for (const giveUp of [
+        (page: Page) => say(page, { type: "camera-gone", requestId: PHOTO, reason: "expired" }),
+        (page: Page) => reconnect(page, []),
+      ]) {
+        const page = await openListening();
+        await takePhoto(page);
+        await giveUp(page);
+        expect(page.byId("camera-asks").children).toHaveLength(0);
+        expect(page.byId("thread").textContent).not.toContain(NOT_WANTED);
+        await choose(page);
+        expect(page.byId("thread").textContent).toContain(NOT_WANTED);
+        expect(sent(page, "/api/camera/upload")).toHaveLength(0);
+      }
+    });
+
+    it("leaves a photo that nobody has begun to take to what the new stream tells", async () => {
+      const page = await openListening();
+      await asked(page, PHOTO);
+      await reconnect(page, []);
+      expect(page.byId("camera-asks").children).toHaveLength(0);
+      expect(sent(page, "/api/camera/pending")).toHaveLength(0);
+    });
   });
 
   it("offers no second try for a photo the PC no longer waits for, and claims not to have sent it", async () => {

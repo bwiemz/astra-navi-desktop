@@ -399,7 +399,11 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       }
       var timer = setTimeout(function () {
         var heard = heardAt > askedAt;
-        if (pace !== "at-once") { if (!heard && pace !== "upload") lookForHer(); }
+        if (pace !== "at-once") {
+          if (!heard && pace !== "upload") lookForHer().then(function (there) {
+            if (!there && heardAt <= askedAt) wentQuiet();
+          });
+        }
         else if (heard) giveUp();
         else wentQuiet();
       }, ANSWER_MS);
@@ -585,7 +589,11 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         });
       }
       return pump();
-    }).catch(function () { if (token && session && mine === attempt) later(); });
+    }).catch(function () {
+      if (!token || !session || mine !== attempt) return;
+      // Nothing heard on the old connections, and no new one to be had: no answer comes any more.
+      if (Date.now() - heardAt >= ANSWER_MS) wentQuiet(); else later();
+    });
   }
 
   function manualReconnect() {
@@ -599,7 +607,15 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       enter("");
       return;
     }
-    lookForHer().then(function (there) { if (there) hideOfflineShellBanner(); else showOfflineShellBanner(); });
+    tellIfAway();
+  }
+
+  // Before anyone is signed in, when nothing else would tell that the PC does not answer.
+  function tellIfAway() {
+    lookForHer().then(function (there) {
+      if (session) return;
+      if (there) hideOfflineShellBanner(); else showOfflineShellBanner();
+    });
   }
   byId("retry").addEventListener("click", manualReconnect);
   byId("offline-shell-retry").addEventListener("click", manualReconnect);

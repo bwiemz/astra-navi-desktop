@@ -151,6 +151,8 @@ export function buildStationServiceWorkerScript(): string {
     "    // HARD SECURITY BYPASS: strictly bypass Cache API for any non-GET, cross-origin,",
     "    // credential-bearing (Authorization / X-Session / Cookie), or API/dynamic route.",
     '    if (!req || req.method !== "GET") return;',
+    "    // Asked for with no-store it is to find out whether the PC answers: the store does not.",
+    '    if (req.cache === "no-store") return;',
     "    var url = new URL(req.url);",
     "    if (url.origin !== self.location.origin) return;",
     "    if (hasSensitiveHeader(req.headers)) return;",

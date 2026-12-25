@@ -546,6 +546,13 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
       { method: "GET", url: `${origin}/state`, headers: makeHeaders({}) },
       { method: "GET", url: `${origin}/handoff`, headers: makeHeaders({}) },
       { method: "GET", url: `${origin}/unknown-dynamic-route`, headers: makeHeaders({}) },
+      // How the page finds out whether the PC answers.
+      {
+        method: "GET",
+        url: `${origin}/manifest.webmanifest`,
+        headers: makeHeaders({}),
+        cache: "no-store",
+      },
     ];
     for (const req of bypassedRequests) {
       let responded = false;

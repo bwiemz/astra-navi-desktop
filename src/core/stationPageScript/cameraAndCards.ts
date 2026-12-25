@@ -119,7 +119,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     cardOrder = [];
     atPc = null;
     syncAsks();
-    dropCameraCards();
+    dropCameraCards(again);
   }
 
   function removeCard(id) {
@@ -364,6 +364,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   }
 
   // ----- a photo the PC would like -----
+  var NOT_WANTED = "Your PC no longer waits for this photo.";
   function cameraPurposeLabel(purpose) {
     if (purpose === "document_scan") return "A photo of a document";
     if (purpose === "two_factor_qr") return "A photo of a QR code for signing in";
@@ -390,9 +391,22 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     });
   }
 
-  function dropCameraCards() {
-    Object.keys(cameraCards).forEach(function (id) { clearTimeout(cameraCards[id].wake); });
-    cameraCards = {};
+  // A new stream tells again which photos are wanted. One that is being taken or sent here
+  // stays until the PC has said whether it still waits for it.
+  function dropCameraCards(again) {
+    var held = {};
+    Object.keys(cameraCards).forEach(function (id) {
+      var card = cameraCards[id];
+      if (again && (card.busy || card.done || id === activeCameraCaptureId)) { held[id] = card; return; }
+      clearTimeout(card.wake);
+      if (card.root.parentNode === cameraAsks) cameraAsks.removeChild(card.root);
+    });
+    cameraCards = held;
+    if (Object.keys(held).length > 0) {
+      countCameraCards();
+      loadPendingCameraRequests();
+      return;
+    }
     activeCameraCaptureId = null;
     cameraAsks.textContent = "";
     cameraAsks.hidden = true;
@@ -446,7 +460,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   function resetCameraCardBusy(id, words) {
     var card = cameraCards[id];
     if (!card || card.done) return;
-    if (card.over) { settleCameraCard(id, "Your PC no longer waits for this photo."); return; }
+    if (card.over) { settleCameraCard(id, NOT_WANTED); return; }
     card.busy = false;
     card.take.disabled = false;
     card.decline.disabled = false;
@@ -651,10 +665,14 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
 
   function loadPendingCameraRequests() {
     if (!token || !session) return;
+    var asking = session;
+    var before = Object.keys(cameraCards);
     ask("GET", "/api/camera/pending", null, true)
       .then(function (result) {
-        if (refused(result.status, result.data)) return;
+        if (session !== asking || refused(result.status, result.data)) return;
         if (result.status !== 200 || !Array.isArray(result.data.requests)) return;
+        var open = result.data.requests.map(function (req) { return String((req && req.requestId) || ""); });
+        before.forEach(function (id) { if (open.indexOf(id) === -1) cameraOver(id); });
         result.data.requests.forEach(function (req) { showCameraCard(req); });
       })
       .catch(function () { /* SSE delivers active requests too */ });
@@ -665,7 +683,8 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     activeCameraCaptureId = null;
     var files = cameraFile.files;
     var chosen = files && files[0] ? files[0] : null;
-    if (!id || !cameraCards[id] || !chosen) return;
+    if (!chosen || !session) return;
+    if (!id || !cameraCards[id]) { trouble(NOT_WANTED); return; }
     encodeAndUploadCameraFile(id, chosen);
   });
 
