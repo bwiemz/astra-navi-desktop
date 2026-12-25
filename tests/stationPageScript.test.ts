@@ -3824,6 +3824,43 @@ describe("letting a watch talk to her from the page", () => {
     expect(page.byId("watch-how").hidden).toBe(false);
   });
 
+  it("says that a watch can talk, or can't any more, only for as long as the list agrees", async () => {
+    const { page, stream } = await signedIn();
+    const said = (): string => page.byId("watch-said").textContent ?? "";
+    const may = { id: WATCH.id, name: WATCH.name, since: 1 };
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 200,
+      data: { ok: true, name: "Pixel Watch" },
+    });
+    page.answers["POST /api/watch/talk/end"] = () => ({ status: 200, data: { ok: true } });
+
+    // The answer may come before the list that has the watch on it: a list from before says nothing.
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    await tell(stream, [WATCH, OTHER], []);
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    await tell(stream, [], [may]);
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    // Ended on the PC, or with the PC's app.
+    await tell(stream, [], []);
+    expect(said()).toBe("");
+
+    // The other way round: the list comes first.
+    page.answers["POST /api/watch/talk/allow"] = () => {
+      stream.send({ type: "watch-talk", waiting: [], allowed: [may] });
+      return { status: 200, data: { ok: true, name: "Pixel Watch" } };
+    };
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    page.byId("watch-list").all("btn")[0]?.click();
+    await settle();
+    await tell(stream, [], []);
+    expect(said()).toBe("Pixel Watch can't talk to her any more.");
+    await tell(stream, [], [may]);
+    expect(said()).toBe("");
+  });
+
   it("forgets it all when the question runs out, the stream starts anew, or the session ends", async () => {
     vi.useFakeTimers();
     try {
