@@ -67,9 +67,10 @@ interface SubWorkerCowPanelOps {
 
 const MAX_NAMES_SHOWN = 20;
 
-function listNames(names: readonly string[]): string {
+/** `total` counts what `names` leaves out already. */
+function listNames(names: readonly string[], total = names.length): string {
   const shown = names.slice(0, MAX_NAMES_SHOWN).join(", ");
-  const more = names.length - MAX_NAMES_SHOWN;
+  const more = total - Math.min(names.length, MAX_NAMES_SHOWN);
   return more > 0 ? `${shown} and ${more} more` : shown;
 }
 
@@ -85,6 +86,11 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
   if (wt.running) {
     notes.push("The worker is still running. You can merge its changes once it has finished.");
   }
+  if (wt.workerUnknown) {
+    notes.push(
+      "Astra can't tell whether this worker ended when the app last closed. If it is still at work, a merge misses what it writes later.",
+    );
+  }
   if (wt.problem) notes.push(`This copy can't be read: ${wt.problem}`);
   if (wt.onOwnBranch === false) {
     notes.push(
@@ -98,16 +104,18 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
   }
   if (wt.cutFiles && wt.cutFiles.length > 0) {
     notes.push(
-      `Too long to show in full: ${listNames(wt.cutFiles)}. ${wt.worktreePath ? `Look at them in ${wt.worktreePath}` : "Look at them in the copy"}.`,
+      `Not shown in full: ${listNames(wt.cutFiles)}. ${wt.worktreePath ? `Look at them in ${wt.worktreePath}` : "Look at them in the copy"}.`,
     );
   }
   if (wt.unreadableFiles && wt.unreadableFiles.length > 0) {
     notes.push(
-      `A merge can't carry these files, because they can't be read or are a git repository of their own: ${listNames(wt.unreadableFiles)}`,
+      `A merge can't carry these files, because they can't be read or are a git repository of their own (a submodule's commits must be pushed first): ${listNames(wt.unreadableFiles)}`,
     );
   }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
-    notes.push(`Ignored by git, so never merged: ${listNames(wt.ignoredPaths)}`);
+    notes.push(
+      `Ignored by git, so not merged, and deleted with this copy after a merge: ${listNames(wt.ignoredPaths, wt.ignoredCount)}`,
+    );
   }
   return notes;
 }
@@ -124,6 +132,7 @@ function isolatedMergeLabel(wt: IsolatedWorkerWorktreeView): string {
 function isolatedDiscardQuestion(wt: IsolatedWorkerWorktreeView): string {
   const parts = ["Discard this copy for good?"];
   if (wt.running) parts.push("Its worker is still running and will be stopped.");
+  if (wt.workerUnknown) parts.push("Its worker may still be at work.");
   if (wt.problem) {
     parts.push("It can't be read, so what you would lose is not known.");
   } else if (wt.changedFiles.length > 0) {
@@ -137,7 +146,7 @@ function isolatedDiscardQuestion(wt: IsolatedWorkerWorktreeView): string {
     parts.push(`Commits on "${wt.branch}" that are not shown here go too: ${wt.unshownCommits}.`);
   }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
-    parts.push(`Files git ignores go too: ${listNames(wt.ignoredPaths)}.`);
+    parts.push(`Files git ignores go too: ${listNames(wt.ignoredPaths, wt.ignoredCount)}.`);
   }
   if (wt.onOwnBranch === false && wt.actualBranch) {
     parts.push(`What was committed on "${wt.actualBranch}" stays on that branch.`);
@@ -162,7 +171,7 @@ function renderIsolatedWorktree(
   const meta = el("div", "btn-row");
   meta.append(
     el("span", "badge mono", `Digest: ${wt.diffDigest ? `${wt.diffDigest.slice(0, 16)}…` : "none"}`),
-    el("span", "badge", `Files: ${wt.changedFiles.join(", ") || "none"}`),
+    el("span", "badge", `Files: ${listNames(wt.changedFiles) || "none"}`),
   );
   row.append(meta);
   for (const note of isolatedWorktreeNotes(wt)) row.append(el("div", "muted", note));
