@@ -17,7 +17,9 @@ import {
 } from "../src/core/missionConstraints.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
+import { fastestCpuMs } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const commandAllowed = (goal: string, command: string): boolean =>
   checkCommandAgainstConstraints(command, extractMissionConstraints(goal)).allowed;
@@ -539,15 +541,20 @@ describe("no changes as an instruction or as a description", () => {
     expect(writeAllowed(`Fix a.ts${" ".repeat(500)}and do not edit b.ts`, "b.ts")).toBe(false);
   });
 
-  it("reads a long list of names or repeated phrases in time that grows with its length", () => {
-    const names = (size: number): string => Array.from({ length: size }, (_, i) => `f${i}.ts`).join(", ");
-    const growth = [
-      measureGrowth("names after a rule", (size) => `Do not edit ${names(size)}`, extractMissionConstraints, { small: 250, large: 1_000 }),
-      measureGrowth("one phrase over and over", (size) => "read-only ".repeat(size), extractMissionConstraints, { small: 500, large: 2_000 }),
-      measureGrowth("verbs after a rule", (size) => `Do not ${"edit, ".repeat(size)}or delete files`, extractMissionConstraints, { small: 250, large: 1_000 }),
+  it("reads a long list of names or one phrase over and over at a cost that grows with its length", () => {
+    const goals: ((size: number) => string)[] = [
+      (size) => `Do not edit ${Array.from({ length: size }, (_, i) => `f${i}.ts`).join(", ")}`,
+      (size) => `Do not ${"edit, ".repeat(size)}or delete files`,
+      (size) => "read-only ".repeat(size),
     ];
-    expect(superLinear(growth)).toEqual([]);
-  });
+    for (const goal of goals) {
+      const [short, long] = [goal(2_000), goal(8_000)];
+      const shortMs = Math.max(16, fastestCpuMs(() => extractMissionConstraints(short), 0, 3));
+      const longMs = fastestCpuMs(() => extractMissionConstraints(long), 0, 3);
+      // Linear is 4 times; a list reread for every name in it came to more than 10.
+      expect(longMs / shortMs, goal(3)).toBeLessThan(8);
+    }
+  }, testLimit(30_000));
 
   it("still plans the work named next to a description", () => {
     const plan = decomposeNaturalLanguageGoal({

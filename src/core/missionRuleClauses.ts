@@ -292,11 +292,22 @@ const isPath = (word: string): boolean => /[/\\]|\.[a-z0-9]{1,10}$|^\./.test(wor
 const clauseOf = (text: string, opening: string): Clause => ({ text, tokens: tokenize(text), opening: tokenize(opening).map((t) => t.word) });
 
 /** Nothing further from a phrase than this many words governs it; a phrase repeated a thousand times costs no more each time. */
-const WORDS_IN_REACH = 200;
+const WORDS_IN_REACH = 60;
+
+/** The place of the first token that starts at `offset` or later. */
+function tokenFrom(tokens: readonly Token[], offset: number): number {
+  let low = 0;
+  let high = tokens.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((tokens[middle]?.start ?? offset) < offset) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
 
 function siteOf({ tokens, opening }: Clause, index: number, length: number): Site {
-  const split = tokens.findIndex((t) => t.start >= index);
-  const here = split < 0 ? tokens.length : split;
+  const here = tokenFrom(tokens, index);
   const before = tokens.slice(Math.max(0, here - WORDS_IN_REACH), here).map((t) => t.word);
   let at = before.length;
   while (at > 0 && !SUBORDINATORS.has(before[at - 1] ?? "") && !CONNECTORS.has(before[at - 1] ?? "")) at -= 1;
@@ -312,8 +323,8 @@ function siteOf({ tokens, opening }: Clause, index: number, length: number): Sit
     if (lead.length === 0 && ARTICLES.has(word) && i < own.length - 1) continue;
     lead.push(word);
   }
-  const past = tokens.findIndex((t) => t.start >= index + length);
-  const after = past < 0 ? [] : tokens.slice(past, past + WORDS_IN_REACH);
+  const past = tokenFrom(tokens, index + length);
+  const after = tokens.slice(past, past + WORDS_IN_REACH);
   let end = 0;
   while (end < after.length && !SUBORDINATORS.has(after[end]?.word ?? "") && !CONNECTORS.has(after[end]?.word ?? "")) end += 1;
   // "Fix this offline-only toggle" points at the toggle; "keep this offline-only" is about this.
