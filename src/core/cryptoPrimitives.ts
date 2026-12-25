@@ -1185,7 +1185,7 @@ export const NON_ESSENTIAL_RECOVERABLE_SEALED_FILES: ReadonlySet<string> = new S
   "skill-dgm-archive.enc",
   "durable-execution.enc",
   "durable-htn-missions.enc",
-  "learner-journal.enc",
+  "journal.enc",
   "visual-episodic-thumbs.enc",
   "memory-os.enc",
   "project-knowledge-graph.enc",
