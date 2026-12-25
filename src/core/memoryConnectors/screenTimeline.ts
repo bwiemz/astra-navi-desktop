@@ -11,6 +11,7 @@ import { unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import { renameReplacing, syncFolder, tempPathBeside, writeFlushedFile } from "../durableFile.ts";
 import type { Embedder } from "../embedder.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
@@ -261,7 +262,7 @@ export interface VisualErasureResult {
   readonly receipt: ErasureCascadeReceipt;
 }
 
-const VisualEpisodicPayloadSchema = z.object({
+const VisualEpisodicPayloadSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(120),
   app: z.string().min(1).max(200),
   title: z.string().max(400),
@@ -287,9 +288,9 @@ const VisualEpisodicPayloadSchema = z.object({
     ssns: z.number().int().min(0),
     nerSpans: z.number().int().min(0),
   }),
-});
+}));
 
-const ThumbnailRingEntrySchema = z.object({
+const ThumbnailRingEntrySchema = lazySchema(() => z.object({
   id: z.string().min(1).max(120),
   episodeId: z.string().min(1).max(120),
   appHmac: z.string().min(1).max(160),
@@ -300,16 +301,16 @@ const ThumbnailRingEntrySchema = z.object({
   ivB64: z.string().min(12).max(64),
   tagB64: z.string().min(16).max(64),
   ciphertextB64: z.string().min(4),
-});
+}));
 type ThumbnailRingEntry = z.infer<typeof ThumbnailRingEntrySchema>;
 
-const ThumbnailRingFileSchema = z.object({
+const ThumbnailRingFileSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   compartmentId: z.literal(VISUAL_EPISODIC_COMPARTMENT_ID),
   epoch: z.number().int().min(1),
   saltB64: z.string().min(16).max(128),
   entries: z.array(ThumbnailRingEntrySchema),
-});
+}));
 type ThumbnailRingFile = z.infer<typeof ThumbnailRingFileSchema>;
 
 // ─── Stage 2: `< 2 ms` 64-Bit Perceptual Difference Hash (`dHash`) ───────────

@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, win32 } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
@@ -310,7 +311,7 @@ export function validatePinnedArtifactUrl(
   return validatePinnedHttpsUrl(rawUrl, rules);
 }
 
-const PinnedReleaseUrlSchema = z.string().refine((raw) => {
+const PinnedReleaseUrlSchema = lazySchema(() => z.string().refine((raw) => {
   const trimmed = raw.trim();
   if (!trimmed || hasControlChars(trimmed) || trimmed.includes("\\") || /%2e/i.test(trimmed)) {
     return false;
@@ -332,17 +333,17 @@ const PinnedReleaseUrlSchema = z.string().refine((raw) => {
   } catch {
     return false;
   }
-}, "releaseUrl must be a pinned official HTTPS GitHub release URL");
+}, "releaseUrl must be a pinned official HTTPS GitHub release URL"));
 
-export const CompanionCapabilitySpecSchema = z.object({
+export const CompanionCapabilitySpecSchema = lazySchema(() => z.object({
   name: z.string().regex(SAFE_ID_RE),
   minProtocolVersion: z.number().int().min(1),
   essential: z.boolean().optional(),
-});
+}));
 
 export type CompanionCapabilitySpec = z.infer<typeof CompanionCapabilitySpecSchema>;
 
-export const SignedRuntimeArtifactSchema = z.object({
+export const SignedRuntimeArtifactSchema = lazySchema(() => z.object({
   kind: z.enum(["app", "wasmtime", "llama-server", "companion"]),
   id: z.string().regex(SAFE_ID_RE),
   version: z.string().min(1).max(64),
@@ -393,11 +394,11 @@ export const SignedRuntimeArtifactSchema = z.object({
     .transform((v) => v.toLowerCase())
     .optional(),
   gpuBackend: z.enum(["cuda", "vulkan", "metal", "rocm", "cpu"]).optional(),
-});
+}));
 
 export type SignedRuntimeArtifact = z.infer<typeof SignedRuntimeArtifactSchema>;
 
-export const UnsignedSignedRuntimeManifestSchema = z.object({
+export const UnsignedSignedRuntimeManifestSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(SIGNED_RUNTIME_MANIFEST_SCHEMA_VERSION),
   sequenceNumber: z.number().int().min(1),
   issuedAt: z.string().min(1).max(64),
@@ -416,35 +417,35 @@ export const UnsignedSignedRuntimeManifestSchema = z.object({
   companionCapabilities: z.array(CompanionCapabilitySpecSchema).optional(),
   keyId: z.string().regex(SAFE_ID_RE).optional(),
   artifacts: z.array(SignedRuntimeArtifactSchema).min(1),
-});
+}));
 
 export type UnsignedSignedRuntimeManifest = z.infer<typeof UnsignedSignedRuntimeManifestSchema>;
 
-export const UnsignedManifestTimestampAttestationSchema = z.object({
+export const UnsignedManifestTimestampAttestationSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   manifestSha256: z.string().regex(SHA256_HEX_RE, "manifestSha256 must be 64 hex chars"),
   sequenceNumber: z.number().int().min(1),
   issuedAt: z.string().min(1).max(64),
   expiresAt: z.string().min(1).max(64),
   keyId: z.string().regex(SAFE_ID_RE).optional(),
-});
+}));
 
 export type UnsignedManifestTimestampAttestation = z.infer<
   typeof UnsignedManifestTimestampAttestationSchema
 >;
 
 export const ManifestTimestampAttestationSchema =
-  UnsignedManifestTimestampAttestationSchema.extend({
+  lazySchema(() => UnsignedManifestTimestampAttestationSchema.extend({
     signature: z.string().min(1).max(512),
-  });
+  }));
 
 export type ManifestTimestampAttestation = z.infer<typeof ManifestTimestampAttestationSchema>;
 
-export const SignedRuntimeManifestSchema = UnsignedSignedRuntimeManifestSchema.extend({
+export const SignedRuntimeManifestSchema = lazySchema(() => UnsignedSignedRuntimeManifestSchema.extend({
   signature: z.string().min(1).max(512),
   /** Optional online timestamp attestation (TUF two-key split; outside root signature payload). */
   timestampAttestation: ManifestTimestampAttestationSchema.optional(),
-});
+}));
 
 export type SignedRuntimeManifest = z.infer<typeof SignedRuntimeManifestSchema>;
 

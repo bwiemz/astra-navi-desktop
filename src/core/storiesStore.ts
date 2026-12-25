@@ -12,6 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { detectMemoryPoisoning, type ProvenanceClass } from "./memory.ts";
@@ -148,7 +149,7 @@ export interface StoriesStoreOptions {
   now?: () => Date;
 }
 
-const ItemSchema = z
+const ItemSchema = lazySchema(() => z
   .object({
     code: z.string().optional(),
     file: z.string().optional(),
@@ -156,13 +157,13 @@ const ItemSchema = z
     column: z.number().int().nonnegative().optional(),
     text: z.string(),
   })
-  .strict();
+  .strict());
 
-const StepSchema = z
+const StepSchema = lazySchema(() => z
   .object({ at: z.string(), outcome: z.enum(["failed", "passed"]), branch: z.string() })
-  .strict();
+  .strict());
 
-const EvidenceSchema = z
+const EvidenceSchema = lazySchema(() => z
   .object({
     project: z.string(),
     target: z.string(),
@@ -170,18 +171,18 @@ const EvidenceSchema = z
     run: z.string(),
     passedAt: z.string(),
   })
-  .strict();
+  .strict());
 
-const MatchSchema = z
+const MatchSchema = lazySchema(() => z
   .object({ root: z.string().min(1), target: z.string().min(1), signatures: z.array(z.string()) })
-  .strict();
+  .strict());
 
-const CallbackSchema = z.object({ at: z.string(), watchId: z.string(), run: z.string() }).strict();
+const CallbackSchema = lazySchema(() => z.object({ at: z.string(), watchId: z.string(), run: z.string() }).strict());
 
-const isoTime = z.string().refine((value) => Number.isFinite(Date.parse(value)));
+const isoTime = lazySchema(() => z.string().refine((value) => Number.isFinite(Date.parse(value))));
 
 /** G46 (3): fixed literals. Any other value is a record that is carried raw, never promoted. */
-const ProvenanceSchema = z
+const ProvenanceSchema = lazySchema(() => z
   .object({
     goal: z.enum([AGENT_INFERRED, OWNER_DIRECT]),
     fix: z.literal(OWNER_DIRECT).optional(),
@@ -191,9 +192,9 @@ const ProvenanceSchema = z
     ownerApprovedAt: isoTime,
     ownerCorrectedAt: isoTime.optional(),
   })
-  .strict();
+  .strict());
 
-const RecordSchema = z
+const RecordSchema = lazySchema(() => z
   .object({
     id: z.string().regex(ID_RE),
     savedAt: isoTime,
@@ -219,7 +220,7 @@ const RecordSchema = z
     if ((record.fix !== null) !== (record.provenance.fix !== undefined)) {
       ctx.addIssue({ code: "custom", message: "fix and provenance.fix disagree" });
     }
-  });
+  }));
 
 /** A record as kept: parsed, or the exact JSON value that would not parse (D-7). */
 type Entry = { kind: "story"; record: StoryRecord } | { kind: "raw"; id: string; raw: unknown };

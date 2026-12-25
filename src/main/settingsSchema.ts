@@ -5,6 +5,7 @@ import { LANGUAGE_CODES } from "../core/languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
 import { APPEARANCES, TEXT_SIZES } from "../shared/appearance.ts";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 
 /**
@@ -14,12 +15,12 @@ import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
  */
 
 /** A name and password for the station, as the settings page sends them. What they may be is checked by the account itself. */
-export const StationAccountSchema = z.object({
+export const StationAccountSchema = lazySchema(() => z.object({
   username: z.string().max(64),
   password: z.string().max(200),
-});
+}));
 
-const ConnectorSinglePatchSchema = z
+const ConnectorSinglePatchSchema = lazySchema(() => z
   .strictObject({
     enabled: z.boolean().optional(),
     scopeConfirmed: z.boolean().optional(),
@@ -33,9 +34,9 @@ const ConnectorSinglePatchSchema = z
         message: "Explicit scopeConfirmed: true is required before enabling a connector.",
       });
     }
-  });
+  }));
 
-const FilesConnectorPatchSchema = z
+const FilesConnectorPatchSchema = lazySchema(() => z
   .strictObject({
     enabled: z.boolean().optional(),
     scopeConfirmed: z.boolean().optional(),
@@ -50,24 +51,24 @@ const FilesConnectorPatchSchema = z
         message: "Explicit scopeConfirmed: true is required before enabling a connector.",
       });
     }
-  });
+  }));
 
-export const EnableConnectorIpcSchema = z.strictObject({
+export const EnableConnectorIpcSchema = lazySchema(() => z.strictObject({
   kind: z.string().min(1).max(40),
   scopePromptConfirmed: z.literal(true),
   sources: z.array(z.string().max(500)).max(64).optional(),
   approvedRoots: z.array(z.string().max(500)).max(16).optional(),
-});
+}));
 
-export const MigrationIpcSchema = z.strictObject({
+export const MigrationIpcSchema = lazySchema(() => z.strictObject({
   from: z.enum(["openclaw", "hermes"]),
   sourceDir: z.string().max(500).optional(),
   applySoul: z.boolean().optional(),
   applyMemories: z.boolean().optional(),
   applyMcpServers: z.boolean().optional(),
-});
+}));
 
-export const SettingsPatchSchema = z
+export const SettingsPatchSchema = lazySchema(() => z
   .object({
     // "auto", a built-in tier, a rolling catalog preset, or a model file of the user's own.
     brain: z
@@ -457,11 +458,11 @@ export const SettingsPatchSchema = z
       }),
   })
   .partial()
-  .strict();
+  .strict());
 
-export const ListenerTargetSchema = z.enum(["localApi", "mcpServer", "a2a", "wyoming"]);
+export const ListenerTargetSchema = lazySchema(() => z.enum(["localApi", "mcpServer", "a2a", "wyoming"]));
 
-export const ProfileBackupPassphraseSchema = z
+export const ProfileBackupPassphraseSchema = lazySchema(() => z
   .object({
     passphrase: z
       .string()
@@ -472,9 +473,9 @@ export const ProfileBackupPassphraseSchema = z
         "Profile backup passphrase cannot be empty or whitespace-only.",
       ),
   })
-  .strict();
+  .strict());
 
-export const RecoverEncryptionSchema = z
+export const RecoverEncryptionSchema = lazySchema(() => z
   .object({
     recoveryKey: z.string().max(256).optional(),
     recoveryPassphrase: z.string().max(512).optional(),
@@ -487,21 +488,21 @@ export const RecoverEncryptionSchema = z
       (typeof value.recoveryKey === "string" && value.recoveryKey.trim().length > 0) ||
       (typeof value.recoveryPassphrase === "string" && value.recoveryPassphrase.trim().length > 0),
     "Provide a recovery key or recovery passphrase.",
-  );
+  ));
 
-export const AcknowledgeRecoveryKeySchema = z
+export const AcknowledgeRecoveryKeySchema = lazySchema(() => z
   .object({
     recoveryKey: z.string().min(1).max(256),
   })
-  .strict();
+  .strict());
 
-export const QuarantineLockedDataSchema = z
+export const QuarantineLockedDataSchema = lazySchema(() => z
   .object({
     confirmText: z.string().max(32),
   })
-  .strict();
+  .strict());
 
-export const RecoveryPassphraseSchema = z
+export const RecoveryPassphraseSchema = lazySchema(() => z
   .object({
     passphrase: z
       .string()
@@ -512,42 +513,42 @@ export const RecoveryPassphraseSchema = z
         "Recovery passphrase cannot be empty or whitespace-only.",
       ),
   })
-  .strict();
+  .strict());
 
-export const SyncPairJoinStartSchema = z
+export const SyncPairJoinStartSchema = lazySchema(() => z
   .object({
     endpoint: z.string().trim().min(1).max(240),
     code: z.string().trim().min(1).max(40),
     label: z.string().trim().max(80).optional(),
   })
-  .strict();
+  .strict());
 
-export const SyncPairJoinConfirmSchema = z
+export const SyncPairJoinConfirmSchema = lazySchema(() => z
   .object({
     ticket: z.string().trim().min(1).max(128),
   })
-  .strict();
+  .strict());
 
-export const SyncPairJoinCancelSchema = z
+export const SyncPairJoinCancelSchema = lazySchema(() => z
   .object({
     ticket: z.string().trim().max(128).optional(),
   })
-  .strict();
+  .strict());
 
-export const SyncPairIncomingConfirmSchema = z
+export const SyncPairIncomingConfirmSchema = lazySchema(() => z
   .object({
     nodeId: z.string().trim().min(1).max(80),
   })
-  .strict();
+  .strict());
 
-export const SyncPairIncomingRejectSchema = z
+export const SyncPairIncomingRejectSchema = lazySchema(() => z
   .object({
     nodeId: z.string().trim().max(80).optional(),
   })
-  .strict();
+  .strict());
 
-export const SyncUnpairPeerSchema = z
+export const SyncUnpairPeerSchema = lazySchema(() => z
   .object({
     peerId: z.string().trim().min(1).max(80),
   })
-  .strict();
+  .strict());

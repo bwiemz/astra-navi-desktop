@@ -83,6 +83,11 @@ describe("her own command-line program, run by her", { timeout: testLimit(MANY_V
       // The entry file relative to another folder, or a copy of it elsewhere.
       `cd '${OWN_ROOT}' && node src/cli/index.ts skills own ./my-skill --yes`,
       "node /tmp/copy-of-her/src/cli/index.ts skills own ./my-skill --yes",
+      // The files a build and her background service start (`src/entry/cli`).
+      `node '${join(OWN_ROOT, "src", "entry", "cli", "index.ts")}' skills own ./my-skill --yes`,
+      `node '${join(OWN_ROOT, "out", "cli", "index.js")}' skills own ./my-skill --yes`,
+      "node /tmp/copy-of-her/out/cli/index.js skills own ./my-skill --yes",
+      `node -e "import('${join(OWN_ROOT, "out", "cli", "program.js")}').then((m) => m.runAsProgram())"`,
       // Her own code, run by a JavaScript runner without the CLI.
       `node -e "import('${join(OWN_ROOT, "src", "core", "importedSkillRecord.ts")}')"`,
       `node ./her-entry.ts skills own ./my-skill --yes`,

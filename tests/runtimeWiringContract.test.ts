@@ -1246,6 +1246,8 @@ const PRODUCTION_ENTRYPOINTS = [
   "src/renderer/src/settings.ts",
   "src/renderer/src/workbench/main.ts",
   "src/cli/index.ts",
+  "src/entry/main/index.ts",
+  "src/entry/cli/index.ts",
 ] as const;
 
 function normRel(absPath: string): string {

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import {
   MAX_HYBRID_RECOVERY_ATTEMPTS,
   type HybridRecoveryProposal,
@@ -137,7 +138,7 @@ export function toHybridRecoverySummary(proposal: HybridRecoveryProposal): Hybri
   };
 }
 
-const StatusSchema = z.enum([
+const StatusSchema = lazySchema(() => z.enum([
   "running",
   "waiting_decision",
   "paused",
@@ -145,28 +146,28 @@ const StatusSchema = z.enum([
   "stopped",
   "undone",
   "failed",
-]);
+]));
 
-const SourceSchema = z.enum(["desktop", "phone", "voice", "cli", "mission"]);
+const SourceSchema = lazySchema(() => z.enum(["desktop", "phone", "voice", "cli", "mission"]));
 
-const VerifiedOutcomeSchema = z.object({
+const VerifiedOutcomeSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(80),
   taskId: z.string().min(1).max(120),
   label: z.string().min(1).max(MAX_TITLE_CHARS),
   detail: z.string().max(MAX_TEXT_CHARS),
   verifiedAt: z.string(),
   artifactPath: z.string().max(400).optional(),
-});
+}));
 
-const DraftOutcomeSchema = z.object({
+const DraftOutcomeSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(80),
   taskId: z.string().min(1).max(120),
   label: z.string().min(1).max(MAX_TITLE_CHARS),
   detail: z.string().max(MAX_TEXT_CHARS),
   createdAt: z.string(),
-});
+}));
 
-const DecisionSchema = z.object({
+const DecisionSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(120),
   taskId: z.string().min(1).max(120),
   kind: z.enum(["approval", "clarification", "review"]),
@@ -179,9 +180,9 @@ const DecisionSchema = z.object({
   createdAt: z.string(),
   resolvedAt: z.string().optional(),
   resolution: z.string().max(200).optional(),
-});
+}));
 
-const HybridRecoveryProposalSchema = z.object({
+const HybridRecoveryProposalSchema = lazySchema(() => z.object({
   proposalId: z.string().min(1).max(120),
   missionId: z.string().min(1).max(120),
   taskId: z.string().min(1).max(120),
@@ -201,9 +202,9 @@ const HybridRecoveryProposalSchema = z.object({
   createdAt: z.string(),
   resolvedAt: z.string().optional(),
   resolvedVia: z.string().max(120).optional(),
-});
+}));
 
-const ItemSchema = z.object({
+const ItemSchema = lazySchema(() => z.object({
   taskId: z.string().min(1).max(120),
   missionId: z.string().max(120).optional(),
   title: z.string().min(1).max(MAX_TITLE_CHARS),
@@ -220,15 +221,15 @@ const ItemSchema = z.object({
   stoppedAt: z.string().optional(),
   undoneAt: z.string().optional(),
   lastUndoSummary: z.string().max(MAX_TEXT_CHARS).optional(),
-});
+}));
 
-const PersistedSchema = z.object({
+const PersistedSchema = lazySchema(() => z.object({
   version: z.literal(1),
   lastActionableTaskId: z.string().nullable(),
   updatedAt: z.string(),
   items: z.array(ItemSchema),
   recoveryProposals: z.array(HybridRecoveryProposalSchema).default([]),
-});
+}));
 
 function cleanText(raw: string, max = MAX_TEXT_CHARS): string {
   return raw.replace(/\s+/g, " ").trim().slice(0, max);

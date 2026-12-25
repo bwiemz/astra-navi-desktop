@@ -44,6 +44,7 @@ let prevDataDir: string | undefined;
 let prevLegacyDataDir: string | undefined;
 let prevXdgRuntimeDir: string | undefined;
 let prevDaemonSocket: string | undefined;
+let prevXdgDataHome: string | undefined;
 
 async function makeTempDir(prefix = "astra-daemon-iso-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -56,6 +57,7 @@ beforeEach(() => {
   prevLegacyDataDir = process.env["AI_CHAN_DATA_DIR"];
   prevXdgRuntimeDir = process.env["XDG_RUNTIME_DIR"];
   prevDaemonSocket = process.env["ASTRA_NAVI_DAEMON_SOCKET"];
+  prevXdgDataHome = process.env["XDG_DATA_HOME"];
 });
 
 afterEach(async () => {
@@ -70,6 +72,9 @@ afterEach(async () => {
 
   if (prevDaemonSocket === undefined) delete process.env["ASTRA_NAVI_DAEMON_SOCKET"];
   else process.env["ASTRA_NAVI_DAEMON_SOCKET"] = prevDaemonSocket;
+
+  if (prevXdgDataHome === undefined) delete process.env["XDG_DATA_HOME"];
+  else process.env["XDG_DATA_HOME"] = prevXdgDataHome;
 
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -105,6 +110,24 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
 
     process.env["ASTRA_NAVI_DATA_DIR"] = shortCustom;
     expect(resolveDaemonSocketPath()).toBe(join(shortCustom, "daemon.sock"));
+  });
+
+  // Her daemon names its folder even when that is the usual one. A client that was given none (every
+  // astra command) looked in XDG_RUNTIME_DIR instead, and found her daemon "not running".
+  it("lets a client given no folder look where the daemon on the usual folder listens", async () => {
+    const root = await makeTempDir("an-usual-");
+    delete process.env["ASTRA_NAVI_DAEMON_SOCKET"];
+    delete process.env["ASTRA_NAVI_DATA_DIR"];
+    delete process.env["AI_CHAN_DATA_DIR"];
+    process.env["XDG_DATA_HOME"] = join(root, "data");
+    process.env["XDG_RUNTIME_DIR"] = join(root, "runtime");
+    const listensAt = resolveDaemonSocketPath(dataDir());
+    expect(new DaemonIpcClient().getSocketPath()).toBe(listensAt);
+    expect(new DaemonIpcServer({ handlers: {} }).socketPath).toBe(listensAt);
+    const other = join(root, "other");
+    expect(new DaemonIpcClient({ dataDir: other }).getSocketPath()).toBe(
+      resolveDaemonSocketPath(other),
+    );
   });
 
   it("isolates ALL AstraDaemon stores, subsystems, and IPC files inside dataDirOverride without touching sentinel ASTRA_NAVI_DATA_DIR", async () => {

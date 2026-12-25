@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import type { Dreaming3ErrorCode } from "./types.ts";
 
 export const DREAMING3_ALLOWED_DOMAINS = ["skill", "style"] as const;
@@ -60,7 +61,7 @@ export const FORBIDDEN_PERSONAL_TAGS: ReadonlySet<string> = new Set([
   "memory_fact",
 ]);
 
-export const Dreaming3SourceRecordSchema = z.object({
+export const Dreaming3SourceRecordSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(128),
   compartmentId: z.string().regex(SAFE_COMPARTMENT_ID_RE),
   domain: z.enum(DREAMING3_ALLOWED_DOMAINS),
@@ -70,9 +71,9 @@ export const Dreaming3SourceRecordSchema = z.object({
   tags: z.array(z.string().max(64)).max(32),
   admittedAt: z.string().min(1).max(64),
   recordSha256: z.string().regex(SHA256_HEX_RE),
-});
+}));
 
-export const Dreaming3AdapterManifestSchema = z.object({
+export const Dreaming3AdapterManifestSchema = lazySchema(() => z.object({
   compartmentId: z.string().regex(SAFE_COMPARTMENT_ID_RE),
   domain: z.enum(DREAMING3_ALLOWED_DOMAINS),
   adapterKind: z.enum(DREAMING3_ADAPTER_KINDS),
@@ -87,9 +88,9 @@ export const Dreaming3AdapterManifestSchema = z.object({
   slotCount: z.number().int().min(16).max(65536),
   peakVramGb: z.number().finite().min(0).optional(),
   trainedAt: z.string().min(1).max(64),
-});
+}));
 
-export const Dreaming3DurableUnAuditReceiptSchema = z.object({
+export const Dreaming3DurableUnAuditReceiptSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   auditedAt: z.string().min(1).max(64),
   gpuName: z.string().min(1).max(200),
@@ -104,9 +105,9 @@ export const Dreaming3DurableUnAuditReceiptSchema = z.object({
   compBStyleRetained: z.boolean(),
   killCriterionPassed: z.boolean(),
   artifactSha256: z.string().regex(SHA256_HEX_RE),
-});
+}));
 
-export const Dreaming3CompartmentRecordSchema = z.object({
+export const Dreaming3CompartmentRecordSchema = lazySchema(() => z.object({
   compartmentId: z.string().regex(SAFE_COMPARTMENT_ID_RE),
   domain: z.enum(DREAMING3_ALLOWED_DOMAINS),
   adapterKind: z.enum(DREAMING3_ADAPTER_KINDS),
@@ -115,9 +116,9 @@ export const Dreaming3CompartmentRecordSchema = z.object({
   activeAdapter: Dreaming3AdapterManifestSchema.nullable(),
   stagingManifestIds: z.array(z.string().max(128)).max(256),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
-export const Dreaming3PersistedStateSchema = z.object({
+export const Dreaming3PersistedStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   enabled: z.boolean(),
   dreaming3Disabled: z.boolean(),
@@ -125,7 +126,7 @@ export const Dreaming3PersistedStateSchema = z.object({
   compartments: z.record(z.string(), Dreaming3CompartmentRecordSchema),
   latestDurableUnAudit: Dreaming3DurableUnAuditReceiptSchema.nullable().optional(),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
 export type Dreaming3CompartmentRecord = z.infer<typeof Dreaming3CompartmentRecordSchema>;
 export type Dreaming3PersistedState = z.infer<typeof Dreaming3PersistedStateSchema>;

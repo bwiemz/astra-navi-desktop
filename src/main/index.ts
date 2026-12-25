@@ -154,6 +154,7 @@ import {
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
+  keepCompiledPages,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
@@ -1439,6 +1440,7 @@ async function main(): Promise<void> {
   });
 
   await app.whenReady();
+  keepCompiledPages();
 
   const unifiedKeyring = initDesktopKeyringAndBrowserDeck({
     aux,

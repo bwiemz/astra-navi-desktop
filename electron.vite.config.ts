@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { defineConfig } from "electron-vite";
+import { asciiBundle } from "./scripts/ascii-bundle.ts";
 
 /**
  * PostCSS settings given here, so that Vite looks for no PostCSS config file. The project has
@@ -14,6 +15,7 @@ const css = { postcss: {} };
 export default defineConfig({
   main: {
     css,
+    plugins: [asciiBundle()],
     build: {
       outDir: "out",
       emptyOutDir: false,
@@ -21,12 +23,16 @@ export default defineConfig({
       sourcemap: "hidden",
       rollupOptions: {
         input: {
-          "main/index": resolve(import.meta.dirname, "src/main/index.ts"),
-          "cli/index": resolve(import.meta.dirname, "src/cli/index.ts"),
+          // What is started is a few lines that set V8 up and then import the program.
+          "main/index": resolve(import.meta.dirname, "src/entry/main/index.ts"),
+          "main/program": resolve(import.meta.dirname, "src/main/index.ts"),
+          "cli/index": resolve(import.meta.dirname, "src/entry/cli/index.ts"),
+          "cli/program": resolve(import.meta.dirname, "src/cli/index.ts"),
           // The process that makes her voice, started by src/core/voice/kokoroProcess.ts.
           "voice/kokoroHost": resolve(import.meta.dirname, "src/core/voice/kokoroHost.ts"),
         },
         external: ["sharp", "onnxruntime-node", "typescript"],
+        output: { charset: "ascii" },
       },
     },
   },
