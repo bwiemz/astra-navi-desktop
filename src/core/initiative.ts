@@ -22,6 +22,7 @@ import {
 import { playTime } from "./gameWatch.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
+import { toldInWords, type ToldInWords } from "./toldInWords.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 
 export interface ProactiveDeliveryRecord {
@@ -120,6 +121,11 @@ export interface ShipEvent {
    * directly and not retold by her. Left out, `text` is shown.
    */
   plain?: string;
+  /**
+   * With `outsideText`: `plain` without what came from outside. When `plain` is told while her
+   * model sleeps, she learns only this of it, and nothing outside enters her conversation.
+   */
+  known?: string;
   /** Optional normalized confidence [0..1] for adaptive threshold gating. */
   confidence?: number;
   /** Optional context bucket key paired with `calibratedThresholds`. */
@@ -179,8 +185,13 @@ export interface InitiativeDeps {
   /**
    * Asked before something nobody waits for is told: tells it in its plain words when that would
    * be all she wakes her model for. False: it is told through `deliver`. `targets` as there.
+   * `told` is what she is to know of it once she wakes: he may answer it, or ask about it.
    */
-  tellAsleep?(plain: string, targets: readonly string[]): boolean;
+  tellAsleep?(
+    plain: string,
+    targets: readonly string[],
+    told: readonly ToldInWords[],
+  ): boolean;
   /** When each kind of problem was last raised, from an earlier run, so a restart does not repeat it. */
   raisedBefore?: Readonly<Record<string, number>>;
   /** Optional custom user form of address so internal event wording avoids "Captain" when customized. */
@@ -1919,7 +1930,8 @@ export class Initiative {
         const unasked = batch.every(
           (event) => (!event.requested || event.plainWhileAsleep) && event.plain !== undefined,
         );
-        if (unasked && this.deps.tellAsleep?.(plain, targets)) {
+        const told = batch.map((event) => toldInWords(event, this.deps.userAddress?.()));
+        if (unasked && this.deps.tellAsleep?.(plain, targets, told)) {
           this.lastDeliveredAt = performance.now();
           this.told(batch);
           this.logProactiveDeliveries(batch, "plain");

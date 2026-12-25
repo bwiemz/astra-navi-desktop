@@ -379,6 +379,7 @@ export async function clearBrainContextTaintWithExcision(
   brain.deps.engine.setHistory([...leading, ...keptItems]);
   brain.deps.engine.refresh?.();
   brain.exchangeTaints = keptTaints;
+  brain.toldAsleep = [];
   brain.turnsBegun += 1;
   brain.notesGiven.clear();
   brain.allowedForChat.clear();
@@ -440,6 +441,7 @@ export async function resetBrainNewConversation(
   brain.usedMcpOfLate.length = 0;
   brain.pickedMcpLastTurn = [];
   brain.exchangeTaints = [];
+  brain.toldAsleep = [];
   brain.saidBefore = undefined;
   brain.ownerWordsThisConversation = [];
   brain.lastTurnOwnWords = null;
@@ -636,7 +638,8 @@ function parseDiskHistoryText(text: string, historyDoc: SealedDocument): ParsedH
   return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
 }
 
-function alignTaintsForSave(
+/** Where each exchange of `history` came from; one with no record of its own has the session's marks. */
+export function exchangeTaintsOf(
   brain: BrainTurnRuntime,
   history: readonly ChatHistoryItem[],
 ): TurnTaintProvenance[] {
@@ -719,7 +722,7 @@ function applyRecoveredDiskHistory(
   if (mergeWithLive) {
     const liveItems = brain.deps.engine.getHistory();
     if (liveItems.length > 0) {
-      const liveTaints = alignTaintsForSave(brain, liveItems);
+      const liveTaints = exchangeTaintsOf(brain, liveItems);
       // Keep recovered disk history strictly local when an isolated off-machine (cloud or
       // Home Cluster) session is active so unconsented earlier turns are never sent off-PC.
       const handledLocalPrepend =
@@ -836,7 +839,7 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
 
 function buildConversationEnvelopePayload(brain: BrainTurnRuntime): string {
   const fullHistory = brain.deps.engine.getHistory();
-  const alignedTaints = alignTaintsForSave(brain, fullHistory);
+  const alignedTaints = exchangeTaintsOf(brain, fullHistory);
   const items = withoutUnsavedResults(
     historyWithMarksStubbed(fullHistory.slice(-SAVED_HISTORY_ITEMS)),
     brain.deps.config.value.character.userAddress,
@@ -869,7 +872,8 @@ export function previewBrainConversationErasure(
   if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
   const { exchanges } = splitHistoryExchanges(brain.deps.engine.getHistory());
   const excerpts: LiveSurfaceExcerpt[] = [];
-  let count = 0;
+  // Told while her model slept, and still to be read before it may enter the conversation.
+  let count = brain.toldAsleep.filter((one) => matcher.matches(one.text)).length;
   for (let i = 0; i < exchanges.length; i += 1) {
     const exchange = exchanges[i] ?? [];
     const hay = extractErasureSearchTextFromExchange(exchange);
@@ -946,7 +950,9 @@ export async function purgeBrainConversationForErasure(
   try {
     await brain.loadSavedConversationOnce();
     const historyDoc = brain.getHistoryDocument();
-    let totalPurged = 0;
+    const toldKept = brain.toldAsleep.filter((one) => !matcher.matches(one.text));
+    let totalPurged = brain.toldAsleep.length - toldKept.length;
+    brain.toldAsleep = toldKept;
     let diskResidual = 0;
 
     for (let pass = 0; pass < 2; pass += 1) {

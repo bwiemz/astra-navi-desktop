@@ -62,6 +62,7 @@ import type { SkillMdLoader } from "../skillMdLoader.ts";
 import type { SnapshotUndoManager } from "../snapshotUndo.ts";
 import type { HoldTimers } from "../talkOverHold.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 import type { TracedCall, TurnTrace } from "../trace.ts";
 import type { CarryOnQueue, TurnBudgetLimits } from "../turnBudget.ts";
 import type { UserVocalTone } from "../voice/expressiveAudio.ts";
@@ -429,6 +430,8 @@ export interface QueuedMessage {
    * items a segment of the same message noted, carried to this follow-up told after it.
    */
   detail?: readonly DetailItem[];
+  /** `text` is told as it is written, with no model asked (`tellWrittenWords`): what it tells. */
+  told?: readonly ToldInWords[];
   /**
    * His words that a background job "carry on" started is finishing. Set only by the brain,
    * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.

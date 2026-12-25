@@ -127,6 +127,7 @@ import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJ
 import { SealedDocument } from "./sealedFile.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { StillThinking } from "./stillThinking.ts";
+import type { ToldInWords } from "./toldInWords.ts";
 import type { ToolRouter } from "./toolRouter.ts";
 import { DeferredToolCatalog } from "./deferredToolCatalog.ts";
 import { isOfferableWorkflow, isSavedTask } from "./savedTasks.ts";
@@ -279,6 +280,7 @@ import {
   readStrictVerifiedConfigHelper,
   runAsyncAcseVerificationHelper,
 } from "./brain/brainVerificationHelpers.ts";
+import { tellWrittenWords } from "./brain/plainTelling.ts";
 
 export {
   ACTION_TOOLS,
@@ -354,6 +356,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly usedMcpOfLate: string[][] = [];
   /** @internal */ pickedMcpLastTurn: string[] = [];
   /** @internal */ exchangeTaints: TurnTaintProvenance[] = [];
+  /** Told while her brain slept, and not in her conversation yet. @internal */
+  toldAsleep: ToldInWords[] = [];
   /** @internal */ saidBefore: string | undefined;
   /** @internal */ offeredFewer = false;
   /** @internal */ pickedOut: string[] = [];
@@ -985,13 +989,7 @@ export class Brain implements BrainTurnRuntime {
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
-    if (options.outsideText) {
-      this.readOutsideText = true;
-      this.externalOutsideText = true;
-      this.nonPulseOutsideText = true;
-      this.nonPulseLanHandoffBlocked = true;
-    }
-    if (options.seenOnScreen) this.latchScreenSeen(options.seenOnScreen);
+    this.latchComingIn(options);
     this.enqueue({
       text: trimmed,
       spoken: false,
@@ -1000,6 +998,26 @@ export class Brain implements BrainTurnRuntime {
       ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
       ...(options.detail && options.detail.length > 0 ? { detail: options.detail } : {}),
     });
+  }
+
+  /**
+   * Tells him `words` as they are, without waking her model. `told` is what she is to know of it:
+   * it takes its place in her conversation.
+   */
+  tellInWords(words: string, told: readonly ToldInWords[]): void {
+    if (this.disposed) return;
+    for (const one of told) this.latchComingIn(one);
+    this.enqueue({ text: words, spoken: false, event: true, told });
+  }
+
+  private latchComingIn(from: Pick<ToldInWords, "outsideText" | "seenOnScreen">): void {
+    if (from.outsideText) {
+      this.readOutsideText = true;
+      this.externalOutsideText = true;
+      this.nonPulseOutsideText = true;
+      this.nonPulseLanHandoffBlocked = true;
+    }
+    if (from.seenOnScreen) this.latchScreenSeen(from.seenOnScreen);
   }
 
   /** @internal */
@@ -1613,6 +1631,7 @@ export class Brain implements BrainTurnRuntime {
    * -> follow-through/recoveries -> telemetry/carry-on -> error/cleanup.
    */
   private async runTurn(message: QueuedMessage): Promise<void> {
+    if (message.told) return tellWrittenWords(this, message);
     const ctx = beginTurnPhase(this, message);
     try {
       if ((await prepareTurnIngressPhase(this, ctx)).earlyReturn) return;
@@ -1717,6 +1736,8 @@ export class Brain implements BrainTurnRuntime {
       this.deps.emit({ type: "reply-end" });
     }
     this.turnActive = false;
+    const askedModel = this.currentMessage?.told === undefined;
+    this.currentMessage = null;
     const ticket = this.currentTicket;
     this.currentTicket = null;
     if (ticket && !this.backlog.some((message) => message.ticket === ticket)) {
@@ -1729,7 +1750,8 @@ export class Brain implements BrainTurnRuntime {
       void this.runTurn(next);
     } else {
       this.deps.engine.restingNow();
-      this.deps.learner?.rest();
+      // Writing up what was learned takes her model: nothing told without it may bring that on.
+      if (askedModel) this.deps.learner?.rest();
       this.deps.emit({ type: "status", state: "idle" });
       if (!skipPersist) void this.makeRoom();
     }

@@ -469,6 +469,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
         },
         config: { value: { character: { userAddress: "" } } },
       },
+      toldAsleep: [],
       exchangeTaints: [
         { outsideText: false, visualTaint: false },
         { outsideText: false, visualTaint: false },
