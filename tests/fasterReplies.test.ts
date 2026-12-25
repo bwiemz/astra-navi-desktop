@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +97,7 @@ describe("what Settings says about it", () => {
       [{ server: "stand-in" }, /stands in/],
       [{ draft: null }, /no helper model for this brain/],
       [{ serverKnowsDraft: false }, /too old/],
+      [{ serverKnowsDraft: null }, /did not answer when it was asked.*Look here again in a minute/],
       [{ choice: "off" }, /settings file/],
       [{ folderAllowed: false }, /a folder that is a link/],
       [{ folderAllowed: false, draftOnDisk: true }, /a folder that is a link/],
@@ -207,9 +208,43 @@ describe("the helper that belongs to a brain", () => {
     // The launcher needs a flag to name the helper's file with, too.
     expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type draft-dflash\n"))).toBe(false);
     expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type none|draft-mtp\n"))).toBe(false);
-    expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBe(false);
+    // Not told is not the same as too old.
+    expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBeNull();
     expect(serverKnowsDraft(DRAFT, null)).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "asks a server that did not answer once again after a minute, and one that did never",
+    async () => {
+      const dir = await tempDir();
+      const bin = join(dir, "llama-server");
+      const asked = join(dir, "asked");
+      await writeFile(
+        bin,
+        `#!/bin/sh\necho x >> "${asked}"\n[ "$(wc -l < "${asked}")" -gt 1 ] || exit 1\n` +
+          `echo "--host H"\necho "--spec-type none|draft-dflash"\necho "-md F"\n`,
+      );
+      await chmod(bin, 0o755);
+      const times = (): number => readFileSync(asked, "utf8").split("\n").length - 1;
+      const knows = async (): Promise<boolean | null> =>
+        serverKnowsDraft(DRAFT, await probeLlamaServerCapabilities(bin));
+      const start = performance.now();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(start);
+      try {
+        expect(await knows()).toBeNull();
+        clock.mockReturnValue(start + 59_000);
+        expect(await knows()).toBeNull();
+        expect(times()).toBe(1);
+        clock.mockReturnValue(start + 61_000);
+        expect(await knows()).toBe(true);
+        clock.mockReturnValue(start + 1e9);
+        expect(await knows()).toBe(true);
+        expect(times()).toBe(2);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("is left over when its own brain was removed and nothing else uses it", () => {
     const dir = join("/", "m");
