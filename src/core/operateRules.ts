@@ -188,10 +188,13 @@ export function pickTarget(
     ownApps.some((name) => name.toLowerCase() === window.app.toLowerCase());
   const words = (input.window ?? "").trim();
   if (words) {
-    const matches = matchWindows(
+    const fitting = matchWindows(
       windows.filter((window) => !own(window)),
       words,
     ) as WindowDetail[];
+    // Of windows that fit as well as each other, those on the screen are meant.
+    const onScreen = fitting.filter((window) => !window.minimized);
+    const matches = onScreen.length > 0 ? onScreen : fitting;
     const programs = new Set(matches.map((window) => window.app));
     if (matches.length === 0) {
       const open = [...new Set(windows.filter((w) => !own(w)).map((w) => w.app))].join(", ");
@@ -208,7 +211,6 @@ export function pickTarget(
     return (
       matches.find((window) => window.active) ??
       matches.find((window) => window.dialog && !window.minimized) ??
-      matches.find((window) => !window.minimized) ??
       (matches[0] as WindowDetail)
     );
   }

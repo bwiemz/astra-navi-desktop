@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -79,6 +79,13 @@ const word = (text: string, x: number, y: number): SeenWord => ({
   right: x + text.length * 10,
   bottom: y + 8,
 });
+
+/** Whether a spot is blacked out in a picture that starts at the desktop's corner. */
+function isMasked(masks: unknown, x: number, y: number): boolean {
+  return ((masks ?? []) as { x: number; y: number; width: number; height: number }[]).some(
+    (r) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height,
+  );
+}
 
 interface LookOptions {
   controls?: (title: string) => { controls: Control[]; text: string[] } | null;
@@ -169,6 +176,9 @@ describe("which sites are banks", () => {
     "abnamro.nl/mijn",
     "sparkasse.de",
     "https://www.sparkasse-bochum.de/de/home.html",
+    "kreissparkasse-verden.de",
+    "stadtsparkasse-muenchen.de",
+    "www.vrbank-example.de",
     "n26.com",
     "dkb.de",
     "commerzbank.de",
@@ -210,7 +220,11 @@ describe("which sites are banks", () => {
     "hdfcbank.com",
     "onlinesbi.sbi",
     "rbcroyalbank.com",
+    "royalbank.com",
     "td.com",
+    "tdcanadatrust.com",
+    "barclaycard.co.uk",
+    "privat24.ua",
     "bank.example.com",
     "https://bank.md/login",
     "secret.bank.local",
@@ -240,6 +254,9 @@ describe("which sites are banks", () => {
     "seb.se.example.org",
     "https://embankment.example/map",
     "ing.dev",
+    // The car insurer of British Columbia; the bank of these letters is at icbc.com.cn.
+    "https://www.icbc.com/insurance",
+    "vrbankrobbery.example.org",
     "https://developer.paypal.com/docs",
   ])("%s is not", (address) => {
     expect(isBankingUrl(address)).toBe(false);
@@ -299,12 +316,66 @@ describe("where a browser window is", () => {
     expect(addressFromControls([at(50, PAYPAL)], win({ app: "Code" }))).toBeNull();
   });
 
-  it("takes the browser's own bar, not a field of the page with a like name", () => {
-    const controls = [
-      field("Address and search bar", "blog.example.org/wp-admin"),
-      field("Search or type URL", "https://www.paypal.com/donate"),
-    ];
-    expect(addressFromControls(controls, firefox)).toBe("blog.example.org/wp-admin");
+  describe("takes the browser's own bar, not a field of the page with a like name", () => {
+    const at = (y: number, name: string, value: string): Control => ({
+      ...field(name, value),
+      rect: { x: 200, y, width: 900, height: 30 },
+    });
+    const bar = (value: string): Control => at(50, "Address and search bar", value);
+
+    // Chrome on Windows lists the page before its own toolbar.
+    it.each([
+      ["further down", 600],
+      ["just below the toolbar", 118],
+    ])("wherever it is listed: a field %s", (_where, y) => {
+      for (const [there, inPage] of [
+        ["blog.example.org/wp-admin", at(y, "Search or type URL", "https://www.paypal.com/donate")],
+        [PAYPAL, at(y, "Search or type URL", "docs.example.org")],
+        [PAYPAL, at(y, "Search by address or ZIP", "Berlin")],
+        [PAYPAL, at(y, "Search address", "")],
+      ] as const) {
+        expect(addressFromControls([bar(there), inPage], firefox)).toBe(there);
+        expect(addressFromControls([inPage, bar(there)], firefox)).toBe(there);
+      }
+    });
+
+    it("also where controls are told from the window's own corner", () => {
+      const away = win({ ...firefox, x: 700, y: 300, width: 1200, height: 700 });
+      const inPage = at(500, "Search or type URL", "docs.example.org");
+      expect(addressFromControls([inPage, bar(PAYPAL)], away)).toBe(PAYPAL);
+    });
+
+    it("and knows no address where neither place is told and the two differ", async () => {
+      const inPage = field("Search or type URL", "docs.example.org");
+      const own = field("Address and search bar", PAYPAL);
+      expect(addressFromControls([inPage, own], firefox)).toBeNull();
+      expect(addressFromControls([own, { ...inPage, value: PAYPAL }], firefox)).toBe(PAYPAL);
+      // Its toolbar in the picture then tells.
+      for (const [address, refused] of [
+        [PAYPAL, true],
+        ["docs.example.org/a", false],
+      ] as const) {
+        const { said } = await look(ordered(firefox), {
+          controls: () => ({ controls: [inPage, own], text: [] }),
+          words: [word(`< > C ${address}`, 20, 65)],
+        });
+        expect(REFUSED.test(said), address).toBe(refused);
+      }
+    });
+  });
+
+  it("is not told by a field of a program that is no browser: tools for testing and design", async () => {
+    for (const [app, name] of [
+      ["Insomnia", "Request URL field"],
+      ["Postman", "Enter URL or paste text"],
+      ["Figma", "Search or type URL"],
+    ] as const) {
+      const tool = win({ app, title: "Payments", active: true });
+      const controls = [field(name, "https://api-m.paypal.com/v1")];
+      expect(addressFromControls(controls, tool), app).toBeNull();
+      const { said } = await look(ordered(tool), { controls: () => ({ controls, text: [] }) });
+      expect(said, app).not.toMatch(REFUSED);
+    }
   });
 
   it("sees through reader and source views, and reads typed words as no address", () => {
@@ -378,6 +449,44 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
     },
   );
 
+  describe("told row by row, with positions or without", () => {
+    const looked = async (rows: readonly string[]): Promise<string[]> => {
+      const read = [...rows, "Balance $4,210.55", "more text"];
+      const words = read.map((row, i) => word(row, 20, i < rows.length ? 14 + i * 34 : 300 + i * 40));
+      const asLines = await look(ordered(chrome), { text: read.join("\n") });
+      return [(await look(ordered(chrome), { words })).said, asLines.said];
+    };
+    it.each([
+      ["a tab named like a path", ["ING x node.js/express guide x +", "< > C 25 mijn.ing.nl Pd"]],
+      ["a tab named like a page", ["ING x github.com/acme/app x +", "< > C 25 mijn.ing.nl Pd"]],
+      ["a harmless tab above it", ["example.org x +", "< > C 25 mijn.ing.nl Pd", "News Mail"]],
+      ["the mark of an unsafe page", ["x +", "Not secure|bank.example.com/accounts"]],
+      ["a gap in the address", ["x +", "C paypal. com/myaccount/summary"]],
+      ["vertical tabs", ["< C paypal.com/myaccount/summary", "Bookmarks News"]],
+      ["a menu", ["File Edit View History Tools Help", "Summary x +", `< > C ${PAYPAL}`]],
+      [
+        "a title bar and a menu",
+        ["Summary - Mozilla Firefox", "File Edit View Help", "Summary x +", `< > C ${PAYPAL}`],
+      ],
+      [
+        "a title bar, a menu and a warning",
+        ["Accounts", "File Edit View Help", "Accounts x +", "Not secure bank.example.com/accounts"],
+      ],
+    ])("refuses a bank's address beside %s", async (_what, rows) => {
+      for (const said of await looked(rows)) expect(said).toMatch(REFUSED);
+    });
+    it.each([
+      ["tab", ["paypal.com x News x +", "C news.example.org", "News Mail"]],
+      ["bookmark", ["News x +", "C news.example.org", "Mail chase.com Weather"]],
+      ["search", ["paypal.com - Google Search x +", "C google.com/search?q=paypal.com", "News"]],
+      ["file in a tab", ["bank.ts x +", "C localhost:3000/bank", "News Mail"]],
+      ["fourth row", ["News x +", "C news.example.org/today", "News Mail", "C paypal.com"]],
+      ["heading, on a page without an address", ["News", "Today", "Shops", "Where paypal.com works"]],
+    ])("reads a harmless page with a bank's name in a %s", async (_what, rows) => {
+      for (const said of await looked(rows)) expect(said).not.toMatch(REFUSED);
+    });
+  });
+
   it("reads a page that names banks below the toolbar, in its tabs or its bookmarks", async () => {
     const { said } = await look(ordered(chrome), {
       text: "a page",
@@ -427,6 +536,58 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
     });
     expect(told.masks).toBeNull();
     expect(told.said).not.toMatch(/address could not be checked/);
+  });
+
+  it("leaves out one whose address lies under another window, though its buttons do not", async () => {
+    const bank = win({ ...chrome, active: false, x: 700, y: 100, width: 1100, height: 800 });
+    const code = win({ app: "Code", title: "notes.md" });
+    const terminal = (x: number, width: number) =>
+      win({ app: "kitty", title: "shell", active: true, x, y: 60, width, height: 200 });
+    // What stays readable of a toolbar without its address: no reason to refuse, nor to trust it.
+    const words = [word("Pd * :", 1720, 165), word("Balance $4,210.55", 720, 500)];
+    for (const wholeScreen of [false, true]) {
+      const over = ordered(terminal(300, 900), bank, code);
+      const { said, masks } = await look(over, { window: "Code", words, wholeScreen });
+      expect(isMasked(masks, 720, 500), String(wholeScreen)).toBe(true);
+      expect(isMasked(masks, 100, 500)).toBe(false);
+      expect(said).toMatch(/address could not be checked/);
+
+      // With only the buttons covered the address can be read: nothing to leave out.
+      const beside = await look(ordered(terminal(1500, 400), bank, code), {
+        window: "Code",
+        words: [word("< > C example.org/weather", 720, 165)],
+        wholeScreen,
+      });
+      expect(beside.masks).toBeNull();
+      expect(beside.said).not.toMatch(/could not be checked|privacy/);
+    }
+  });
+
+  it("does not read the window asked for when something lies over its address", async () => {
+    const page = win({ ...chrome, active: false });
+    const top = (y: number) =>
+      win({ app: "kitty", title: "shell", active: true, y, height: 300, width: 1500 });
+    const covered = await look(ordered(top(0), page), { window: "chrome" });
+    expect(covered.pictures).toBe(0);
+    expect(covered.said).toMatch(/^Something lies over the address bar of "Summary - Google Chrome"/);
+    // Lower down it covers no address; and one that the controls tell needs no picture.
+    const words = [word("< > C example.org/weather", 20, 65)];
+    expect((await look(ordered(top(600), page), { window: "chrome", words })).pictures).toBe(1);
+    const told = await look(ordered(top(0), page), {
+      window: "chrome",
+      controls: () => ({ controls: [field("Address and search bar", "example.org/a")], text: [] }),
+    });
+    expect(told.pictures).toBe(1);
+  });
+
+  it("does not read a window whose address her own masks black out", async () => {
+    const vault = { app: "KeePassXC", title: "vault", x: 0, y: 0, width: 900, height: 200 };
+    const layout = parseAtspiWindowsJson(JSON.stringify({ windows: [chrome, win(vault)] }));
+    const { said, pictures } = await look(layout);
+    expect(said).toMatch(/lies over the address bar/);
+    expect(pictures).toBe(0);
+    const low = parseAtspiWindowsJson(JSON.stringify({ windows: [chrome, win({ ...vault, y: 500 })] }));
+    expect((await look(low)).masks).toEqual([{ x: 0, y: 500, width: 900, height: 200 }]);
   });
 
   it("uses the first lines when a reader gives no positions", async () => {
@@ -497,11 +658,12 @@ describe("other browser windows during a look", () => {
       width: 1920,
       height: 1040,
     }));
-    const json = JSON.stringify({ width: 1920, height: 1080, windows: raw });
+    const told = { width: 1920, height: 1080, windows: raw };
+    const oneMonitor = { ...told, onlyMonitor: { width: 1920, height: 1080 } };
     const layouts = {
       kwin: { ...ordered(...raw), stackingOrderReliable: true },
-      windows: parseWin32WindowsJson(json),
-      gnome: parseAtspiWindowsJson(json),
+      windows: parseWin32WindowsJson(JSON.stringify(told)),
+      gnome: parseAtspiWindowsJson(JSON.stringify(oneMonitor)),
     };
     for (const [name, layout] of Object.entries(layouts)) {
       for (const wholeScreen of [false, true]) {
@@ -511,6 +673,48 @@ describe("other browser windows during a look", () => {
         expect(said, name).not.toMatch(REFUSED);
       }
     }
+  });
+
+  it("masks those that may stand beside the editor where GNOME gives every window one place", async () => {
+    // Wayland tells a program its size, not where it stands: halves of a screen are both at 0,0.
+    const gnome = (code: object, other: object, onlyMonitor: object | null): DesktopLayout =>
+      parseAtspiWindowsJson(
+        JSON.stringify({
+          onlyMonitor,
+          windows: [
+            win({ app: "Code", title: "notes.md", active: true, ...code }),
+            win({ app: "KeePassXC", title: "vault", ...other }),
+          ],
+        }),
+      );
+    const small = { width: 1920, height: 1080 };
+    const half = { width: 960 };
+    for (const [name, layout] of [
+      ["halves of one screen", gnome(half, half, small)],
+      ["larger than the editor", gnome(half, { width: 1200 }, small)],
+      ["two monitors, or not known", gnome({}, {}, null)],
+      ["windows that fill less than the screen", gnome({}, {}, { width: 2560, height: 1440 })],
+    ] as const) {
+      expect((await look(layout)).pictures, name).toBe(0);
+      expect(hitTestFromLayout(layout, 500, 400)?.app, name).toBe("KeePassXC");
+    }
+    for (const [name, layout] of [
+      ["both maximised", gnome({ height: 1048 }, { height: 1048 }, small)],
+      ["the vault full-screen", gnome({ height: 1048 }, {}, small)],
+      ["minimised", gnome(half, { ...half, minimized: true }, null)],
+    ] as const) {
+      const { masks, pictures } = await look(layout);
+      expect([masks, pictures], name).toEqual([null, 1]);
+      expect(hitTestFromLayout(layout, 500, 400)?.app, name).toBe("Code");
+    }
+  });
+
+  it("finds an address at the top of the screen for a window told elsewhere", async () => {
+    const chrome = win({ app: "google-chrome", title: "Summary", active: true, x: 0, y: 400, height: 600 });
+    const layout = parseAtspiWindowsJson(JSON.stringify({ windows: [chrome] }));
+    const at = (address: string) => ({ words: [word(`< > C ${address}`, 20, 65)] });
+    expect((await look(layout, at(PAYPAL))).said).toMatch(REFUSED);
+    expect((await look(layout, at("example.org/weather"))).said).not.toMatch(REFUSED);
   });
 
   it("masks one on PayPal that lies above or beside the editor", async () => {
@@ -561,6 +765,45 @@ describe("other browser windows during a look", () => {
     expect((await look(layout, { wholeScreen: true })).masks).toEqual([
       { x: 960, y: 0, width: 960, height: 1080 },
     ]);
+  });
+
+  it("counts on a solid window to hide what is under it, in use or not", async () => {
+    // Topmost first, as Windows lists them, with the helper's word on which can be seen through.
+    const list = (editorSeeThrough: boolean | undefined, chat: object = {}): DesktopLayout =>
+      parseWin32WindowsJson(
+        JSON.stringify({
+          width: 1920,
+          height: 1080,
+          windows: [
+            { id: "0", app: "astra-navi", title: "Chat", active: true, x: 1500, width: 400, ...chat },
+            { id: "1", app: "Code", title: "notes.md", seeThrough: editorSeeThrough },
+            { id: "2", app: "KeePassXC", title: "vault", seeThrough: false },
+            { id: "3", app: "chrome", title: "PayPal - Google Chrome", seeThrough: false },
+          ].map((w) => ({ pid: 9, active: false, x: 0, y: 0, width: 1920, height: 1080, ...w })),
+        }),
+      );
+    for (const chat of [{}, { app: "Calculator" }]) {
+      const { masks, pictures, read } = await look(list(false, chat), { controls, window: "notes" });
+      expect([masks, pictures]).toEqual([null, 1]);
+      expect(read).toEqual(["notes.md"]);
+    }
+    // A see-through editor, or a helper that does not tell: what is under it may show.
+    for (const told of [true, undefined]) {
+      expect((await look(list(told), { controls, window: "notes" })).pictures).toBe(0);
+    }
+  });
+
+  it("is told by both of the Windows helpers which windows can be seen through", async () => {
+    const [native, script] = await Promise.all(
+      ["win-hands-native/Program.cs", "win_hands.ps1"].map((file) =>
+        readFile(join(import.meta.dirname, "..", "hands", file), "utf8"),
+      ),
+    );
+    const has = (source: string | undefined, rule: RegExp): boolean => rule.test(source ?? "");
+    expect(has(native, /IsIconic\(hwnd\) \|\| IsCloaked\(hwnd\),/)).toBe(true);
+    expect(has(native, /MayBeSeenThrough\(hwnd\)\)/)).toBe(true);
+    expect(has(script, /minimized = \(.*IsIconic\(\$hwnd\) -or .*IsCloaked\(\$hwnd\)\)/)).toBe(true);
+    expect(has(script, /seeThrough = \[WinAiBridge\]::MayBeSeenThrough\(\$hwnd\)/)).toBe(true);
   });
 });
 
@@ -756,6 +999,7 @@ describe("windows on another workspace", () => {
     await writeFile(
       join(stub, "gi", "repository.py"),
       `
+import json, os
 class Node:
     def __init__(self, name, role="application", states=(), kids=()):
         self.name, self.role, self.states, self.kids = name, role, states, kids
@@ -780,6 +1024,17 @@ class Atspi:
             Node("files", kids=[Node("Downloads", "frame", ("visible",))]),
             Node("gimp", kids=[Node("Preferences", "dialog", ())]),
         ])
+class Gio:
+    class BusType:
+        SESSION = 0
+    class DBusCallFlags:
+        NO_AUTO_START = 0
+    @staticmethod
+    def bus_get_sync(*_): return Gio
+    @staticmethod
+    def call_sync(*_): return Gio
+    @staticmethod
+    def unpack(): return json.loads(os.environ["MONITORS"])
 `,
     );
     let python = "";
@@ -790,15 +1045,22 @@ class Atspi:
         return "{}";
       },
     });
-    let answer: string;
+    const run = `import sys\nsys.path.insert(0, ${JSON.stringify(stub)})\n${python}`;
+    /** What the script tells, given GNOME's answer to which monitors there are. */
+    const tell = (monitors: unknown): DesktopLayout =>
+      parseAtspiWindowsJson(
+        execFileSync("python3", ["-c", run], {
+          encoding: "utf8",
+          env: { ...process.env, MONITORS: JSON.stringify(monitors) },
+        }),
+      );
+    let layout: DesktopLayout;
     try {
-      const run = `import sys\nsys.path.insert(0, ${JSON.stringify(stub)})\n${python}`;
-      answer = execFileSync("python3", ["-c", run], { encoding: "utf8" });
+      layout = tell(null);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return context.skip();
       throw error;
     }
-    const layout = parseAtspiWindowsJson(answer);
     expect(layout.windows.map((w) => [w.app, w.minimized])).toEqual([
       ["code", false],
       ["spotify", true],
@@ -807,13 +1069,37 @@ class Atspi:
     // Same place as the editor, yet in the way of nothing.
     expect(hitTestFromLayout(layout, 10, 10)?.app).toBe("code");
     expect((await look(layout, { window: "spotify" })).said).toMatch(/is minimized, so it is not/);
+
+    // The monitor, in the units windows are told in, and only where there is just the one.
+    const spec = (name: string) => [name, "maker", "panel", "1"];
+    const mode = (w: number, h: number, now: boolean) => [
+      `${w}x${h}`, w, h, 60, 1, [1, 2], now ? { "is-current": true } : {},
+    ];
+    const panel = (name: string) => [spec(name), [mode(1920, 1080, false), mode(3840, 2160, true)], {}];
+    const shown = (name: string, x: number, scale: number, turned: number) => [
+      x, 0, scale, turned, true, [spec(name)], {},
+    ];
+    const size = (monitors: unknown): unknown => {
+      const { width, height, oneMonitor } = tell(monitors);
+      return [width, height, oneMonitor];
+    };
+    const one = [panel("DP-1")];
+    expect(size([1, one, [shown("DP-1", 0, 2, 0)], { "layout-mode": 1 }])).toEqual([1920, 1080, true]);
+    expect(size([1, one, [shown("DP-1", 0, 2, 1)], { "layout-mode": 1 }])).toEqual([1080, 1920, true]);
+    expect(size([1, one, [shown("DP-1", 0, 2, 0)], { "layout-mode": 2 }])).toEqual([3840, 2160, true]);
+    const two = [shown("DP-1", 0, 1, 0), shown("DP-2", 3840, 1, 0)];
+    expect(size([1, [...one, panel("DP-2")], two, {}])).toEqual([1920, 1080, undefined]);
+    expect(size("no such answer")).toEqual([1920, 1080, undefined]);
   });
 });
 
 describe("the window that takes a click, where the desktop tells no order", () => {
   const gnome = (...windows: Partial<WindowDetail>[]): DesktopLayout =>
     parseAtspiWindowsJson(
-      JSON.stringify({ windows: windows.map((w) => win({ app: "Code", ...w })) }),
+      JSON.stringify({
+        onlyMonitor: { width: 1920, height: 1080 },
+        windows: windows.map((w) => win({ app: "Code", ...w })),
+      }),
     );
   const code = { app: "Code", title: "notes.md", active: true };
   const at = (layout: DesktopLayout): string | undefined => hitTestFromLayout(layout, 500, 400)?.app;

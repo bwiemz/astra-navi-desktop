@@ -61,6 +61,10 @@ public static class WinAiBridge {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr hWnd, int index);
+  [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint colorKey, out byte alpha, out uint flags);
+  [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr hWnd, out RECT box);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, uint attribute, out int value, int size);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -73,6 +77,27 @@ public static class WinAiBridge {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
   [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int pquns);
+
+  // IsCloaked and MayBeSeenThrough are the same rules as in win-hands-native/Program.cs.
+  public static bool IsCloaked(IntPtr hWnd) {
+    try {
+      int cloaked;
+      return DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0 && cloaked != 0; // DWMWA_CLOAKED
+    } catch { return false; }
+  }
+
+  public static bool MayBeSeenThrough(IntPtr hWnd) {
+    try {
+      if ((GetWindowLong(hWnd, -16) & (0x00C00000 | 0x00040000)) == 0) return true; // WS_CAPTION, WS_THICKFRAME
+      int style = GetWindowLong(hWnd, -20);
+      if ((style & (0x20 | 0x200000)) != 0) return true; // WS_EX_TRANSPARENT, WS_EX_NOREDIRECTIONBITMAP
+      RECT box;
+      if (GetWindowRgnBox(hWnd, out box) == 3) return true; // COMPLEXREGION
+      if ((style & 0x80000) == 0) return false; // WS_EX_LAYERED
+      uint colorKey; byte alpha; uint flags;
+      return !(GetLayeredWindowAttributes(hWnd, out colorKey, out alpha, out flags) && flags == 2 && alpha == 255); // LWA_ALPHA
+    } catch { return true; }
+  }
 }
 "@
 
@@ -244,7 +269,7 @@ switch ($VerbName) {
         title = $sb.ToString()
         app = $appName
         active = ($hwnd -eq $fg)
-        minimized = [WinAiBridge]::IsIconic($hwnd)
+        minimized = ([WinAiBridge]::IsIconic($hwnd) -or [WinAiBridge]::IsCloaked($hwnd))
         pid = [int]$pidVal
         fullScreen = $false
         dialog = $false
@@ -253,6 +278,7 @@ switch ($VerbName) {
         y = $rect.Top
         width = $w
         height = $h
+        seeThrough = [WinAiBridge]::MayBeSeenThrough($hwnd)
       })
       return $true
     }

@@ -1,3 +1,4 @@
+import { summarizeExclusionRule } from "../../../shared/exclusionRuleSummary.ts";
 import type { SettingsBridge } from "../../../shared/settings.ts";
 import type {
   ErasureReceiptView,
@@ -80,12 +81,6 @@ export function mountMemoryOsPrivacyPanel(
   const exclusionStatusEl = doc.getElementById("exclusion-status-line");
   const exclusionListEl = doc.getElementById("exclusion-rules-list");
 
-  /** The built-in list of banks holds hundreds of sites: enough of it to know the rule by. */
-  const firstFew = (urls: readonly string[]): string => {
-    const shown = urls.slice(0, 20).join(", ");
-    return urls.length > 20 ? `${shown} and ${urls.length - 20} more` : shown;
-  };
-
   const renderExclusionRules = (
     rules: readonly {
       id: string;
@@ -108,13 +103,7 @@ export function mountMemoryOsPrivacyPanel(
       const li = doc.createElement("li");
       li.className = "mcp-card";
       const summary = doc.createElement("span");
-      const parts: string[] = [];
-      if (rule.apps.length > 0) parts.push(`apps: ${rule.apps.join(", ")}`);
-      if (rule.urls.length > 0) {
-        parts.push(`urls: ${rule.locked ? firstFew(rule.urls) : rule.urls.join(", ")}`);
-      }
-      if (rule.paths.length > 0) parts.push(`paths: ${rule.paths.join(", ")}`);
-      summary.textContent = `${rule.locked ? "[Locked] " : ""}${parts.join(" · ") || rule.id}${rule.reason ? ` (${rule.reason})` : ""}`;
+      summary.textContent = `${rule.locked ? "[Locked] " : ""}${summarizeExclusionRule(rule)}`;
       li.append(summary);
       if (!rule.locked && exclusionsApi) {
         const rmBtn = doc.createElement("button");

@@ -172,10 +172,11 @@ const BANKING_DOMAIN_MAX_LABELS = Math.max(
  * Strict hostname-label regex blocking banking/financial hostnames (e.g. `bank.example.com`,
  * `mail.bank.com`, `secret.bank.local`) without false-positives on unrelated domains
  * like `portal.example.org:8443` or `docs.astranavi.local`. The local savings and
- * cooperative banks of the German-speaking countries (`sparkasse-bochum.de`) are too many to list.
+ * cooperative banks of the German-speaking countries (`sparkasse-bochum.de`, `vrbank-*.de`) are
+ * too many to list.
  */
 export const CANONICAL_BANKING_HOST_LABEL_RE =
-  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|sparkasse|volksbank|raiffeisenbank)(?:[.-]|$)/i;
+  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)/i;
 
 /** Banks that hold no money: `food-bank.org`, `question-bank.example`, `image-bank.example`. */
 const NOT_MONEY_BANK_RE =

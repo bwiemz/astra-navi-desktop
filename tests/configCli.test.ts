@@ -361,3 +361,35 @@ describe("astra config", () => {
     expect(existsSync(join(dataDir, "config.json"))).toBe(false);
   }, 120_000);
 });
+
+describe("astra exclusions", () => {
+  it("lists the user's rules first and the built-in ones in a few lines, all names with --json", async () => {
+    const cli = standaloneCli(await tempDataDir());
+    expect((await cli(["exclusions", "list"])).out).toMatch(/^Your rules:\n {2}none\n/);
+
+    const added = await cli(["exclusions", "add", "--url", "diary.example.org", "--reason", "mine"]);
+    expect(added.out).toMatch(/^Added:\n {2}\S+ {2}urls: diary\.example\.org \(mine\)\n$/);
+
+    const { out } = await cli(["exclusions", "list"]);
+    const lines = out.trimEnd().split("\n");
+    expect(lines.length).toBeLessThan(12);
+    expect(lines[1]).toContain("diary.example.org");
+    expect(out).toContain("window titles: private browsing");
+    expect(out).toMatch(/Built in, always on.*\n(?:.*\n)*.*chase\.com.* and \d+ more/);
+
+    const all = JSON.parse((await cli(["exclusions", "list", "--json"])).out) as {
+      rules: { id: string; urls: string[]; locked: boolean }[];
+    };
+    const own = all.rules.find((rule) => !rule.locked);
+    expect(own?.urls).toEqual(["diary.example.org"]);
+    expect(all.rules.find((rule) => rule.id === "locked-default-banking-sites")?.urls.length)
+      .toBeGreaterThan(300);
+
+    const id = own?.id ?? "";
+    expect(lines[1]).toContain(id);
+    expect((await cli(["exclusions", "remove", id])).out).toBe(`Removed "${id}".\n`);
+    const again = await cli(["exclusions", "remove", id]);
+    expect(again.code).not.toBe(0);
+    expect(again.err).toContain("not found");
+  }, 120_000);
+});
