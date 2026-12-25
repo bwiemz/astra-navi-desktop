@@ -257,7 +257,7 @@ export class WindowsAgentPlatformController {
         : !cfg.enabled || !cfg.registerOutboundMcp
           ? "Off (opt-in outbound ODR registration disabled)."
           : !listener.enabled || !listener.hasToken
-            ? "Waiting for Settings -> Listeners -> Outbound MCP Server (loopback + 32+ char token)."
+            ? "Waiting for the outbound MCP server in Settings -> Add-ons & connections -> Local & LAN Listeners (loopback + 32+ char token)."
             : `Ready to register "${serverId}" at ${endpoint ?? "loopback"} via odr.exe.`);
 
     this.status = {
