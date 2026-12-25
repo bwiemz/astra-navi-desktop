@@ -1,4 +1,10 @@
-import type { AichanBridge } from "../../../shared/ipc.ts";
+import {
+  WINDOW_COMPACT,
+  WINDOW_EXPANDED,
+  WINDOW_LOG,
+  type AichanBridge,
+  type WindowLayout,
+} from "../../../shared/ipc.ts";
 import {
   deserializeMagneticChatState,
   MagneticChatController,
@@ -7,6 +13,43 @@ import type { WindowBoxTracker } from "../windowBox.ts";
 
 /** Her window at most this tall is short: the log's message box steps aside for a question. */
 const SHORT_WINDOW_PX = 760;
+
+/** Narrower than this, the conversation has no column of its own beside her. */
+const LOG_BESIDE_HER_PX = 600;
+
+/** How long her window may take to get the room it was asked for. */
+const WINDOW_GROWS_MS = 1_000;
+
+const WINDOW_WIDTHS = {
+  compact: WINDOW_COMPACT.width,
+  balloon: WINDOW_EXPANDED.width,
+  log: WINDOW_LOG.width,
+};
+
+export function isTooNarrowForLog(windowBox: WindowBoxTracker): boolean {
+  return windowBox.size().width < LOG_BESIDE_HER_PX;
+}
+
+/** Knows while more room was asked for a moment ago and has not come yet. */
+export function createGrowthWatch(windowBox: WindowBoxTracker): {
+  asked(layout: WindowLayout): void;
+  isGrowing(): boolean;
+} {
+  let until = 0;
+  let before = { width: 0, height: 0 };
+  return {
+    asked: (layout) => {
+      before = windowBox.size();
+      // Each larger size is wider than the one before it; its height may not fit on his screen.
+      const grows = WINDOW_WIDTHS[layout] > before.width;
+      until = grows ? performance.now() + WINDOW_GROWS_MS : 0;
+    },
+    isGrowing: () => {
+      const { width, height } = windowBox.size();
+      return performance.now() < until && width === before.width && height === before.height;
+    },
+  };
+}
 
 /** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
 export function renderWindowBoxDom(
