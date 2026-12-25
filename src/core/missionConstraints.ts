@@ -1,15 +1,20 @@
 import { basename, isAbsolute, normalize, relative, resolve } from "node:path";
 import {
+  allowsNoChange,
   guardsExistingWork,
   namesTheException,
   opensCondition,
-  opensInstruction,
+  plainApostrophes,
+  plainProhibition,
+  prohibitedActs,
+  readAfterProhibition,
   readModeClause,
   readNoChangesClause,
   readNoNetworkClause,
   readWriteScope,
   SUBJECT_LED_NOT,
   type PhraseReading,
+  type ProhibitionForm,
   type WriteScope,
 } from "./missionRuleClauses.ts";
 
@@ -52,6 +57,8 @@ export interface GoalSegment {
   readonly contrastiveAllowance?: boolean;
   /** The clause came after a comma, whatever it says; "If ..., make no changes" is one. */
   readonly afterComma?: boolean;
+  /** "Then", "but" or "next" led it, so it is no item of a list that was going on. */
+  readonly sequenced?: boolean;
 }
 
 export const FILE_EXT_PATTERN =
@@ -131,8 +138,13 @@ const NEGATIVE_LEAD_RE = new RegExp(
   "i",
 );
 
+/** "Without editing a.ts, deleting b.ts": the acts that go on the list have the same form. */
+const GERUND_LEAD_RE = /^(?:please\s+)?(?:without|avoid)\b/i;
+
 const LEAVE_UNTOUCHED_RE =
   /^(?:please\s+)?(?:while\s+)?(?:leaving|leave|keeping|keep)\s+(.+?)\s+(?:untouched|unchanged|unmodified|alone|intact|as[\s-]+is|byte[\s-]+identical)\b/i;
+
+const LEFT_AS_IS_RE = /^(?!(?:leave|keep)\b)[^,]*\s(?:untouched|unchanged|unmodified|alone|intact|as[\s-]+is)$/i;
 
 const PRESERVE_PARTIAL_RE =
   /\b(?:existing|other|rest\s+of|everything\s+else|unrelated|untouched|remaining)\s+lines?\b|\bcomments?\b|\beverything\s+else\b|\ball\s+other\s+(?:lines?|settings?|entries|content|fields|code|sections?)\b|\bother\s+(?:lines?|settings?|entries|content|fields|code|sections?)\b/i;
@@ -144,10 +156,6 @@ const NEG_WRITE_VERB_RE =
 const WRITE_NOUNS_RE =
   /\b(?:(?:any|no|the|my|your|our|their|these|those|all|other|more|further|local|existing|unsaved|uncommitted)\s+)*(?:changes|edits|modifications?|writes)\b/gi;
 
-/** The verbs of "do not edit, rename or overwrite <object>", so that what is left is the object. */
-const PROHIBITED_VERBS_RE =
-  /^(?:(?:or|nor|and|ever|just|directly|\w+ly)\s+|[,/]\s*|(?:edit|modify|overwrit|writ|chang|updat|touch|alter|patch|replac|append|insert|renam|sav|creat|delet|remov)(?:e|ing|ying)?\b\s*)+/i;
-
 const NEG_DELETE_VERB_RE =
   /\b(?:delete|deleting|remove|removing|unlink|unlinking|erase|erasing|wipe|wiping|purge|purging|drop|dropping|touch|touching|rm)\b/i;
 
@@ -158,7 +166,7 @@ const ALL_FILES_QUANTIFIER_RE =
   /\b(?:any|all)\s+(?:local\s+|workspace\s+|project\s+|existing\s+)?files?\b|\banything\b|\bany\s+(?:edits?|writes?|changes?|modifications?)\b|\bno\s+(?:edits?|writes?|changes?|modifications?)\b/i;
 
 const ALL_COMMANDS_QUANTIFIER_RE =
-  /\b(?:any|all)\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|tasks?)\b|\bno\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?)\b/i;
+  /\b(?:run|running|execute|executing)\s+anything\b|\b(?:any|all)\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|tasks?)\b|\bno\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?)\b/i;
 
 /** "Offline-only: update a.ts": the rule ends at the colon, and the work starts after it. */
 const RULE_HEADER_RE =
@@ -166,6 +174,9 @@ const RULE_HEADER_RE =
 
 const TEMPORAL_OR_POSITIVE_START_RE =
   /^(?:step\s+\d|phase\s+\d|\d+[.)]\s|and\s+then\b|then\b|after\s+that\b|next\b|subsequently\b|finally\b|lastly\b|second\b|third\b|fourth\b|fifth\b|sixth\b|seventh\b|but\b|while\b|read\b|inspect\b|summarize\b|summarise\b|audit\b|scan\b|find\b|search\b|list\b|check\b|run\b|execute\b|test\b|build\b|lint\b|typecheck\b|verify\b|append\b|insert\b|replace\b|change\b|update\b|create\b|write\b|save\b|generate\b|export\b|document\b|publish\b|deploy\b|release\b|send\b|merge\b)/i;
+
+const SEQUENCE_LEAD_RE =
+  /^(?:(?:step|phase)\s+\d|\d+[.)]\s|(?:and\s+then|then|but|after\s+that|next|subsequently|finally|lastly|second|third|fourth|fifth|sixth|seventh|while)\b)/i;
 
 const COMMAND_WRAPPER_FLAGS_WITH_ARG = new Set([
   "-u", "-c", "-a", "-f", "-o", "-n", "-k", "-s", "-i", "-e", "--unset", "--chdir", "--adjustment",
@@ -695,8 +706,14 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
   return expanded;
 }
 
+/** "Don't" and "the users' notes": after a letter a quote mark can end a quotation but not begin one. */
+function isApostrophe(prev: string, next: string, quoting: boolean): boolean {
+  return /[A-Za-z0-9]/.test(prev) && (!quoting || /[A-Za-z]/.test(next));
+}
+
 /** `splitRe` matches one run of whitespace and what must follow it, so each run is tried once. */
 function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
+  const plain = plainApostrophes(input);
   const here = new RegExp(splitRe.source, `${splitRe.flags.replace(/[gy]/g, "")}y`);
   const result: string[] = [];
   let start = 0;
@@ -715,10 +732,7 @@ function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
       !inDouble &&
       !inBacktick &&
       prev !== "\\" &&
-      !(
-        /[A-Za-z0-9]/.test(prev) &&
-        /[A-Za-z]/.test(input[i + 1] ?? "")
-      )
+      !isApostrophe(prev, input[i + 1] ?? "", inSingle)
     ) {
       inSingle = !inSingle;
     }
@@ -727,7 +741,7 @@ function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
       else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
       else if (parenDepth === 0 && /\s/.test(ch) && !/\s/.test(prev)) {
         here.lastIndex = i;
-        const m = here.exec(input);
+        const m = here.exec(plain);
         if (m) {
           const left = input.slice(start, i).trim();
           if (left) result.push(left);
@@ -774,7 +788,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
       !inDouble &&
       !inBacktick &&
       prev !== "\\" &&
-      !(/[A-Za-z0-9]/.test(prev) && /[A-Za-z]/.test(next))
+      !isApostrophe(prev, next, inSingle)
     ) {
       inSingle = !inSingle;
       buf += ch;
@@ -804,7 +818,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
   flush(false);
 
   const subClauseSplitRe =
-    /\s+(?=(?:step\s+\d+[:.)]?\s|phase\s+\d+[:.)]?\s|and\s+then\s+|then\s+|after\s+that\s+|next\s+|subsequently\b|finally\s+|lastly\s+|while\s+(?:leaving|keeping)\s+|without\s+|except(?:\s+for)?\s+|other\s+than\s+|but\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave|keep|do\s+(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix)|edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|please)\b|and\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified)|keep\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified))\b|and\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summarize|summarise|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\b))/i;
+    /\s+(?=(?:step\s+\d+[:.)]?\s|phase\s+\d+[:.)]?\s|and\s+then\s+|then\s+|after\s+that\s+|next\s+|subsequently\b|finally\s+|lastly\s+|while\s+(?:leaving|keeping)\s+|without\s+|except(?:\s+for)?\s+|other\s+than\s+|(?:and|but)\s+(?:(?:make|be)\s+(?:sure|careful)|ensure|take\s+care|try)\s+(?:that\s+)?(?:you\s+|we\s+)?(?:not\s+to|do\s+not|don't|never)\b|but\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave|keep|do\s+(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix)|edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|please)\b|and\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified)|keep\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified))\b|and\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summarize|summarise|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\b))/i;
 
   const out: GoalSegment[] = [];
   for (const seg of rawSegments) {
@@ -828,6 +842,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
           commaContinuation: !breaksContinuity,
           ...(contrastiveAllowance ? { contrastiveAllowance: true } : {}),
           ...(idx === 0 && seg.commaContinuation ? { afterComma: true } : {}),
+          ...(SEQUENCE_LEAD_RE.test(trimmedRaw) ? { sequenced: true } : {}),
         });
       }
     });
@@ -839,7 +854,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
 const NO_CHANGES_LEAD_RE = /^(?:please\s+)?(?:(?:make|making|do|perform|apply|introduce|with)\s+)?(?:absolutely\s+|strictly\s+)?(?:no|zero)\s+\w+/i;
 
 export function isNegativeClause(clause: string): boolean {
-  const trimmed = clause.trim();
+  const trimmed = plainProhibition(clause).trim();
   if (DOUBLE_NEGATIVE_REMINDER_RE.test(trimmed)) return false;
   if (/^read\s+only\b/i.test(trimmed) && !/^read\s+only\b/i.test(stripAdverbialReadOnly(trimmed))) {
     return false;
@@ -972,17 +987,20 @@ function readModeRules(segments: readonly GoalSegment[]): ModeRules {
   let noNetwork = false;
   const unclearReadOnly: string[] = [];
   const unclearNetwork: string[] = [];
-  segments.forEach(({ text }, index) => {
+  let opening = "";
+  segments.forEach(({ text, afterComma }, index) => {
+    if (!afterComma) opening = "";
     const conditional = isConditional(segments, index);
     const settle = (reading: PhraseReading | null): PhraseReading | null =>
       reading === "rule" && conditional ? "unclear" : reading;
-    const read = settle(readModeClause(stripAdverbialReadOnly(text), "read"));
+    const read = settle(readModeClause(stripAdverbialReadOnly(text), "read", opening));
     if (read === "rule") readOnly = true;
     if (read === "unclear") unclearReadOnly.push(text);
-    for (const reading of [settle(readModeClause(text, "offline")), settle(readNoNetworkClause(text))]) {
+    for (const reading of [settle(readModeClause(text, "offline", opening)), settle(readNoNetworkClause(text, opening))]) {
       if (reading === "rule") noNetwork = true;
       if (reading === "unclear") unclearNetwork.push(text);
     }
+    opening ||= text;
   });
   // A rule stated plainly elsewhere already covers what an unclear clause might have meant.
   return {
@@ -997,9 +1015,13 @@ function readModeRules(segments: readonly GoalSegment[]): ModeRules {
  * (NEVER from read file contents or untrusted tool outputs).
  */
 export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
+  return extractPlainConstraints(plainApostrophes(goal));
+}
+
+function extractPlainConstraints(goal: string): MissionNegativeConstraints {
   // Quotes around the whole goal are only how it was passed in; inside it they mark quoted text.
   const unquoted = stripWrappingQuotes(goal);
-  const detailedSegments = splitGoalSegmentsDetailed(/["'`]/.test(unquoted) ? goal : unquoted);
+  const detailedSegments = joinLeaveLists(splitGoalSegmentsDetailed(/["'`]/.test(unquoted) ? goal : unquoted));
   const rawClauses: string[] = [];
   const unparsedNegativeClauses: string[] = [];
   const forbiddenWritePaths: string[] = [];
@@ -1040,36 +1062,45 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   let activeNegDel: boolean = false;
   let activeNegCmd: boolean = false;
   let activeNegProtectDelete: boolean = false;
-  let activeNegHasObject: boolean = false;
+  /** The clause said what must not be written or deleted without saying where: "do not edit, ...". */
+  let awaitsObject: boolean = false;
+  let activeNegForm: ProhibitionForm = "verb";
+  const listCloses = listsClosedByOr(detailedSegments);
+  const relationOf = (index: number): "list" | "work" | "either" => {
+    const next = detailedSegments[index];
+    if (!next?.afterComma || next.sequenced || next.contrastiveAllowance) return "work";
+    if (isNegativeClause(next.text) || readNoChangesClause(next.text) !== null) return "work";
+    return readAfterProhibition(next.text, activeNegForm, listCloses[index] === true);
+  };
+  let opening = "";
   const endActiveNeg = (): void => {
     hasActiveNeg = false;
     activeNegWrite = false;
     activeNegDel = false;
     activeNegCmd = false;
     activeNegProtectDelete = false;
-    activeNegHasObject = false;
+    awaitsObject = false;
   };
 
   for (let i = 0; i < detailedSegments.length; i += 1) {
     const item = detailedSegments[i];
     if (!item) continue;
     const whole = item.text;
+    if (!item.afterComma) opening = "";
     // "No network access while updating a.ts": the work named after "while" is not prohibited.
-    const seg = /^(?:(?:offline|read)[\s-]+only|no\s+(?:web|network|internet))\b/i.test(whole)
-      ? (whole.split(/\s+while\s+/i)[0] ?? whole)
-      : whole;
+    const seg = plainProhibition(
+      /^(?:(?:offline|read)[\s-]+only|no\s+(?:web|network|internet))\b/i.test(whole) ? (whole.split(/\s+while\s+/i)[0] ?? whole) : whole,
+    );
     const isSelfNeg: boolean = isNegativeClause(seg);
-    const noChanges = readNoChangesClause(seg);
+    const noChanges = readNoChangesClause(seg, opening);
+    opening ||= whole;
+    if (allowsNoChange(seg)) addUnique(unparsedNegativeClauses, whole);
     const mentioned = isSelfNeg
       ? extractMentionedTargets(seg, true)
       : extractMentionedTargets(seg, false);
     // A brand-new `do not ...` clause resets flags inherited from a prior comma-separated negative clause.
-    const inheritsNeg: boolean =
-      hasActiveNeg &&
-      item.commaContinuation &&
-      !isSelfNeg &&
-      noChanges === null &&
-      !(activeNegHasObject && opensNewWork(detailedSegments, i));
+    const relation = hasActiveNeg && !isSelfNeg && noChanges === null ? relationOf(i) : "work";
+    const inheritsNeg: boolean = relation === "list";
     const inheritedWrite: boolean = inheritsNeg && activeNegWrite;
     const inheritedDel: boolean = inheritsNeg && activeNegDel;
     const inheritedCmd: boolean = inheritsNeg && activeNegCmd;
@@ -1107,13 +1138,15 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     }
 
     if (!isSelfNeg && !inheritsNeg) {
-      endActiveNeg();
+      // "Do not edit a.ts, delete b.ts": forbidden or asked for, and only the owner can say.
+      if (relation === "either") addUnique(unparsedNegativeClauses, whole);
+      else endActiveNeg();
       if (noChangesPaths.length > 0) {
         // "... with no changes to a.ts, b.ts or c.ts": the list goes on after the comma.
         hasActiveNeg = true;
         activeNegWrite = true;
         activeNegProtectDelete = true;
-        activeNegHasObject = true;
+        activeNegForm = "thing";
       }
       if (item.contrastiveAllowance && mentioned.length > 0) {
         for (const f of mentioned) addUnique(allowedWritePaths, f);
@@ -1174,11 +1207,13 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
       activeNegDel = true;
       activeNegCmd = false;
       activeNegProtectDelete = true;
+      activeNegForm = "thing";
       continue;
     }
 
     // "Changes" as a thing is settled above; what is left are the acts the clause prohibits.
-    const acts = seg.replace(WRITE_NOUNS_RE, " ");
+    // "Offline-only docs update" names the work, not an act that is prohibited.
+    const acts = /^(?:offline|read)[\s-]+only\b/i.test(seg) ? "" : seg.replace(WRITE_NOUNS_RE, " ");
     const segWrite = NEG_WRITE_VERB_RE.test(acts);
     const segDelete = NEG_DELETE_VERB_RE.test(acts) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg);
     const segProtectDelete = /\b(?:edit|editing|modify|modifying|overwrite|overwriting|touch|touching|alter|altering|replace|replacing|change|changing|update|updating|rename|renaming)\b/i.test(acts);
@@ -1197,30 +1232,42 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     activeNegCmd = negCmd;
     activeNegProtectDelete = protectDelete || noChangesPaths.length > 0;
 
-    const prohibited = acts.replace(NEGATIVE_LEAD_RE, "").trim();
-    const object = prohibited.replace(PROHIBITED_VERBS_RE, "");
+    if (isSelfNeg) activeNegForm = GERUND_LEAD_RE.test(seg) ? "gerund" : "verb";
+    // The acts it names, each with what it must not be done to. The last object serves the acts
+    // before it as well: "do not edit, rename or delete the tests".
+    const named = prohibitedActs(isSelfNeg ? acts.replace(NEGATIVE_LEAD_RE, "") : acts.replace(/^(?:or|nor)\s+/i, ""));
+    const objectOf = (index: number): string => named.slice(index).find((act) => act.object !== "")?.object ?? "";
+    const continues = relationOf(i + 1) === "list";
+    /** Said without an object, and the list goes on: the next clause brings it. */
+    const bare = named.length > 0 && objectOf(named.length - 1) === "" && continues;
+    const objects = (kind: "write" | "delete"): string[] => named.flatMap((act, index) => (act.kind === kind ? [objectOf(index)] : []));
+    const writeObjects = objects("write");
+    const deleteObjects = objects("delete");
+    if (awaitsObject) {
+      const shared = named.length > 0 ? objectOf(0) : seg.replace(/^(?:or|nor)\s+/i, "");
+      if (inheritedWrite) writeObjects.push(shared);
+      if (inheritedDel) deleteObjects.push(shared);
+    }
+    awaitsObject = bare;
     // "Do not let the script edit files": what is prohibited is not the edit itself.
-    const buried = object === prohibited && object !== "";
-    activeNegHasObject = object !== "";
-    const scope: WriteScope = !buried ? readWriteScope(object) : ALL_FILES_QUANTIFIER_RE.test(acts) ? "all" : "unclear";
+    const buried = segWrite && writeObjects.length === 0;
+    const writeScopes = writeObjects.map(readWriteScope);
+    const scope: WriteScope = buried
+      ? ALL_FILES_QUANTIFIER_RE.test(acts) ? "all" : "unclear"
+      : (["all", "unclear", "earlier_files"] as const).find((s) => writeScopes.includes(s)) ?? "outcome";
 
-    if (segWrite && namesTheException(object)) {
-      allowOnly(extractMentionedTargets(object, true), whole);
+    const exception = writeObjects.find(namesTheException);
+    if (exception !== undefined) {
+      allowOnly(extractMentionedTargets(exception, true), whole);
       endActiveNeg();
       continue;
     }
 
     let targetFiles = mentioned;
-    if (targetFiles.length === 0) {
-      for (let j = i + 1; j < detailedSegments.length; j += 1) {
-        const nextItem = detailedSegments[j];
-        if (!nextItem || !nextItem.commaContinuation || isNegativeClause(nextItem.text)) break;
-        const nextFiles = extractMentionedFiles(nextItem.text);
-        if (nextFiles.length > 0) {
-          targetFiles = nextFiles;
-          break;
-        }
-      }
+    // "Do not touch the generated ones, a.ts and b.ts": the next item says which.
+    const nextText = detailedSegments[i + 1]?.text ?? "";
+    if (isSelfNeg && targetFiles.length === 0 && !bare && continues && prohibitedActs(nextText).length === 0) {
+      targetFiles = extractMentionedFiles(nextText);
     }
     // "Do not change it" is about the file; "do not change its behaviour" is not.
     if (
@@ -1233,38 +1280,38 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     }
 
     // A limit on an outcome ("without changing behaviour") is for the work to meet, not for a gate.
-    let settledWithoutBan = noChanges !== null;
-    if (negWrite) {
+    let settledWithoutBan = noChanges !== null || bare;
+    if (negWrite && !bare) {
       const writesOnly = !negCmd && !negDelete && !NEG_NETWORK_RE.test(seg);
       if (targetFiles.length > 0) {
         for (const f of targetFiles) {
           addUnique(forbiddenWritePaths, f);
           if (protectDelete) addUnique(forbiddenDeletePaths, f);
         }
-      } else if (!segWrite) {
-        // Carried over a comma: another item ("..., the lockfile") or the next instruction.
-        if (opensInstruction(seg)) endActiveNeg();
-        else if (writesOnly) addUnique(unnamedLimits, whole);
+      } else if (!segWrite && writeObjects.length === 0) {
+        // Carried over a comma: one more item ("..., the lockfile") that no path names.
+        if (named.length === 0 && writesOnly) addUnique(unnamedLimits, whole);
       } else if (scope === "outcome") {
         settledWithoutBan = true;
       } else if (scope === "unclear") {
         if (writesOnly || !buried) addUnique(unnamedLimits, whole);
-      } else if (!object && listGoesOn(detailedSegments[i + 1])) {
-        // "Do not edit, rename or delete the tests": the object comes with the last verb.
-        settledWithoutBan = true;
-      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || writesOnly) {
-        if (isConditional(detailedSegments, i)) addUnique(unparsedNegativeClauses, whole);
-        else {
-          forbidAllWrites = true;
-          if (segProtectDelete) forbidAllDeletes = true;
-        }
+      } else if (isConditional(detailedSegments, i)) {
+        addUnique(unparsedNegativeClauses, whole);
+      } else {
+        forbidAllWrites = true;
+        if (protectDelete) forbidAllDeletes = true;
       }
     }
-    if (negDelete) {
+    if (negDelete && !bare) {
       if (targetFiles.length > 0) {
         for (const f of targetFiles) addUnique(forbiddenDeletePaths, f);
-      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg)) {
-        forbidAllDeletes = true;
+      } else if (
+        ALL_FILES_QUANTIFIER_RE.test(seg) ||
+        /^no\s+(?:deletes?|deletions?)\b/i.test(seg) ||
+        deleteObjects.some((object) => readWriteScope(object) === "all")
+      ) {
+        if (isConditional(detailedSegments, i)) addUnique(unparsedNegativeClauses, whole);
+        else forbidAllDeletes = true;
       }
     }
     if (negCmd) {
@@ -1278,9 +1325,15 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     if (mentioned.length > 0) lastMentionedFiles = mentioned;
 
     const afterState = `${forbidAllWrites}|${forbidAllDeletes}|${forbidAllCommands}|${forbidNetwork}|${forbiddenWritePaths.length}|${forbiddenDeletePaths.length}|${forbiddenCommands.length}|${forbiddenCommandKinds.length}`;
+    // "Do not edit a.ts, commit or push": no gate knows the last two, whatever became of the first.
+    const ungated = named.some(
+      (act, index) =>
+        (act.kind === "other" || (act.kind === "change" && !forbidAllWrites && !bare)) &&
+        !(negWrite && extractMentionedTargets(objectOf(index), true).length > 0),
+    );
     if (
-      isSelfNeg &&
-      afterState === beforeState &&
+      (isSelfNeg || named.length > 0) &&
+      (afterState === beforeState || ungated) &&
       !settledWithoutBan &&
       !unnamedLimits.includes(whole) &&
       !/^read[\s-]+only\b/i.test(seg) &&
@@ -1319,25 +1372,48 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   };
 }
 
-/**
- * "Don't touch a.ts, fix b.ts": the second clause is work to do. In "do not edit a.ts, move b.ts, or
- * delete c.ts" it is one more prohibited act, which the closing "or" tells.
- */
-function opensNewWork(segments: readonly GoalSegment[], index: number): boolean {
-  const text = segments[index]?.text ?? "";
-  if (/\b(?:or|nor)\b/i.test(text) || !/\s/.test(text) || !opensInstruction(text)) return false;
-  for (let j = index + 1; segments[j]?.commaContinuation; j += 1) {
-    if (/^(?:or|nor)\b/i.test(segments[j]?.text ?? "")) return false;
+/** "Leave a.ts, b.ts and c.ts untouched" is one clause: the last word says what the first one means. */
+function joinLeaveLists(segments: readonly GoalSegment[]): GoalSegment[] {
+  const out: GoalSegment[] = [];
+  let list: GoalSegment | null = null;
+  const parts: GoalSegment[] = [];
+  const flush = (): void => {
+    out.push(...parts.splice(0));
+    list = null;
+  };
+  for (const segment of segments) {
+    if (list && segment.afterComma && !segment.sequenced) {
+      parts.push(segment);
+      if (LEFT_AS_IS_RE.test(segment.text)) {
+        const text = parts.map((part) => part.text).join(", ");
+        parts.length = 0;
+        out.push({ ...list, text });
+        list = null;
+      }
+      continue;
+    }
+    flush();
+    if (/^(?:please\s+)?(?:leave|leaving|keep|keeping)\s/i.test(segment.text) && !LEAVE_UNTOUCHED_RE.test(segment.text)) {
+      list = segment;
+      parts.push(segment);
+    } else out.push(segment);
   }
-  return true;
+  flush();
+  return out;
 }
 
-/** The next clause carries on a list of prohibited acts: "..., rename or delete the tests". */
-function listGoesOn(next: GoalSegment | undefined): boolean {
-  if (!next?.commaContinuation) return false;
-  const text = next.text.replace(/^(?:or|nor|and)\s+/i, "");
-  const object = text.replace(PROHIBITED_VERBS_RE, "");
-  return object !== text && object.length > 0;
+/**
+ * For each clause, whether the comma-joined list it is in goes on to an "or": "do not edit a.ts, move
+ * b.ts, or delete c.ts" is one list of acts, and nothing in it is work to do.
+ */
+function listsClosedByOr(segments: readonly GoalSegment[]): boolean[] {
+  const closes: boolean[] = new Array<boolean>(segments.length).fill(false);
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    const next = segments[i + 1];
+    if (!next?.afterComma || next.sequenced) continue;
+    closes[i] = closes[i + 1] === true || /^(?:or|nor)\s+(?!if\b|when\b|else\b|otherwise\b|at\b)/i.test(next.text);
+  }
+  return closes;
 }
 
 export function hasAnyNegativeConstraint(constraints: MissionNegativeConstraints): boolean {

@@ -56,6 +56,15 @@ describe("offline-only as a rule or as a feature", () => {
     "Finish the refactor in offline-only mode",
     "This must be done in offline-only mode",
     "I am on a plane, so use offline-only mode",
+    "Use `offline-only` mode",
+    'Use "offline-only" mode, then fix the tests',
+    "Use \u201coffline-only\u201d mode",
+    "Mode: `offline-only`",
+    "Offline-only code review",
+    "Could you use offline-only mode for this?",
+    "It is important that you stay offline-only",
+    "Make sure that you use offline-only mode",
+    "Fix the bug offline-only",
   ])("holds the rule in: %s", (goal) => {
     for (const command of ["npm install", "git push", "curl -O https://example.com/x.tgz"]) {
       expect(commandAllowed(goal, command), command).toBe(false);
@@ -83,7 +92,6 @@ describe("offline-only as a rule or as a feature", () => {
     "Make offline-only the default, then run npm ci",
     "Make sure the app works in offline-only mode",
     "Refactor sync.ts so it works in offline-only mode",
-    "Fix the crash in offline-only mode, then npm install",
     "Fix the crash that happens when offline-only mode is on",
     "Show a banner in offline-only mode",
     "When offline-only mode is on, show a banner",
@@ -100,6 +108,15 @@ describe("offline-only as a rule or as a feature", () => {
     "Work on offline-only mode, then npm install",
     "Don't use offline-only mode",
     "Turn off offline-only mode and npm install",
+    "Fix the `offline-only` toggle",
+    'Show "offline-only" in the header',
+    "Fix the offline-only build script",
+    "The offline-only build fails on CI. Fix it",
+    "Explain how to switch to offline-only mode",
+    "Check that switching to offline-only mode keeps the notes",
+    "Document how sync works in offline-only mode",
+    "Update docs/offline-only.md",
+    "Leave offline-only mode and fix the tests",
   ])("leaves the feature alone in: %s", (goal) => {
     expect(commandAllowed(goal, "npm install")).toBe(true);
     expect(commandAllowed(goal, "git push")).toBe(true);
@@ -113,6 +130,12 @@ describe("offline-only as a rule or as a feature", () => {
     "Fix login, offline-only mode and dark theme",
     "The app is offline-only. Add a cache",
     "If the wifi is down, use offline-only mode",
+    // A fault next to the phrase may be where the product fails or how the work is to be done.
+    "Fix the crash in offline-only mode, then npm install",
+    "Fix the login bug in offline-only mode",
+    "Fix the type errors in offline-only mode",
+    "Implement dark theme, offline-only mode",
+    "Offline-only build",
     // The words around the phrase are not English, so nothing here can be read as either.
     "offline-only モードで作業して",
     "offline-only モードを追加して",
@@ -149,6 +172,19 @@ describe("read-only and no-network are read the same way", () => {
     "Everything must be read-only",
     "This session must stay read-only",
     "This must be done in read-only mode",
+    "Read-only code review of utils.ts",
+    "Perform a read-only code review of utils.ts",
+    "Could you do a read-only code review of utils.ts?",
+    "Read-only database audit",
+    "Read-only bug hunt",
+    "Do a read-only docs review",
+    "Run in `read-only` mode",
+    "This is a `read-only` mission",
+    "Leave the repo read-only",
+    "Leave everything read-only and explain utils.ts",
+    "Make this a read-only mission",
+    "Make it a read-only run",
+    "Remember that this session is read-only",
   ])("holds read-only in: %s", (goal) => {
     expect(writeAllowed(goal, "src/a.ts")).toBe(false);
     expect(commandAllowed(goal, "touch src/a.ts")).toBe(false);
@@ -166,9 +202,36 @@ describe("read-only and no-network are read the same way", () => {
     "The editor may be read-only at times. Fix the cursor",
     "Fix the bug where the editor opens read-only",
     "Read only the first 10 lines of log.txt, then write summary.md",
+    "Fix the read-only code editor",
+    "Add read-only code blocks to the docs",
+    "Create a read-only data table",
+    "Add a read-only audit log view",
+    "Fix the read-only review button",
+    "Make the settings page read-only",
+    "Leave read-only mode, then fix a.ts",
+    "Explain what read-only mode does",
+    "Fix the bug that happens in read-only mode",
+    'Fix the error "file is read-only" in a.ts',
+    'Rename "read-only" to "locked" in a.ts',
+    "Add a `read-only` attribute to the input",
   ])("leaves the feature alone in: %s", (goal) => {
     expect(writeAllowed(goal, "src/a.ts")).toBe(true);
     expect(asks(goal)).toBe(false);
+  });
+
+  it.each([
+    "Explain why the build fails in read-only mode",
+    "Explain what utils.ts does in read-only mode",
+    "Tell me how the parser works in read-only mode",
+    "Tell me what is wrong with utils.ts in read-only mode",
+    "Check utils.ts for bugs in read-only mode",
+    "Debug the crash in read-only mode",
+    "Make this read-only",
+    "Make the whole run read-only",
+    "Mount the repo read-only and audit it",
+  ])("asks when it could be either: %s", (goal) => {
+    expect(asks(goal)).toBe(true);
+    expect(writeAllowed(goal, "src/a.ts")).toBe(true);
   });
 
   it.each([
@@ -239,6 +302,28 @@ describe("no changes as an instruction or as a description", () => {
     "You must not change anything",
     "I don't want any changes",
     "I don't want you to edit anything",
+    "I don't want anything changed",
+    "It is important that you make no changes",
+    "It's important that no changes are made",
+    "It is important that you don't change anything",
+    "Note that no changes are allowed",
+    "Keep in mind that no changes may be made",
+    "The rule is no changes",
+    "The only rule is no changes",
+    "I'm asking for no changes",
+    "We insist on no changes",
+    "Audit a.ts, making sure no changes are made",
+    'Rule: "no changes"',
+    '"No changes" please',
+    "IMPORTANT: do not edit any files",
+    "Explain a.ts and make sure you don't change anything",
+    "Explain a.ts but be careful not to change anything",
+    "You are not allowed to change anything",
+    "Please refrain from editing files",
+    // A curly apostrophe is what phones and word processors type.
+    "Don\u2019t change anything",
+    "Don\u2019t make any changes",
+    "I don\u2019t want you to edit anything",
   ])("bans every write in: %s", (goal) => {
     expect(writeAllowed(goal, "a.ts")).toBe(false);
     expect(writeAllowed(goal, "notes/new.md")).toBe(false);
@@ -276,6 +361,20 @@ describe("no changes as an instruction or as a description", () => {
     "Update utils.ts with no changes to its formatting",
     "You should not see the dialog twice. Fix utils.ts",
     "You can't edit notes after a sync. Fix utils.ts",
+    "You can\u2019t edit notes after a sync. Fix utils.ts",
+    "Note that no changes are saved after a crash. Fix utils.ts",
+    "It is important that no edits are lost. Fix utils.ts",
+    "The problem is no edits are kept. Fix utils.ts",
+    "Make sure the script makes no changes when it is run twice",
+    "Make sure the tests do not modify utils.ts",
+    "Make sure you don't break the build, fix utils.ts",
+    "Add a mode where no changes are made",
+    "Fix the dialog that says no changes were made",
+    "The config needs no changes. Fix utils.ts",
+    'Replace "no changes" with "nothing to do" in utils.ts',
+    'Use "no changes" as the label in utils.ts',
+    'Write "no edits" to utils.ts',
+    'Title: "no changes"',
   ])("leaves the description alone in: %s", (goal) => {
     expect(writeAllowed(goal, "utils.ts")).toBe(true);
     expect(asks(goal)).toBe(false);
@@ -293,9 +392,86 @@ describe("no changes as an instruction or as a description", () => {
     "No changes without asking me first",
     "If the tests pass, make no changes. Otherwise fix utils.ts",
     "请 no changes",
+    // "Needed" says what is expected, which may or may not be a limit.
+    "Review only, no changes needed",
+    "Explain what utils.ts does, no changes needed",
+    "No edits required, just answer",
+    "No need to change anything",
+    "Do a review where no changes are made",
+    // A fault or a feature told without a word that marks it as one.
+    "The save button does nothing, no changes are written. Fix it",
+    "After an update, no changes show up. Fix utils.ts",
+    "No edits stick in the editor. Fix utils.ts",
+    "Implement dry run: print the plan, make no changes on disk",
   ])("asks when the limit has no path a gate can check: %s", (goal) => {
     expect(writeAllowed(goal, "utils.ts")).toBe(true);
     expect(asks(goal)).toBe(true);
+  });
+
+  it.each([
+    "Do not edit, rename or delete files",
+    "Do not edit, rename, or delete files",
+    "Do not create, edit or delete files. Explain utils.ts.",
+    "Do not edit, move or delete anything",
+    "Do not edit/rename/delete files",
+    "Do not rename, edit or delete any of the files",
+    "Never edit, rename or delete files",
+    "Explain utils.ts without editing, renaming or deleting files",
+    "Don't modify, just explain",
+    "Don't modify, just explain utils.ts",
+    "Do not edit, only explain utils.ts",
+    "Don't modify. Just explain utils.ts",
+    "Do not touch, just look",
+  ])("bans every write and delete of a verb without a file: %s", (goal) => {
+    const rules = extractMissionConstraints(goal);
+    expect(checkFileMutationAgainstConstraints("utils.ts", "write", rules).allowed).toBe(false);
+    expect(checkDeleteAgainstConstraints("utils.ts", rules).allowed).toBe(false);
+    for (const command of ["rm -rf ./*", "git clean -fdx"]) {
+      expect(checkCommandAgainstConstraints(command, rules).allowed, command).toBe(false);
+    }
+    expect(checkCommandAgainstConstraints("npm test", rules).allowed).toBe(true);
+    expect(rules.unparsedNegativeClauses).toEqual([]);
+  });
+
+  it("holds a list of acts to the files it names", () => {
+    const cases: [goal: string, banned: string[]][] = [
+      ["Do not modify, create or delete src/b.ts. Fix a.ts", ["src/b.ts"]],
+      ["Do not edit, delete or move the tests folder", ["tests"]],
+      ["Do not touch b.ts, c.ts, d.ts", ["b.ts", "c.ts", "d.ts"]],
+      ["Fix a.ts without editing b.ts, renaming c.ts", ["b.ts", "c.ts"]],
+      ["Leave b.ts, c.ts and d.ts untouched, fix a.ts", ["b.ts", "c.ts", "d.ts"]],
+      ["Fix a.ts and make sure you don't edit b.ts", ["b.ts"]],
+      ["Fix a.ts and don\u2019t edit b.ts", ["b.ts"]],
+      ["Fix the users' settings page. Don't edit b.ts", ["b.ts"]],
+    ];
+    for (const [goal, banned] of cases) {
+      expect(extractMissionConstraints(goal).forbiddenWritePaths, goal).toEqual(banned);
+      expect(writeAllowed(goal, "a.ts"), goal).toBe(true);
+    }
+  });
+
+  it.each([
+    "Don't edit b.ts, fix a.ts",
+    "Don't edit b.ts, just fix a.ts",
+    "Don't edit b.ts, instead update a.ts",
+    "Don't edit b.ts, then delete a.ts",
+    "Don't edit b.ts, but delete a.ts",
+    "Leave b.ts alone, delete a.ts",
+    "Fix a.ts without editing b.ts, and add a test",
+  ])("leaves the work after the rule alone in: %s", (goal) => {
+    const rules = extractMissionConstraints(goal);
+    expect(rules.forbiddenWritePaths).toEqual(["b.ts"]);
+    expect(checkDeleteAgainstConstraints("a.ts", rules).allowed).toBe(true);
+    expect(checkCommandAgainstConstraints("rm a.ts", rules).allowed).toBe(true);
+    expect(rules.unparsedNegativeClauses).toEqual([]);
+  });
+
+  it("asks whether a delete after the rule is one more banned act or the work", () => {
+    const rules = extractMissionConstraints("Do not edit b.ts, delete c.ts");
+    expect(rules.forbiddenWritePaths).toEqual(["b.ts"]);
+    expect(rules.unparsedNegativeClauses).toEqual(["delete c.ts"]);
+    // The closing "or" settles it.
+    expect(extractMissionConstraints("Do not edit b.ts or delete c.ts").forbiddenDeletePaths).toContain("c.ts");
   });
 
   it("holds a ban to the files it names", () => {
@@ -353,12 +529,36 @@ describe("no changes as an instruction or as a description", () => {
     expect(writeAllowed(`Fix a.ts${" ".repeat(500)}and do not edit b.ts`, "b.ts")).toBe(false);
   });
 
+  it("reads a long list of names or repeated phrases in time that grows with its length", () => {
+    const names = (size: number): string => Array.from({ length: size }, (_, i) => `f${i}.ts`).join(", ");
+    const growth = [
+      measureGrowth("names after a rule", (size) => `Do not edit ${names(size)}`, extractMissionConstraints, { small: 250, large: 1_000 }),
+      measureGrowth("one phrase over and over", (size) => "read-only ".repeat(size), extractMissionConstraints, { small: 500, large: 2_000 }),
+      measureGrowth("verbs after a rule", (size) => `Do not ${"edit, ".repeat(size)}or delete files`, extractMissionConstraints, { small: 250, large: 1_000 }),
+    ];
+    expect(superLinear(growth)).toEqual([]);
+  });
+
   it("still plans the work named next to a description", () => {
     const plan = decomposeNaturalLanguageGoal({
       goal: 'Append "done" to notes.txt so no edits are ever lost',
     });
     expect(plan.nodes.some((node) => JSON.stringify(node.scopedInputs).includes("notes.txt"))).toBe(true);
     expect(plan.negativeConstraints.forbidAllWrites).toBe(false);
+  });
+
+  it("plans no edit of a file the goal protects", () => {
+    for (const goal of [
+      'Don\u2019t edit a.ts. Append "x" to notes.txt',
+      'Append "x" to notes.txt, and make sure you don\'t edit a.ts',
+      'Leave b.ts, a.ts and c.ts untouched. Append "x" to notes.txt',
+    ]) {
+      const plan = decomposeNaturalLanguageGoal({ goal });
+      const planned = plan.nodes.map((node) => node.title).join(" ");
+      expect(planned, goal).toContain("notes.txt");
+      expect(planned, goal).not.toContain("a.ts");
+      expect(plan.negativeConstraints.forbiddenWritePaths, goal).toContain("a.ts");
+    }
   });
 });
 
