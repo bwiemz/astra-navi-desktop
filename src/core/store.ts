@@ -3,6 +3,7 @@ import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { detectExistingCiphertextSync } from "./cryptoPrimitives.ts";
+import { noteDatabaseOpenHere } from "./databasesOpenHere.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { EncryptedStore } from "./encryptedStore.ts";
 import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
@@ -685,6 +686,7 @@ export class HerStore {
   private readonly encryptedStoreRef: EncryptedStore | null;
   private txDepth = 0;
   private closed = false;
+  private noLongerOpen: (() => void) | null = null;
   private sealedBeforeOpen = false;
   private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
   /**
@@ -845,6 +847,7 @@ export class HerStore {
       // cleared out of the file and its side file.
       if (this.vacuumOwed()) this.runOwedVacuum(waitMs, earlier);
       this.db.exec(`PRAGMA busy_timeout = ${WRITE_WAIT_MS}`);
+      if (onDisk) this.noLongerOpen = noteDatabaseOpenHere(file);
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
@@ -1324,6 +1327,7 @@ export class HerStore {
     if (this.closed) return;
     this.closed = true;
     this.encryptedStoreRef?.unregisterAttachedStore(this);
+    this.noLongerOpen?.();
     this.statements.clear();
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
