@@ -337,7 +337,7 @@ export interface ManagedLlamaServerConfig {
   speculativeMode?: SpeculativeDecodingMode;
   /** Optional `--ctx-checkpoints <N>` override (DeltaNet/hybrid-linear models default to 16, less on machines with little RAM; pass `null` to omit). */
   ctxCheckpoints?: number | null;
-  /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported. */
+  /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported (the default goes by the context; pass `null` to omit). */
   checkpointMinStep?: number | null;
   /** Slot isolation policy for thinking turns (`"auto"` monitors slot-0 KV flushes; `"isolate-thinking"` pins slot-0 strictly to `enable_thinking: false`). */
   thinkingSlotPolicy?: ThinkingSlotPolicy;

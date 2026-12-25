@@ -27,6 +27,7 @@ import {
 } from "./omniAudio.ts";
 import type {
   AsymmetricKvEstimate,
+  LlamaServerCapabilities,
   ManagedLlamaResourceFootprint,
   ManagedLlamaResourceFootprintInput,
   ManagedLlamaServerConfig,
@@ -49,9 +50,10 @@ export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): num
 /**
  * How many recurrent-state checkpoints (`--ctx-checkpoints`) each slot of a hybrid model keeps
  * when no setting says so. Each is a whole state in host RAM (measured 50 MiB for the 9B brain,
- * 140 MiB with its draft). Replayed long, mixed and tool chats read nothing again with 16 that
- * the server's own 32 would have kept. With 12 only the tool chat did, 1 % more; with 8 up to
- * 20 %, so 8 is left to machines that have no memory to give:
+ * 140 MiB with its draft). Replayed chats read no more with 16, spaced as below, than with the
+ * server's own 32; on a card with little room (`-ub 512`) about 440 tokens more each time that a
+ * long one was made smaller. With 12 a chat read up to 15 % more, with 8 up to 20 %, so those are
+ * left to machines that have little memory to give:
  * - `<= 8 GiB` host RAM  -> 8
  * - `<= 16 GiB` host RAM -> 12
  * - `> 16 GiB` host RAM  -> 16
@@ -61,6 +63,58 @@ export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()):
   if (safeBytes <= 8 * GIB) return 8;
   if (safeBytes <= 16 * GIB) return 12;
   return 16;
+}
+
+/**
+ * How far apart, in tokens, a full slot keeps its older checkpoints (`--checkpoint-min-step`): those
+ * that lie closer to the one before are dropped first. With the server's own 8,192 that is all but
+ * the first and the newest, so a conversation that is made smaller, and is read again from the end
+ * of her instructions, starts up to a micro-batch (`-ub`) too early. This spreads them over what the
+ * conversation may fill. It must not be less: a slot full of checkpoints that are far enough apart
+ * drops its first one, and then all of her instructions are read again. Those take at least 5,500
+ * tokens, or a third of a small context, and the newest request makes up to 3 at its end.
+ */
+export function resolveDefaultCheckpointMinStep(contextSize: number, checkpoints: number): number {
+  const conversation = contextSize - Math.min(contextSize / 3, 5_500);
+  return Math.ceil(conversation / Math.max(1, checkpoints - 3));
+}
+
+/**
+ * `--ctx-checkpoints` and their spacing, each only when the server lists it. They are for models
+ * with a recurrent state (`Qwen3.5`, `Qwen3.6`, `Qwen3.8-27B`), which cannot be rolled back.
+ */
+export function resolveCtxCheckpointArgs(input: {
+  readonly config: Pick<ManagedLlamaServerConfig, "ctxCheckpoints" | "checkpointMinStep">;
+  readonly capabilities: LlamaServerCapabilities | null;
+  readonly recurrent: boolean;
+  readonly contextSize: number;
+  readonly hostRamBytes: number | undefined;
+}): { readonly ctxCheckpoints: number | null; readonly args: string[] } {
+  const { config, capabilities } = input;
+  const none = { ctxCheckpoints: null, args: [] };
+  if (capabilities?.supportsCtxCheckpoints !== true || config.ctxCheckpoints === null) return none;
+  const chosen = finiteNumber(config.ctxCheckpoints);
+  if (chosen === null && !input.recurrent) return none;
+  const count =
+    chosen === null
+      ? resolveDefaultCtxCheckpoints(input.hostRamBytes)
+      : Math.max(0, Math.min(256, Math.trunc(chosen)));
+  if (count === 0) return none;
+
+  const args = ["--ctx-checkpoints", String(count)];
+  // A number chosen by hand keeps the server's own spacing unless that is chosen too.
+  const minStep =
+    config.checkpointMinStep === undefined && chosen === null
+      ? resolveDefaultCheckpointMinStep(input.contextSize, count)
+      : finiteNumber(config.checkpointMinStep);
+  if (capabilities.supportsCheckpointMinStep === true && minStep !== null && minStep >= 0) {
+    args.push("--checkpoint-min-step", String(Math.trunc(minStep)));
+  }
+  return { ctxCheckpoints: count, args };
+}
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /**
