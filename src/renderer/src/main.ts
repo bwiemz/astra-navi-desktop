@@ -42,7 +42,7 @@ import {
   noteInMarksPanel,
   type MarksHeard,
 } from "./marksPanel.ts";
-import { renderMarkdown } from "./markdown.ts";
+import { copyCodeIn, LiveMarkdown, plainWords } from "./liveMarkdown.ts";
 import { ReplyStartTally } from "./replyStartOutcome.ts";
 import type { ControlsIslandController, StageLightingMood } from "./controlsIsland.ts";
 import type {
@@ -73,7 +73,6 @@ import { VoiceIO } from "./voice.ts";
 import { WindowBoxTracker } from "./windowBox.ts";
 import {
   createLogController,
-  enhanceCodeBlocks,
   type Detail,
   type EntryInProgress,
 } from "./main/logController.ts";
@@ -121,6 +120,7 @@ const liveScroll = element<HTMLElement>("live-scroll");
 const heard = element<HTMLElement>("heard");
 const caution = element<HTMLElement>("caution");
 const reply = element<HTMLElement>("reply");
+const replyView = new LiveMarkdown(reply);
 const trail = element<HTMLOListElement>("trail");
 const toolReceiptsEl =
   document.getElementById("tool-receipts") ??
@@ -701,13 +701,12 @@ function setReply(text: string, isError = false): void {
   if (text) liveIsLogged = false;
   caution.hidden = true; // a caution belongs to the reply it was raised about
   reply.classList.toggle("is-error", isError);
-  reply.innerHTML = renderMarkdown(text);
-  enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
+  replyView.show(text);
   syncLiveFooterVisibility();
   closeLiveOverflowMenu();
   // Something put up whole (an error, the notice) is read out once; a reply that is
   // being written is read out when it is finished, not as each word lands.
-  if (text && (isError || !busy)) replyAloud.textContent = reply.textContent ?? "";
+  if (text && (isError || !busy)) replyAloud.textContent = plainWords(reply);
   if (text) showBalloon();
 }
 
@@ -740,8 +739,7 @@ function queueRender(): void {
   requestAnimationFrame(() => {
     renderQueued = false;
     const pinned = liveScroll.scrollTop + liveScroll.clientHeight >= liveScroll.scrollHeight - 24;
-    reply.innerHTML = renderMarkdown(replyText);
-    enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
+    replyView.show(replyText);
     if (pinned) liveScroll.scrollTop = liveScroll.scrollHeight;
   });
 }
@@ -879,8 +877,10 @@ function openLinkIn(container: HTMLElement): void {
     if (link.dataset["href"]) bridge.openLink(link.dataset["href"]);
   });
 }
-openLinkIn(reply);
-openLinkIn(logList);
+for (const words of [reply, logList]) {
+  openLinkIn(words);
+  copyCodeIn(words, (code) => bridge.copyText(code));
+}
 
 // ---------- his marks ("these two", 8A) ----------
 
@@ -1233,6 +1233,7 @@ function onPresence(presence: Presence): void {
   stageVisible = presence.visible;
   webcamPausedReason = presence.webcamPausedReason ?? null;
   stage?.setVisible(presence.visible);
+  document.body.classList.toggle("is-out-of-sight", !presence.visible);
   stage?.setAsleep(presence.asleep || quietMode);
   asleep = presence.asleep;
   asleepFor = presence.asleep ? (presence.asleepFor ?? null) : null;
@@ -1380,10 +1381,9 @@ function onBrainEvent(event: BrainEvent): void {
     case "reply-end":
       reply.classList.remove("is-streaming");
       // The whole reply, read out once now that it is finished.
-      reply.innerHTML = renderMarkdown(replyText);
-      enhanceCodeBlocks(reply, (code) => bridge.copyText(code));
+      replyView.show(replyText);
       syncLiveFooterVisibility();
-      replyAloud.textContent = reply.textContent ?? "";
+      replyAloud.textContent = plainWords(reply);
       break;
     case "mood":
       setMood(event.mood);
@@ -1773,7 +1773,7 @@ function wireAiReportDialog(): void {
     if (!dialogEl.hidden) {
       // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
       // new replies arriving while the user types a note never overwrite what they reported.
-      snapshotReply = document.getElementById("reply")?.textContent ?? "";
+      snapshotReply = plainWords(reply);
       // His words only: the muted "heard as" note is the window's, not his.
       const heardCopy = document.getElementById("heard")?.cloneNode(true) as
         | HTMLElement

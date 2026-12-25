@@ -80,30 +80,6 @@ export interface LogController {
   getEntriesShown(): number;
 }
 
-/** Adds one-click Copy buttons to fenced code blocks without altering renderMarkdown(). */
-export function enhanceCodeBlocks(container: HTMLElement, onCopy: (code: string) => void): void {
-  for (const pre of container.querySelectorAll("pre")) {
-    const code = pre.querySelector("code");
-    if (!code || pre.parentElement?.classList.contains("code-block-wrap")) continue;
-    const wrap = document.createElement("div");
-    wrap.className = "code-block-wrap";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "code-copy-btn";
-    btn.textContent = "Copy";
-    btn.setAttribute("aria-label", "Copy code block");
-    btn.addEventListener("click", () => {
-      onCopy(code.textContent ?? "");
-      btn.textContent = "Copied";
-      window.setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1400);
-    });
-    pre.parentNode?.insertBefore(wrap, pre);
-    wrap.append(pre, btn);
-  }
-}
-
 export function createLogController(deps: LogControllerDeps): LogController {
   const { bridge, logList, reply, caution } = deps;
   const unspokenReplies = new Set<string>();
@@ -128,6 +104,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
   let logPinned = true;
   let logLastTop = 0;
+  /** The frame in which the end of the list is looked for again (`stayAtEnd`), or null. */
+  let settling: number | null = null;
 
   function logItem(className: string): HTMLLIElement {
     const item = document.createElement("li");
@@ -194,9 +172,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
 
   function herElement(entry: LogEntry): HTMLLIElement {
     const words = document.createElement("div");
-    words.className = entry.isError ? "reply is-error" : "reply";
+    words.className = entry.isError ? "reply rich is-error" : "reply rich";
     words.innerHTML = renderMarkdown(entry.reply);
-    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
     const meta = document.createElement("div");
     meta.className = "log-meta";
     const time = document.createElement("time");
@@ -362,7 +339,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       drawn.nodes.push(added);
       if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }
 
   function showDetail(replyId: string, detail: Detail): void {
@@ -386,19 +363,38 @@ export function createLogController(deps: LogControllerDeps): LogController {
       const top = logList.scrollTop;
       if (logList.clientHeight > 0) {
         if (top + logList.clientHeight >= logList.scrollHeight - 40) logPinned = true;
-        else if (top < logLastTop) logPinned = false;
+        else if (top < logLastTop && settling === null) logPinned = false;
       }
       logLastTop = top;
     },
     { passive: true },
   );
   new ResizeObserver(() => {
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }).observe(logList);
+
+  /**
+   * Rows out of sight are not laid out and only have an estimated height (style.css); one coming
+   * into view gets its own a frame later. So the end is looked for again until it stays put.
+   */
+  function stayAtEnd(): void {
+    if (settling !== null) cancelAnimationFrame(settling);
+    let height = 0;
+    let unchanged = 0;
+    const look = (): void => {
+      settling = null;
+      if (!logPinned) return;
+      unchanged = logList.scrollHeight === height ? unchanged + 1 : 0;
+      height = logList.scrollHeight;
+      logList.scrollTop = height;
+      if (logList.clientHeight > 0 && unchanged < 3) settling = requestAnimationFrame(look);
+    };
+    look();
+  }
 
   function logToEnd(): void {
     logPinned = true;
-    logList.scrollTop = logList.scrollHeight;
+    stayAtEnd();
   }
 
   function logItemKind(item: Element): LogItemKind {
@@ -421,7 +417,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
       entriesShown -= 1;
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }
 
   async function loadHistory(): Promise<void> {

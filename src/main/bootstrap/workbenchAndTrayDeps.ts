@@ -35,6 +35,7 @@ import { registerMcpDirectoryIpc } from "../mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "../mcpIpc.ts";
 import { registerPluginConnectionsIpc } from "../pluginConnectionsIpc.ts";
 import type { SettingsController } from "../settingsIpc.ts";
+import { canBeSeen } from "../stageWindow.ts";
 import type { WorkbenchDeps } from "../workbenchIpc.ts";
 
 export function buildWorkbenchControllerDeps(ctx: {
@@ -177,7 +178,7 @@ export function emitStagePresenceBundle(ctx: {
     ? 0
     : (daemon?.getSafetyHandle()?.grantStore.activeCount() ?? 0);
   ctx.sendToWindow("stage:presence", {
-    visible: ctx.mainWindow?.isVisible() ?? false,
+    visible: ctx.mainWindow ? canBeSeen(ctx.mainWindow) : false,
     asleep: ctx.brainAsleep,
     ...(ctx.brainAsleep && ctx.asleepFor !== undefined ? { asleepFor: ctx.asleepFor } : {}),
     webcamPausedReason: ctx.webcamPausedReason,

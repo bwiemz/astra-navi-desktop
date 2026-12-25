@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
 
+/** A block of code as it is shown: what it is written in and Copy above it. */
+const codeBox = (label: string, code: string): string =>
+  `<div class="code-box"><div class="code-head"><span class="code-label">${label}</span>` +
+  '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
+  `<pre><code>${code}</code></pre></div>`;
+
 describe("renderMarkdown", () => {
   it("escapes markup in the assistant's text", () => {
     const html = renderMarkdown('<img src=x onerror="alert(1)"> & <script>');
@@ -25,8 +31,8 @@ describe("renderMarkdown", () => {
   });
 
   it("renders fenced code, including one that is still streaming", () => {
-    expect(renderMarkdown("```sh\necho <hi>\n```")).toBe("<pre><code>echo &lt;hi&gt;</code></pre>");
-    expect(renderMarkdown("```\nhalf")).toBe("<pre><code>half</code></pre>");
+    expect(renderMarkdown("```sh\necho <hi>\n```")).toBe(codeBox("sh", "echo &lt;hi&gt;"));
+    expect(renderMarkdown("```\nhalf")).toBe(codeBox("Code", "half"));
   });
 
   it("only links web addresses, and never as a live href", () => {
@@ -210,10 +216,191 @@ describe("renderMarkdown", () => {
 
   it("takes the characters that turn text around out of fenced code too", () => {
     const html = renderMarkdown("```\nrm -rf ‮fdp.txt‬ build ⁦x⁩\n```");
-    expect(html).toBe("<pre><code>rm -rf fdp.txt build x</code></pre>");
+    expect(html).toBe(codeBox("Code", "rm -rf fdp.txt build x"));
     // Everything else in a fence stays letter for letter.
     expect(renderMarkdown("```\n  a  <b> &amp; **c**\n```")).toBe(
-      "<pre><code>  a  &lt;b&gt; &amp;amp; **c**</code></pre>",
+      codeBox("Code", "  a  &lt;b&gt; &amp;amp; **c**"),
     );
+  });
+
+  it("shows headings in two sizes, and only where the marks are followed by words", () => {
+    expect(renderMarkdown("# One #\ntext\n### Three\n#hash #tag")).toBe(
+      "<h3>One</h3><p>text</p><h4>Three</h4><p>#hash #tag</p>",
+    );
+    expect(renderMarkdown("## <b>**x**")).toBe("<h3>&lt;b&gt;<strong>x</strong></h3>");
+  });
+
+  it("slants, strikes and nests emphasis", () => {
+    expect(renderMarkdown("***a* b** and ***a** b* and **5 * 3**")).toBe(
+      "<p><strong><em>a</em> b</strong> and <em><strong>a</strong> b</em> and <strong>5 * 3</strong></p>",
+    );
+    expect(renderMarkdown("*a* _b_ ***c*** ~~d~~ **e *f* g** *h **i***")).toBe(
+      "<p><em>a</em> <em>b</em> <strong><em>c</em></strong> <del>d</del> " +
+        "<strong>e <em>f</em> g</strong> <em>h <strong>i</strong></em></p>",
+    );
+  });
+
+  it("leaves sums, names, faces and escaped marks alone", () => {
+    for (const text of [
+      "5 * 3 * 2 ** 4 ** 1",
+      "snake_case_name and __init__ and MAX_SIZE_",
+      "^_^ hello ^_^ -_- so -_-",
+      "yay~~you~~",
+      "~~ no ~~",
+    ]) {
+      expect(renderMarkdown(text)).toBe(`<p>${text}</p>`);
+    }
+    expect(renderMarkdown(">_< hi >_<")).toBe("<p>&gt;_&lt; hi &gt;_&lt;</p>");
+    const escaped = renderMarkdown("\\*not\\* \\_this\\_");
+    expect(escaped).not.toContain("<em>");
+    expect(escaped).not.toContain("\\");
+  });
+
+  it("puts lists inside each other, and code and further paragraphs into an item", () => {
+    expect(renderMarkdown("1. a\n   - b\n   - c\n2. d")).toBe(
+      "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>",
+    );
+    expect(renderMarkdown("1. a\n   ```sh\n   ls\n     -l\n   ```\n2. b")).toBe(
+      `<ol><li>a${codeBox("sh", "ls\n  -l")}</li><li>b</li></ol>`,
+    );
+    expect(renderMarkdown("- a\n\n  more\n\n- b\n\nafter")).toBe(
+      "<ul><li><p>a</p><p>more</p></li><li>b</li></ul><p>after</p>",
+    );
+  });
+
+  it("keeps the numbers a list was given", () => {
+    expect(renderMarkdown("1. a\n```\nx\n```\n2. b")).toBe(
+      `<ol><li>a</li></ol>${codeBox("Code", "x")}<ol start="2"><li>b</li></ol>`,
+    );
+    expect(renderMarkdown("3. c\n2. b\n1. a")).toBe(
+      '<ol start="3"><li>c</li><li value="2">b</li><li value="1">a</li></ol>',
+    );
+    // All written "1.", which Markdown counts up by itself.
+    expect(renderMarkdown("1. a\n1. b\n1. c")).toBe("<ol><li>a</li><li>b</li><li>c</li></ol>");
+  });
+
+  it("shows a task list's boxes with a word for each", () => {
+    expect(renderMarkdown("- [ ] buy\n- [x] *cook*\n- [y] no")).toBe(
+      '<ul><li class="task"><span class="task-mark" role="img" aria-label="Not done"></span>buy</li>' +
+        '<li class="task"><span class="task-mark is-done" role="img" aria-label="Done"></span><em>cook</em></li>' +
+        "<li>[y] no</li></ul>",
+    );
+  });
+
+  it("shows quotes and lines, and not a face as a quote", () => {
+    expect(renderMarkdown("> a **b**\n> - c\nafter\n---")).toBe(
+      "<blockquote><p>a <strong>b</strong></p><ul><li>c</li></ul></blockquote><p>after</p><hr>",
+    );
+    expect(renderMarkdown(">w< hi")).toBe("<p>&gt;w&lt; hi</p>");
+  });
+
+  it("shows a table with its head and its columns' sides", () => {
+    expect(
+      renderMarkdown("| A | *B* | C |\n|:--|:-:|--:|\n| 1 | `a\\|b` | 3<br>4 |\n| <i> |\nafter"),
+    ).toBe(
+      '<div class="table-box"><table><thead><tr><th scope="col">A</th>' +
+        '<th scope="col" class="is-centred"><em>B</em></th><th scope="col" class="num">C</th></tr></thead>' +
+        '<tbody><tr><td>1</td><td class="is-centred"><code>a|b</code></td><td class="num">3<br>4</td></tr>' +
+        '<tr><td>&lt;i&gt;</td><td class="is-centred"></td><td class="num"></td></tr></tbody></table></div>' +
+        "<p>after</p>",
+    );
+    // A row with more cells than columns loses none of its words.
+    expect(renderMarkdown("a|b\n-|-\n1|2|3")).toContain("<td>1</td><td>2 | 3</td>");
+    // Bars alone are no table.
+    expect(renderMarkdown("a | b\n1 | 2")).toBe("<p>a | b<br>1 | 2</p>");
+    expect(renderMarkdown("a | b | c\n--- | ---")).not.toContain("<table");
+  });
+
+  it("names what code is written in, whatever stands there", () => {
+    expect(renderMarkdown('```c++ title="<x>"\n1\n```')).toBe(codeBox("c++", "1"));
+    expect(renderMarkdown('```"><img src=x>\n1\n```')).toBe(codeBox("Code", "1"));
+    expect(renderMarkdown("~~~py\n```\n~~~")).toBe(codeBox("py", "```"));
+    expect(renderMarkdown("````md\n```js\n```\n````")).toBe(codeBox("md", "```js\n```"));
+    expect(renderMarkdown("```not a block``` here")).toBe("<p><code>not a block</code> here</p>");
+  });
+
+  it("makes a web address in the words a link too, without the full stop after it", () => {
+    const html = renderMarkdown("See https://example.com/a_b_c. (Or <https://example.org/(x)>)");
+    expect(html).toContain('data-href="https://example.com/a_b_c" title=');
+    expect(html).toContain("</a>. (Or <a ");
+    expect(html).toContain('data-href="https://example.org/(x)" title=');
+    expect(html).not.toMatch(/<a href="(?!#")/);
+    // What main would not open is not offered: this computer, this home, a name before an @.
+    for (const address of [
+      "http://localhost:3000/",
+      "http://192.168.1.10:8006",
+      "https://bank.example@evil.example/",
+      "https://example.com/\u200Ba",
+    ]) {
+      expect(renderMarkdown(`at ${address} now`), address).not.toContain("<a ");
+    }
+  });
+
+  it("names the site beside a bare address written to look like another", () => {
+    expect(renderMarkdown("https://www.\u0430pple.com/")).toContain(
+      '<span class="link-host"> (<bdi>www.xn--pple-43d.com</bdi>)</span>',
+    );
+  });
+
+  it("follows a link whose address holds round brackets, and drops its title", () => {
+    const html = renderMarkdown('[a](https://en.example/Foo_(bar) "hover") b)');
+    expect(html).toContain(
+      'data-href="https://en.example/Foo_(bar)" title="https://en.example/Foo_(bar)"',
+    );
+    expect(html).toContain(" b)</p>");
+    expect(html).not.toContain("hover");
+  });
+
+  it("never fetches a picture: it is a link to one", () => {
+    const html = renderMarkdown(
+      "![a cat](https://example.com/cat.png) ![](https://example.com/b.png)",
+    );
+    expect(html).not.toMatch(/<img|src=/);
+    expect(html).toContain("<bdi>a cat</bdi></a>");
+    expect(html).toContain("<bdi>https://example.com/b.png</bdi></a>");
+  });
+
+  it("writes no markup but its own, whatever it is given", () => {
+    const html = renderMarkdown(
+      [
+        "# <h1 onclick=x>",
+        "- [x] <li style=x>",
+        "> <blockquote cite=x>",
+        '| <td onload="x"> | b |',
+        "|---|---|",
+        "| <script>x</script> | </td></table><img src=x onerror=y> |",
+        "```</code></pre><img src=x>",
+        "</code></pre><img src=x>",
+        "```",
+        "**<b>** _<i>_ `<s>` ~~<u>~~ [<a>](https://e.example/<x>)",
+      ].join("\n"),
+    );
+    const tags = new Set([...html.matchAll(/<\/?([a-z0-9]+)/g)].map((found) => found[1]));
+    const own =
+      "p h3 h4 ul ol li a bdi span strong em del code pre blockquote div button table thead tbody tr th td br hr";
+    for (const tag of tags) expect(own.split(" ")).toContain(tag);
+    expect(html.replace(/<[^>]*>/g, "")).not.toMatch(/[<>]/);
+    expect(html).not.toMatch(/<[^>]*\s(?:on\w+|style|src)=/);
+  });
+
+  it("takes no long time over text made to be slow", () => {
+    const slow = [
+      "[".repeat(20_000),
+      '[a](https://x.example "'.repeat(3_000),
+      `https://a.example/${"(".repeat(10_000)}${")".repeat(20_000)}`,
+      "` `` ``` ".repeat(4_000),
+      "**a ***b ~~c _d ".repeat(4_000),
+      "*b**c ".repeat(6_000),
+      "> ".repeat(20_000),
+      "- ".repeat(20_000),
+      `${"|".repeat(20_000)}\n${"|-".repeat(10_000)}`,
+      `- a\n${"\n".repeat(50_000)}b`,
+      `# a${" #".repeat(20_000)} b`,
+    ];
+    const before = process.cpuUsage();
+    for (const text of slow) renderMarkdown(text);
+    const used = process.cpuUsage(before);
+    // About 0.05 s here; a rule that goes over the text once per mark needs many seconds.
+    expect((used.user + used.system) / 1e6).toBeLessThan(3);
   });
 });
