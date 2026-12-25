@@ -523,7 +523,11 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
     });
     const unverifiedRes = enforceOutcomeSpeechHonesty("I sent it to Mom.", unverifiedLedger);
     expect(unverifiedRes.guarded).toBe(true);
-    expect(unverifiedRes.replyText).toContain("delivery not verified yet");
+    expect(unverifiedRes.replyText).toBe("I tried to send it to Mom, but I can't confirm it.");
     expect(unverifiedRes.recommendedState).not.toBe("verified_complete");
+    // Nobody tried to reach Bob, and what is said of him stays as it is when it is checked again.
+    const toBob = enforceOutcomeSpeechHonesty("I sent it to Mom, and I emailed Bob.", unverifiedLedger).replyText;
+    expect(toBob).toBe("I tried to send it to Mom, but I can't confirm it, and I can't confirm having emailed Bob.");
+    expect(enforceOutcomeSpeechHonesty(toBob, unverifiedLedger).replyText).toBe(toBob);
   });
 });

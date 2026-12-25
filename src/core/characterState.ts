@@ -1029,7 +1029,7 @@ function rewriteClauseForLedger(
         .replace(/\s+/g, " ")
         .trimEnd();
     }
-    return `${leadingSpace}${cleanPrefix} did not ${baseInfinitive(rule.verb)}${cleanTail} ${suffix}`
+    return `${leadingSpace}${cleanPrefix} did not ${baseInfinitive(verbLower, rule.verb)}${cleanTail} ${suffix}`
       .replace(/\s+/g, " ")
       .trimEnd();
   }
@@ -1037,7 +1037,7 @@ function rewriteClauseForLedger(
   if (summary.failed.length > 0) {
     const suffix = "(failed — not completed)";
     if (isBareStart) {
-      return `${leadingSpace}Could not ${baseInfinitive(rule.verb)}${cleanTail} ${suffix}`
+      return `${leadingSpace}Could not ${baseInfinitive(verbLower, rule.verb)}${cleanTail} ${suffix}`
         .replace(/\s+/g, " ")
         .trimEnd();
     }
@@ -1046,7 +1046,7 @@ function rewriteClauseForLedger(
         .replace(/\s+/g, " ")
         .trimEnd();
     }
-    return `${leadingSpace}${cleanPrefix} could not ${baseInfinitive(rule.verb)}${cleanTail} ${suffix}`
+    return `${leadingSpace}${cleanPrefix} could not ${baseInfinitive(verbLower, rule.verb)}${cleanTail} ${suffix}`
       .replace(/\s+/g, " ")
       .trimEnd();
   }
@@ -1059,12 +1059,29 @@ function rewriteClauseForLedger(
       .replace(/\s+/g, " ")
       .trimEnd();
   }
-  return `${leadingSpace}${cleanPrefix} attempted to ${baseInfinitive(rule.verb)}${cleanTail} ${suffix}`
-    .replace(/\s+/g, " ")
-    .trimEnd();
+  // Of a call to somebody else she did not even try: the message went to his phone, and not to Bob.
+  const tried = summary.executedUnverified.filter((r) => rule.allowedDomains.includes(r.domain));
+  if (tried.length === 0 || (extractTargetTokens(cleanTail).length > 0 && !matchesAnyTarget(cleanTail, tried))) {
+    return `${leadingSpace}I can't confirm having ${verbLower}${cleanTail.trimEnd()}`;
+  }
+  return `${leadingSpace}${cleanPrefix} tried to ${baseInfinitive(verbLower, rule.verb)}${cleanTail.trimEnd()}, but I can't confirm it`.replace(
+    /\s+/g,
+    " ",
+  );
 }
 
-function baseInfinitive(verb: ClaimedDeliveryVerb): string {
+/** "Emailed" is for a person, and "send Bob" is not what she says. */
+const INFINITIVES: ReadonlyMap<string, string> = new Map([
+  ["emailed", "email"],
+  ["messaged", "message"],
+  ["texted", "text"],
+  ["delivered", "deliver"],
+  ["dispatched", "dispatch"],
+]);
+
+function baseInfinitive(said: string, verb: ClaimedDeliveryVerb): string {
+  const own = INFINITIVES.get(said);
+  if (own !== undefined) return own;
   switch (verb) {
     case "sent":
       return "send";

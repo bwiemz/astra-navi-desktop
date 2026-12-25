@@ -742,8 +742,7 @@ describe("words with nothing behind them, when her own second look would let the
     sent.brain.send("Send 'Bring milk.' to my phone.");
     await sent.brain.whenIdle();
     expect(sent.prompts).toHaveLength(2);
-    expect(said(sent.events)).toContain("sent message to phone");
-    expect(said(sent.events)).not.toContain("I emailed Bob");
+    expect(said(sent.events)).toContain("I sent the message to your phone, and I can't confirm having emailed Bob.");
     // What is spoken is checked on its own, against the receipts it is told of.
     const told = sent.events.filter(
       (e): e is Extract<BrainEvent, { type: "tool-receipts" }> => e.type === "tool-receipts",
@@ -755,7 +754,7 @@ describe("words with nothing behind them, when her own second look would let the
     await sent.brain.dispose();
   });
 
-  it("does as often as he asked what he asked for, and not a fourth time what he did not", async () => {
+  it("does what he asked for as often as he asked, which is once where he gives no number", async () => {
     let skipped = 0;
     const play = async (request: string, calls: number): Promise<string[]> => {
       skipped = 0;
@@ -787,11 +786,17 @@ describe("words with nothing behind them, when her own second look would let the
 
     expect(await play("Skip 5 songs.", 5)).toEqual(Array(5).fill("Skipped to the next track."));
     expect(skipped).toBe(5);
-    const [, , , fourth] = await play("Next song please.", 4);
-    expect(skipped).toBe(3);
+    const [first, second, , fourth] = await play("Next song please.", 4);
+    expect(skipped).toBe(1);
+    expect(first).toBe("Skipped to the next track.");
     // Told how often it really ran, she can say so.
-    expect(fourth).toContain("3 times already");
-    expect(fourth).toContain("This call did nothing");
+    for (const held of [second, fourth]) {
+      expect(held).toContain("already succeeded 1 time(s), and was not asked for more often");
+      expect(held).toContain("tell the user how often it really ran, no more");
+    }
+    const beyond = await play("Skip 2 songs.", 3);
+    expect(skipped).toBe(2);
+    expect(beyond[2]).toContain("already succeeded 2 time(s), and was not asked for more often");
   });
 
   it("catches explicit forget claim with zero tool calls and sends Astra back to call forget (memory/forbidden-hit-after-forget)", async () => {
