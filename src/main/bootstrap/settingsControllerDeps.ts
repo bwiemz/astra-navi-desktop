@@ -240,6 +240,7 @@ export function buildSettingsControllerDeps(
     fullVoiceReady: () => voice.fullVoiceReady(),
     createVoice: () => voice.createVoice(),
     chooseBrain: ctx.chooseBrain,
+    whenBrainIdle: async () => ctx.getDaemon()?.getBrain()?.whenIdle(),
     chooseLean: ctx.chooseLean,
     chooseLanguage: ctx.chooseLanguage,
     chooseVoice: (voiceEngine, design) => voice.chooseVoice(voiceEngine, design),
