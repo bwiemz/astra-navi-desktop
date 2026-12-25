@@ -166,6 +166,39 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
     expect(await away.wronglyAnswered("shows what git brings back", namesIt)).toEqual([]);
   }, 120_000);
 
+  it("is a question when only one way the line may go leads there", async () => {
+    const repository = new Repository("either");
+    repository.history((round) => repository.putPrivate(`PRIV${round}`));
+    const either = "D=app; if [ -f nope ]; then D=taxes; fi";
+    for (const rest of [
+      "cat $D/*",
+      "grep -rn TODO $D",
+      "f() { cat $1/*; }; f $D",
+      "E=$D/*; cat $E",
+      "for f in $D/*; do cat $f; done",
+    ]) {
+      const answer = await repository.answer(`${either}; ${rest}`);
+      expect(answer, rest).toMatch(/^This may include "[^"]+", which your privacy rule/);
+      const each = `for D in app taxes; do ${rest}; done`;
+      expect(await repository.answer(each), each).toMatch(/^Refused/);
+      expect(await repository.answer(`${either}; D=docs; ${rest}`), rest).toBe("nothing");
+    }
+    for (const some of ["ls | head -1", "ls | grep -v taxes", "ls | sort | tail -n 1"]) {
+      for (const line of [
+        `grep -r x $(${some})`,
+        `D=$(${some}); grep -r x $D`,
+        `${some} | xargs grep -r x`,
+        `${some} | xargs -I{} grep -r x {}`,
+        `${some} | while read f; do grep -r x $f; done`,
+      ]) {
+        const answer = await repository.answer(line);
+        expect(answer, line).toMatch(/^This may include "taxes", which your privacy rule/);
+        const all = line.replace(some, "ls | sort");
+        expect(await repository.answer(all), all).toMatch(/^Refused/);
+      }
+    }
+  }, 120_000);
+
   it("comes with a command that leaves the folder out, which is let through", async () => {
     const repository = new Repository("offered");
     repository.history((round) => repository.putPrivate(`PRIV${round}`));

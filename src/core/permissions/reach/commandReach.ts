@@ -71,6 +71,8 @@ interface ShellState {
   before: readonly Folder[] | null;
   stack: readonly (readonly Folder[])[];
   variables: ReadonlyMap<string, readonly string[]>;
+  /** Those of them that have one of their values only, by which way the line went. */
+  undecided: ReadonlySet<string>;
   input: Input;
   /** Files the line itself writes, with what it writes there; null when that is not known. */
   files: ReadonlyMap<string, string | null>;
@@ -106,6 +108,8 @@ interface Frame {
 interface Said {
   names: readonly string[];
   text: string | undefined;
+  /** True when it may well be only some of the names. */
+  some?: true;
 }
 
 const NO_INPUT: Input = { piped: false, names: [ANY] };
@@ -114,6 +118,8 @@ const NOTHING: Said = { names: [], text: "" };
 const MAX_VALUES = 32;
 const MAX_FOLDERS = 16;
 const MAX_DEPTH = 10;
+/** Lines one command may be, by what its words may stand for, that are followed one by one. */
+const MOST_LINES = 1_000;
 /** Rounds of a loop that are followed one by one before any number of them is allowed for. */
 const MAX_ROUNDS = 3;
 /**
@@ -203,6 +209,7 @@ export function commandReach(
     before: null,
     stack: [],
     variables: new Map(),
+    undecided: new Set(),
     input: NO_INPUT,
     files: new Map(),
     made: new Set(),
@@ -270,9 +277,13 @@ function eitherFile(a: ShellState["files"], b: ShellState["files"]): ShellState[
 function either(a: ShellState | null, b: ShellState | null): ShellState | null {
   if (!a || !b || a === b) return a ?? b;
   const variables = new Map(a.variables);
+  const undecided = new Set([...a.undecided, ...b.undecided]);
   for (const name of new Set([...a.variables.keys(), ...b.variables.keys()])) {
-    const values = union(a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY]);
+    const [one, other] = [a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY]];
+    if (one === other) continue;
+    const values = union(one, other);
     variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
+    if (values.length > Math.min(one.length, other.length)) undecided.add(name);
   }
   return {
     ...a,
@@ -280,6 +291,7 @@ function either(a: ShellState | null, b: ShellState | null): ShellState | null {
     before: a.before && b.before ? allFolders(a.before, b.before) : (a.before ?? b.before),
     stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
     variables,
+    undecided,
     files: a.files === b.files ? a.files : eitherFile(a.files, b.files),
     made: a.made === b.made ? a.made : new Set([...a.made, ...b.made]),
     wrote: a.wrote || b.wrote,
@@ -361,6 +373,8 @@ class LineReader {
   private readonly texts = new Set<string>();
   /** Above 0 while something is followed that the line need not run. */
   private guessing = 0;
+  /** What is followed has only one of the values it is followed with. */
+  private isUndecided = false;
   /** Something has run by now, wherever on the line, that may have made files or folders. */
   private acted = false;
   private frames: Frame[] = [];
@@ -517,17 +531,19 @@ class LineReader {
     return { ...state, variables };
   }
 
-  private prints(names: readonly string[], text?: string): void {
-    this.printed = names.length === 0 ? NOTHING : { names, text };
+  private prints(names: readonly string[], text?: string, some?: true): void {
+    this.printed = names.length === 0 ? NOTHING : { names, text, ...(some ? { some } : {}) };
   }
 
   /** Runs commands of which each prints its part of what is read after them. */
   private inTurn<T>(run: (one: <R>(command: () => R) => R) => T): T {
     let names: readonly string[] = [];
     let text: string | undefined = "";
+    let some: true | undefined;
     const result = run((command) => {
       this.printed = UNKNOWN;
       const left = command();
+      some ??= this.printed.some;
       names = union(names, this.printed.names);
       const more = this.printed.text;
       text =
@@ -541,7 +557,7 @@ class LineReader {
       if (text !== undefined && !this.spend(text.length)) text = undefined;
       return left;
     });
-    this.printed = { names: names.length > MAX_VALUES ? [ANY] : names, text };
+    this.prints(names.length > MAX_VALUES ? [ANY] : names, text, some);
     return result;
   }
 
@@ -702,7 +718,12 @@ class LineReader {
       this.scriptsOf(tree.values, state);
       const values = this.expandAll(tree.values, state);
       this.add(state, this.namedPaths(values, false));
-      start = this.withVariable(state, tree.variable, tree.values.length === 0 ? [ANY] : values);
+      start = this.withVariable(
+        state,
+        tree.variable,
+        tree.values.length === 0 ? [ANY] : values,
+        tree.values.some((word) => this.hasOneOf(word, state)),
+      );
     }
     const { condition } = tree;
     /** How the shell is once the loop is over. */
@@ -744,8 +765,24 @@ class LineReader {
     }
   }
 
-  private asInput({ names, text }: Said): Input {
-    return { piped: true, names, ...(text === undefined ? {} : { text }) };
+  private asInput({ names, text, some }: Said): Input {
+    return {
+      piped: true,
+      names,
+      ...(text === undefined ? {} : { text }),
+      ...(some ? { some } : {}),
+    };
+  }
+
+  /** Whether a word is only one of the things it may stand for. */
+  private hasOneOf({ parts = [] }: ShellWord, { undecided }: ShellState): boolean {
+    return parts.some((part) =>
+      part.kind === "variable"
+        ? undecided.has(part.name)
+        : part.kind === "unknown" &&
+          part.script !== undefined &&
+          this.outputs.get(part.script)?.some === true,
+    );
   }
 
   /** What is fed to a command as it stands on the line. */
@@ -874,11 +911,24 @@ class LineReader {
 
   private simple(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
     this.spend(PER_COMMAND * state.folders.length);
-    this.scriptsOf([...node.assignments, ...node.words], state);
-    this.scriptsOf(
-      node.redirects.map(({ target }) => target),
-      state,
+    const words = [...node.words, ...node.redirects.map(({ target }) => target)];
+    this.scriptsOf([...node.assignments, ...words], state);
+    return this.withOneOf(
+      words.some((word) => this.hasOneOf(word, state)),
+      () => this.follows(node, state),
     );
+  }
+
+  /** Follows what has, if `isOne`, only one of the values it is followed with. */
+  private withOneOf<T>(isOne: boolean, run: () => T): T {
+    const before = this.isUndecided;
+    this.isUndecided ||= isOne;
+    const result = run();
+    this.isUndecided = before;
+    return result;
+  }
+
+  private follows(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
     for (const { document } of node.redirects) {
       for (const line of document?.scripts ?? []) this.script(line, state);
     }
@@ -933,7 +983,9 @@ class LineReader {
         ...after,
         input: state.input,
         files: this.withFiles(after, written, args.length === 0 ? null : (text ?? null)),
-        variables: after.variables === local.variables ? state.variables : after.variables,
+        ...(after.variables === local.variables
+          ? { variables: state.variables, undecided: state.undecided }
+          : {}),
       };
     const { yes, no, expect } = outcome;
     const left = yes === no ? back(yes) : null;
@@ -950,14 +1002,24 @@ class LineReader {
       const called = state.functions.get(line[0] ?? "");
       return called ? this.call(called, state, line.slice(1)) : this.invoke(line, state);
     };
-    const most = Math.max(1, ...words.map((choices) => choices.length));
     // What reads files reads all of the names it may be given; a script is one of them.
-    const isLine = (words[0]?.length ?? 1) > 1 || runsLines(verbOf(args[0] ?? ""));
-    if (most === 1 || !isLine) return run(args);
+    const verb = args[0] ?? "";
+    const isLine =
+      (words[0]?.length ?? 1) > 1 || state.functions.has(verb) || runsLines(verbOf(verb));
+    const lines = words.reduce((count, choices) => count * Math.max(1, choices.length), 1);
+    if (lines === 1 || !isLine) return run(args);
+    if (lines > MOST_LINES) this.missed();
     return this.inTurn((one) => {
       let after: ShellState | null = null;
-      for (let at = 0; at < most; at += 1) {
-        const line = words.flatMap((choices) => choices[Math.min(at, choices.length - 1)] ?? []);
+      for (let at = 0; at < Math.min(lines, MOST_LINES); at += 1) {
+        if (!this.spend(args.length)) break;
+        // Each choice of one word with each of the others.
+        let left = at;
+        const line = words.flatMap((choices) => {
+          const choice = choices[left % choices.length];
+          left = Math.floor(left / Math.max(1, choices.length));
+          return choice ?? [];
+        });
         after = either(after, settled(one(() => run(line))));
       }
       return same(after ?? state);
@@ -1020,13 +1082,24 @@ class LineReader {
     const values = this.values(word, state).map((value) =>
       value.slice(skip).replaceAll(SPLIT, " "),
     );
-    return this.withVariable(state, name[1], values);
+    return this.withVariable(state, name[1], values, this.hasOneOf(word, state));
   }
 
-  private withVariable(state: ShellState, name: string, values: readonly string[]): ShellState {
+  private withVariable(
+    state: ShellState,
+    name: string,
+    values: readonly string[],
+    isUndecided = false,
+  ): ShellState {
     const kept =
       values.length > MAX_VALUES || !this.spend(state.variables.size + 1) ? [ANY] : values;
-    return { ...state, variables: new Map(state.variables).set(name, kept) };
+    let { undecided } = state;
+    if (undecided.has(name) !== isUndecided) {
+      undecided = new Set(undecided);
+      if (isUndecided) undecided.add(name);
+      else undecided.delete(name);
+    }
+    return { ...state, variables: new Map(state.variables).set(name, kept), undecided };
   }
 
   /** `source FILE`: its commands run in this shell. */
@@ -1154,7 +1227,10 @@ class LineReader {
       const names = args.filter((arg) => /^[A-Za-z_]\w*$/.test(arg));
       const values =
         names.length > 1 && !state.input.names.includes(SEEN) ? [ANY] : this.linesIn(state.input);
-      return same(names.reduce((after, name) => this.withVariable(after, name, values), state));
+      const { some } = state.input;
+      return same(
+        names.reduce((after, name) => this.withVariable(after, name, values, some), state),
+      );
     }
     if (verb === "set") {
       const on = args.some(
@@ -1268,7 +1344,9 @@ class LineReader {
     let words = parsed.remaining.map(({ value }) => value);
     const own = args.slice(1, args.length - words.length);
     if (parsed.stoppedEarly) while (words[0]?.startsWith("-")) words = words.slice(1);
-    if (verb === "xargs") return this.xargs(own, words, state);
+    if (verb === "xargs") {
+      return this.withOneOf(state.input.some === true, () => this.xargs(own, words, state));
+    }
     // `sudo -s`, `su`: a shell, fed with whatever comes in.
     if (words.length === 0) {
       return /^(?:su|sudo|doas)$/.test(verb) ? this.runsInput(state) : same(state);
@@ -1368,7 +1446,7 @@ class LineReader {
     const reading = fileReading(verb, rest, input);
     if (reading) {
       const { prints, text = reading.text } = this.handedOn(verb, rest, state) ?? reading;
-      this.prints(prints ?? [ANY], text);
+      this.prints(prints ?? [ANY], text, reading.some);
     }
     const operands = reading?.operands ?? [];
     if (verb === "find") this.findRuns(rest, state);
@@ -1489,7 +1567,11 @@ class LineReader {
       from === undefined
         ? this.located(text, folder, true)
         : locate(text, from, loose ?? false, this.home);
-    return { ...target, ...how, ...(this.guessing > 0 ? { unsure: true } : {}) };
+    return {
+      ...target,
+      ...how,
+      ...(this.guessing > 0 || this.isUndecided ? { unsure: true } : {}),
+    };
   }
 
   private add(state: ShellState, operands: readonly Operand[]): void {
@@ -1505,14 +1587,18 @@ class LineReader {
     if (all.length === 0) return;
     const length = all.reduce((sum, { text }) => sum + text.length, 0);
     if (!this.spend(length + all.length * PER_LOOKUP)) return;
-    const choices = state.folders.map((folder, index) =>
-      (operands[index] ?? [])
-        .map((operand) => ({
-          ...this.lookup(operand, folder),
-          ...(this.acted ? { mayAppear: true as const } : {}),
-        }))
-        .filter(({ rest }) => !rest.some((name) => name.includes(SEEN))),
-    );
+    const choices = state.folders.map((folder, index) => {
+      const lookups = new Map<string, Lookup>();
+      for (const operand of operands[index] ?? []) {
+        const lookup = this.lookup(operand, folder);
+        if (lookup.rest.some((name) => name.includes(SEEN))) continue;
+        lookups.set(JSON.stringify(lookup), {
+          ...lookup,
+          ...(this.acted ? { mayAppear: true } : {}),
+        });
+      }
+      return [...lookups.values()];
+    });
     if (choices.every((lookups) => lookups.length === 0)) return;
     const key = JSON.stringify(choices);
     if (this.known.has(key)) return;

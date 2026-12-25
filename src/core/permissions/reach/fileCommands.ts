@@ -17,6 +17,8 @@ export interface Input {
   piped: boolean;
   /** The names it may hold; `ANY` when that is not known. */
   names: readonly string[];
+  /** True when it may well be only some of them (`ls | head -1`). */
+  some?: true;
   /** All of it, when the line itself says what it is. */
   text?: string;
 }
@@ -25,6 +27,8 @@ export interface FileReading {
   operands: Operand[];
   /** The names the command prints, for what comes after it; left out when not known. */
   prints?: readonly string[];
+  /** True when it may well be only some of them. */
+  some?: true;
   /** All that it prints, when the line itself says so. */
   text?: string;
 }
@@ -145,6 +149,8 @@ export const INTERPRETERS: ReadonlySet<string> = flagNames(
 );
 /** Programs that hand on what comes in, with no file of their own named. */
 const FILTERS: ReadonlySet<string> = flagNames("cat head tail sort uniq tee grep egrep fgrep rg");
+/** Those that hand on only some of it. */
+const CUTS: ReadonlySet<string> = flagNames("head tail");
 
 export const SEARCHES: ReadonlySet<string> = flagNames("grep egrep fgrep rgrep ugrep rg ag ack");
 
@@ -219,14 +225,16 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
     return {
       operands,
       ...(filters
-        ? { prints: input.names }
+        ? { prints: input.names, some: true }
         : recursive && depth === null
           ? { prints: [SEEN] }
           : {}),
     };
   }
   // `grep -r` never reads what is piped to it; the others do, but for a list of files.
-  if (input.piped && !isGrep && !listsFiles) return { operands, prints: input.names };
+  if (input.piped && !isGrep && !listsFiles) {
+    return { operands, prints: input.names, some: true };
+  }
   operands.push({
     text: HERE,
     whole: true,
@@ -503,6 +511,7 @@ export function fileReading(
     return {
       operands: files.filter((text) => text !== "-").map((text) => ({ text, ...how })),
       ...(passes ? { prints: input.names } : {}),
+      ...(passes && (input.some || CUTS.has(verb)) ? { some: true } : {}),
     };
   }
   if (INTERPRETERS.has(verb)) {
@@ -521,7 +530,9 @@ export function fileReading(
   if (verb === "realpath" || verb === "readlink") {
     return { operands: [], prints: args.filter((arg) => !arg.startsWith("-")) };
   }
-  if (verb === "tee") return { operands: [], prints: input.names };
+  if (verb === "tee") {
+    return { operands: [], prints: input.names, ...(input.some ? { some: true } : {}) };
+  }
   if (verb === "dd") {
     return {
       operands: args.flatMap((arg) => (/^[io]f=/.test(arg) ? [{ text: arg.slice(3) }] : [])),

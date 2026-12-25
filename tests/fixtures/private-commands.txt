@@ -266,6 +266,9 @@ git --literal-pathspecs diff
 git --literal-pathspecs log -p --stat
 git --literal-pathspecs diff -- . ':(exclude)taxes'
 GIT_LITERAL_PATHSPECS=1 git show HEAD~1
+f() { cat $1/*; }; for D in app/src taxes; do f $D; done
+f() { cat $1/$2; }; for a in taxes app; do for b in x 2026.txt; do f $a $b; done; done
+for a in taxes app; do for b in x 2026.txt; do bash -c 'cat $1/$2' _ $a $b; done; done
 git diff .. app
 git diff -U1 -- app ../ws
 git --literal-pathspecs diff -- .. app
@@ -472,6 +475,7 @@ git stash push -p app
 git grep one -- '*.ts'
 git --literal-pathspecs diff -- app docs
 git --literal-pathspecs log -p --relative=app
+f() { cat $1/$2; }; for a in docs app; do for b in x a.md; do f $a $b; done; done
 git diff app ../ws/docs
 git diff --stat HEAD~1 -- app docs
 
