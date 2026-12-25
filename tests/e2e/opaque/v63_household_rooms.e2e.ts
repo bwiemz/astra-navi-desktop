@@ -15,6 +15,7 @@ import type {
 } from "../../../src/shared/v63HouseholdRoomsIpc.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v6.3 Track 1 Dual-Mode Live Electron E2E Proof
@@ -480,17 +481,16 @@ describe("Phase v6.3 Track 1 Dual-Mode E2E: Settings Household & Rooms, CAM++ Sp
       const settingsCdp = await LoopbackCdpClient.connect(settingsWsUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "home");
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.householdRooms && document.getElementById('household-rooms-root'))",
         );
 
-        // Dismiss onboarding wizard if open and switch to Devices & Sync tab
+        // Dismiss onboarding wizard if open
         await settingsCdp.eval(`(() => {
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const devTab = document.getElementById('cc-tab-devices');
-          if (devTab) devTab.click();
         })()`);
 
         // 1. Verify initial AAL0 badge & notice
