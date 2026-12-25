@@ -146,6 +146,8 @@ export interface SpeechRequest {
    * yet heard, in milliseconds. The start is cut off only when she would fall silent without it.
    */
   soundAheadMs?: () => number;
+  /** The same sentence goes on in the next request: no pause belongs between the two. */
+  continues?: boolean;
 }
 
 export interface Speech {
@@ -619,6 +621,7 @@ export class DaemonVoice {
     const context: SpeechContext = {
       ...(request.heardAsMade ? { soundAheadMs: ofThese } : HEARD_WHOLE),
       ...(request.soundAheadMs ? { soundAheadMs: request.soundAheadMs } : {}),
+      ...(request.continues ? { continues: true } : {}),
       signal: localAbort.signal,
     };
     let clauses: AsyncIterator<SpokenAudio> | null = null;

@@ -18,6 +18,7 @@ import type { OmniAudioTransportEnvelope } from "../llamaServerBackend/types.ts"
 import {
   AMBIENT_AUDIO_UNTRUSTED,
   DualHeadOmniPartitionController,
+  PARTIAL_TOOL_MARKER_HELD,
   type AcousticBackchannelResult,
   type OmniAudioTagRecord,
 } from "../dualHeadOmniPartition.ts";
@@ -47,15 +48,17 @@ import {
   DEFAULT_READ_ONLY_PROSODY,
   DUPLEX_BARGE_IN_TARGET_MS,
   DUPLEX_TTFA_TARGET_MS,
-  findSafeClauseSplitIndex,
   NOISY_ROOM_MAX_ERROR_DELTA_PT,
+  prosodyAfterHint,
   REALTIME_VENUS_TURN_EOS_TOKEN,
   sanitizePolicyClearedTalkerText,
   type AcousticIntakeHints,
   type AcousticProvenanceClass,
   type PolicyClearedTalkerChunk,
 } from "./duplexPolicyFilters.ts";
-import { ThinkBlockStripper } from "./speaker.ts";
+import { SentenceSplitter } from "./speechText.ts";
+import { SettledReply, type SettledStretch } from "./settledReply.ts";
+import { beginningOf, LETTERS_TO_BEGIN_WITH, SpeechPace } from "./speechCuts.ts";
 import {
   Apache20StreamingPcmTalker,
   DEFAULT_TALKER_SAMPLE_RATE,
@@ -159,10 +162,11 @@ export interface DuplexTurnExecutionInput {
   readonly framePacingMs?: number;
   readonly suppressDefaultPlaybackCallback?: boolean;
   /**
-   * Set when every item of the stream is a finished text: what the voice may know about it. Each
-   * then goes to a voice of our own uncut, which knows best where it can be said in pieces.
+   * Set when the stream is one text the caller has already cleaned for speech and cut to a
+   * sentence: what it knows about its place in her speech. Without it the stream is a reply as
+   * the model writes it, and it is cleaned and cut here.
    */
-  readonly uncut?: SpeechContext;
+  readonly context?: SpeechContext;
   readonly fetchImpl?: typeof fetch;
   readonly onPolicyClearedChunk?: (chunk: PolicyClearedTalkerChunk) => void;
   readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
@@ -239,10 +243,47 @@ export interface ThinkerTalkerDuplexOptions {
   readonly nowMs?: () => number;
 }
 
+/** What the answers of the configured speech server so far have shown. */
+interface SpeechServerManner {
+  readonly url: string;
+  readonly pace: SpeechPace;
+  /** Its sound comes while it is still being made, so a whole sentence is heard as soon as a part. */
+  streams: boolean;
+}
+
 function pushBounded(arr: number[], value: number): void {
   arr.push(value);
   if (arr.length > MAX_LATENCY_SAMPLES) {
     arr.shift();
+  }
+}
+
+/**
+ * The items of a stream, and null each time nothing more of it is there yet: what has already
+ * been written is read before anything is decided about it.
+ */
+async function* asItComes(
+  stream: AsyncIterable<string> | Iterable<string>,
+): AsyncGenerator<string | null> {
+  const items =
+    Symbol.asyncIterator in stream ? stream[Symbol.asyncIterator]() : stream[Symbol.iterator]();
+  try {
+    for (;;) {
+      const next = Promise.resolve(items.next());
+      // Whoever reads this may stop while it is still waited for.
+      next.catch(() => undefined);
+      const there = await Promise.race([
+        next,
+        new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+      ]);
+      if (there === null) yield null;
+      const item = there ?? (await next);
+      if (item.done) return;
+      yield item.value;
+    }
+  } finally {
+    // Not waited for: it may only answer once the item asked for last has come.
+    Promise.resolve(items.return?.()).catch(() => undefined);
   }
 }
 
@@ -258,6 +299,7 @@ export class ThinkerTalkerDuplexCoordinator {
   private preferredTalkerMode: DuplexPreferredTalkerMode;
   private nativeAudioInputAvailable: boolean;
   private readonly talkerFallback: Apache20StreamingPcmTalker;
+  private knownServer: SpeechServerManner | null = null;
   private readonly onStopSpeakerFn: ((reason: string) => void) | null;
   private readonly onPcmPlaybackFn: ((chunk: TalkerPcmChunkEvent) => void) | null;
   private readonly getShmemControlPlaneFn: () => ShmemControlPlane | null;
@@ -622,6 +664,28 @@ export class ThinkerTalkerDuplexCoordinator {
       return "llama-server-audio-speech-hibiki-mimi";
     }
     return "llama-server-audio-speech";
+  }
+
+  private speechServer(): SpeechServerManner {
+    const url = this.speechEndpointUrl;
+    if (this.knownServer?.url !== url) {
+      this.knownServer = { url, pace: new SpeechPace(), streams: false };
+    }
+    return this.knownServer;
+  }
+
+  /** Learns from an answer how the server gives its sound out; nothing is asked to find out. */
+  private noteSpeechServer(text: string, askedAtMs: number, answer: TalkerStreamResult): void {
+    // One that failed may be another one the next time, and the voice here speaks in its place.
+    if (!answer.ok && !answer.aborted) this.knownServer = null;
+    if (!answer.ok || answer.firstAudibleAtMs === null) return;
+    const server = this.speechServer();
+    server.pace.note(text, answer.completedAtMs - askedAtMs);
+    const waitedMs = answer.firstAudibleAtMs - askedAtMs;
+    const cameInMs = answer.completedAtMs - answer.firstAudibleAtMs;
+    if (cameInMs > 30 && cameInMs > waitedMs / 3) server.streams = true;
+    // One short word comes in one go from any server.
+    else if (text.length >= 12) server.streams = false;
   }
 
   /** Returns the honest human-readable active TTS engine name for Settings UI. */
@@ -1028,9 +1092,10 @@ export class ThinkerTalkerDuplexCoordinator {
   }
 
   /**
-   * Streams a Thinker token iterator through the Policy-Cleared Prosody Sanitizer into the active
-   * Talker (`/v1/audio/speech` HTTP stream when verified, or Apache-2.0 streaming PCM cascade),
-   * emitting real non-silent PCM frames and handling `<|turn_eos|>` / barge-in cancellation in `< 40 ms`.
+   * Has the active Talker (`/v1/audio/speech` HTTP stream when verified, or Apache-2.0 streaming PCM
+   * cascade) say a reply while it is still being written, handling `<|turn_eos|>` / barge-in
+   * cancellation in `< 40 ms`. `SettledReply` decides how much of it is settled and may be said;
+   * only that is cut into sentences, and these into pieces where that is heard sooner.
    */
   async streamThinkerToTalker(
     input: DuplexTurnExecutionInput,
@@ -1051,9 +1116,6 @@ export class ThinkerTalkerDuplexCoordinator {
     const useHttpSpeech =
       activeBackend === "llama-server-audio-speech" ||
       activeBackend === "llama-server-audio-speech-hibiki-mimi";
-    const thinkStripper = new ThinkBlockStripper();
-
-    let pendingBuffer = "";
     let currentProsody: ReadOnlyProsodyHint = DEFAULT_READ_ONLY_PROSODY;
     let firstAudibleAtMs: number | null = null;
     let totalSamples = 0;
@@ -1066,136 +1128,167 @@ export class ThinkerTalkerDuplexCoordinator {
     let lastError: string | undefined;
     let unavailableReason: TalkerUnavailableReason | null = null;
 
-    const flushSegment = async (rawSegment: string): Promise<void> => {
-      if (controller.signal.aborted || this.activeTurnId !== turnId) return;
-      const barrierCheck = this.dualHeadPartition.inspectStreamChunk(turnId, rawSegment);
-      if (!barrierCheck.allowed) {
-        strippedArtifacts += 1;
-        this.strippedControlArtifactsCount += 1;
-        return;
+    let strippedUntold = 0;
+    /** Letters of the last piece: after a very short one, the next is needed as soon. */
+    let lettersJustSaid = 0;
+    /** When what is made so far will have been heard, if it is played as it comes. */
+    let heardUntil = performance.now() + (input.context?.soundAheadMs?.() ?? 0);
+    const soundAheadMs = (): number =>
+      Math.max(input.context?.soundAheadMs?.() ?? 0, heardUntil - performance.now());
+    const isOver = (): boolean => controller.signal.aborted || this.activeTurnId !== turnId;
+
+    const onPcmChunk = (ev: TalkerPcmChunkEvent): void => {
+      if (isOver()) return;
+      if (firstAudibleAtMs === null && ev.firstAudibleInChunk) {
+        firstAudibleAtMs = ev.emittedAtMs;
       }
-      const sanitized = sanitizePolicyClearedTalkerText(rawSegment, currentProsody);
-      currentProsody = sanitized.prosody;
-      strippedArtifacts += sanitized.strippedControlArtifacts;
-      this.strippedControlArtifactsCount += sanitized.strippedControlArtifacts;
+      heardUntil =
+        Math.max(performance.now(), heardUntil) + (ev.samples.length / ev.sampleRate) * 1000;
+      input.onPcmChunk?.(ev);
+      if (input.suppressDefaultPlaybackCallback !== true) {
+        this.onPcmPlaybackFn?.(ev);
+      }
+    };
 
-      if (sanitized.text.length > 0) {
-        spokenSegments.push(sanitized.text);
-        input.onPolicyClearedChunk?.(sanitized);
+    /** Has one piece of settled text spoken, whole; `continues`: its sentence goes on after it. */
+    const say = async (text: string, continues: boolean): Promise<void> => {
+      if (text === "" || isOver()) return;
+      const prosody = currentProsody;
+      spokenSegments.push(text);
+      lettersJustSaid = text.length;
+      input.onPolicyClearedChunk?.({
+        text,
+        prosody,
+        strippedControlArtifacts: strippedUntold,
+        turnEosDetected: false,
+      });
+      strippedUntold = 0;
 
-        const handleChunk = (ev: TalkerPcmChunkEvent): void => {
-          if (controller.signal.aborted || this.activeTurnId !== turnId) return;
-          if (firstAudibleAtMs === null && ev.firstAudibleInChunk) {
-            firstAudibleAtMs = ev.emittedAtMs;
-          }
-          input.onPcmChunk?.(ev);
-          if (input.suppressDefaultPlaybackCallback !== true) {
-            this.onPcmPlaybackFn?.(ev);
-          }
-        };
-
-        let res: TalkerStreamResult;
-        if (useHttpSpeech) {
-          res = await streamHttpAudioSpeechPcm({
-            endpointUrl: this.speechEndpointUrl,
-            turnId,
-            text: sanitized.text,
-            model:
-              input.model ??
-              (activeBackend === "llama-server-audio-speech-hibiki-mimi"
-                ? "hibiki-mimi-byo"
-                : "llama-speech"),
-            voice: input.voice ?? "astra",
-            prosody: sanitized.prosody,
-            turnStartedPerfMs,
-            signal: controller.signal,
-            fetchImpl: input.fetchImpl,
-            onPcmChunk: handleChunk,
-          });
-          // If live HTTP /v1/audio/speech fails mid-flight (non-abort), gracefully fall back to real local VoiceBackend.
-          if (!res.ok && !res.aborted && !controller.signal.aborted) {
-            res = await this.talkerFallback.streamClause({
-              turnId,
-              text: sanitized.text,
-              prosody: sanitized.prosody,
-              ...(input.language ? { language: input.language } : {}),
-              turnStartedPerfMs,
-              signal: controller.signal,
-              framePacingMs: input.framePacingMs,
-              ...(input.uncut ? { context: input.uncut } : {}),
-              onPcmChunk: handleChunk,
-              ...(input.onVoiceError ? { onError: input.onVoiceError } : {}),
-            });
-          }
-        } else {
-          res = await this.talkerFallback.streamClause({
-            turnId,
-            text: sanitized.text,
-            prosody: sanitized.prosody,
-            ...(input.language ? { language: input.language } : {}),
-            turnStartedPerfMs,
-            signal: controller.signal,
-            framePacingMs: input.framePacingMs,
-            ...(input.uncut ? { context: input.uncut } : {}),
-            onPcmChunk: handleChunk,
-            ...(input.onVoiceError ? { onError: input.onVoiceError } : {}),
-          });
-        }
-
-        totalSamples += res.totalSamples;
-        totalBytes += res.totalBytes;
-        chunkCount += res.chunkCount;
-        if (res.firstAudibleAtMs !== null && firstAudibleAtMs === null) {
-          firstAudibleAtMs = res.firstAudibleAtMs;
-        }
-        if (res.unavailableReason && totalSamples === 0) unavailableReason = res.unavailableReason;
-        if (res.error) lastError = res.error;
+      const sayLocally = (): Promise<TalkerStreamResult> =>
+        this.talkerFallback.streamClause({
+          turnId,
+          text,
+          prosody,
+          ...(input.language ? { language: input.language } : {}),
+          turnStartedPerfMs,
+          signal: controller.signal,
+          framePacingMs: input.framePacingMs,
+          context: { ...input.context, soundAheadMs, continues },
+          onPcmChunk,
+          ...(input.onVoiceError ? { onError: input.onVoiceError } : {}),
+        });
+      let res: TalkerStreamResult;
+      if (useHttpSpeech) {
+        const askedAtMs = performance.now();
+        res = await streamHttpAudioSpeechPcm({
+          endpointUrl: this.speechEndpointUrl,
+          turnId,
+          text,
+          model:
+            input.model ??
+            (activeBackend === "llama-server-audio-speech-hibiki-mimi"
+              ? "hibiki-mimi-byo"
+              : "llama-speech"),
+          voice: input.voice ?? "astra",
+          prosody,
+          turnStartedPerfMs,
+          signal: controller.signal,
+          fetchImpl: input.fetchImpl,
+          onPcmChunk,
+        });
+        this.noteSpeechServer(text, askedAtMs, res);
+        // If live HTTP /v1/audio/speech fails mid-flight (non-abort), gracefully fall back to real local VoiceBackend.
+        if (!res.ok && !res.aborted && !controller.signal.aborted) res = await sayLocally();
+      } else {
+        res = await sayLocally();
       }
 
-      if (sanitized.turnEosDetected) {
-        turnEosCutOff = true;
-        this.turnEosCutoffCount += 1;
-        const stop = this.stopSpeechImmediately("realtime_venus_turn_eos");
-        bargeInStopMs = stop.bargeInStopMs;
+      totalSamples += res.totalSamples;
+      totalBytes += res.totalBytes;
+      chunkCount += res.chunkCount;
+      if (res.firstAudibleAtMs !== null && firstAudibleAtMs === null) {
+        firstAudibleAtMs = res.firstAudibleAtMs;
+      }
+      if (res.unavailableReason && totalSamples === 0) unavailableReason = res.unavailableReason;
+      if (res.error) lastError = res.error;
+    };
+
+    /** Whether nothing would be heard sooner for cutting a sentence. */
+    const saysWhole = (): boolean =>
+      activeBackend === "unavailable" || (useHttpSpeech && this.speechServer().streams);
+    const expectedMs = (text: string): number =>
+      useHttpSpeech ? this.speechServer().pace.expect(text) : this.talkerFallback.expectedMs(text);
+    const cutOf = (text: string): number =>
+      beginningOf(text, lettersJustSaid < LETTERS_TO_BEGIN_WITH);
+
+    /** Says a finished sentence, its beginning first while she would fall silent before the whole. */
+    const sayFinished = async (sentence: string, continues = false): Promise<void> => {
+      let rest = sentence;
+      while (rest !== "") {
+        const cut = saysWhole() || soundAheadMs() >= expectedMs(rest) ? -1 : cutOf(rest);
+        const piece = cut === -1 ? rest : rest.slice(0, cut).trim();
+        rest = cut === -1 ? "" : rest.slice(cut).trim();
+        await say(piece, rest !== "" || continues);
+      }
+    };
+
+    const reply = new SettledReply();
+    const splitter = new SentenceSplitter();
+    /** What there is to say of a text the caller has cleaned and cut itself. */
+    let callersText = "";
+
+    /** Says what can be said of a sentence whose rest may be long in coming. */
+    const sayBeginning = async (): Promise<void> => {
+      while (!input.context && !saysWhole()) {
+        const beginning = splitter.takeBeginning(cutOf);
+        if (beginning === null) return;
+        await say(beginning, true);
+      }
+    };
+
+    const takeText = async (text: string): Promise<void> => {
+      if (input.context) callersText += text;
+      else for (const sentence of splitter.push(text)) await sayFinished(sentence);
+    };
+
+    const take = async (stretches: readonly SettledStretch[]): Promise<void> => {
+      for (const { raw, text, dropped, hint, over } of stretches) {
+        // What stands before it is still said: the blank in its place ends the sentence there.
+        if (dropped) await takeText(text);
+        if (isOver()) return;
+        const { allowed, reason } = this.dualHeadPartition.inspectStreamChunk(turnId, raw);
+        const refused = !allowed && reason !== PARTIAL_TOOL_MARKER_HELD;
+        const hinted = hint && !refused ? prosodyAfterHint(currentProsody, hint) : null;
+        if (hinted) currentProsody = hinted;
+        else if (dropped || refused) {
+          strippedArtifacts += 1;
+          strippedUntold += 1;
+          this.strippedControlArtifactsCount += 1;
+        }
+        if (refused) {
+          splitter.reset();
+          callersText = "";
+        } else if (!dropped) await takeText(text);
+        if (over) turnEosCutOff = true;
       }
     };
 
     try {
-      for await (const rawDelta of input.tokenStream) {
-        if (controller.signal.aborted || this.activeTurnId !== turnId) break;
-        const withoutThink = thinkStripper.push(rawDelta);
-        if (!withoutThink) continue;
-        pendingBuffer += withoutThink;
-
-        // Immediate Realtime-Venus `<|turn_eos|>` cutoff detection.
-        if (pendingBuffer.includes(REALTIME_VENUS_TURN_EOS_TOKEN)) {
-          await flushSegment(pendingBuffer);
-          pendingBuffer = "";
-          break;
-        }
-
-        // Flush on safe clause boundary outside [...], {...}, <...> so prosody tags and embedded JSON never split mid-token.
-        if (input.uncut && !useHttpSpeech) {
-          const text = pendingBuffer;
-          pendingBuffer = "";
-          await flushSegment(text);
-          continue;
-        }
-        const splitIdx = findSafeClauseSplitIndex(
-          pendingBuffer,
-          !input.uncut && firstAudibleAtMs === null,
-        );
-        if (splitIdx > 0) {
-          const segment = pendingBuffer.slice(0, splitIdx);
-          pendingBuffer = pendingBuffer.slice(splitIdx);
-          await flushSegment(segment);
-        }
+      for await (const written of asItComes(input.tokenStream)) {
+        if (isOver()) break;
+        if (written === null) await sayBeginning();
+        else await take(reply.push(written));
+        if (turnEosCutOff) break;
       }
-
-      if (!controller.signal.aborted && this.activeTurnId === turnId) {
-        const trailing = `${pendingBuffer}${thinkStripper.flush()}`;
-        if (trailing.trim().length > 0) {
-          await flushSegment(trailing);
+      if (!isOver()) {
+        await take(reply.end());
+        for (const sentence of splitter.flush()) await sayFinished(sentence);
+        const own = callersText.replace(/\s+/g, " ").trim();
+        await sayFinished(own, input.context?.continues === true);
+        if (turnEosCutOff) {
+          this.turnEosCutoffCount += 1;
+          const stop = this.stopSpeechImmediately("realtime_venus_turn_eos");
+          bargeInStopMs = stop.bargeInStopMs;
         }
       }
     } catch (err) {

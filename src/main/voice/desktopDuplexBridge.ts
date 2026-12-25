@@ -1,3 +1,4 @@
+import { PARTIAL_TOOL_MARKER_HELD } from "../../core/dualHeadOmniPartition.ts";
 import type { LanguageCode } from "../../core/languages.ts";
 import { CpuSpanVerifier, isPotentialClaimTriggerToken } from "../../core/runtimeTruth.ts";
 import { shouldHoldSentenceForTruthVerification } from "../../core/streamTruthGate.ts";
@@ -10,6 +11,7 @@ import {
   type SpokenAudioStreamChunk,
   type VoiceBackend,
 } from "../../core/voice/backend.ts";
+import { SettledReply, type SettledStretch } from "../../core/voice/settledReply.ts";
 import type { TalkerPcmChunkEvent } from "../../core/voice/speechEndpointClient.ts";
 import type {
   DiscreteAudioIntakeRecord,
@@ -31,11 +33,17 @@ import type {
  * `ThinkerTalkerDuplexCoordinator`:
  * - Uses live `/v1/audio/speech` (or BYO Hibiki/Mimi) when configured/probed, or the real local
  *   desktop `VoiceBackend` via `Apache20StreamingPcmTalker` (never synthetic tones).
- * - Strips control markers / `<think>` / embedded tool JSON via `sanitizePolicyClearedTalkerText`.
+ * - Has control markers / `<think>` / embedded tool JSON taken out by `SettledReply` before anything
+ *   is cut into clauses.
  * - Records live `turnsCompleted`, `ttfaP50Ms`, `ttfaP95Ms`, and `< 40 ms` `bargeInP95Ms`.
  * - Routes desktop barge-in (`"keep_reflex"`, `"supersede"`, `"cancel"`) and discrete user speech
  *   intake through `ThinkerTalkerDuplexCoordinator`.
  */
+
+interface VerifiedClauseCounts {
+  readonly queuedClauses: number;
+  readonly blockedClauses: number;
+}
 
 interface AsyncChunkWaiter {
   resolve: (value: IteratorResult<TalkerPcmChunkEvent>) => void;
@@ -250,6 +258,8 @@ export class DesktopDuplexSpeechChannel {
   private activeTransformText: ((text: string) => string) | null = null;
   private activeOnVerifiedClause: ((text: string) => void) | null = null;
   private activeOnBlockedClause: ((raw: string, reason?: string) => void) | null = null;
+  /** What of the reply may be said, before it is cut into the clauses that are verified. */
+  private readonly verifiedReply = new SettledReply({ keepsOwnTags: true });
   private verifiedClauseBuffer = "";
   private insideMarkdownFence = false;
   private liveTokenStreamingTurns = 0;
@@ -370,6 +380,18 @@ export class DesktopDuplexSpeechChannel {
     );
   }
 
+  /** Whether the tool barrier refuses it; `settled`: half a mark at its end is none. */
+  private isHeldByToolBarrier(written: string, settled = false): boolean {
+    const decision = this.opts
+      .getCoordinator()
+      .getDualHeadPartition()
+      .inspectStreamChunk(this.activeVerifiedTurnId ?? this.currentReplyTurnId ?? "turn", written);
+    if (decision.allowed || (settled && decision.reason === PARTIAL_TOOL_MARKER_HELD)) return false;
+    this.unverifiedIncrementalChunksBlocked += 1;
+    this.activeOnBlockedClause?.(written, decision.reason);
+    return true;
+  }
+
   private dispatchVerifiedSegment(segment: string): { emitted: boolean } {
     const clean = segment.trim();
     if (
@@ -379,16 +401,7 @@ export class DesktopDuplexSpeechChannel {
     ) {
       return { emitted: false };
     }
-    const turnIdForBarrier = this.activeVerifiedTurnId ?? this.currentReplyTurnId ?? "turn";
-    const dualCheck = this.opts
-      .getCoordinator()
-      .getDualHeadPartition()
-      .inspectStreamChunk(turnIdForBarrier, clean);
-    if (!dualCheck.allowed) {
-      this.unverifiedIncrementalChunksBlocked += 1;
-      this.activeOnBlockedClause?.(clean, dualCheck.reason);
-      return { emitted: false };
-    }
+    if (this.isHeldByToolBarrier(clean)) return { emitted: false };
     const decision = this.activeClauseVerifier(clean);
     if (!decision.emitted || !decision.text?.trim()) {
       this.unverifiedIncrementalChunksBlocked += 1;
@@ -411,21 +424,36 @@ export class DesktopDuplexSpeechChannel {
 
   /**
    * Feeds a raw LLM token delta into the verified incremental speech queue.
-   * Safe non-claim sub-sentence clauses emit incrementally after passing `verifyClause`;
-   * potential action/factual claim clauses are held until complete and verified before speaking.
+   * What is not to be said is taken out first (settledReply.ts). Safe non-claim sub-sentence
+   * clauses then emit incrementally after passing `verifyClause`; potential action/factual claim
+   * clauses are held until complete and verified before speaking.
    */
-  pushVerifiedIncrementalDelta(delta: string): {
-    readonly queuedClauses: number;
-    readonly blockedClauses: number;
-  } {
-    if (
-      !this.activeClauseVerifier ||
-      (!this.activeTokenQueue && !this.activeDeliverVerifiedClause) ||
-      !delta
-    ) {
+  pushVerifiedIncrementalDelta(delta: string): VerifiedClauseCounts {
+    if (!this.hasActiveVerifiedIncrementalStream() || !delta) {
       return { queuedClauses: 0, blockedClauses: 0 };
     }
-    this.verifiedClauseBuffer += delta;
+    return this.takeVerifiedStretches(this.verifiedReply.push(delta));
+  }
+
+  private takeVerifiedStretches(stretches: readonly SettledStretch[]): VerifiedClauseCounts {
+    let queuedClauses = 0;
+    let blockedClauses = 0;
+    for (const { raw, text } of stretches) {
+      this.verifiedClauseBuffer += text;
+      const counts = this.cutVerifiedClauses();
+      queuedClauses += counts.queuedClauses;
+      blockedClauses += counts.blockedClauses;
+      // What is said is shown to the barrier clause by clause; what is taken out, here. Nothing is
+      // said after a tool call before its policy decision.
+      if (raw !== text && raw !== "" && this.isHeldByToolBarrier(raw, true)) {
+        this.verifiedClauseBuffer = "";
+        blockedClauses += 1;
+      }
+    }
+    return { queuedClauses, blockedClauses };
+  }
+
+  private cutVerifiedClauses(): VerifiedClauseCounts {
     let queuedClauses = 0;
     let blockedClauses = 0;
 
@@ -494,6 +522,9 @@ export class DesktopDuplexSpeechChannel {
 
   /** Verifies and flushes any held tail buffer, then cleanly closes the live incremental stream. */
   flushVerifiedIncrementalStream(): Promise<DuplexTurnExecutionResult | null> {
+    if (this.hasActiveVerifiedIncrementalStream()) {
+      this.takeVerifiedStretches(this.verifiedReply.end());
+    }
     if (
       !this.insideMarkdownFence &&
       this.verifiedClauseBuffer.trim() &&
@@ -539,6 +570,7 @@ export class DesktopDuplexSpeechChannel {
     this.activeTransformText = null;
     this.activeOnVerifiedClause = null;
     this.activeOnBlockedClause = null;
+    this.verifiedReply.reset();
     this.verifiedClauseBuffer = "";
     this.insideMarkdownFence = false;
     queue?.close();
@@ -710,7 +742,7 @@ export class DesktopDuplexSpeechChannel {
       const execPromise = coordinator.streamThinkerToTalker({
         turnId: duplexTurnId,
         tokenStream: [sentence],
-        uncut: HEARD_WHOLE,
+        context: HEARD_WHOLE,
         language,
         suppressDefaultPlaybackCallback: true,
         onPcmChunk: (chunk) => {
@@ -786,7 +818,7 @@ export class DesktopDuplexSpeechChannel {
           .streamThinkerToTalker({
             turnId: duplexTurnId,
             tokenStream: [sentence],
-            uncut: context ?? {},
+            context: context ?? {},
             language,
             suppressDefaultPlaybackCallback: true,
             onPcmChunk: (ev) => queue.push(ev),

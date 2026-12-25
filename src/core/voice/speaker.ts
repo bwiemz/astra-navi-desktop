@@ -13,6 +13,7 @@ import type { LanguageCode } from "../languages.ts";
 import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
 import { HEARD_WHOLE, type ProsodyHints, type VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
+import { SettledReply, settledText } from "./settledReply.ts";
 import {
   cleanForSpeech,
   DualLanguageSegmenter,
@@ -22,78 +23,6 @@ import {
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
 } from "./speechText.ts";
-
-/**
- * Streaming stripper for reasoning `<think>...</think>` blocks (Invariant §3).
- * Applied BEFORE `SentenceSplitter` / `DualLanguageSegmenter` so internal thoughts are
- * never spoken aloud even when tags split across arbitrary token deltas or remain unclosed.
- */
-export class ThinkBlockStripper {
-  private insideThink = false;
-  private carry = "";
-
-  push(delta: string): string {
-    if (!delta) return "";
-    let buf = this.carry + delta;
-    this.carry = "";
-    let out = "";
-
-    while (buf.length > 0) {
-      if (this.insideThink) {
-        const closeMatch = /<\/think\s*>/i.exec(buf);
-        if (closeMatch) {
-          this.insideThink = false;
-          buf = buf.slice(closeMatch.index + closeMatch[0].length);
-          continue;
-        }
-        // Keep a short tail in case `</think>` is split across deltas.
-        const keep = Math.min(buf.length, 10);
-        this.carry = buf.slice(buf.length - keep);
-        return out;
-      }
-
-      const openMatch = /<think(?:\s[^>]*)?>/i.exec(buf);
-      if (openMatch) {
-        out += buf.slice(0, openMatch.index);
-        this.insideThink = true;
-        buf = buf.slice(openMatch.index + openMatch[0].length);
-        continue;
-      }
-
-      // Check for a partial `<think` prefix at the end of `buf` so we don't emit it prematurely.
-      const lastLt = buf.lastIndexOf("<");
-      if (lastLt !== -1) {
-        const tail = buf.slice(lastLt).toLowerCase();
-        if ("<think".startsWith(tail) || (tail.startsWith("<think") && !tail.includes(">"))) {
-          out += buf.slice(0, lastLt);
-          this.carry = buf.slice(lastLt);
-          return out;
-        }
-      }
-
-      out += buf;
-      return out;
-    }
-
-    return out;
-  }
-
-  flush(): string {
-    const rest = this.insideThink ? "" : this.carry;
-    this.reset();
-    return rest;
-  }
-
-  reset(): void {
-    this.insideThink = false;
-    this.carry = "";
-  }
-
-  /** Whether text a flush would hand on is held back, in case a tag was split. */
-  get holdsText(): boolean {
-    return !this.insideThink && this.carry !== "";
-  }
-}
 
 export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
   /**
@@ -290,12 +219,14 @@ function mergeProsodyCues(
 }
 
 /**
- * The assistant's voice. Reply text is streamed in; `<think>` reasoning is stripped before
- * sentence splitting, and clauses stream out immediately as each chunk finishes synthesis.
+ * The assistant's voice. Reply text is streamed in; reasoning, tool calls and control text are
+ * taken out before it is cut into sentences (settledReply.ts), and clauses stream out immediately
+ * as each chunk finishes synthesis.
  */
 export class Speaker {
   private readonly options: SpeakerOptions;
-  private readonly thinkStripper = new ThinkBlockStripper();
+  /** The splitter below knows code blocks, and the tags for her delivery are read further on. */
+  private readonly reply = new SettledReply({ keepsOwnTags: true });
   private splitter: SentenceSplitter;
   /** The last sentence queued was cut early, and its rest has not come yet. */
   private sentenceOpen = false;
@@ -494,14 +425,14 @@ export class Speaker {
     this.options.onUnspoken?.(this.markId);
   }
 
-  /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
+  /** Adds streamed reply text. What is not to be said is taken out before it is cut to sentences. */
   push(delta: string, options?: { turnId?: string }): void {
     const prevOverride = this.queuedTurnIdOverride;
     if (options?.turnId) {
       this.queuedTurnIdOverride = options.turnId.trim() || null;
     }
     try {
-      const cleanDelta = this.thinkStripper.push(delta);
+      const cleanDelta = settledText(this.reply.push(delta));
       if (!cleanDelta) return;
       if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
       if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
@@ -518,7 +449,7 @@ export class Speaker {
 
   /** The reply is complete: speak whatever is left. */
   end(): void {
-    const tail = this.thinkStripper.flush();
+    const tail = settledText(this.reply.end());
     if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
       if (tail) {
         const tailPairs = this.dualSegmenter.push(tail);
@@ -566,7 +497,7 @@ export class Speaker {
     this.synthesising = null;
     this.kept = null;
     this.cutShort = false;
-    this.thinkStripper.reset();
+    this.reply.reset();
     this.splitter = this.createSplitter();
     this.sentenceOpen = false;
     this.dualSegmenter?.reset();
@@ -689,7 +620,7 @@ export class Speaker {
       (this.kept !== null && this.kept.length > 0) ||
       this.queue.length > 0 ||
       this.synthesising !== null ||
-      this.thinkStripper.holdsText ||
+      this.reply.holdsText ||
       this.splitter.holdsText ||
       this.dualSegmenter?.holdsText === true ||
       this.playbackTimeline.length > 0
