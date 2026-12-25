@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
@@ -298,6 +299,28 @@ describe("what a merge of a worker's copy brings in", () => {
       expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
       expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
     }
+  }, testLimit(40_000));
+
+  it("merges one worker after the other into a clone without its older history", async () => {
+    const { repo, manager } = await makeRig();
+    writeFileSync(join(repo, "app.txt"), "hello v1.1\n");
+    commitAll(repo, "second");
+    const clone = join(repo, "..", "clone");
+    git(repo, "clone", "-q", "--depth", "1", pathToFileURL(repo).href, clone);
+    git(clone, "config", "user.name", "Owner");
+    git(clone, "config", "user.email", "owner@local");
+    expect(git(clone, "rev-list", "--count", "HEAD")).toBe("1");
+    const mgr = manager();
+    const first = await mgr.createWorktree({ missionId: "one", repoPath: clone });
+    const second = await mgr.createWorktree({ missionId: "two", repoPath: clone });
+    writeFileSync(join(first.worktreePath, "one.txt"), "one\n");
+    writeFileSync(join(second.worktreePath, "two.txt"), "two\n");
+    expect(await approveAndMerge(mgr, "one")).toMatchObject({ merged: true });
+    expect((await mgr.inspectWorktreeDiff("two")).changedFiles).toEqual(["two.txt"]);
+    expect(await approveAndMerge(mgr, "two")).toMatchObject({ merged: true });
+    expect(readFileSync(join(clone, "one.txt"), "utf8")).toBe("one\n");
+    expect(readFileSync(join(clone, "two.txt"), "utf8")).toBe("two\n");
+    expect(git(clone, "status", "--porcelain")).toBe("");
   }, testLimit(40_000));
 
   it("names the files of a conflict and leaves both sides as they were", async () => {

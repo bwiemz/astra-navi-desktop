@@ -847,6 +847,7 @@ export class CopyReader {
       workTree: join(view.worktreePath, path),
       index: join(dir, "index"),
       throwaway: true,
+      shallowAs: gitDir,
     });
     const index = join(gitDir, "index");
     await lendSharedIndex(index, gitDir, nested);

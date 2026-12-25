@@ -333,6 +333,7 @@ export class CopyMerger {
         index: join(dir, "index"),
         // The one kind of file that says how others are merged has to be there.
         onlyFiles: ".gitattributes",
+        shallowAs: record.commonDir,
       });
       const run = (args: readonly string[]): Promise<string> =>
         this.git

@@ -321,6 +321,8 @@ export interface OwnRepositoryOptions {
   onlyFiles?: string;
   /** What is stored is thrown away again: packing it tightly would only cost time. */
   throwaway?: boolean;
+  /** The repository whose history is walked: where it ends in a shallow clone is noted there. */
+  shallowAs?: string;
 }
 
 /** Makes a git folder of our own that only borrows a repository's objects. */
@@ -355,6 +357,9 @@ export async function makeOwnRepository(
       : {}),
     ...(settings ? {} : { "core.attributesFile": join(dir, "no-attributes") }),
   };
+  const shallow = options.shallowAs
+    ? await readSmallFile(join(options.shallowAs, "shallow"), 1 << 24).catch(() => null)
+    : null;
   const config = [
     ...(settings?.config ?? []).filter(({ key }) => !isLeftOut(key)),
     ...Object.entries(ours).map(([key, value]) => ({ key, value })),
@@ -367,6 +372,7 @@ export async function makeOwnRepository(
     ...(options.onlyFiles
       ? [writeFile(join(dir, "info", "sparse-checkout"), `${options.onlyFiles}\n`)]
       : []),
+    ...(shallow ? [writeFile(join(dir, "shallow"), shallow)] : []),
   ]);
   return {
     dir,
