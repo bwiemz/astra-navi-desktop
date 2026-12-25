@@ -897,6 +897,7 @@ element("balloon-close").addEventListener("click", () => {
     });
     lastProactiveReplyAt = null;
   }
+  if (!hello.hidden) setReply(""); // the greeting is no answer to come back to
   hideBalloon();
 });
 element("stop").addEventListener("click", () => bridge.interrupt());

@@ -581,6 +581,20 @@ describe("the first run", { timeout: testLimit(30_000) }, () => {
     expect(companion.isShown("hello")).toBe(false);
   });
 
+  it("does not greet him again once he closed that", async () => {
+    const companion = await open({ seed: async () => undefined });
+    expect(companion.isShown("hello")).toBe(true);
+    // Left open, it is there again when he is back from the conversation.
+    companion.click("log-toggle");
+    companion.click("log-toggle");
+    expect(companion.isShown("hello")).toBe(true);
+    companion.click("balloon-close");
+    companion.click("log-toggle");
+    companion.click("log-toggle");
+    await companion.settle();
+    expect(companion.isShown("balloon")).toBe(false);
+  });
+
   it("shows her getting ready in the card and on the plate, and says so once", async () => {
     const companion = await open();
     await brain(companion, {
