@@ -622,6 +622,17 @@ export class Initiative {
     }
   }
 
+  /** Records a callout that was told, however it was told; other events are left alone. */
+  private recordTacticalDelivery(event: Queued, reason: string): void {
+    if (event.kind !== "tactical") return;
+    this.emitTacticalDecision(
+      "delivered",
+      event.tactical ?? { game: "game", category: "general", priority: "normal" },
+      event.plain ?? event.text,
+      reason,
+    );
+  }
+
   private pruneTacticalBudget(nowMs: number): void {
     const cutoff = nowMs - this.tacticalBudgetWindowMs;
     while (
@@ -1901,14 +1912,7 @@ export class Initiative {
                 outsideText: event.outsideText === true,
                 kind: event.kind,
               });
-              if (event.kind === "tactical") {
-                this.emitTacticalDecision(
-                  "delivered",
-                  event.tactical ?? { game: "game", category: "general", priority: "normal" },
-                  event.plain ?? event.text,
-                  "plain-notice",
-                );
-              }
+              this.recordTacticalDelivery(event, "plain-notice");
             } catch (error) {
               console.warn("[initiative] an event could not be shown:", error);
             }
@@ -1931,6 +1935,7 @@ export class Initiative {
           this.lastDeliveredAt = performance.now();
           this.told(batch);
           this.logProactiveDeliveries(batch, "plain");
+          for (const event of batch) this.recordTacticalDelivery(event, "told-asleep");
           continue;
         }
         const hasNormal = batch.some((event) => event.kind !== "tactical");
@@ -1945,16 +1950,7 @@ export class Initiative {
           });
           this.told(batch);
           this.logProactiveDeliveries(batch, "desktop");
-          for (const event of batch) {
-            if (event.kind === "tactical") {
-              this.emitTacticalDecision(
-                "delivered",
-                event.tactical ?? { game: "game", category: "general", priority: "normal" },
-                event.plain ?? event.text,
-                "voice-deliver",
-              );
-            }
-          }
+          for (const event of batch) this.recordTacticalDelivery(event, "voice-deliver");
         } catch (error) {
           // Never told, so it may be raised again.
           for (const event of batch) {
