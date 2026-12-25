@@ -13,7 +13,7 @@ import { placeKinds } from "./placeNames.ts";
  */
 
 const ASKS =
-  /\?\s*$|(?:^|[,:]\s*|\b(?:and|so|also|please|then|but)\s+)(?:what|which|who|whom|whose|where|when|how|did|was|were)\b|\b(?:tell|remind)\s+me\b|\bdo\s+you\s+(?:still\s+)?(?:remember|recall|know)\b|\b(?:forgot|forgotten|wonder(?:ing)?|look\s+up|check|find(?:\s+out)?|(?:do\s+not|don['’]?t|can['’]?t|cannot)\s+remember)\b|^\s*(?:please\s+)?(?:list|show|give)\b/iu;
+  /\?\s*$|(?:^|[,:]\s*|\b(?:and|so|also|please|then|but)\s+)(?:(?:in|at|on|to|from|for|by|with)\s+)?(?:what|which|who|whom|whose|where|when|how|(?:did|was|were|had|have|has)(?:n['’]?t)?)\b|\b(?:tell|remind)\s+me\b|\bdo\s+you\s+(?:still\s+)?(?:remember|recall|know)\b|\b(?:forgot|forgotten|wonder(?:ing)?|look\s+up|check|find(?:\s+out)?|(?:do\s+not|don['’]?t|can['’]?t|cannot)\s+remember)\b|^\s*(?:please\s+)?(?:list|show|give)\b/iu;
 
 const OWN = String.raw`(?:my|our|his|her|their|captain['’]s|\p{L}+['’]s)`;
 const PERSON = String.raw`(?:i|we|he|she|they|(?:the\s+)?captain|the\s+user)(?![\p{L}'’])`;
@@ -30,6 +30,7 @@ const COMPUTER_THINGS =
   "branch(?:es)?|tabs?|windows?|e?mails?|messages?|notes?|projects?|code|versions?|builds?|logs?|" +
   "backups?|settings?|scripts?|tests?|changes?|requests?|tasks?|reminders?|questions?|answers?|" +
   "orders?|repl(?:y|ies)|chats?|searches|commands?";
+const NO_COMPUTER_THING = String.raw`(?!(?!e?mail\s+add?ress)(?:\p{L}+\s+)?(?:${COMPUTER_THINGS})\b)`;
 /** Not "home page" or "address book". */
 const NO_THING_OF_A_COMPUTER = String.raw`(?!['’]?(?!s\b)\p{L}|\s+(?:pages?|screens?|director(?:y|ies)|folders?|files?|buttons?|bars?|books?|fields?|forms?|assistant|server|network|row|tab)\b)`;
 const HOMES =
@@ -59,7 +60,7 @@ const PART_OF_A_PAST: readonly RegExp[] = [
     "iu",
   ),
   new RegExp(
-    String.raw`\b${OWN}\s+(?:${PARTS_OF_A_LIFE})\s+(?:back\s+)?(?:in\s+${YEAR}|before\s+\p{L})`,
+    String.raw`\b${OWN}\s+(?:${PARTS_OF_A_LIFE})\s+(?:back\s+)?(?:(?:in|on|as\s+of)\s+(?:[\p{L}\d]+\s+){0,2}${YEAR}|last\s+(?:year|spring|summer|autumn|fall|winter)|before\s+\p{L}|so\s+far)`,
     "iu",
   ),
   // "previous address?", "list all former homes".
@@ -67,9 +68,18 @@ const PART_OF_A_PAST: readonly RegExp[] = [
     String.raw`\b(?:old|former|previous|prior|past|earlier)\s+(?:${ADDRESS_WORDS})${NO_THING_OF_A_COMPUTER}`,
     "iu",
   ),
+  // "My old dentist's name?" and "previous city?", when that is all he says.
+  new RegExp(
+    String.raw`^\W*(?:and\s+|or\s+)?(?:${OWN}\s+)?(?:old|former|previous|prior|ex)[\s-]+${NO_COMPUTER_THING}\p{L}[\p{L}'’-]*(?:\s+\p{L}[\p{L}'’-]*){0,2}\s*\?\s*$`,
+    "iu",
+  ),
+  new RegExp(String.raw`^\W*(?:${OWN}\s+)?(?:${HOMES})\s+before\s+\p{L}[^.?!]*\?`, "iu"),
+  // "The weather where I lived before", "I moved from where again?"
+  /\bwhere\s+(?:i|we|he|she|they)\s+(?:used\s+to\s+live|lived)\b/iu,
+  /\bmoved?\b[^.?!]{0,40}\bfrom\s+where\b/iu,
   /\b(?:address|residence|residential|housing|employment)\s+history\b/iu,
   new RegExp(
-    String.raw`\b${OWN}\s+(?:home|job|work|career)\s+history\b|\bhistory\s+of\s+(?:all\s+)?${OWN}\s+(?:homes?|address(?:es)?|jobs?|moves?|cars?)\b`,
+    String.raw`\b${OWN}\s+(?:home|job|work|career|mov(?:e|ing))\s+history\b|\b(?:history|timeline)\s+of\s+(?:all\s+)?${OWN}\s+(?:homes?|address(?:es)?|jobs?|moves?|cars?)\b`,
     "iu",
   ),
 ];
@@ -82,7 +92,7 @@ const PERSONS_PAST: readonly RegExp[] = [
   new RegExp(String.raw`${DID}\s+${PERSON}${ERRANDS}`, "iu"),
   // "What was my zip code in Mexico", but not "my last question".
   new RegExp(
-    String.raw`\b(?:was|were)\s+${OWN}\s+(?:(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}|(?!(?:last|next|latest)\b)(?!(?:\p{L}+\s+)?(?:${COMPUTER_THINGS})\b)\p{L})`,
+    String.raw`\b(?:was|were)(?:n['’]?t)?\s+${OWN}\s+(?:(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}|(?!(?:last|next|latest)\b)(?!(?:\p{L}+\s+)?(?:${COMPUTER_THINGS})\b)\p{L})`,
     "iu",
   ),
   // "Where did Anna live", "where did my sister's parents live"; a name may be in lower case.
@@ -115,6 +125,23 @@ const PERSONS_PAST: readonly RegExp[] = [
   ),
   new RegExp(
     String.raw`\bhow\s+(?:many\s+times|often)\s+(?:have|has|did)\s+${PERSON}\s+(?:already\s+|ever\s+)?(?:moved?|relocated?)\b(?!\s+(?:the|my|his|her|this|that|it|these|those)\b)`,
+    "iu",
+  ),
+  // "My home was in Oslo before, right?", "Do I still live in Oslo?"
+  new RegExp(String.raw`\b${OWN}\s+(?:${PARTS_OF_A_LIFE})\s+(?:was|were|used\s+to\s+be)\b`, "iu"),
+  new RegExp(
+    String.raw`\bstill\s+(?:live|living)\b|\b(?:am|is|are)\s+${PERSON}\s+still\s+in\s+\p{Lu}`,
+    "iu",
+  ),
+  // "What was the standup day before Friday?", "what's the previous OS on my workstation?"
+  /\bwhat\s+(?:was|were)\s+the\s+[^.?!]{1,40}\bbefore\b/iu,
+  new RegExp(
+    String.raw`\bwhat(?:['’]s|\s+(?:is|was|were))\s+the\s+(?:old|previous|former|prior)\s+${NO_COMPUTER_THING}\p{L}`,
+    "iu",
+  ),
+  // "What day was the standup before?", "what editor did Jo use before he switched?"
+  new RegExp(
+    String.raw`\b(?:what|which|who|where|when)\b[^.?!]{0,40}\b(?:was|were|did|had)\s+(?:${PERSON}${ERRANDS}|(?!${PERSON})(?!(?:it|this|that|there|you)\b)\p{L})[^.?!]{0,60}\bbefore(?:\s+(?:it|this|that|i|we|he|she|they)\s+(?:moved|changed|switched))?[\s.?!]*$`,
     "iu",
   ),
   // "Where I was living last year", "my time in Oslo".
@@ -151,7 +178,7 @@ const PERSONS_PAST: readonly RegExp[] = [
   ),
   // "tell me about my old car".
   new RegExp(
-    String.raw`(?:\b(?:was|were|is|are|about|remember|recall|know|me|list|show|give)|['’]s)\s+(?:all\s+(?:of\s+)?)?${OWN}\s+(?!last\b)(?:${PAST_ADJECTIVES})\s+(?!(?:\p{L}+\s+)?(?:${COMPUTER_THINGS})\b)\p{L}`,
+    String.raw`(?:\b(?:was|were|is|are|of|about|remember|recall|know|me|list|show|give)|['’]s)\s+(?:all\s+(?:of\s+)?)?${OWN}\s+(?!last\b)(?:${PAST_ADJECTIVES})\s+${NO_COMPUTER_THING}\p{L}`,
     "iu",
   ),
 ];
@@ -198,6 +225,17 @@ function asksAboutPast(sentence: string): boolean {
   if (asksOn(sentence)) return true;
   if (PART_OF_A_PAST.some((pattern) => pattern.test(sentence))) return true;
   return ASKS.test(sentence) && PERSONS_PAST.some((pattern) => pattern.test(sentence));
+}
+
+const NAMES_A_PAST =
+  /\b(?:before|previous(?:ly)?|former(?:ly)?|used\s+to|earlier|prior|(?<!how\s)old|ex|past|original(?:ly)?|histor(?:y|ical)|timeline|lived|was|were|moved?\s+from|back\s+in|(?:19|20)\d\d)\b|以前|昔|かつて|前[にのは]|旧|之前|过去|曾经/iu;
+
+/**
+ * True when a phrase she searches her notes with is about what was: "Captain previous city". It
+ * is no request that only holds such a word, so one is enough.
+ */
+export function namesPast(phrase: string): boolean {
+  return NAMES_A_PAST.test(phrase);
 }
 
 const sentencesOf = (query: string): string[] =>
