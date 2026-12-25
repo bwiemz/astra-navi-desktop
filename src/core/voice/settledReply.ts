@@ -114,27 +114,46 @@ const TOOL_KEYS: ReadonlySet<string> = new Set([
 /** And those that make it one only as its first key: "name" is a key of ordinary data as well. */
 const FIRST_TOOL_KEYS: ReadonlySet<string> = new Set(["name"]);
 
+/**
+ * So many letters where JSON has no place for a word, and it is prose that only began like JSON.
+ * A tool call can hold some as well, where its model forgot to escape a quote.
+ */
+const LETTERS_OF_PROSE = 80;
+/** With fewer, a reply that ends with a sentence is prose; a tool call that broke off does not. */
+const SENTENCE_ENDED_RE = /[.!?…。！？]["'”’」』)\]]*\s*$/;
+
 /** Every character something private can begin with; `m` for `mcp:server.tool`. */
 const MAY_BEGIN = /[<[{`\n]|\bmcp:|\bm(?:cp?)?$/gi;
 
 const startsOneOf = (options: readonly string[], written: string): boolean =>
   options.some((option) => option.startsWith(written));
 
-/** Reads a JSON object, or a list of them, to its end, a stretch at a time. */
+/** Reads a JSON object, or a list of them, to its end, a character at a time. */
 class JsonReader {
   /** Null while it may still turn out to be anything. */
   verdict: "plain" | "tool" | null = null;
   closed = false;
+  /** Where its brackets stand. What it says of itself holds for whatever begins at one of them. */
+  readonly brackets: number[] = [];
   /** The brackets still open, outermost first. */
-  private open = "";
+  private readonly open: string[] = [];
   private inString = false;
   private escaped = false;
   private lastString = "";
   /** What must come next for this to be JSON at all, until its first key has been read. */
   private expects: "bracket" | "string" | "colon" | null = "bracket";
   private firstKey = false;
+  /** Something stands here already, so that a word can only come after a comma or a colon. */
+  private hasValue = false;
+  private word: "expected" | "stray" | null = null;
+  private strayLetters = 0;
 
-  read(char: string): void {
+  /** Whether words stood where JSON has no place for any. */
+  get hasStrayWords(): boolean {
+    return this.strayLetters > 0;
+  }
+
+  read(char: string, at: number): void {
     if (this.inString) {
       if (this.escaped) this.escaped = false;
       else if (char === "\\") this.escaped = true;
@@ -142,38 +161,60 @@ class JsonReader {
       else if (this.lastString.length < 32) this.lastString += char;
       return;
     }
-    if (/\s/.test(char)) return;
+    if (/\s/.test(char)) {
+      this.word = null;
+      return;
+    }
     if (this.expects !== null && !this.goesOnAsJson(char)) {
       this.verdict = "plain";
       return;
     }
-    if (char === '"') {
-      this.inString = true;
+    if (char !== '"' && !"[]{},:".includes(char)) {
+      this.readWord(char);
       this.lastString = "";
       return;
     }
-    if (char === "[" || char === "{") {
-      this.open += char;
+    this.word = null;
+    if (char === '"') {
+      this.inString = true;
+      this.hasValue = true;
+    } else if (char === "[" || char === "{") {
+      // Among stray words it is not known whose bracket this is.
+      if (this.verdict === null && !this.hasStrayWords) this.brackets.push(at);
+      this.open.push(char);
       this.firstKey = char === "{";
+      this.hasValue = false;
     } else if (char === "]" || char === "}") {
-      this.close(char);
-    } else if (char === ":" && this.lastString !== "") {
-      const key = this.lastString.toLowerCase().replaceAll("_", "");
-      if (TOOL_KEYS.has(key) || (this.firstKey && FIRST_TOOL_KEYS.has(key))) this.verdict = "tool";
-      this.firstKey = false;
+      this.close(char === "]" ? "[" : "{");
+      this.hasValue = true;
+    } else {
+      if (char === ":" && this.lastString !== "") this.readKey();
+      this.hasValue = false;
     }
     this.lastString = "";
   }
 
-  /** One too many does not end a tool call: a model that miscounts goes on with the next key. */
-  private close(char: "]" | "}"): void {
+  private readKey(): void {
+    const key = this.lastString.toLowerCase().replaceAll("_", "");
+    if (TOOL_KEYS.has(key) || (this.firstKey && FIRST_TOOL_KEYS.has(key))) this.verdict = "tool";
     this.firstKey = false;
-    if (char === "}") {
-      if (this.open.includes("{")) this.open = this.open.slice(0, this.open.lastIndexOf("{"));
-    } else if (this.open.endsWith("[")) {
-      this.open = this.open.slice(0, -1);
-    } else this.verdict ??= "plain";
-    if (this.open !== "") return;
+  }
+
+  private readWord(char: string): void {
+    this.word ??= this.hasValue ? "stray" : "expected";
+    this.hasValue = true;
+    if (this.word === "expected" || !/\p{L}/u.test(char)) return;
+    this.strayLetters += 1;
+    if (this.strayLetters >= LETTERS_OF_PROSE) this.verdict ??= "plain";
+  }
+
+  /** One too many does not end a tool call: a model that miscounts goes on with the next key. */
+  private close(opened: "[" | "{"): void {
+    this.firstKey = false;
+    const from = this.open.lastIndexOf(opened);
+    if (from === -1) return;
+    this.open.length = from;
+    if (from > 0) return;
     this.closed = true;
     this.verdict ??= "plain";
   }
@@ -238,10 +279,14 @@ export class SettledReply {
   private readonly keepsOwnTags: boolean;
   /** Written and not yet decided. */
   private held = "";
+  /** How much of the reply came before `held`. */
+  private handedOut = 0;
   /** The blocks that have not ended, outermost first. */
   private readonly inside: Block[] = [];
   /** The JSON `held` begins with, as far as it has been read, while it is undecided. */
   private json: { readonly reader: JsonReader; read: number } | null = null;
+  /** Brackets, by their place in the reply, that are known to begin no tool call. */
+  private readonly plainBrackets = new Set<number>();
   private last = "";
   private isOver = false;
 
@@ -265,8 +310,10 @@ export class SettledReply {
 
   reset(): void {
     this.held = "";
+    this.handedOut = 0;
     this.inside.length = 0;
     this.json = null;
+    this.plainBrackets.clear();
     this.last = "";
     this.isOver = false;
   }
@@ -284,6 +331,7 @@ export class SettledReply {
       this.held = this.held.slice(length);
       at = 0;
       if (raw === "") return;
+      this.handedOut += raw.length;
       this.last = raw.slice(-1);
       out.push({ raw, text, dropped: false, ...more });
     };
@@ -361,7 +409,7 @@ export class SettledReply {
         if (!ended && mark.startsWith(there)) return { length: at, next: "wait" };
       }
       if (block.kind === "json") {
-        block.json.read(char);
+        block.json.read(char, this.handedOut + at);
         at += 1;
         if (block.json.closed) return { length: at, next: "close" };
         continue;
@@ -473,24 +521,36 @@ export class SettledReply {
 
   /** Null when this is no JSON object, nor a list of them. */
   private decideJson(at: number, ended: boolean): Decision | null {
+    if (this.plainBrackets.has(this.handedOut + at)) return null;
     const json = (this.json ??= { reader: new JsonReader(), read: 0 });
     const { reader } = json;
     let over = false;
     while (reader.verdict === null && at + json.read < this.held.length) {
       const from = at + json.read;
-      const there = this.held.slice(from, from + REALTIME_VENUS_TURN_EOS_TOKEN.length);
-      over = there.toLowerCase() === REALTIME_VENUS_TURN_EOS_TOKEN;
-      if (over) break;
-      if (!ended && REALTIME_VENUS_TURN_EOS_TOKEN.startsWith(there.toLowerCase())) return "wait";
-      reader.read(this.held[from] ?? "");
+      const char = this.held[from] ?? "";
+      if (char === "<") {
+        const mark = REALTIME_VENUS_TURN_EOS_TOKEN;
+        const there = this.held.slice(from, from + mark.length).toLowerCase();
+        over = there === mark;
+        if (over) break;
+        if (!ended && mark.startsWith(there)) return "wait";
+      }
+      reader.read(char, this.handedOut + from);
       json.read += 1;
     }
-    if (reader.verdict === "plain") return null;
     if (reader.verdict === "tool") {
       return { take: json.read, as: reader.closed ? "nothing" : { kind: "json", json: reader } };
     }
-    // Half an object at the end of a reply: there is no telling what it was going to be.
-    return over || ended ? { take: json.read, as: "nothing" } : "wait";
+    if (reader.verdict === null) {
+      if (!over && !ended) return "wait";
+      // Half an object at the end of a reply: there is no telling what it was going to be.
+      const isProse =
+        reader.hasStrayWords && SENTENCE_ENDED_RE.test(this.held.slice(at, at + json.read));
+      if (!isProse) return { take: json.read, as: "nothing" };
+    }
+    for (const bracket of reader.brackets) this.plainBrackets.add(bracket);
+    this.json = null;
+    return null;
   }
 
   private decideBracket(all: string, ended: boolean): Decision {

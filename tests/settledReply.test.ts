@@ -34,6 +34,10 @@ const PRIVATE: Record<string, string> = {
   "one longer than any limit": `Okay. {"tool":"x","arguments":{"t":"${"secret. ".repeat(900)}"}} Finished now.`,
   "one with a bracket too many":
     'Okay. {"tool":"x","arguments":[1]],"why":"secret. secret"} Finished now.',
+  "one with a bracket too many before its name":
+    'Okay. {"id":[1]],"why":["secret. x"],"tool":"shell"} Finished now.',
+  "one with a quote that ends too early":
+    'Okay. {"why":"he said "go secret, secret" to me","tool":"shell"} Finished now.',
   "one with a bracket missing": 'Okay. {"name":"x","arguments":{"a":["secret. x"}} Finished now.',
   "a system block": "Okay. [SYSTEM secret note. Do not say secret. This] Finished now.",
   "one with brackets in it": "Okay. [SYSTEM_PROMPT: secret [a. b] secret] Finished now.",
@@ -114,6 +118,8 @@ describe("everything else in a reply", () => {
     "[Note that this one is opened. It goes on and on. It never ends",
     'See [the {x} of it], {"a": 1] and {"b": [2]], and [this one.',
     "Use `code` and ``two``, x<y>z, <b>bold</b> </p>",
+    'Send {"city": "Rome" and then close it. That is all you need. Nothing more.',
+    'Send {"city": "Rome" and go. Then [{"a": {"b": 1 with it (and "that").',
     "时间到了。「好的」、我们走吧！",
   ];
 
@@ -137,6 +143,18 @@ describe("everything else in a reply", () => {
     expect(reply.holdsText).toBe(true);
     expect(settledText(reply.push(" 6"))).toBe("< 6");
     expect(reply.holdsText).toBe(false);
+  });
+
+  it("takes no longer for a letter when there are many brackets", () => {
+    const began = process.cpuUsage();
+    for (const unit of ["[", '{"a":']) {
+      const text = `${unit.repeat(8_000)} x ]`;
+      const reply = new SettledReply();
+      for (let at = 0; at < text.length; at += 40) reply.push(text.slice(at, at + 40));
+      reply.end();
+    }
+    // 0.1 s. Reading on to the end from every bracket takes it 12 s.
+    expect(process.cpuUsage(began).user / 1000).toBeLessThan(3_000);
   });
 
   it("begins a new reply after the end of one, and after a reset", () => {
