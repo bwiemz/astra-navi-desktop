@@ -50,6 +50,7 @@
     <string name="mesh_confirm_before">このスマートフォンは %1$s 経由で PC（%2$s）につながります。</string>
     <string name="mesh_confirm_after">この末尾を、PC の Astra の「設定」に表示されているものと見比べてください。同じときだけ続けてください。</string>
     <string name="mesh_confirm_replace">いまペアになっている PC（%1$s）との接続は外れます。</string>
+    <string name="mesh_confirm_same">すでにペアになっている PC です。アドレスだけが変わりました。</string>
     <string name="mesh_confirm_yes">接続する</string>
     <string name="mesh_pin_required_setup">ホームネットワークの外のアドレスには、「外出先で使う」を使うか、PC のコードを読み取ってください。</string>
     <string name="mismatch_title">あなたの PC ではありません</string>
@@ -286,6 +287,12 @@
     <string name="presence_bg_disclosure_decline">今はしない</string>
     <plurals name="not_on_pc_yet">
         <item quantity="other">%1$d 件がまだ PC に届いていません</item>
+    </plurals>
+    <plurals name="messages_kept">
+        <item quantity="other">送信待ちの %1$d 件はそのまま残ります。</item>
+    </plurals>
+    <plurals name="messages_lost">
+        <item quantity="other">その PC あてに送信待ちの %1$d 件は消えます。</item>
     </plurals>
     <plurals name="messages_waiting">
         <item quantity="other">%1$d 件が待っています</item>

@@ -226,6 +226,40 @@ describe("what a person has written is not lost", () => {
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
 
+  it("when the same PC has a new address or is the first one, and it never goes to another PC", () => {
+    const main = phone("MainActivity");
+    // Whose PC it is, the certificate says and not the address.
+    expect(method(main, "boolean belongsToAnother(String print)")).toContain("return mine != null && !mine.equals(print);");
+    const adopt = method(main, "void adopt(String at, String print, String code)");
+    inOrder(
+      adopt,
+      "boolean other = belongsToAnother(print);",
+      "if (!isPairedWith(at, print)) {",
+      "if (other) forget.remove(KEY_OUTBOX);",
+      "if (other) OfflineTurnQueue.clearAll(this);",
+      "putString(KEY_FINGERPRINT, print)",
+    );
+    expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
+    expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
+    // Both ways of asking say so before the yes, with the number.
+    const pairing = phone("PairingFlow");
+    for (const question of ["void ask(int before,", "void confirmMeshPairing("]) {
+      inOrder(method(pairing, question), "sayWhatChanges(sheet, ", "Ui.pair(activity,");
+    }
+    const says = method(pairing, "private void sayWhatChanges(");
+    inOrder(
+      says,
+      "if (activity.isPairedWith(at, print)) return;",
+      "activity.belongsToAnother(print)",
+      "R.string.mesh_confirm_same",
+      "activity.waitingForPc()",
+      "other ? R.plurals.messages_lost : R.plurals.messages_kept",
+    );
+    const waiting = method(main, "int waitingForPc()");
+    expect(waiting).toContain("nativeOutbox().size()");
+    expect(waiting).toContain("OfflineTurnQueue.pendingCount(this)");
+  });
+
   it("when the watch could not send it", () => {
     const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
     expect(method(watch, "private void showWrite(")).toContain("draft");

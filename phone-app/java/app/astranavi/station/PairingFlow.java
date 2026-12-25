@@ -158,7 +158,7 @@ final class PairingFlow {
         LinearLayout sheet = Ui.column(activity);
         sheet.addView(Ui.title(activity, activity.getString(R.string.trust_title)));
         Ui.add(sheet, Ui.body(activity, activity.getString(before, at)), 8f);
-        addReplaceWarning(sheet);
+        sayWhatChanges(sheet, at, print);
         boolean compare = after != 0;
         if (compare) {
             Ui.add(sheet, Ui.print(activity, print), 12f);
@@ -195,17 +195,23 @@ final class PairingFlow {
                 });
     }
 
-    private void addReplaceWarning(LinearLayout sheet) {
+    /** What a yes does to the pairing there is, and to the words that still wait here for that PC. */
+    private void sayWhatChanges(LinearLayout sheet, String at, String print) {
         String existing = activity.address();
         if (existing == null || existing.isEmpty()) return;
         if (activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null) == null) return;
-        Ui.add(
-                sheet,
-                Ui.notice(
-                        activity,
-                        Ui.Tone.WARN,
-                        activity.getString(R.string.mesh_confirm_replace, existing)),
-                12f);
+        if (activity.isPairedWith(at, print)) return;
+        boolean other = activity.belongsToAnother(print);
+        String words =
+                other
+                        ? activity.getString(R.string.mesh_confirm_replace, existing)
+                        : activity.getString(R.string.mesh_confirm_same);
+        int waiting = activity.waitingForPc();
+        if (waiting > 0) {
+            int then = other ? R.plurals.messages_lost : R.plurals.messages_kept;
+            words += "\n" + activity.getResources().getQuantityString(then, waiting, waiting);
+        }
+        Ui.add(sheet, Ui.notice(activity, other ? Ui.Tone.WARN : Ui.Tone.PLAIN, words), 12f);
     }
 
     /**
@@ -227,7 +233,7 @@ final class PairingFlow {
                 sheet,
                 Ui.body(activity, activity.getString(R.string.mesh_confirm_before, way, target.httpsUrl)),
                 8f);
-        addReplaceWarning(sheet);
+        sayWhatChanges(sheet, target.authority, target.fingerprint);
         if (byCamera) {
             Ui.add(
                     sheet,
