@@ -297,13 +297,13 @@ export function wireSystem(
     void bridge
       .checkUpdates()
       .then((res) => {
-        if (res.status === "update-available") {
-          updateStatus.textContent = `Update available: v${res.latestVersion} — ${res.releaseUrl ?? ""}`;
-        } else if (res.status === "up-to-date") {
-          updateStatus.textContent = `Up to date (v${res.currentVersion}).`;
-        } else {
-          updateStatus.textContent = res.reason ?? "Could not check updates.";
-        }
+        const outcome =
+          res.status === "update-available"
+            ? `Update available: v${res.latestVersion} — ${res.releaseUrl ?? ""}`
+            : res.status === "up-to-date"
+              ? `Up to date (v${res.currentVersion}).`
+              : (res.reason ?? "Could not check updates.");
+        updateStatus.textContent = [outcome, ...(res.notices ?? [])].join(" ");
       })
       .catch((error: unknown) => {
         updateStatus.textContent = error instanceof Error ? error.message : "Update check failed.";
