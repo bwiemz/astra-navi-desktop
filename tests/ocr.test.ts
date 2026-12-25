@@ -74,6 +74,19 @@ describe("extractDetBoxes & ctcGreedyDecode", () => {
     }
   });
 
+  it("lets a box grow by the ratio of its area to its outline when asked, up to the edge", () => {
+    const [mapW, mapH] = [40, 20];
+    const boxAt = (x0: number, unclipRatio?: number) => {
+      const prob = new Float32Array(mapW * mapH);
+      for (let y = 8; y < 10; y += 1) prob.fill(0.9, y * mapW + x0, y * mapW + x0 + 20);
+      return extractDetBoxes(prob, mapW, mapH, 400, 200, 0.3, unclipRatio)[0];
+    };
+    // 200 by 20: half of 1.5 times 4000 / 220 on every side.
+    expect(boxAt(10)).toMatchObject({ left: 98, top: 78, right: 302, bottom: 102 });
+    expect(boxAt(10, 1.5)).toMatchObject({ left: 86, top: 66, right: 314, bottom: 114 });
+    expect(boxAt(0, 1.5)).toMatchObject({ left: 0, right: 214 });
+  });
+
   it("decodes CTC timesteps with blank collapsing and duplicate merging", () => {
     // dict[0]="P", dict[1]="l", dict[2]="a", dict[3]="y"; class 0 = blank
     const dict = ["P", "l", "a", "y"];
@@ -107,6 +120,59 @@ describe("boxesToText & findPhraseInBoxes", () => {
     expect(spots).toHaveLength(1);
     expect(spots[0]?.x).toBeCloseTo(160 / 400, 3);
     expect(spots[0]?.y).toBeCloseTo(215 / 300, 3);
+  });
+});
+
+describe("FastOcr with PP-OCR", () => {
+  it("cuts the lines of a close-up out in full, and those of a whole picture as ever", async () => {
+    // The detector marks a line of 64 by 8 pixels; the other model takes whatever it is given for "a".
+    class Tensor {
+      readonly dims: readonly number[];
+      constructor(_type: string, _data: Float32Array, dims: readonly number[]) {
+        this.dims = dims;
+      }
+    }
+    const [width, height] = [320, 64];
+    const mark = new Float32Array(width * height);
+    for (let y = 24; y < 32; y += 1) mark.fill(0.9, y * width + 128, y * width + 192);
+    const shapes: (readonly number[])[] = [];
+    const ocr = new FastOcr({
+      cacheDir: tmpdir(),
+      onnxLoader: async () => ({
+        ort: { Tensor } as never,
+        det: {
+          inputNames: ["x"],
+          outputNames: ["out"],
+          run: async () => ({ out: { data: mark } }),
+          release: async () => undefined,
+        } as never,
+        rec: {
+          inputNames: ["x"],
+          outputNames: ["out"],
+          run: async ({ x }: { x: Tensor }) => {
+            shapes.push(x.dims);
+            return { out: { data: new Float32Array([0.05, 0.95]), dims: [1, 1, 2] } };
+          },
+          release: async () => undefined,
+        } as never,
+        dict: ["a"],
+        recHeight: 48,
+        engine: "onnx-cpu",
+      }),
+    });
+    const png = await sharp({ create: { width, height, channels: 3, background: "#fff" } })
+      .png()
+      .toBuffer();
+    const whole = await ocr.recognize(png);
+    expect(whole.boxes).toMatchObject([{ text: "a", left: 127, top: 23, right: 193, bottom: 33 }]);
+    const closeUp = await ocr.recognize(png, { enlarge: 3 });
+    expect(closeUp.boxes).toMatchObject([{ text: "a", left: 123, top: 19, right: 197, bottom: 37 }]);
+    // Half a letter more on either side, seen in its true proportions.
+    expect(shapes).toEqual([
+      [1, 3, 48, 317],
+      [1, 3, 48, 197],
+    ]);
+    await ocr.dispose();
   });
 });
 
