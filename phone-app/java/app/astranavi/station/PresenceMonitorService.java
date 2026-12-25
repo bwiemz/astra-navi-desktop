@@ -402,6 +402,12 @@ public final class PresenceMonitorService extends JobService {
         return new Observation(state, source, currentBssidHash);
     }
 
+    /** The name of the Wi-Fi this phone is on, or empty when there is none or it may not be read. */
+    static String currentWifiName(Context context) {
+        WifiSnapshot wifi = readWifi(context);
+        return wifi.connected ? wifi.ssid : "";
+    }
+
     private static final class WifiSnapshot {
         final boolean connected;
         final String ssid;

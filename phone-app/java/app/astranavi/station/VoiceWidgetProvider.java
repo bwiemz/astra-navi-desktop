@@ -9,10 +9,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.widget.RemoteViews;
 
-/**
- * Compact homescreen quick-talk widget showing Astra's live expressive face, live status,
- * and launching Astra Navi directly into push-to-talk capture.
- */
+/** The small widget: her face, one line, and one button to talk to her. */
 public final class VoiceWidgetProvider extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] widgetIds) {
@@ -20,8 +17,8 @@ public final class VoiceWidgetProvider extends AppWidgetProvider {
         CompanionStateStore.Snapshot snapshot = CompanionStateStore.read(context);
         int offlineQueued = OfflineTurnQueue.pendingCount(context);
         AstraFaceRenderer.Expression expr = AstraFaceRenderer.resolveExpression(snapshot);
-        Bitmap face = AstraFaceRenderer.render(expr, 128);
-        String status = AstraFaceRenderer.statusHeadline(snapshot, offlineQueued);
+        Bitmap face = AstraFaceRenderer.render(context, expr, 128);
+        String status = AstraFaceRenderer.statusHeadline(context, snapshot, offlineQueued);
 
         for (int appWidgetId : widgetIds) {
             Intent talkIntent = new Intent(context, MainActivity.class);

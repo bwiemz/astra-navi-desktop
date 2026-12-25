@@ -14,7 +14,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
@@ -276,8 +275,7 @@ public final class AlertPollerService extends JobService {
                                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
                     int notifyId = 1000 + ((id.hashCode() & 0x7fffffff) % 100_000_000);
                     Notification.Builder builder =
-                            new Notification.Builder(this, CHANNEL_ID)
-                                    .setSmallIcon(R.mipmap.ic_launcher)
+                            Notices.builder(this, CHANNEL_ID)
                                     .setContentTitle(title)
                                     .setContentText(text)
                                     .setStyle(new Notification.BigTextStyle().bigText(text))
@@ -297,46 +295,7 @@ public final class AlertPollerService extends JobService {
                             builder.setContentText(bodyWithNotice)
                                     .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
                         } else {
-                            Intent approveIntent =
-                                    new Intent(this, ApprovalActionReceiver.class)
-                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                            PendingIntent approvePi =
-                                    PendingIntent.getBroadcast(
-                                            this,
-                                            notifyId * 2,
-                                            approveIntent,
-                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-                            Intent declineIntent =
-                                    new Intent(this, ApprovalActionReceiver.class)
-                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                            PendingIntent declinePi =
-                                    PendingIntent.getBroadcast(
-                                            this,
-                                            notifyId * 2 + 1,
-                                            declineIntent,
-                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-                            builder.addAction(
-                                    new Notification.Action.Builder(
-                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                    getString(R.string.action_approve),
-                                                    approvePi)
-                                            .build());
-                            builder.addAction(
-                                    new Notification.Action.Builder(
-                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                    getString(R.string.action_decline),
-                                                    declinePi)
-                                            .build());
+                            Notices.addAnswers(this, builder, proposalId, true, notifyId, pi);
                         }
                     } else if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
                         if (pcOnly) {
@@ -346,44 +305,7 @@ public final class AlertPollerService extends JobService {
                             builder.setContentText(bodyWithNotice)
                                     .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
                         } else {
-                            Intent approveIntent =
-                                    new Intent(this, ApprovalActionReceiver.class)
-                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                            PendingIntent approvePi =
-                                    PendingIntent.getBroadcast(
-                                            this,
-                                            notifyId * 2,
-                                            approveIntent,
-                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-                            Intent declineIntent =
-                                    new Intent(this, ApprovalActionReceiver.class)
-                                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, approvalId)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
-                                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-                            PendingIntent declinePi =
-                                    PendingIntent.getBroadcast(
-                                            this,
-                                            notifyId * 2 + 1,
-                                            declineIntent,
-                                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-                            builder.addAction(
-                                    new Notification.Action.Builder(
-                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                    getString(R.string.action_approve),
-                                                    approvePi)
-                                            .build());
-                            builder.addAction(
-                                    new Notification.Action.Builder(
-                                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                                    getString(R.string.action_decline),
-                                                    declinePi)
-                                            .build());
+                            Notices.addAnswers(this, builder, approvalId, false, notifyId, pi);
                         }
                     }
                     nm.notify(notifyId, builder.build());
@@ -514,7 +436,7 @@ public final class AlertPollerService extends JobService {
         if (nm == null || !canPostNotifications()) return;
         ensureChannel(nm);
 
-        String notifTitle = getString(R.string.recovery_notif_title, stepNumber, attempt, maxAttempts);
+        String notifTitle = getString(R.string.recovery_notif_title);
         String detail =
                 !proposedTitle.isEmpty()
                         ? proposedTitle
@@ -535,8 +457,7 @@ public final class AlertPollerService extends JobService {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder builder =
-                new Notification.Builder(this, CHANNEL_ID)
-                        .setSmallIcon(R.mipmap.ic_launcher)
+                Notices.builder(this, CHANNEL_ID)
                         .setContentTitle(notifTitle)
                         .setContentText(notifBody)
                         .setStyle(new Notification.BigTextStyle().bigText(notifBody))
@@ -544,46 +465,7 @@ public final class AlertPollerService extends JobService {
                         .setAutoCancel(true);
 
         if (!pcOnly) {
-            Intent approveIntent =
-                    new Intent(this, ApprovalActionReceiver.class)
-                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
-                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
-                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
-                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
-            PendingIntent approvePi =
-                    PendingIntent.getBroadcast(
-                            this,
-                            RECOVERY_NOTIFY_ID * 2,
-                            approveIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-            Intent denyIntent =
-                    new Intent(this, ApprovalActionReceiver.class)
-                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                            .putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, proposalId)
-                            .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true)
-                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, false)
-                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, RECOVERY_NOTIFY_ID);
-            PendingIntent denyPi =
-                    PendingIntent.getBroadcast(
-                            this,
-                            RECOVERY_NOTIFY_ID * 2 + 1,
-                            denyIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-            builder.addAction(
-                    new Notification.Action.Builder(
-                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                    getString(R.string.action_approve),
-                                    approvePi)
-                            .build());
-            builder.addAction(
-                    new Notification.Action.Builder(
-                                    Icon.createWithResource(this, R.mipmap.ic_launcher),
-                                    getString(R.string.action_decline),
-                                    denyPi)
-                            .build());
+            Notices.addAnswers(this, builder, proposalId, true, RECOVERY_NOTIFY_ID, openPi);
         }
 
         nm.notify(RECOVERY_NOTIFY_ID, builder.build());
@@ -713,20 +595,15 @@ public final class AlertPollerService extends JobService {
                             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
             Notification notification =
-                    new Notification.Builder(this, HANDOFF_CHANNEL_ID)
-                            .setSmallIcon(R.mipmap.ic_launcher)
+                    Notices.builder(this, HANDOFF_CHANNEL_ID)
                             .setContentTitle(getString(R.string.handoff_notif_title))
                             .setContentText(notifText)
                             .setStyle(new Notification.BigTextStyle().bigText(notifText))
                             .setContentIntent(claimPi)
                             .setAutoCancel(true)
                             .addAction(
-                                    new Notification.Action.Builder(
-                                                    Icon.createWithResource(
-                                                            this, R.mipmap.ic_launcher),
-                                                    getString(R.string.handoff_action_continue),
-                                                    claimPi)
-                                            .build())
+                                    Notices.action(
+                                            this, R.string.handoff_action_continue, claimPi, false))
                             .build();
             nm.notify(HANDOFF_NOTIFY_ID, notification);
             prefs.edit()
@@ -743,8 +620,8 @@ public final class AlertPollerService extends JobService {
         }
     }
 
+    // Making a channel again changes only its name and words, so they follow the phone's language.
     private void ensureHandoffChannel(NotificationManager nm) {
-        if (nm.getNotificationChannel(HANDOFF_CHANNEL_ID) != null) return;
         NotificationChannel channel =
                 new NotificationChannel(
                         HANDOFF_CHANNEL_ID,
@@ -755,7 +632,6 @@ public final class AlertPollerService extends JobService {
     }
 
     private void ensureChannel(NotificationManager nm) {
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return;
         NotificationChannel channel =
                 new NotificationChannel(
                         CHANNEL_ID,
