@@ -1074,6 +1074,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (navigator.serviceWorker && typeof navigator.serviceWorker.register === "function") {
       navigator.serviceWorker.register("/sw.js").catch(function () {});
     }
+    // With a service worker the page opens from its store as well when the PC is off.
+    if (navigator.serviceWorker && navigator.serviceWorker.controller && !token) tellIfAway();
   }
   if (isBrowserOffline()) {
     showOfflineShellBanner();
