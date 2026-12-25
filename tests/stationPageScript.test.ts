@@ -4984,3 +4984,19 @@ describe("one line above the message box, and the sheets", () => {
     expect(page.byId("thread").all("trouble")[0]?.textContent).toContain("Give her a minute.");
   });
 });
+  it("takes the room for a line above the message box from that line, not from the header or the box", () => {
+    const rule = (selector: string): string =>
+      [...STATION_STYLE.matchAll(/(?:^|\})\s*([^{}]+?)\s*\{([^{}]*)\}/g)]
+        .filter((found) => found[1]?.replace(/\/\*[\s\S]*?\*\//g, "").trim() === selector)
+        .map((found) => found[2])
+        .join("\n");
+    expect(rule(".app")).toContain(
+      "grid-template: min-content minmax(0, 1fr) auto / minmax(0, 1fr);",
+    );
+    expect(rule(".foot")).toContain("flex-direction: column;");
+    expect(rule(".foot")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("overflow: hidden auto;");
+    expect(rule(".composer")).toContain("flex: none;");
+  });
+
