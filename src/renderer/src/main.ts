@@ -1003,10 +1003,19 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
   }
   try {
     const res = await bridge.forgetLastTurn();
+    if (res.removed) {
+      logCtrl.removeLatestTurnNodes();
+      forgetLive();
+    }
+    if (res.waiting) {
+      showCaution(
+        res.waiting.length > 0
+          ? `That message is gone from the conversation. Another program is using where these are kept, so it is still in them until she can take it out: ${res.waiting.join(", ")}.`
+          : "That message is gone everywhere now. Ask again to forget the one before it.",
+      );
+      logLive.hidden = !liveHasContent();
+    }
     if (!res.removed) return;
-    logCtrl.removeLatestTurnNodes();
-    clearLive();
-    if (!logOpen) hideBalloon();
     if (putInInput && res.userText) {
       openAsk();
       askInput.value = res.userText;
@@ -1048,9 +1057,17 @@ wakeupDismiss?.addEventListener("click", () => {
   renderWakeUpGreeting();
 });
 
-/** Past conversations were erased on purpose: nothing of them stays on the page either. */
+/** Lets go of the last reply where it is on show, and where a screen reader still finds it. */
+function forgetLive(): void {
+  clearLive();
+  replyAloud.textContent = "";
+  if (!logOpen) hideBalloon();
+}
+
+/** Something said was erased on purpose: the page lets go of it all, and asks for what is left. */
 function forgetLog(): void {
   resetAiReportDialog();
+  if (!entryInProgress) forgetLive();
   logCtrl.resetLogState();
   if (logOpen) void loadHistory();
 }

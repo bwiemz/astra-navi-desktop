@@ -12,6 +12,9 @@ import { type MissionInboxSource } from "../../core/missionInbox.ts";
 import { persistPrivacyChoicesPatch, readPersistedPrivacyChoices } from "../../core/privacyLifecycle.ts";
 import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import { killActiveWorkflows } from "../../core/wasmWorkflowRunner.ts";
+import { olderCopies } from "../../core/erasurePlaces.ts";
+import { EVERYTHING } from "../../core/wordsKept.ts";
+import { WORD_PLACE_IDS, WORD_PLACES, type WordPlace } from "../../shared/wordPlaces.ts";
 import type { Reach } from "../../core/reach.ts";
 import { ensureLocalCopyKey } from "../../core/snapshotVault.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../../core/vaultRag.ts";
@@ -331,6 +334,10 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
     return next;
   }
 
+const PLACES_FROM_TALK = WORD_PLACE_IDS.filter(
+  (id) => (WORD_PLACES[id] as WordPlace).fromTalk === true && id !== "heldForLater",
+);
+
 /**
  * Forgets every past exchange, wherever it is kept. One file that another program has open never
  * keeps the rest from being forgotten: each step is done, and what could not be is then named.
@@ -381,11 +388,19 @@ export async function forgetDaemonPastExchanges(self: DaemonRuntimeHost): Promis
     );
     await step("what she held for later", () => self.heldForLater?.forget());
     await step("the record of past exchanges", () => self.archive?.clear());
-    await step("the thread carried between devices", () => self.handoffContinuity?.clearThread());
     self.traces.clear();
     self.awayTraces.clear();
-    await step("the record of her replies", () => self.traceFile.clear());
-    await step("the examples set aside for training", () => self.trainingSink.clear());
+    await self.traceFile.clear();
+    await self.trainingSink.clear();
+    // Then every place talk with her fills, looked through: what those above could not clear,
+    // as a file was busy, is still there and is named.
+    for (const { place, busy } of await self.wordPlaces.erase(EVERYTHING, PLACES_FROM_TALK)) {
+      const { name } = WORD_PLACES[place];
+      if (busy) unfinished.push({ what: name, error: new Error(`${name}: busy`), finishes: true });
+    }
+    await step("older copies of all that", () =>
+      olderCopies(self.dataPath, () => self.encryptedStore, true).drop(EVERYTHING),
+    );
     if (unfinished.length === 0) return;
     const names = unfinished.map(({ what }) => what);
     const last = names.pop() ?? "";

@@ -511,6 +511,13 @@ export async function runFollowThroughAndRecoveriesPhase(
       activeExclusion: ctx.activeExclusion,
       journal: (msg, fc) => brain.journal(msg, fc),
     });
+  } else if (!message.event && !message.correction && !turnDryRun) {
+    brain.lastTurnRecord = {
+      turnId: ctx.turnRecordId,
+      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      userText: message.text,
+      stopped: true,
+    };
   }
 
   if (hookCtx && hookPipeline && !signal.aborted) {

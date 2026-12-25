@@ -24,6 +24,7 @@ import { assertExportTargetOutsideDataDir } from "../../core/exportFiles.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import { dataDir, exportsDir } from "../../core/paths.ts";
+import { wordPlaceName } from "../../shared/erasureSurfaceSummary.ts";
 import type {
   AnlifeExportActionInput,
   AnlifeExportActionResult,
@@ -377,6 +378,13 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
         checkLiveSurface("conversation", result.receipt.surfaces.liveConversation);
         checkLiveSurface("journal", result.receipt.surfaces.journal);
         checkLiveSurface("companion_state", result.receipt.surfaces.companionState);
+        for (const { place, busy, uncheckedCopies: unchecked = 0 } of result.receipt.surfaces
+          .wordPlaces?.places ?? []) {
+          uncheckedCopies += unchecked;
+          if (busy !== true) continue;
+          incompleteSurfaces.push(wordPlaceName(place));
+          residualSurfaceSet.add(place);
+        }
 
         const canaries = [...new Set([...matchTokens, ...targetIds])].map((token, idx) => ({
           id: `canary-${idx}`,

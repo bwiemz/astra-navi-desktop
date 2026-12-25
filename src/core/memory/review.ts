@@ -1020,6 +1020,7 @@ function restoreSetAsideByCut(
 export async function forgetCreatedSinceMutation(
   ctx: MemoryStoreContext,
   sinceIso: string,
+  untilMs = Number.POSITIVE_INFINITY,
 ): Promise<string[]> {
   ctx.assertWritable();
   const cutoff = Date.parse(sinceIso);
@@ -1027,20 +1028,34 @@ export async function forgetCreatedSinceMutation(
   const removedIds = ctx.memories
     .filter((mem) => {
       const createdMs = Date.parse(mem.createdAt);
-      return Number.isFinite(createdMs) && createdMs >= cutoff;
+      return createdMs >= cutoff && createdMs <= untilMs;
     })
     .map((mem) => mem.id);
-  if (removedIds.length === 0) return [];
+  if (removedIds.length === 0) {
+    // An earlier try took them out of memory and could not save that.
+    if (ctx.unsavedForget) await saveForgotten(ctx);
+    return [];
+  }
   const drop = new Set(removedIds);
   // The restore and the drop happen together, with no wait between them: a save or a forget
   // made meanwhile is neither lost nor undone, and no write has both notes standing.
   const reopened = restoreSetAsideByCut(ctx, drop, cutoff);
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
-  deleteFactsFromDb(ctx, removedIds, reopened);
   dropFromReviews(ctx.memories, removedIds);
+  ctx.unsavedForget = {
+    ids: [...(ctx.unsavedForget?.ids ?? []), ...removedIds],
+    reopened: [...(ctx.unsavedForget?.reopened ?? []), ...reopened],
+  };
+  await saveForgotten(ctx);
+  return removedIds;
+}
+
+async function saveForgotten(ctx: MemoryStoreContext): Promise<void> {
+  const { ids = [], reopened = [] } = ctx.unsavedForget ?? {};
+  deleteFactsFromDb(ctx, ids, reopened);
   await ctx.releaseOrphanedHolds();
   await ctx.persist();
   await ctx.purgeBackups();
-  return removedIds;
+  ctx.unsavedForget = null;
 }

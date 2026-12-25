@@ -56,6 +56,7 @@ import type { OnnxSpanVerifierAdapter } from "../runtimeTruth.ts";
 import type { SavedTaskFailure } from "../savedTaskRun.ts";
 import type { SemanticResolver } from "../semanticBridge.ts";
 import type { SemanticCommandCache } from "../semanticCache.ts";
+import type { PlaceEraser } from "../erasurePlaces.ts";
 import type { ShipServices } from "../shipTools.ts";
 import type { CompiledSkillStore } from "../skillCompiler.ts";
 import type { SkillMdLoader } from "../skillMdLoader.ts";
@@ -109,6 +110,8 @@ export interface BrainDeps {
   openLoops?: OpenLoopTracker;
   /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
   semanticCache?: SemanticCommandCache;
+  /** The places that keep words of a turn beside the conversation, and take them out again. */
+  wordPlaces?: Pick<PlaceEraser, "erase" | "finish" | "unfinished">;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
@@ -548,6 +551,8 @@ export interface TurnTaintProvenance {
    * the app's notes follow. An erase tells the two apart by it. Absent when that is not known.
    */
   ownChars?: number;
+  /** When the turn of his message began: "forget that last message" goes back to there. */
+  began?: string;
 }
 
 /** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */

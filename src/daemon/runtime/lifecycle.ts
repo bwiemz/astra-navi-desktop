@@ -463,6 +463,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
     self.openLoops = memBoot.openLoops;
     self.dailyRituals = memBoot.dailyRituals;
     self.stories = memBoot.stories;
+    self.semanticCache = memBoot.semanticCache;
     self.embedder = memBoot.embedder;
     self.recall = memBoot.recall;
     self.recall.setCmiGate(self.v5Handlers.causalGround.getLedger().cmiGate);
@@ -816,6 +817,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
     self.episodicOsBusUnsub?.();
     self.episodicOsBusUnsub = null;
     self.lastFocusCompanyActive = false;
+    await self.wordPlaces.stop();
     await self.heldForLater?.stop();
     self.heldForLater = null;
     self.calmFabric?.dispose();
@@ -924,6 +926,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       self.dailyRituals = null;
       await self.stories?.store.flush().catch(() => undefined);
       self.stories = null;
+      self.semanticCache = null;
       await self.openLoops?.flush().catch(() => undefined);
       self.openLoops = null;
       self.contextPulse?.dispose();

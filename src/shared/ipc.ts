@@ -230,6 +230,20 @@ export type Mood = (typeof MOODS)[number];
 
 export type PermissionDecision = "allow" | "allow-session" | "deny";
 
+/** What "forget that last message" came to. */
+export interface ForgotLastTurn {
+  /** Whether a message went from the conversation just now. */
+  removed: boolean;
+  userText: string | null;
+  forgottenMemories: number;
+  /**
+   * Where it still is because the file is busy, in plain words; it goes as soon as the file is
+   * free. Without `removed`: no other message was taken, as this one was not finished before
+   * (and is now, when the list is empty).
+   */
+  waiting?: string[];
+}
+
 /** What a voice-side "hold for his words" request answers (phase 8B-1). */
 export type HoldForWordsResult = "held" | "interrupted" | "none";
 /** What the listener is doing while a hold is open. */
@@ -1076,7 +1090,7 @@ export interface AichanBridge {
   /** Handles dropped `.vrm`/`.pmx`, documents/images, or `.ics` files. */
   handleDroppedFiles(paths: string[]): Promise<DropFilesResult>;
   /** Removes the last user turn and its reply/memories cleanly. */
-  forgetLastTurn(): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }>;
+  forgetLastTurn(): Promise<ForgotLastTurn>;
   /** Saves a local redacted AI output report (Microsoft Store 11.16 compliance) and returns an optional issue URL. */
   reportAiOutput(input: AiReportSubmission): Promise<AiReportResult>;
   /** The full path of a file dropped onto the window, or "" when it has none. */

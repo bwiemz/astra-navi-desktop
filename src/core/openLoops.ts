@@ -14,6 +14,7 @@ import {
 import { sanitizeVisualText } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Owner-Topic Conversational Open-Loop Tracker (`S-4`).
@@ -299,6 +300,8 @@ export class OpenLoopTracker {
   private loaded = false;
   private previousSnapshot: { turnId: string | null; state: PersistedOpenLoops } | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  /** A rollback is done in memory and not on the disk yet. */
+  private unsavedRollback = false;
 
   constructor(plainFile: string, options: OpenLoopTrackerOptions = {}) {
     this.now = options.now ?? (() => new Date());
@@ -1008,8 +1011,43 @@ export class OpenLoopTracker {
     await this.persist(this.state);
   }
 
-  /** Atomically reverts the last open-loop mutation (wired to `Brain.forgetLastTurn()`). */
+  readonly words: WordsKept = listOfWords<OpenLoopEntry>({
+    ready: async () => {
+      if (this.loaded) return;
+      await this.load().catch((error: unknown) => {
+        // One that does not open is set aside below, and she goes on without it.
+        if (this.doc.hasTransientReadFailure()) throw error;
+      });
+    },
+    // The state before the last change is kept too, for "forget that last message".
+    all: () => [...this.state.loops, ...(this.previousSnapshot?.state.loops ?? [])],
+    words: (loop) => [loop.topic, ...loop.keywords],
+    at: (loop) => loop.createdAt,
+    madeOf: (loop, message) =>
+      extractOpenLoopCandidate(message)?.toLowerCase() === loop.topic.toLowerCase(),
+    remove: (gone) => {
+      const left = (loops: OpenLoopEntry[]): OpenLoopEntry[] => loops.filter((l) => !gone.has(l));
+      this.state.loops = left(this.state.loops);
+      if (this.previousSnapshot) {
+        const { state } = this.previousSnapshot;
+        this.previousSnapshot.state = { ...state, loops: left(state.loops) };
+      }
+      this.state.updatedAt = this.now().toISOString();
+    },
+    save: () => this.persist(this.state),
+    document: () => this.doc,
+  });
+
+  /**
+   * Atomically reverts the last open-loop mutation (wired to `Brain.forgetLastTurn()`). When that
+   * could not be saved it throws, and the same call made again only saves it.
+   */
   async rollbackLastTurn(turnId?: string): Promise<boolean> {
+    if (this.unsavedRollback) {
+      await this.persist(this.state);
+      this.unsavedRollback = false;
+      return true;
+    }
     if (!this.previousSnapshot) return false;
     if (
       turnId !== undefined &&
@@ -1020,7 +1058,9 @@ export class OpenLoopTracker {
     }
     this.state = clonePersisted(this.previousSnapshot.state);
     this.previousSnapshot = null;
+    this.unsavedRollback = true;
     await this.persist(this.state);
+    this.unsavedRollback = false;
     return true;
   }
 }

@@ -27,6 +27,7 @@ import type {
   AiReportResult,
   AppState,
   DropFilesResult,
+  ForgotLastTurn,
   PastExchange,
   PermissionDecision,
   PickedMotionClip,
@@ -726,9 +727,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   let forgetInFlight = false;
   ipcMain.handle(
     "chat:forget-last",
-    async (
-      event,
-    ): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }> => {
+    async (event): Promise<ForgotLastTurn> => {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
       if (forgetInFlight) {
         throw new Error("Already forgetting the last turn.");

@@ -574,6 +574,43 @@ describe("the daemon, with a file in use or damaged", () => {
   );
 
   it(
+    "leaves what he says after the erase alone when it is finished late",
+    async () => {
+      const { rig, daemon, enc } = await rigged();
+      scriptModel(daemon);
+      await say(daemon, `${NAME} called about the car`);
+      await daemon.stop();
+
+      busy.add(CONVERSATION);
+      const later = await start(rig);
+      scriptModel(later);
+      await say(later, "Good morning");
+      expect(await later.getBrain()?.purgeConversationForErasure([NAME])).toMatchObject({
+        executed: false,
+      });
+      await later.getLearner()?.purgeJournalForErasure([NAME]);
+      await later.getCompanionState()?.purgeForErasure([NAME]);
+      const since = `I finally shipped the site with ${NAME} today!`;
+      await say(later, since);
+      const moments = (): string =>
+        JSON.stringify(later.getCompanionState()?.snapshot().recentHighlights);
+      await vi.waitFor(() => expect(moments()).toContain("shipped the site"));
+
+      busy.clear();
+      await vi.waitFor(() => {
+        expect(textOf(enc, CONVERSATION)).not.toContain("the car");
+      }, 10_000);
+      await later.getBrain()?.saveChain;
+      await later.getLearner()?.flush();
+      expect(textOf(enc, CONVERSATION)).toContain(since);
+      expect(textOf(enc, JOURNAL)).toContain(since);
+      expect(textOf(enc, JOURNAL)).not.toContain("the car");
+      expect(moments()).toContain("shipped the site");
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "joins the saved conversation before erasing when the file has become free by then",
     async () => {
       const { rig, daemon, enc } = await rigged();

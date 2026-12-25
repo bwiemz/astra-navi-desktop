@@ -245,6 +245,8 @@ export function createDaemonRuntimeHandlers(
     getEpisodicGraph: () => daemon.getEpisodicGraph(),
     getCompanionState: () => daemon.getCompanionState(),
     getLearner: () => daemon.getLearner(),
+    wordPlaces: daemon.wordPlaces,
+    getIpcServer: () => daemon.getIpcServer(),
     getBrain: () => daemon.getBrain(),
     getArchive: () => daemon.getArchive(),
     getEngine: () => daemon.getEngine(),

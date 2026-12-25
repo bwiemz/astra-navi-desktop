@@ -1,4 +1,9 @@
-import { describeUncheckedCopies } from "../../../shared/erasureSurfaceSummary.ts";
+import {
+  describeKeptPlaces,
+  describeUncheckedCopies,
+  describeWordPlaceCounts,
+  WHAT_AN_ERASE_LOOKS_FOR,
+} from "../../../shared/erasureSurfaceSummary.ts";
 import { summarizeExclusionRule } from "../../../shared/exclusionRuleSummary.ts";
 import type { SettingsBridge } from "../../../shared/settings.ts";
 import type {
@@ -467,7 +472,11 @@ export function mountMemoryOsPrivacyPanel(
           `${c.conversationExchanges ?? 0} live conversation exchange(s), ` +
           `${c.journalTurns ?? 0} journal turn(s), ${c.companionEntries ?? 0} companion-state slot(s), ` +
           `${c.memoryOsNodes} Memory OS node(s), ${c.vcrCassettes} VCR cassette(s), ` +
-          `${c.evalLogLines} eval log line(s). Confirm to execute permanent erasure.`;
+          [`${c.evalLogLines} eval log line(s)`, ...describeWordPlaceCounts(c.places)].join(", ") +
+          ". Confirm to execute permanent erasure." +
+          [describeKeptPlaces(res.preview.kept ?? []), queryToken ? WHAT_AN_ERASE_LOOKS_FOR : null]
+            .map((text) => (text === null ? "" : ` ${text}`))
+            .join("");
       }
       if (erasurePreviewExcerpts) {
         const items = res.preview.excerpts.map((ex) => {
@@ -507,6 +516,10 @@ export function mountMemoryOsPrivacyPanel(
     try {
       const res = await erasureApi.run(request);
       clearErasurePreview();
+      const keptPlaces = res.ok
+        ? describeKeptPlaces(res.receipt.surfaces.wordPlaces?.kept ?? [])
+        : null;
+      const kept = keptPlaces === null ? "" : ` ${keptPlaces}`;
       if (!res.ok) {
         if (erasureStatusEl) erasureStatusEl.textContent = `Erasure failed: ${res.error}`;
       } else if (!res.complete || res.residualSurfaces > 0 || res.incompleteSurfaces.length > 0) {
@@ -519,7 +532,7 @@ export function mountMemoryOsPrivacyPanel(
         if (erasureStatusEl) {
           erasureStatusEl.textContent =
             cleared && unchecked !== null
-              ? `Erased, but not everything could be checked. ${unchecked} (Receipt ${res.receipt.receiptId}.)`
+              ? `Erased, but not everything could be checked. ${unchecked}${kept} (Receipt ${res.receipt.receiptId}.)`
               : `Not erased — try again (${missingList} could not be cleared · ` +
                 `Receipt ${res.receipt.receiptId}).${unchecked === null ? "" : ` ${unchecked}`}`;
         }
@@ -528,7 +541,7 @@ export function mountMemoryOsPrivacyPanel(
         if (erasureStatusEl) {
           erasureStatusEl.textContent =
             `Verified 7-surface erasure complete (${res.residualSurfaces}/${res.totalSurfaces} surfaces residual · ` +
-            `Receipt ${res.receipt.receiptId} · ${res.verified ? "SHA-256 verified" : "unverified"}).`;
+            `Receipt ${res.receipt.receiptId} · ${res.verified ? "SHA-256 verified" : "unverified"}).${kept}`;
         }
         if (erasureQueryEl) erasureQueryEl.value = "";
         if (erasureIdEl) erasureIdEl.value = "";
