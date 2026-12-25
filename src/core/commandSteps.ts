@@ -8,6 +8,7 @@ import {
   programName,
   REMOVES,
   SYSTEM_FOLDER,
+  toldApart,
   type CommandKind,
 } from "./commandKinds.ts";
 import { extractShellInterpreterScript } from "./riskRules/shellUnwrap.ts";
@@ -26,6 +27,8 @@ export interface CommandStep {
    * "cd app && ./x.sh" and "app/x.sh" have these in common, and may well be one deed.
    */
   readonly file: { readonly does: string; readonly folder: string };
+  /** What is not part of `file`: settings, and other words that only say more about the deed. */
+  readonly told: string;
   /** Stands for what is handed to it (a pipe, a here document, a file); "" for nothing. */
   readonly input: string;
   /**
@@ -53,6 +56,7 @@ export interface CommandStep {
 
 /** What most steps have in common: they write no file and clear away nothing that is known. */
 export const PLAIN_STEP = {
+  told: "",
   writes: [],
   onlyWrites: false,
   clears: [],
@@ -127,6 +131,11 @@ function programWord(word: string): string {
   if (!/[\\/]/.test(word) || word.length > MAX_PATH_CHARS) return commonName(word);
   const path = posix.normalize(word.replace(THIS_FOLDER, ".").replace(/\\/g, "/"));
   return SYSTEM_FOLDER.test(path) ? commonName(posix.basename(path)) : path;
+}
+
+/** "./a.yaml" and "a.yaml" are one file. */
+function withoutDot(word: string): string {
+  return word.replace(/^(?:\.\/)+(?=.)/, "");
 }
 
 /** True for a file beside the code or a temporary one: where a log or a listing is put. */
@@ -333,7 +342,11 @@ class LineReader {
     const [starts = "", ...rest] = named;
     const started = programWord(starts);
     if (writes && ownKind !== "change") rest.push(">", ...files);
-    const inFolder = started.includes("/") ? folderIn(folder, posix.dirname(started)) : folder;
+    const deed = toldApart([started, ...rest]);
+    const [deedStarts = "", ...deedWords] = deed.words;
+    const deedFile = programWord(deedStarts);
+    const inFolder = deedFile.includes("/") ? folderIn(folder, posix.dirname(deedFile)) : folder;
+    const told = [...settings, ...deed.told];
 
     const given = inputs.filter(({ text }) => !NO_FILE.test(text));
     const fromFiles = given.map(({ op, text, body }) => `${op}${body ?? text}`).join("\n");
@@ -348,9 +361,10 @@ class LineReader {
       does: JSON.stringify([...settings, started, ...rest]),
       folder,
       file: {
-        does: JSON.stringify([...settings, posix.basename(started), ...rest]),
+        does: JSON.stringify([posix.basename(deedFile), ...deedWords.map(withoutDot)]),
         folder: inFolder,
       },
+      told: told.length === 0 ? "" : JSON.stringify(told),
       input: handed === null ? reads : "",
       needs,
       writes: files.map(located),

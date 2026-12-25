@@ -241,6 +241,155 @@ describe("a turn that was cut off and is gone on with", () => {
   });
 });
 
+describe("a job that goes on by itself, with all that was done in it in view", () => {
+  const inView = { inView: true };
+  const DEPLOYED_BEFORE_EDIT =
+    "This already ran once in this reply. Since then this was done: write_file app.conf. " +
+    "Say yes only if it should run once more.";
+
+  it.each([
+    ["goes on by itself", inView],
+    ["is gone on with by another model", {}],
+    ["is gone on with as he cuts in", { byUser: true }],
+  ])("asks at once about what an edit may have been for: %s", async (_what, cut) => {
+    let answer = false;
+    const { ledger, ran, asked, call } = desk({}, () => answer);
+    await call(sh("./deploy.sh"));
+    await call(write("app.conf", "port=8080"));
+    ledger.interrupted(cut);
+    expect(await call(sh("./deploy.sh"))).toMatch(/not approved/);
+    expect(asked).toEqual([DEPLOYED_BEFORE_EDIT]);
+
+    ledger.interrupted({ byUser: true });
+    answer = true;
+    expect(await call(sh("./deploy.sh"))).toBe("did ./deploy.sh");
+    expect(ran).toEqual(["./deploy.sh", "app.conf", "./deploy.sh"]);
+  });
+
+  it.each([
+    ["in view", inView],
+    ["lost", {}],
+  ])(
+    "asks one question when it is all done from the top, and does nothing twice: %s",
+    async (_what, cut) => {
+      const { ledger, ran, asked, call } = desk({}, () => false);
+      const job = [
+        sh("./deploy.sh"),
+        write("app.conf"),
+        sh("./send.sh"),
+        remind("bins"),
+        sh("./pay.sh 5"),
+      ];
+      for (const step of job) await call(step);
+      ledger.interrupted(cut);
+      for (const step of job) expect(await call(step)).toMatch(HELD);
+      expect(asked).toEqual([
+        expect.stringMatching(
+          /Since then this was done: .*; set_reminder.*; \.\/pay\.sh 5\./,
+        ) as string,
+      ]);
+      expect(ran).toHaveLength(job.length);
+    },
+  );
+
+  it("asks nothing in a loop it is in, once it has done something new", async () => {
+    const { ledger, ran, asked, call } = desk({}, () => false);
+    for (let round = 0; round < 6; round += 1) {
+      await call(write("app.conf", `port=${round}`));
+      await call(sh("./app"));
+      await call(sh(`git commit -am ${round}`));
+      await call(sh("git push"));
+      if (round % 2 === 1) ledger.interrupted(inView);
+    }
+    expect(ran).toHaveLength(24);
+    expect(asked).toEqual([]);
+  });
+
+  it("lets a file be put back as it was, once it has done something new", async () => {
+    const { ledger, asked, call } = desk({}, () => false);
+    for (const content of ["old", "new"]) await call(write("app.conf", content));
+    ledger.interrupted(inView);
+    expect(await call(write("app.conf", "old"))).toMatch(HELD);
+    await call(sh("./app"));
+    expect(await call(write("app.conf", "old"))).toBe("Saved app.conf.");
+    expect(readFileSync(join(dir, "app.conf"), "utf8")).toBe("old");
+    expect(asked).toEqual([]);
+  });
+
+  it("asks in the same loop when what was done is no longer in view", async () => {
+    const { ledger, asked, call } = desk({}, () => false);
+    await call(write("app.conf", "port=1"));
+    await call(sh("./app"));
+    ledger.interrupted(inView);
+    ledger.interrupted();
+    await call(write("app.conf", "port=2"));
+    expect(await call(sh("./app"))).toMatch(HELD);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("sets no reminder twice, whatever new it has done", async () => {
+    const { ledger, ran, call } = desk({}, () => false);
+    await call(remind("bins"));
+    ledger.interrupted(inView);
+    await call(sh("./new.sh"));
+    expect(await call(remind("bins"))).toMatch(HELD);
+    expect(ran).toEqual(["bins", "./new.sh"]);
+  });
+
+  it("is asked about once after a yes, until what was done is no longer in view", async () => {
+    const { ledger, asked, call } = desk({}, () => true);
+    await call(sh("./deploy.sh"));
+    for (let round = 0; round < 4; round += 1) {
+      await call(write("app.conf", `port=${round}`));
+      ledger.interrupted(inView);
+      expect(await call(sh("./deploy.sh"))).toBe("did ./deploy.sh");
+    }
+    expect(asked).toHaveLength(1);
+    await call(write("app.conf", "port=9"));
+    ledger.interrupted();
+    await call(sh("./deploy.sh"));
+    expect(asked).toHaveLength(2);
+  });
+
+  it("is not asked about again after a no, and does not happen, whatever new is done", async () => {
+    const { ledger, ran, asked, call } = desk({}, () => false);
+    await call(sh("./deploy.sh"));
+    await call(write("app.conf"));
+    ledger.interrupted(inView);
+    await call(sh("./deploy.sh"));
+    await call(sh("./new.sh"));
+    expect(await call(sh("./deploy.sh"))).toMatch(/not approved/);
+    ledger.interrupted(inView);
+    await call(sh("./newer.sh"));
+    expect(await call(sh("./deploy.sh"))).toMatch(/not approved/);
+    expect(asked).toHaveLength(1);
+    expect(ran.filter((did) => did === "./deploy.sh")).toHaveLength(1);
+  });
+
+  it("gives no receipt for a second run that was wanted and did not happen", async () => {
+    const receipts: unknown[] = [];
+    const ledger = new ClusterTurnLedger({ workspace: dir, home: dir });
+    const deploy = { handler: () => Promise.resolve("deployed") };
+    const tools = { [TOOLS.runCommand]: deploy } as unknown as ChatSessionModelFunctions;
+    const guarded = ledger.guard(tools, {
+      onlyLooks: () => false,
+      askFirst: () => Promise.resolve("The user said no to this."),
+      watchCall: () => () => false,
+      canAsk: () => false,
+      onHeld: ({ made }) => receipts.push(made?.result ?? null),
+    });
+    const run = (command: string): unknown =>
+      guarded[TOOLS.runCommand]?.handler({ command, why: "x" } as never);
+    await run("./deploy.sh");
+    ledger.interrupted(inView);
+    await run("./deploy.sh");
+    ledger.record(TOOLS.writeFile, { path: "app.conf", content: "8080" }, "Saved app.conf.");
+    ledger.interrupted(inView);
+    await run("./deploy.sh");
+    expect(receipts).toEqual(["deployed", null]);
+  });
+});
+
 describe("a folder that is cleared away once more after a cut", () => {
   it("is kept when something was made in it since, and so is what made it", async () => {
     const { ledger, ran, asked, call } = desk({}, () => false);
@@ -350,6 +499,26 @@ describe("a folder that is cleared away once more after a cut", () => {
     expect(held).not.toContain("made since in old3");
   });
 
+  it("goes without a question when builds have made again what is in it", async () => {
+    const loop = {
+      "npm run build": () => put("dist/app.js"),
+      "./add-licence.sh": () => put("dist/LICENCE"),
+    };
+    const { ledger, asked, call } = desk(loop, () => false);
+    for (let round = 0; round < 3; round += 1) {
+      await call(sh("rm -rf dist"));
+      expect(existsSync(join(dir, "dist"))).toBe(false);
+      await call(sh("npm run build"));
+      ledger.interrupted();
+    }
+    expect(asked).toEqual([]);
+    await call(sh("./add-licence.sh"));
+    ledger.interrupted();
+    await call(sh("rm -rf dist"));
+    expect(asked).toEqual([expect.stringContaining(join("dist", "LICENCE")) as string]);
+    expect(existsSync(join(dir, "dist/LICENCE"))).toBe(true);
+  });
+
   it("names what else it would remove, whatever is removed", async () => {
     const { ledger, asked, call } = desk({}, () => false);
     await call(sh("rm -rf photos-old"));
@@ -406,6 +575,43 @@ describe("a build that is run once more after a cut", () => {
     expect(existsSync(join(dir, output, "LICENCE"))).toBe(true);
   });
 
+  it.each(["public", "site/en", "_book"])(
+    "fills a folder whatever it is called: %s",
+    async (output) => {
+      const build = (): void => {
+        rmSync(join(dir, output), { recursive: true, force: true });
+        put(join(output, "index.html"));
+      };
+      const { ledger, ran, asked, call } = desk({ "node build.js": build }, () => false);
+      put(join(output, "old.html"));
+      await call(sh("node build.js"));
+      await call(write(`${output}/extra.txt`));
+      ledger.interrupted();
+      expect(await call(sh("node build.js"))).toMatch(HELD);
+      expect(await call(write(`${output}/extra.txt`))).toMatch(HELD);
+      expect(asked).toEqual([
+        "This already ran once in this reply. Now it may also replace what was made since: " +
+          `${join(output, "extra.txt")}. Say yes only if it should run once more.`,
+      ]);
+      expect(ran).toEqual(["node build.js", `${output}/extra.txt`]);
+      expect(existsSync(join(dir, output, "extra.txt"))).toBe(true);
+    },
+  );
+
+  it("just runs when it only adds to a folder with other things in it", async () => {
+    const { ledger, asked, call } = desk(
+      { "node build.js": () => put("src/made.js") },
+      () => false,
+    );
+    put("src/a.js");
+    await aMoment();
+    await call(sh("node build.js"));
+    await call(write("src/b.js"));
+    ledger.interrupted();
+    expect(await call(sh("node build.js"))).toBe("did node build.js");
+    expect(asked).toEqual([]);
+  });
+
   it("is asked about when there is too much to look through and something was added", async () => {
     const big = {
       "./build.sh": () => {
@@ -422,13 +628,11 @@ describe("a build that is run once more after a cut", () => {
     expect(asked).toEqual([]);
     await call(sh("./add-licence.sh"));
     ledger.interrupted();
-    const held = await call(sh("./build.sh"));
-    expect(held).toMatch(/may (?:clear away|also replace)/);
     // One yes is enough for a build, until the turn is cut off again.
     for (let round = 0; round < 3; round += 1) {
       expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
     }
-    expect(asked).toHaveLength(1);
+    expect(asked).toEqual([expect.stringMatching(/may (?:clear away|also replace)/) as string]);
   });
 
   it("just runs when only builds and edits came after it", async () => {
@@ -455,8 +659,8 @@ describe("a build that is run once more after a cut", () => {
 
 describe("a step whose result is no longer there", () => {
   it("is done again when all it did was to write a file", async () => {
-    const { ledger, asked, call } = desk({}, () => false);
     const line = "echo sales > out/b.txt";
+    const { ledger, asked, call } = desk({ [line]: () => put("out/b.txt") }, () => false);
     await call(write("out/a.txt"));
     await call(sh(line));
     ledger.interrupted();
@@ -465,6 +669,55 @@ describe("a step whose result is no longer there", () => {
     expect(await call(write("out/a.txt"))).toBe("Saved out/a.txt.");
     expect(await call(sh(line))).toBe(`did ${line}`);
     expect(asked).toEqual([]);
+  });
+
+  it("is nothing to be done again when the job itself took it away", async () => {
+    const { ledger, ran, asked, call } = desk({}, () => false);
+    const job = [
+      write("key.json", "secret"),
+      sh("./deploy.sh --key key.json"),
+      sh("rm -f key.json"),
+    ];
+    for (const step of job) await call(step);
+    ledger.interrupted();
+    for (const step of job) await call(step);
+    expect(existsSync(join(dir, "key.json"))).toBe(false);
+    expect(ran).toEqual([
+      "key.json",
+      "./deploy.sh --key key.json",
+      "rm -f key.json",
+      // There was nothing for it to remove.
+      "rm -f key.json",
+    ]);
+    // Written once more all the same, it is this model's own to take away.
+    expect(await call(job[0] as [string, Record<string, unknown>])).toBe("Saved key.json.");
+    expect(await call(sh("rm -f key.json"))).toBe("did rm -f key.json");
+    expect(existsSync(join(dir, "key.json"))).toBe(false);
+    expect(asked).toEqual([]);
+  });
+
+  it("is told so where nobody can be asked, too, and the file can be written on insisting", async () => {
+    const { ledger, call } = desk();
+    await call(write("draft.txt"));
+    rmSync(join(dir, "draft.txt"));
+    ledger.interrupted();
+    expect(await call(write("draft.txt"))).toMatch(
+      /draft\.txt, which it wrote, is no longer there/,
+    );
+    expect(await call(write("draft.txt"))).toBe("Saved draft.txt.");
+  });
+
+  it("keeps a file that something else has put there since it was removed", async () => {
+    const { ledger, asked, call } = desk(
+      { "./make-notes.sh": () => put("notes.txt") },
+      () => false,
+    );
+    await call(sh("rm -f notes.txt"));
+    await call(sh("./make-notes.sh"));
+    ledger.interrupted();
+    expect(await call(sh("rm -f notes.txt"))).toMatch(/not approved/);
+    expect(asked).toEqual([expect.stringContaining("notes.txt") as string]);
+    expect(existsSync(join(dir, "notes.txt"))).toBe(true);
   });
 
   it("is asked about at once, with that fact, when it may have done more", async () => {
@@ -539,6 +792,16 @@ describe("what is looked at on the disk", () => {
     expect(await areGone(["out"], null)).toBe(false);
     expect(whereabouts(["a.txt"], null)("out")).toBe(true);
     expect(whereabouts([], null)("out")).toBe(false);
+  });
+
+  it("does not depend on how deep the folder of the turn is", () => {
+    const usual = Array.from({ length: 2_000 }, (_, at) => `src/part${at % 90}/file${at}.ts`);
+    for (const deep of [dir, join(dir, "far/down/".repeat(40))]) {
+      const isIn = whereabouts(usual, { workspace: deep, home: dir });
+      expect(isIn("dist")).toBe(false);
+      expect(isIn("src/part7")).toBe(true);
+      expect(isIn("*")).toBe(false);
+    }
   });
 
   it("tells a path in a folder from one beside it", () => {
@@ -713,6 +976,32 @@ describe("in the brain", () => {
     const said = rig.events.map((event) => (event.type === "text" ? event.delta : "")).join("");
     expect(set()).toEqual(["bins"]);
     expect(said.includes(claim)).toBe(stands);
+    await rig.brain.dispose();
+  });
+
+  it.each([
+    ["with what it did in view as a job goes on by itself", false],
+    ["without it as he cuts in with an edit", true],
+  ])("a model that has done something new may repeat a command %s", async (_what, isEdit) => {
+    const { rig, use } = await brainWithReminders();
+    const isHeld: (boolean | undefined)[] = [];
+    rig.script.reply = async (prompt, turn) => {
+      const ledger = prompt.repeatedCalls?.ledger;
+      const deploy = { command: "./deploy.sh" };
+      ledger?.record(TOOLS.runCommand, turn === 1 ? deploy : { command: "./new.sh" }, "ok");
+      if (turn === 2) isHeld.push(await ledger?.isHeldRepeat(TOOLS.runCommand, deploy));
+      if (turn === 1 && isEdit) {
+        rig.brain.holdForWords();
+        rig.brain.send("and in blue, please");
+      }
+      for (let at = 0; turn === 1 && at < 4; at += 1) {
+        await use(prompt, [TOOLS.calculate, { expression: `${at} + 2` }]);
+      }
+      prompt.say(turn === 1 ? "Two folders are done, the others come next." : "All done.");
+    };
+    rig.brain.send("Deploy the folders");
+    await rig.brain.whenIdle();
+    expect(isHeld).toEqual([isEdit]);
     await rig.brain.dispose();
   });
 
