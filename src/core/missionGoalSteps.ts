@@ -231,12 +231,12 @@ const TIME_BEING = "already|automatically|no\\s+matter\\s+what|in\\s+any\\s+case
 const BEHIND_WORDS = [
   "please|kindly|pl[sz]|thx|cheers|many\\s+thanks|thanks?(?:\\s+you)?(?:\\s+(?:a\\s+(?:lot|bunch|million)|(?:so|very)\\s+much|in\\s+advance))?|asap|as\\s+soon\\s+as\\s+possible|for\\s+me",
   `${TIME_BEING}|carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|now|too|also|as\\s+well|again|instead`,
-  "if\\s+(?:needed|necessary|possible|you\\s+(?:can|have\\s+time|don['\u2019]?t\\s+mind))|when(?:ever)?\\s+(?:possible|you\\s+(?:can|have\\s+(?:time|an?\\s+(?:moment|minute|second))|get\\s+(?:to\\s+it|a\\s+chance)))",
+  "if\\s+(?:(?:there\\s+(?:is|are)\\s+)?any|needed|necessary|possible|you\\s+(?:can|have\\s+time|don['\u2019]?t\\s+mind))|when(?:ever)?\\s+(?:possible|you\\s+(?:can|have\\s+(?:time|an?\\s+(?:moment|minute|second))|get\\s+(?:to\\s+it|a\\s+chance)))",
 ].join("|");
 const FILLER_WORDS = [
   BEHIND_WORDS,
-  "good\\s+(?:morning|afternoon|evening|day)|(?:(?:there|it|this|that)(?:['\u2019]?s|\\s+is)\\s+)?(?:no\\s+(?:rush|hurry|pressure|stress|problem)|not\\s+(?:urgent|a\\s+big\\s+deal))|nothing\\s+(?:fancy|special)|case[- ]sensitive(?:ly)?",
-  "no\\s+(?:questions?\\s+asked|(?:(?:further|more)\\s+)?(?:questions?|explanations?|emojis?|typos?|mistakes?|tests?|reports?|summary|backups?|comments?)(?:\\s+(?:needed|necessary|required))?|need\\s+to\\s+(?:run|test|check|verify|explain|ask|wait|hurry)(?:\\s+(?:it|that|this|anything|me|for\\s+me|(?:(?:the|any)\\s+)?tests?))?|problem\\s+if\\s+it\\s+fails)",
+  "good\\s+(?:morning|afternoon|evening|day)|(?:(?:there|it|this|that)(?:['\u2019]?s|\\s+is)\\s+)?(?:no\\s+(?:rush|hurry|pressure|stress)|not\\s+urgent|(?:no|not\\s+an?)\\s+(?:problem|big\\s+deal)(?:\\s+if\\s+it\\s+fails)?)|nothing\\s+(?:fancy|special)|case[- ]sensitive(?:ly)?",
+  "no\\s+(?:questions?\\s+asked|(?:(?:further|more)\\s+)?(?:questions?|explanations?|emojis?|typos?|mistakes?|tests?|reports?|summary|backups?|comments?)(?:\\s+(?:needed|necessary|required))?|need\\s+to\\s+(?:run|test|check|verify|explain|ask|wait|hurry)(?:\\s+(?:it|that|this|anything|me|for\\s+me|(?:(?:the|any)\\s+)?tests?))?)",
   "(?:can|could|would|will)\\s+you|(?:i\\s+(?:want|need|would\\s+like)|i['\u2019]d\\s+like)(?:\\s+you)?\\s+to|let['\u2019]?s|let\\s+us|you\\s+(?:should|must|can|need\\s+to|have\\s+to)|help\\s+me(?:\\s+to)?|go\\s+ahead",
   "hello|hi|hey|astra|navi|ok(?:ay)?|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
   "step\\s+\\d+|\\d+[.)]|first(?:ly)?|then|next|finally|lastly|just|so|and|but|after(?:wards|\\s+that)|(?:once|when)\\s+(?:that['\u2019]?s|that\\s+is|it['\u2019]?s|it\\s+is)?\\s*done",

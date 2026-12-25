@@ -73,10 +73,15 @@ class StepText {
     this.rest = this.rest.slice(0, start) + TAKEN.repeat(Math.max(0, end - start)) + this.rest.slice(end);
   }
 
-  takeMatch(pattern: RegExp): boolean {
+  /** Takes what a pattern finds, and the brackets when it stands alone in them. */
+  takeMatch(pattern: RegExp): RegExpExecArray | null {
     const m = pattern.exec(this.rest);
-    if (m) this.take(m.index, m.index + m[0].length);
-    return m !== null;
+    if (!m) return null;
+    const end = m.index + m[0].length;
+    const open = /\(\s*$/.exec(this.rest.slice(0, m.index));
+    const close = open && /^\s*\)/.exec(this.rest.slice(end));
+    this.take(close ? open.index : m.index, end + (close?.[0].length ?? 0));
+    return m;
   }
 
   /** The words of a span as they were written; what was taken out leaves a gap. */
@@ -291,9 +296,9 @@ const EVERYWHERE_RE = new RegExp(`(?<!\\b(?:to|with|by|into|as)\\s+)\\b(?:everyw
 /** "Exactly once" and "at once" are texts of their own. */
 const ONCE = `(?<!\\b(?:to|with|by|into|as|at|than|exactly|least|most|not|only|just|and|but)\\s+)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?once\\b(?!\\s+(?!please\\b)[^\\s${TAKEN}])`;
 const ONCE_RE = new RegExp(ONCE, "i");
-/** "The first one" only behind a file, a line or a quoted text: "with pick the first one" is a text. */
+/** "The first one" only in brackets or behind a file, a line or a quoted text: "with pick the first one" is a text. */
 const FIRST_ONLY_RE = new RegExp(
-  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
+  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*|\\(\\s*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
   "i",
 );
 /** "The first occurrence of foo", 'the first "foo"' */
@@ -323,12 +328,9 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
   if (namedApart(targets.map((t) => [t.start, t.end] as const), step.rest) || namedApart(scope.places, step.rest)) {
     return refused(`${SEVERAL_CHANGES} For example: Replace "old text" with "new text" on line 2 of ${files[0] ?? "notes.txt"}. Set port to 9000 in ${files[1] ?? files[0] ?? "config.ini"}.`, files[0]);
   }
-  const everywhere = EVERYWHERE_RE.exec(step.rest);
-  if (everywhere) step.take(everywhere.index, everywhere.index + everywhere[0].length);
-  const once = FIRST_ONLY_RE.exec(step.rest);
-  if (once) step.take(once.index, once.index + once[0].length);
-  const section = SECTION_RE.exec(step.rest);
-  if (section) step.take(section.index, section.index + section[0].length);
+  const everywhere = step.takeMatch(EVERYWHERE_RE);
+  const once = step.takeMatch(FIRST_ONLY_RE);
+  const section = step.takeMatch(SECTION_RE);
 
   const spec = readChangeWords(step, scope.spans, section?.[1] ?? section?.[2], files[0]);
   if ("reason" in spec) {
