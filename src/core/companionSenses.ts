@@ -77,15 +77,14 @@ export const PhoneNotificationInputSchema = z.object({
 });
 export type PhoneNotificationInput = z.input<typeof PhoneNotificationInputSchema>;
 
+/**
+ * Home or away, and nothing of the Wi-Fi it was told by. Phones that also name their router (a
+ * `bssidHash`) are still heard: the field is left out here, so it is neither kept nor given out.
+ */
 export const PresenceInputSchema = z.object({
   state: z.enum(PRESENCE_STATES),
   source: z.enum(PRESENCE_SOURCES).default("combined"),
   deviceName: z.string().trim().min(1).max(60),
-  bssidHash: z
-    .string()
-    .trim()
-    .regex(/^[a-fA-F0-9]{16,128}$/)
-    .optional(),
   timestamp: TimestampSchema.optional(),
   immediate: z.boolean().optional(),
 });
@@ -193,7 +192,6 @@ export interface PresenceSnapshot {
   state: PresenceState | "unknown";
   source: PresenceSource | "none";
   deviceName: string;
-  bssidHash: string | null;
   updatedAt: string | null;
   pendingTransition: {
     targetState: PresenceState;
@@ -432,7 +430,6 @@ export class CompanionSenses {
   private presenceState: PresenceState | "unknown" = "unknown";
   private presenceSource: PresenceSource | "none" = "none";
   private presenceDevice = "";
-  private presenceBssidHash: string | null = null;
   private presenceUpdatedAt: string | null = null;
   private pendingAway: {
     targetState: PresenceState;
@@ -974,7 +971,6 @@ export class CompanionSenses {
       state: this.presenceState,
       source: this.presenceSource,
       deviceName: this.presenceDevice,
-      bssidHash: this.presenceBssidHash,
       updatedAt: this.presenceUpdatedAt,
       pendingTransition: this.pendingAway
         ? {
@@ -1026,7 +1022,6 @@ export class CompanionSenses {
       this.pendingAway = null;
       this.presenceSource = parsed.source;
       this.presenceDevice = deviceName;
-      if (parsed.bssidHash) this.presenceBssidHash = parsed.bssidHash.toLowerCase();
       this.presenceUpdatedAt = eventTimeIso;
       return {
         ok: true,
@@ -1093,7 +1088,6 @@ export class CompanionSenses {
     this.presenceState = parsed.state;
     this.presenceSource = parsed.source;
     this.presenceDevice = deviceName;
-    if (parsed.bssidHash) this.presenceBssidHash = parsed.bssidHash.toLowerCase();
     this.presenceUpdatedAt = eventTimeIso;
 
     this.options.eventBus?.emit({
