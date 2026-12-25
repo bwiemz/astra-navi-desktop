@@ -377,6 +377,19 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       ["3曲スキップして", 3],
       ["次の曲を二回スキップ", 2],
       ["skip 12 songs", 12],
+      ["skip fifteen songs", 15],
+      ["skip half a dozen songs", 6],
+      ["skip ahead by 3", 3],
+      ["next x3", 3],
+      ["next ×2", 2],
+      ["skip, skip, skip", 3],
+      ["next next next", 3],
+      ["weiter, weiter", 2],
+      ["skip this and the next two", 3],
+      ["пропусти две песни", 2],
+      ["pomiń dwie piosenki", 2],
+      ["I like this one, but skip three songs", 3],
+      ["I have to hear them all, skip two songs", 2],
     ];
     for (const [words, times] of counted) {
       expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(times);
@@ -419,6 +432,13 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       ["work on the report until lunch and skip this song", ...next],
       ["skip this and don't stop the music", ...next],
       ["that was great, skip it again", ...next],
+      ["skip this one, I heard it three times today", ...next],
+      ["skip this, I’ve heard it twice already", ...next],
+      ["I keep hearing this song, skip it", ...next],
+      ["skip it, I don't want to hear it over and over", ...next],
+      ["this song is number 2 of ten songs, next", ...next],
+      ["skip to the next song on the list of five songs", ...next],
+      ["send my phone a note that I called three times", ...text("I called 3 times")],
       ["mute the sound until six", "sound", { action: "mute" }],
       ["pause the music till I'm back", "sound", { action: "pause" }],
     ];
@@ -432,6 +452,7 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     }
     for (const [request, tool, params] of [
       ["ring my phone until I pick up", ...ring],
+      ["lass mein Handy klingeln, bis ich es finde", ...ring],
       ["ring my phone, until I pick up", ...ring],
       ["ring my phone and don't stop until I find it", ...ring],
       ["ring my phone, wait, and once more", ...ring],
