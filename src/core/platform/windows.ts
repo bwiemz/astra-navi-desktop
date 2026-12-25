@@ -28,7 +28,11 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
   const list = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
   const windows: WindowDetail[] = [];
 
-  for (const item of list) {
+  const orderTold = list.some(
+    (w) => typeof (w as Record<string, unknown> | null)?.["order"] === "number",
+  );
+
+  for (const [index, item] of list.entries()) {
     if (typeof item !== "object" || item === null) continue;
     const w = item as Record<string, unknown>;
     if (
@@ -53,7 +57,15 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
       pid: w["pid"],
       fullScreen: w["fullScreen"] === true,
       dialog: w["dialog"] === true,
-      ...(typeof w["order"] === "number" ? { order: w["order"] } : {}),
+      // Both helpers list the windows as `EnumWindows` hands them out: the topmost first.
+      ...(typeof w["order"] === "number"
+        ? { order: w["order"] }
+        : orderTold
+          ? {}
+          : { order: list.length - index }),
+      // Windows that draw nothing (suspended store apps, game and driver overlays) are in that
+      // list too, often as big as the screen: only the one in use certainly hides what it covers.
+      ...(w["active"] === true ? {} : { mayBeSeeThrough: true as const }),
       ...(typeof w["dpiScale"] === "number" && Number.isFinite(w["dpiScale"])
         ? { dpiScale: w["dpiScale"] }
         : {}),
@@ -79,7 +91,7 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
     height,
     ...(originX !== undefined ? { originX } : {}),
     ...(originY !== undefined ? { originY } : {}),
-    stackingOrderReliable: windows.some((w) => typeof w.order === "number" && Number.isFinite(w.order)),
+    stackingOrderReliable: true,
   };
 }
 
