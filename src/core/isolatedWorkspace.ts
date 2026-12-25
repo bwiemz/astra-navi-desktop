@@ -662,8 +662,8 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.cleanupWorktree(missionId, options);
   }
 
-  /** Removes all active mission worktrees (e.g. on `handsOff` kill switch or shutdown). */
-  async cleanupAllWorktrees(reason = "handsOff"): Promise<WorktreeCleanupResult[]> {
+  /** Deletes all mission worktrees with the work in them. Not for "Hands off", which keeps them. */
+  async cleanupAllWorktrees(reason = "discard-all"): Promise<WorktreeCleanupResult[]> {
     return this.gitWorktrees.cleanupAllWorktrees(reason);
   }
 

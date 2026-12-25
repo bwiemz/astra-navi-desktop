@@ -318,9 +318,8 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
         return;
       }
       await self.missions?.stopAll();
+      // The workers' copies stay: they hold work that waits for the owner to merge or discard it.
       await finishHandsOffPause();
-      if (self.handsOffEpoch !== epoch) return;
-      await self.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
       if (self.handsOffEpoch !== epoch) return;
       await self.pauseActiveQueueJobs("hands-off enabled");
     };
