@@ -26,6 +26,7 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
 import type { MayDownloadHelper, HelperModelKey } from "../../core/helperModels.ts";
 import type { Initiative } from "../../core/initiative.ts";
+import { probeVisionServerFlags } from "../../core/llamaServerBackend/capabilitiesAndArgs.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { ApprovalDesk } from "../../core/missionApproval.ts";
 import {
@@ -189,6 +190,7 @@ export async function initializeCompanionAndReach(
     localModelLoaded: () => deps.getEngine()?.isLocalModelLoaded() ?? false,
     freeVramBytes: () => deps.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
     resourceGovernor: deps.getResourceGovernor() ?? undefined,
+    probeServerFlags: probeVisionServerFlags,
     beforeSpawn: async () => {
       if (!deps.getBrain()?.isTurnActive()) {
         await deps.getEngine()?.unload();
