@@ -10,7 +10,9 @@ import { compareRuntimeSemver, parseRuntimeSemver } from "./runtimeSemver.ts";
  * - **Order of releases:** `rootSequenceNumber` is signed by the offline release key, so a lower
  *   number than one already seen is a rollback. A stable release is compared with stable ones
  *   only, because a beta that was seen or withdrawn says nothing about the stable line. A
- *   pre-release is compared with everything seen.
+ *   pre-release is compared with the newest release of any kind. A stable release takes that
+ *   place only when it was the newest one published: a patch for the stable line can be signed
+ *   after a beta that is still the newest release.
  * - **Freshness:** the online timestamp key renews releases every week, so an old release can
  *   carry higher freshness numbers than a newer one that was signed before that renewal. They
  *   are compared only between copies of the same root-signed manifest.
@@ -28,7 +30,10 @@ export interface UpdateFloorState {
   version: 1;
   /** Freshness sequence of the newest release seen, comparable only within its root sequence. */
   sequenceNumber: number;
-  /** Root-signed `sequenceNumber` of the newest release seen (distinct from the online one). */
+  /**
+   * Root-signed `sequenceNumber` of the newest release seen (distinct from the online one).
+   * Absent in floors of builds that did not store it; only `sequenceNumber` is known for them.
+   */
   rootSequenceNumber?: number | undefined;
   /**
    * Version of the release the two numbers above belong to. Absent in floors written by builds
@@ -93,6 +98,11 @@ function newestStableSeen(floor: UpdateFloorState): SeenRelease | null {
   return isPrereleaseSemver(newest.version) ? null : newest;
 }
 
+/** The release that `version` is compared with, or `null` when none was seen on its line. */
+export function seenBefore(floor: UpdateFloorState, version: string): SeenRelease | null {
+  return isPrereleaseSemver(version) ? newestSeen(floor) : newestStableSeen(floor);
+}
+
 /** A release below the running version can no longer be offered, so it bounds nothing. */
 function isBehindRunning(seen: SeenRelease, runningVersion: string | undefined): boolean {
   return runningVersion !== undefined && compareRuntimeSemver(seen.version, runningVersion) < 0;
@@ -125,7 +135,7 @@ export function findUpdateRollback(
     };
   }
 
-  const seen = isPrereleaseSemver(candidate.version) ? newestSeen(floor) : newestStableSeen(floor);
+  const seen = seenBefore(floor, candidate.version);
   if (!seen || isBehindRunning(seen, runningVersion)) return null;
 
   const seenRoot = seen.rootSequenceNumber ?? 0;
@@ -135,7 +145,7 @@ export function findUpdateRollback(
       reason: `Refused TUF root-manifest rollback: base sequenceNumber ${candidate.rootSequenceNumber} is below sealed root floor ${seenRoot}.`,
     };
   }
-  const rootIsExact = floor.releaseVersion !== undefined;
+  const rootIsExact = floor.releaseVersion !== undefined && seen.rootSequenceNumber !== undefined;
   if (
     candidate.rootSequenceNumber > seenRoot &&
     (rootIsExact || compareRuntimeSemver(candidate.version, seen.version) > 0)
@@ -168,8 +178,14 @@ function newerOf(
   runningVersion: string | undefined,
 ): SeenRelease {
   if (!seen || isBehindRunning(seen, runningVersion)) return next;
-  const seenRoot = seen.rootSequenceNumber ?? 0;
   const nextRoot = next.rootSequenceNumber ?? 0;
+  const seenRoot = seen.rootSequenceNumber;
+  if (seenRoot === undefined) {
+    // Its freshness number is no lower than its unknown root number.
+    const isNewer =
+      compareRuntimeSemver(next.version, seen.version) >= 0 || nextRoot > seen.sequenceNumber;
+    return isNewer ? next : seen;
+  }
   if (nextRoot !== seenRoot) return nextRoot > seenRoot ? next : seen;
   return {
     ...next,
@@ -182,18 +198,17 @@ function newerOf(
  * The floor after a verified `release`. What was seen only moves forward; `installedVersion` is
  * taken as given, since a person may put an older app back by hand.
  *
- * `passedOverNewer` marks a release offered in place of a newer one whose manifest was broken.
- * It counts for its own line only, so that the newer one is accepted once its manifest is
- * repaired, even when it was signed first.
+ * `notNewest` marks a release that is not known to be the newest one published. It bounds the
+ * stable line only, so that a newer pre-release is still accepted, even one signed earlier.
  */
 export function advanceUpdateFloor(
   floor: UpdateFloorState | null,
   release: SeenRelease,
-  options: { installedVersion?: string; passedOverNewer?: boolean } = {},
+  options: { installedVersion?: string; notNewest?: boolean } = {},
 ): Omit<UpdateFloorState, "updatedAt"> {
   const { installedVersion } = options;
   const seen = floor ? newestSeen(floor) : null;
-  const newest = options.passedOverNewer
+  const newest = options.notNewest
     ? (seen ?? NOTHING_SEEN)
     : newerOf(seen, release, installedVersion);
   const seenStable = floor ? newestStableSeen(floor) : null;
