@@ -18,7 +18,8 @@ import {
 } from "./worktreeListing.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import {
-  laterFiltersOff,
+  hooksOff,
+  laterProgramsOff,
   makeOwnRepository,
   mergeDriversFor,
   withViewDir,
@@ -237,7 +238,7 @@ export class CopyMerger {
     repoRoot: string,
     settings: OpenCopy["settings"],
   ): Promise<Record<string, string>> {
-    return { ...(await laterFiltersOff(this.git, repoRoot, settings)), GIT_WORK_TREE: repoRoot };
+    return { ...(await laterProgramsOff(this.git, repoRoot, settings)), GIT_WORK_TREE: repoRoot };
   }
 
   /** The owner's files that differ from his last commit. */
@@ -509,7 +510,9 @@ export class CopyMerger {
       const { record } = await this.records.open(entry);
       // Git changes nothing when the copy is no longer on the commit that was looked at.
       const move = copy.onOwnBranch ? ["update-ref"] : ["update-ref", "--no-deref"];
-      await this.git.onRecord(record, [...move, "-m", "astra: merged", "HEAD", commit, copy.head]);
+      await this.git.onRecord(record, [...move, "-m", "astra: merged", "HEAD", commit, copy.head], {
+        env: await hooksOff(this.git, record),
+      });
       await withViewDir(entry.worktreePath, async (dir) => {
         const index = join(record.adminDir, "index");
         const own = await makeOwnRepository(join(dir, "index"), {

@@ -28,7 +28,7 @@ import {
   validateMissionWorktreeId,
   type StartRecord,
 } from "./worktreeRecords.ts";
-import { laterFiltersOff, VIEW_DIR_PREFIX } from "./worktreeSettings.ts";
+import { hooksOff, laterProgramsOff, VIEW_DIR_PREFIX } from "./worktreeSettings.ts";
 import type {
   CreateMissionWorktreeOptions,
   IssuePcOnlyMergeApprovalOptions,
@@ -378,7 +378,7 @@ export class MissionWorktreeManager {
     const { settings, safeToFetch } = await this.records.settingsForNewCopy(repoRoot);
     await this.git.inProject(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef], {
       env: {
-        ...(await laterFiltersOff(this.git, repoRoot, settings)),
+        ...(await laterProgramsOff(this.git, repoRoot, settings)),
         ...(safeToFetch ? MAY_FETCH : {}),
       },
       timeoutMs: GIT_FILES_TIMEOUT_MS,
@@ -1130,7 +1130,9 @@ export class MissionWorktreeManager {
 
     if (options.keepBranch !== true) {
       try {
-        await this.git.inProject(entry.repoRoot, ["branch", "-D", entry.branch]);
+        await this.git.inProject(entry.repoRoot, ["branch", "-D", entry.branch], {
+          env: await hooksOff(this.git, entry.repoRoot),
+        });
         deletedBranch = true;
       } catch {
         // Branch may already have been deleted.

@@ -499,6 +499,40 @@ describe("git settings that a worker changed in the project", () => {
     expect(existsSync(join(repo, "own.txt"))).toBe(true);
   }, testLimit(40_000));
 
+  it("runs no hook that they name, whatever it is called", async () => {
+    const { repo, manager } = await makeRig();
+    const trap = makeTrap(dirname(repo));
+    const callsWithHooks: string[] = [];
+    const withoutHooks: string[] = [];
+    let copy = "";
+    const mgr = manager((args, options) => {
+      const name = ["worktree", "merge", "update-ref", "branch"].find((one) => args.includes(one));
+      if (name !== undefined && !args.includes("remove") && !args.includes("--no-ff")) {
+        const off = Object.values(options.env ?? {}).includes("hook.of the = worker's.enabled");
+        (off ? withoutHooks : callsWithHooks).push(name);
+        // Written meanwhile, so the copy stays, and is told what was merged.
+        if (name === "merge") writeFileSync(join(copy, "late.txt"), "late\n");
+      }
+      return runGit(args, options);
+    });
+    const first = await mgr.createWorktree({ missionId: "first", repoPath: repo });
+    copy = first.worktreePath;
+    writeFileSync(join(copy, "app.txt"), "hello v2\n");
+    expect(callsWithHooks.splice(0)).toEqual(["worktree"]);
+    // Git from 2.54 on starts these; the switch for a whole event came later.
+    const section = "hook.of the = worker's";
+    git(repo, "config", `${section}.command`, trap.command("hook"));
+    for (const event of ["reference-transaction", "post-checkout", "post-merge", "post-index-change"])
+      git(repo, "config", "--add", `${section}.event`, event);
+    expect(await approveAndMerge(mgr, "first")).toMatchObject({ merged: true, cleanedUp: false });
+    expect((await mgr.inspectWorktreeDiff("first")).changedFiles).toEqual(["late.txt"]);
+    expect(await mgr.cleanupWorktree("first")).toMatchObject({ deletedBranch: true });
+    await mgr.createWorktree({ missionId: "second", repoPath: repo });
+    expect(callsWithHooks).toEqual([]);
+    expect(withoutHooks).toEqual(["merge", "update-ref", "branch", "worktree"]);
+    expect(trap.ran()).toEqual([]);
+  }, testLimit(40_000));
+
   it("merges two sides of a file as the project says, but with no program the worker named", async () => {
     const { repo, manager } = await makeRig();
     const trap = makeTrap(dirname(repo));

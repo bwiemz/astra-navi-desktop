@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { readSmallFile, type GitSetting } from "./gitRepoSafety.ts";
-import type { OwnRepository, WorktreeGit } from "./worktreeGit.ts";
+import type { CopyRecord, GitOutput, OwnRepository, WorktreeGit } from "./worktreeGit.ts";
 import { splitNul } from "./worktreeListing.ts";
 
 /**
@@ -76,12 +76,15 @@ function parseSettings(listed: string, withScope: boolean): ScopedSetting[] {
 }
 
 /** All that git goes by in a folder now, in its order: the last one of a name counts. */
-async function settingsNow(git: WorktreeGit, repoRoot: string): Promise<ScopedSetting[]> {
-  const list = ["config", "--list", "-z"];
-  return git.inProject(repoRoot, [...list, "--show-scope"]).then(
+async function settingsNow(git: WorktreeGit, where: string | CopyRecord): Promise<ScopedSetting[]> {
+  const list = (...more: string[]): Promise<GitOutput> => {
+    const args = ["config", "--list", "-z", ...more];
+    return typeof where === "string" ? git.inProject(where, args) : git.onRecord(where, args);
+  };
+  return list("--show-scope").then(
     ({ stdout }) => parseSettings(stdout, true),
     // Git before 2.26 doesn't say where a setting is from.
-    async () => parseSettings((await git.inProject(repoRoot, list)).stdout, false),
+    async () => parseSettings((await list()).stdout, false),
   );
 }
 
@@ -206,8 +209,30 @@ export function asEnvironment(
   return env;
 }
 
-/** For a call that writes or compares the owner's files: each filter as it was at `start`. */
-export async function laterFiltersOff(
+/**
+ * Each hook that settings name, switched off by its own name: some versions of git take hooks from
+ * there, but don't know the switch for all hooks of an event that every call has (`runGit`).
+ */
+function noHooks(now: readonly GitSetting[]): Array<[string, string]> {
+  const names = now.map(({ key }) => key.match(/^hook\.(.+)\.(?:command|event)$/s)?.[1]);
+  return [...new Set(names)].flatMap((name): Array<[string, string]> =>
+    name === undefined ? [] : [[`hook.${name}.enabled`, "false"]],
+  );
+}
+
+/** For a call that moves or deletes a branch, and does nothing else that starts a program. */
+export async function hooksOff(
+  git: WorktreeGit,
+  where: string | CopyRecord,
+): Promise<Record<string, string>> {
+  return asEnvironment(noHooks(await settingsNow(git, where)));
+}
+
+/**
+ * For a call that writes or compares the owner's files: each filter as it was at `start`, and no
+ * hooks.
+ */
+export async function laterProgramsOff(
   git: WorktreeGit,
   repoRoot: string,
   start: StartSettings,
@@ -224,7 +249,7 @@ export async function laterFiltersOff(
         lastValue(start.config, key) ?? (key.endsWith(".required") ? "false" : ""),
       ]),
   );
-  return asEnvironment(settings);
+  return asEnvironment([...settings, ...noHooks(now)]);
 }
 
 /** What our own git calls set, which would lead a program of the owner's to the copy. */

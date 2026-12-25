@@ -19,7 +19,8 @@ import { withGitSafetySettings } from "./gitRepoSafety.ts";
  *    are started in his folder, not among the worker's files (`filtersForCopy`).
  * 3. Everything else runs in the owner's folder, or on what the owner's repository notes about
  *    the copy (`CopyRecord`). Where such a call writes or compares files, filters that were set
- *    up after the worker started are switched off (`laterFiltersOff`).
+ *    up after the worker started are switched off (`laterProgramsOff`), and so are hooks that
+ *    settings name, there and where a branch is moved (`hooksOff`).
  */
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -28,7 +29,10 @@ export const GIT_FILES_TIMEOUT_MS = 120_000;
 /** Enough for the names of a million files. Only what git really prints takes memory. */
 const GIT_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
 
-/** Hooks that git runs for the commands used here. Newer versions of it also take them from settings. */
+/**
+ * The hooks that git runs for the commands used here. The newest versions of it know this switch
+ * for hooks that settings name; for those in between see `hooksOff` in `worktreeSettings.ts`.
+ */
 const HOOK_EVENTS = [
   "post-checkout",
   "post-index-change",
