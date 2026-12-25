@@ -115,6 +115,12 @@ const SAFE_GIT_PREFIX_ARGS: readonly string[] = [
   "core.ignoreStat=false",
 ];
 
+/** What git notes in a repository while something is under way that rules out a merge. */
+const UNFINISHED = [
+  ["MERGE_HEAD", "merge"],
+  ["CHERRY_PICK_HEAD", "cherry-pick"],
+] as const;
+
 const COMMIT_IDENTITY_ARGS: readonly string[] = [
   "-c",
   "user.name=Astra Mission",
@@ -420,6 +426,15 @@ function missionIdOfCopy(folderName: string): string | null {
   }
 }
 
+/** What a copy was started from. */
+interface StartRecord {
+  baseBranch: string;
+  baseCommit: string;
+  createdAt: string;
+  /** The owner's folder; copies made before this was noted lack it. */
+  repoRoot?: string;
+}
+
 /** Where a copy stands, before its files are read. */
 interface CopyState {
   head: string;
@@ -446,8 +461,9 @@ interface ShownChanges {
 }
 
 /**
- * What the last look at a copy saw. Its index is kept too: with it git only reads the files
- * that changed since, and a copy that did not change needs no new diff.
+ * What the last look at a copy saw. Its index is kept too: with it git finds out by reading only
+ * the files that changed since whether anything did, and a copy that did not change needs no new
+ * diff. One that did is read in full again, all that is not committed in it.
  */
 interface LastLook {
   indexStamp: string;
@@ -740,6 +756,7 @@ export class MissionWorktreeManager {
       await writeFile(
         await this.startRecordPath(info.worktreePath),
         JSON.stringify({
+          repoRoot: info.repoRoot,
           baseBranch: info.baseBranch,
           baseCommit: info.baseCommit,
           createdAt: info.createdAt,
@@ -752,9 +769,7 @@ export class MissionWorktreeManager {
   }
 
   /** The start record, checked as untrusted: the worker's programs can write there too. */
-  private async readStartRecord(
-    worktreePath: string,
-  ): Promise<{ baseBranch: string; baseCommit: string; createdAt: string } | null> {
+  private async readStartRecord(worktreePath: string): Promise<StartRecord | null> {
     try {
       const file = await this.startRecordPath(worktreePath);
       const st = await lstat(file);
@@ -780,7 +795,13 @@ export class MissionWorktreeManager {
       ) {
         return null;
       }
-      return { baseBranch: validateGitRefName(baseBranch), baseCommit, createdAt };
+      const repoRoot = rec["repoRoot"];
+      return {
+        baseBranch: validateGitRefName(baseBranch),
+        baseCommit,
+        createdAt,
+        ...(typeof repoRoot === "string" ? { repoRoot } : {}),
+      };
     } catch {
       return null;
     }
@@ -851,36 +872,9 @@ export class MissionWorktreeManager {
       if (trackedPaths.has(worktreePath)) continue;
       if (!existsSync(join(worktreePath, ".git"))) continue;
 
-      let commonDirRaw: string;
-      try {
-        commonDirRaw = (
-          await this.gitExec(["rev-parse", "--git-common-dir"], { cwd: worktreePath })
-        ).stdout.trim();
-      } catch {
-        continue;
-      }
-      if (!commonDirRaw) continue;
-      const commonDirAbs = resolve(worktreePath, commonDirRaw);
-      let repoRootCandidate =
-        basename(commonDirAbs) === ".git" ? dirname(commonDirAbs) : "";
-      if (!repoRootCandidate) {
-        const wtList = await this.gitExec(["worktree", "list", "--porcelain"], {
-          cwd: worktreePath,
-        })
-          .then((r) => r.stdout)
-          .catch(() => "");
-        const firstLine = wtList.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-        if (firstLine) {
-          repoRootCandidate = firstLine.slice("worktree ".length).trim();
-        }
-      }
-      if (!repoRootCandidate || !existsSync(repoRootCandidate)) continue;
-      let repoRoot: string;
-      try {
-        repoRoot = await this.validateRepoPath(repoRootCandidate);
-      } catch {
-        continue;
-      }
+      const record = await this.readStartRecord(worktreePath);
+      const repoRoot = await this.projectFolderOf(worktreePath, record, baseReal);
+      if (repoRoot === null) continue;
 
       // The folder's name says whose copy it is even when the worker switched, renamed or
       // deleted its branch; the branch it is on now is only asked for a folder named otherwise.
@@ -896,7 +890,6 @@ export class MissionWorktreeManager {
       }
       const branch = `astra/mission-${missionId}`;
 
-      const record = await this.readStartRecord(worktreePath);
       const baseBranch = record?.baseBranch ?? (await this.currentBranch(repoRoot)) ?? "HEAD";
       let baseCommit = record?.baseCommit ?? "";
       if (!baseCommit) {
@@ -933,6 +926,51 @@ export class MissionWorktreeManager {
       discovered.push({ ...info });
     }
     return discovered;
+  }
+
+  /** The folder git keeps a repository's branches and objects in, shared by all its worktrees. */
+  private async commonDirOf(cwd: string): Promise<string | null> {
+    try {
+      const { stdout } = await this.gitExec(["rev-parse", "--git-common-dir"], { cwd });
+      return stdout.trim() ? await realpath(resolve(cwd, stdout.trim())) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The owner's folder a copy was started from. That may be one of several the owner has of the
+   * repository, each on a branch of its own, so the start record goes first. It is not trusted:
+   * the folder must belong to the copy's repository and must not be another copy. Without it the
+   * repository's main folder is the best guess. Null when neither is there.
+   */
+  private async projectFolderOf(
+    worktreePath: string,
+    record: StartRecord | null,
+    copiesRoot: string,
+  ): Promise<string | null> {
+    const commonDir = await this.commonDirOf(worktreePath);
+    if (commonDir === null) return null;
+    if (record?.repoRoot && existsSync(record.repoRoot)) {
+      const noted = await this.validateRepoPath(record.repoRoot).catch(() => null);
+      if (
+        noted !== null &&
+        !isInside(noted, copiesRoot) &&
+        (await this.commonDirOf(noted)) === commonDir
+      ) {
+        return noted;
+      }
+    }
+    let mainFolder = basename(commonDir) === ".git" ? dirname(commonDir) : "";
+    if (!mainFolder) {
+      const list = await this.gitExec(["worktree", "list", "--porcelain"], { cwd: worktreePath })
+        .then((res) => res.stdout)
+        .catch(() => "");
+      const first = list.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+      mainFolder = first ? first.slice("worktree ".length).trim() : "";
+    }
+    if (!mainFolder || !existsSync(mainFolder)) return null;
+    return this.validateRepoPath(mainFolder).catch(() => null);
   }
 
   /** Re-registers a persisted active worktree after daemon/app restart if its folder still exists, resolving `baseCommit` from git if redacted. */
@@ -1754,6 +1792,16 @@ export class MissionWorktreeManager {
       );
     }
 
+    // Git would refuse too, but in words for a terminal, and it calls such a project clean once
+    // every conflict in it is settled.
+    for (const [ref, what] of UNFINISHED) {
+      if ((await this.commitOf(entry.repoRoot, ref)) === null) continue;
+      return refuse(
+        "dirty_base_repo",
+        `Nothing was merged: you have a ${what} of your own in ${entry.repoRoot} that is not finished. Finish it with "git commit" or drop it with "git ${what} --abort", then merge this.`,
+      );
+    }
+
     // Ensure base repo working tree has no uncommitted edits before merging.
     const baseStatus = await this.gitExec(["status", "--porcelain=v1"], { cwd: entry.repoRoot });
     if (baseStatus.stdout.trim().length > 0) {
@@ -1882,7 +1930,7 @@ export class MissionWorktreeManager {
         })
           .then((res) => splitNul(res.stdout))
           .catch(() => []);
-        await this.gitExec(["merge", "--abort"], { cwd: entry.repoRoot }).catch(() => undefined);
+        await this.abandonMerge(entry.repoRoot, commit);
         if (conflicted.length === 0) {
           return refuse(
             "git_error",
@@ -1898,7 +1946,7 @@ export class MissionWorktreeManager {
 
       const after = await this.commitOf(entry.repoRoot, "HEAD");
       if (!after || after === before || !(await this.isAncestor(entry.repoRoot, commit, after))) {
-        await this.gitExec(["merge", "--abort"], { cwd: entry.repoRoot }).catch(() => undefined);
+        await this.abandonMerge(entry.repoRoot, commit);
         return refuse(
           "git_error",
           `Git reported no error, but "${entry.baseBranch}" did not get the changes. The copy is kept in ${entry.worktreePath}.`,
@@ -1964,6 +2012,12 @@ export class MissionWorktreeManager {
     } catch (error) {
       return refuse("git_error", error instanceof Error ? error.message : String(error));
     }
+  }
+
+  /** Clears away a merge of `commit` that stopped half-way, and no merge of the owner's own. */
+  private async abandonMerge(repoRoot: string, commit: string): Promise<void> {
+    if ((await this.commitOf(repoRoot, "MERGE_HEAD")) !== commit) return;
+    await this.gitExec(["merge", "--abort"], { cwd: repoRoot }).catch(() => undefined);
   }
 
   /**

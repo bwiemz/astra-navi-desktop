@@ -576,6 +576,36 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(git(repo, "show", "HEAD:app/a.txt")).toBe("2");
   }, testLimit(30_000));
 
+  it.each([
+    ["merge", "MERGE_HEAD"],
+    ["cherry-pick", "CHERRY_PICK_HEAD"],
+  ])("leaves the owner's own unfinished %s alone", async (what, head) => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "mid", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "new.txt"), "new\n");
+    git(repo, "checkout", "-q", "-b", "side");
+    writeFileSync(join(repo, "app.txt"), "side\n");
+    commitAll(repo, "side");
+    git(repo, "checkout", "-q", "main");
+    writeFileSync(join(repo, "app.txt"), "own\n");
+    commitAll(repo, "own");
+    expect(() => git(repo, what, "side")).toThrow();
+    // Settled in favour of what was there, so git status has nothing to list.
+    writeFileSync(join(repo, "app.txt"), "own\n");
+    git(repo, "add", "app.txt");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+
+    const under = git(repo, "rev-parse", head);
+    const refused = await approveAndMerge(mgr, "mid");
+    expect(refused).toMatchObject({ merged: false, blockedBy: "dirty_base_repo" });
+    expect(refused.reason).toContain(`you have a ${what} of your own`);
+    expect(git(repo, "rev-parse", head)).toBe(under);
+
+    git(repo, "commit", "-q", "--allow-empty", "-m", "settled");
+    expect((await approveAndMerge(mgr, "mid")).merged).toBe(true);
+  }, testLimit(30_000));
+
   it("merges a submodule's new commit, but not one that only the copy has", async () => {
     const { repo, manager } = await makeRig();
     const mgr = manager();
@@ -944,6 +974,43 @@ describe("a copy that changes under a merge or a listing", () => {
     expect((await restarted.inspectWorktreeDiff("plain")).changedFiles).toEqual(["work.txt"]);
     expect(existsSync(view)).toBe(false);
     expect(existsSync(inUse)).toBe(true);
+  }, testLimit(30_000));
+});
+
+describe("a copy started from one of several folders of a project", () => {
+  it("is found again after a crash with the folder it was started from, and merged there", async () => {
+    const { repo, copies, manager } = await makeRig();
+    const linked = join(repo, "..", "feature folder");
+    git(repo, "worktree", "add", "-q", "-b", "feature", linked);
+    const wt = await manager().createWorktree({ missionId: "linked", repoPath: linked });
+    writeFileSync(join(wt.worktreePath, "new.txt"), "new\n");
+    const other = await manager().createWorktree({ missionId: "other", repoPath: repo });
+
+    const restarted = manager();
+    await restarted.discoverOrphanedWorktrees();
+    expect(restarted.getWorktree("linked")).toMatchObject({
+      repoRoot: wt.repoRoot,
+      baseBranch: "feature",
+    });
+    expect(restarted.getWorktree("other")?.repoRoot).toBe(other.repoRoot);
+    expect((await approveAndMerge(restarted, "linked")).merged).toBe(true);
+    expect(existsSync(join(linked, "new.txt"))).toBe(true);
+    expect(existsSync(join(repo, "new.txt"))).toBe(false);
+
+    // The note lies where a worker can write, so it may name no folder that is not the owner's
+    // of this very project; one that is gone is no use either.
+    const stranger = join(copies, "..", "stranger");
+    mkdirSync(stranger);
+    git(stranger, "init", "-q", "-b", "main");
+    const note = join(git(other.worktreePath, "rev-parse", "--absolute-git-dir"), "astra-mission-start.json");
+    const honest = JSON.parse(readFileSync(note, "utf8")) as Record<string, unknown>;
+    const third = await manager().createWorktree({ missionId: "third", repoPath: repo });
+    for (const repoRoot of [stranger, third.worktreePath, join(copies, "gone"), "", 7]) {
+      writeFileSync(note, JSON.stringify({ ...honest, repoRoot }));
+      const next = manager();
+      await next.discoverOrphanedWorktrees();
+      expect(next.getWorktree("other")?.repoRoot, String(repoRoot)).toBe(other.repoRoot);
+    }
   }, testLimit(30_000));
 });
 
