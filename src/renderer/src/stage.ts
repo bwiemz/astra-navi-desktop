@@ -643,6 +643,9 @@ export class Stage {
     this.rt.occluded = viewport.initialOccluded;
     this.detachViewportListeners = viewport.dispose;
 
+    // A graphics reset empties the canvas, and at rest she draws nothing that would fill it again.
+    this.engine.onContextRestoredObservable.add(() => this.stir());
+
     this.syncHardwareScalingLevel(false);
     this.syncPhysicsPauseState();
     this.scheduleImmediateTick();

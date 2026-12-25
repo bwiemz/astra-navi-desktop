@@ -776,6 +776,7 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
             };
             getLastPeripheralCue(): { cue: string } | null;
             debugSnapshot(): { info: Record<string, unknown> };
+            engine: { onContextRestoredObservable: { notifyObservers(engine: unknown): void } };
             dispose(): void;
           }>;
         };
@@ -934,6 +935,13 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
         stage.setActiveWindowDirection(null);
         for (let i = 0; i < 180; i += 1) stage.debugSnapshot();
         settleToZeroHz(60_000);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
+        expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
+
+        // A graphics reset leaves an empty canvas: she draws again though nobody does anything.
+        stage.engine.onContextRestoredObservable.notifyObservers(stage.engine);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(true);
+        settleToZeroHz(80_000);
         expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
         expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
 
