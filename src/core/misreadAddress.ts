@@ -92,6 +92,14 @@ function isOneMisreadingApart(read: string, bank: string, surelyMisread: boolean
   return surelyMisread || (nameLength >= 4 ? PAIRS_IN_LONGER : PAIRS).has(was + is);
 }
 
+/** The banks' sites by the length of their names. */
+const BANKS_BY_LENGTH: ReadonlyMap<number, readonly string[]> = new Map(
+  [...new Set([...BANK_PAGE_DOMAINS].map(({ length }) => length))].map((length) => [
+    length,
+    [...BANK_PAGE_DOMAINS].filter((bank) => bank.length === length),
+  ]),
+);
+
 const UNDOTTED_BANKS: ReadonlySet<string> = new Set(
   [...BANK_PAGE_DOMAINS].map((domain) => domain.replaceAll(".", "")),
 );
@@ -129,13 +137,18 @@ export function mayBeMisreadBankPage(address: string): boolean {
   if (variants.some((variant) => variant !== read && isBankPageHost(variant))) return true;
   const labels = host.split(".");
   const names = labels.map((_, i) => labels.slice(i).join(".")).filter((name) => name.includes("."));
-  for (const bank of BANK_PAGE_DOMAINS) {
-    if (names.some((name) => isOneMisreadingApart(name, bank, meant !== undefined))) return true;
-    // "clientsexamplebank.com": the dot between the two was not seen.
-    const isStuck = bank.indexOf(".") >= LONG_NAME && host.endsWith(bank);
-    if (isStuck && host.at(-1 - bank.length) !== ".") return true;
-  }
-  return false;
+  const isNearBank = (name: string): boolean =>
+    [name.length - 1, name.length, name.length + 1].some((length) =>
+      BANKS_BY_LENGTH.get(length)?.some((bank) =>
+        isOneMisreadingApart(name, bank, meant !== undefined),
+      ),
+    );
+  // "clientsexamplebank.com": the dot between the two was not seen.
+  const isStuckToBank = (_: string, at: number): boolean => {
+    const bank = host.slice(at);
+    return bank.indexOf(".") >= LONG_NAME && host[at - 1] !== "." && BANK_PAGE_DOMAINS.has(bank);
+  };
+  return names.some(isNearBank) || host.split("").some(isStuckToBank);
 }
 
 const hostOf = (address: string): string =>
