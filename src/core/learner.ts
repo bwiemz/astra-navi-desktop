@@ -18,6 +18,7 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
+import { HER_NAMES } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
@@ -236,12 +237,24 @@ const SWITCH_CONTEXT = 200;
 const I_OR_WE = /^(?:i|we)(?:['’](?:ve|m|d|re))?$/i;
 /** Words that may stand between who did it and the verb. */
 const BEFORE_VERB =
-  /^(?:\p{L}{2,}ly|just|now|also|since|already|then|so|even|and|have|today|yesterday)$/iu;
+  /^(?:\p{L}{2,}ly|just|now|also|since|already|then|so|even|and|have|today|yesterday|later|soon)$/iu;
 /** Openings that are no one: "btw switched to Zed", "Good news: switched to Zed". */
 const NO_SUBJECT =
   /^(?:ok(?:ay)?|btw|fyi|yeah|yes|yep|yup|no|nope|hey|hi|oh|ah|well|good|great|big|small|news|update|by|the|way|but|lol|haha|finally)$/i;
+/** "Hey Astra, switched to Zed": whom he talks to did not do it. */
+const TALKING_TO = new RegExp(
+  String.raw`^\W*(?:(?:hey|hi|hello|yo)[\s,]+(?:\p{L}[\p{L}-]*\s*,|(?:${HER_NAMES.join("|")})(?![\p{L}-]))|(?:${HER_NAMES.join("|")})\s*,)\s*`,
+  "iu",
+);
+const ME_AND_ANOTHER =
+  /(?:^|[,;:]\s*|\b(?:and|so|then|but)\s+)(?:me\s+and\s+(?:my\s+)?\p{L}+(?:\s+\p{Lu}\p{L}+)?|(?:my\s+)?\p{L}+\s+and\s+me)$/iu;
 const NOT_DONE =
-  /\b(?:wish|if|whether|unless|should|would|could|might|may|imagine|dream(?:ed|t)?|want(?:ed)?|plan(?:ned)?|tempted)\b/i;
+  /\b(?:wish|if|whether|unless|imagine|dream(?:ed|t)?|want(?:ed)?|plan(?:ned)?|tempted)\b/i;
+const MODAL = /\b(?:should|would|could|might|may)\b/i;
+/** "Should I" (have switched), but not "you should know I" (switched). */
+const MODAL_OF_HIS =
+  /\b(?:should|would|could|might|may)\s+(?:(?:my\s+)?\p{L}+\s+and\s+)?(?:i|we)\b/iu;
+const ON_CONDITION = /\b(?:wish|if|whether|unless)\b/i;
 const DENIED =
   /\b(?:never|almost|nearly|hardly|barely|not|supposedly|(?:have|had)\s+(?:i|we))\b|n['’]t\b/i;
 /** Someone else says or does something in the sentence, so the verb may be theirs. */
@@ -256,17 +269,26 @@ const ANOTHER_NAMED =
  * switched to Zed", "btw switched to Zed". "My friend Jo switched to Neovim" says nothing about
  * his editor, nor does "I wish I switched".
  */
-function heDid(before: string): boolean {
+function heDid(sentence: string): boolean {
+  const before = sentence.replace(TALKING_TO, "").trimEnd();
   const clause = before.split(/[,;:]|\b(?:and|so|then|but)\b/i).at(-1) ?? "";
   const words = before.match(/[\p{L}\p{N}+#'’-]+/gu) ?? [];
-  while (BEFORE_VERB.test(words.at(-1) ?? "")) words.pop();
-  const saysWho = I_OR_WE.test(words.at(-1) ?? "");
+  let who = before;
+  while (BEFORE_VERB.test(words.at(-1) ?? "")) {
+    who = who.slice(0, who.lastIndexOf(words.pop() ?? "")).trimEnd();
+  }
+  const saysWho = I_OR_WE.test(words.at(-1) ?? "") || ME_AND_ANOTHER.test(who);
   if (DENIED.test(clause) || NOT_DONE.test(saysWho ? clause : before)) return false;
+  // "If Jo and I" (switched): a condition holds on past the "and".
+  const statement = before.split(/[,;:]|\b(?:so|then|but)\b/i).at(-1) ?? "";
+  if (ON_CONDITION.test(statement)) return false;
+  if (saysWho ? MODAL_OF_HIS.test(statement) : MODAL.test(before)) return false;
   if (saysWho || words.every((word) => NO_SUBJECT.test(word))) return true;
   // Without a word for who did it, the verb goes on from the "I" that opens the sentence.
   const opensWithHim = I_OR_WE.test(words.find((word) => !NO_SUBJECT.test(word)) ?? "");
-  const joint = /([,;:]|\b(?:and|so|then)\b)\s*(?:\p{L}+\s+)?$/iu.exec(before)?.[1];
-  if (!opensWithHim || joint === undefined || SOMEONE_ELSE.test(before)) return false;
+  const [, joint, adverb] = /([,;:]|\b(?:and|so|then|but)\b)(?:\s*(\p{L}+))?$/iu.exec(before) ?? [];
+  const goesOn = joint !== undefined && (adverb === undefined || BEFORE_VERB.test(adverb));
+  if (!opensWithHim || !goesOn || SOMEONE_ELSE.test(before)) return false;
   if (/\p{L}/u.test(joint)) return true;
   const another = ANOTHER_NAMED.exec(before);
   // "Fed up with VS Code, switched to Zed" names a tool, not a person.
