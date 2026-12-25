@@ -1622,6 +1622,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
+        // Put away after a quiet while, the light voice takes about a second to come back: as long
+        // as the first words of an answer take. In a game it waits until it is really needed.
+        wakeVoice: () => {
+          const voice = voiceBackend;
+          if (!(voice instanceof OnnxVoice) || !voice.supports(deps.config.value.language)) return;
+          if (gameModeActive || deps.isGameModeActive?.() === true) return;
+          // One that does not load is told of by the sentence that needs it.
+          void voice.warm({ primeInference: true }).catch(() => undefined);
+        },
         beginDuplexSpeechTurn: (turnId) => {
           desktopDuplexChannel.beginReplyTurn(turnId);
           // Connect live verified incremental speech queue through `ReceiptBoundUtteranceBus`

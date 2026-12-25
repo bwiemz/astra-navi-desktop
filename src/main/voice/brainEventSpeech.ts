@@ -69,6 +69,8 @@ export interface BrainEventSpeechContext {
   setCurrentMood: (mood: Mood) => void;
   currentStreamingTtsTier: () => StreamingTtsTierSelectionResult;
   emitGatedReplySentence: (sentence: string) => void;
+  /** A reply is coming that she will speak: her voice may be loaded meanwhile. */
+  wakeVoice?: () => void;
   beginDuplexSpeechTurn?: (turnId: string) => void;
   hasActiveVerifiedIncrementalSpeech?: () => boolean;
   pushVerifiedIncrementalSpeech?: (delta: string) => void;
@@ -149,6 +151,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
         }
         ctx.setSpeakThisReply(speakThisReply);
         ctx.setTrackTts(speakThisReply);
+        if (speakThisReply) ctx.wakeVoice?.();
         if (speakThisReply && activeTurnIdForMilestones) {
           ctx.beginDuplexSpeechTurn?.(activeTurnIdForMilestones);
         }
