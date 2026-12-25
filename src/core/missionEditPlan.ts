@@ -13,7 +13,7 @@ import {
   type SurgicalFileEdit,
 } from "./missionSurgicalEdits.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
-import { isPrivatePath, isSensitivePath } from "./permissions.ts";
+import { isPrivatePath, isSensitivePath } from "./riskRules/pathRiskRules.ts";
 
 /**
  * What a mission step would write (`src/core/missionEditPlan.ts`).

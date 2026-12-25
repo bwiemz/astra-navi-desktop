@@ -6,9 +6,10 @@ import {
   PRONOUN_FILE_REF_RE,
   sanitizeRelativeWorkspacePath,
 } from "./missionConstraints.ts";
+import { scopeFields } from "./missionEditScope.ts";
 import { describeSpans, maskQuotedText, QUOTED, readLineScope, TAKEN, type LineSpan } from "./missionLineRefs.ts";
 import { GENERATED_REPORT_NAME_RE, MAX_REPORT_KEYS, readReportWish } from "./missionReports.ts";
-import { scopeFields, type SurgicalFileEdit } from "./missionSurgicalEdits.ts";
+import type { SurgicalFileEdit } from "./missionSurgicalEdits.ts";
 
 /**
  * Reads one step of a goal as an edit (`src/core/missionEditClauses.ts`).

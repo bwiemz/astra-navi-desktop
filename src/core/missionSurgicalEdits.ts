@@ -1,5 +1,6 @@
 import { readCodeValues } from "./codeSettings.ts";
 import { lineEnding, lineNumberAt, lineStartOffsets, splitRawLines, stripEol } from "./editableText.ts";
+import type { EditLines } from "./missionEditScope.ts";
 import { describeSpans, mergeSpans, spansInclude, type LineSpan } from "./missionLineRefs.ts";
 import {
   findSettings,
@@ -21,16 +22,6 @@ import {
 export { computeSurgicalDiffSummary, type SurgicalDiffSummary } from "./missionDiff.ts";
 export { parseSurgicalEditFromClause, type ClauseEditResult } from "./missionEditClauses.ts";
 export { extractValuesFromSourceText, isPlaceholderReportContent, type ExtractReportResult } from "./missionReports.ts";
-
-/** The lines an edit is limited to, and those it must leave alone. */
-export interface EditLines {
-  readonly lineNumber?: number;
-  readonly lineRange?: readonly [number, number];
-  /** Several separate lines or ranges. */
-  readonly lineSpans?: readonly LineSpan[];
-  /** Lines the person said not to change. */
-  readonly keepLines?: readonly LineSpan[];
-}
 
 export type ReportLineKind = "lines" | "errors" | "warnings" | "failures";
 
@@ -103,13 +94,6 @@ export function editLineSpans(edit: SurgicalFileEdit): readonly LineSpan[] {
   if (edit.lineSpans && edit.lineSpans.length > 0) return mergeSpans(edit.lineSpans);
   if (edit.lineRange) return [edit.lineRange];
   return edit.lineNumber !== undefined ? [[edit.lineNumber, edit.lineNumber]] : [];
-}
-
-/** The scope fields for a set of lines: a single line and a single range keep their own fields. */
-export function scopeFields(spans: readonly LineSpan[]): EditLines {
-  const only = spans.length === 1 ? spans[0] : undefined;
-  if (only) return only[0] === only[1] ? { lineNumber: only[0] } : { lineRange: only };
-  return spans.length > 1 ? { lineSpans: spans } : {};
 }
 
 function escapeRegExp(raw: string): string {

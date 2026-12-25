@@ -58,6 +58,7 @@ import {
   type VisionDescribeOptions,
   type VisionDescriber,
 } from "./visionSidecar.ts";
+import { terminateSidecarChild } from "./visionSidecar/sidecarLifecycle.ts";
 import {
   allocateLoopbackPort,
   buildManagedLlamaServerArgs as buildManagedLlamaServerArgsImpl,
@@ -839,42 +840,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   private terminateChild(child: ChildProcess): Promise<void> {
-    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-    const killTimeoutMs = Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
-    return new Promise<void>((resolveTerminate) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(escalateTimer);
-        clearTimeout(hardTimer);
-        child.off("exit", done);
-        child.off("close", done);
-        resolveTerminate();
-      };
-      child.once("exit", done);
-      child.once("close", done);
-
-      const escalateTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            done();
-          }
-        }
-      }, killTimeoutMs);
-      escalateTimer.unref?.();
-
-      const hardTimer = setTimeout(done, killTimeoutMs + 1_000);
-      hardTimer.unref?.();
-
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    });
+    return terminateSidecarChild(child, Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS));
   }
 
   /** Starts (or reuses) the managed loopback `llama-server` process with random bearer auth. */
