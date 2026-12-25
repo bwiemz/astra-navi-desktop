@@ -322,25 +322,41 @@ describe("Fourth look Wave 3: TUF bounds, key rotation, renewal workflow, Play d
 
   it("3.6 & 3.7: discloses all presence telemetry fields across EN/JA/ZH + docs and gates Google Play upload after release checks", async () => {
     const enXml = await readFile(join(ROOT, "phone-app/res/values/strings.xml"), "utf8");
-    expect(enXml).toContain("hashed Wi-Fi access point ID");
+    expect(enXml).toContain("never anything about your Wi-Fi or router");
     expect(enXml).toContain("phone model");
     expect(enXml).toContain("whether your phone is unlocked");
     expect(enXml).toContain("never GPS coordinates");
 
     const jaXml = await readFile(join(ROOT, "phone-app/res/values-ja/strings.xml"), "utf8");
-    expect(jaXml).toContain("ハッシュ化 Wi-Fi アクセスポイント ID");
+    expect(jaXml).toContain("Wi-Fi・ルーターに関する情報は一切送信せず");
     expect(jaXml).toContain("端末モデル名");
     expect(jaXml).toContain("ロック解除状態");
 
     const zhXml = await readFile(join(ROOT, "phone-app/res/values-zh/strings.xml"), "utf8");
-    expect(zhXml).toContain("哈希化 Wi-Fi 接入点标识");
+    expect(zhXml).toContain("任何有关 Wi-Fi 或路由器的信息");
     expect(zhXml).toContain("手机型号");
     expect(zhXml).toContain("是否已解锁");
 
     const privacy = await readFile(join(ROOT, "docs/PRIVACY_POLICY.md"), "utf8");
     expect(privacy).toContain("phone manufacturer/model");
     expect(privacy).toContain("whether the phone is unlocked");
-    expect(privacy).toContain("SHA-256 hash of the connected Wi-Fi access point BSSID");
+    expect(privacy).toContain("never a router's address or a hash of one");
+
+    // The phone works out home or away itself; nothing that names his network leaves the app,
+    // neither to the PC nor to the page the PC serves inside it.
+    const station = join(ROOT, "phone-app/java/app/astranavi/station");
+    const monitor = await readFile(join(station, "PresenceMonitorService.java"), "utf8");
+    const sent = [...monitor.matchAll(/new JSONObject\(\)([\s\S]*?);/g)].flatMap(([, puts = ""]) =>
+      [...puts.matchAll(/\.put\("(\w+)"/g)].map(([, key]) => key),
+    );
+    expect(new Set(sent)).toEqual(
+      new Set(["state", "source", "deviceName", "timestamp", "immediate", "endpoint", "active", "unlocked"]),
+    );
+    expect(monitor).not.toMatch(/bssid/i);
+    const main = await readFile(join(station, "MainActivity.java"), "utf8");
+    const bridge = main.slice(main.indexOf("private final class Bridge {"));
+    expect(bridge).not.toMatch(/KEY_PRESENCE_HOME/);
+    for (const xml of [enXml, jaXml, zhXml]) expect(xml).not.toMatch(/bssid/i);
 
     // 3.7: Google Play upload is moved out of `android-apk` into `publish-google-play` gated by `draft-github-release`.
     const releaseYml = await readFile(join(ROOT, ".github/workflows/release.yml"), "utf8");

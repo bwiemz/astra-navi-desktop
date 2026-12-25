@@ -1265,6 +1265,7 @@ public final class MainActivity extends Activity {
             });
         }
 
+        /** Not the names of his home Wi-Fi and Bluetooth: they are his network's, and stay here. */
         @JavascriptInterface
         public String getCompanionSensesConfig() {
             if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
@@ -1274,9 +1275,6 @@ public final class MainActivity extends Activity {
                         .put("notificationListenerBound", AstraNotificationListenerService.isListenerConnected())
                         .put("notificationAllowlist", prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""))
                         .put("presenceEnabled", CompanionStateStore.isPresenceEnabled(MainActivity.this))
-                        .put("homeWifiSsid", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""))
-                        .put("homeWifiBssidHash", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BSSID_HASH, ""))
-                        .put("homeBluetoothName", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""))
                         .put("lastPresenceState", prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown"))
                         .put("offlineModelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
                         .put("offlineModelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
@@ -1301,18 +1299,6 @@ public final class MainActivity extends Activity {
             root.post(() -> {
                 if (!herPage(page, origin)) return;
                 launchNotificationAccessSettings();
-            });
-        }
-
-        @JavascriptInterface
-        public void setPresenceConfig(
-                final boolean enabled,
-                final String homeSsid,
-                final String homeBssidHash,
-                final String homeBtName) {
-            root.post(() -> {
-                if (!herPage(page, origin)) return;
-                applyPresenceConfigNow(enabled, homeSsid, homeBssidHash, homeBtName);
             });
         }
 
@@ -1695,10 +1681,8 @@ public final class MainActivity extends Activity {
         then.is(may ? PresenceMonitorService.currentWifiName(this) : null);
     }
 
-    void applyPresenceConfigNow(
-            boolean enabled, String homeSsid, String homeBssidHash, String homeBtName) {
-        CompanionStateStore.setPresenceConfig(
-                this, enabled, homeSsid, homeBssidHash, homeBtName, -1L);
+    void applyPresenceConfigNow(boolean enabled, String homeSsid, String homeBtName) {
+        CompanionStateStore.setPresenceConfig(this, enabled, homeSsid, homeBtName, -1L);
         if (!enabled) {
             PresenceMonitorService.cancel(this);
             return;

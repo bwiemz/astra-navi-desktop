@@ -311,7 +311,6 @@ interface PresenceEvent {
   state: string;
   source: string;
   deviceName: string;
-  bssidHash?: string;
   action: string;
   at: string;
 }
@@ -993,7 +992,6 @@ class LiveCompanionStation {
         state,
         source: String(body.source ?? "wifi"),
         deviceName: String(body.deviceName ?? "Android"),
-        bssidHash: typeof body.bssidHash === "string" ? body.bssidHash : undefined,
         action,
         at: new Date().toISOString(),
       };

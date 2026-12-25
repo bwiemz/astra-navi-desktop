@@ -79,7 +79,6 @@ final class CompanionStateStore {
 
     static final String KEY_PRESENCE_ENABLED = "presence_enabled";
     static final String KEY_PRESENCE_HOME_SSID = "presence_home_ssid";
-    static final String KEY_PRESENCE_HOME_BSSID_HASH = "presence_home_bssid_hash";
     static final String KEY_PRESENCE_HOME_BT = "presence_home_bt";
     static final String KEY_PRESENCE_DEBOUNCE_MS = "presence_debounce_ms";
     static final String KEY_PRESENCE_LAST_POSTED = "presence_last_posted";
@@ -593,14 +592,10 @@ final class CompanionStateStore {
             Context context,
             boolean enabled,
             String homeSsid,
-            String homeBssidHash,
             String homeBtName,
             long debounceMs) {
         SharedPreferences.Editor ed = prefs(context).edit().putBoolean(KEY_PRESENCE_ENABLED, enabled);
         if (homeSsid != null) ed.putString(KEY_PRESENCE_HOME_SSID, clip(homeSsid, 128));
-        if (homeBssidHash != null) {
-            ed.putString(KEY_PRESENCE_HOME_BSSID_HASH, clip(homeBssidHash, 64));
-        }
         if (homeBtName != null) ed.putString(KEY_PRESENCE_HOME_BT, clip(homeBtName, 128));
         if (debounceMs >= 0L) ed.putLong(KEY_PRESENCE_DEBOUNCE_MS, Math.min(debounceMs, 120_000L));
         ed.apply();

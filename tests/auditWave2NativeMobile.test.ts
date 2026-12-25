@@ -148,7 +148,7 @@ describe("Wave B #16: Android presence safety & desktop lock-on-away defaults", 
       join(ROOT, "phone-app/java/app/astranavi/station/PresenceMonitorService.java"),
       "utf8",
     );
-    expect(presenceJava).toContain("boolean unreadable = ssid.isEmpty() && bssidHash == null;");
+    expect(presenceJava).toContain("boolean unreadable = ssid.isEmpty();");
     expect(presenceJava).toContain("if (checkWifi && wifiConnected && wifiUnreadable)");
     expect(presenceJava).toContain("if (obs == null)");
     expect(presenceJava).toContain('.put("immediate", forceImmediate);');

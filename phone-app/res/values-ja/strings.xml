@@ -194,7 +194,7 @@
     <string name="presence_now_away">いま：外出中</string>
     <string name="presence_now_unknown">いま：まだわかりません</string>
     <string name="save_settings">保存</string>
-    <string name="presence_bg_disclosure_inline">Android では Wi-Fi の名前を読むために位置情報の許可が必要で、アプリを閉じている間や使っていない間も動かすには「常に許可」が必要です。確認はこのスマートフォンの中で行い、あなたの PC だけに在宅・外出の状態、ハッシュ化 Wi-Fi アクセスポイント ID、端末モデル名、ロック解除状態を伝えます。</string>
+    <string name="presence_bg_disclosure_inline">Android では Wi-Fi の名前を読むために位置情報の許可が必要で、アプリを閉じている間や使っていない間も動かすには「常に許可」が必要です。比べるのはこのスマートフォンの中だけで、あなたの PC だけに在宅・外出の状態、Wi-Fi と Bluetooth のどちらで分かったか、端末モデル名、ロック解除状態を伝えます。Wi-Fi やルーターのことは何も送りません。</string>
     <string name="presence_bg_disclosure_declined_status">許可がない場合は、アプリを開いている間と Bluetooth で動作します。</string>
     <string name="edge_section_title">PC がないとき</string>
     <string name="edge_ready">このスマートフォンで話せます</string>
@@ -285,7 +285,7 @@
     <string name="page_camera_none">使えるカメラがありません。</string>
     <string name="setup_hint">192.168.1.20:47821</string>
     <string name="presence_bg_disclosure_title">バックグラウンド位置情報の明示</string>
-    <string name="presence_bg_disclosure_body">Astra Navi は、アプリが閉じているときや使用されていないときでもオプトインの在宅 / 外出プレゼンス検出を有効にするため、位置情報データ（Android の位置情報権限を通じた接続中 Wi-Fi ネットワーク名およびアクセスポイント BSSID の SHA-256 ハッシュ）を取得します。\n\nこれにより、ペア設定されたデスクトップ PC があなたの帰宅・外出を認識できます（外出時の自動ロックなど）。判定は端末内で行われ、ピン留め TLS 経由でご自身のペア設定済み PC のみに在宅 / 外出ステータス、検出方式、ハッシュ化 Wi-Fi アクセスポイント ID、端末モデル名、画面のロック解除状態を送信します。GPS 座標や生の Wi-Fi 名は送信せず、第三者共有や広告目的には一切使用しません。\n\n「今はしない」を選ぶと、バックグラウンド Wi-Fi 確認はオフのままフォアグラウンドおよび Bluetooth プレゼンスのみ利用できます。</string>
+    <string name="presence_bg_disclosure_body">Astra Navi は、アプリが閉じているときや使用されていないときでもオプトインの在宅 / 外出プレゼンス検出を有効にするため、位置情報データ（Android の位置情報権限を通じた接続中 Wi-Fi ネットワーク名）を取得します。\n\nこれにより、ペア設定されたデスクトップ PC があなたの帰宅・外出を認識できます（外出時の自動ロックなど）。名前の比較は端末内で行われ、ピン留め TLS 経由でご自身のペア設定済み PC のみに在宅 / 外出ステータス、検出方式、端末モデル名、画面のロック解除状態だけを送信します。GPS 座標や Wi-Fi・ルーターに関する情報は一切送信せず、第三者共有や広告目的には一切使用しません。\n\n「今はしない」を選ぶと、バックグラウンド Wi-Fi 確認はオフのままフォアグラウンドおよび Bluetooth プレゼンスのみ利用できます。</string>
     <string name="presence_bg_disclosure_accept">続ける</string>
     <string name="presence_bg_disclosure_decline">今はしない</string>
     <plurals name="not_on_pc_yet">

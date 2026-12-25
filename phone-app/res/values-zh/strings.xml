@@ -194,7 +194,7 @@
     <string name="presence_now_away">当前：外出</string>
     <string name="presence_now_unknown">当前：尚不清楚</string>
     <string name="save_settings">保存</string>
-    <string name="presence_bg_disclosure_inline">Android 只有在授予位置权限后才允许应用读取 Wi-Fi 名称；若要在应用关闭或未使用时也能工作，需要“始终允许”。检测在手机本地完成，只告诉你自己的电脑：在家或外出、哈希化 Wi-Fi 接入点标识、手机型号以及是否已解锁。</string>
+    <string name="presence_bg_disclosure_inline">Android 只有在授予位置权限后才允许应用读取 Wi-Fi 名称；若要在应用关闭或未使用时也能工作，需要“始终允许”。比较只在这部手机上进行，只告诉你自己的电脑：在家或外出、由 Wi-Fi 还是蓝牙得知、手机型号以及是否已解锁。不会发送任何有关 Wi-Fi 或路由器的信息。</string>
     <string name="presence_bg_disclosure_declined_status">没有该权限时，仅在应用打开时或通过蓝牙工作。</string>
     <string name="edge_section_title">电脑不在时</string>
     <string name="edge_ready">她可以在手机上聊天</string>
@@ -285,7 +285,7 @@
     <string name="page_camera_none">这部手机没有可用的相机。</string>
     <string name="setup_hint">192.168.1.20:47821</string>
     <string name="presence_bg_disclosure_title">后台位置信息使用说明</string>
-    <string name="presence_bg_disclosure_body">Astra Navi 会收集位置数据（通过 Android 位置权限读取当前 Wi-Fi 名称及接入点 BSSID 的 SHA-256 哈希），以便即使在应用关闭或未使用时也能启用可选的在家/外出状态检测。\n\n这可让你已配对的桌面电脑感知你的到达或离开（例如离开时自动锁屏）。检测仅在设备本地完成，仅通过固定 TLS 向你自己的已配对电脑发送在家/外出状态、检测来源、哈希化 Wi-Fi 接入点标识、手机型号以及屏幕是否已解锁，从不发送 GPS 坐标或原始 Wi-Fi 名称，也绝不向第三方共享或用于广告。\n\n如果选择“暂不”，后台 Wi-Fi 检测将保持关闭，但前台与蓝牙状态检测仍可正常使用。</string>
+    <string name="presence_bg_disclosure_body">Astra Navi 会收集位置数据（通过 Android 位置权限读取当前 Wi-Fi 名称），以便即使在应用关闭或未使用时也能启用可选的在家/外出状态检测。\n\n这可让你已配对的桌面电脑感知你的到达或离开（例如离开时自动锁屏）。名称的比较仅在设备本地完成，仅通过固定 TLS 向你自己的已配对电脑发送在家/外出状态、检测来源、手机型号以及屏幕是否已解锁，从不发送 GPS 坐标或任何有关 Wi-Fi 或路由器的信息，也绝不向第三方共享或用于广告。\n\n如果选择“暂不”，后台 Wi-Fi 检测将保持关闭，但前台与蓝牙状态检测仍可正常使用。</string>
     <string name="presence_bg_disclosure_accept">继续</string>
     <string name="presence_bg_disclosure_decline">暂不</string>
     <plurals name="not_on_pc_yet">

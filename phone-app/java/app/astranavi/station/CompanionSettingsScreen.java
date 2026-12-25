@@ -299,7 +299,7 @@ final class CompanionSettingsScreen implements ScreenStack.Screen {
         }
 
         private void save(boolean on) {
-            activity.applyPresenceConfigNow(on, wifi.value(), null, bluetooth.value());
+            activity.applyPresenceConfigNow(on, wifi.value(), bluetooth.value());
         }
 
         private void thisWifi(String name) {
