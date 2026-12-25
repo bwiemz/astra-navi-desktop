@@ -585,7 +585,7 @@ function wantedWords(clause: string, masked: string, dest: FileMention | undefin
     mask += taken ? " " : (masked[i] ?? "");
   }
   const cutAt = /\s(?:while|without|preserving|keeping|leaving|but)\b/i.exec(mask)?.index ?? mask.length;
-  return readReportWish(text.slice(0, cutAt).replace(/[\s,.;:]+$/, ""), mask.slice(0, cutAt).replace(/[\s,.;:]+$/, ""));
+  return readReportWish(text.slice(0, cutAt).replace(/(?<![\s,.;:])[\s,.;:]+$/, ""), mask.slice(0, cutAt).replace(/(?<![\s,.;:])[\s,.;:]+$/, ""));
 }
 
 function readReport(

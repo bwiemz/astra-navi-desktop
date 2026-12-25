@@ -438,7 +438,7 @@ function isRepeatable(program: string, args: readonly string[]): boolean {
       const folders = args.filter((word) => !isOption(word) && !/^\/[sq]$/i.test(word));
       return (
         folders.length > 0 &&
-        folders.every((folder) => MADE_FOLDER.test(baseName(folder.replace(/[\\/]+$/, ""))))
+        folders.every((folder) => MADE_FOLDER.test(baseName(folder.replace(/(?<![\\/])[\\/]+$/, ""))))
       );
     }
   }

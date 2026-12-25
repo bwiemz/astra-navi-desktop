@@ -109,7 +109,7 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
     const looked = joinable && previous !== undefined ? LOOKS_AT_RE.exec(previous) : null;
     out.push(
       looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && !/\b(?:from|of|about|with\s+["'`])/i.test(text) && new RegExp(`\\b(?:to|into|in|as)\\s+${FILE}[.\\s]*$|^${FILLER}\\w+\\s+${FILE}\\s+with\\b`, "i").test(text)
-        ? `${text.replace(/[.\s]+$/, "")} from ${looked[1]}`
+        ? `${text.replace(/(?<![.\s])[.\s]+$/, "")} from ${looked[1]}`
         : text,
     );
     joinable = true;

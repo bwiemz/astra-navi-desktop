@@ -121,7 +121,7 @@ export function patternOf(spec: Pathspec, folder: string, top: string): PathPatt
 /** The folder that everything a pattern fits is in, from the top of the repository. */
 export function folderOf({ text, wildcards, ignoresCase }: PathPattern): string {
   if (ignoresCase) return ".";
-  if (wildcards === "none") return text.replace(/\/+$/, "") || ".";
+  if (wildcards === "none") return text.replace(/(?<!\/)\/+$/, "") || ".";
   return posix.dirname(`${text.slice(0, text.search(WILD))}x`);
 }
 

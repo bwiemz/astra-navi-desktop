@@ -215,7 +215,7 @@ function sentencesOf(text: string): string[] {
 
 /** Finds the place in a run of capitalised words ("Berlin Germany", "Berlin Monday"). */
 function readPlace(run: string): { place: string; kinds: readonly PlaceKind[]; known: boolean } {
-  const words = run.replace(/[.'’-]+$/u, "").split(/\s+/);
+  const words = run.replace(/(?<![.'’-])[.'’-]+$/u, "").split(/\s+/);
   for (let count = words.length; count > 0; count -= 1) {
     const place = words.slice(0, count).join(" ");
     const kinds = placeKinds(place);

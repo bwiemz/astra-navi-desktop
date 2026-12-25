@@ -34,8 +34,8 @@ export function isSmallTalk(message: string): boolean {
   const parts = text.split(/(?<=[.!?…])\s+|\n+/).filter((part) => part.length > 0);
   if (parts.length > MOST_PARTS) return false;
   return parts.every((part) => {
-    const bare = part.replace(/[\s.!…]+$/, "");
-    if (bare.includes("?")) return HOW_SHE_IS_RE.test(bare.replace(/\?+$/, ""));
+    const bare = part.replace(/(?<![\s.!…])[\s.!…]+$/, "");
+    if (bare.includes("?")) return HOW_SHE_IS_RE.test(bare.replace(/(?<!\?)\?+$/, ""));
     if (REACTION_RE.test(bare) || HOW_SHE_IS_RE.test(bare)) return true;
     return SAID_RE.test(bare) && !NEEDS_THOUGHT_RE.test(bare);
   });

@@ -53,7 +53,7 @@ const TOOLBAR_DEPTH = 140;
 
 /** Glyphs and stray marks around an address; what is inside it stays. */
 const LEADING_MARKS_RE = /^[^\p{L}\p{N}]+/u;
-const TRAILING_MARKS_RE = /[^\p{L}\p{N}/=&#%_~-]+$/u;
+const TRAILING_MARKS_RE = /(?<![^\p{L}\p{N}/=&#%_~-])[^\p{L}\p{N}/=&#%_~-]+$/u;
 
 const ADDRESS_SHAPE_RE =
   /^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:\p{L}{2,24}|xn--[a-z0-9-]{2,59})(?::\d{1,5})?(?:[/?#]\S*)?$/iu;
