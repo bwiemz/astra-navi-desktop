@@ -103,6 +103,7 @@ import {
   type AuthStreamsHost,
   type PairingWindow,
 } from "./station/authAndStreams.ts";
+import { CHARACTER_PICTURES_PREFIX, sendCharacterPicture } from "./station/characterPictures.ts";
 import {
   cancelCameraRequest,
   createCameraRequest,
@@ -1491,6 +1492,15 @@ export class Station {
       const device = authenticateDevice(this.authStreamsHost, request, address);
       requireSession(this.authStreamsHost, request, device, false);
       return sendVrmModel(response, this.deps.vrmModel?.());
+    }
+    if (request.method === "GET" && path.startsWith(CHARACTER_PICTURES_PREFIX)) {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      requireSession(this.authStreamsHost, request, device, false);
+      return sendCharacterPicture(
+        response,
+        path.slice(CHARACTER_PICTURES_PREFIX.length),
+        this.deps.characterPictures?.(),
+      );
     }
     if (route === "POST /api/command") {
       const device = authenticateDevice(this.authStreamsHost, request, address);
