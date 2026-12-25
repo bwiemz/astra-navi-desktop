@@ -225,6 +225,10 @@ describe("design tokens: one source for every surface", () => {
     ]) {
       expect(read(`src/renderer/src/${file}`), file).not.toMatch(/font-size:\s*[\d.]+px/);
       expect(read(`src/renderer/src/${file}`), file).not.toMatch(/:root\s*\{[^}]*font-size/);
+      // A size on html, however written, makes a rem something else in that window.
+      expect(read(`src/renderer/src/${file}`), file).not.toMatch(
+        /\bhtml\s*(?:,[^{}]*)?\{[^}]*font-size/,
+      );
     }
   });
 });

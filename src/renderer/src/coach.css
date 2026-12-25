@@ -24,8 +24,12 @@ body {
   background: transparent;
   color: var(--text);
   font-family: var(--font-body), "Segoe UI", sans-serif;
-  font-size: var(--t-body);
   line-height: var(--lh-body);
+}
+
+/* Not on html: every size here is a share of its size, which is the text size he chose. */
+body {
+  font-size: var(--t-body);
 }
 
 h2,
