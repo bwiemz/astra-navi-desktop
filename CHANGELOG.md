@@ -25,6 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **Phone page:** Each thing she does was applied twice, so "Looking up the weather" turned into "She is thinking" at once. A slow answer from the PC no longer wipes the talk that was just handed over from it. Talking for longer than a minute no longer fills the conversation with error messages: what was said up to then is sent, with one sentence about it.
+- **Phone page, PC asleep:** A PC that falls asleep or loses its connection without a word is noticed: after 10 seconds when something was sent to it, after about a minute otherwise. The message moves to those that wait and goes out by itself, once, when the PC is back. Messages that wait no longer push each other out of the list.
+- **Talking and photos on the phone page:** It says when what you said did not reach her, when no words could be made out, and when she has no room for more messages. "Speaking" shows from the first sound. What became of a photo stays on the screen for a moment instead of closing at once.
 
 ### Removed
 

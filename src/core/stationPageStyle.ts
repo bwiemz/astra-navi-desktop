@@ -739,15 +739,18 @@ b {
 
 /* ----- Message box and strip ----- */
 .foot {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--s-2);
   width: 100%;
+  min-height: 0;
   max-width: 744px;
   margin: 0 auto;
   padding: var(--s-2) var(--s-3) max(var(--s-3), env(safe-area-inset-bottom, 0px));
 }
 .composer {
   display: flex;
+  flex: none;
   align-items: flex-end;
   gap: var(--s-2);
 }
@@ -807,6 +810,9 @@ b {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px var(--s-3);
+  min-height: 0;
+  overflow: hidden auto;
+  scrollbar-width: none;
   padding: 6px 6px 6px 14px;
   border-radius: calc(var(--r-btn) + 6px);
   background: var(--surface);
@@ -1347,7 +1353,10 @@ b {
 .app {
   position: relative;
   display: grid;
-  grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+  /* The header is as high as its words. What does not fit is taken from the lines above
+     the message box, which scroll then, and never from the box itself. */
+  grid-template: min-content minmax(0, 1fr) auto / minmax(0, 1fr);
+  container-type: size;
   height: 100dvh;
   padding-top: env(safe-area-inset-top, 0px);
 }
@@ -1988,8 +1997,13 @@ dialog.sheet[open]:not(.sheet-full) {
     max-width: 480px;
   }
 }
-/* No room for more than the words: large letters on a small phone, the keyboard up. */
+/* No room for more than the words: the keyboard up, or large letters on a small phone. */
 @media (max-height: 380px) {
+  .strip .sub {
+    display: none;
+  }
+}
+@container (max-height: 20rem) {
   .strip .sub {
     display: none;
   }

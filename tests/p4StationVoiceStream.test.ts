@@ -418,6 +418,7 @@ function openSse(
 async function setupStation(opts?: {
   isGameActive?: () => boolean;
   onVoiceStreamTurn?: (turn: VoiceStreamTurnContext) => Promise<void> | void;
+  onSay?: () => boolean;
   onDeviceRevoked?: (event: DeviceRevokedEvent) => void | Promise<void>;
   voiceStreamHeartbeatMs?: number;
 }) {
@@ -430,7 +431,7 @@ async function setupStation(opts?: {
     passwordCost: 1 << 14,
     localAddresses: () => ["127.0.0.1"],
     household,
-    onSay: () => true,
+    onSay: opts?.onSay ?? (() => true),
     onStop: () => undefined,
     isGameActive: opts?.isGameActive,
     onVoiceStreamTurn: opts?.onVoiceStreamTurn,
@@ -750,6 +751,50 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
       { turnId: "short-2", frames: 5 },
       { turnId: "long-3", frames: MAX_VOICE_TURN_FRAMES },
     ]);
+    ws.close();
+  });
+
+  it("tells the phone when spoken words find no room, and does not show them as said", async () => {
+    let room = false;
+    const { station, port, pinHex, pairAndSignIn } = await setupStation({ onSay: () => room });
+    const shown: unknown[] = [];
+    const broadcast = station.broadcast.bind(station);
+    station.broadcast = (message) => {
+      if (message.type === "said") shown.push(message);
+      broadcast(message);
+    };
+    const owner = await pairAndSignIn("Owner Phone", "owner", "owner-1");
+    const conn = await openTestWss({
+      port,
+      expectedPinHex: pinHex,
+      token: owner.token,
+      session: owner.session,
+    });
+    if (!conn.upgraded) throw new Error("expected upgraded");
+    const ws = conn.client;
+    await ws.nextMessage(); // hello
+    const speak = async (turnId: string): Promise<Record<string, unknown>[]> => {
+      ws.sendJson({ type: "start", turnId, codec: "opus", sampleRate: 48_000, frameMs: 20 });
+      ws.sendJson({ type: "end", turnId, transcript: "Water the plants" });
+      const told: Record<string, unknown>[] = [];
+      for (;;) {
+        const { json } = await ws.nextMessage();
+        if (!json) continue;
+        told.push(json);
+        if (json["type"] === "error" || json["type"] === "reply-end") return told;
+      }
+    };
+    expect((await speak("full-1")).at(-1)).toEqual({
+      type: "error",
+      turnId: "full-1",
+      error: "She already has a few messages waiting. Give her a moment.",
+    });
+    expect(shown).toEqual([]);
+
+    room = true;
+    const heard = await speak("room-2");
+    expect(heard.map((one) => one["type"])).toEqual(["started", "transcript", "reply-end"]);
+    expect(shown).toEqual([{ type: "said", text: "Water the plants", from: "Owner Phone" }]);
     ws.close();
   });
 

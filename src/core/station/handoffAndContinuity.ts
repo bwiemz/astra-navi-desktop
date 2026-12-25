@@ -1045,8 +1045,10 @@ export async function handleVoiceStreamTurn(
       ...(audioChunks ? { audioChunks, codec: "pcm16" } : {}),
     };
   }
-  if (host.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
-    host.broadcast({ type: "said", text: transcript, from: turn.device.name });
+  if (!host.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
+    // Told to the phone as the end of the turn; what was said would be gone without a word.
+    throw new Error("She already has a few messages waiting. Give her a moment.");
   }
+  host.broadcast({ type: "said", text: transcript, from: turn.device.name });
   return { transcript };
 }
