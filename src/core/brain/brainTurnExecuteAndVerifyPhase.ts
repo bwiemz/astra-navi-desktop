@@ -315,6 +315,16 @@ export async function executePromptStreamPhase(
           brain.callAlreadyRan = null;
         }
       },
+      watchCall: () => {
+        const before = brain.tracedCalls.length;
+        return () => {
+          const calls = brain.tracedCalls.slice(before);
+          return (
+            calls.length > 0 &&
+            calls.every((call) => call.gate === "refused" || call.gate === "ask-declined")
+          );
+        };
+      },
     },
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
