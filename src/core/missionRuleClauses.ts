@@ -1227,9 +1227,9 @@ function plainFileRule(clause: string, ordered: boolean): string | null {
 
 /** What sets a file apart: "b.ts is taboo", "keep b.ts for Anna". */
 const APART_RE =
-  /\b(?:untouchable|sacred|taboo|no-go|final|frozen|locked|protected|off[- ]limits|read[- ]only|forbidden|prohibited|banned|hands|leave|leaving|keep|spare|ignore|exclude|omit|skip|freeze)\b/;
-/** "Fix only a.ts", "fix a.ts and that's it"; "just fix a.ts" says no more than "fix a.ts". */
-const ENDS_THERE_RE = /\b(?:only|(?<!^)just|alone|exclusively|solely|nothing (?:more|else)|that(?:'s| is) (?:it|all))\b/;
+  /\b(?:untouchable|sacred|taboo|no-go|final|frozen|locked|protected|off[- ]limits|read[- ]only|forbidden|prohibited|banned|hands|leave|leaving|keep|spare|ignore|exclude|omit|skip|freeze)\b(?! from\b)/;
+/** "Fix only a.ts", "fix a.ts and that's it"; "just fix a.ts" says no more than "fix a.ts", and "replace only with just" names two texts. */
+const ENDS_THERE_RE = /(?<!\b(?:with|by|to|into) )\b(?:only(?! (?:with|by|to|into)\b)|(?<!^)just|alone|exclusively|solely|nothing (?:more|else)|that(?:'s| is) (?:it|all))\b/;
 const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+(?:it|them|that|this))?(?:\s+(?:alone|be|out))?\W*$/i;
 /** "The word Tom has to stay", "be careful with a.ts" */
 const STAYS_RE = /^(?:please )?be (?:very |extra |really )?careful (?:with|about|around)\b|\b(?:must|should|shall|(?:has|have|needs?) to) (?:stay|remain|be kept)(?= (?:in|on|at|as|there|here|where|put)\b|$)/;

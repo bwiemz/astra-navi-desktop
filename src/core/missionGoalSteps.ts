@@ -27,7 +27,7 @@ const ANY_VERB_LEAD_RE = has(
 );
 /** "If it works", "only when it is there": when to do a step. */
 export const CONDITION_LEAD_RE = has(`^${FILLER}(?:only\\s+(?:if|when)|unless|if|when|whenever|once|until|in\\s+case|provided|assuming|as\\s+(?:soon|long)\\s+as|should)\\b`);
-const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance)|(?:all|every\\s+one|each)\\s+of\\s+them|everywhere|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b`);
+const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance)|(?:all|every\\s+one|each)\\s+of\\s+them|whole\\s+words?|everywhere|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b`);
 export const leadsWithVerb = (text: string): boolean => ANY_VERB_LEAD_RE.test(text);
 const LISTS_THINGS_RE = has(`^${FILLER}(?:write|create|save|generate|produce|output|record|export|put|store|extract|pull|get|collect|gather|copy|take|list)\\b`);
 const TAKES_TEXT_RE = has(`^${FILLER}(?:write|save|append|add|put|replace|change|set|update)\\b`);
@@ -273,7 +273,7 @@ const KEPT_THINGS =
   "(?:(?:the|its|their|all|any|every|other|existing|remaining|rest|others?|else|of|it|in|file|and|or|nothing|anything|everything|lines?|text|contents?|comments?|formatting|format|order|indentation|whitespace|endings|settings?|values?|sections?|keys?|entries|INI|JSON|YAML)\\b[\\s,]*)+";
 /** "without changing anything else", "and keep all other lines": true of every step here, because an edit touches nothing but what it names. */
 export const KEPT_ANYWAY_RE = has(
-  `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:nothing\\s+else|only\\s+that))`,
+  `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:(?:nothing|nowhere)\\s+else|only\\s+that))`,
   "gi",
 );
 const OTHERS_RE = has(`\\b${KEPT_ANYWAY}\\b`);

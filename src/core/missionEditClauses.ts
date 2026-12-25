@@ -110,10 +110,10 @@ const DOT_FILE_SOURCE = `(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w-]+(?:\\.[a-zA-Z][
 const FILE_MENTION_RE = new RegExp(`(?<![/\\\\)*?${NAME_CHARS}])(?:${FILE_PATH_TOKEN_SOURCE}|${DOT_FILE_SOURCE})(?=$|[\\s"'\`),;:!?\u201D\u2019]|\\.(?=$|[\\s"'\`),;:!?]))`, "gi");
 /** "bar only in a.txt" limits the place; "read only in a.txt" does not have to. */
 const LOCATOR_RE =
-  /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|of)[\s-]+)\b(?:only|just|both|also|again)\s+)?\b(in|into|inside|within|throughout|across|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:(?:only|just|both|also)\s+)?(?:(?:all\s+of|the\s+(?:whole|entire)|the|my|our|a|an)\s+)?(?:(?:(?:new|existing|text|config(?:uration)?|settings)\s+)?(?:file|document|config|log|report|summary|letter|list|notes?|text|page|script|table|sheet|readme|stylesheet|template|module)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
+  /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|of)[\s-]+)\b(?:only|just|both)\s+)?\b(in|into|inside|within|throughout|across|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:(?:only|just|both|also)\s+)?(?:(?:all\s+of|the\s+(?:whole|entire)|the|my|our|a|an)\s+)?(?:(?:(?:new|existing|text|config(?:uration)?|settings)\s+)?(?:file|document|config|log|report|summary|letter|list|notes?|text|page|script|table|sheet|readme|stylesheet|template|module)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
 const BEHIND_FILE_RE = /^\s+(?:only|too|also|as\s+well)\b(?=\s*(?:$|[,.;:!?)\uE001]|(?:and|to|with|from|on)\b))/i;
 const SPARED_RE =
-  /(?:\b(?:but|and|while)\s+)?\b(?:except(?:\s+for)?|excluding|not|instead\s+of|rather\s+than|other\s+than|apart\s+from|besides|(?:without\s+(?:changing|touching|modifying|editing|altering)|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)))\s+(?:(?:in|on|for)\s+)?(?:the\s+)?(?:existing\s+)?(?:file\s+)?$/i;
+  /(?:\b(?:but|and|while)\s+)?\b(?:except(?:\s+for)?|excluding|not|instead\s+of|rather\s+than|other\s+than|apart\s+from|besides|(?<!\b(?:with|by|to|into)\s+)(?:without\s+(?:changing|touching|modifying|editing|altering)|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)))\s+(?:(?:in|on|for)\s+)?(?:the\s+)?(?:existing\s+)?(?:file\s+)?$/i;
 const SPARED_BEHIND_RE = new RegExp(`^\\s+${KEPT_STATE}`, "i");
 
 /** 'Write "see b.txt" to a.txt': the quotes hold what is written, even where that ends in a file name. */
@@ -296,9 +296,11 @@ const EVERYWHERE_RE = new RegExp(`(?<!\\b(?:to|with|by|into|as)\\s+)\\b(?:everyw
 /** "Exactly once" and "at once" are texts of their own. */
 const ONCE = `(?<!\\b(?:to|with|by|into|as|at|than|exactly|least|most|not|only|just|and|but)\\s+)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?once\\b(?!\\s+(?!please\\b)[^\\s${TAKEN}])`;
 const ONCE_RE = new RegExp(ONCE, "i");
-/** "The first one" only in brackets or behind a file, a line or a quoted text: "with pick the first one" is a text. */
+/** In brackets or behind a file, a line or a quoted text: "with pick the first one" is a text. */
+const NOT_IN_TEXT = `(?<=[${TAKEN}${QUOTED}][\\s,(]*|\\(\\s*)`;
+const WHOLE_WORDS_RE = new RegExp(`${NOT_IN_TEXT}(?:(?:only|just)\\s+)?(?:as\\s+)?(?:an?\\s+)?whole\\s+words?\\b(?:\\s+only\\b)?`, "i");
 const FIRST_ONLY_RE = new RegExp(
-  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*|\\(\\s*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
+  `${ONCE}|${NOT_IN_TEXT}(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
   "i",
 );
 /** "The first occurrence of foo", 'the first "foo"' */
@@ -330,6 +332,7 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
   }
   const everywhere = step.takeMatch(EVERYWHERE_RE);
   const once = step.takeMatch(FIRST_ONLY_RE);
+  const wholeWords = step.takeMatch(WHOLE_WORDS_RE);
   const section = step.takeMatch(SECTION_RE);
 
   const spec = readChangeWords(step, scope.spans, section?.[1] ?? section?.[2], files[0]);
@@ -348,10 +351,11 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
   if (files.length > 1 && scope.spans.length > 0) {
     return refused(`You name ${describeSpans(scope.spans)} and more than one file. Write one step for each file.`, files[0]);
   }
-  const edits = files.map((relativePath) => spec.edit(relativePath));
+  const edits = files.map((relativePath) => ({ ...spec.edit(relativePath), ...(wholeWords ? { whole: true } : {}) }));
   // Words that say where are only understood when the edit follows them.
   const op = edits[0]?.op;
-  if (everywhere && op !== "replace_text") return refused(aboutLeftOver(everywhere[0], files[0] ?? ""), files[0]);
+  const onlyInText = everywhere ?? wholeWords;
+  if (onlyInText && op !== "replace_text") return refused(aboutLeftOver(onlyInText[0], files[0] ?? ""), files[0]);
   if (section && !spec.inSection) return refused(aboutLeftOver(section[0], files[0] ?? ""), files[0]);
   if (!once && !step.first) return found(edits);
   if (op === "set_value") return refused(`I can't follow "${once?.[0] ?? "first"}": a setting has one value. If it is part of the value, put the value in quotes.`, files[0]);
@@ -431,7 +435,9 @@ function takeNewText(step: StepText, start: number, end: number, isLine = false,
   const to = placeAt < 0 ? end : from + placeAt;
   const said = step.words(from, to).replace(/^:\s*/, "").replace(/^(?:be|say|read)\s+(?=[\p{Lu}\d])/u, "");
   step.take(from, to);
-  const text = withoutBehind(said.replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, ""), isLine).replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").trim();
+  // "Set title to Buy now" and "a line with Try again" may mean all of it, "replace Tom with Tim again" hardly.
+  const mayEndSo = isLine || (/^\p{Lu}/u.test(said) && !/^\p{Lu}/u.test(old));
+  const text = withoutBehind(said.replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, ""), mayEndSo).replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").trim();
   if (/^(?:nothing|an?\s+empty\s+(?:string|text))$/i.test(text)) return { text: "", quoted: true };
   if (!text) return { reason: "" };
   if (SECOND_CHANGE_RE.test(text)) return { reason: SEVERAL_CHANGES };

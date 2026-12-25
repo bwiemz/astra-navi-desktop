@@ -396,6 +396,10 @@ const everyWordCounts: readonly (readonly [string, Outcome])[] = [
   ["Replace milk with bread everywhere in the shop in notes.txt", { refused: /in the shop/ }],
   ["Set port to 9000 in config.ini for now and later to 9001", { refused: /for now and later|more than one change/ }],
   ["Set port to 9000 or 9001 in config.ini", { refused: /or 9001/ }],
+  ["Set name to Buy now in app.yaml", { refused: /"now" belongs/ }],
+  ["Set name to Try again in app.yaml", { refused: /"again" belongs/ }],
+  ["Set name to shop for now in app.yaml", { files: { "app.yaml": swap("name: demo", "name: shop") } }],
+  ["Replace Anna with Eva again in notes.txt", { files: { "notes.txt": swap("Anna", "Eva") } }],
   ["Append Dave to notes.txt below Anna", { refused: /not in between/ }],
   ["Append data.csv to notes.txt", { refused: /data\.csv/ }],
   ["Append the file data.csv to notes.txt", { refused: /data\.csv/ }],
@@ -416,6 +420,16 @@ const everyWordCounts: readonly (readonly [string, Outcome])[] = [
   ["Replace all of the Annas with Eva in notes.txt", { refused: /Annas/ }],
   ["Replace Anna with Eva in notes.txt, all of them", { files: { "notes.txt": swap("Anna", "Eva") } }],
   ["Replace Anna with Eva in notes.txt, first match only", FIRST_ANNA],
+  ["Replace app with web in docs/guide.md, whole words only", { files: { "docs/guide.md": swap("app", "web") } }],
+  ["Replace pp with nn in docs/guide.md, whole words only", { refused: /only inside something longer/ }],
+  ["Replace app with web (whole word) in docs/guide.md", { files: { "docs/guide.md": swap("app", "web") } }],
+  ["Set port to 9000 in config.ini, whole words only", { refused: /whole words only/ }],
+  ["Replace milk with whole words in notes.txt", { refused: /"words"/ }],
+  ["Replace milk with bread in notes.txt and nowhere else", TO_BREAD],
+  ["Replace first with only in README.md", { files: { "README.md": swap("first", "only") } }],
+  ["Replace first with leave in README.md", { files: { "README.md": swap("first", "leave") } }],
+  ["Change only README.md and replace milk with bread in notes.txt", { refused: /forbids/ }],
+  ["Create report.md with name, private and skip from package.json", { files: { "report.md": report("package.json", "- name: demo\n- private: true\n- skip: not found in package.json") } }],
 ];
 
 const kindsOfValues: readonly (readonly [string, Outcome])[] = [
