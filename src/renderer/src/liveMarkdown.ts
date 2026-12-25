@@ -1,4 +1,4 @@
-import { type MarkdownBlock, markdownBlocks, oneLineEnd } from "./markdown.ts";
+import { type MarkdownBlock, markdownBlocks, oneLineEnd, type Resume } from "./markdown.ts";
 
 interface Shown extends MarkdownBlock {
   readonly element: Element;
@@ -6,14 +6,15 @@ interface Shown extends MarkdownBlock {
 
 /**
  * Keeps an element showing a text that grows (her reply as it streams). Only what the text ends in
- * is read and drawn again; the blocks above it are finished and stay, so a word costs the same at
- * the end of a long reply as at its start, and what he selected or is about to press (a code
- * block's Copy) is not replaced under his pointer. What it shows is always what `renderMarkdown`
- * makes of the whole text. Nothing else may write into the element.
+ * is read and drawn again: its last block, and of a table or a list only the last row or item. What
+ * is above is finished and stays, so a word costs no more to read at the end of a long reply than
+ * at its start, and what he selected or is about to press (a code block's Copy) is not replaced
+ * under his pointer. What it shows is always what `renderMarkdown` makes of the whole text. Nothing
+ * else may write into the element.
  */
 export class LiveMarkdown {
   private source = "";
-  private resume = 0;
+  private resume: Resume | undefined;
   private shown: Shown[] = [];
   private readonly into: HTMLElement;
 
@@ -25,25 +26,23 @@ export class LiveMarkdown {
     const source = oneLineEnd(text);
     if (source === this.source) return;
     const grows = this.source !== "" && source.startsWith(this.source);
-    const from = grows ? this.resume : 0;
+    const from = grows ? this.resume : undefined;
     const { blocks, resume } = markdownBlocks(source, from);
     this.source = source;
     this.resume = resume;
     const next = elementsOf(blocks);
-    if (!grows) {
+    if (!from) {
       this.shown = next;
       this.into.replaceChildren(...next.map((block) => block.element));
       return;
     }
-    const kept = this.shown.filter((block) => block.start < from);
+    const kept = this.shown.filter((block) => block.start < from.start);
     const open = this.shown.slice(kept.length);
     next.forEach((block, n) => {
       const had = open[n];
-      if (had) kept.push({ ...block, element: become(had.element, block.element) as Element });
-      else {
-        this.into.append(block.element);
-        kept.push(block);
-      }
+      if (!had) this.into.append(block.element);
+      const element = had ? become(had.element, block.element, block.left) : block.element;
+      kept.push({ ...block, element });
     });
     for (const gone of open.slice(next.length)) gone.element.remove();
     this.shown = kept;
@@ -61,30 +60,43 @@ function elementsOf(blocks: readonly MarkdownBlock[]): Shown[] {
   });
 }
 
-/** Changes `had` into `next` and leaves alone what is the same in both. Gives back what now stands there. */
-function become(had: Node, next: Node): Node {
+/**
+ * Changes `had` into `next` and leaves alone what is the same in both. Gives back what now stands
+ * there. `left` rows or items at the start of `had` are finished, and `next` leaves them out.
+ */
+function become<T extends Node>(had: T, next: T, left = 0): T {
   // A Copy button is the same everywhere, but for the moment in which it says "Copied".
-  if (had.isEqualNode(next) || (isCopy(had) && isCopy(next))) return had;
+  if ((left === 0 && had.isEqualNode(next)) || (isCopy(had) && isCopy(next))) return had;
   if (had instanceof Text && next instanceof Text) {
     // Added, not set anew, so that a selection in it stays.
     if (next.data.startsWith(had.data)) had.appendData(next.data.slice(had.data.length));
     else had.data = next.data;
     return had;
   }
-  if (had.cloneNode(false).isEqualNode(next.cloneNode(false))) {
-    const old = [...had.childNodes];
-    const now = [...next.childNodes];
-    now.forEach((child, n) => {
-      const before = old[n];
-      if (before) become(before, child);
-      else had.appendChild(child);
-    });
-    for (const gone of old.slice(now.length)) gone.remove();
-    return had;
+  const isSameKind =
+    had instanceof HTMLElement && next instanceof HTMLElement && had.tagName === next.tagName;
+  if (!isSameKind) {
+    had.parentNode?.replaceChild(next, had);
+    return next;
   }
-  had.parentNode?.replaceChild(next, had);
-  return next;
+  if (!had.cloneNode(false).isEqualNode(next.cloneNode(false))) {
+    for (const name of had.getAttributeNames()) had.removeAttribute(name);
+    for (const { name, value } of next.attributes) had.setAttribute(name, value);
+  }
+  const into = left > 0 ? partsOf(had) : had;
+  const old = [...into.childNodes].slice(left);
+  const now = [...(left > 0 ? partsOf(next) : next).childNodes];
+  now.forEach((child, n) => {
+    const before = old[n];
+    if (before) become(before, child);
+    else into.appendChild(child);
+  });
+  for (const gone of old.slice(now.length)) gone.remove();
+  return had;
 }
+
+/** What holds the rows of a table, or the items of a list. */
+const partsOf = (block: Element): Element => block.querySelector(":scope > table > tbody") ?? block;
 
 const isCopy = (node: Node): boolean =>
   node instanceof HTMLElement && node.classList.contains("code-copy");

@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
 
 /** A block of code as it is shown: what it is written in and Copy above it. */
@@ -6,6 +8,8 @@ const codeBox = (label: string, code: string): string =>
   `<div class="code-box"><div class="code-head"><span class="code-label">${label}</span>` +
   '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
   `<pre><code>${code}</code></pre></div>`;
+/** A word of code in which a line may not end. */
+const word = (written: string): string => `<span class="word">${written}</span>`;
 
 describe("renderMarkdown", () => {
   it("escapes markup in the assistant's text", () => {
@@ -216,7 +220,7 @@ describe("renderMarkdown", () => {
 
   it("takes the characters that turn text around out of fenced code too", () => {
     const html = renderMarkdown("```\nrm -rf ‮fdp.txt‬ build ⁦x⁩\n```");
-    expect(html).toBe(codeBox("Code", "rm -rf fdp.txt build x"));
+    expect(html).toBe(codeBox("Code", `rm ${word("-rf")} fdp.txt build x`));
     // Everything else in a fence stays letter for letter.
     expect(renderMarkdown("```\n  a  <b> &amp; **c**\n```")).toBe(
       codeBox("Code", "  a  &lt;b&gt; &amp;amp; **c**"),
@@ -261,7 +265,7 @@ describe("renderMarkdown", () => {
       "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>",
     );
     expect(renderMarkdown("1. a\n   ```sh\n   ls\n     -l\n   ```\n2. b")).toBe(
-      `<ol><li>a${codeBox("sh", "ls\n  -l")}</li><li>b</li></ol>`,
+      `<ol><li>a${codeBox("sh", `ls\n  ${word("-l")}`)}</li><li>b</li></ol>`,
     );
     expect(renderMarkdown("- a\n\n  more\n\n- b\n\nafter")).toBe(
       "<ul><li><p>a</p><p>more</p></li><li>b</li></ul><p>after</p>",
@@ -277,6 +281,36 @@ describe("renderMarkdown", () => {
     );
     // All written "1.", which Markdown counts up by itself.
     expect(renderMarkdown("1. a\n1. b\n1. c")).toBe("<ol><li>a</li><li>b</li><li>c</li></ol>");
+  });
+
+  it("says how many figures the longest number of a list has, when they need more room", () => {
+    expect(renderMarkdown("2019. a\n2020. b")).toBe(
+      '<ol start="2019" data-figures="4"><li>a</li><li>b</li></ol>',
+    );
+    expect(renderMarkdown("99. a\n100. b")).toContain('<ol start="99" data-figures="3">');
+    expect(renderMarkdown("1. a\n12345. b")).toBe(
+      '<ol data-figures="5"><li>a</li><li value="12345">b</li></ol>',
+    );
+    expect(renderMarkdown("98. a\n99. b")).toBe('<ol start="98"><li>a</li><li>b</li></ol>');
+    const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
+    expect(css).toMatch(
+      /\.rich ol\[data-figures\] \{\s+padding-left: calc\(attr\(data-figures type/,
+    );
+  });
+
+  it("keeps an option whole in code, and the code itself letter for letter", () => {
+    const code = "zip --exclude '*.raw' a-b -r \"x\"\n\tcurl https://a.example/?q=1 | tee - x?";
+    const html = renderMarkdown(`\`\`\`sh\n${code}\n\`\`\``);
+    const inside = /<code>(.*)<\/code>/s.exec(html)?.[1] ?? "";
+    expect(
+      [...inside.matchAll(/<span class="word">(.*?)<\/span>/g)].map((found) => found[1]),
+    ).toEqual(["--exclude", "a-b", "-r", "https://a.example/?q=1"]);
+    expect(
+      inside
+        .replace(/<[^>]*>/g, "")
+        .replaceAll("&#39;", "'")
+        .replaceAll("&quot;", '"'),
+    ).toBe(code);
   });
 
   it("shows a task list's boxes with a word for each", () => {
@@ -334,6 +368,72 @@ describe("renderMarkdown", () => {
     ]) {
       expect(renderMarkdown(`at ${address} now`), address).not.toContain("<a ");
     }
+  });
+
+  it("ends a web address in the words where the sentence goes on", () => {
+    const x = "https://a.example/x";
+    for (const text of [
+      `\u201C${x}\u201D`,
+      `\u201E${x}\u201C`,
+      `\u2018${x}\u2019 is it`,
+      `\u00AB${x}\u00BB`,
+      `${x}; then`,
+      `${x}\u2026`,
+      `${x}\u2014it is good`,
+      `${x} \u2013 ok`,
+      `${x}\u2013`,
+      `${x}\u3002\u6B21`,
+      `${x}\u3001\u6B21`,
+      `\uFF08${x}\uFF09`,
+      `\u300C${x}\u300D`,
+      `${x}\u061F`,
+      `**${x}**:`,
+    ]) {
+      const html = renderMarkdown(text);
+      expect(html, text).toContain(`data-href="${x}" title="${x}"`);
+      // Nothing of the sentence is lost.
+      expect(html.replace(/<[^>]*>/g, ""), text).toBe(text.replaceAll("*", ""));
+    }
+    // Marks that belong to an address, or to a name in it, stay.
+    for (const address of [
+      "https://a.example/?a=1;b=2",
+      "https://fr.example/L\u2019Avare",
+      "https://a.example/Bose\u2013Einstein",
+      "https://ja.example/\u30B8\u30E7\u30F3\u30FB\u30EC\u30CE\u30F3",
+    ]) {
+      expect(renderMarkdown(`at ${address}, now`), address).toContain(`data-href="${address}"`);
+    }
+    expect(renderMarkdown("https://a.example/?a=1& b")).toContain(
+      'data-href="https://a.example/?a=1&amp;" ',
+    );
+  });
+
+  it("offers a bare address just when the main process opens it", () => {
+    const opened: string[] = [];
+    for (const host of [
+      "a.example",
+      "localhost.example",
+      "local.example",
+      "router.lan",
+      "nas.LOCAL",
+      "x.internal",
+      "printer.home.arpa",
+      "pc.localdomain",
+      "my.localhost",
+      "\uFF46\uFF4F\uFF4F.local",
+      "metadata.google.internal",
+      "localhost",
+      "10.0.0.1",
+      "169.254.169.254",
+      "0x7f.1",
+      "me@a.example",
+    ]) {
+      const address = `https://${host}/x`;
+      const isOffered = renderMarkdown(`at ${address} now`).includes("<a ");
+      expect(isOffered, address).toBe(sanitizeExternalOpenUrl(address) !== null);
+      if (isOffered) opened.push(host);
+    }
+    expect(opened).toEqual(["a.example", "localhost.example", "local.example"]);
   });
 
   it("names the site beside a bare address written to look like another", () => {
@@ -396,6 +496,8 @@ describe("renderMarkdown", () => {
       `${"|".repeat(20_000)}\n${"|-".repeat(10_000)}`,
       `- a\n${"\n".repeat(50_000)}b`,
       `# a${" #".repeat(20_000)} b`,
+      `\`\`\`\n${"a".repeat(100_000)} ${"-".repeat(100_000)}`,
+      `https://a.example/${";".repeat(50_000)}x${";&\u2019".repeat(20_000)}`,
     ];
     const before = process.cpuUsage();
     for (const text of slow) renderMarkdown(text);

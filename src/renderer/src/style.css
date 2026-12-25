@@ -577,10 +577,21 @@ body {
   display: none;
 }
 
-/* While her words are still arriving, a caret marks where the next one will land. */
-.reply.is-streaming > :last-child:is(p, h3, h4)::after,
-.reply.is-streaming > :last-child:is(ul, ol) > :last-child::after,
-.reply.is-streaming > .code-box:last-child code::after {
+/*
+  While her words are still arriving, a caret marks where the next one will land: after the last
+  words of the last part, however deep it sits (nothing around it is followed by anything), and
+  under a rule.
+*/
+.reply.is-streaming
+  :is(
+    :is(p, h3, h4, pre > code):last-child,
+    li:last-child:not(:has(> :is(p, h3, h4, ul, ol, blockquote, div, hr))),
+    td:not(:empty):not(:has(~ :not(:empty)))
+  ):not(.is-streaming :not(:last-child) *)::after,
+.reply.is-streaming
+  table:has(> tbody:empty):not(.is-streaming :not(:last-child) *)
+  th:last-child::after,
+.reply.is-streaming:has(> hr:last-child)::after {
   content: "";
   display: inline-block;
   width: 0.5em;
@@ -589,7 +600,7 @@ body {
   vertical-align: -0.12em;
   background: var(--holo);
   box-shadow: 0 0 6px color-mix(in srgb, var(--accent-fill) 70%, transparent);
-  animation: caret 1s steps(2, jump-none) infinite;
+  animation: var(--caret-blinks, caret 1s steps(2, jump-none) infinite);
 }
 
 @keyframes caret {
@@ -704,6 +715,11 @@ body {
 /* Two figures and their full stop need more room than a dot. */
 .rich ol {
   padding-left: 1.6em;
+}
+
+/* More of them (markdown.ts counts) need more still, or the first ones would be cut off. */
+.rich ol[data-figures] {
+  padding-left: calc(attr(data-figures type(<number>)) * 1ch + 0.6em);
 }
 
 .rich li::marker {
@@ -873,6 +889,12 @@ body {
   padding: 3px 11px 9px;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* A line ends between words, so an option such as --exclude is not cut after its dashes. */
+.code-box .word {
+  display: inline-block;
+  max-width: 100%;
 }
 
 .code-box code {
@@ -2088,10 +2110,12 @@ a:focus-visible,
   .stand-in-body,
   .stand-in-body span,
   .activity-dots i,
-  .reply.is-streaming > :last-child::after,
   .mic[data-state="starting"],
   .status-pill[data-kind="thinking"] .status-dot {
     animation: none;
+  }
+  .reply {
+    --caret-blinks: none;
   }
   .button:hover,
   .button:active {
