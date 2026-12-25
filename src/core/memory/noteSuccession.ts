@@ -132,6 +132,8 @@ const REPLACED_WITH = new RegExp(
   "iu",
 );
 
+const CJK_LETTER = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
 /** Anything below can only matter for a note with one of these words; most have none. */
 const MAY_BEAR = new RegExp(
   String.raw`\b(?:${CHANGE_VERBS}|replaced|based|liv(?:es?|ed|ing)|resid(?:es?|ed|ing))\b`,
@@ -311,6 +313,70 @@ function sameParties(older: readonly Party[], newer: readonly Party[]): Sameness
   });
   if (found.length > 0 && found.every((one) => one === "same")) return "same";
   return found.some((one) => one !== "different") ? "unsure" : "different";
+}
+
+/** People (and pets) a note names by what they are to the user. */
+const PEOPLE = wordSet(
+  "friend friends sister sisters brother brothers sibling siblings mother father mom mum dad " +
+    "parent parents wife husband spouse partner girlfriend boyfriend fiance fiancee ex son sons " +
+    "daughter daughters child children kid kids baby grandmother grandfather grandma grandpa " +
+    "grandparents aunt uncle cousin cousins niece nephew stepmother stepfather stepson " +
+    "stepdaughter boss manager colleague colleagues coworker co-worker teammate assistant client " +
+    "neighbour neighbor neighbours neighbors flatmate roommate housemate landlord landlady tenant " +
+    "doctor dentist therapist lawyer accountant teacher tutor coach trainer nanny babysitter " +
+    "dog cat puppy kitten",
+);
+
+/** The person other than the user a note opens with ("Captain's friend Jo ..."), if any. */
+function openingPerson(
+  text: string,
+  userNames: ReadonlySet<string>,
+): { role: string | null; name: string | null } | null {
+  const raw = wordsOf(text).slice(0, 7);
+  const words = raw.map((word) => withoutOwner(fold(word)));
+  const isName = (index: number): boolean =>
+    /^\p{Lu}/u.test(raw[index] ?? "") && !userNames.has(words[index] ?? "");
+  const owned = userNames.has(words[0] ?? "") && fold(raw[0] ?? "").endsWith("'s");
+  if (owned || OTHERS_POSSESSIVES.has(words[0] ?? "") || /^(?:my|our)$/.test(words[0] ?? "")) {
+    // "Captain's best friend Jo", "Captain's older sister".
+    const at = words.findIndex((word, index) => index > 0 && index < 4 && PEOPLE.has(word));
+    if (at < 0) return null;
+    return { role: words[at] ?? null, name: isName(at + 1) ? (words[at + 1] ?? null) : null };
+  }
+  const goesOn = /^(?:no|not|never|will|can|has|is|was|\p{Ll}+(?:s|ed|n't))$/u;
+  // "Zed is Captain's editor now" opens with a thing of his, not with another person.
+  const aboutUser = wordsOf(text).some((word) => userNames.has(withoutOwner(fold(word))));
+  if (isName(0) && !aboutUser && !isFiller(words[0] ?? "") && goesOn.test(raw[1] ?? "")) {
+    return { role: null, name: words[0] ?? null };
+  }
+  return null;
+}
+
+/**
+ * True when two notes plainly open with different people, so neither can correct the other:
+ * "Captain's friend Jo moved to Berlin" says nothing against "Captain lives in Berlin". A name
+ * put right ("sister Mia" for "sister Mira", all else alike) is still the same person.
+ */
+export function aboutSomeoneElse(a: string, b: string, addressTerms: readonly string[]): boolean {
+  const userNames = new Set([...USER_WORDS, ...addressTerms.map(fold)]);
+  if (CJK_LETTER.test(a) || CJK_LETTER.test(b)) return false;
+  const [one, other] = [openingPerson(a, userNames), openingPerson(b, userNames)];
+  if (!one && !other) return false;
+  if (!one || !other) {
+    const person = one ?? other;
+    const elsewhere = new Set(wordsOf(one ? b : a).map((word) => withoutOwner(fold(word))));
+    return ![person?.role, person?.name].some((word) => word && elsewhere.has(word));
+  }
+  if (one.name && one.name === other.name) return false;
+  const by = one.name && other.name ? "name" : "role";
+  const [mine, theirs] = [one[by], other[by]];
+  if (!mine || !theirs || mine === theirs) return false;
+  const without = (text: string, person: string): string =>
+    wordsOf(text)
+      .map((word) => withoutOwner(fold(word)))
+      .filter((word) => word !== person)
+      .join(" ");
+  return without(a, mine) !== without(b, theirs);
 }
 
 /** Splits into sentences; a dot after "St" or "Dr" ends none. */

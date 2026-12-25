@@ -4,12 +4,15 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
+import { aboutSomeoneElse } from "../memory/noteSuccession.ts";
 import {
+  contentWords,
   provenanceMark,
   sharedWordShare,
   SIMILAR_MEANING,
   SIMILAR_SHARE,
 } from "../memoryProvenance.ts";
+import { mayDisagree } from "../polarity.ts";
 import { cutWhole, oneLine } from "../turnBudget.ts";
 import { PLACEHOLDER_REPLACES, SINGLE_FACT_KINDS } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
@@ -75,14 +78,53 @@ export function shownId(id: string): string {
   return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
 }
 
+/** How much two notes must share before a denial in one can be about the other. */
+const SAME_STATEMENT_SHARE = 0.6;
+const RELATED_WORD_SHARE = 0.45;
+
+/**
+ * How an older note stands to one saved without naming the note it corrects. Taking its place
+ * makes her forget it, so words in common are not enough: "Captain's friend Jo moved to Berlin"
+ * is about someone else than "Captain lives in Berlin", a denial speaks only against a note that
+ * says the same thing, and a name in both ("Captain moved to Paris", "Captain's bank is in
+ * Paris") is not a shared matter.
+ */
+export function standingOf(
+  oldText: string,
+  newText: string,
+  addressTerms: readonly string[],
+): { someoneElse: boolean; related: boolean; denied: boolean; sameMatter: boolean } {
+  if (aboutSomeoneElse(oldText, newText, addressTerms)) {
+    return { someoneElse: true, related: false, denied: false, sameMatter: false };
+  }
+  const share = sharedWordShare(oldText, newText, addressTerms);
+  const related = share >= RELATED_WORD_SHARE;
+  const names = new Set(
+    [...`${oldText}\n${newText}`.matchAll(/(?<=[\p{L}\p{N},] )\p{Lu}[\p{L}\p{N}-]*/gu)].flatMap(
+      (match) => [...contentWords(match[0])],
+    ),
+  );
+  const newWords = contentWords(newText, addressTerms);
+  return {
+    someoneElse: false,
+    related,
+    denied: share >= SAME_STATEMENT_SHARE && mayDisagree(newText, oldText),
+    sameMatter:
+      related &&
+      [...contentWords(oldText, addressTerms)].some((word) => newWords.has(word) && !names.has(word)),
+  };
+}
+
 export function nearNote(
   host: ToolHost,
   input: { kind: Memory["kind"]; text: string },
   closest: { memory: Memory; score: number } | null,
   addressTerms: readonly string[],
 ): Memory | null {
+  // Asking whether Jo's news corrects a note about him invites the wrong answer.
+  const aboutAnother = (m: Memory): boolean => aboutSomeoneElse(m.text, input.text, addressTerms);
   const usableSameKind = (m: Memory): boolean =>
-    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m);
+    m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m) && !aboutAnother(m);
   if (closest && closest.score >= SIMILAR_MEANING) {
     const found = host.memory.get(closest.memory.id);
     if (found && usableSameKind(found)) return found;
@@ -101,7 +143,7 @@ export function nearNote(
   if (!SINGLE_FACT_KINDS.has(input.kind)) return null;
   for (const m of host.memory.all()) {
     if (m.kind === input.kind || !SINGLE_FACT_KINDS.has(m.kind)) continue;
-    if (!isActiveMemory(m) || isHeldForReview(m)) continue;
+    if (!isActiveMemory(m) || isHeldForReview(m) || aboutAnother(m)) continue;
     const share = sharedWordShare(m.text, input.text, addressTerms);
     if (share >= bestShare) {
       best = m;
