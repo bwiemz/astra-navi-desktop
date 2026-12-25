@@ -4,7 +4,13 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
-import { aboutSomeoneElse } from "../memory/noteSuccession.ts";
+import {
+  aboutSomeoneElse,
+  compareOpenings,
+  fold,
+  TIME_WORDS,
+  withRolesOf,
+} from "../memory/noteParties.ts";
 import {
   contentWords,
   provenanceMark,
@@ -82,6 +88,27 @@ export function shownId(id: string): string {
 const SAME_STATEMENT_SHARE = 0.6;
 const RELATED_WORD_SHARE = 0.45;
 
+/** The names in a text, but for the word that opens it. */
+function namesInside(text: string): string[] {
+  return [...text.matchAll(/(?<=[\p{L}\p{N},] )\p{Lu}[\p{L}\p{N}-]*/gu)].map((match) => match[0]);
+}
+
+/**
+ * True when each text has a name or a day the other lacks: "plays tennis on Monday" beside
+ * "does not play tennis on Friday". Such a denial is about another occasion, and both can hold.
+ */
+function onAnotherOccasion(oldText: string, newText: string): boolean {
+  const particulars = (text: string): string[] => [
+    ...namesInside(text).flatMap((name) => [...contentWords(name)]),
+    ...(text.match(/\p{L}+/gu) ?? []).map(fold).filter((word) => TIME_WORDS.has(word)),
+  ];
+  const lacks = (text: string, words: readonly string[]): boolean => {
+    const has = new Set([...contentWords(text), ...(text.match(/\p{L}+/gu) ?? []).map(fold)]);
+    return words.some((word) => !has.has(word));
+  };
+  return lacks(oldText, particulars(newText)) && lacks(newText, particulars(oldText));
+}
+
 /**
  * How an older note stands to one saved without naming the note it corrects. Taking its place
  * makes her forget it, so words in common are not enough: "Captain's friend Jo moved to Berlin"
@@ -94,24 +121,30 @@ export function standingOf(
   newText: string,
   addressTerms: readonly string[],
 ): { someoneElse: boolean; related: boolean; denied: boolean; sameMatter: boolean } {
-  if (aboutSomeoneElse(oldText, newText, addressTerms)) {
+  const openings = compareOpenings(oldText, newText, addressTerms);
+  if (openings === "someone else") {
     return { someoneElse: true, related: false, denied: false, sameMatter: false };
   }
-  const share = sharedWordShare(oldText, newText, addressTerms);
+  const inOldWords = withRolesOf(oldText, newText);
+  const share = sharedWordShare(oldText, inOldWords, addressTerms);
   const related = share >= RELATED_WORD_SHARE;
   const names = new Set(
-    [...`${oldText}\n${newText}`.matchAll(/(?<=[\p{L}\p{N},] )\p{Lu}[\p{L}\p{N}-]*/gu)].flatMap(
-      (match) => [...contentWords(match[0])],
-    ),
+    namesInside(`${oldText}\n${newText}`).flatMap((name) => [...contentWords(name)]),
   );
-  const newWords = contentWords(newText, addressTerms);
+  const newWords = contentWords(inOldWords, addressTerms);
+  const denies = mayDisagree(newText, oldText);
+  const elsewhere = denies && onAnotherOccasion(oldText, newText);
   return {
     someoneElse: false,
     related,
-    denied: share >= SAME_STATEMENT_SHARE && mayDisagree(newText, oldText),
+    denied: share >= SAME_STATEMENT_SHARE && denies && !elsewhere,
     sameMatter:
       related &&
-      [...contentWords(oldText, addressTerms)].some((word) => newWords.has(word) && !names.has(word)),
+      !elsewhere &&
+      (openings === "renamed" ||
+        [...contentWords(oldText, addressTerms)].some(
+          (word) => newWords.has(word) && !names.has(word),
+        )),
   };
 }
 

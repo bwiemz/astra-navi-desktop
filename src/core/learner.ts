@@ -229,18 +229,73 @@ const KNOWN_TOOL_FIELDS: readonly (readonly [RegExp, string])[] = [
 
 const PREFERRED_TOOL = "preferred_tool";
 
-/**
- * "I switched to Zed", "Just moved to Firefox", "I gave up on VS Code and switched to Zed": the
- * one who switched has to be him. "My friend Jo switched to Neovim" says nothing about his editor.
- */
-const HE_SWITCHED_TO = new RegExp(
-  String.raw`\b(?=switched|moved|migrated)` +
-    String.raw`(?<=(?:(?:^|[.!?;\n]\s{0,3})|\b(?:i|we)(?:['’]ve|\s+have)?\s+|\b(?:i|we)\b(?!['’]?\w*\s+(?:said|told|heard|think|thought|know|knew|saw|hope|wish)\b)[^.!?;,\n]{0,60}?\band\s+)` +
-    String.raw`(?:(?:just|recently|finally|also|now|already|actually|since)\s+){0,3})` +
-    String.raw`(?<verb>switched|moved|migrated)\s+(?:from\s+[\w.+-]+(?:\s+(?!to\b)[\w.+-]+)?\s+)?to\s+` +
-    String.raw`(?<value>[A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to|now|today|recently)\b)[A-Za-z0-9][\w.+-]*)?)`,
+const SWITCHED_TO = new RegExp(
+  String.raw`\b(?<verb>switched|moved|migrated)\s+(?:over\s+)?(?:from\s+[\w.+-]+(?:\s+(?!to\b)[\w.+-]+)?\s+)?to\s+(?:the\s+)?` +
+    String.raw`(?!(?:an?|it|this|that|these|those|my|our|his|her|their|your|him|them|another|something|using)\b)` +
+    String.raw`(?<value>[A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to|now|today|yesterday|recently|last|this|again|after|when|while|so|then|from)\b)[A-Za-z0-9][\w.+-]*)?)`,
   "gi",
 );
+/** The words of a sentence before the verb that are looked at; nobody opens one further back. */
+const SWITCH_CONTEXT = 200;
+const I_OR_WE = /^(?:i|we)(?:['’](?:ve|m|d|re))?$/i;
+/** Words that may stand between who did it and the verb. */
+const BEFORE_VERB =
+  /^(?:\p{L}{2,}ly|just|now|also|since|already|then|so|even|and|have|today|yesterday)$/iu;
+/** Openings that are no one: "btw switched to Zed", "Good news: switched to Zed". */
+const NO_SUBJECT =
+  /^(?:ok(?:ay)?|btw|fyi|yeah|yes|yep|yup|no|nope|hey|hi|oh|ah|well|good|great|big|small|news|update|by|the|way|but|lol|haha|finally)$/i;
+const NOT_DONE =
+  /\b(?:wish|if|whether|unless|should|would|could|might|may|imagine|dream(?:ed|t)?|want(?:ed)?|plan(?:ned)?|tempted)\b/i;
+const DENIED =
+  /\b(?:never|almost|nearly|hardly|barely|not|supposedly|(?:have|had)\s+(?:i|we))\b|n['’]t\b/i;
+/** Someone else says or does something in the sentence, so the verb may be theirs. */
+const SOMEONE_ELSE =
+  /\b(?:who|he|she|they|you|says?|said|tells?|told|hear[ds]?|thinks?|thought|knows?|knew|saw|hopes?)\b/i;
+/** "I work with Jo, recently switched to Neovim": with only a comma, the last one named may be meant. */
+const ANOTHER_NAMED =
+  /\b(?:friend|brother|sister|wife|husband|partner|boss|colleague|team|company)\b|\b(?:[Ww]ith|[Mm]et|[Vv]isited)\s+(\p{Lu}[\p{L}+-]*(?:\s+\p{Lu}[\p{L}+-]*)?)/u;
+
+/**
+ * True when he is the one who switched: "I eventually switched to Zed", "I gave up on VS Code,
+ * switched to Zed", "btw switched to Zed". "My friend Jo switched to Neovim" says nothing about
+ * his editor, nor does "I wish I switched".
+ */
+function heDid(before: string): boolean {
+  const clause = before.split(/[,;:]|\b(?:and|so|then|but)\b/i).at(-1) ?? "";
+  const words = before.match(/[\p{L}\p{N}+#'’-]+/gu) ?? [];
+  while (BEFORE_VERB.test(words.at(-1) ?? "")) words.pop();
+  const saysWho = I_OR_WE.test(words.at(-1) ?? "");
+  if (DENIED.test(clause) || NOT_DONE.test(saysWho ? clause : before)) return false;
+  if (saysWho || words.every((word) => NO_SUBJECT.test(word))) return true;
+  // Without a word for who did it, the verb goes on from the "I" that opens the sentence.
+  const opensWithHim = I_OR_WE.test(words.find((word) => !NO_SUBJECT.test(word)) ?? "");
+  const joint = /([,;:]|\b(?:and|so|then)\b)\s*(?:\p{L}+\s+)?$/iu.exec(before)?.[1];
+  if (!opensWithHim || joint === undefined || SOMEONE_ELSE.test(before)) return false;
+  if (/\p{L}/u.test(joint)) return true;
+  const another = ANOTHER_NAMED.exec(before);
+  // "Fed up with VS Code, switched to Zed" names a tool, not a person.
+  return !another || (another[1] !== undefined && inferToolField(another[1]) !== PREFERRED_TOOL);
+}
+
+/** The tool or habit he says he has switched to, or null. */
+function switchedTo(said: string): string | null {
+  for (const sentence of said.split(/(?<=[.!?;])\s+|\n+/u)) {
+    for (const match of sentence.matchAll(SWITCHED_TO)) {
+      const { verb = "", value = "" } = match.groups ?? {};
+      // People also move to a city, a street or another room: that is no tool.
+      const isTool =
+        inferToolField(value) !== PREFERRED_TOOL && !/\s(?:street|road|avenue|lane)$/i.test(value);
+      if (verb.toLowerCase() === "moved" && !isTool) continue;
+      // "We moved to Kotlin?" asks whether it is so.
+      if (/^\s*\?/.test(sentence.slice(match.index + match[0].length))) continue;
+      if (heDid(sentence.slice(Math.max(0, match.index - SWITCH_CONTEXT), match.index))) {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
 const USE_INSTEAD =
   /\buse\s+(?<value>[A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to)\b)[A-Za-z0-9][\w.+-]*)?)\s+instead(?:\s+of\s+[\w.+-]+)?/i;
 
@@ -313,13 +368,7 @@ export function extractImplicitCorrectionTriple(
     return checked.success ? checked.data : null;
   }
 
-  const switchedTo = [...cleanSaid.matchAll(HE_SWITCHED_TO)].find(
-    // People also move to a city or another room: that is no tool.
-    ({ groups }) =>
-      groups?.["verb"]?.toLowerCase() !== "moved" ||
-      inferToolField(groups["value"] ?? "") !== PREFERRED_TOOL,
-  );
-  const named = (switchedTo ?? USE_INSTEAD.exec(cleanSaid))?.groups?.["value"];
+  const named = switchedTo(cleanSaid) ?? USE_INSTEAD.exec(cleanSaid)?.groups?.["value"];
   if (named) {
     let end = named.length;
     while (end > 0 && ".,!?;:".includes(named.charAt(end - 1))) {

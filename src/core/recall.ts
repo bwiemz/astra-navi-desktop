@@ -4,7 +4,7 @@ import {
   type CmiCandidateInput,
 } from "./causalMemoryIntervention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import { deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
+import { contentWords, deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
@@ -23,6 +23,7 @@ import {
   computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isCleanAutoSurfaceMemory,
   isHeldForReview,
   isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
@@ -1375,6 +1376,51 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
       const age = ages.get(hit.memory.id);
       return age ? { ...hit, age } : hit;
     });
+}
+
+const ASKS_FOR_A_HOME =
+  /\b(?:liv(?:e[ds]?|ing)|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
+const OVERTAKEN_NOTES_SHOWN = 3;
+
+/**
+ * The notes a newer one has overtaken that a question about someone's past asks for. Her
+ * standing notes leave them out and a search may miss them, since "my old address" has no word
+ * of "Captain lives in Oslo". Old homes answer a question about a home; any other note has to
+ * share a word with the question, itself or in the note that overtook it.
+ */
+export function overtakenNotesFor(
+  query: string,
+  allMemories: readonly Memory[],
+  options: {
+    userAddress?: string;
+    exclusionPolicy?: ExclusionPolicy | null;
+    skip?: (memory: Memory) => boolean;
+  } = {},
+): Recalled[] {
+  if (!isHistoricalMemoryQuery(query)) return [];
+  const { userAddress, exclusionPolicy, skip } = options;
+  const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
+  const { replacedBy, ages } = noteSuccession(allMemories, allMemories, order, userAddress);
+  if (replacedBy.size === 0) return [];
+  const byId = new Map(allMemories.map((memory) => [memory.id, memory]));
+  const addressTerms = ["Captain", ...(userAddress ? [userAddress] : [])];
+  // "My" and "I" are written as marks ("_poss"), which name no subject.
+  const asked = [...contentWords(query, addressTerms)].filter((word) => !word.startsWith("_"));
+  const asksForHome = ASKS_FOR_A_HOME.test(query);
+  return allMemories
+    .flatMap((memory) => {
+      const newerId = replacedBy.get(memory.id);
+      const age = ages.get(memory.id);
+      if (newerId === undefined || !age || skip?.(memory)) return [];
+      if (!isCleanAutoSurfaceMemory(memory) || exclusionPolicy?.isMemoryExcluded(memory)) return [];
+      const told = contentWords(`${memory.text}\n${byId.get(newerId)?.text ?? ""}`, addressTerms);
+      const shared = asked.filter((word) => told.has(word)).length;
+      if (shared === 0 && !(asksForHome && age.outdated === "home")) return [];
+      // "Where did Anna live before Dublin?": the note that holds most of it comes first.
+      return [{ memory, score: shared / Math.max(1, asked.length), age }];
+    })
+    .sort((a, b) => b.score - a.score || b.memory.updatedAt.localeCompare(a.memory.updatedAt))
+    .slice(0, OVERTAKEN_NOTES_SHOWN);
 }
 
 /** Writes recalled memories as the short block put after the user's message with out-of-band 6-class badges. */
