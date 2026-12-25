@@ -29,6 +29,7 @@ final class WatchStationClient {
     static final String KEY_TOKEN = "token";
     static final String KEY_SESSION = "session_token";
     static final String KEY_LAST_APPROVAL_ID = "last_approval_id";
+    static final String KEY_LAST_APPROVAL_COUNT = "last_approval_count";
     static final String KEY_LAST_RECOVERY_ID = "last_recovery_id";
     static final String KEY_LAST_MISSION_TITLE = "last_mission_title";
     static final String KEY_LAST_UNREAD = "last_unread_notifs";

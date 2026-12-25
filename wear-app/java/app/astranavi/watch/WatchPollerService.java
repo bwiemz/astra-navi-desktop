@@ -75,6 +75,8 @@ public final class WatchPollerService extends JobService {
         String prevRecovery = p.getString(WatchStationClient.KEY_LAST_RECOVERY_ID, "");
         String prevMission = p.getString(WatchStationClient.KEY_LAST_MISSION_TITLE, "");
         int prevUnread = p.getInt(WatchStationClient.KEY_LAST_UNREAD, 0);
+        // The PC tells a watch how many questions wait and not which, so their number has to do.
+        int prevCount = p.getInt(WatchStationClient.KEY_LAST_APPROVAL_COUNT, 0);
         String curRecoveryId =
                 state.pendingRecovery != null ? state.pendingRecovery.proposalId : "";
 
@@ -83,9 +85,9 @@ public final class WatchPollerService extends JobService {
                 && !curRecoveryId.equals(prevRecovery)) {
             Log.i(TAG, "New hybrid recovery proposal waiting on watch: " + curRecoveryId);
             WatchHaptics.vibrateApprovalWaiting(context);
-        } else if (state.pendingApprovalsCount > 0
-                && !state.approval.id.isEmpty()
-                && !state.approval.id.equals(prevApproval)) {
+        } else if (state.approval.id.isEmpty()
+                ? state.pendingApprovalsCount > prevCount
+                : !state.approval.id.equals(prevApproval)) {
             Log.i(TAG, "New approval waiting on watch: " + state.approval.id);
             WatchHaptics.vibrateApprovalWaiting(context);
         } else if (!prevMission.isEmpty() && state.activeMissionTitle.isEmpty()) {
@@ -98,6 +100,7 @@ public final class WatchPollerService extends JobService {
 
         p.edit()
                 .putString(WatchStationClient.KEY_LAST_APPROVAL_ID, state.approval.id)
+                .putInt(WatchStationClient.KEY_LAST_APPROVAL_COUNT, state.pendingApprovalsCount)
                 .putString(WatchStationClient.KEY_LAST_RECOVERY_ID, curRecoveryId)
                 .putString(WatchStationClient.KEY_LAST_MISSION_TITLE, state.activeMissionTitle)
                 .putInt(WatchStationClient.KEY_LAST_UNREAD, state.unreadNotifications)

@@ -765,6 +765,12 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(handleIntentBody).not.toMatch(/\b(?:answer|sendTextPttAsync|startListening|claimHandoffOnWatch)\(/);
   });
 
+  it("tells a waiting question on the watch by the number the PC gives it, without an id", async () => {
+    const poller = await watchFile("WatchPollerService");
+    expect(poller).toContain("? state.pendingApprovalsCount > prevCount");
+    expect(poller).toContain(".putInt(WatchStationClient.KEY_LAST_APPROVAL_COUNT, state.pendingApprovalsCount)");
+  });
+
   it("keeps and sends the phone's words only while it belongs to the PC they were given for", async () => {
     const main = await phoneFile("MainActivity");
     // Both ways to leave a PC take away what waits, in one step that nothing comes in between of.
