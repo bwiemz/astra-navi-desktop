@@ -6,7 +6,7 @@ import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
 import { comparePeople, type NoteSubject, subjectOf } from "../src/core/memory/noteSubject.ts";
-import { noteSuccession } from "../src/core/memory/noteSuccession.ts";
+import { type NoteSuccession, noteSuccession } from "../src/core/memory/noteSuccession.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { isHistoricalMemoryQuery, Recall } from "../src/core/recall.ts";
 
@@ -131,19 +131,16 @@ const BOTH_HOLD = rows(`
   Captain works at Bosch | Actually I studied before I worked at Bosch | Captain studied before he worked at Bosch
   Captain's team meets on Monday | The other team doesn't meet on Monday | The other team does not meet on Monday
   Captain smokes | My wife asked me why I don't smoke outside | Captain does not smoke outside
-  Captain has a house in the USA | Actually my conference is in the USA, not Canada | Captain's conference is in the USA
   Captain's sister lives in Bern | Actually Kim's brother lives in Bern | Kim's brother lives in Bern
   Captain's cat is allergic to chicken | Actually my dog is allergic to chicken too | Captain's dog is allergic to chicken
   Captain's GPU is an RTX 4070 | Actually Jo's GPU is an RTX 4080, not 4070 | Jo's GPU is an RTX 4080
   Captain's dog is called Bella | Actually my friend's dog is called Bella as well | Captain's friend's dog is called Bella
-  Captain is friends with Kim | Actually I had lunch with Kim, not Jo | Captain had lunch with Kim
   Captain eats meat | I also don't eat fish | Captain does not eat fish
   Captain likes Muse | Actually I like Blur as well | Captain likes Blur
   Captain's car is a Golf | My wife's car is a Polo, not a Golf | Captain's wife's car is a Polo
   Captain works with Kim | Actually I live with Kim | Captain lives with Kim
   Captain and Lena live in Bern | Actually Lena lives in Basel now, not Bern | Lena lives in Basel
   Captain's team meets in Paris | Our team doesn't meet in Rome. | Captain's team does not meet in Rome
-  Captain likes Berlin | Actually my office is in Berlin, not Potsdam | Captain's office is in Berlin
   Captain has 16 GB of RAM | Actually my wife has 32 GB of RAM | Captain's wife has 32 GB of RAM
   Captain does not like metal chairs | I like metal music. | Captain likes metal music
   Leo has a motorbike | Actually Sam also has a motorbike | Sam has a motorbike
@@ -170,7 +167,6 @@ const BOTH_HOLD = rows(`
   Captain drinks coffee | Actually my wife doesn't drink coffee | Captain's wife does not drink coffee
   Captain works at Acme | My brother Tom no longer works at Acme. | Captain's brother Tom no longer works at Acme
   Captain plays the cello | Actually my wife plays the cello, I don't play anything on Sundays | Captain's wife plays the cello
-  Captain has a meeting on Monday | I have a dentist appointment on Monday, not a haircut | Captain has a dentist appointment on Monday
   Captain's son broke his arm | Actually my daughter broke her leg | Captain's daughter broke her leg
   Pia works nights at the clinic | Actually Lars works days at the clinic | Lars works days at the clinic
   Captain's dentist appointment is on Friday | Actually the doctor appointment is also on Friday | Captain's doctor appointment is on Friday
@@ -179,7 +175,7 @@ const BOTH_HOLD = rows(`
   Captain's uncle has a boat | My cousin has a boat too, actually | Captain's cousin has a boat
   Captain's friend Jo lives in Paris | My friend Kim doesn't live in Paris anymore. | Captain's friend Kim no longer lives in Paris
   Captain's Audi is at the garage | Actually the BMW is at the garage, too | Captain's BMW is at the garage
-  Captain has not only a BMW | Actually I have not only a BMW but an Audi | Captain has an Audi
+  Captain has a BMW | Actually I have not only a BMW but an Audi | Captain has an Audi
   Captain's sister lives in Bern | Actually my brother lives in Bern, not only my sister | Captain's brother lives in Bern
   Captain's brother has a drone | I have my own drone, not my brother's drone | Captain has a drone
   Captain has yoga on Monday | On Thursday I have pilates, not yoga | Captain has pilates on Thursday
@@ -201,6 +197,53 @@ const BOTH_HOLD = rows(`
   Captain likes jazz | Actually you don't like jazz | Captain does not like jazz
   Captain speaks French | Kai speaks French, I don't hear any accent | Kai speaks French
   Captain's NAS is in the basement | The router isn't in the basement, it's in the hall | Captain's router is in the hall
+`);
+
+/** The same, where he also denies something that has nothing to do with the older note. */
+const SIDE_REMARKS = rows(`
+  Captain's haircut is on Friday at 14:45 | Actually the haircut is on Saturday, I'm not in town on Friday | Captain's haircut is on Saturday at 14:45
+  Captain's address is Seeweg 4, 24103 Kiel | Actually it's Seeweg 14, the courier couldn't find me | Captain's address is Seeweg 14, 24103 Kiel
+  Choir practice is on Monday at 19:30 | Actually choir practice is on Tuesday, Mondays don't suit Ina | Choir practice is on Tuesday at 19:30
+  Captain takes 20 mg of iron in the morning | Actually I take it in the evening, it doesn't upset my stomach then | Captain takes 20 mg of iron in the evening
+  The movers come on 3 June at 8 | I don't know who told you that. Actually the movers come on 4 June | The movers come on 4 June at 8
+  Captain rides the tram to work | Actually I cycle to work, not by car | Captain cycles to work
+  Captain's sofa is grey | Actually my sofa is green, not my sister's | Captain's sofa is green
+  Lunch with Ada is on Thursday | Actually lunch with Ada is on Friday, not today | Lunch with Ada is on Friday
+  The spare fuse is in the hall | Actually the spare fuse is in the cellar, not in the garage | The spare fuse is in the cellar
+  Captain's rent is 720 euros | Actually my rent is 760 euros, not counting the parking space | Captain's rent is 760 euros
+  Captain's niece is called Elin | Actually my niece is called Elen, don't ask me why | Captain's niece is called Elen
+  The recital starts at 6 | Actually the recital starts at 7, no hurry, it isn't far | The recital starts at 7
+  Captain's vet is Dr. Moor | Actually my vet is Dr. Kern, Dr. Moor doesn't work there any more | Captain's vet is Dr. Kern
+  Captain's printer is a Canon | Actually my printer is an Epson, it's not that old | Captain's printer is an Epson
+  Captain's favourite soup is miso | Actually my favourite soup is pho, I'm not a fan of miso | Captain's favourite soup is pho
+  The library card number is 88120 | Actually the library card number is 88210, I didn't read it right | The library card number is 88210
+  Captain's team has nine people | Actually my team has ten people, not counting me | Captain's team has ten people
+  The barbecue is on Saturday | Sorry, I wasn't awake. Actually the barbecue is on Sunday | The barbecue is on Sunday
+  Captain's shoe size is 41 | Actually my shoe size is 42, please don't mix that up again | Captain's shoe size is 42
+  Captain's son is 11 | Actually my son is 12, he's not a little kid any more | Captain's son is 12
+  Captain does not eat fish | Actually I eat trout now | Captain eats trout
+  Captain has no allergies | I'm allergic to penicillin | Captain is allergic to penicillin
+  Captain has no pets | We got a cat called Miso | Captain has a cat called Miso
+  Captain does not take any medicine | I take ramipril 5 mg now | Captain takes ramipril 5 mg
+  Captain does not drink alcohol | I drink a glass of wine now and then again | Captain drinks a glass of wine now and then
+`);
+
+/** A denial, another day or an old "does not" is no reason to lose what is true beside it. */
+const STILL_TRUE = rows(`
+  Captain is allergic to walnuts | Actually my kids are allergic to milk, not me | Captain's kids are allergic to milk
+  Captain's sister lives in Leeds | Actually my aunt lives in York, I don't see her often | Captain's aunt lives in York
+  Captain likes tea | Actually my wife likes coffee, not decaf | Captain's wife likes coffee
+  Practice on Monday is at 5 | Actually practice on Wednesday is at 6 | Practice on Wednesday is at 6
+  The bus on Sunday leaves at 9:10 | Actually the bus on Saturday leaves at 8:10, not that I'd be up | The bus on Saturday leaves at 8:10
+  Captain's train on 3 January is at 8:15 | Actually my train on 5 January is at 9:20 | Captain's train on 5 January is at 9:20
+  The gas bill for 2024 was 1100 euros | Actually the gas bill for 2025 was 1240 euros | The gas bill for 2025 was 1240 euros
+  Breakfast at the hotel is 7 to 10 on weekdays | Actually breakfast at the hotel is 8 to 11 on Sunday | Breakfast at the hotel is 8 to 11 on Sunday
+  Captain does not eat pork | I eat fish on Fridays | Captain eats fish on Fridays
+  Captain is not allergic to nuts | I'm allergic to cats | Captain is allergic to cats
+  Captain does not eat pork | I bought a new bike | Captain has a new bike
+  Captain does not like coffee | I like tea | Captain likes tea
+  Captain does not like dogs | Actually I have two cats | Captain has two cats
+  Captain has no siblings | I have two kids | Captain has two kids
 `);
 
 /** With several older notes, X marks the one that is set aside. */
@@ -225,6 +268,16 @@ const ONE_OF_SEVERAL = rows(`
   -X | Captain works at Siemens + Captain's wife works at Siemens | Actually my wife works at Bosch | Captain's wife works at Bosch
   X- | Captain's Tesla is white + Captain's wife's Tesla is black | Actually my Tesla is red, not white | Captain's Tesla is red
   X- | Captain's MRI is on Tuesday + Captain's dentist appointment is on Tuesday | Actually the MRI is on Thursday, not Tuesday | Captain's MRI is on Thursday
+  -X | Captain has a house in the USA + Captain's conference is in Canada | Actually my conference is in the USA, not Canada | Captain's conference is in the USA
+  -X | Captain is friends with Kim + Captain had lunch with Jo | Actually I had lunch with Kim, not Jo | Captain had lunch with Kim
+  -X | Captain likes Berlin + Captain's office is in Potsdam | Actually my office is in Berlin, not Potsdam | Captain's office is in Berlin
+  -X | Captain has a meeting on Monday + Captain has a haircut on Monday | I have a dentist appointment on Monday, not a haircut | Captain has a dentist appointment on Monday
+  -X | Captain's bank is in Paris + Captain's dentist Dr. Weiss is in Rome | Actually my dentist is in Paris, not Rome | Captain's dentist is in Paris
+  -X | Captain has choir on Monday + Captain has yoga on Tuesday at 6 with Ina | Actually I have yoga on Monday, not Tuesday | Captain has yoga on Monday
+  --X | Captain's oven is a Bosch + Captain likes Bosch tools + Captain's dishwasher is a Miele | Actually the dishwasher is a Bosch, not a Miele | Captain's dishwasher is a Bosch
+  ----X | Kim is Captain's boss + Kim likes tea + Kim is a pilot + Kim has a boat + Captain's meeting is with Jo | Actually my meeting is with Kim, not Jo | Captain's meeting is with Kim
+  ---- | Captain likes olives + Captain's brother Tim lives in Hamburg + Captain's brother Tim works at Airbus + Captain's brother Tim is 40 | Actually Tim likes flying | Captain's brother Tim likes flying
+  ---- | Captain is learning Italian + Captain's son Max is allergic to peanuts + Captain's son Max is 5 years old + Captain's son Max has a bike | Actually Max is learning to swim | Captain's son Max is learning to swim
 `);
 
 /** An older note | a newer one that says plainly that it is over. */
@@ -300,6 +353,8 @@ const OVERTAKEN = rows(`
 
 /** The newer note is about someone else, another time, a story, a plan or another thing. */
 const NOT_OVERTAKEN = rows(`
+  The captain lives in Berlin. | Anna moved to Rome.
+  The office is based in Kiel. | Captain's sister moved to Rome.
   Captain lives in München. | Captain moved to Munich.
   Captain lives in Oslo. | The team standup moved to Friday.
   Captain lives in Oslo. | Captain moved to Berlin Mitte office.
@@ -403,6 +458,10 @@ const NOT_OVERTAKEN = rows(`
 
 /** Questions and requests that need what was. */
 const ASKS_ABOUT_PAST = rows(`
+  Which task app did I use before TickTick?
+  What was my email address before the new one?
+  What used to be my favourite band?
+  What did the front door code use to be?
   What was the name of my first cat?
   Which email program did I use previously?
   Tell me about my time in Oslo
@@ -640,16 +699,23 @@ describe("remember, when he corrects something", () => {
     expect(await setAside([older], said, text)).toBe("X");
   });
 
-  it.each(BOTH_HOLD)("keeps: %s <- %s", async (older = "", said = "", text = "") => {
-    expect(await setAside([older], said, text)).toBe("-");
+  it.each(SIDE_REMARKS)("sets aside: %s <- %s", async (older = "", said = "", text = "") => {
+    expect(await setAside([older], said, text)).toBe("X");
   });
+
+  it.each([...BOTH_HOLD, ...STILL_TRUE])(
+    "keeps: %s <- %s",
+    async (older = "", said = "", text = "") => {
+      expect(await setAside([older], said, text)).toBe("-");
+    },
+  );
 
   it.each(ONE_OF_SEVERAL)("%s: %s <- %s", async (marks = "", older = "", said = "", text = "") => {
     expect(await setAside(older.split(" + "), said, text)).toBe(marks);
   });
 });
 
-function isOvertaken(older: string, newer: string): boolean {
+function successionOf(older: string, newer: string): NoteSuccession {
   const note = (id: string, text: string, at: string): Memory => ({
     id,
     kind: "fact",
@@ -665,8 +731,10 @@ function isOvertaken(older: string, newer: string): boolean {
     note("newer", newer, "2026-03-05T00:00:00.000Z"),
   ];
   const order = new Map(notes.map(({ id }, index) => [id, index]));
-  return noteSuccession(notes, notes, order, "Captain").replacedBy.has("older");
+  return noteSuccession(notes, notes, order, "Captain");
 }
+const isOvertaken = (older: string, newer: string): boolean =>
+  successionOf(older, newer).replacedBy.has("older");
 
 describe("a newer note beside an older one", () => {
   it.each(OVERTAKEN)("hides: %s <- %s", (older = "", newer = "") => {
@@ -675,6 +743,13 @@ describe("a newer note beside an older one", () => {
 
   it.each(NOT_OVERTAKEN)("keeps: %s <- %s", (older = "", newer = "") => {
     expect(isOvertaken(older, newer)).toBe(false);
+  });
+
+  it("does not call the home of one outdated because another one moved", () => {
+    const outdated = (older: string, newer: string): string | undefined =>
+      successionOf(older, newer).ages.get("older")?.outdated;
+    expect(outdated("The office is based in Kiel.", "Anna moved to Rome.")).toBeUndefined();
+    expect(outdated("Captain is based in Kiel.", "Captain moved to Rome.")).toBe("home");
   });
 });
 
