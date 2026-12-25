@@ -1491,6 +1491,7 @@ async function main(): Promise<void> {
       formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
       uiBridge: {
         ...buildMainEmbeddedAuxUiBridge({
+          workChanged: () => workbench.workChanged(),
           config, voice, settings, theseTwo, aux, stageSubsystems,
           getMainWindow: () => mainWindow, getBrainDownloading: () => brainDownloading,
           setBrainDownloading: (dl) => { brainDownloading = dl; }, isScreenLocked: () => screenLocked,
@@ -1666,6 +1667,7 @@ async function main(): Promise<void> {
         handleMainAttachedAuxEvent(ev, {
           config, aux, settings, voice, stageSubsystems, isScreenLocked: () => screenLocked,
           sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots,
+          workChanged: () => workbench.workChanged(),
         });
       }
     });

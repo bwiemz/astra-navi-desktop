@@ -128,6 +128,13 @@ export function buildWorkbenchControllerDeps(ctx: {
         : (ctx.getDaemon()?.invokeRpc(method, params) ??
           Promise.reject(new Error("AstraDaemon is not running.")));
     },
+    everydayCall: (method, params) => {
+      const attachedClient = ctx.getAttachedClient();
+      return attachedClient
+        ? attachedClient.call(method, params)
+        : (ctx.getDaemon()?.invokeRpc(method, params) ??
+          Promise.reject(new Error("AstraDaemon is not running.")));
+    },
     daemonEmbedded: () => ctx.getDaemon() !== null,
   };
 }

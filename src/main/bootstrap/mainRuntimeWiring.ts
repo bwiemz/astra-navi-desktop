@@ -78,6 +78,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
   showNotice: (text: string) => void;
   syncDesktopCursorGazeTimer: () => void;
   sendStageMissionUpdate: (pinned: PinnedMissionView | null) => void;
+  workChanged: () => void;
   askAboutStep: (
     card: {
       mission: string;
@@ -140,6 +141,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
     onMissionChanged: (pinned) => {
       ctx.sendStageMissionUpdate(pinned);
     },
+    onWorkChanged: ctx.workChanged,
     onAskUserStep: (card, sensitive, signal) => ctx.askAboutStep(card, sensitive, signal),
     onError: (source, err) => ctx.recordRecentError(source, err),
     onVoiceSpeak: (text, from) => ctx.voice.sendVoice({ type: "heard", text, from }),

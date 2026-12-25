@@ -170,6 +170,7 @@ export function buildMainVoiceExtraDeps(env: {
 }
 
 export function buildMainEmbeddedAuxUiBridge(env: {
+  workChanged: () => void;
   config: ConfigStore;
   voice: VoiceController;
   settings: MainSettingsController;
@@ -263,6 +264,7 @@ export function handleMainAttachedAuxEvent(
     sendToWindow: (channel: string, payload?: unknown) => void;
     sendPresence: () => void;
     repairChanged: (change: unknown) => void;
+    workChanged: () => void;
     refreshAttachedSnapshots: () => Promise<void>;
   },
 ): void {
@@ -280,6 +282,7 @@ export function handleMainAttachedAuxEvent(
     getLiveSubtitlesController: () => env.aux.liveSubtitlesController,
     voice: env.voice,
     repairChanged: env.repairChanged,
+    workChanged: env.workChanged,
     refreshAttachedSnapshots: env.refreshAttachedSnapshots,
   });
 }
