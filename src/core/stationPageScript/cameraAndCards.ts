@@ -17,8 +17,11 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   }
   function waitingForUser() { return Boolean(atPc) || waitingCards().length > 0; }
 
+  // Another sheet over it is as good as another page over it.
   function asksOnScreen() {
-    return shownCard !== null && !document.hidden && (wide ? !talkView.hidden : askSheet.open);
+    if (shownCard === null || document.hidden || talkView.hidden) return false;
+    return asksBeside ? openSheets.length === 0
+      : askSheet.open && openSheets[openSheets.length - 1] === askSheet;
   }
 
   // Starts the time a question cannot be answered in. Reading it to the end is not undone.
@@ -28,15 +31,17 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     lookAt(card);
   }
 
+  function restAsk() { if (asksOnScreen()) restCard(cards[shownCard]); }
+
   function restCards() {
-    if (asksOnScreen()) restCard(cards[shownCard]);
+    restAsk();
     restCameraCards();
   }
 
   // "Allow once" works only after the end of the command has been on the screen.
   function lookAt(card) {
     if (card.pcOnly || cards[shownCard] !== card || !asksOnScreen()) return;
-    var view = wide ? beside : card.view;
+    var view = asksBeside ? beside : card.view;
     card.root.dataset.scrolled = view.scrollTop > 0 ? "yes" : "no";
     if (card.read || !(view.clientHeight > 0)) return;
     var seen = window.visualViewport;
@@ -66,6 +71,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     if (waiting.length === 0) askAway = false;
     var next = shownCard !== null && cards[shownCard] ? shownCard : waiting.length > 0 ? waiting[0] : null;
     var changed = next !== shownCard;
+    placeAsks(changed);
     if (changed || next === null) {
       asks.textContent = "";
       shownCard = next;
@@ -74,7 +80,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       syncHer();
     }
     if (next !== null) setWords(cards[next].many, waiting.length > 1 ? "1 of " + waiting.length : "");
-    if (wide || next === null) { closeSheet(askSheet); askAway = false; }
+    if (asksBeside || next === null) { closeSheet(askSheet); askAway = false; }
     // Never over someone who is talking to her: it comes when they are done.
     else if (!askSheet.open && !askAway && !voiceRecording && !talkView.hidden) {
       openSheet(askSheet, cards[next].heading);
@@ -87,7 +93,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   function greetCard(card) {
     restCard(card);
     if (askWatch) askWatch.observe(card.view);
-    if (!wide && typeof card.heading.focus === "function") card.heading.focus({ preventScroll: true });
+    if (!asksBeside && typeof card.heading.focus === "function") card.heading.focus({ preventScroll: true });
     if (navigator.vibrate) navigator.vibrate(60);
   }
 
@@ -103,11 +109,12 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   };
   byId("ask-open").addEventListener("click", function () { if (shownCard !== null) showAsks(); });
 
-  // A new stream tells again which questions are open. One that was put away stays so.
+  // A new stream tells again which questions are open. One that was put away stays so, and
+  // one that stood beside the talk does not come up over the sheet opened since.
   var awayBefore = {};
   function dropCards(again) {
     awayBefore = {};
-    if (again && askAway) waitingCards().forEach(function (id) { awayBefore[id] = true; });
+    if (again && (askAway || (asksBeside && covered()))) waitingCards().forEach(function (id) { awayBefore[id] = true; });
     cards = {};
     cardOrder = [];
     atPc = null;
@@ -230,7 +237,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     view.addEventListener("scroll", lookAgain, { passive: true });
     more.addEventListener("click", function () {
       var by = view.clientHeight * 0.8;
-      var on = wide ? beside : view;
+      var on = asksBeside ? beside : view;
       if (typeof on.scrollBy === "function") on.scrollBy({ top: by, behavior: "smooth" });
     });
     later.addEventListener("click", function () { closeSheet(askSheet); });
@@ -280,7 +287,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       card.answers.appendChild(card.note);
       card.later.hidden = true;
       card.note.textContent = words;
-      if (!wide) card.heading.focus({ preventScroll: true });
+      if (!asksBeside) card.heading.focus({ preventScroll: true });
       syncStrip();
       setTimeout(function () { if (still()) nextCard(id); }, ms);
     }

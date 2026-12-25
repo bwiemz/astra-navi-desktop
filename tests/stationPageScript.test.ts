@@ -109,9 +109,11 @@ class FakeElement {
   showModal(): void {
     this.open = true;
   }
+  /** As in a browser: closed at once, and said so in a task of its own afterwards. */
   close(): void {
+    if (!this.open) return;
     this.open = false;
-    this.fire("close");
+    void Promise.resolve().then(() => this.fire("close"));
   }
   click(): void {
     this.fire("click");
@@ -1400,7 +1402,8 @@ describe("a mission's step, asked on the station page", () => {
     expect(sent(page, "/approve")).toHaveLength(0);
   });
 
-  it("waits beside the talk in a wide window, without a sheet over it", async () => {
+  /** A window wide enough for the column beside the talk. */
+  const openWide = async (): Promise<Page> => {
     const page = openPage({
       paired: true,
       windowExtras: {
@@ -1415,12 +1418,99 @@ describe("a mission's step, asked on the station page", () => {
     beside.box = { left: 800, top: 60, right: 1180, bottom: 800 };
     await openListening(page);
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    return page;
+  };
+
+  it("waits beside the talk in a wide window, without a sheet over it", async () => {
+    const page = await openWide();
+    const beside = page.byId("beside");
     await say(page, { type: "approval", card: card() });
     expect(page.byId("ask-sheet").open).toBe(false);
     expect(beside.hidden).toBe(false);
     expect(page.byId("beside-ask").children).toContain(page.byId("asks"));
     // It says so itself; a strip would say it twice.
     expect(page.byId("ask-strip").hidden).toBe(true);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
+  it("comes on top of a sheet that covers a wide window, and moves beside the talk with its own time to wait", async () => {
+    const page = await openWide();
+    page.byId("menu-open").click();
+    await say(page, { type: "approval", card: card() });
+    // Behind the settings nobody would see it.
+    expect(page.byId("ask-sheet").open).toBe(true);
+    expect(page.byId("ask-sheet").children).toContain(page.byId("asks"));
+    expect(theCard(page).dataset["read"]).toBe("yes");
+    theCard(page).all("btn-plain")[0]?.click();
+    await settle();
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("sheet").open).toBe(true);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
+    page.byId("sheet-close").click();
+    await settle();
+    expect(page.byId("beside-ask").children).toContain(page.byId("asks"));
+    expect(page.byId("beside").hidden).toBe(false);
+    buttonsOf(theCard(page)).allow.click();
+    buttonsOf(theCard(page)).deny.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")[0]?.body).toEqual({ id: FIRST, allow: true });
+  });
+
+  it("does not count as seen beside the talk while a sheet covers both", async () => {
+    const page = await openWide();
+    page.commandEnds = 1400;
+    await say(page, { type: "approval", card: card() });
+    const root = theCard(page);
+    expect(root.dataset["read"]).toBe("no");
+    page.byId("menu-open").click();
+    const end = within(root, "exact").children[1];
+    if (!end) throw new Error("the question shows no command");
+    end.box = { ...end.box, bottom: 790 };
+    page.byId("beside").fire("scroll");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(root.dataset["read"]).toBe("no");
+    // The user put the settings over it, so a new stream does not bring it up over them.
+    await say(page, { type: "hello", device: "Phone" });
+    page.commandEnds = 300;
+    await say(page, { type: "approval", card: card() });
+    expect(page.byId("ask-sheet").open).toBe(false);
+    page.byId("sheet-close").click();
+    expect(theCard(page).dataset["read"]).toBe("yes");
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
+  it("waits anew on a phone too when another sheet lay over it", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    page.commandEnds = 1400;
+    await say(page, { type: "approval", card: card() });
+    page.byId("camera-open").click();
+    const view = within(theCard(page), "ask-body");
+    const end = within(theCard(page), "exact").children[1];
+    if (!end) throw new Error("the question shows no command");
+    end.box = { ...end.box, bottom: 790 };
+    view.fire("scroll");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(theCard(page).dataset["read"]).toBe("no");
+    page.byId("camera-sheet").close();
+    await settle();
+    expect(theCard(page).dataset["read"]).toBe("yes");
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
     buttonsOf(theCard(page)).allow.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(1);
@@ -4443,9 +4533,16 @@ describe("one line above the message box, and the sheets", () => {
     expect(shown(again)).toEqual([]);
   });
 
-  it("closes the sheet on top with the phone's back button, and leaves the page only after that", async () => {
+  /** A page in a browser whose history is written down. */
+  const withHistory = async (): Promise<{
+    page: Page;
+    stream: StreamCall;
+    did: string[];
+    goBack(): void;
+  }> => {
     const heard = new Map<string, () => void>();
     const did: string[] = [];
+    const goBack = (): void => heard.get("popstate")?.();
     const page = openPage({
       paired: true,
       windowExtras: { addEventListener: (type: string, run: () => void) => void heard.set(type, run) },
@@ -4453,24 +4550,56 @@ describe("one line above the message box, and the sheets", () => {
         pushState: () => void did.push("push"),
         back: () => {
           did.push("back");
-          heard.get("popstate")?.();
+          goBack();
         },
       },
     });
     await settle();
     await page.signIn();
-    const stream = await greeted(page);
+    return { page, stream: await greeted(page), did, goBack };
+  };
+
+  it("keeps the back button for the question that a new stream puts up again at once", async () => {
+    const { page, stream, did, goBack } = await withHistory();
+    page.byId("menu-open").click();
+    stream.send({ type: "approval", card: question });
+    await settle();
+    // The browser says that the sheet was closed only after it is open again.
+    stream.sendTogether([
+      { type: "hello", device: "Phone" },
+      { type: "approval", card: question },
+    ]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(page.byId("ask-sheet").open).toBe(true);
+    expect(did).toEqual(["push"]);
+    // Back: the question first, then the settings, and only then the page.
+    goBack();
+    await settle();
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(false);
+    expect(page.byId("sheet").open).toBe(true);
+    expect(did).toEqual(["push", "push"]);
+    goBack();
+    await settle();
+    expect(page.byId("sheet").open).toBe(false);
+    expect(did).toEqual(["push", "push"]);
+    expect(page.asked.some((asked) => asked.path === "/approve")).toBe(false);
+  });
+
+  it("closes the sheet on top with the phone's back button, and leaves the page only after that", async () => {
+    const { page, stream, did, goBack } = await withHistory();
     page.byId("menu-open").click();
     stream.send({ type: "approval", card: question });
     await settle();
     expect(did).toEqual(["push"]);
     expect(page.byId("sheet").open).toBe(true);
     expect(page.byId("ask-sheet").open).toBe(true);
-    heard.get("popstate")?.();
+    goBack();
     expect(page.byId("ask-sheet").open).toBe(false);
     expect(page.byId("sheet").open).toBe(true);
     expect(did).toEqual(["push", "push"]);
-    heard.get("popstate")?.();
+    goBack();
     expect(page.byId("sheet").open).toBe(false);
     expect(page.asked.some((asked) => asked.path === "/approve")).toBe(false);
     // Closed by its own button: the step more in the history is taken back.

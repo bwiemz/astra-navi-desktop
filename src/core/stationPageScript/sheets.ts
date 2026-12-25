@@ -40,6 +40,9 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
   function openSheet(box, first) {
     if (box.open) return;
     if (typeof box.showModal === "function") box.showModal(); else box.setAttribute("open", "");
+    // Closed a moment ago by the browser itself, which has not said so yet: still one entry.
+    var at = openSheets.indexOf(box);
+    if (at !== -1) openSheets.splice(at, 1);
     openSheets.push(box);
     wantBackEntry();
     var focus = first || (box.querySelector ? box.querySelector("h2") : null);
@@ -52,6 +55,11 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
     openSheets.splice(at, 1);
     if (openSheets.length === 0) dropBackEntry();
     if (whenClosed[box.id]) whenClosed[box.id]();
+    if (box !== askSheet) {
+      placeAsks(false);
+      // A question that lay under it can be seen only from now on.
+      if (shownCard !== null) { syncAsks(); restAsk(); }
+    }
     keepFocus(document.activeElement === body);
   }
 
@@ -78,7 +86,9 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
     "her-sheet", "away-sheet", "pc-sheet", "privacy-sheet", "about-sheet", "ar-overlay"
   ].forEach(function (id) {
     var box = byId(id);
-    box.addEventListener("close", function () { sheetClosed(box); });
+    // The browser tells of a closing later than it happens. By then the sheet may be open
+    // again, and that one is not closed.
+    box.addEventListener("close", function () { if (!box.open) sheetClosed(box); });
     box.addEventListener("click", function (event) {
       var button = event.target && event.target.closest ? event.target.closest("[data-close]") : null;
       if (button) { closeSheet(box); return; }
@@ -153,30 +163,39 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
   var wideQuery = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 900px)") : null;
   var wide = Boolean(wideQuery && wideQuery.matches);
   var beside = byId("beside"), besideTasks = byId("beside-tasks");
+  var asksBeside = false;   // her question stands there now, and not in its own sheet
   function syncBeside(running) {
     besideTasks.hidden = !running;
     if (running) {
       setWords(byId("beside-task-title"), running.title);
       setWords(byId("beside-task-sub"), running.words);
     }
-    var something = wide && (Boolean(running) || !asks.hidden);
+    var something = wide && (Boolean(running) || (asksBeside && !asks.hidden));
     beside.hidden = !something;
     talkView.classList.toggle("app-wide", something);
   }
-  function placeAsks() {
-    var place = wide ? byId("beside-ask") : askSheet;
+  function covered() {
+    return openSheets.some(function (box) { return box !== askSheet; });
+  }
+  // In a wide window her question stands beside the talk. While another sheet lies over
+  // both, a new one comes on top of that as it does on a phone, and moves over afterwards.
+  function placeAsks(isNew) {
+    if (!wide) asksBeside = false;
+    else if (!covered()) asksBeside = true;
+    else if (isNew) asksBeside = false;
+    var place = asksBeside ? byId("beside-ask") : askSheet;
     if (asks.parentNode !== place) place.appendChild(asks);
     // Beside the talk nothing takes the focus there, so it is read out instead.
-    asks.setAttribute("aria-live", wide ? "assertive" : "off");
+    asks.setAttribute("aria-live", asksBeside ? "assertive" : "off");
   }
   if (wideQuery && typeof wideQuery.addEventListener === "function") {
     wideQuery.addEventListener("change", function () {
       wide = wideQuery.matches;
-      placeAsks();
       syncAsks();
+      restAsk();
     });
   }
-  if (wide) placeAsks();
+  placeAsks(false);
 
   // ----- how the PC is doing, in words -----
   var pcFacts = byId("pc-facts"), pcNote = byId("pc-note");
