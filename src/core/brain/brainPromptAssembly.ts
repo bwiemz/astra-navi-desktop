@@ -374,6 +374,7 @@ export async function makeRoomInHistoryHelper(ctx: {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
           fixedTokens,
+          requestTokens: meter.most,
           notesMark: [
             NOTES_MARK,
             INTERRUPTION_MARK,

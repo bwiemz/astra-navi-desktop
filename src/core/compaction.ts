@@ -257,6 +257,8 @@ export interface CompactionPlan {
   contextTokens: number;
   /** What her instructions and tool descriptions take of it. */
   fixedTokens: number;
+  /** The most a request may take of it beside the reply; what is over that is cut off when sent. */
+  requestTokens?: number;
   /** Optional custom user form of address so summaries don't use "Captain" when customized. */
   userAddress?: string;
 }
@@ -270,15 +272,25 @@ export interface CompactionPlan {
 const FULL_AT = { ofAll: 0.7, ofTheRest: 0.42 } as const;
 const AIM_FOR = { ofAll: 0.5, ofTheRest: 0.22 } as const;
 
-function talkRoom(
-  plan: Pick<CompactionPlan, "contextTokens" | "fixedTokens">,
-  share: { readonly ofAll: number; readonly ofTheRest: number },
-): number {
-  const { contextTokens, fixedTokens } = plan;
-  return Math.max(
-    contextTokens * share.ofAll - fixedTokens,
-    (contextTokens - fixedTokens) * share.ofTheRest,
-  );
+/**
+ * A summary, and at least something said since. With room for less the conversation is only cut
+ * to fit when it is sent: a summary would be cut off with the rest, after costing a call.
+ */
+const LEAST_WITH_SUMMARY = 600;
+
+/** From when on the talk is made smaller, and what to, in tokens. */
+export function talkLimits(
+  plan: Pick<CompactionPlan, "contextTokens" | "fixedTokens" | "requestTokens">,
+): { readonly full: number; readonly aim: number } {
+  const { contextTokens, fixedTokens, requestTokens = Infinity } = plan;
+  const share = ({ ofAll, ofTheRest }: { ofAll: number; ofTheRest: number }): number =>
+    Math.max(contextTokens * ofAll - fixedTokens, (contextTokens - fixedTokens) * ofTheRest);
+  const sent = requestTokens - fixedTokens;
+  const full = Math.min(share(FULL_AT), sent * 0.9);
+  const aim = Math.min(share(AIM_FOR), sent * 0.5);
+  return aim < LEAST_WITH_SUMMARY && requestTokens !== Infinity
+    ? { full: contextTokens, aim: contextTokens / 2 }
+    : { full, aim };
 }
 
 export interface Compacted {
@@ -310,11 +322,11 @@ export async function compact(
     tokensBefore: before,
     tokensAfter: before,
   };
-  if (plan.contextTokens <= plan.fixedTokens || before < talkRoom(plan, FULL_AT)) return unchanged;
+  const { full, aim } = talkLimits(plan);
+  if (plan.contextTokens <= plan.fixedTokens || before < full) return unchanged;
 
   const trimmed = trimOldResults(items, RECENT_EXCHANGES, plan.notesMark);
   const afterTrim = trimmed === items ? before : sizeOf(trimmed);
-  const aim = talkRoom(plan, AIM_FOR);
   if (afterTrim <= aim) {
     return trimmed === items
       ? unchanged
