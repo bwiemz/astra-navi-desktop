@@ -9,13 +9,17 @@
 :root {
   --stage-width: 280px;
   --stage-height: 430px;
+}
+
+/* The size of the text is set here and not on the root, which carries the user's own text size. */
+body {
   /* Her mood, as the colour of the panel's frame and beam. Cyan when neutral. */
-  --mood-line: var(--holo);
+  --mood-line: rgb(var(--mood));
   font-family: var(--font-body);
-  font-weight: 500;
-  font-size: 14.5px;
-  line-height: 1.5;
-  color: var(--starlight);
+  font-size: var(--t-body);
+  font-weight: var(--w-body);
+  line-height: var(--lh-body);
+  color: var(--text);
 }
 
 * {
@@ -58,28 +62,6 @@ body {
   border: 0;
 }
 
-body[data-mood="happy"] {
-  --mood-line: #ffd36b;
-}
-body[data-mood="excited"] {
-  --mood-line: var(--aurora);
-}
-body[data-mood="thinking"] {
-  --mood-line: #7fb6ff;
-}
-body[data-mood="surprised"] {
-  --mood-line: #c4a8ff;
-}
-body[data-mood="worried"] {
-  --mood-line: #ffad8a;
-}
-body[data-mood="smug"] {
-  --mood-line: #7ff0c0;
-}
-body[data-mood="sad"] {
-  --mood-line: #93a6d6;
-}
-
 /* ---------- the character ---------- */
 
 /* Every element is pinned to the bottom-right corner, the one point that stays put
@@ -115,19 +97,19 @@ body[data-mood="sad"] {
   bottom: 6px;
   width: 132px;
   height: 20px;
-  border: 1.5px solid rgb(98 227 255 / 80%);
+  border: 1.5px solid color-mix(in srgb, var(--accent-fill) 80%, transparent);
   border-radius: 50%;
   /* A dark core and outline keep the ring visible on a bright wallpaper too. */
   background: radial-gradient(
     ellipse at center,
-    rgb(98 227 255 / 34%),
-    rgb(7 18 37 / 55%) 62%,
-    rgb(7 18 37 / 40%)
+    color-mix(in srgb, var(--accent-fill) 34%, transparent),
+    color-mix(in srgb, var(--bg) 55%, transparent) 62%,
+    color-mix(in srgb, var(--bg) 40%, transparent)
   );
   box-shadow:
     0 0 0 1px rgb(3 19 31 / 55%),
-    0 0 14px rgb(98 227 255 / 38%),
-    inset 0 0 8px rgb(98 227 255 / 32%);
+    0 0 14px color-mix(in srgb, var(--accent-fill) 38%, transparent),
+    inset 0 0 8px color-mix(in srgb, var(--accent-fill) 32%, transparent);
   opacity: 0.92;
   cursor: grab;
   -webkit-app-region: drag;
@@ -138,7 +120,7 @@ body[data-mood="sad"] {
   content: "";
   position: absolute;
   inset: 4px 20px;
-  border: 1px solid rgb(98 227 255 / 48%);
+  border: 1px solid color-mix(in srgb, var(--accent-fill) 48%, transparent);
   border-radius: 50%;
 }
 
@@ -146,8 +128,8 @@ body[data-mood="sad"] {
   opacity: 1;
   box-shadow:
     0 0 0 1px rgb(3 19 31 / 55%),
-    0 0 20px rgb(98 227 255 / 55%),
-    inset 0 0 10px rgb(98 227 255 / 40%);
+    0 0 20px color-mix(in srgb, var(--accent-fill) 55%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--accent-fill) 40%, transparent);
 }
 
 /* Shown until a character model has been imported. Deliberately not a likeness of anyone. */
@@ -193,17 +175,17 @@ body[data-mood="sad"] {
 .stand-in-body {
   width: 132px;
   height: 132px;
-  border: 1.5px solid rgb(98 227 255 / 70%);
+  border: 1.5px solid color-mix(in srgb, var(--accent-fill) 70%, transparent);
   border-radius: 46% 46% 42% 42%;
   background: radial-gradient(
     circle at 50% 38%,
-    rgb(142 235 255 / 55%),
-    rgb(98 227 255 / 18%) 58%,
-    rgb(98 227 255 / 6%)
+    color-mix(in srgb, var(--accent-fill-hi) 55%, transparent),
+    color-mix(in srgb, var(--accent-fill) 18%, transparent) 58%,
+    color-mix(in srgb, var(--accent-fill) 6%, transparent)
   );
   box-shadow:
-    0 0 26px rgb(98 227 255 / 40%),
-    inset 0 0 18px rgb(98 227 255 / 35%);
+    0 0 26px color-mix(in srgb, var(--accent-fill) 40%, transparent),
+    inset 0 0 18px color-mix(in srgb, var(--accent-fill) 35%, transparent);
   display: flex;
   justify-content: center;
   align-items: center;
@@ -216,7 +198,7 @@ body[data-mood="sad"] {
   height: 22px;
   border-radius: 50%;
   background: var(--starlight);
-  box-shadow: 0 0 8px rgb(234 246 255 / 70%);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--text) 70%, transparent);
   animation: blink 4.6s infinite;
 }
 
@@ -314,7 +296,7 @@ body[data-mood="sad"] {
 }
 
 .badge[data-kind="hands-off"] {
-  border-color: rgb(255 107 139 / 60%);
+  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
   color: var(--flare);
 }
 
@@ -336,7 +318,7 @@ body[data-mood="sad"] {
   background: var(--aurora);
   color: var(--holo-ink);
   font-family: var(--font-display);
-  font-size: 9px;
+  font-size: 0.5625rem;
   font-weight: 700;
   line-height: 1;
 }
@@ -359,8 +341,8 @@ body[data-mood="sad"] {
   background: var(--hull);
   color: var(--aurora);
   box-shadow:
-    0 0 0 5px rgb(255 138 194 / 28%),
-    0 0 18px rgb(255 138 194 / 55%);
+    0 0 0 5px color-mix(in srgb, var(--hers-fill) 28%, transparent),
+    0 0 18px color-mix(in srgb, var(--hers-fill) 55%, transparent);
 }
 
 @keyframes mic-wait {
@@ -383,7 +365,7 @@ body[data-mood="sad"] {
   );
   display: flex;
   flex-direction: column;
-  background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 8%, transparent), transparent 42%), var(--void-glass);
   border: 1px solid var(--edge);
   border-radius: 6px;
   /* The lift, then her mood as a line along the top edge. */
@@ -425,7 +407,7 @@ body[data-mood="sad"] {
   pointer-events: none;
   background:
     radial-gradient(circle at 50% calc(100% - 4px), var(--mood-line) 0 2.5px, transparent 3.5px),
-    linear-gradient(var(--mood-line), rgb(98 227 255 / 0%)) 50% 0 / 2px calc(100% - 6px) no-repeat;
+    linear-gradient(var(--mood-line), transparent) 50% 0 / 2px calc(100% - 6px) no-repeat;
   filter: drop-shadow(0 0 4px var(--mood-line));
 }
 
@@ -477,7 +459,7 @@ body[data-mood="sad"] {
 .permission-note::-webkit-scrollbar-thumb,
 .ask-input::-webkit-scrollbar-thumb {
   border-radius: 4px;
-  background: rgb(156 184 218 / 32%);
+  background: color-mix(in srgb, var(--text-3) 32%, transparent);
 }
 
 .live-scroll::-webkit-scrollbar-thumb:hover,
@@ -507,7 +489,7 @@ body[data-mood="sad"] {
   background: transparent;
   color: var(--nebula);
   font: inherit;
-  font-size: 18px;
+  font-size: 1.125rem;
   line-height: 1;
   cursor: pointer;
 }
@@ -561,7 +543,7 @@ body[data-mood="sad"] {
   max-width: 86%;
   margin: 0 0 10px;
   padding: 6px 11px 7px;
-  border: 1px solid rgb(255 138 194 / 34%);
+  border: 1px solid color-mix(in srgb, var(--hers-fill) 34%, transparent);
   border-radius: 10px 10px 3px;
   background: var(--aurora-soft);
   color: var(--starlight);
@@ -597,7 +579,7 @@ body[data-mood="sad"] {
   margin-left: 2px;
   vertical-align: -0.12em;
   background: var(--holo);
-  box-shadow: 0 0 6px rgb(98 227 255 / 70%);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-fill) 70%, transparent);
   animation: caret 1s steps(2, jump-none) infinite;
 }
 
@@ -670,7 +652,7 @@ body[data-mood="sad"] {
 
 .step[data-kind="refused"] .step-answer,
 .step[data-ended="didnt-work"] .step-answer {
-  border-color: rgb(255 107 139 / 50%);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
   background: var(--flare-soft);
 }
 
@@ -697,7 +679,7 @@ body[data-mood="sad"] {
 
 .reply strong {
   font-weight: 800;
-  color: #ffffff;
+  color: var(--text);
 }
 
 .reply a {
@@ -755,7 +737,7 @@ body[data-mood="sad"] {
 .caution {
   margin: 10px 0 0;
   padding: 8px 10px;
-  border: 1px solid rgb(255 107 139 / 40%);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
   border-left: 3px solid var(--flare);
   border-radius: 6px;
   background: var(--flare-soft);
@@ -1100,7 +1082,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   background: var(--signal-soft);
   color: var(--signal);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
 }
 
@@ -1149,7 +1131,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 .detail-saved {
   color: var(--signal);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
 }
 
@@ -1170,7 +1152,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   margin: 0;
   color: var(--holo-hi);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
 }
 
@@ -1296,7 +1278,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   height: 5px;
   border-radius: 50%;
   background: var(--aurora);
-  box-shadow: 0 0 5px rgb(255 138 194 / 70%);
+  box-shadow: 0 0 5px color-mix(in srgb, var(--hers-fill) 70%, transparent);
   animation: hop 1s ease-in-out infinite;
 }
 
@@ -1330,7 +1312,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 }
 
 .activity-stop:hover {
-  border-color: rgb(255 107 139 / 50%);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
   background: var(--flare-soft);
 }
 
@@ -1347,11 +1329,13 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   flex-direction: column;
   margin: 0 12px 12px;
   padding: 11px 12px 0 14px;
-  border: 1px solid rgb(255 194 102 / 34%);
+  /* The card has a fixed room: larger, and the buttons take the lines the command needs. */
+  font-size: 0.90625rem;
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 34%, transparent);
   border-left: 3px solid var(--beacon);
   border-radius: 6px;
   /* Solid, so the sticky buttons below can hide what scrolls beneath them. */
-  background: #1b2943;
+  background: color-mix(in srgb, var(--warn-dot) 6%, var(--surface));
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -1361,9 +1345,9 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 }
 
 .permission.is-sensitive {
-  border-color: rgb(255 107 139 / 40%);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
   border-left-color: var(--flare);
-  background: #22223f;
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
 }
 
 .permission-head {
@@ -1372,6 +1356,18 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   justify-content: space-between;
   gap: 10px;
   margin: 0 0 7px;
+}
+
+/* With larger text the card's room does not hold everything above the buttons, and what is
+   asked for must never be the part below them: it comes right under the title. */
+:root:not([data-text="100"]) .permission-head {
+  order: -2;
+  flex-wrap: wrap;
+}
+
+:root:not([data-text="100"]) .permission > .permission-detail,
+:root:not([data-text="100"]) .permission-detail + .permission-more {
+  order: -1;
 }
 
 .permission-title {
@@ -1384,10 +1380,10 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 .permission-flag {
   flex: none;
   padding: 1px 8px;
-  border: 1px solid rgb(255 107 139 / 60%);
+  border: 1px solid color-mix(in srgb, var(--danger) 60%, transparent);
   border-radius: 999px;
   background: var(--flare-soft);
-  color: #ffd0da;
+  color: var(--danger);
   font-family: var(--font-display);
   font-size: 0.8em;
   font-weight: 600;
@@ -1507,7 +1503,7 @@ body[data-fixed="true"] .log {
   justify-content: space-between;
   padding: 10px 10px 9px 16px;
   border-bottom: 1px solid var(--hull-line);
-  background: linear-gradient(90deg, rgb(98 227 255 / 12%), transparent 70%);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 12%, transparent), transparent 70%);
 }
 
 .log-title {
@@ -1571,7 +1567,7 @@ body[data-fixed="true"] .log {
   align-self: flex-end;
   max-width: 86%;
   padding: 6px 11px 7px;
-  border: 1px solid rgb(255 138 194 / 34%);
+  border: 1px solid color-mix(in srgb, var(--hers-fill) 34%, transparent);
   border-radius: 10px 10px 3px;
   background: var(--aurora-soft);
   overflow-wrap: anywhere;
@@ -1849,11 +1845,11 @@ body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidd
   border-color: var(--holo);
   box-shadow:
     var(--lift),
-    0 0 0 3px rgb(98 227 255 / 20%);
+    0 0 0 3px color-mix(in srgb, var(--accent-fill) 20%, transparent);
 }
 
 .log-ask .ask-row:focus-within {
-  box-shadow: 0 0 0 3px rgb(98 227 255 / 20%);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-fill) 20%, transparent);
 }
 
 .ask-send {
@@ -1906,7 +1902,7 @@ body[data-dropping="true"] .stage-wrap::after {
   place-items: center;
   border: 2px dashed var(--holo);
   border-radius: 14px;
-  background: rgb(7 18 37 / 86%);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
   color: var(--holo);
   font-family: var(--font-display);
   font-weight: 700;
@@ -1945,7 +1941,12 @@ a:focus-visible,
 .controls-island {
   position: absolute;
   top: auto;
-  bottom: clamp(58px, calc(var(--ask-clear, 0px) + 44px), calc(var(--stage-height) - 210px));
+  /* Just clear of the status pill, whose height follows the text size. */
+  bottom: clamp(
+    calc(2.25rem + 22px),
+    calc(var(--ask-clear, 0px) + 2.25rem + 8px),
+    calc(var(--stage-height) - 210px)
+  );
   left: 50%;
   transform: translateX(-50%) translateY(4px);
   z-index: 4;
@@ -2007,7 +2008,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 600;
   line-height: 1.25;
   cursor: pointer;
@@ -2025,14 +2026,14 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .ci-pill[data-lighting-mood="warm"] {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
   color: var(--beacon);
 }
 
 .ci-pill[data-lighting-mood="hologram"] {
   border-color: var(--holo);
   color: var(--holo);
-  box-shadow: 0 0 8px rgb(98 227 255 / 35%);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-fill) 35%, transparent);
 }
 
 .ci-pill[data-lighting-mood="focus"] {
@@ -2041,7 +2042,7 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .ci-pill[data-blocked="true"] {
-  border-color: rgb(255 107 139 / 45%);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   color: var(--flare);
   opacity: 0.85;
 }
@@ -2088,7 +2089,7 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 #tb-quiet-tuck[aria-pressed="true"] {
   border-color: var(--nebula);
-  background: rgb(156 184 218 / 16%);
+  background: color-mix(in srgb, var(--text-3) 16%, transparent);
   color: var(--starlight);
 }
 
@@ -2117,7 +2118,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2144,7 +2145,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   display: grid;
   gap: 7px;
   font-family: var(--font-display);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 
@@ -2168,7 +2169,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2196,25 +2197,25 @@ body[data-click-through="true"] .controls-island:focus-within {
   background: var(--void-glass);
   color: var(--starlight);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
 .status-pill[data-kind="listening"] {
-  border-color: rgb(255 138 194 / 60%);
+  border-color: color-mix(in srgb, var(--hers-fill) 60%, transparent);
 }
 
 .status-pill[data-kind="thinking"] {
   border-color: var(--holo);
   box-shadow:
     var(--lift-small),
-    0 0 10px rgb(98 227 255 / 30%);
+    0 0 10px color-mix(in srgb, var(--accent-fill) 30%, transparent);
 }
 
 .status-pill[data-kind="job"] {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
 }
 
 .status-pill[data-kind="vram-yielded"],
@@ -2224,7 +2225,7 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .status-pill[data-kind="hands-off"] {
-  border-color: rgb(255 107 139 / 65%);
+  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
 }
 
 .status-dot {
@@ -2278,7 +2279,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   background: var(--hull);
   color: var(--starlight);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2296,7 +2297,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   width: 15px;
   height: 15px;
   padding: 0;
-  border: 1px solid rgb(255 194 102 / 60%);
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 60%, transparent);
   border-radius: 999px;
   background: var(--beacon-soft);
   cursor: pointer;
@@ -2335,7 +2336,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   background: var(--void-glass);
   color: var(--starlight);
   font-family: var(--font-display);
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   font-weight: 600;
   box-shadow: var(--lift-small);
   pointer-events: auto;
@@ -2346,11 +2347,11 @@ body[data-click-through="true"] .controls-island:focus-within {
 }
 
 .mission-hud-pill[data-status="paused"] {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
 }
 
 .mission-hud-pill[data-status="completed"] {
-  border-color: rgb(108 245 194 / 60%);
+  border-color: color-mix(in srgb, var(--ok-dot) 60%, transparent);
 }
 
 .mission-hud-toggle {
@@ -2389,7 +2390,7 @@ body[data-click-through="true"] .controls-island:focus-within {
   background: var(--hull);
   color: var(--starlight);
   font: inherit;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2412,7 +2413,7 @@ body[data-avatar-only="true"] .ask {
 .permission-risk {
   flex: none;
   padding: 1px 8px;
-  border: 1px solid rgb(255 194 102 / 60%);
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 60%, transparent);
   border-radius: 999px;
   background: var(--beacon-soft);
   color: var(--beacon);
@@ -2429,13 +2430,13 @@ body[data-avatar-only="true"] .ask {
 }
 
 .permission-risk[data-risk="modify"] {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
   background: var(--beacon-soft);
   color: var(--beacon);
 }
 
 .permission-risk[data-risk="high-impact"] {
-  border-color: rgb(255 107 139 / 65%);
+  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
   background: var(--flare-soft);
   color: var(--flare);
 }
@@ -2472,12 +2473,12 @@ body[data-avatar-only="true"] .ask {
 
 .diff-add {
   background: var(--signal-soft);
-  color: #c9ffe9;
+  color: var(--ok);
 }
 
 .diff-del {
   background: var(--flare-soft);
-  color: #ffd0da;
+  color: var(--danger);
 }
 
 .diff-hunk {
@@ -2516,7 +2517,7 @@ body[data-avatar-only="true"] .ask {
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2541,7 +2542,7 @@ body[data-avatar-only="true"] .ask {
   border-radius: 999px;
   background: var(--void-glass);
   color: var(--starlight);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
@@ -2586,7 +2587,7 @@ body[data-avatar-only="true"] .ask {
   background: var(--hull);
   color: var(--starlight);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2598,12 +2599,12 @@ body[data-avatar-only="true"] .ask {
 }
 
 .live-undo-chip[data-state="done"] {
-  border-color: rgb(108 245 194 / 55%);
+  border-color: color-mix(in srgb, var(--ok-dot) 55%, transparent);
   background: var(--signal-soft);
 }
 
 .live-undo-chip[data-state="error"] {
-  border-color: rgb(255 107 139 / 55%);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
   background: var(--flare-soft);
 }
 
@@ -2624,13 +2625,13 @@ body[data-avatar-only="true"] .ask {
 .ai-report-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
 }
 
 .ai-report-note {
   margin: 0;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--nebula);
 }
 
@@ -2638,7 +2639,7 @@ body[data-avatar-only="true"] .ask {
 .ai-report-dialog textarea {
   width: 100%;
   font: inherit;
-  font-size: 12px;
+  font-size: 0.75rem;
   padding: 4px 7px;
   border: 1px solid var(--hull-line);
   border-radius: 6px;
@@ -2670,7 +2671,7 @@ body[data-avatar-only="true"] .ask {
   border-radius: 999px;
   background: var(--void-glass);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   white-space: nowrap;
   max-width: calc(100% - 24px);
@@ -2685,12 +2686,12 @@ body[data-avatar-only="true"] .ask {
 }
 
 .remote-inference-badge[data-scope="private-lan"] {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
   color: var(--beacon);
 }
 
 .remote-inference-badge[data-scope="remote-internet"] {
-  border-color: rgb(255 107 139 / 65%);
+  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
   color: var(--flare);
 }
 
@@ -2703,7 +2704,7 @@ body[data-avatar-only="true"] .ask {
   width: 100%;
   font: inherit;
   font-family: var(--font-body);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 500;
   padding: 3px 6px;
   border: 1px solid var(--hull-line);
@@ -2725,7 +2726,7 @@ body[data-avatar-only="true"] .ask {
   background: var(--hull);
   color: var(--starlight);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2744,7 +2745,7 @@ body[data-avatar-only="true"] .ask {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
 }
 
@@ -2755,7 +2756,7 @@ body[data-avatar-only="true"] .ask {
 .emote-status {
   margin: 0;
   font-family: var(--font-body);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 500;
   color: var(--nebula);
 }
@@ -2770,14 +2771,13 @@ body[data-avatar-only="true"] .ask {
 
 .reply-overflow-btn {
   padding: 0 8px;
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.2;
-  opacity: 0.7;
+  color: var(--text-3);
 }
 
 .reply-overflow-btn:hover,
 .reply-overflow-btn[aria-expanded="true"] {
-  opacity: 1;
   background: var(--holo-soft);
   color: var(--holo);
 }
@@ -2803,7 +2803,7 @@ body[data-avatar-only="true"] .ask {
   text-align: left;
   padding: 4px 8px;
   border-radius: 5px;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .taint-context-pill {
@@ -2817,7 +2817,7 @@ body[data-avatar-only="true"] .ask {
   border-radius: 999px;
   background: var(--holo-soft);
   color: var(--starlight);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 800;
 }
 
@@ -2843,7 +2843,7 @@ body[data-avatar-only="true"] .ask {
   padding: 11px 13px;
   border: 1px solid var(--edge);
   border-radius: 8px;
-  background: linear-gradient(135deg, rgb(98 227 255 / 10%), rgb(255 138 194 / 6%)), var(--hull);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-fill) 10%, transparent), color-mix(in srgb, var(--hers-fill) 6%, transparent)), var(--hull);
   display: grid;
   gap: 6px;
 }
@@ -2851,13 +2851,13 @@ body[data-avatar-only="true"] .ask {
 .wakeup-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 700;
 }
 
 .wakeup-body {
   margin: 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--nebula);
 }
 
@@ -2872,7 +2872,7 @@ body[data-avatar-only="true"] .ask {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--nebula);
   font-weight: 800;
 }
@@ -2988,7 +2988,7 @@ body[data-balloon-below="true"] .balloon::after {
   top: -19px;
   background:
     radial-gradient(circle at 50% 4px, var(--mood-line) 0 2.5px, transparent 3.5px),
-    linear-gradient(rgb(98 227 255 / 0%), var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
+    linear-gradient(transparent, var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
       no-repeat;
 }
 
@@ -3001,7 +3001,7 @@ body[data-balloon-below="true"] .balloon::after {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgb(5 10 20 / 72%);
+  background: var(--scrim);
   backdrop-filter: blur(8px);
   -webkit-app-region: no-drag;
 }
@@ -3022,7 +3022,7 @@ body[data-balloon-below="true"] .balloon::after {
   border: 1px solid var(--edge);
   background: var(--hull);
   color: var(--starlight);
-  box-shadow: 0 18px 44px rgb(0 0 0 / 55%);
+  box-shadow: var(--lift);
 }
 
 .mcp-elicit-card.mcp-elicit-malformed {
@@ -3083,7 +3083,7 @@ body[data-balloon-below="true"] .balloon::after {
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--beacon);
-  background: rgb(255 184 77 / 12%);
+  background: color-mix(in srgb, var(--warn-dot) 12%, transparent);
   color: var(--beacon);
   font-size: 0.84em;
   font-weight: 700;
@@ -3140,7 +3140,7 @@ body[data-balloon-below="true"] .balloon::after {
   border-radius: 8px;
   border: 1px solid var(--flare);
   background: var(--flare-soft);
-  color: #ffd0da;
+  color: var(--danger);
   font-size: 0.84em;
   font-weight: 700;
 }
@@ -3181,8 +3181,8 @@ body[data-balloon-below="true"] .balloon::after {
   margin: 4px 0 8px;
   padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(251, 191, 36, 0.35);
-  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 35%, transparent);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
   color: var(--starlight);
   font-size: 0.84em;
   display: flex;
@@ -3222,7 +3222,7 @@ body[data-balloon-below="true"] .balloon::after {
   gap: 6px;
   padding: 4px 6px;
   border-radius: 6px;
-  background: rgba(30, 41, 59, 0.72);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
 }
 
 .taint-provenance-kind {
@@ -3230,12 +3230,12 @@ body[data-balloon-below="true"] .balloon::after {
   border-radius: 999px;
   font-size: 0.82em;
   font-weight: 800;
-  background: rgba(56, 189, 248, 0.2);
+  background: var(--surface);
   color: var(--holo);
 }
 
 .taint-provenance-kind[data-kind="webmcp"] {
-  background: rgba(251, 191, 36, 0.2);
+  background: color-mix(in srgb, var(--warn-dot) 20%, transparent);
   color: var(--beacon);
 }
 
@@ -3248,8 +3248,8 @@ body[data-balloon-below="true"] .balloon::after {
   margin: 6px 0 8px;
   padding: 10px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(251, 191, 36, 0.5);
-  background: rgba(30, 24, 16, 0.92);
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 50%, transparent);
+  background: color-mix(in srgb, var(--warn-dot) 12%, var(--bg));
   color: var(--starlight);
   display: flex;
   flex-direction: column;
@@ -3285,7 +3285,7 @@ body[data-balloon-below="true"] .balloon::after {
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--edge);
-  background: rgba(15, 23, 42, 0.7);
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3298,7 +3298,7 @@ body[data-balloon-below="true"] .balloon::after {
 
 .permission-impact-row {
   display: grid;
-  grid-template-columns: 96px 1fr;
+  grid-template-columns: 6rem 1fr;
   align-items: baseline;
   gap: 8px;
 }
@@ -3324,27 +3324,27 @@ body[data-balloon-below="true"] .balloon::after {
 }
 
 .permission-impact-badge[data-tone="snapshot"] {
-  background: rgba(34, 197, 94, 0.2);
-  color: #86efac;
+  background: color-mix(in srgb, var(--ok-dot) 20%, transparent);
+  color: var(--ok);
 }
 
 .permission-impact-badge[data-tone="irreversible"] {
-  background: rgba(244, 63, 94, 0.22);
-  color: #fda4af;
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .permission-impact-badge[data-tone="read-only"] {
-  background: rgba(56, 189, 248, 0.2);
+  background: color-mix(in srgb, var(--accent-fill) 20%, transparent);
   color: var(--holo);
 }
 
 .permission-impact-badge[data-tone="warning"] {
-  background: rgba(251, 191, 36, 0.22);
+  background: color-mix(in srgb, var(--warn-dot) 22%, transparent);
   color: var(--beacon);
 }
 
 .permission-trust-once {
-  border-color: rgba(56, 189, 248, 0.5);
+  border-color: color-mix(in srgb, var(--accent-fill) 50%, transparent);
 }
 
 .reflex-hud-overlay {
@@ -3358,10 +3358,10 @@ body[data-balloon-below="true"] .balloon::after {
   max-height: calc(var(--window-height, 100vh) * 0.25);
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(12, 18, 34, 0.88);
-  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-fill) 45%, transparent);
   color: var(--starlight);
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.2;
   backdrop-filter: blur(8px);
 }
@@ -3372,8 +3372,8 @@ body[data-balloon-below="true"] .balloon::after {
 
 .reflex-hud-overlay[data-reflex-state="estop"],
 .reflex-hud-overlay[data-reflex-state="anticheat-locked"] {
-  border-color: rgba(244, 63, 94, 0.7);
-  background: rgba(45, 10, 20, 0.92);
+  border-color: color-mix(in srgb, var(--danger) 70%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, var(--bg));
 }
 
 .reflex-hud-badge {
@@ -3386,12 +3386,12 @@ body[data-balloon-below="true"] .balloon::after {
 }
 
 .reflex-hud-estop {
-  border: 1px solid rgba(244, 63, 94, 0.7);
-  background: rgba(244, 63, 94, 0.24);
-  color: #ffe4e6;
+  border: 1px solid color-mix(in srgb, var(--danger) 70%, transparent);
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--text);
   border-radius: 999px;
   padding: 2px 7px;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 700;
   cursor: pointer;
 }

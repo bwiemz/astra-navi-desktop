@@ -55,10 +55,10 @@ body {
   position: fixed;
   border-radius: 8px;
   border: 2px solid var(--holo);
-  background: rgb(98 227 255 / 8%);
+  background: color-mix(in srgb, var(--accent-fill) 8%, transparent);
   box-shadow:
     0 0 0 2px rgb(3 19 31 / 65%),
-    0 0 22px rgb(98 227 255 / 65%);
+    0 0 22px color-mix(in srgb, var(--accent-fill) 65%, transparent);
   animation: coach-ring-pulse 1.8s ease-in-out infinite;
 }
 
@@ -77,7 +77,7 @@ body {
   border: 1px solid var(--edge-strong);
   color: var(--starlight);
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -91,12 +91,12 @@ body {
   max-width: calc(100vw - 32px);
   padding: 13px 16px 12px;
   border-radius: 6px;
-  background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 8%, transparent), transparent 42%), var(--void-glass);
   border: 1px solid var(--edge);
   border-left: 3px solid var(--holo);
   box-shadow:
     var(--lift),
-    inset 0 1px 0 rgb(234 246 255 / 6%);
+    inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
   backdrop-filter: blur(10px);
   color: var(--starlight);
 }
@@ -122,7 +122,7 @@ body {
   border: 1px solid var(--edge-strong);
   color: var(--holo);
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -136,7 +136,7 @@ body {
   border: 1px solid var(--hull-line);
   color: var(--nebula);
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -150,7 +150,7 @@ body {
 .coach-step-title {
   margin: 0 0 4px;
   font-family: var(--font-display);
-  font-size: 15.5px;
+  font-size: 0.96875rem;
   line-height: 1.3;
   font-weight: 700;
   color: var(--starlight);
@@ -158,7 +158,7 @@ body {
 
 .coach-step-instruction {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.45;
   font-weight: 500;
   color: var(--starlight);
@@ -170,10 +170,10 @@ body {
   padding: 6px 9px;
   border-radius: 6px;
   background: var(--beacon-soft);
-  border: 1px solid rgb(255 194 102 / 45%);
+  border: 1px solid color-mix(in srgb, var(--warn-dot) 45%, transparent);
   border-left: 3px solid var(--beacon);
   color: var(--starlight);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 800;
 }
 
@@ -183,7 +183,7 @@ body {
 
 .coach-practice-say {
   margin: 8px 0 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.45;
   font-weight: 600;
   color: var(--holo);
@@ -199,7 +199,7 @@ body {
   margin-top: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--hull-line);
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--nebula);
 }
 
@@ -220,12 +220,12 @@ body {
   100% {
     box-shadow:
       0 0 0 2px rgb(3 19 31 / 65%),
-      0 0 18px rgb(98 227 255 / 55%);
+      0 0 18px color-mix(in srgb, var(--accent-fill) 55%, transparent);
   }
   50% {
     box-shadow:
       0 0 0 3px rgb(3 19 31 / 70%),
-      0 0 28px rgb(142 235 255 / 90%);
+      0 0 28px color-mix(in srgb, var(--accent-fill-hi) 90%, transparent);
   }
 }
 

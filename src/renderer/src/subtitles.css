@@ -56,11 +56,11 @@ body {
   max-width: 100%;
   padding: 9px 18px 10px;
   border-radius: 10px;
-  background: linear-gradient(180deg, rgb(98 227 255 / 6%), transparent 50%), rgb(7 18 37 / 88%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 6%, transparent), transparent 50%), color-mix(in srgb, var(--bg) 88%, transparent);
   border: 1px solid var(--edge);
   box-shadow:
     var(--lift),
-    inset 0 1px 0 rgb(234 246 255 / 6%);
+    inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
   backdrop-filter: blur(8px);
   text-align: center;
   transition:
@@ -95,7 +95,7 @@ body {
   padding: 1px 8px;
   border-radius: 999px;
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
 }
 
@@ -108,35 +108,35 @@ body {
 .subtitle-speaker-badge.local {
   background: var(--aurora-soft);
   color: var(--aurora);
-  border: 1px solid rgb(255 138 194 / 55%);
+  border: 1px solid color-mix(in srgb, var(--hers-fill) 55%, transparent);
 }
 
 .subtitle-lang-tag {
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   color: var(--nebula);
 }
 
 .subtitle-original {
   margin: 0 0 3px;
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.35;
   font-weight: 500;
   color: var(--nebula);
-  text-shadow: 0 1px 3px rgb(0 0 0 / 90%);
+  text-shadow: 0 1px 3px var(--bg);
   overflow-wrap: anywhere;
 }
 
 .subtitle-primary {
   margin: 0;
-  font-size: 20px;
+  font-size: 1.25rem;
   line-height: 1.34;
   font-weight: 800;
   color: var(--starlight);
   text-shadow:
-    0 1px 3px rgb(0 0 0 / 95%),
-    0 0 10px rgb(0 0 0 / 50%);
+    0 1px 3px var(--bg),
+    0 0 10px color-mix(in srgb, var(--bg) 50%, transparent);
   overflow-wrap: anywhere;
 }
 
@@ -152,7 +152,7 @@ body {
   border: 1px solid var(--edge);
   box-shadow: var(--lift);
   color: var(--starlight);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.3;
 }
 
@@ -163,24 +163,24 @@ body {
 .subtitles-character-pill[data-avatar-hidden="true"] {
   border-radius: 10px;
   padding: 9px 16px;
-  font-size: 14px;
+  font-size: 0.875rem;
   border-color: var(--edge-strong);
 }
 
 .subtitles-character-pill[data-state="drafted_only"] {
-  border-color: rgb(255 194 102 / 65%);
+  border-color: color-mix(in srgb, var(--warn-dot) 65%, transparent);
 }
 
 .subtitles-character-pill[data-state="verified_complete"] {
-  border-color: rgb(108 245 194 / 65%);
+  border-color: color-mix(in srgb, var(--ok-dot) 65%, transparent);
 }
 
 .subtitles-character-pill[data-state="waiting_approval"] {
-  border-color: rgb(255 138 194 / 70%);
+  border-color: color-mix(in srgb, var(--hers-fill) 70%, transparent);
 }
 
 .subtitles-character-pill[data-state="error_alert"] {
-  border-color: rgb(255 107 139 / 75%);
+  border-color: color-mix(in srgb, var(--danger) 75%, transparent);
 }
 
 .subtitle-state-badge {
@@ -188,7 +188,7 @@ body {
   padding: 1px 8px;
   border-radius: 999px;
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   background: var(--holo-soft);
   color: var(--holo);
