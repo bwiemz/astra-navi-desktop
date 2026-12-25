@@ -13,9 +13,8 @@ import {
   areGone,
   fullLook,
   madeSince,
-  mayBeIn,
+  whereabouts,
   type LookLeft,
-  type MadeSince,
   type TurnPlace,
 } from "./madeSince.ts";
 import type { RepeatedCallRules } from "./openaiBackend.ts";
@@ -87,7 +86,6 @@ export function isReadOnlyClusterToolCall(
 
 /** What making a call to anything but the shell a second time would do (see `CommandKind`). */
 function toolCallKind({ toolName, args }: Call): CommandKind {
-  if (isReadOnlyClusterToolCall(toolName, args)) return "look";
   if (isCodeRunTestsToolName(toolName)) return "again";
   const action = args["action"];
   switch (toolName) {
@@ -116,14 +114,15 @@ function toolCallKind({ toolName, args }: Call): CommandKind {
 const MAX_KEY_CHARS = 1_000;
 
 /** What a call does, step by step. The reason given for it is not part of that. */
-function stepsOf(call: Call): readonly CommandStep[] {
+function stepsOf(
+  call: Call,
+  onlyLooks = isReadOnlyClusterToolCall(call.toolName, call.args),
+): readonly CommandStep[] {
   const { toolName, args } = call;
   const command = args["command"];
   if (toolName === TOOLS_DEF.runCommand && typeof command === "string" && command.trim() !== "") {
     const steps = commandSteps(command);
-    return isReadOnlyClusterToolCall(toolName, args)
-      ? steps.map((step) => ({ ...step, kind: "look" }))
-      : steps;
+    return onlyLooks ? steps.map((step) => ({ ...step, kind: "look" })) : steps;
   }
   const told = Object.entries(args).filter(([name]) => name !== "why" && name !== "reason");
   const given = canonicalJson(Object.fromEntries(told));
@@ -138,7 +137,7 @@ function stepsOf(call: Call): readonly CommandStep[] {
       ...PLAIN_STEP,
       ...file,
       file,
-      kind: toolCallKind(call),
+      kind: onlyLooks ? "look" : toolCallKind(call),
       input: "",
       needs: "nothing",
       writes: onlyWrites ? [decodeFileUriInput(path)] : [],
@@ -227,6 +226,8 @@ const SHOWN_RESULT_CHARS = 400;
 /** How many of the things done since are named beside a repeat, and how much of each. */
 const SHOWN_DONE_SINCE = 3;
 const SHOWN_DONE_CHARS = 60;
+/** In how many folders what would be lost is told. */
+const SHOWN_LOSSES = 3;
 
 function clipped(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
@@ -264,12 +265,29 @@ interface Run {
   readonly at: number;
 }
 
+/** How many runs under one name a step is compared with: past that it only may be one of them. */
+const MOST_COMPARED = 300;
+
+/** The call that did last what a step does, or may have. */
+interface LastRun {
+  readonly entry: LedgerEntry;
+  readonly isCertain: boolean;
+}
+
 /** What has become of what a call did, in sentences that follow others. */
 interface Aftermath {
   readonly toUser: string;
   readonly toModel: string;
 }
 const NOTHING_KNOWN: Aftermath = { toUser: "", toModel: "" };
+
+/** What the calls after another one may have put somewhere. */
+interface Makers {
+  /** They did nothing but write files, all of them known. */
+  readonly onlyWrote: boolean;
+  /** One of the files known to be written is, or may be, in this folder. */
+  readonly wroteIn: (folder: string) => boolean;
+}
 
 /** What keeps a call from running by itself. */
 interface Repeat {
@@ -312,16 +330,20 @@ function sameStep(earlier: CommandStep, now: CommandStep): "yes" | "maybe" | "no
 }
 
 /** "Now it would remove ...", for a call that clears folders with something newer in them. */
-function lossOf({ clears, surelyClears }: CommandStep, made: MadeSince | null): Aftermath {
+function lossOf(
+  { clears, surelyClears }: CommandStep,
+  made: readonly string[],
+  hasMore: boolean,
+): Aftermath {
   const named = clears.map((folder) =>
-    /^-|(?:^|\/)\*$/.test(folder) ? "the folders builds go to" : folder,
+    /(?:^|\/)\*$/.test(folder) ? "the folders builds go to" : folder,
   );
-  const where = clipped(named.join(", "), SHOWN_ARGUMENT_CHARS);
-  if (made === null) {
-    const may = ` Now it would clear away ${where}, and something may have been put there since.`;
+  const where = clipped([...new Set(named)].join(", "), SHOWN_ARGUMENT_CHARS);
+  if (made.length === 0) {
+    const may = ` Now it ${surelyClears ? "would" : "may"} clear away ${where}, and something may have been put there since.`;
     return { toUser: may, toModel: may };
   }
-  const names = `${made.names.join(", ")}${made.hasMore ? " and more" : ""}`;
+  const names = `${made.join(", ")}${hasMore ? " and more" : ""}`;
   const loses = ` Now it ${surelyClears ? "would also remove" : "may also replace"} what was made since`;
   // Names of files are for the user alone: the model may be on another computer.
   return { toUser: `${loses}: ${names}.`, toModel: `${loses} in ${where}.` };
@@ -422,7 +444,10 @@ export class ClusterTurnLedger {
     if (wasStopped || didNothing(entry.toolName, resultText)) {
       this.entries.splice(this.entries.indexOf(entry), 1);
       for (const does of new Set(entry.steps.map((step) => step.file.does))) {
-        this.runs.set(does, (this.runs.get(does) ?? []).filter((run) => run.entry !== entry));
+        this.runs.set(
+          does,
+          (this.runs.get(does) ?? []).filter((run) => run.entry !== entry),
+        );
       }
       return;
     }
@@ -446,14 +471,16 @@ export class ClusterTurnLedger {
    * The last call that did the same as `step`, and whether it certainly did. One the model now
    * answering made first is no such call: making it again is not what a cut leads to.
    */
-  private lastRun(
-    toolName: string,
-    step: CommandStep,
-  ): { entry: LedgerEntry; isCertain: boolean } | null {
+  private lastRun(toolName: string, step: CommandStep): LastRun | null {
     const runs = this.runs.get(step.file.does) ?? [];
+    const [first] = runs;
     let maybe: LedgerEntry | null = null;
     for (let last = runs.length - 1; last >= 0; last -= 1) {
       const { entry, at } = runs[last] as Run;
+      if (runs.length - last > MOST_COMPARED) {
+        if (first && first.entry.part < this.part) maybe ??= first.entry;
+        break;
+      }
       const same = sameStep(entry.steps[at] as CommandStep, step);
       if (same === "no") continue;
       if (entry.part === this.part && !entry.isSecondRun) {
@@ -516,33 +543,66 @@ export class ClusterTurnLedger {
     };
   }
 
+  /**
+   * What was done after a call that may have put something where `surelyClears` or a build clears.
+   * What only builds and tests have put there is made again by the build that clears it.
+   */
+  private makersAfter(entry: LedgerEntry, surelyClears: boolean): Makers {
+    const since = this.entries.slice(this.entries.indexOf(entry) + 1).flatMap(({ steps }) => steps);
+    const makers = surelyClears
+      ? since.filter(({ kind }) => kind !== "look")
+      : since.filter(isDeed);
+    return {
+      onlyWrote: makers.every(({ onlyWrites }) => onlyWrites),
+      wroteIn: whereabouts(
+        makers.flatMap(({ writes }) => writes),
+        this.place,
+      ),
+    };
+  }
+
+  /** For each step, what doing it again after `lasts` would take away; null for nothing. */
+  private lossesIn(
+    steps: readonly CommandStep[],
+    lasts: readonly (LastRun | null)[],
+  ): Promise<(Aftermath | null)[]> {
+    const look = fullLook();
+    const makers = new Map<string, Makers>();
+    return Promise.all(
+      steps.map((step, at) => {
+        const entry = lasts[at]?.entry;
+        if (!entry || step.clears.length === 0 || !this.isDoneSince(entry)) return null;
+        const key = `${this.entries.indexOf(entry)} ${step.surelyClears}`;
+        const after = makers.get(key) ?? this.makersAfter(entry, step.surelyClears);
+        makers.set(key, after);
+        return this.lossIn(step, entry, after, look);
+      }),
+    );
+  }
+
   /** What clearing its folders once more would take away; null for nothing made since. */
   private async lossIn(
     step: CommandStep,
     entry: LedgerEntry,
+    { onlyWrote, wroteIn }: Makers,
     look: LookLeft,
   ): Promise<Aftermath | null> {
     const { clears, surelyClears } = step;
-    if (clears.length === 0 || !this.isDoneSince(entry)) return null;
-    const since = this.entries.slice(this.entries.indexOf(entry) + 1).flatMap(({ steps }) => steps);
-    // What only builds and tests have put there since is made again by them.
-    const makers = surelyClears ? since.filter(({ kind }) => kind !== "look") : since.filter(isDeed);
-    const written = makers.flatMap(({ writes }) => writes);
-    const isElsewhere =
-      makers.every(({ onlyWrites }) => onlyWrites) && !mayBeIn(clears, written, this.place);
+    const isElsewhere = onlyWrote && !clears.some(wroteIn);
     if (isElsewhere && !surelyClears) return null;
     const made = await madeSince(clears, entry.endedAt, this.place, look);
-    if (made !== null) return made.names.length > 0 ? lossOf(step, made) : null;
+    if (made !== null) {
+      const isSome = made.names.length > 0 || (made.hasMore && !isElsewhere);
+      return isSome ? lossOf(step, made.names, made.hasMore) : null;
+    }
     // Too much to look through, or not known where.
-    return isElsewhere || !surelyClears ? null : lossOf(step, null);
+    return isElsewhere || !surelyClears ? null : lossOf(step, [], true);
   }
 
   /** What was done before of what this call would do, or null when it may run. */
   private async repeatIn(call: Call, all: readonly CommandStep[]): Promise<Repeat | null> {
     if (this.part === 0) return null;
-    const steps = all.filter(
-      (step) => !this.approved.some((yes) => sameStep(yes, step) === "yes"),
-    );
+    const steps = all.filter((step) => !this.approved.some((yes) => sameStep(yes, step) === "yes"));
     const replay = this.nextInReplay(call, steps);
     if (replay) return replay;
 
@@ -551,17 +611,23 @@ export class ClusterTurnLedger {
     const ran: CommandStep[] = [];
     const losses: Aftermath[] = [];
     const gone: string[] = [];
-    const look = fullLook();
+    const lasts = steps.map((step) =>
+      isDeed(step) || step.clears.length > 0 ? this.lastRun(call.toolName, step) : null,
+    );
+    const lookForGone = fullLook();
+    const areAllGone = await Promise.all(
+      steps.map(({ writes }, at) => lasts[at] !== null && areGone(writes, this.place, lookForGone)),
+    );
+    const allLosses = await this.lossesIn(steps, lasts);
     let isNew = false;
-    for (const step of steps) {
-      const last =
-        isDeed(step) || step.clears.length > 0 ? this.lastRun(call.toolName, step) : null;
-      const isGone = last !== null && (await areGone(step.writes, this.place));
+    for (const [at, step] of steps.entries()) {
+      const last = lasts[at] ?? null;
+      const isGone = areAllGone[at] === true;
       if (last === null || (isGone && step.onlyWrites)) {
         isNew ||= isDeed(step);
         continue;
       }
-      const loss = await this.lossIn(step, last.entry, look);
+      const loss = allLosses[at] ?? null;
       if (loss === null && !isDeed(step)) continue;
       if (loss !== null) losses.push(loss);
       if (isGone) gone.push(...step.writes);
@@ -600,9 +666,11 @@ export class ClusterTurnLedger {
     const since = earlier.some((entry) => this.isDoneSinceTheCut(entry))
       ? ` Since then this was done: ${names.join("; ")}.`
       : "";
+    const shown = losses.slice(0, SHOWN_LOSSES);
+    const more = losses.length > shown.length ? " The same goes for other folders." : "";
     return {
-      toUser: `${lost}${losses.map((loss) => loss.toUser).join("")}${since}`,
-      toModel: `${lost}${losses.map((loss) => loss.toModel).join("")}${since}`,
+      toUser: `${lost}${shown.map((loss) => loss.toUser).join("")}${more}${since}`,
+      toModel: `${lost}${shown.map((loss) => loss.toModel).join("")}${more}${since}`,
     };
   }
 
@@ -638,15 +706,14 @@ export class ClusterTurnLedger {
     const call = realCall(toolName, argumentsOf(params));
     if (isReadOnlyClusterToolCall(call.toolName, call.args)) return run();
     if (rules?.onlyLooks(call.toolName) === true) return run();
-    const steps = stepsOf(call);
+    const steps = stepsOf(call, false);
     const repeat = await this.repeatIn(call, steps);
     if (repeat) {
       const held = this.heldBack(repeat, rules !== undefined && rules.canAsk?.() !== false);
       if (held !== null) {
         const [first, ...others] = repeat.earlier;
         const isWhole = repeat.ran.length > 0 && !repeat.hasMore && others.length === 0;
-        const made =
-          first && isWhole ? { result: first.resultText, endedAt: first.endedAt } : null;
+        const made = first && isWhole ? { result: first.resultText, endedAt: first.endedAt } : null;
         rules?.onHeld?.({ ...call, made });
         return held;
       }
@@ -738,7 +805,9 @@ export class ClusterTurnLedger {
     ).length;
     const named = clipped(ran.map((step) => step.shown).join("; "), SHOWN_ARGUMENT_CHARS);
     const what = hasMore ? `Part of this (${named})` : "This";
-    const failed = earlier.some((entry) => isFailedToolResult(entry.resultText)) ? " and failed" : "";
+    const failed = earlier.some((entry) => isFailedToolResult(entry.resultText))
+      ? " and failed"
+      : "";
     return `${what} already ran ${numberOfTimes(times)} in this reply${failed}.${aftermath.toUser} Say yes only if it should run once more.`;
   }
 

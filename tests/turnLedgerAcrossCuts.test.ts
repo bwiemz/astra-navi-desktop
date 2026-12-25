@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CascadeController, DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
 import { CascadeAwareSession } from "../src/core/cascadeSession.ts";
 import { ClusterTurnLedger } from "../src/core/clusterTurnLedger.ts";
-import { areGone, fullLook, madeSince, mayBeIn } from "../src/core/madeSince.ts";
+import { areGone, fullLook, madeSince, whereabouts } from "../src/core/madeSince.ts";
 import type { ChatSessionLike, RepeatedCallRules } from "../src/core/openaiBackend.ts";
 import type { MissionControl } from "../src/core/missions.ts";
 import { TOOLS } from "../src/core/permissions.ts";
@@ -328,6 +328,28 @@ describe("a folder that is cleared away once more after a cut", () => {
     expect(asked[0]).toMatch(/already ran twice.*something may have been put there since/);
   });
 
+  it("is the same folder when it is cleared in other words", async () => {
+    const { ledger, asked, call } = desk({}, () => false);
+    await call(sh("rm -rf out && mkdir out"));
+    await call(write("out/report.txt", "sales"));
+    ledger.interrupted();
+    expect(await call(sh("mkdir -p out && rm -rf ./out/*"))).toMatch(HELD);
+    await call(sh("rm -r out"));
+    expect(asked).toHaveLength(1);
+    expect(existsSync(join(dir, "out/report.txt"))).toBe(true);
+  });
+
+  it("tells of a few folders by name when it is about many", async () => {
+    const names = Array.from({ length: 6 }, (_, at) => `old${at}`);
+    const { ledger, call } = desk({}, () => false);
+    await call(sh(`rm -rf ${names.join(" ")}`));
+    for (const name of names) await call(write(`${name}/a.txt`));
+    ledger.interrupted();
+    const held = await call(sh(`rm -rf ${names.join(" ")}`));
+    expect(held).toContain("made since in old2. The same goes for other folders.");
+    expect(held).not.toContain("made since in old3");
+  });
+
   it("names what else it would remove, whatever is removed", async () => {
     const { ledger, asked, call } = desk({}, () => false);
     await call(sh("rm -rf photos-old"));
@@ -361,6 +383,52 @@ describe("a build that is run once more after a cut", () => {
         `${join("dist", "LICENCE")}. Say yes only if it should run once more.`,
     ]);
     expect(existsSync(join(dir, "dist/LICENCE"))).toBe(true);
+  });
+
+  it.each([
+    ["bash build.sh", "dist"],
+    ["node scripts/build.js", "dist"],
+    ["npm run build", join("packages", "app", "dist")],
+    ["npm --prefix far/off/web run build", join("far", "off", "web", "dist")],
+  ])("leaves what was added alone, however it is started: %s", async (line, output) => {
+    const build = (): void => {
+      rmSync(join(dir, output), { recursive: true, force: true });
+      put(join(output, "app.js"));
+    };
+    const licence = (): void => put(join(output, "LICENCE"));
+    const { ledger, ran, call } = desk({ [line]: build, "./add-licence.sh": licence }, () => false);
+    await call(sh(line));
+    await call(sh("./add-licence.sh"));
+    ledger.interrupted();
+    expect(await call(sh(line))).toMatch(/may also replace what was made since/);
+    expect(await call(sh("./add-licence.sh"))).toMatch(HELD);
+    expect(ran).toEqual([line, "./add-licence.sh"]);
+    expect(existsSync(join(dir, output, "LICENCE"))).toBe(true);
+  });
+
+  it("is asked about when there is too much to look through and something was added", async () => {
+    const big = {
+      "./build.sh": () => {
+        for (let at = 0; at < 600; at += 1) put(`dist/${at}.js`);
+      },
+      "./add-licence.sh": () => put("dist/LICENCE"),
+    };
+    const { ledger, asked, call } = desk(big, () => true);
+    await call(sh("./build.sh"));
+    await call(sh("git commit -am one"));
+    ledger.interrupted();
+    // Nothing has come or gone in there since.
+    expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
+    expect(asked).toEqual([]);
+    await call(sh("./add-licence.sh"));
+    ledger.interrupted();
+    const held = await call(sh("./build.sh"));
+    expect(held).toMatch(/may (?:clear away|also replace)/);
+    // One yes is enough for a build, until the turn is cut off again.
+    for (let round = 0; round < 3; round += 1) {
+      expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
+    }
+    expect(asked).toHaveLength(1);
   });
 
   it("just runs when only builds and edits came after it", async () => {
@@ -438,6 +506,11 @@ describe("what is looked at on the disk", () => {
     expect(outputs?.names).toEqual([join("app", "dist", "a.js")]);
     rmSync(join(dir, "out"), { recursive: true });
     expect((await madeSince(["*"], since, place))?.names).toEqual([join("app", "dist", "a.js")]);
+    put("packages/web/dist/b.js");
+    expect((await madeSince(["*"], since, place))?.names).toEqual([
+      join("app", "dist", "a.js"),
+      join("packages", "web", "dist", "b.js"),
+    ]);
     expect((await madeSince(["nowhere"], since, place))?.names).toEqual([]);
   });
 
@@ -458,23 +531,76 @@ describe("what is looked at on the disk", () => {
     const place = { workspace: dir, home: dir };
     expect(await madeSince([path], 0, place)).toBeNull();
     expect(await areGone([path], place)).toBe(false);
-    expect(mayBeIn(["out"], [path], place)).toBe(true);
+    expect(whereabouts([path], place)("out")).toBe(true);
   });
 
   it("is nothing where the folder of the turn is not known", async () => {
     expect(await madeSince(["out"], 0, null)).toBeNull();
     expect(await areGone(["out"], null)).toBe(false);
-    expect(mayBeIn(["out"], ["a.txt"], null)).toBe(true);
-    expect(mayBeIn(["out"], [], null)).toBe(false);
+    expect(whereabouts(["a.txt"], null)("out")).toBe(true);
+    expect(whereabouts([], null)("out")).toBe(false);
   });
 
   it("tells a path in a folder from one beside it", () => {
     const place = { workspace: dir, home: dir };
-    expect(mayBeIn(["out"], ["out/a.txt"], place)).toBe(true);
-    expect(mayBeIn(["out"], [join(dir, "Out", "a.txt")], place)).toBe(true);
-    expect(mayBeIn(["out"], ["out2/a.txt", "src/out.txt"], place)).toBe(false);
-    expect(mayBeIn(["*"], ["app/dist/a.txt"], place)).toBe(true);
-    expect(mayBeIn(["*"], ["src/a.txt"], place)).toBe(false);
+    expect(whereabouts(["out/a.txt"], place)("out")).toBe(true);
+    expect(whereabouts([join(dir, "Out", "a.txt")], place)("out")).toBe(true);
+    expect(whereabouts(["out2/a.txt", "src/out.txt"], place)("out")).toBe(false);
+    expect(whereabouts(["app/dist/a.txt"], place)("*")).toBe(true);
+    expect(whereabouts(["src/a.txt"], place)("*")).toBe(false);
+  });
+});
+
+describe("a call in a turn in which a lot was done", () => {
+  const lines = (count: number, line: (at: number) => string): string =>
+    Array.from({ length: count }, (_, at) => line(at)).join("\n");
+  const folders = (from: number, count: number): string =>
+    lines(count, (at) => `p${from + at}/dist`).replace(/\n/g, " ");
+
+  it.each([
+    ["one line that clears 900 folders", `rm -rf ${folders(0, 900)}`],
+    ["200 lines that clear 20 each", lines(200, (at) => `rm -rf ${folders(at * 20, 20)}`)],
+    ["200 lines that clean up", lines(200, () => "make clean")],
+  ])("is looked up in no time: %s", async (_what, command) => {
+    const ledger = new ClusterTurnLedger({ workspace: dir, home: dir });
+    ledger.record(TOOLS.runCommand, { command }, "ok");
+    for (let call = 0; call < 13; call += 1) {
+      const written = lines(190, (at) => `echo ${at} > src/f${call}-${at}.txt`);
+      ledger.record(TOOLS.runCommand, { command: written }, "ok");
+    }
+    ledger.interrupted();
+    await ledger.isHeldRepeat(TOOLS.runCommand, { command });
+    const before = process.cpuUsage();
+    for (let round = 0; round < 5; round += 1) {
+      await ledger.isHeldRepeat(TOOLS.runCommand, { command });
+    }
+    const { user, system } = process.cpuUsage(before);
+    // Below 20 ms each on an idle computer, so this leaves room for a busy one.
+    expect((user + system) / 5_000).toBeLessThan(150);
+  });
+
+  it("does not tell apart where thousands of long paths are", () => {
+    const place = { workspace: dir, home: dir };
+    const long = Array.from({ length: 2_000 }, (_, at) => `${`${at}`.repeat(9)}/`.repeat(60));
+    const before = process.cpuUsage();
+    expect(whereabouts(long, place)("dist")).toBe(true);
+    const { user, system } = process.cpuUsage(before);
+    expect((user + system) / 1_000).toBeLessThan(150);
+    const usual = Array.from({ length: 2_000 }, (_, at) => `src/part${at % 90}/file${at}.ts`);
+    expect(whereabouts(usual, place)("dist")).toBe(false);
+    expect(whereabouts([...usual, "dist/a.js"], place)("dist")).toBe(true);
+  });
+
+  it("still knows of a call after hundreds under the same name", async () => {
+    const ledger = new ClusterTurnLedger({ workspace: dir, home: dir });
+    const inFolder = (folder: string) => ({ command: `cd ${folder} && ./deploy.sh` });
+    ledger.record(TOOLS.runCommand, inFolder("shop"), "ok");
+    ledger.interrupted();
+    expect(await ledger.isHeldRepeat(TOOLS.runCommand, inFolder("blog"))).toBe(false);
+    for (let at = 0; at < 400; at += 1) {
+      ledger.record(TOOLS.runCommand, inFolder(`site${at}`), "ok");
+    }
+    expect(await ledger.isHeldRepeat(TOOLS.runCommand, inFolder("shop"))).toBe(true);
   });
 });
 
