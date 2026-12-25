@@ -68,7 +68,7 @@ export function snoozedUntil(dueAt: string, by: SnoozeChoice, now: Date): Date {
   return until;
 }
 
-/** Which of these changes can be taken back: a copy from before is still kept and not used yet. */
+/** Which of these changes can be taken back: a copy from before is still kept, and not all used. */
 async function undoStates(
   entries: readonly ActionEntry[],
   undo: Pick<SnapshotUndoManager, "listSnapshots"> | null,
@@ -79,7 +79,8 @@ async function undoStates(
   // Without her data opened no copy is kept, and none can be listed: then nothing is offered.
   for (const record of await undo.listSnapshots(MAX_ACTIVITY).catch(() => [])) {
     if (!wanted.has(record.snapshotId)) continue;
-    states.set(record.snapshotId, record.undoneAt ? "undone" : "possible");
+    const { undoneAt, putBack } = record;
+    states.set(record.snapshotId, undoneAt ? "undone" : putBack ? "partly" : "possible");
   }
   return states;
 }
