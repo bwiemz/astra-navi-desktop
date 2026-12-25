@@ -105,10 +105,12 @@ describe("O-2a: Linux clipboard paste settle delay and Linux/Sight HiDPI crop sc
       .png()
       .toBuffer();
 
+    // With a monitor to the left or above, the desktop starts below 0.
+    let origin = {};
     const adapter = new LinuxPlatformAdapter({
       scriptDir: dir,
       handsScript: join(dir, "hands.py"),
-      getDesktopLayout: async () => ({ width: 500, height: 300, windows: [] }),
+      getDesktopLayout: async () => ({ width: 500, height: 300, windows: [], ...origin }),
       runner: async (_prog, args) => {
         const dest = args[args.length - 1] ?? "";
         await sharp({
@@ -121,31 +123,37 @@ describe("O-2a: Linux clipboard paste settle delay and Linux/Sight HiDPI crop sc
       },
     });
 
-    await adapter.screenCapture.captureWindow(
-      {
-        id: "w1",
-        app: "editor",
-        title: "Editor",
-        pid: 100,
-        active: true,
-        minimized: false,
-        fullScreen: false,
-        dialog: false,
-        x: 200,
-        y: 100,
-        width: 200,
-        height: 100,
-      },
-      outPath,
-    );
+    for (const [originX, originY] of [
+      [0, 0],
+      [-300, -150],
+    ] as const) {
+      origin = originX < 0 ? { originX, originY } : {};
+      await adapter.screenCapture.captureWindow(
+        {
+          id: "w1",
+          app: "editor",
+          title: "Editor",
+          pid: 100,
+          active: true,
+          minimized: false,
+          fullScreen: false,
+          dialog: false,
+          x: 200 + originX,
+          y: 100 + originY,
+          width: 200,
+          height: 100,
+        },
+        outPath,
+      );
 
-    const croppedMeta = await sharp(outPath).metadata();
-    expect(croppedMeta.width).toBe(400);
-    expect(croppedMeta.height).toBe(200);
-    const stats = await sharp(outPath).stats();
-    // Mean green channel >> red channel proves the 2x physical region was cropped, not the 1x red region
-    expect((stats.channels[1]?.mean ?? 0)).toBeGreaterThan(200);
-    expect((stats.channels[0]?.mean ?? 255)).toBeLessThan(20);
+      const croppedMeta = await sharp(outPath).metadata();
+      expect(croppedMeta.width).toBe(400);
+      expect(croppedMeta.height).toBe(200);
+      const stats = await sharp(outPath).stats();
+      // Mean green channel >> red channel proves the 2x physical region was cropped, not the 1x red region
+      expect((stats.channels[1]?.mean ?? 0)).toBeGreaterThan(200);
+      expect((stats.channels[0]?.mean ?? 255)).toBeLessThan(20);
+    }
   });
 
   it("scales Sight.lookAtWindowWithSom HiDPI crop + control rects + normalized mark centers while preserving VideoBufferWatch", async () => {

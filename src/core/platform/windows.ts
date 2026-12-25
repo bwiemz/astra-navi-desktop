@@ -63,9 +63,10 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
         : orderTold
           ? {}
           : { order: list.length - index }),
-      // Game and driver overlays are in that list too, often as big as the screen. The helper
-      // tells them apart; without its word only the window in use certainly hides what it covers.
-      ...(w["active"] === true || w["seeThrough"] === false
+      // Game and driver overlays are in that list too, often as big as the screen, and a terminal
+      // may be see-through while it is in use. The helper tells them apart; without its word only
+      // the window in use certainly hides what it covers.
+      ...(w["seeThrough"] === false || (w["active"] === true && w["seeThrough"] !== true)
         ? {}
         : { mayBeSeeThrough: true as const }),
       ...(typeof w["dpiScale"] === "number" && Number.isFinite(w["dpiScale"])
@@ -350,6 +351,8 @@ interface WinWorkerRequest {
   line: string;
   /** When its answer stops being of use to anyone, by `Date.now()`. */
   usefulUntil?: number;
+  /** When it is given up, by `Date.now()`, unless a helper that does answer has it by then. */
+  failsAt: number;
   resolve: (value: string) => void;
   reject: (error: Error) => void;
 }
@@ -494,7 +497,7 @@ export class PersistentWinWorker {
     while (!this.current && !this.disposed) {
       const request = this.waiting.shift();
       if (!request) return;
-      if (request.usefulUntil !== undefined && Date.now() >= request.usefulUntil) {
+      if (Date.now() >= Math.min(request.usefulUntil ?? Infinity, request.failsAt)) {
         request.reject(new Error(`Windows helper was busy too long for ${request.verb}.`));
         continue;
       }
@@ -516,7 +519,7 @@ export class PersistentWinWorker {
     const timeoutMs =
       this.answeredBy === proc
         ? this.requestTimeoutMs
-        : this.requestTimeoutMs + this.startAllowanceMs;
+        : Math.min(this.requestTimeoutMs + this.startAllowanceMs, request.failsAt - Date.now());
     const timer = setTimeout(() => {
       this.lose(proc, `Windows helper timed out on ${request.verb}.`);
       proc.kill();
@@ -541,6 +544,8 @@ export class PersistentWinWorker {
   /**
    * Asks the helper. `withinMs` is how long the answer is of use: a request still waiting for its
    * turn when that has passed is dropped, so that the ones after it do not wait for it as well.
+   * Any request is given up once a helper that hung and the start of another have had their time:
+   * where each new helper hangs as well, the requests that wait fail together, not one by one.
    */
   call(verb: string, payload: unknown, withinMs?: number): Promise<string> {
     this.ensureStarted();
@@ -554,6 +559,7 @@ export class PersistentWinWorker {
         resolve,
         reject,
         ...(withinMs !== undefined ? { usefulUntil: Date.now() + withinMs } : {}),
+        failsAt: Date.now() + 2 * this.requestTimeoutMs + this.startAllowanceMs,
       });
       this.sendNext();
     });
