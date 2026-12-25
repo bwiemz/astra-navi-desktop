@@ -553,7 +553,7 @@ export async function buildTurnNotesHelper(ctx: {
       `${item.id}@${item.updatedAt}`;
     const freshAll = found.filter(({ memory: item }) => !ctx.notesGiven.has(keyOf(item)));
     const nonSuperseded = allMemories
-      ? filterSupersededMemories(freshAll, allMemories, trimmed)
+      ? filterSupersededMemories(freshAll, allMemories, trimmed, userAddress)
       : freshAll;
     const fresh =
       activeCmiGate && nonSuperseded.length > 0 && !recallCmiGate
@@ -615,6 +615,7 @@ export async function buildTurnNotesHelper(ctx: {
         }),
         allMemories,
         trimmed,
+        userAddress,
       );
       const lexicalHits =
         activeCmiGate && rawLexicalHits.length > 0
@@ -633,7 +634,11 @@ export async function buildTurnNotesHelper(ctx: {
           !/\b(?:run|execute|install|delete|remove|open|start|restart|stop|make|create|convert|change|update|set)\b/i.test(
             trimmed,
           ) &&
-          lexicalHits.every((h) => h.memory.kind === "fact" || h.memory.kind === "project");
+          lexicalHits.every(
+            (h) =>
+              (h.memory.kind === "fact" || h.memory.kind === "project") &&
+              h.age?.outdated === undefined,
+          );
         sections.push(
           isPureFactQuestion
             ? `${describeRecalled(lexicalHits, userAddress)}\n(Saved note already answers this — reply directly from the note without running commands.)`

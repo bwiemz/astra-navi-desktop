@@ -26,8 +26,8 @@ import {
   normalizeProvenanceText,
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
-  sharedWordShare,
 } from "../memoryProvenance.ts";
+import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
 import { filterSupersededMemories } from "../recall.ts";
@@ -45,6 +45,7 @@ import {
   nearNote,
   replacesId,
   shownId,
+  standingOf,
   storedNoteId,
 } from "./memoryHelpers.ts";
 import type { ToolHost } from "./types.ts";
@@ -156,15 +157,15 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               orderedPool.push(m);
             }
             for (const cand of orderedPool) {
+              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
+              if (standing.someoneElse) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
-              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
-              const wordRel = sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45;
-              if (crossRef || polarityDiff || wordRel) {
+              if (crossRef || standing.related) {
                 implicitOld = cand;
                 break;
               }
@@ -389,24 +390,26 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               .filter((m) => m.kind === cleanInput.kind && isActiveMemory(m) && !isHeldForReview(m));
             const seenCandIds = new Set<string>();
             const supersedeCandidates: Memory[] = [];
+            const isAboutSomeoneElse = (m: Memory): boolean =>
+              standingOf(m.text, cleanInput.text, addressTerms).someoneElse;
             for (const entry of closestTop) {
               if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
                 seenCandIds.add(entry.memory.id);
-                supersedeCandidates.push(entry.memory);
+                if (!isAboutSomeoneElse(entry.memory)) supersedeCandidates.push(entry.memory);
               }
             }
             for (const m of sameKindActive) {
               if (supersedeCandidates.length >= 3) break;
               if (seenCandIds.has(m.id)) continue;
-              const wordRel = sharedWordShare(m.text, cleanInput.text, addressTerms) >= 0.45;
+              const standing = standingOf(m.text, cleanInput.text, addressTerms);
+              if (standing.someoneElse) continue;
               const crossRel = ownerReferencesOldNoteCrossScript(
                 m.text,
                 cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
-              const polarityRel = mayDisagree(cleanInput.text, m.text);
-              if (wordRel || crossRel || polarityRel) {
+              if (standing.related || crossRel) {
                 seenCandIds.add(m.id);
                 supersedeCandidates.push(m);
               }
@@ -414,13 +417,15 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
 
             let targetToSupersede: Memory | null = null;
             for (const cand of supersedeCandidates.slice(0, 3)) {
-              const polarityDiff = mayDisagree(cleanInput.text, cand.text);
+              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
                 ownerMessages,
                 addressTerms,
               );
+              const polarityDiff =
+                standing.denied || (crossRef && mayDisagree(cleanInput.text, cand.text));
               const shouldCheckContradiction =
                 unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
               if (!shouldCheckContradiction) continue;
@@ -438,7 +443,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               } else if (
                 !contradicts &&
                 (ownerCorrectionCue || unknown !== undefined) &&
-                sharedWordShare(cand.text, cleanInput.text, addressTerms) >= 0.45
+                standing.sameMatter
               ) {
                 contradicts = true;
               }
@@ -578,9 +583,16 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             rawFound.map((memory) => ({ memory })),
             host.memory.all(),
             queryForSupersede,
-          ).map((entry) => entry.memory);
+            host.userAddress?.(),
+          );
           return found.length > 0
-            ? found.map(formatMemory).join("\n")
+            ? found
+                .map(({ memory, age }) =>
+                  age?.outdated
+                    ? `${formatMemory(memory)} ${describeNoteAge(age)}`
+                    : formatMemory(memory),
+                )
+                .join("\n")
             : "Nothing saved matches that.";
         },
       ),

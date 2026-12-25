@@ -36,9 +36,13 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
+import { describeNoteAge, noteSuccession, type NoteAge } from "./memory/noteSuccession.ts";
+import { isHistoricalMemoryQuery } from "./memory/pastQuestion.ts";
 import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
+
+export { isHistoricalMemoryQuery };
 
 export interface RecallChannelScores {
   semantic: number;
@@ -56,6 +60,8 @@ export interface Recalled {
   channels?: RecallChannelScores;
   /** Graph hop distance (0 = direct hit, 1 = 1-hop neighbor, 2 = 2-hop neighbor). */
   graphHops?: number;
+  /** Set when a newer note bears on this one (see `filterSupersededMemories`). */
+  age?: NoteAge;
 }
 
 export interface RelevantOptions {
@@ -1343,181 +1349,39 @@ export async function onlyNew(
   return fresh;
 }
 
-const HISTORICAL_MEMORY_QUERY_RE =
-  /\b(?:before\b|previously|formerly|used?\s+to|earlier\b|prior\b|old\b|former\b|past\b|previous\b|original(?:ly)?\b|histor(?:y|ical)|timeline|what\s+was\b|where\s+was\b|when\s+i\s+lived|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d|in\s+20\d\d)\b|以前|前に|之前/i;
-
-/** Returns true when a user query asks about historical/past state rather than current state. */
-export function isHistoricalMemoryQuery(query: string): boolean {
-  return HISTORICAL_MEMORY_QUERY_RE.test(query);
-}
-
-const SUPERSEDE_TRANSITION_PATTERNS: readonly RegExp[] = [
-  /\b(?:switched|moved|relocated|upgraded|migrated|changed)\b[^.!?\n]{0,60}\bfrom\s+([a-z0-9][a-z0-9 ._-]{1,30}?)\s+to\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
-  /\breplaced\s+(?:the\s+|my\s+|old\s+)?([a-z0-9][a-z0-9 ._-]{1,30}?)\s+with\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
-];
-
-const RELOCATION_TO_RE =
-  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const LIVED_IN_CITY_RE =
-  /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SUPERSEDE_STOPWORDS = new Set([
-  "captain",
-  "owner",
-  "user",
-  "from",
-  "with",
-  "into",
-  "that",
-  "this",
-  "main",
-  "switched",
-  "moved",
-  "relocated",
-  "upgraded",
-  "migrated",
-  "changed",
-  "replaced",
-  "runs",
-  "uses",
-  "lives",
-  "lived",
-]);
-
-function escapeRegExpTerm(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function extractSupersedeTransition(text: string): { from: string; to: string } | null {
-  for (const re of SUPERSEDE_TRANSITION_PATTERNS) {
-    const m = re.exec(text);
-    const from = m?.[1]?.trim().toLowerCase() ?? "";
-    const to = m?.[2]?.trim().toLowerCase() ?? "";
-    if (from.length >= 2 && to.length >= 2 && from !== to) {
-      return { from, to };
-    }
-  }
-  return null;
-}
-
 /**
- * Filters out older facts explicitly superseded by a newer active clean transition fact
- * (e.g. `"switched the main workstation from Ubuntu to Arch Linux"` superseding
- * `"main workstation runs Ubuntu 22.04"`, or `"moved to Dubai"` superseding `"lives/lived in Mexico City"`)
- * for current-state queries while preserving full historical notes whenever the user asks about the past.
+ * Leaves out notes a newer note has overtaken (see `memory/noteSuccession.ts`) from an answer
+ * about how things are now. A question about someone's past keeps them. Notes that stay although
+ * a newer one bears on them carry their age, so an old home never reads as the present one.
  */
 export function filterSupersededMemories<T extends { memory: Memory }>(
   hits: readonly T[],
   allMemories: readonly Memory[],
   query: string,
-): T[] {
-  if (hits.length === 0 || isHistoricalMemoryQuery(query)) return [...hits];
-
-  const orderById = new Map<string, number>();
-  allMemories.forEach((m, idx) => orderById.set(m.id, idx));
-
-  const transitions: {
-    memory: Memory;
-    updatedMs: number;
-    order: number;
-    fromRe: RegExp;
-    toRe: RegExp;
-    domainTokens: Set<string>;
-  }[] = [];
-
-  const relocations: {
-    memory: Memory;
-    updatedMs: number;
-    order: number;
-    newCityLower: string;
-  }[] = [];
-
-  for (const mem of allMemories) {
-    if (
-      !isActiveMemory(mem) ||
-      mem.quarantined === true ||
-      isUntrustedOrLocalOnlyMemory({ ...mem, quarantined: false })
-    ) {
-      continue;
-    }
-    const updatedMs = Date.parse(mem.updatedAt);
-    const safeUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : 0;
-    const order = orderById.get(mem.id) ?? -1;
-
-    const reloc = RELOCATION_TO_RE.exec(mem.text);
-    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
-    if (newCity.length >= 2) {
-      relocations.push({
-        memory: mem,
-        updatedMs: safeUpdatedMs,
-        order,
-        newCityLower: newCity,
-      });
-    }
-
-    const tr = extractSupersedeTransition(mem.text);
-    if (!tr) continue;
-    const domainTokens = new Set(
-      meaningfulTokens(mem.text)
-        .map((t) => t.toLowerCase())
-        .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t)),
-    );
-    transitions.push({
-      memory: mem,
-      updatedMs: safeUpdatedMs,
-      order,
-      fromRe: new RegExp(`\\b${escapeRegExpTerm(tr.from)}\\b`, "i"),
-      toRe: new RegExp(`\\b${escapeRegExpTerm(tr.to)}\\b`, "i"),
-      domainTokens,
+  userAddress?: string,
+): (T & { age?: NoteAge })[] {
+  if (hits.length === 0) return [];
+  const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
+  const { replacedBy, ages } = noteSuccession(
+    hits.map((hit) => hit.memory),
+    allMemories,
+    order,
+    userAddress,
+  );
+  const past = isHistoricalMemoryQuery(query);
+  return hits
+    .filter((hit) => past || !replacedBy.has(hit.memory.id))
+    .map((hit) => {
+      const age = ages.get(hit.memory.id);
+      return age ? { ...hit, age } : hit;
     });
-  }
-
-  if (transitions.length === 0 && relocations.length === 0) return [...hits];
-
-  return hits.filter((entry) => {
-    const cand = entry.memory;
-    if ((cand.kind as string) === "owner_rule") return true;
-    const candMs = Date.parse(cand.updatedAt);
-    const candTime = Number.isFinite(candMs) ? candMs : 0;
-    const candOrder = orderById.get(cand.id) ?? -1;
-
-    const livedMatch = LIVED_IN_CITY_RE.exec(cand.text);
-    const oldCity = livedMatch?.[1]?.trim().toLowerCase() ?? "";
-    if (oldCity.length >= 2) {
-      for (const rel of relocations) {
-        if (rel.memory.id === cand.id) continue;
-        const newer =
-          rel.updatedMs > candTime || (rel.updatedMs === candTime && rel.order > candOrder);
-        if (!newer) continue;
-        if (rel.newCityLower !== oldCity && !cand.text.toLowerCase().includes(rel.newCityLower)) {
-          return false;
-        }
-      }
-    }
-
-    const candTokens = meaningfulTokens(cand.text)
-      .map((t) => t.toLowerCase())
-      .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t));
-
-    for (const tr of transitions) {
-      if (tr.memory.id === cand.id) continue;
-      const newer =
-        tr.updatedMs > candTime || (tr.updatedMs === candTime && tr.order > candOrder);
-      if (!newer) continue;
-      if (!tr.fromRe.test(cand.text) || tr.toRe.test(cand.text)) continue;
-      const sharesDomain = candTokens.some((tok) => tr.domainTokens.has(tok));
-      if (sharesDomain) return false;
-    }
-    return true;
-  });
 }
 
 /** Writes recalled memories as the short block put after the user's message with out-of-band 6-class badges. */
 export function describeRecalled(recalled: readonly Recalled[], userAddress?: string): string {
   const forUser = replaceInternalCaptain("for Captain", userAddress);
   return recalled
-    .map(({ memory }) => {
+    .map(({ memory, age }) => {
       const points = memory.points.slice(-POINTS_SHOWN).join("; ");
       const badge = deriveProvenanceEnvelope(memory).badge;
       switch (memory.kind) {
@@ -1526,7 +1390,7 @@ export function describeRecalled(recalled: readonly Recalled[], userAddress?: st
         case "skill":
           return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"} ${badge}`;
         default:
-          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text} ${badge}`;
+          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text}${age ? ` ${describeNoteAge(age)}` : ""} ${badge}`;
       }
     })
     .join("\n");
@@ -1547,7 +1411,10 @@ export function describeRecalledForTurn(
     PURE_FACT_QUESTION_RE.test(userQuery) &&
     !ACTION_VERB_IN_QUESTION_RE.test(userQuery) &&
     recalled.length > 0 &&
-    recalled.every((h) => h.memory.kind === "fact" || h.memory.kind === "project");
+    recalled.every(
+      (h) =>
+        (h.memory.kind === "fact" || h.memory.kind === "project") && h.age?.outdated === undefined,
+    );
   return isPureFactQuestion
     ? `${described}\n(Saved note already answers this — reply directly from the note without running commands.)`
     : described;

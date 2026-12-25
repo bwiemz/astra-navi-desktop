@@ -10,6 +10,7 @@ import {
 import { deriveProvenanceEnvelope, provenanceMark } from "../memoryProvenance.ts";
 import { searchableText, tokenize } from "../memoryText.ts";
 import type { HerStore } from "../store.ts";
+import { describeNoteAge, noteSuccession } from "./noteSuccession.ts";
 import {
   detectMemoryPoisoning,
   hasConnectorOrLocalOnlyTag,
@@ -428,15 +429,30 @@ export function buildMemorySnapshot(
   }
 
   const orderedCandidates = [...pinned, ...always, ...recent];
-  const supersededIds = findSupersededSnapshotNoteIds(orderedCandidates, insertionOrder);
-  const shownIds = new Set<string>();
+  const { replacedBy, ages } = noteSuccession(
+    orderedCandidates,
+    orderedCandidates,
+    insertionOrder,
+    userAddress,
+  );
+  const byId = new Map(orderedCandidates.map((memory) => [memory.id, memory]));
+  // A newer note stands where the one it overtook stood, so the length limit never drops both.
+  const standing = new Set<Memory>();
   for (const memory of orderedCandidates) {
-    if (supersededIds.has(memory.id)) continue;
+    let current = memory;
+    for (let id = replacedBy.get(memory.id); id !== undefined; id = replacedBy.get(id)) {
+      current = byId.get(id) ?? current;
+    }
+    standing.add(current);
+  }
+  const shownIds = new Set<string>();
+  for (const memory of standing) {
     const pointsSuffix =
       memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
     const mark = provenanceMark(inferProvenanceClass(memory));
     const badge = deriveProvenanceEnvelope(memory).badge;
-    const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix} ${badge}`;
+    const age = ages.get(memory.id);
+    const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}${age ? ` ${describeNoteAge(age)}` : ""} ${badge}`;
     if (used + line.length > maxChars) break;
     lines.push(line);
     used += line.length + 1;
@@ -855,117 +871,4 @@ export function lexicalTrigramRecall(
     .sort((a, b) => b.score - a.score || b.updatedMs - a.updatedMs)
     .slice(0, limit)
     .map(({ memory, score }) => ({ memory, score }));
-}
-
-const SNAPSHOT_SWITCH_RE =
-  /\b(?:switched|moved|changed|migrated|upgraded|replaced|transitioned)\b[^.!?\n]{0,60}\bfrom\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\s+to\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\b/i;
-
-const SNAPSHOT_RELOCATED_TO_RE =
-  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SNAPSHOT_LIVED_IN_RE = /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SNAPSHOT_SUBJECT_STOP = new Set([
-  "captain",
-  "owner",
-  "user",
-  "main",
-  "from",
-  "that",
-  "this",
-  "with",
-  "switched",
-  "moved",
-  "changed",
-  "migrated",
-  "upgraded",
-  "replaced",
-  "transitioned",
-]);
-
-function escapeSnapshotRe(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function snapshotSubjectTokens(text: string, excludeWords: ReadonlySet<string>): Set<string> {
-  const out = new Set<string>();
-  for (const m of text.toLowerCase().matchAll(/[a-z0-9]{4,}/g)) {
-    const word = m[0];
-    if (!SNAPSHOT_SUBJECT_STOP.has(word) && !excludeWords.has(word)) out.add(word);
-  }
-  return out;
-}
-
-function isSnapshotNoteStrictlyNewer(
-  candidateNewer: Memory,
-  candidateOlder: Memory,
-  insertionOrder: ReadonlyMap<string, number>,
-): boolean {
-  const newerMs = Date.parse(candidateNewer.updatedAt);
-  const olderMs = Date.parse(candidateOlder.updatedAt);
-  if (Number.isFinite(newerMs) && Number.isFinite(olderMs) && newerMs !== olderMs) {
-    return newerMs > olderMs;
-  }
-  const cmp = candidateNewer.updatedAt.localeCompare(candidateOlder.updatedAt);
-  if (cmp !== 0) return cmp > 0;
-  return (insertionOrder.get(candidateNewer.id) ?? 0) > (insertionOrder.get(candidateOlder.id) ?? 0);
-}
-
-/**
- * Non-destructively identifies older notes in a `snapshot()` candidate list that are explicitly
- * superseded by a strictly newer `"switched/moved/changed ... from X to Y"` note (verified by
- * `updatedAt` with `insertionOrder` tie-break, matching `filterSupersededMemories`) of the same
- * kind sharing at least one subject token, so older high-hit or pinned transition notes never
- * hide strictly newer facts.
- */
-export function findSupersededSnapshotNoteIds(
-  candidates: readonly Memory[],
-  insertionOrder: ReadonlyMap<string, number>,
-): Set<string> {
-  const superseded = new Set<string>();
-  for (let i = 0; i < candidates.length; i += 1) {
-    const newer = candidates[i];
-    if (!newer) continue;
-    const reloc = SNAPSHOT_RELOCATED_TO_RE.exec(newer.text);
-    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
-    if (newCity.length >= 2) {
-      for (let j = 0; j < candidates.length; j += 1) {
-        if (j === i) continue;
-        const older = candidates[j];
-        if (!older || older.kind !== newer.kind || older.pinned === true) continue;
-        if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
-        const past = SNAPSHOT_LIVED_IN_RE.exec(older.text);
-        const oldCity = (past?.[1] ?? "").trim().toLowerCase();
-        if (
-          oldCity.length >= 2 &&
-          oldCity !== newCity &&
-          !older.text.toLowerCase().includes(newCity)
-        ) {
-          superseded.add(older.id);
-        }
-      }
-    }
-    const match = SNAPSHOT_SWITCH_RE.exec(newer.text);
-    if (!match?.[1] || !match[2]) continue;
-    const oldVal = match[1].trim().toLowerCase();
-    const newVal = match[2].trim().toLowerCase();
-    if (oldVal === newVal || oldVal.length < 3) continue;
-    const exclude = new Set([...oldVal.split(/\s+/), ...newVal.split(/\s+/)]);
-    const subjectTokens = snapshotSubjectTokens(newer.text, exclude);
-    if (subjectTokens.size === 0) continue;
-    const oldRe = new RegExp(`\\b${escapeSnapshotRe(oldVal)}\\b`, "i");
-    const newRe = new RegExp(`\\b${escapeSnapshotRe(newVal)}\\b`, "i");
-    for (let j = 0; j < candidates.length; j += 1) {
-      if (j === i) continue;
-      const older = candidates[j];
-      if (!older || older.kind !== newer.kind || older.pinned === true) continue;
-      if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
-      if (!oldRe.test(older.text) || newRe.test(older.text)) continue;
-      const olderLower = older.text.toLowerCase();
-      if ([...subjectTokens].some((tok) => olderLower.includes(tok))) {
-        superseded.add(older.id);
-      }
-    }
-  }
-  return superseded;
 }
