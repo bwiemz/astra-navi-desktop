@@ -36,6 +36,17 @@ export function problemWords(error: unknown): FailureWords | null {
   return MACHINE_WORDS.find(([pattern]) => pattern.test(text))?.[1] ?? null;
 }
 
+/** The machine's own words, for those who want them; `null` when the error came with a sentence. */
+export const machineWords = (error: unknown): string | null =>
+  problemWords(error) ? said(error) : null;
+
+/** One sentence for a change that could not be saved: that it was not, and why. */
+export function notSavedText(error: unknown): string {
+  const plain = problemWords(error)?.sentence;
+  const why = plain ? plain.charAt(0).toLowerCase() + plain.slice(1) : said(error);
+  return why ? `Your change was not saved: ${why}` : "Your change was not saved.";
+}
+
 /** Why something failed, in one sentence. A machine's own message follows it in brackets. */
 export function ipcErrorText(error: unknown, fallback: string): string {
   const text = said(error);

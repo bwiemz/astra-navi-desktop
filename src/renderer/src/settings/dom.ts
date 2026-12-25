@@ -1,6 +1,6 @@
 import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
-export { ipcErrorText, problemWords } from "./errorWords.ts";
+export { ipcErrorText, machineWords, notSavedText, problemWords } from "./errorWords.ts";
 
 declare global {
   interface Window {
@@ -23,6 +23,7 @@ let help: () => void = () => undefined;
 document.getElementById("saved-again")?.addEventListener("click", () => {
   saved.classList.remove("on");
   element("saved-again").hidden = true;
+  element("saved-details").hidden = true;
   help();
 });
 
@@ -31,20 +32,34 @@ export function stamp(text: string, failed = false): void {
   saved.textContent = text;
   saved.classList.toggle("failed", failed);
   saved.classList.add("on");
-  const again = document.getElementById("saved-again");
-  if (again) again.hidden = true;
+  for (const id of ["saved-again", "saved-details"]) {
+    const extra = document.getElementById(id);
+    if (extra) extra.hidden = true;
+  }
   window.clearTimeout(savedTimer);
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 8000 : 1600);
 }
 
-/** The same with the one button that helps. It stays until it is pressed or something else is said. */
-export function stampProblem(text: string, button: string, press: () => void): void {
+/**
+ * The same with the one button that helps, and the machine's own words folded away beside it. It
+ * stays until the button is pressed or something else is said.
+ */
+export function stampProblem(
+  text: string,
+  button: string,
+  press: () => void,
+  machine: string | null = null,
+): void {
   stamp(text, true);
   window.clearTimeout(savedTimer);
   const again = element<HTMLButtonElement>("saved-again");
   again.textContent = button;
   again.hidden = false;
   help = press;
+  const details = element<HTMLDetailsElement>("saved-details");
+  details.open = false;
+  details.hidden = machine === null;
+  element("saved-machine").textContent = machine ?? "";
 }
 
 /**
