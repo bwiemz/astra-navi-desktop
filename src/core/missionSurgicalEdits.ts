@@ -1,3 +1,4 @@
+import { readCodeValues } from "./codeSettings.ts";
 import { lineEnding, lineNumberAt, lineStartOffsets, splitRawLines, stripEol } from "./editableText.ts";
 import { describeSpans, mergeSpans, spansInclude, type LineSpan } from "./missionLineRefs.ts";
 import {
@@ -268,6 +269,11 @@ function setValue(lines: EditableLines, key: string | undefined, value: string):
   }
   const setting = found[0];
   if (!setting) return null;
+  if (setting.kind === "expression") {
+    refuse(
+      `"${settingName(setting)}" on line ${setting.line} of "${name}" is not one plain value but a calculation or several things, so I can't set it. Write: Replace "old text" with "new text" on line ${setting.line} of ${name}. File left untouched.`,
+    );
+  }
   if (setting.kind !== "value") {
     refuse(`"${settingName(setting)}" on line ${setting.line} of "${name}" holds more than one value, so I can't set it to a single one; file left untouched.`);
   }
@@ -277,36 +283,48 @@ function setValue(lines: EditableLines, key: string | undefined, value: string):
   return splice(text, [setting], text[setting.start - 1] === ":" && settingsFormat(name) === "yaml" ? ` ${written.text}` : written.text);
 }
 
+/** Which of the hits (in the order of the text) stand inside one of the spans. */
+function hitsInside(hits: readonly Occurrence[], spans: Iterable<Occurrence>): Set<Occurrence> {
+  const inside = new Set<Occurrence>();
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  let next = 0;
+  let reach = -1;
+  for (const hit of hits) {
+    for (; next < sorted.length && (sorted[next]?.start ?? 0) <= hit.start; next += 1) reach = Math.max(reach, sorted[next]?.end ?? 0);
+    if (reach >= hit.end) inside.add(hit);
+  }
+  return inside;
+}
+
 /** "from 30 to 60", where the words before may name the setting that holds the 30. */
 function replaceWhole(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
   const { text, name } = lines;
-  const settings = readSettings(text, name).filter((s) => s.kind !== "group");
-  const within = (s: Setting): Occurrence[] => occurrences(text, find, true, s.start, s.end);
+  const code = settingsFormat(name) === "code" ? readCodeValues(text, name) : null;
+  const settings = (code?.settings ?? readSettings(text, name)).filter((s) => s.kind !== "group");
   const key = contextKey === undefined ? undefined : plainKey(contextKey);
   if (key !== undefined && contextKey !== undefined) {
     const named = settings.filter((s) => plainKey(s.path[s.path.length - 1] ?? "") === key || findSettings([s], contextKey).found.length > 0);
     const scoped = named.filter((s) => lines.allowed(s.line));
     if (scoped.length > 0) {
-      const spots = scoped.flatMap(within);
+      const spots = scoped.flatMap((s) => occurrences(text, find, true, s.start, s.end));
       if (spots.length > 0) return splice(text, spots, replacement);
       const now = scoped.filter((s) => s.kind === "value").slice(0, 3).map((s) => `${quoted(s.value)} on line ${s.line}`).join(", ");
       refuse(`"${contextKey}" is ${now || "something else"} in "${name}", not ${quoted(find)}; file left untouched.`);
     }
     const word = new RegExp(`(?<!\\w)${escapeRegExp(contextKey)}(?!\\w)`, "i");
-    const mentioned = splitRawLines(text).flatMap((line, i) => (word.test(line) ? [i + 1] : []));
-    const spots = lines.inScope(occurrences(text, find, true)).filter((s) => mentioned.includes(lines.lineAt(s.start)));
+    const mentioned = new Set(splitRawLines(text).flatMap((line, i) => (word.test(line) ? [i + 1] : [])));
+    const spots = lines.inScope(occurrences(text, find, true)).filter((s) => mentioned.has(lines.lineAt(s.start)));
     if (spots.length > 0) return splice(text, spots, replacement);
-    if (mentioned.length > 0) {
+    if (mentioned.size > 0) {
       refuse(`${quoted(find)} was not found next to "${contextKey}" ${lines.where}; file left untouched.`);
     }
   }
   const hits = occurrences(text, find, true);
-  // A comment such as "; was 80" behind the value stays as it is.
-  const spots = lines.inScope(hits).filter((spot) => {
-    const line = lines.lineAt(spot.start);
-    const holders = settings.filter((s) => s.line === line && within(s).length > 0);
-    return holders.length === 0 || holders.some((s) => spot.start >= s.start && spot.end <= s.end);
-  });
+  // A comment such as "; was 80" behind the value stays as it is. In code, only a comment is one.
+  const inValue = hitsInside(hits, settings);
+  const comments = code ? hitsInside(hits, code.comments.map(([start, end]) => ({ start, end }))) : null;
+  const valueLines = new Set([...inValue].map((s) => lines.lineAt(s.start)));
+  const spots = lines.inScope(hits).filter((s) => inValue.has(s) || !valueLines.has(lines.lineAt(s.start)) || comments?.has(s) === false);
   if (spots.length === 0) {
     const inWords = occurrences(text, find, false).some((s) => lines.allowed(lines.lineAt(s.start)));
     refuse(

@@ -1,3 +1,4 @@
+import { readCodeValues, writeCodeValue, type CodeFamily } from "./codeSettings.ts";
 import { lineEnding, splitRawLines } from "./editableText.ts";
 
 /**
@@ -12,14 +13,19 @@ export interface Setting {
   /** Section or parent keys first, the key itself last. Items of a list appear as "[0]". */
   readonly path: readonly string[];
   readonly line: number;
-  /** "group": holds other settings; "list": a list or inline table; "block": text over several lines. */
-  readonly kind: "value" | "list" | "group" | "block";
+  /**
+   * "group": holds other settings; "list": a list or inline table; "block": text over several
+   * lines; "expression": more than one plain value, such as a calculation.
+   */
+  readonly kind: "value" | "list" | "group" | "block" | "expression";
   /** As a reader would say it: without quotes, comments or trailing commas. */
   readonly value: string;
   /** Where the value stands in the text, quotes included. */
   readonly start: number;
   readonly end: number;
   readonly quote: string;
+  /** Set for scripts, style sheets and markup, which write their values in ways of their own. */
+  readonly family?: CodeFamily;
 }
 
 const FORMAT_BY_EXTENSION: Readonly<Record<string, SettingsFormat>> = {
@@ -153,7 +159,7 @@ const REST_AFTER_QUOTED_RE = /^\s*[,;)]*\s*(?:(?:#|;|\/\/|\/\*|--).*)?$/;
 /** Reads one value that starts at `start` and may go on to `limit` (the end of its line). */
 function valueSpot(text: string, start: number, limit: number, format: SettingsFormat): ValueSpot {
   const first = text[start] ?? "";
-  if (first === '"' || first === "'" || (first === "`" && format === "code")) {
+  if (first === '"' || first === "'") {
     const end = quotedEnd(text, start, limit, format !== "ini");
     if (end > 0 && REST_AFTER_QUOTED_RE.test(text.slice(end, limit))) {
       const inner = text.slice(start + 1, end - 1);
@@ -170,7 +176,6 @@ function valueSpot(text: string, start: number, limit: number, format: SettingsF
         ? null
         : /\s(?:#|;|\/\/|\/\*).*$/;
   if (comment) raw = raw.replace(comment, "");
-  if (format === "code" || format === "json") raw = raw.replace(/\s*[,;]+\s*$/, "");
   raw = raw.trimEnd();
   return { end: start + raw.length, value: raw, quote: "" };
 }
@@ -179,7 +184,8 @@ const MARKDOWN_TITLE_RE = /^#\s+(.*?\S)\s*#*\s*$/;
 const SECTION_RE = /^\s*\[{1,2}\s*([^[\]]+?)\s*\]{1,2}\s*(?:[#;].*)?$/;
 const PLAIN_ASSIGNMENT_RE = /^(\s*(?:export\s+|[-*]\s+)?)(["']?)([^\s=:#;"'[\]{}<>(][^=:"'{}<>]*?)\2(\s*(?:=|:(?=\s|$))\s*)/;
 const INI_ASSIGNMENT_RE = /^(\s*(?:export\s+)?)(["']?)([^\s=:#;"'[\]{}][^=:"'{}]*?)\2(\s*[=:]\s*)/;
-const CODE_ASSIGNMENT_RE = /(^|[\s,{(;])(["'`]?)([A-Za-z_$][\w$.-]*)\2(\s*(?:=(?![=>])|:(?![:/=]))\s*)/;
+/** "host: a, port: 80" on one line of a note. */
+const SEVERAL_SETTINGS_RE = /[,;]\s*[\w.-]+(?:\s*=|:\s)/;
 
 function readLineSettings(text: string, format: SettingsFormat, markdown = false): Setting[] {
   const out: Setting[] = [];
@@ -197,7 +203,7 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
       out.push({ path: ["title"], line: index + 1, kind: "value", value: title, start, end: start + title.length, quote: "" });
       return;
     }
-    const lead = format === "code" ? /^\s*(?:\/\/|\/?\*|#(?!define))/ : format === "text" ? /^\s*(?:#|\/\/)/ : /^\s*[#;]/;
+    const lead = format === "text" ? /^\s*(?:#|\/\/)/ : /^\s*[#;]/;
     if (!body.trim() || lead.test(body)) return;
     if (format === "ini" || format === "toml" || format === "env") {
       const heading = SECTION_RE.exec(body)?.[1];
@@ -206,15 +212,14 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
         return;
       }
     }
-    const re = format === "code" || format === "json" ? CODE_ASSIGNMENT_RE : format === "text" ? PLAIN_ASSIGNMENT_RE : INI_ASSIGNMENT_RE;
-    const m = re.exec(body);
+    const m = (format === "text" ? PLAIN_ASSIGNMENT_RE : INI_ASSIGNMENT_RE).exec(body);
     if (!m) return;
     const start = lineStart + m.index + m[0].length;
     const limit = lineStart + body.length;
     const spot = valueSpot(text, start, limit, format);
     const key = (m[3] ?? "").trim();
-    const nested = format === "code" || format === "toml" ? key.split(".") : [key];
-    const kind = format !== "text" && spot.quote === "" && /^[[{]/.test(spot.value) ? "list" : "value";
+    const nested = format === "toml" ? key.split(".") : [key];
+    const kind = spot.quote !== "" ? "value" : format === "text" ? (SEVERAL_SETTINGS_RE.test(spot.value) ? "expression" : "value") : /^[[{]/.test(spot.value) ? "list" : "value";
     out.push({ path: [...section, ...nested], line: index + 1, kind, value: spot.value, start, end: spot.end, quote: spot.quote });
   });
   return out;
@@ -311,17 +316,19 @@ function readYamlSettings(text: string): Setting[] {
   });
 }
 
-export function readSettings(text: string, fileName: string): Setting[] {
+export function readSettings(text: string, fileName: string): readonly Setting[] {
   const format = settingsFormat(fileName);
-  if (format === "json") return readJsonSettings(text) ?? readLineSettings(text, "json");
+  if (format === "code") return readCodeValues(text, fileName).settings;
+  // Not quite JSON still reads like code: names with values between brackets and commas.
+  if (format === "json") return readJsonSettings(text) ?? readCodeValues(text, fileName).settings;
   if (format === "yaml") return readYamlSettings(text);
   // The first heading of a Markdown file is its title.
   return readLineSettings(text, format, /\.md$/i.test(fileName));
 }
 
-/** Case, spaces, "_", "-" and "." make no difference to what a key is called. */
+/** Case, spaces, "_", "-", "." and a "$" in front make no difference to what a key is called. */
 export function plainKey(name: string): string {
-  return name.toLowerCase().replace(/[\s_.-]+/g, "");
+  return name.toLowerCase().replace(/^[$@]+(?=\w)|[\s_.-]+/g, "");
 }
 
 function singular(name: string): string {
@@ -406,9 +413,10 @@ export function writeSettingValue(
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string } {
   const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value);
   const { quote } = setting;
+  if (format === "code") return writeCodeValue(setting, value);
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
-  if (quote === '"' || quote === "`") {
-    return { ok: true, text: `${quote}${format === "ini" ? value : value.replace(/\\/g, "\\\\").replaceAll(quote, `\\${quote}`)}${quote}` };
+  if (quote === '"') {
+    return { ok: true, text: `"${format === "ini" ? value : value.replace(/\\/g, "\\\\").replaceAll('"', '\\"')}"` };
   }
   if (quote === "'") {
     if (!value.includes("'")) return { ok: true, text: `'${value}'` };
@@ -421,10 +429,6 @@ export function writeSettingValue(
       return { ok: true, text: value === "" || /^[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) ? JSON.stringify(value) : value };
     case "env":
       return { ok: true, text: /[\s#"'$`]/.test(value) ? JSON.stringify(value) : value };
-    case "code":
-      return /^[\w.+-]+$/.test(value)
-        ? { ok: true, text: value }
-        : { ok: false, error: `The value there is not text in quotes, so I do not know how to write "${value}" there.` };
     default:
       return { ok: true, text: value };
   }

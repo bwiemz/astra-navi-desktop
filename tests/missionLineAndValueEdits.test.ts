@@ -2,29 +2,7 @@ import { describe, expect, it } from "vitest";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { decodeTextFile } from "../src/core/editableText.ts";
 import { computeSurgicalDiffSummary } from "../src/core/missionDiff.ts";
-import { applySurgicalEditToText, type SurgicalFileEdit } from "../src/core/missionSurgicalEdits.ts";
-
-/** What a goal does to one file: the new text, or the reason it is refused. */
-function result(goal: string, file: string, before: string): string {
-  const plan = decomposeNaturalLanguageGoal({ goal });
-  let text = before;
-  let edited = false;
-  for (const node of plan.nodes) {
-    const inputs = node.scopedInputs ?? {};
-    const intent = inputs["editIntent"] as { reason?: string } | undefined;
-    if (intent) return `REFUSED ${intent.reason ?? ""}`;
-    if (inputs["phase"] === "needs_clearer_goal") return `REFUSED ${String(inputs["reason"])}`;
-    if (node.capability !== "CodeAct") continue;
-    for (const edit of inputs["edits"] as SurgicalFileEdit[]) {
-      if (edit.relativePath !== file) continue;
-      const applied = applySurgicalEditToText(text, edit);
-      if (!applied.ok) return `REFUSED ${applied.error}`;
-      text = applied.nextContent;
-      edited = true;
-    }
-  }
-  return edited ? text : "NO EDIT";
-}
+import { goalOnFile as result } from "./helpers/missionGoalText.ts";
 
 describe("setting a value", () => {
   it.each([
