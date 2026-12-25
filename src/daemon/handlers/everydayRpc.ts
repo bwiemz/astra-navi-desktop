@@ -3,7 +3,7 @@ import type { ApprovalDesk } from "../../core/missionApproval.ts";
 import { memoryInspectorItem } from "../../core/learned.ts";
 import { NOTE_KINDS, type MemoryKind, type MemoryStore } from "../../core/memory.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
-import type { SnapshotUndoManager } from "../../core/snapshotUndo.ts";
+import type { SnapshotRecord, SnapshotUndoManager } from "../../core/snapshotUndo.ts";
 import { orderSentence, type StandingOrders } from "../../core/standingOrders.ts";
 import {
   ACTIVITY_PAGE,
@@ -68,7 +68,15 @@ export function snoozedUntil(dueAt: string, by: SnoozeChoice, now: Date): Date {
   return until;
 }
 
-/** Which of these changes can be taken back: a copy from before is still kept, and not all used. */
+/** What became of each of these copies from before a change. */
+function undoState({ undoneAt, undoneBut, putBack }: SnapshotRecord): ActivityUndoState | null {
+  if (!undoneAt) return putBack ? "partly" : "possible";
+  if (!undoneBut) return "undone";
+  // Nothing could be put back, and nothing ever will be: there is nothing to say of an undo.
+  return putBack ? "undoneInPart" : null;
+}
+
+/** Which of these changes can be taken back, or were: those of which a copy is still kept. */
 async function undoStates(
   entries: readonly ActionEntry[],
   undo: Pick<SnapshotUndoManager, "listSnapshots"> | null,
@@ -78,9 +86,8 @@ async function undoStates(
   if (wanted.size === 0 || !undo) return states;
   // Without her data opened no copy is kept, and none can be listed: then nothing is offered.
   for (const record of await undo.listSnapshots(MAX_ACTIVITY).catch(() => [])) {
-    if (!wanted.has(record.snapshotId)) continue;
-    const { undoneAt, putBack } = record;
-    states.set(record.snapshotId, undoneAt ? "undone" : putBack ? "partly" : "possible");
+    const state = wanted.has(record.snapshotId) ? undoState(record) : null;
+    if (state !== null) states.set(record.snapshotId, state);
   }
   return states;
 }

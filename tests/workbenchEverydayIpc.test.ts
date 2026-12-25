@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
-import type { EverydayMethod } from "../src/shared/everyday.ts";
+import { ACTIVITY_UNDO_STATES, type EverydayMethod } from "../src/shared/everyday.ts";
 
 /**
  * Between the Workbench page and her daemon: only the Workbench window is answered, only what is
@@ -87,7 +87,7 @@ describe("the everyday pages' channels", () => {
   });
 
   it("lets her record through with every state an undo can be in", async () => {
-    const entries = (["possible", "partly", "undone"] as const).map((state) => ({
+    const entries = ACTIVITY_UNDO_STATES.map((state) => ({
       key: state,
       at: "2026-12-01T10:00:00.000Z",
       tool: "write_file",

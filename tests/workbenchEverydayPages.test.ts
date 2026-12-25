@@ -482,6 +482,23 @@ describe("the Activity page", () => {
     expect(undone).toEqual(["snap-a"]);
   });
 
+  it("offers nothing more where the rest can never be put back", async () => {
+    const entries = [
+      entry("a", { undo: { id: "snap-a", state: "undoneInPart" } }),
+      entry("b", { undo: { id: "snap-b", state: "possible" } }),
+    ];
+    await open(() => ({ ok: true, entries, more: false }));
+    expect(rows()[0]?.textContent).toContain("Taken back in part");
+    expect(rows()[0]?.querySelector("button")).toBeNull();
+    const choose = page.root.querySelector("select");
+    if (!choose) throw new Error("no choice");
+    choose.value = "undo";
+    choose.dispatchEvent(new page.win.Event("change", { bubbles: true }));
+    await settled();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.querySelector("button")).not.toBeNull();
+  });
+
   it("keeps the rows that did not change while new ones arrive", async () => {
     let entries = [entry("b")];
     const { view } = await open(() => ({ ok: true, entries, more: false }));

@@ -1415,12 +1415,15 @@ export class MissionInboxStore {
       };
     }
 
-    if (item.status === "undone" && item.snapshotIds.length === 0) {
+    if ((item.status === "undone" || item.lastUndoSummary) && item.snapshotIds.length === 0) {
       return {
         ok: false,
         action: "undo",
         taskId: item.taskId,
-        message: `"${item.title}" was already undone.`,
+        message:
+          item.status === "undone"
+            ? `"${item.title}" was already undone.`
+            : `"${item.title}" can't be undone any further than it was.`,
         snapshot: this.snapshot(),
       };
     }
@@ -1438,15 +1441,18 @@ export class MissionInboxStore {
       const results: Omit<UndoResult, "backend" | "snapshotId">[] = [];
       const undoneIds: string[] = [];
       let failureError: string | undefined;
+      let stays = false;
 
       for (const snapshotId of toUndo) {
         try {
           const result = await undoFn(snapshotId, cloneItem(item));
           results.push(result);
-          // One that is not all back keeps its place here, to be tried again. What came before it
-          // is undone all the same: an undo leaves alone what is not as that change left it.
+          // One of which more may come back keeps its place here, to be tried again. What came
+          // before it is undone all the same: an undo leaves alone what is not as that change
+          // left it.
           if (result.ok || result.finished || result.stopped === "already") {
             undoneIds.push(snapshotId);
+            stays ||= !result.ok && (result.partial === true || result.skippedPaths.length > 0);
           } else if (!result.unchanged) {
             failureError ??= result.error ?? `Undo failed for snapshot ${snapshotId}.`;
           }
@@ -1479,8 +1485,8 @@ export class MissionInboxStore {
 
       const now = this.nowIso();
       item.snapshotIds = item.snapshotIds.filter((id) => !undoneIds.includes(id));
-      // A task that is only partly undone is not shown as undone, and can be tried again.
-      if (!failureError) {
+      // A task that is only partly undone is not shown as undone.
+      if (!failureError && !stays) {
         item.status = "undone";
         item.undoneAt = now;
       }
