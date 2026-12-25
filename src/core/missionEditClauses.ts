@@ -97,7 +97,7 @@ class StepText {
       const from = m.index + (m[1] ?? "").length;
       const words = unreadWords(this.words(from, from + (m[2] ?? "").length));
       if (!words) continue;
-      const before = this.masked.slice(0, from).replace(/(?<!\s)\s+$/, "");
+      const before = this.masked.slice(0, from).trimEnd();
       const place = /\s/.test(words) ? "" : (/(?:\b(?:in|on|at|from|to|of)\s+)?(?:lines?\s+)?\S+$/i.exec(before)?.[0] ?? "");
       return { words, said: place && !place.includes(QUOTED) ? this.text.slice(before.length - place.length, from).concat(this.text.slice(from).trimEnd().slice(0, (m[2] ?? "").trimEnd().length)).trim() : words };
     }
@@ -380,7 +380,7 @@ function unreadableName(masked: string): string | null {
     : `Put file names with spaces or brackets in quotes, such as "${name}".`;
 }
 
-type Words = { readonly text: string; readonly quoted: boolean; readonly named?: boolean } | { readonly reason: string };
+type Words = { readonly text: string; readonly quoted: boolean } | { readonly reason: string };
 
 const DESCRIBING = "(?:(?:the|a|an)\\s+)?(?:token|text|string|words?|phrase|value|line|name|number|term)\\s+";
 const ALL_OF_RE = /^(?:(?:only|just)\s+)?(?:(?:all|every|each|any)\s+)?(?:(?:the\s+)?(?:occurrences?|instances?|mentions?|uses?)\s+of\s+)?/i;
@@ -437,7 +437,7 @@ function takeNewText(step: StepText, start: number, end: number, isLine = false,
   step.take(from, to);
   // "Set title to Buy now" and "a line with Try again" may mean all of it, "replace Tom with Tim again" hardly.
   const mayEndSo = isLine || (/^\p{Lu}/u.test(said) && !/^\p{Lu}/u.test(old));
-  const text = withoutBehind(said.replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, ""), mayEndSo).replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").trim();
+  const text = withoutBehind(said, mayEndSo).replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").trim();
   if (/^(?:nothing|an?\s+empty\s+(?:string|text))$/i.test(text)) return { text: "", quoted: true };
   if (!text) return { reason: "" };
   if (SECOND_CHANGE_RE.test(text)) return { reason: SEVERAL_CHANGES };
@@ -476,7 +476,7 @@ function readOldText(step: StepText, start: number, end: number): Words {
   const text = said.replace(ALL_OF_RE, "");
   const plain = text.replace(DESCRIBING_RE, "").trim();
   if (POINTS_BACK_RE.test(said.trim())) return { reason: `I can't tell which text "${said.trim()}" stands for. ${EXAMPLE}` };
-  return { text: plain, quoted: false, named: plain === text.trim() && /^the\s+\S/i.test(text) };
+  return { text: plain, quoted: false };
 }
 
 const KEY_FILLERS = new Set([
@@ -506,23 +506,20 @@ type ChangeWords =
   | { readonly reason: string };
 
 const CHANGE = `\\b(${EDIT_VERBS}|${REPLACE_VERBS})\\b`;
-const ARROW = "\\s*(?:->|=>|\\u2192|\\u21D2)\\s*";
+const ARROW = "(?:->|=>|\\u2192|\\u21D2)";
 const THING = `[${TAKEN}\\s,]*${TAKEN}[${TAKEN}\\s,]*`;
 /** The forms a change comes in, the most telling first. Groups: the verb, the old text, the new one. */
 const WHOLE_LINE_RE = new RegExp(
-  `${CHANGE}\\s+${LINE_ITSELF}${THING}(?:to(?:\\s+(?:say|read|be))?|so\\s+that\\s+it\\s+(?:says|reads)|with|by|says?|reads?|as|=|:)(?=[\\s${QUOTED}])\\s*(\\S[^\\n]*)$`,
+  `${CHANGE}\\s+${LINE_ITSELF}${THING}(?:to(?:\\s+(?:say|read|be))?|so\\s+that\\s+it\\s+(?:says|reads)|with|by|says?|reads?|as|=|:|${ARROW})(?=[\\s${QUOTED}])\\s*(\\S[^\\n]*)$`,
   "id",
 );
-const ARROW_RES = [
-  new RegExp(`(?:${CHANGE}[^(]*)?\\(\\s*([^()\\n]+?)${ARROW}([^()\\n]+?)\\s*\\)`, "id"),
-  new RegExp(`(?:${CHANGE}[^:]*):\\s*([^\\n]+?)${ARROW}([^\\n]+)$`, "id"),
-  new RegExp(`${CHANGE}\\s+([^\\n]+?)${ARROW}([^\\n]+)$`, "id"),
-];
+/** "Update a.env (MODE=test -> MODE=live)", "change a.txt: foo -> bar" */
+const ARROW_RE = new RegExp(`(?:${CHANGE}[^(:]*)?(?:\\(|(?<!^\\s*):)\\s*([^()\\n]+?)\\s*${ARROW}\\s*([^()\\n]+?)\\s*(?:\\)|$)`, "id");
 const FROM_TO_RE = new RegExp(`${CHANGE}((?:\\s[^\\n]*?)?)\\sfrom\\s+([^\\n]+?)\\s+to\\s+([^\\n]+)$`, "id");
 /** "Substitute x for y" is said for either way round. */
-const SWAP_RE = new RegExp(`\\b(${REPLACE_VERBS})\\s+([^\\n]+?)\\s+(?:with|by|(?<!\\bsubstitut(?:e|ing)\\s[^\\n]*)for)\\s+([^\\n]+)$`, "id");
-const CHANGE_TO_RE = new RegExp(`\\b(${EDIT_VERBS})\\s+([^\\n]+?)\\s+(?:to(?:\\s+(?:be|say|read)(?=\\s+(?:${DESCRIBING})?(?:${QUOTED}|[^\\s${TAKEN}]+[\\s,.;!]*(?:$|${TAKEN}))))?|into|as)\\s+([^\\n]+)$`, "id");
-const ASSIGN_RE = /\b(set|setting|change|update|make)\s+([^\s=]+)\s*(?:=(?!=)|:=)\s*([^\n]+)$/id;
+const SWAP_RE = new RegExp(`\\b(${REPLACE_VERBS})\\s+([^\\n]+?)\\s+(?:with|by|(?<!\\bsubstitut(?:e|ing)\\s[^\\n]*)for|${ARROW})\\s+([^\\n]+)$`, "id");
+const CHANGE_TO_RE = new RegExp(`\\b(${EDIT_VERBS})\\s+([^\\n]+?)\\s+(?:to(?:\\s+(?:be|say|read)(?=\\s+(?:${DESCRIBING})?(?:${QUOTED}|[^\\s${TAKEN}]+[\\s,.;!]*(?:$|${TAKEN}))))?|into|as|${ARROW})\\s+([^\\n]+)$`, "id");
+const ASSIGN_RE = /\b(set|setting|change|update|make)\s+([^\s=]+)\s*(?:=(?![=>])|:=)\s*([^\n]+)$/id;
 
 function readChangeWords(step: StepText, spans: readonly LineSpan[], section: string | undefined, file: string | undefined): ChangeWords {
   const lines = scopeFields(spans);
@@ -555,16 +552,9 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
     return { edit: (relativePath) => ({ op: "replace_line", relativePath, lineNumber, content: next.text }) };
   }
 
-  const arrow = ARROW_RES.map((re) => re.exec(rest)).find((m) => m !== null);
-  if (arrow) {
-    const old = readOldText(step, ...group(arrow, 2));
-    const next = readNew(arrow, 3);
-    if ("reason" in old || "reason" in next || !old.text) return why(old, next);
-    return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
-  }
-
+  const arrow = ARROW_RE.exec(rest);
   // "Change timeout from 30 to 60"
-  const fromTo = FROM_TO_RE.exec(rest);
+  const fromTo = arrow ? null : FROM_TO_RE.exec(rest);
   if (fromTo) {
     const key = contextKeyOf(step.words(...group(fromTo, 2)));
     const old = readOldText(step, ...group(fromTo, 3));
@@ -586,7 +576,7 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
     };
   }
 
-  const swap = SWAP_RE.exec(rest);
+  const swap = arrow ? null : SWAP_RE.exec(rest);
   if (swap) {
     const old = readOldText(step, ...group(swap, 2));
     if (!("reason" in old) && !old.quoted && SECOND_CHANGE_RE.test(old.text)) return why({ reason: SEVERAL_CHANGES });
@@ -598,17 +588,17 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   // "Set port to 9000", "set PORT=9000", "change foo to bar"
   const change = CHANGE_TO_RE.exec(rest);
   const assign = ASSIGN_RE.exec(rest);
-  const m = change && (!assign || (change[2] ?? "").includes("=") || change.index < assign.index) ? change : assign;
+  const m = arrow ?? (change && (!assign || (change[2] ?? "").includes("=") || change.index < assign.index) ? change : assign);
   if (!m) return unclear;
   const old = readOldText(step, ...group(m, 2));
   const next = readNew(m, 3, false, "text" in old ? old.text : "");
   if ("reason" in old || "reason" in next || !old.text) return why(old, next);
-  if (m === change && old.text.includes("=")) {
+  if (m !== assign && old.text.includes("=")) {
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
   const verb = (m[1] ?? "").toLowerCase();
   const said = old.quoted ? old.text : settingWords(old.text);
-  if (m === assign || /^sett?/.test(verb) || old.named || section !== undefined || (!old.quoted && said !== old.text)) {
+  if (m === assign || /^sett?/.test(verb) || section !== undefined || (!old.quoted && said !== old.text)) {
     if (!said && spans.length === 0) return { reason: `Say which setting to change, or on which line it is. For example: Set port to 9000 in ${settingsFile}.` };
     const key = [section, said].filter(Boolean).join(" ");
     return { inSection: true, edit: (relativePath) => ({ op: "set_value", relativePath, ...(said ? { key } : {}), value: next.text, ...(next.quoted ? { quoted: true } : {}), ...lines }) };

@@ -21,7 +21,7 @@ const has = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 const FILLER = "(?:(?:and|then|also|please|now|next|finally|first|just|afterwards|so)\\s+)*";
 /** "First, in b.txt": matches only what stands before the place. */
 const PLACE_ONLY_RE = has(`^${FILLER}(?=(?:only\\s+)?(?:on|in|at|inside|within)\\s+(?:the\\s+)?(?:file\\s+)?(?:${FILE}|(?:[\\w-]+\\s+){0,3}lines?\\b))`);
-const CHANGE_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix)\\b`);
+const CHANGE_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|append|add|insert)\\b`);
 const ANY_VERB_LEAD_RE = has(
   `^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|write|create|save|generate|produce|output|record|document|export|put|store|append|add|insert|delete|remove|erase|drop|clear|move|copy|sort|extract|pull|get|collect|gather|take|list|read|open|show|find|search|inspect|check|verify|audit|scan|review|analy[sz]e|summari[sz]e|count|run|execute|test|build|compile|lint|publish|deploy|release|submit|send|push|merge|commit|email|do|don't|don\u2019t|never|keep|leave|preserve|stop|wait|install|start)\\b`,
 );
@@ -55,8 +55,6 @@ const SUMMARY_OF_IT_RE = /\b(?:summary|report|overview)\s+(?:of|about|on|from)\s
 const FINDS_RE = has(`^${FILLER}(?:find|locate|look\\s+for|search\\s+for)\\s+(?:all\\s+|every\\s+|each\\s+)?(?:the\\s+)?(?:occurrences?\\s+of\\s+|(?:word|text)\\s+)?(.+?)(\\s+(?:in|on|inside|within)\\s+.+)?$`);
 const CHANGES_IT_RE = has(`^(${FILLER}(?:replace|change|swap|turn|rename)\\s+)(?:(?:it|them|that|this|those|these|each(?:\\s+of\\s+them)?|(?:all|both)(?:\\s+of\\s+them)?)\\s+)?((?:with|by|to|into)\\s+.+)$`);
 
-const EDIT_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|make|append|add|insert)\\b`);
-
 /** "(line 3)", "line 3 only" and "only on lines 2-4": a part that names lines and nothing else. */
 function onlyLines(part: string): string | null {
   const masked = maskQuotedText(part);
@@ -66,15 +64,13 @@ function onlyLines(part: string): string | null {
   return /^[\s([]*(?:(?:and|but|only|just|on|in|at|the)\s+)*\|\s*(?:only|please)?[\s.)\]]*$/i.test(around) ? part.slice(ref.start, ref.end) : null;
 }
 
-const withoutStop = (part: string): string => part.replace(/(?<![.\s])[.\s]+$/, "");
-
 /** Joins two parts of one step, or returns null when they are two steps. */
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
   if (isNegativeClause(before)) return null;
   if (NOT_THESE_FILES_RE.test(part) && ANY_VERB_LEAD_RE.test(before) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
   if (isNegativeClause(part)) return null;
-  const lines = EDIT_LEAD_RE.test(before) ? onlyLines(part) : null;
-  if (lines !== null) return `${withoutStop(before)} on ${lines}`;
+  const lines = CHANGE_LEAD_RE.test(before) ? onlyLines(part) : null;
+  if (lines !== null) return `${before} on ${lines}`;
   const mask = maskQuotedText(before);
   const from = EXTRACT_LEAD_RE.test(part) ? FROM_FILE_ONLY_RE.exec(before) : null;
   const place = from ?? (CHANGE_LEAD_RE.test(part) && !/\b(?:to|with|from)\b/i.test(mask) ? PLACE_ONLY_RE.exec(before) : null);
@@ -201,19 +197,13 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
     const place = goesTo?.[1] ?? looked?.[1];
     if (place && (CHANGE_LEAD_RE.test(text) || FINDS_RE.test(text)) && !NAMES_A_FILE_RE.test(text) && !/\b(?:files?|everywhere|folders?|project|it|them)\b/i.test(maskQuotedText(text))) {
       if (goesTo) out.pop();
-      out.push(`${withoutStop(text)} in ${place}`);
-      joinable = true;
-      continue;
-    }
-    // "read a.txt and create a summary"
-    if (looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && /\s(?:summary|report|overview)(?:\s+(?:of|about)\s+(?:it|this|that))?[.\s]*$/i.test(text)) {
-      out.push(`${text.replace(/(?:\s+(?:of|about)\s+(?:it|this|that))?[.\s]*$/i, "")} from ${looked[1]}`);
+      out.push(`${text} in ${place}`);
       joinable = true;
       continue;
     }
     out.push(
-      looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && !/\b(?:from|(?<!\b(?:number|count|amount|total)\s+)of|about|with\s+["'`])/i.test(text) && new RegExp(`\\b(?:to|into|in|as)\\s+${FILE}[.\\s]*$|^${FILLER}\\w+\\s+${FILE}\\s+with\\b`, "i").test(text)
-        ? `${withoutStop(text)} from ${looked[1]}`
+      looked?.[1] && WRITES_ABOUT_IT_RE.test(text) && !/\b(?:from|(?<!\b(?:number|count|amount|total)\s+)of|about|with\s+["'`])/i.test(text) && new RegExp(`\\b(?:to|into|in|as)\\s+${FILE}[.\\s]*$|^${FILLER}\\w+\\s+${FILE}\\s+with\\b|\\s(?:summary|report|overview)[.\\s]*$`, "i").test(text)
+        ? `${text} from ${looked[1]}`
         : text,
     );
     joinable = true;
@@ -258,7 +248,7 @@ export function withoutBehind(text: string, onlyPolite = false): string {
   if (before === undefined) return text;
   const behind = text.slice(before.length).replace(/^[\s,;(-]+/, "");
   const isPolite = /^(?:please|pl[sz]|thx|asap)\b/i.test(behind);
-  return isPolite || (!onlyPolite && !/^\p{Lu}/u.test(behind)) ? withoutBehind(before.replace(/[\s,;]+$/, ""), onlyPolite) : text;
+  return isPolite || (!onlyPolite && !/^\p{Lu}/u.test(behind)) ? withoutBehind(before, onlyPolite) : text;
 }
 
 /** What is left of some words without filler and punctuation, "" when that is nothing. */

@@ -166,6 +166,8 @@ function splitOutsideGroups(text: string, splitRe: RegExp): string[] {
 
 /** Where a goal is cut into its raw parts; a comma keeps them in one sentence. */
 const CUT_RE = /[;\n\u2192\u2014\u2013]|[!?.](?=\s|$)|->|,(?=\s|$)|:(?=\s)/g;
+/** "Replace foo -> bar": an arrow that says what a text becomes. Any other one leads to the next step. */
+const BECOMES_RE = /^(?:please\s+)?(?:replace|change|rename|swap|switch|turn|set|update)\s(?!.*\s(?:with|by|to|into)\s)/i;
 /** "e.g. ", "line no. 2" and "a.txt vs. b.txt": a full stop that ends no sentence. */
 const ABBREVIATION_RE = /\b(?:e\.g|i\.e|etc|vs|approx)$|\blines?\s+(?:no|nr)$/i;
 
@@ -191,6 +193,7 @@ export function splitGoalSegmentsDetailed(said: string): GoalSegment[] {
     const before = goal.slice(start, m.index);
     if (m[0] === ":" && !RULE_HEADER_RE.test(before.trim())) continue;
     if (m[0] === "." && ABBREVIATION_RE.test(before)) continue;
+    if (/->|\u2192/.test(m[0]) && BECOMES_RE.test(before.trim())) continue;
     flush(m.index, m[0] === ",");
     start = m.index + m[0].length;
   }

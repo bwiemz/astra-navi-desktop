@@ -135,7 +135,6 @@ const LEADS_WITH_LOOKING_RE = new RegExp(
   "i",
 );
 const ASKS_RE = new RegExp(`${STEP_LEAD}(?:what|which|where|how|why|who|when|is|are|does|did|has|have|tell\\s+me|explain|describe)\\b`, "i");
-const LEADS_WITH_RUNNING_RE = new RegExp(`${STEP_LEAD}(?:run|execute|start|launch)\\b`, "i");
 /** Asks for a change of some kind, whether or not a mission can make it. */
 const LEADS_WITH_CHANGING_RE = new RegExp(
   `${STEP_LEAD}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make(?!\\s+sure\\b)|fix|correct|repair|improve|write|create|save|generate|produce|record|document|export|put|store|append|add|insert|delete|remove|erase|wipe|drop|clear|move|copy|sort|extract|pull|get|collect|refactor|rewrite|convert|format|merge|split|install|uninstall|upgrade|translate)\\b`,
@@ -706,9 +705,7 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
     // An edit that is fully understood is an edit, whatever words its text holds ("publish", "npm test").
-    const edits = LEADS_WITH_RUNNING_RE.test(clause)
-      ? []
-      : (parsedEdit?.edits ?? []).filter((e) => !looksOnly || e.op === "extract_report");
+    const edits = (parsedEdit?.edits ?? []).filter((e) => !looksOnly || e.op === "extract_report");
     if (edits.length > 0) {
       planFileEdits(edits, parsedEdit?.readSourceFirst, clause);
       continue;
@@ -896,7 +893,7 @@ export function decomposeNaturalLanguageGoal(
   // What a rule took away is no result either: the person says which of the two is meant.
   if (forbidden[0] !== undefined && nodes.every((n) => isLooking(n))) {
     const wish = forbidden[0].slice(0, 160);
-    const rules = [...constraints.rawClauses, ...constraints.unparsedNegativeClauses].filter((c) => !/^read-only$/i.test(c) && c !== wish);
+    const rules = [...constraints.rawClauses, ...constraints.unparsedNegativeClauses].filter((c) => c !== wish);
     const file = extractMentionedFiles(wish)[0]?.toLowerCase();
     const rule = rules.find((c) => file !== undefined && c.toLowerCase().includes(file)) ?? rules[0] ?? (constraints.readOnly ? "read-only" : "");
     // The rest of his sentence may hold an exception: "do not edit anything except a.ts".
