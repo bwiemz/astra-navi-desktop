@@ -1001,6 +1001,8 @@ function hasUnsafeCliChars(value: string): boolean {
   return /[;&|`$<>]/.test(value);
 }
 
+const CELL_ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", nbsp: " " };
+
 /** Converts simple HTML `<table>...</table>` fragments (common in PaddleOCR-VL output) into GFM Markdown tables. */
 export function htmlTableToMarkdown(html: string): string {
   const rowMatches = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi);
@@ -1011,11 +1013,10 @@ export function htmlTableToMarkdown(html: string): string {
     const values = cells.map((cell) =>
       cell
         .replace(/<[^>]+>/g, " ")
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&nbsp;/g, " ")
-        .replace(/\|/g, "\\|")
+        // In one pass: "&amp;lt;" is the text "&lt;", not a "<".
+        .replace(/&(amp|lt|gt|nbsp);/g, (_entity, name: string) => CELL_ENTITIES[name] ?? "")
+        // A pipe is escaped, and the backslashes right before it, so that they stay text.
+        .replace(/(?<!\\)(\\*)\|/g, (_pipe, before: string) => `${before}${before}\\|`)
         .replace(/\s+/g, " ")
         .trim(),
     );
@@ -1035,9 +1036,18 @@ export function htmlTableToMarkdown(html: string): string {
   ].join("\n");
 }
 
+/** The cells of a row. A pipe behind an odd number of backslashes is text of its cell. */
 function splitMarkdownRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, "|").trim());
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|(?<=(?<!\\)(?:\\\\)*\|)$/, "")
+    .split(/\|(?<=(?<!\\)(?:\\\\)*\|)/)
+    .map((cell) =>
+      cell
+        .replace(/(?<!\\)(\\+)\|/g, (_pipe, before: string) => `${before.slice((before.length + 1) / 2)}|`)
+        .trim(),
+    );
 }
 
 /** Extracts structured Markdown (and embedded HTML) tables from GLM-OCR / PaddleOCR-VL output. */

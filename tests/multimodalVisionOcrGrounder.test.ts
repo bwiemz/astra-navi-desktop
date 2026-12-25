@@ -26,6 +26,7 @@ import {
   parseGroundedCoordinate,
   shouldInvokeVisualGrounder,
 } from "../src/core/visualGrounder.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Whether the stand-in llama-server can be started here. It is a Node script run by its `#!`
@@ -236,6 +237,31 @@ describe("Phase 4.1: GLM-OCR / PaddleOCR-VL Document OCR & scanned PDF table ext
     expect(
       () => new DocumentOcrAdapter({ backend: "paddleocr-vl", cliPath: "paddleocr; rm -rf /" }),
     ).toThrow(/Unsafe/i);
+  });
+
+  it("hands a table cell on as it is printed: written-out entities, pipes and backslashes", () => {
+    const cells = [
+      ["&amp;lt;b&amp;gt;", "&lt;b&gt;"],
+      ["&amp;amp;", "&amp;"],
+      ["1 &lt; 2 &amp; 3&nbsp;&gt; 2", "1 < 2 & 3 > 2"],
+      ["a|b", "a|b"],
+      ["C:\\data\\|x", "C:\\data\\|x"],
+      ["C:\\data\\\\|x", "C:\\data\\\\|x"],
+      ["C:\\data\\", "C:\\data\\"],
+      ["\\server\\share", "\\server\\share"],
+    ];
+    const row = (kind: "th" | "td", text: string): string => `<tr><${kind}>${text}</${kind}><${kind}>end</${kind}></tr>`;
+    const html = `<table>${row("th", "Cell")}${cells.map(([printed]) => row("td", printed ?? "")).join("")}</table>`;
+    expect(parseMarkdownTables(html)[0]?.rows).toEqual(cells.map(([, read]) => [read, "end"]));
+
+    // A pipe that a backslash escapes stays in its cell; one behind an escaped backslash ends it.
+    const written = parseMarkdownTables("| A | B |\n| --- | --- |\n| x\\|y | z |\n| x\\\\| y |\nx | y\\|");
+    expect(written[0]?.rows).toEqual([["x|y", "z"], ["x\\\\", "y"], ["x", "y|"]]);
+
+    // Long runs of either are read in a moment.
+    const began = performance.now();
+    parseMarkdownTables(`| A | B |\n| --- | --- |\n| ${"\\".repeat(200_000)} | ${"\\|".repeat(100_000)} |`);
+    expect(performance.now() - began).toBeLessThan(testLimit(2_000));
   });
 
   it("escalates scanned PDFs in readDocument() to GLM-OCR HTTP / PaddleOCR-VL CLI and preserves extracted tables", async () => {

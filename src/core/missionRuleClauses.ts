@@ -744,7 +744,7 @@ function isInPath(text: string, from: number, to: number): boolean {
   let end = to;
   while (start > 0 && partOfName.test(text[start - 1] ?? "")) start -= 1;
   while (end < text.length && partOfName.test(text[end] ?? "")) end += 1;
-  const around = `${text.slice(start, from)}${text.slice(to, end)}`.replace(/\b(?:offline|read)[\s-]only\b/gi, "");
+  const around = `${text.slice(start, from)}${text.slice(to, end)}`.split(/\b(?:offline|read)[\s-]only\b/i).join("");
   return /[/\\][\w-]|[\w-][/\\]|\.\w/.test(around);
 }
 
