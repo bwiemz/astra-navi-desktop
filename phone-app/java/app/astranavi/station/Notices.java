@@ -47,44 +47,43 @@ final class Notices {
     }
 
     /**
-     * Puts "Don't allow", "Allow once" and "Look" under a question. Whoever answers on the phone
-     * decides on what the notification shows; "Look" opens the whole question.
+     * Puts "Don't allow", "Allow once" and "Look" under a question. Whoever answers here decides on
+     * what the notification shows, so a question whose command is not in it gets "Look" alone.
      */
     static void addAnswers(
             Context context,
             Notification.Builder builder,
             String id,
-            boolean recovery,
             int notifyId,
             PendingIntent look) {
         builder.addAction(
                 action(
                         context,
                         R.string.action_decline,
-                        answer(context, id, recovery, false, notifyId, notifyId * 2 + 1),
+                        answer(context, id, false, notifyId, notifyId * 2 + 1),
                         true));
         builder.addAction(
                 action(
                         context,
                         R.string.action_approve,
-                        answer(context, id, recovery, true, notifyId, notifyId * 2),
+                        answer(context, id, true, notifyId, notifyId * 2),
                         true));
+        addLook(context, builder, look);
+    }
+
+    /** Opens the whole question on her page. */
+    static void addLook(Context context, Notification.Builder builder, PendingIntent look) {
         builder.addAction(action(context, R.string.action_look, look, false));
     }
 
     private static PendingIntent answer(
-            Context context, String id, boolean recovery, boolean allow, int notifyId, int request) {
+            Context context, String id, boolean allow, int notifyId, int request) {
         Intent intent =
                 new Intent(context, ApprovalActionReceiver.class)
                         .setAction(ApprovalActionReceiver.ACTION_RESPOND)
+                        .putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, id)
                         .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, allow)
                         .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, notifyId);
-        if (recovery) {
-            intent.putExtra(ApprovalActionReceiver.EXTRA_PROPOSAL_ID, id)
-                    .putExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY, true);
-        } else {
-            intent.putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, id);
-        }
         return PendingIntent.getBroadcast(
                 context,
                 request,

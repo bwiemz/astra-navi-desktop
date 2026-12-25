@@ -271,9 +271,17 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(poller).toContain("maybeNotifyHybridRecovery");
     expect(poller).toContain("RECOVERY_NOTIFY_ID");
     expect(poller).toContain("R.string.recovery_notif_title");
+    // The PC tells a poll the title of the other way and not its command, and nobody says yes to a
+    // command that is not shown: the notification leads to the question.
+    const recovery = poller.slice(poller.indexOf("private void maybeNotifyHybridRecovery("));
+    expect(recovery).toContain("Notices.addLook(this, builder, openPi);");
+    expect(recovery).not.toContain("Notices.addAnswers(");
+    expect(poller.match(/Notices\.addAnswers\([^)]*\)/g)).toEqual([
+      "Notices.addAnswers(this, builder, approvalId, notifyId, pi)",
+    ]);
     const notices = await phoneFile("Notices");
-    expect(notices).toContain("EXTRA_PROPOSAL_ID");
-    expect(notices).toContain("EXTRA_IS_RECOVERY");
+    expect(notices).toContain("EXTRA_APPROVAL_ID");
+    expect(notices).not.toMatch(/EXTRA_PROPOSAL_ID|EXTRA_IS_RECOVERY/);
 
     const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");
     expect(receiver).toContain('"/api/mission/inbox/act"');
