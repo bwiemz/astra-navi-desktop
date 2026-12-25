@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
+import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { writeFileDurably } from "../durableFile.ts";
 import { processIsAlive, readFileNoFollow } from "../encryptedStore.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
@@ -20,8 +20,10 @@ import {
 import { CAPTURE_OWNER_FILE } from "../snapshotVault.ts";
 import type {
   DirectoryInventory,
+  FileOwner,
   InventoryDefaults,
   SnapshotDirFileEntry,
+  SnapshotDirLink,
   SnapshotExecFn,
   SnapshotExecResult,
   SnapshotRecord,
@@ -225,8 +227,13 @@ export async function sha256File(filePath: string): Promise<string> {
   return createHash("sha256").update(data).digest("hex");
 }
 
+/** The names a path is made of. Off Windows a `\` is a sign in a name, and parts nothing. */
+export function pathNames(path: string): string[] {
+  return path.split(sep === "/" ? "/" : /[/\\]/).filter(Boolean);
+}
+
 export async function hasSymlinkComponent(baseDir: string, relPath: string): Promise<boolean> {
-  const parts = relPath.split(/[/\\]/).filter(Boolean);
+  const parts = pathNames(relPath);
   let cur = baseDir;
   for (let i = 0; i < parts.length; i += 1) {
     const part = parts[i];
@@ -282,16 +289,71 @@ export async function writeJsonAtomic(filePath: string, value: unknown): Promise
   await writeFileDurably(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** What a file or a folder has besides its contents. */
+export interface FileMarks {
+  mode: number | null;
+  /** Left out in an older record. */
+  owner?: FileOwner | undefined;
+  mtimeMs?: number | undefined;
+}
+
+export const modeOf = (info: Stats): number => info.mode & 0o7777;
+
+/** `inode` only where the same file has another name as well. */
+export function marksOf(info: Stats): {
+  mode: number;
+  owner: FileOwner;
+  mtimeMs: number;
+  inode?: number;
+} {
+  return {
+    mode: modeOf(info),
+    owner: [info.uid, info.gid],
+    mtimeMs: info.mtimeMs,
+    ...(info.isFile() && info.nlink > 1 ? { inode: info.ino } : {}),
+  };
+}
+
+/** Whether `info` still has the mode and the owner in `marks`, as far as a record holds them. */
+export function sameMarks(info: Stats, { mode, owner }: FileMarks): boolean {
+  // An older record holds the last three digits of the mode only.
+  const kept = owner === undefined ? 0o777 : 0o7777;
+  return (
+    (mode === null || (info.mode & kept) === (mode & kept)) &&
+    (owner === undefined || (info.uid === owner[0] && info.gid === owner[1]))
+  );
+}
+
 /**
- * Gives a copy an undo restored at `tmp` the mode its file had (none recorded: left as it is)
- * and flushes it to the disk, through a handle opened without following a link at its name:
- * a mode set by name would follow one.
+ * Gives what stands at `path` the marks it had, through a handle opened without following a
+ * link at its name: set by name, they would go to what a link leads to. A copy an undo has
+ * just written (`written`) is flushed to the disk as well. False when it could not be given
+ * back to the one it belonged to; it then never gets the mode bits that act as its owner.
  */
-export async function settleRestoredCopy(tmp: string, mode: number | null): Promise<void> {
-  const handle = await openNoFollow(tmp, fsConstants.O_WRONLY);
+export async function setMarks(path: string, marks: FileMarks, written: boolean): Promise<boolean> {
+  const { mode, owner, mtimeMs } = marks;
+  // Windows sets a date only on a file that is open for writing.
+  const writes = written || (mtimeMs !== undefined && process.platform === "win32");
+  const handle = await openNoFollow(path, writes ? fsConstants.O_WRONLY : fsConstants.O_RDONLY);
   try {
-    if (mode !== null) await handle.chmod(mode).catch(() => undefined);
-    await handle.sync();
+    const info = await handle.stat();
+    let given = true;
+    if (owner !== undefined && (info.uid !== owner[0] || info.gid !== owner[1])) {
+      given = await handle.chown(owner[0], owner[1]).then(
+        () => true,
+        () => false,
+      );
+    }
+    if (mode !== null) {
+      const setting = handle.chmod(given ? mode : mode & 0o777);
+      await (written ? setting.catch(() => undefined) : setting);
+    }
+    if (mtimeMs !== undefined) {
+      const setting = handle.utimes(new Date(), mtimeMs / 1000);
+      await (written ? setting.catch(() => undefined) : setting);
+    }
+    if (written) await handle.sync();
+    return given;
   } finally {
     await handle.close();
   }
@@ -311,27 +373,32 @@ export async function assertSafeTarget(
   workspace?: string,
   allowPrivate = false,
 ): Promise<string> {
+  // A path is taken letter for letter: `%20` and a space at its end are part of a name. Only a
+  // `file:` address is decoded. The refusals below judge every way it could be read all the same.
   const trimmed = rawPath.trim();
   const uriDecoded = decodeFileUriInput(trimmed);
-  const pctDecoded = safePercentDecode(uriDecoded !== trimmed ? uriDecoded : trimmed);
-  const reDecoded = decodeFileUriInput(pctDecoded);
-  let slashNorm = reDecoded
+  const reDecoded = decodeFileUriInput(safePercentDecode(uriDecoded));
+  const named = isAbsolute(rawPath) || uriDecoded === trimmed ? rawPath : uriDecoded;
+  let slashNorm = named
     .replace(/\\/g, "/")
     .replace(/^\/([a-zA-Z]:\/)/, "$1")
     .replace(/^\/+(?=~(?:\/|$))/, "");
   if (deps.platform !== "win32") {
     slashNorm = slashNorm.replace(/^[a-zA-Z]:(?=~(?:\/|$))/, "");
   }
-  const expanded =
-    slashNorm === "~"
+  const expanded = isAbsolute(rawPath)
+    ? rawPath
+    : slashNorm === "~"
       ? deps.home
       : slashNorm.startsWith("~/")
         ? join(deps.home, slashNorm.slice(2))
-        : reDecoded;
+        : named;
   const ctx = policyContext(deps, workspace);
   if (
     !allowPrivate &&
-    (isSensitivePath(trimmed) ||
+    (isSensitivePath(rawPath) ||
+      isPrivatePath(rawPath, ctx) ||
+      isSensitivePath(trimmed) ||
       isPrivatePath(trimmed, ctx) ||
       isSensitivePath(reDecoded) ||
       isPrivatePath(reDecoded, ctx))
@@ -448,8 +515,9 @@ export async function assertSafeTarget(
  * has it (see the pre-undo snapshot below), and its places lie inside the ones it was made
  * for; one sealed from an older version's plain record never has it (`sealLegacyInto`). A
  * place must be written as a capture records it (absolute, already resolved), and each
- * file of a copied folder must lie inside that folder. A link found on the way now is not a
- * refusal here: the plan below skips that one place, and says so.
+ * file of a copied folder must lie inside that folder. A folder that is to go again must lie on
+ * the way to a place it names. A link found on the way now is not a refusal here: the plan below
+ * skips that one place, and says so.
  */
 export async function undoRefusal(
   record: SnapshotRecord,
@@ -461,11 +529,13 @@ export async function undoRefusal(
   if (!Array.isArray(targets)) return UNDO_REFUSAL_REASONS.form;
   for (const target of targets as SnapshotTargetEntry[]) {
     const path: unknown = target?.path;
+    // Only the copy an undo makes first notes links, as only it has leave for private places.
+    const isLink = allowPrivate && target?.kind === "symlink";
     if (
       typeof path !== "string" ||
       !isAbsolute(path) ||
       resolve(path) !== path ||
-      !["file", "directory", "missing"].includes(target.kind)
+      !(isLink ? target.linkBefore : ["file", "directory", "missing"].includes(target.kind))
     ) {
       return UNDO_REFUSAL_REASONS.form;
     }
@@ -476,10 +546,12 @@ export async function undoRefusal(
     } catch (error) {
       if (!(error instanceof SnapshotTargetRefusedError)) return UNDO_REFUSAL_REASONS.unchecked;
       if (error.refusal !== "link") return UNDO_REFUSAL_REASONS[error.refusal];
+      if (isBroadPath(path, deps.home)) return UNDO_REFUSAL_REASONS.broad;
     }
     const items: unknown = target.dirManifest ?? [];
-    if (!Array.isArray(items)) return UNDO_REFUSAL_REASONS.form;
-    for (const item of items as SnapshotDirFileEntry[]) {
+    const links: unknown = target.dirLinks ?? [];
+    if (!Array.isArray(items) || !Array.isArray(links)) return UNDO_REFUSAL_REASONS.form;
+    for (const item of [...items, ...links] as (SnapshotDirFileEntry | SnapshotDirLink)[]) {
       const rel: unknown = item?.relPath;
       if (
         typeof rel !== "string" ||
@@ -497,7 +569,37 @@ export async function undoRefusal(
       }
     }
   }
+  const folders: unknown = record.newFolders ?? [];
+  if (!Array.isArray(folders)) return UNDO_REFUSAL_REASONS.form;
+  for (const folder of folders as unknown[]) {
+    if (
+      typeof folder !== "string" ||
+      !isAbsolute(folder) ||
+      resolve(folder) !== folder ||
+      !(targets as SnapshotTargetEntry[]).some(({ path }) => isBelow(folder, path))
+    ) {
+      return UNDO_REFUSAL_REASONS.form;
+    }
+    if (isBroadPath(folder, deps.home)) return UNDO_REFUSAL_REASONS.broad;
+  }
   return null;
+}
+
+/** Whether `path` is written as a place in `folder`, and is not that folder itself. */
+export function isBelow(folder: string, path: string): boolean {
+  const steps = relative(folder, path);
+  return steps !== "" && steps !== ".." && !/^\.\.[\\/]/.test(steps) && !isAbsolute(steps);
+}
+
+/** The folders on the way to `path` that are not there, the outermost last. */
+export async function missingFoldersTo(path: string): Promise<string[]> {
+  const missing: string[] = [];
+  for (let at = dirname(path); dirname(at) !== at; at = dirname(at)) {
+    const { stat, error } = await lstatSafe(at);
+    if (stat !== null || error !== undefined) break;
+    missing.push(at);
+  }
+  return missing;
 }
 
 export async function copyWithCow(
@@ -536,10 +638,16 @@ export async function collectDirectoryInventory(
   const copyLimit = options.copyLimit ?? defaults.maxFilesPerDir;
   const byteLimit = options.byteLimit ?? defaults.maxTotalBytesPerDir;
   const maxInventory = options.maxInventory ?? MAX_INVENTORY_ENTRIES;
-  const rootCanon = await canonical(dirPath);
-  const files: { relPath: string; absPath: string; sizeBytes: number; mode: number }[] = [];
+  // `canonical` reads a `\` as a `/`, which it is not off Windows.
+  const rootCanon =
+    sep === "/" && dirPath.includes("\\")
+      ? await realpath(dirPath).catch(() => dirPath)
+      : await canonical(dirPath);
+  const files: DirectoryInventory["files"] = [];
+  const links: SnapshotDirLink[] = [];
   const allRelPaths: string[] = [];
   const allDirRelPaths: string[] = [];
+  const allDirModes: number[] = [];
   const captureErrors: { path: string; reason: string }[] = [];
   const omittedEntries: { path: string; reason: string }[] = [];
   const queue: string[] = [""];
@@ -566,16 +674,15 @@ export async function collectDirectoryInventory(
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const abs = join(absDir, entry.name);
+      const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
       if (entry.isSymbolicLink()) {
-        omittedEntries.push({
-          path: abs,
-          reason: "Symbolic link was omitted from directory snapshot.",
-        });
+        const text = await readlink(abs).catch(() => null);
+        if (text !== null) links.push({ relPath: rel, text });
+        else omittedEntries.push({ path: abs, reason: "Symbolic link could not be read." });
         continue;
       }
       if (!isInside(abs, rootCanon)) continue;
       if (isInside(abs, snapshotRootCanonical)) continue;
-      const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
       if (entry.isDirectory()) {
         if (defaults.ignoreDirNames.has(entry.name)) {
           omittedEntries.push({
@@ -590,6 +697,8 @@ export async function collectDirectoryInventory(
           break;
         }
         allDirRelPaths.push(rel);
+        const { stat: folder } = await lstatSafe(abs);
+        allDirModes.push(folder ? modeOf(folder) : -1);
         queue.push(rel);
       } else if (entry.isFile()) {
         if (allRelPaths.length >= maxInventory) {
@@ -619,8 +728,10 @@ export async function collectDirectoryInventory(
           relPath: rel,
           absPath: abs,
           sizeBytes: st.size,
-          mode: st.mode & 0o777,
+          ...marksOf(st),
         });
+      } else {
+        omittedEntries.push({ path: abs, reason: "Neither a file nor a folder; it was omitted." });
       }
     }
     if (inventoryTruncated) break;
@@ -629,6 +740,8 @@ export async function collectDirectoryInventory(
     files,
     allRelPaths,
     allDirRelPaths,
+    allDirModes,
+    links,
     truncated,
     inventoryTruncated,
     captureErrors,

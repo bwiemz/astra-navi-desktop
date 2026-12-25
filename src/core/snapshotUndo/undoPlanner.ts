@@ -1,18 +1,28 @@
+import type { Stats } from "node:fs";
+import { readlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { isDarwinRootSystemSymlink, isInside } from "../riskRules.ts";
 import {
   collectDirectoryInventory,
+  type FileMarks,
   hasAncestorSymlink,
   hasAnySymlinkInDir,
   hasSymlinkComponent,
   lstatSafe,
   MAX_INVENTORY_ENTRIES,
+  modeOf,
+  pathNames,
+  sameMarks,
   sha256File,
 } from "./helpers.ts";
 import type {
   InventoryDefaults,
+  LeftAlone,
+  LeftWhy,
+  MarksAfter,
   PlannedUndoOp,
   SnapshotRecord,
+  SnapshotTargetEntry,
   UndoOptions,
 } from "./types.ts";
 
@@ -21,9 +31,86 @@ export interface UndoPlanResult {
   effectivePreUndoPaths: string[];
   restoredPaths: string[];
   removedPaths: string[];
-  skippedPaths: { path: string; reason: string }[];
+  skippedPaths: LeftAlone[];
   conflicts: { path: string; reason: string }[];
   hadLostOmittedEntries: boolean;
+}
+
+/** Whether the link at `path` still leads where `text` says, as it is written. */
+async function stillLeadsTo(path: string, text: string | undefined): Promise<boolean> {
+  return text !== undefined && (await readlink(path).catch(() => null)) === text;
+}
+
+/** How `relPath` in the folder was left by the action, as far as the record says. */
+function marksAfterIn(target: SnapshotTargetEntry, relPath: string): MarksAfter {
+  const after = target.dirAfterMarks ?? {};
+  return (Object.hasOwn(after, relPath) ? after[relPath] : undefined) ?? {};
+}
+
+/** False when a file with one name is now a second name of another file (`ln -f`). */
+const isOwnFile = (now: Stats, inodeBefore: number | undefined): boolean =>
+  now.nlink === 1 || inodeBefore === undefined || inodeBefore === now.ino;
+
+/** The same path under another name still holds what was written into it: a file has no more. */
+const OTHER_NAME = "The same file has another name elsewhere, which keeps the new text.";
+
+/** The folder that is new after the action, or why it can't go: one entry for each such place. */
+async function newFolderNow(
+  target: SnapshotTargetEntry,
+  snapshotRootCanonical: string,
+  inventoryDefaults: InventoryDefaults,
+): Promise<Extract<PlannedUndoOp, { kind: "remove-dir" }> | LeftAlone[]> {
+  const { path, dirAfterHashes: files, dirAfterDirs: dirs, dirAfterLinks: links } = target;
+  const unsure = [{ path, reason: "Target became a directory; refused recursive removal." }];
+  if (
+    !target.postRecorded ||
+    target.kindAfter !== "directory" ||
+    !files ||
+    !dirs ||
+    !links ||
+    target.dirAfterOmitted?.length !== 0 ||
+    target.dirInventoryTruncated ||
+    (target.captureErrors && target.captureErrors.length > 0)
+  ) {
+    return unsure;
+  }
+  const now = await collectDirectoryInventory(path, snapshotRootCanonical, inventoryDefaults, {
+    copyLimit: 0,
+    byteLimit: 0,
+    maxInventory: MAX_INVENTORY_ENTRIES,
+  });
+  if (now.inventoryTruncated || now.captureErrors.length > 0) return unsure;
+  const since: LeftAlone[] = now.omittedEntries.map((entry) => ({
+    path: entry.path,
+    reason: "It was put into the new folder after the action; preserved without deletion.",
+    why: "changed",
+  }));
+  const changed = (relPath: string, how: string): void => {
+    since.push({
+      path: join(path, relPath),
+      reason: `In the new folder, it was ${how} after the action; preserved without deletion.`,
+      why: "changed",
+    });
+  };
+  const linkTexts = new Map(links.map((link) => [link.relPath, link.text]));
+  for (const relPath of now.allRelPaths) {
+    const after = Object.hasOwn(files, relPath) ? files[relPath] : undefined;
+    if (after === undefined) changed(relPath, "created");
+    else if ((await sha256File(join(path, relPath)).catch(() => null)) !== after) {
+      changed(relPath, "modified");
+    }
+  }
+  for (const relPath of now.allDirRelPaths) if (!dirs.includes(relPath)) changed(relPath, "created");
+  for (const { relPath, text } of now.links) {
+    if (linkTexts.get(relPath) !== text) changed(relPath, "created");
+  }
+  const names = [...now.allRelPaths, ...now.links.map((link) => link.relPath)];
+  const there = new Set([...names, ...now.allDirRelPaths]);
+  for (const relPath of [...Object.keys(files), ...linkTexts.keys(), ...dirs]) {
+    if (!there.has(relPath)) changed(relPath, "deleted");
+  }
+  if (since.length > 0) return since;
+  return { kind: "remove-dir", path, names, dirs: now.allDirRelPaths };
 }
 
 export async function planUndoOperations(
@@ -34,18 +121,22 @@ export async function planUndoOperations(
 ): Promise<UndoPlanResult> {
   const restoredPaths: string[] = [];
   const removedPaths: string[] = [];
-  const skippedPaths: { path: string; reason: string }[] = [];
+  const skippedPaths: LeftAlone[] = [];
   const conflicts: { path: string; reason: string }[] = [];
   let hadLostOmittedEntries = false;
-
-
-
+  /** A copy that does not hold everything: what she made may then be the only one left of it. */
+  const incomplete = record.targets.some(
+    (target) =>
+      target.dirTruncated ||
+      target.dirInventoryTruncated ||
+      (target.captureErrors && target.captureErrors.length > 0),
+  );
 
   const plannedOps: PlannedUndoOp[] = [];
   const preUndoPaths: string[] = [];
   const preUndoPathSet = new Set<string>();
   const blockedPaths = new Set<string>();
-  const deferredMissingDirSkips: { path: string; reason: string }[] = [];
+  const deferredMissingDirSkips: { target: string; left: LeftAlone[] }[] = [];
   const addPreUndoPath = (p: string): void => {
     if (!preUndoPathSet.has(p)) {
       preUndoPathSet.add(p);
@@ -55,19 +146,63 @@ export async function planUndoOperations(
   const addBlockedPath = (p: string): void => {
     blockedPaths.add(resolve(p));
   };
-  const pushUniqueSkip = (path: string, reason: string): void => {
+  const pushUniqueSkip = (path: string, reason: string, why: LeftWhy = "unsafe"): void => {
     const res = resolve(path);
     if (!skippedPaths.some((s) => resolve(s.path) === res && s.reason === reason)) {
-      skippedPaths.push({ path, reason });
+      skippedPaths.push({ path, reason, why });
     }
   };
-  const recordConflict = (path: string, reason: string): void => {
+  const noteConflict = (path: string, reason: string, why: LeftWhy = "changed"): void => {
     const res = resolve(path);
     if (!conflicts.some((c) => resolve(c.path) === res && c.reason === reason)) {
       conflicts.push({ path, reason });
     }
-    pushUniqueSkip(path, reason);
-    blockedPaths.add(res);
+    pushUniqueSkip(path, reason, why);
+  };
+  const recordConflict = (path: string, reason: string, why?: LeftWhy): void => {
+    noteConflict(path, reason, why);
+    blockedPaths.add(resolve(path));
+  };
+  /**
+   * For what is still there with its contents as before: puts its mode, its owner and, for a
+   * file, its date back if need be. What he set since stays.
+   */
+  const planMarks = (path: string, was: FileMarks, now: Stats, after: MarksAfter = {}): void => {
+    const same = sameMarks(now, was);
+    if (!same && after.modeAfter !== undefined && modeOf(now) !== after.modeAfter) {
+      noteConflict(path, "Its mode was changed after the action; left as it is.");
+      return;
+    }
+    const dated =
+      was.mtimeMs !== undefined &&
+      now.mtimeMs !== was.mtimeMs &&
+      now.mtimeMs === after.mtimeMsAfter;
+    if (same && !dated) return;
+    plannedOps.push({
+      kind: "restore-marks",
+      path,
+      folder: now.isDirectory(),
+      mode: was.mode,
+      ...(was.owner ? { owner: was.owner } : {}),
+      ...(dated ? { mtimeMs: was.mtimeMs } : {}),
+    });
+  };
+  /** For a folder that is made again. */
+  const planFolderMarks = (path: string, { mode, owner }: FileMarks): void => {
+    if (mode === null) return;
+    plannedOps.push({
+      kind: "restore-marks",
+      path,
+      folder: true,
+      mode,
+      ...(owner ? { owner } : {}),
+    });
+  };
+  /** Written into where it stood, a file has the new text under its other names too. */
+  const noteOtherName = (path: string, inode: number | undefined, now: Stats | null): void => {
+    if (inode !== undefined && now?.isFile() && now.nlink > 1 && now.ino === inode) {
+      pushUniqueSkip(path, OTHER_NAME, "otherName");
+    }
   };
 
   // Planning & conflict-detection pass (no live disk mutations yet).
@@ -86,19 +221,39 @@ export async function planUndoOperations(
       }
       if (!cur) continue;
       if (cur.isSymbolicLink()) {
-        pushUniqueSkip(target.path, "Target became a symlink; refused removal.");
+        if (target.kindAfter === "symlink" && (await stillLeadsTo(target.path, target.linkAfter))) {
+          addPreUndoPath(target.path);
+          plannedOps.push({ kind: "remove-file", path: target.path });
+          continue;
+        }
+        pushUniqueSkip(
+          target.path,
+          "Target became a symlink; refused removal.",
+          target.linkAfter === undefined && target.kindAfter === "symlink" ? "unsafe" : "changed",
+        );
         addBlockedPath(target.path);
         continue;
       }
       if (cur.isDirectory()) {
-        deferredMissingDirSkips.push({
-          path: target.path,
-          reason: "Target became a directory; refused recursive removal.",
-        });
+        const folder = incomplete
+          ? [
+              {
+                path: target.path,
+                reason:
+                  "The copy from before does not hold everything; the new folder was not removed.",
+              },
+            ]
+          : await newFolderNow(target, snapshotRootCanonical, inventoryDefaults);
+        if (Array.isArray(folder)) {
+          deferredMissingDirSkips.push({ target: target.path, left: folder });
+          continue;
+        }
+        addPreUndoPath(target.path);
+        plannedOps.push(folder);
         continue;
       }
       if (target.postRecorded) {
-        if (target.kindAfter !== "file" || !target.sha256After) {
+        if (target.kindAfter !== "file" || !target.sha256After || !cur.isFile()) {
           recordConflict(
             target.path,
             "Target file was created after the action; refusing destructive removal.",
@@ -117,11 +272,36 @@ export async function planUndoOperations(
         recordConflict(
           target.path,
           "Post-action state was not recorded; refusing destructive removal of existing file.",
+          "unsafe",
         );
         continue;
       }
       addPreUndoPath(target.path);
       plannedOps.push({ kind: "remove-file", path: target.path });
+      continue;
+    }
+
+    if (target.kind === "symlink") {
+      const { stat: cur, error: curErr } = await lstatSafe(target.path);
+      const text = target.linkBefore ?? "";
+      if (await stillLeadsTo(target.path, text)) continue;
+      const asSheLeftIt =
+        target.kindAfter === "missing"
+          ? cur === null
+          : target.kindAfter === "file" &&
+            cur?.isFile() === true &&
+            (await sha256File(target.path).catch(() => null)) === target.sha256After;
+      if (curErr || !asSheLeftIt) {
+        recordConflict(target.path, curErr ?? "What stands where the link was is not known.");
+        continue;
+      }
+      if (await hasAncestorSymlink(target.path, record.workspace)) {
+        pushUniqueSkip(target.path, "Target path traverses a symbolic link; refused overwrite.");
+        addBlockedPath(target.path);
+        continue;
+      }
+      if (cur) addPreUndoPath(target.path);
+      plannedOps.push({ kind: "restore-link", path: target.path, text });
       continue;
     }
 
@@ -146,9 +326,22 @@ export async function planUndoOperations(
         continue;
       }
       if (cur?.isSymbolicLink()) {
+        if (target.kindAfter === "symlink" && (await stillLeadsTo(target.path, target.linkAfter))) {
+          // The copy takes the link's place by a rename, which writes through no link.
+          addPreUndoPath(target.path);
+          plannedOps.push({ kind: "restore-file", target, curIsDir: false });
+          continue;
+        }
         pushUniqueSkip(target.path, "Target is a symbolic link; refused overwrite.");
         addBlockedPath(target.path);
         continue;
+      }
+      if (cur?.isFile() && target.sha256Before) {
+        const liveHash = await sha256File(target.path).catch(() => null);
+        if (liveHash === target.sha256Before && isOwnFile(cur, target.inode)) {
+          planMarks(target.path, target, cur, target);
+          continue;
+        }
       }
       if (target.postRecorded) {
         if (target.kindAfter === "missing") {
@@ -191,6 +384,7 @@ export async function planUndoOperations(
             recordConflict(
               target.path,
               "Post-action replacement directory state was incomplete; refusing destructive recursive removal.",
+              "unsafe",
             );
             continue;
           }
@@ -203,11 +397,13 @@ export async function planUndoOperations(
           if (
             curInv.inventoryTruncated ||
             curInv.captureErrors.length > 0 ||
+            curInv.omittedEntries.length > 0 ||
             (await hasAnySymlinkInDir(target.path))
           ) {
             recordConflict(
               target.path,
               "Replacement directory contains unverified entries or symlinks; refusing destructive recursive removal.",
+              "unsafe",
             );
             continue;
           }
@@ -280,6 +476,7 @@ export async function planUndoOperations(
           recordConflict(
             target.path,
             "Target post-action state could not be verified; refusing overwrite.",
+            "unsafe",
           );
           continue;
         }
@@ -300,6 +497,7 @@ export async function planUndoOperations(
           continue;
         }
       }
+      noteOtherName(target.path, target.inode, cur);
       addPreUndoPath(target.path);
       plannedOps.push({ kind: "restore-file", target, curIsDir: Boolean(cur?.isDirectory()) });
       continue;
@@ -320,7 +518,11 @@ export async function planUndoOperations(
         addBlockedPath(target.path);
         continue;
       }
-      if (dirInfo?.isSymbolicLink()) {
+      const herLink =
+        dirInfo?.isSymbolicLink() === true &&
+        target.kindAfter === "symlink" &&
+        (await stillLeadsTo(target.path, target.linkAfter));
+      if (dirInfo?.isSymbolicLink() && !herLink) {
         pushUniqueSkip(
           target.path,
           "Target directory became a symbolic link; refused overwrite.",
@@ -336,7 +538,7 @@ export async function planUndoOperations(
           );
           continue;
         }
-        if (target.kindAfter === "symlink") {
+        if (target.kindAfter === "symlink" && !herLink && dirInfo) {
           recordConflict(
             target.path,
             "Target directory post-action state was a symlink; refusing overwrite.",
@@ -359,12 +561,15 @@ export async function planUndoOperations(
         recordConflict(
           target.path,
           "Post-action state was not recorded; refusing removal of non-directory replacement.",
+          "unsafe",
         );
         continue;
       }
 
       const removeNonDir = Boolean(dirInfo && !dirInfo.isDirectory());
       const mkdirNeeded = !dirInfo || !dirInfo.isDirectory();
+      if (dirInfo && !mkdirNeeded) planMarks(target.path, target, dirInfo, target);
+      else planFolderMarks(target.path, target);
       if (removeNonDir) {
         addPreUndoPath(target.path);
       }
@@ -380,10 +585,18 @@ export async function planUndoOperations(
       // Report entries that were omitted from capture (symlinks, ignored dirs such as .git / node_modules)
       // ONLY when they are actually missing/lost on disk during undo.
       for (const omitted of target.dirOmittedEntries ?? []) {
-        const { stat: curOmitted } = await lstatSafe(omitted.path);
+        const { stat: curOmitted } = removeNonDir
+          ? { stat: null }
+          : await lstatSafe(omitted.path);
         if (!curOmitted) {
           hadLostOmittedEntries = true;
-          pushUniqueSkip(omitted.path, omitted.reason);
+          pushUniqueSkip(omitted.path, omitted.reason, "noCopy");
+        }
+      }
+      const omittedBefore = new Set((target.dirOmittedEntries ?? []).map((entry) => entry.path));
+      for (const path of target.dirAfterOmitted ?? []) {
+        if (!removeNonDir && !omittedBefore.has(path) && (await lstatSafe(path)).stat) {
+          pushUniqueSkip(path, "It is new since the action, and never looked into.");
         }
       }
 
@@ -445,6 +658,7 @@ export async function planUndoOperations(
               recordConflict(
                 absPath,
                 "Post-action state was not recorded; preserving added file without deletion.",
+                "unsafe",
               );
               continue;
             }
@@ -452,12 +666,80 @@ export async function planUndoOperations(
             plannedOps.push({ kind: "remove-file", path: absPath });
           }
         }
+        const linksBefore = new Set((target.dirLinks ?? []).map((link) => link.relPath));
+        const linksAfter = new Map(
+          (target.dirAfterLinks ?? []).map((link) => [link.relPath, link.text]),
+        );
+        for (const { relPath, text } of curInv.links) {
+          // An older record does not say which links were there before.
+          if (!target.dirLinks || linksBefore.has(relPath) || knownPreExisting.has(relPath)) {
+            continue;
+          }
+          const absPath = join(target.path, relPath);
+          if (linksAfter.get(relPath) !== text) {
+            recordConflict(
+              absPath,
+              "Link was created after the action; preserved without deletion.",
+              target.postRecorded ? "changed" : "unsafe",
+            );
+            continue;
+          }
+          addPreUndoPath(absPath);
+          plannedOps.push({ kind: "remove-file", path: absPath });
+        }
+        const foldersBefore = new Set(target.dirSubdirs ?? []);
+        const foldersAfter = new Set(target.dirAfterDirs ?? []);
+        // An older record does not tell a folder that was empty from one that was not there.
+        for (const relPath of target.dirLinks ? curInv.allDirRelPaths : []) {
+          if (foldersBefore.has(relPath) || knownPreExisting.has(relPath)) continue;
+          const absPath = join(target.path, relPath);
+          if (linksBefore.has(relPath) || !foldersAfter.has(relPath)) {
+            noteConflict(
+              absPath,
+              "Folder was created after the action; preserved without deletion.",
+              target.postRecorded ? "changed" : "unsafe",
+            );
+          } else {
+            // Only once it is empty: what he put into it since is never taken away with it.
+            const holds = [...curInv.allRelPaths, ...curInv.links.map((link) => link.relPath)];
+            if (!holds.some((name) => name.startsWith(`${relPath}/`))) addPreUndoPath(absPath);
+            plannedOps.push({ kind: "remove-dir", path: absPath, names: [], dirs: [] });
+          }
+        }
+      }
+
+      // Put back the links that are gone, or that a file she made stands in place of.
+      for (const { relPath, text } of target.dirLinks ?? []) {
+        const absPath = join(target.path, relPath);
+        // In place of the folder stands something else: nothing of it is there, and nothing is
+        // looked up through a link that is there instead.
+        const { stat: cur, error: curErr }: { stat: Stats | null; error?: string } = removeNonDir
+          ? { stat: null }
+          : await lstatSafe(absPath);
+        if (cur?.isSymbolicLink() && (await stillLeadsTo(absPath, text))) continue;
+        const after = target.dirAfterLinks?.find((link) => link.relPath === relPath)?.text;
+        const goneByHer = after === undefined && target.postRecorded === true;
+        const asSheLeftIt = cur?.isSymbolicLink()
+          ? await stillLeadsTo(absPath, after)
+          : cur
+            ? plannedOps.some((op) => op.kind === "remove-file" && op.path === absPath)
+            : goneByHer;
+        if (
+          curErr ||
+          !asSheLeftIt ||
+          (!removeNonDir && (await hasSymlinkComponent(target.path, posix.dirname(relPath))))
+        ) {
+          recordConflict(absPath, curErr ?? "A link that stood here is not as she left it.");
+          continue;
+        }
+        if (cur) addPreUndoPath(absPath);
+        plannedOps.push({ kind: "restore-link", path: absPath, text });
       }
 
       // Plan restoration for all files captured in dirManifest.
       for (const item of target.dirManifest ?? []) {
         const dstPath = join(target.path, item.relPath);
-        if (await hasSymlinkComponent(target.path, item.relPath)) {
+        if (!removeNonDir && (await hasSymlinkComponent(target.path, item.relPath))) {
           pushUniqueSkip(
             dstPath,
             "Destination path traverses a symbolic link; refused overwrite.",
@@ -465,7 +747,9 @@ export async function planUndoOperations(
           addBlockedPath(dstPath);
           continue;
         }
-        const { stat: cur, error: curErr } = await lstatSafe(dstPath);
+        const { stat: cur, error: curErr }: { stat: Stats | null; error?: string } = removeNonDir
+          ? { stat: null }
+          : await lstatSafe(dstPath);
         if (curErr) {
           pushUniqueSkip(dstPath, curErr);
           addBlockedPath(dstPath);
@@ -490,6 +774,14 @@ export async function planUndoOperations(
             continue;
           }
         }
+        if (
+          cur?.isFile() &&
+          isOwnFile(cur, item.inode) &&
+          (await sha256File(dstPath).catch(() => null)) === item.sha256
+        ) {
+          planMarks(dstPath, item, cur, marksAfterIn(target, item.relPath));
+          continue;
+        }
         if (target.postRecorded) {
           const afterHash =
             target.dirAfterHashes && Object.hasOwn(target.dirAfterHashes, item.relPath)
@@ -512,6 +804,7 @@ export async function planUndoOperations(
                 recordConflict(
                   dstPath,
                   "Post-action replacement directory state was incomplete; refusing destructive recursive removal.",
+                  "unsafe",
                 );
                 continue;
               }
@@ -535,11 +828,13 @@ export async function planUndoOperations(
               if (
                 curInv.inventoryTruncated ||
                 curInv.captureErrors.length > 0 ||
+                curInv.omittedEntries.length > 0 ||
                 (await hasAnySymlinkInDir(dstPath))
               ) {
                 recordConflict(
                   dstPath,
                   "Replacement directory contains unverified entries or symlinks; refusing destructive recursive removal.",
+                  "unsafe",
                 );
                 continue;
               }
@@ -649,6 +944,7 @@ export async function planUndoOperations(
             continue;
           }
         }
+        noteOtherName(dstPath, item.inode, cur);
         if (!removeNonDir) {
           addPreUndoPath(dstPath);
         }
@@ -663,7 +959,9 @@ export async function planUndoOperations(
 
       // Plan restoration of captured subdirectories (including empty folders) after
       // dirManifest so post-action file<->dir replacements are already resolved safely.
-      for (const relSubdir of target.dirSubdirs ?? []) {
+      for (const [index, relSubdir] of (target.dirSubdirs ?? []).entries()) {
+        const mode = target.dirSubdirModes?.[index] ?? -1;
+        const was: FileMarks = { mode: mode < 0 ? null : mode };
         if (
           !relSubdir ||
           relSubdir.includes("\0") ||
@@ -682,12 +980,14 @@ export async function planUndoOperations(
         ) {
           continue;
         }
-        if (await hasSymlinkComponent(target.path, relSubdir)) {
+        if (!removeNonDir && (await hasSymlinkComponent(target.path, relSubdir))) {
           pushUniqueSkip(subAbs, "Subdirectory path traverses a symbolic link; refused creation.");
           addBlockedPath(subAbs);
           continue;
         }
-        const { stat: subCur, error: subErr } = await lstatSafe(subAbs);
+        const { stat: subCur, error: subErr }: { stat: Stats | null; error?: string } = removeNonDir
+          ? { stat: null }
+          : await lstatSafe(subAbs);
         if (subErr) {
           pushUniqueSkip(subAbs, subErr);
           addBlockedPath(subAbs);
@@ -713,6 +1013,7 @@ export async function planUndoOperations(
                 removeNonDir: true,
                 mkdirNeeded: true,
               });
+              planFolderMarks(subAbs, was);
               continue;
             }
           }
@@ -729,6 +1030,9 @@ export async function planUndoOperations(
             removeNonDir: false,
             mkdirNeeded: true,
           });
+          planFolderMarks(subAbs, was);
+        } else {
+          planMarks(subAbs, was, subCur, marksAfterIn(target, relSubdir));
         }
       }
     }
@@ -739,6 +1043,7 @@ export async function planUndoOperations(
   const dedupedDirItems = new Map<string, Extract<PlannedUndoOp, { kind: "restore-dir-item" }>>();
   const dedupedRestoreFiles = new Map<string, Extract<PlannedUndoOp, { kind: "restore-file" }>>();
   const dedupedRemoveFiles = new Map<string, Extract<PlannedUndoOp, { kind: "remove-file" }>>();
+  const dedupedOthers = new Map<string, PlannedUndoOp>();
 
   for (const op of plannedOps) {
     if (op.kind === "prepare-dir") {
@@ -776,6 +1081,13 @@ export async function planUndoOperations(
       if (!dedupedRemoveFiles.has(res)) {
         dedupedRemoveFiles.set(res, op);
       }
+    } else {
+      const key = `${op.kind}\0${resolve(op.path)}`;
+      const existing = dedupedOthers.get(key);
+      // A new folder named on its own as well: the entry that knows what is in it.
+      if (!existing || (op.kind === "remove-dir" && op.names.length > 0)) {
+        dedupedOthers.set(key, op);
+      }
     }
   }
 
@@ -788,12 +1100,16 @@ export async function planUndoOperations(
       .filter(([res]) => !dedupedDirItems.has(res))
       .map(([, op]) => op),
     ...dedupedDirItems.values(),
+    ...dedupedOthers.values(),
   ];
 
   const opPrimaryPath = (op: PlannedUndoOp): string => {
     switch (op.kind) {
       case "prepare-dir":
       case "remove-file":
+      case "remove-dir":
+      case "restore-link":
+      case "restore-marks":
         return op.path;
       case "restore-file":
         return op.target.path;
@@ -813,9 +1129,16 @@ export async function planUndoOperations(
 
   const blockedChildPaths = new Set<string>();
   const step1Ops: PlannedUndoOp[] = [];
+  const restored = new Set(
+    dedupedPlannedOps.flatMap((op) =>
+      op.kind === "restore-file" || op.kind === "restore-dir-item" ? [resolve(opPrimaryPath(op))] : [],
+    ),
+  );
   for (const op of dedupedPlannedOps) {
     const opPath = opPrimaryPath(op);
     const resOpPath = resolve(opPath);
+    // The copy put back there gets its marks itself.
+    if (op.kind === "restore-marks" && restored.has(resOpPath)) continue;
     let blockedAnc = findBlockedAncestor(resOpPath);
     if (!blockedAnc && op.kind === "restore-dir-item") {
       blockedAnc = findBlockedAncestor(resolve(op.targetDir));
@@ -880,6 +1203,10 @@ export async function planUndoOperations(
       if (st.isDirectory()) {
         return "dir";
       }
+      // Hers, and gone before anything is put there: also a link that stands for a folder.
+      if (scheduledRemovalSet.has(resCur)) {
+        return "dir";
+      }
       if (st.isSymbolicLink()) {
         if (await isDarwinRootSystemSymlink(resCur)) {
           return "dir";
@@ -889,9 +1216,6 @@ export async function planUndoOperations(
           blockingPath: resCur,
           reason: "Intermediate directory path traverses a symbolic link; refused overwrite.",
         };
-      }
-      if (scheduledRemovalSet.has(resCur)) {
-        return "dir";
       }
       return {
         kind: "conflict",
@@ -912,11 +1236,11 @@ export async function planUndoOperations(
       return { ok: true };
     }
     let cur = base;
-    for (const part of rel.split(/[/\\]/)) {
+    for (const part of pathNames(rel)) {
       if (!part || part === ".") continue;
       cur = join(cur, part);
       const res = await checkOneComponent(cur);
-      if (res === "missing") {
+      if (res === "missing" || scheduledRemovalSet.has(resolve(cur))) {
         return { ok: true };
       }
       if (res !== "dir") {
@@ -928,7 +1252,12 @@ export async function planUndoOperations(
 
   const finalPlannedOps: PlannedUndoOp[] = [];
   for (const op of step1Ops) {
-    if (op.kind === "prepare-dir" || op.kind === "restore-file" || op.kind === "restore-dir-item") {
+    if (
+      op.kind === "prepare-dir" ||
+      op.kind === "restore-file" ||
+      op.kind === "restore-dir-item" ||
+      op.kind === "restore-link"
+    ) {
       const opPath = opPrimaryPath(op);
       const resOpPath = resolve(opPath);
       const dirToCheck = dirname(resOpPath);
@@ -963,12 +1292,19 @@ export async function planUndoOperations(
     switch (op.kind) {
       case "remove-file":
         return 0;
-      case "prepare-dir":
+      case "remove-dir":
         return 1;
-      case "restore-file":
+      case "prepare-dir":
         return 2;
-      case "restore-dir-item":
+      case "restore-file":
         return 3;
+      case "restore-dir-item":
+        return 4;
+      case "restore-link":
+        return 5;
+      // A folder that is closed to her again comes after everything in it.
+      case "restore-marks":
+        return op.folder ? 7 : 6;
     }
   };
   finalPlannedOps.sort((a, b) => {
@@ -978,6 +1314,7 @@ export async function planUndoOperations(
     if (a.kind === "prepare-dir" && b.kind === "prepare-dir") {
       return resolve(a.path).length - resolve(b.path).length;
     }
+    if (pa === 1 || pa === 7) return opPrimaryPath(b).length - opPrimaryPath(a).length;
     return 0;
   });
 
@@ -988,12 +1325,12 @@ export async function planUndoOperations(
     )
     .map((op) => resolve(op.kind === "restore-file" ? op.target.path : op.dstPath));
   for (const entry of deferredMissingDirSkips) {
-    const resEntry = resolve(entry.path);
+    const resEntry = resolve(entry.target);
     const coveredByRestoreFile = survivingDirToFileAncestors.some(
       (anc) => anc === resEntry || isInside(resEntry, anc),
     );
     if (!coveredByRestoreFile) {
-      pushUniqueSkip(entry.path, entry.reason);
+      for (const { path, reason, why } of entry.left) pushUniqueSkip(path, reason, why);
     }
   }
 
@@ -1003,10 +1340,12 @@ export async function planUndoOperations(
         op,
       ): op is Extract<
         PlannedUndoOp,
-        { kind: "restore-file" | "restore-dir-item" | "prepare-dir" | "remove-file" }
+        { kind: "restore-file" | "restore-dir-item" | "prepare-dir" | "remove-file" | "remove-dir" }
       > =>
         ((op.kind === "restore-file" || op.kind === "restore-dir-item") && op.curIsDir) ||
         (op.kind === "prepare-dir" && op.removeNonDir) ||
+        // One with names in it is copied whole.
+        (op.kind === "remove-dir" && op.names.length + op.dirs.length > 0) ||
         op.kind === "remove-file",
     )
     .map((op) =>
