@@ -1,15 +1,16 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
 import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
+import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
 
 /** A block of code as it is shown: what it is written in and Copy above it. */
 const codeBox = (label: string, code: string): string =>
   `<div class="code-box"><div class="code-head"><span class="code-label">${label}</span>` +
   '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
   `<pre><code>${code}</code></pre></div>`;
-
 /** A word of code in which a line may not end. */
 const word = (written: string): string => `<span class="word">${written}</span>`;
+
 describe("renderMarkdown", () => {
   it("escapes markup in the assistant's text", () => {
     const html = renderMarkdown('<img src=x onerror="alert(1)"> & <script>');
@@ -282,7 +283,21 @@ describe("renderMarkdown", () => {
     expect(renderMarkdown("1. a\n1. b\n1. c")).toBe("<ol><li>a</li><li>b</li><li>c</li></ol>");
   });
 
-  it("shows a task list's boxes with a word for each", () => {
+  it("says how many figures the longest number of a list has, when they need more room", () => {
+    expect(renderMarkdown("2019. a\n2020. b")).toBe(
+      '<ol start="2019" data-figures="4"><li>a</li><li>b</li></ol>',
+    );
+    expect(renderMarkdown("99. a\n100. b")).toContain('<ol start="99" data-figures="3">');
+    expect(renderMarkdown("1. a\n12345. b")).toBe(
+      '<ol data-figures="5"><li>a</li><li value="12345">b</li></ol>',
+    );
+    expect(renderMarkdown("98. a\n99. b")).toBe('<ol start="98"><li>a</li><li>b</li></ol>');
+    const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
+    expect(css).toMatch(
+      /\.rich ol\[data-figures\] \{\s+padding-left: calc\(attr\(data-figures type/,
+    );
+  });
+
   it("keeps an option whole in code, and the code itself letter for letter", () => {
     const code = "zip --exclude '*.raw' a-b -r \"x\"\n\tcurl https://a.example/?q=1 | tee - x?";
     const html = renderMarkdown(`\`\`\`sh\n${code}\n\`\`\``);
@@ -298,6 +313,7 @@ describe("renderMarkdown", () => {
     ).toBe(code);
   });
 
+  it("shows a task list's boxes with a word for each", () => {
     expect(renderMarkdown("- [ ] buy\n- [x] *cook*\n- [y] no")).toBe(
       '<ul><li class="task"><span class="task-mark" role="img" aria-label="Not done"></span>buy</li>' +
         '<li class="task"><span class="task-mark is-done" role="img" aria-label="Done"></span><em>cook</em></li>' +
@@ -354,39 +370,6 @@ describe("renderMarkdown", () => {
     }
   });
 
-  it("names the site beside a bare address written to look like another", () => {
-    expect(renderMarkdown("https://www.\u0430pple.com/")).toContain(
-      '<span class="link-host"> (<bdi>www.xn--pple-43d.com</bdi>)</span>',
-    );
-  });
-
-  it("follows a link whose address holds round brackets, and drops its title", () => {
-    const html = renderMarkdown('[a](https://en.example/Foo_(bar) "hover") b)');
-    expect(html).toContain(
-      'data-href="https://en.example/Foo_(bar)" title="https://en.example/Foo_(bar)"',
-    );
-    expect(html).toContain(" b)</p>");
-    expect(html).not.toContain("hover");
-  });
-
-  it("never fetches a picture: it is a link to one", () => {
-    const html = renderMarkdown(
-      "![a cat](https://example.com/cat.png) ![](https://example.com/b.png)",
-    );
-    expect(html).not.toMatch(/<img|src=/);
-    expect(html).toContain("<bdi>a cat</bdi></a>");
-    expect(html).toContain("<bdi>https://example.com/b.png</bdi></a>");
-  });
-
-  it("writes no markup but its own, whatever it is given", () => {
-    const html = renderMarkdown(
-      [
-        "# <h1 onclick=x>",
-        "- [x] <li style=x>",
-        "> <blockquote cite=x>",
-        '| <td onload="x"> | b |',
-        "|---|---|",
-        "| <script>x</script> | </td></table><img src=x onerror=y> |",
   it("ends a web address in the words where the sentence goes on", () => {
     const x = "https://a.example/x";
     for (const text of [
@@ -453,6 +436,39 @@ describe("renderMarkdown", () => {
     expect(opened).toEqual(["a.example", "localhost.example", "local.example"]);
   });
 
+  it("names the site beside a bare address written to look like another", () => {
+    expect(renderMarkdown("https://www.\u0430pple.com/")).toContain(
+      '<span class="link-host"> (<bdi>www.xn--pple-43d.com</bdi>)</span>',
+    );
+  });
+
+  it("follows a link whose address holds round brackets, and drops its title", () => {
+    const html = renderMarkdown('[a](https://en.example/Foo_(bar) "hover") b)');
+    expect(html).toContain(
+      'data-href="https://en.example/Foo_(bar)" title="https://en.example/Foo_(bar)"',
+    );
+    expect(html).toContain(" b)</p>");
+    expect(html).not.toContain("hover");
+  });
+
+  it("never fetches a picture: it is a link to one", () => {
+    const html = renderMarkdown(
+      "![a cat](https://example.com/cat.png) ![](https://example.com/b.png)",
+    );
+    expect(html).not.toMatch(/<img|src=/);
+    expect(html).toContain("<bdi>a cat</bdi></a>");
+    expect(html).toContain("<bdi>https://example.com/b.png</bdi></a>");
+  });
+
+  it("writes no markup but its own, whatever it is given", () => {
+    const html = renderMarkdown(
+      [
+        "# <h1 onclick=x>",
+        "- [x] <li style=x>",
+        "> <blockquote cite=x>",
+        '| <td onload="x"> | b |',
+        "|---|---|",
+        "| <script>x</script> | </td></table><img src=x onerror=y> |",
         "```</code></pre><img src=x>",
         "</code></pre><img src=x>",
         "```",
@@ -480,6 +496,8 @@ describe("renderMarkdown", () => {
       `${"|".repeat(20_000)}\n${"|-".repeat(10_000)}`,
       `- a\n${"\n".repeat(50_000)}b`,
       `# a${" #".repeat(20_000)} b`,
+      `\`\`\`\n${"a".repeat(100_000)} ${"-".repeat(100_000)}`,
+      `https://a.example/${";".repeat(50_000)}x${";&\u2019".repeat(20_000)}`,
     ];
     const before = process.cpuUsage();
     for (const text of slow) renderMarkdown(text);
@@ -488,5 +506,3 @@ describe("renderMarkdown", () => {
     expect((used.user + used.system) / 1e6).toBeLessThan(3);
   });
 });
-      `\`\`\`\n${"a".repeat(100_000)} ${"-".repeat(100_000)}`,
-      `https://a.example/${";".repeat(50_000)}x${";&\u2019".repeat(20_000)}`,

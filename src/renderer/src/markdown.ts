@@ -221,12 +221,35 @@ function renderInline(source: string): string {
 /** How far quotes and lists may sit inside each other; deeper ones are shown as the text they are. */
 const MAX_DEPTH = 8;
 
+/** `words` are a paragraph's, without its <p>: an item of a list leaves that out. */
+type Kind = "words" | "list" | "other";
+
+/** A table or a list, as far as it has been written. */
+interface Growing {
+  readonly kind: Kind;
+  readonly html: string;
+  /** The line after it. */
+  readonly next: number;
+  /**
+   * Its last row or item, once there is one before it: that is where to read on when more has been
+   * written. The ones before are finished, and what `readOn` gives leaves them out.
+   */
+  readonly last: ReadOn | null;
+}
+
+interface ReadOn {
+  readonly line: number;
+  /** How many rows or items stand before it. */
+  readonly before: number;
+  readonly readOn: (lines: readonly string[]) => Growing;
+}
+
 interface Block {
-  /** `words` are a paragraph's, without its <p>: an item of a list leaves that out. */
-  readonly kind: "words" | "list" | "other";
+  readonly kind: Kind;
   /** The line it begins at. */
   readonly line: number;
   readonly html: string;
+  readonly last?: ReadOn | null;
 }
 
 const isBlank = (line: string | undefined): boolean => line === undefined || line.trim() === "";
@@ -330,6 +353,36 @@ function rowHtml(tag: "th" | "td", line: string, columns: readonly string[]): st
   return `<tr>${html.join("")}</tr>`;
 }
 
+/** The table whose rows begin at `lines[from]`. `before` rows of it were read earlier. */
+function readTable(
+  lines: readonly string[],
+  from: number,
+  head: string,
+  columns: readonly string[],
+  before = 0,
+): Growing {
+  let rows = "";
+  let next = from;
+  for (let row = lines[next]; row?.includes("|"); row = lines[next]) {
+    rows += rowHtml("td", row, columns);
+    next += 1;
+  }
+  const finished = before + next - from - 1;
+  return {
+    kind: "other",
+    html: `<div class="table-box"><table><thead>${head}</thead><tbody>${rows}</tbody></table></div>`,
+    next,
+    last:
+      finished < 1
+        ? null
+        : {
+            line: next - 1,
+            before: finished,
+            readOn: (more) => readTable(more, 0, head, columns, finished),
+          },
+  };
+}
+
 interface ListItem {
   readonly indent: number;
   /** The number it was given, or null for a bullet. */
@@ -353,13 +406,23 @@ function listItem(line: string | undefined): ListItem | null {
   };
 }
 
-/** The list that begins at `lines[from]`, and the line after it. */
+/** What an item of a list has to know of those before it. */
+interface ListSoFar {
+  readonly first: ListItem;
+  readonly before: number;
+  /** The number that comes next by itself. */
+  readonly expected: number;
+  readonly highest: number;
+}
+
+/** The list one of whose items, its first or one it was read up to, begins at `lines[from]`. */
 function readList(
   lines: readonly string[],
   from: number,
-  first: ListItem,
+  soFar: ListSoFar,
   depth: number,
-): { html: string; next: number } {
+): Growing {
+  const { first } = soFar;
   const ordered = first.number !== null;
   /** An item of this list, not of one inside it and not of another kind. */
   const sibling = (line: string | undefined): ListItem | null => {
@@ -375,9 +438,14 @@ function readList(
     return next;
   };
   let html = "";
-  let expected = first.number;
+  let { before, expected, highest } = soFar;
+  let last: ReadOn | null = null;
   let next = from;
-  for (let item: ListItem | null = first; item !== null; item = sibling(lines[next])) {
+  for (let item = sibling(lines[next]); item !== null; item = sibling(lines[next])) {
+    if (before > 0) {
+      const upToHere: ListSoFar = { first, before, expected, highest };
+      last = { line: next, before, readOn: (more) => readList(more, 0, upToHere, depth) };
+    }
     const own = [item.text];
     let fence = openingFence(item.text);
     next += 1;
@@ -395,14 +463,22 @@ function readList(
     }
     // Numbers go up by one by themselves, also where every item is written "1."; one that does
     // something else, as in a countdown, is given its own.
-    const jumps = item.number !== expected && item.number !== first.number;
-    html += itemHtml(own, jumps ? ` value="${item.number}"` : "", depth);
-    expected = ((jumps ? item.number : expected) ?? 0) + 1;
+    const given = item.number;
+    const jumps = given !== null && given !== expected && given !== first.number;
+    html += itemHtml(own, jumps ? ` value="${given}"` : "", depth);
+    const number = jumps ? given : expected;
+    highest = Math.max(highest, number);
+    expected = number + 1;
+    before += 1;
     const after = past(next);
     if (sibling(lines[after])) next = after;
   }
-  const start = ordered && first.number !== 1 ? ` start="${first.number}"` : "";
-  return { html: ordered ? `<ol${start}>${html}</ol>` : `<ul>${html}</ul>`, next };
+  if (!ordered) return { kind: "list", html: `<ul>${html}</ul>`, next, last };
+  const start = first.number === 1 ? "" : ` start="${first.number}"`;
+  // The style sheet makes room for two figures by itself.
+  const figures = String(highest).length;
+  const room = figures > 2 ? ` data-figures="${figures}"` : "";
+  return { kind: "list", html: `<ol${start}${room}>${html}</ol>`, next, last };
 }
 
 function itemHtml(lines: string[], attributes: string, depth: number): string {
@@ -421,10 +497,10 @@ function itemHtml(lines: string[], attributes: string, depth: number): string {
 const QUOTED = /^\s{0,3}>(?:\s|>|$)/;
 const RULED_OFF = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 
-function readBlocks(lines: readonly string[], depth: number): Block[] {
+function readBlocks(lines: readonly string[], depth: number, from = 0): Block[] {
   const blocks: Block[] = [];
   let words: string[] = [];
-  let next = 0;
+  let next = from;
   const endWords = (): void => {
     if (words.length === 0) return;
     const html = renderInline(words.join("\n"));
@@ -433,11 +509,13 @@ function readBlocks(lines: readonly string[], depth: number): Block[] {
   };
   while (next < lines.length) {
     const line = lines[next] ?? "";
-    const add = (kind: Block["kind"], html: string, after: number): void => {
+    const add = (block: Growing): void => {
       endWords();
-      blocks.push({ kind, line: next, html });
-      next = after;
+      blocks.push({ ...block, line: next });
+      next = block.next;
     };
+    const addWhole = (html: string, after: number): void =>
+      add({ kind: "other", html, next: after, last: null });
 
     if (isBlank(line)) {
       endWords();
@@ -450,7 +528,7 @@ function readBlocks(lines: readonly string[], depth: number): Block[] {
       // An unclosed fence (still streaming) simply runs to the end of the text.
       let end = next + 1;
       while (end < lines.length && !closesFence(lines[end] ?? "", fence)) end += 1;
-      add("other", codeHtml(fence, lines.slice(next + 1, end)), end + 1);
+      addWhole(codeHtml(fence, lines.slice(next + 1, end)), end + 1);
       continue;
     }
 
@@ -459,12 +537,12 @@ function readBlocks(lines: readonly string[], depth: number): Block[] {
       // Two sizes are enough in a balloon, and the page has its own first and second level.
       const tag = (heading[1] ?? "").length < 3 ? "h3" : "h4";
       const title = (heading[2] ?? "").trim().replace(/(?<=\S)\s+#+$/, "");
-      add("other", `<${tag}>${renderInline(title)}</${tag}>`, next + 1);
+      addWhole(`<${tag}>${renderInline(title)}</${tag}>`, next + 1);
       continue;
     }
 
     if (RULED_OFF.test(line)) {
-      add("other", "<hr>", next + 1);
+      addWhole("<hr>", next + 1);
       continue;
     }
 
@@ -475,28 +553,21 @@ function readBlocks(lines: readonly string[], depth: number): Block[] {
       const html = readBlocks(quoted, depth + 1)
         .map(htmlOf)
         .join("");
-      add("other", `<blockquote>${html}</blockquote>`, end);
+      addWhole(`<blockquote>${html}</blockquote>`, end);
       continue;
     }
 
     const item = depth < MAX_DEPTH ? listItem(line) : null;
     if (item) {
-      const list = readList(lines, next, item, depth);
-      add("list", list.html, list.next);
+      const expected = item.number ?? 0;
+      const soFar = { first: item, before: 0, expected, highest: expected };
+      add(readList(lines, next, soFar, depth));
       continue;
     }
 
     const columns = tableColumns(line, lines[next + 1]);
     if (columns) {
-      let end = next + 2;
-      while (lines[end]?.includes("|")) end += 1;
-      const rows = lines.slice(next + 2, end).map((row) => rowHtml("td", row, columns));
-      add(
-        "other",
-        `<div class="table-box"><table><thead>${rowHtml("th", line, columns)}</thead>` +
-          `<tbody>${rows.join("")}</tbody></table></div>`,
-        end,
-      );
+      add(readTable(lines, next + 2, rowHtml("th", line, columns), columns));
       continue;
     }
 
@@ -512,7 +583,23 @@ export interface MarkdownBlock {
   /** Where the text it is made from begins. */
   readonly start: number;
   readonly html: string;
+  /**
+   * How many of its rows or items `html` leaves out, because they were finished before. Only the
+   * first block of a text that is read on can leave any out.
+   */
+  readonly left: number;
 }
+
+/** Where to read on in a text that has grown. */
+export interface Resume {
+  /** The block that can still change begins here. Those before it stay as they are. */
+  readonly start: number;
+  /** A long table or list is read on from its last row or item, which begins here. */
+  readonly at: number;
+  readonly within: ReadOn | null;
+}
+
+const FROM_THE_START: Resume = { start: 0, at: 0, within: null };
 
 /** The text with one kind of line end, which is how `markdownBlocks` counts. */
 export function oneLineEnd(source: string): string {
@@ -528,22 +615,33 @@ export function oneLineEnd(source: string): string {
  */
 export function markdownBlocks(
   source: string,
-  from = 0,
-): { blocks: MarkdownBlock[]; resume: number } {
-  const lines = source.slice(from).split("\n");
-  const read = readBlocks(lines, 0);
+  from: Resume = FROM_THE_START,
+): { blocks: MarkdownBlock[]; resume: Resume } {
+  const lines = source.slice(from.at).split("\n");
+  const goesOn = from.within?.readOn(lines);
+  const read = readBlocks(lines, 0, goesOn?.next);
+  if (goesOn) read.unshift({ ...goesOn, line: 0 });
   const starts: number[] = [];
-  let start = from;
+  let start = from.at;
   for (const line of lines) {
     starts.push(start);
     start += line.length + 1;
   }
-  const blocks = read.map((block) => ({ start: starts[block.line] ?? from, html: htmlOf(block) }));
+  const startOf = (block: Block): number =>
+    goesOn && block === read[0] ? from.start : (starts[block.line] ?? from.at);
+  const blocks = read.map((block, n) => ({
+    start: startOf(block),
+    html: htmlOf(block),
+    left: n === 0 ? (from.within?.before ?? 0) : 0,
+  }));
   const last = read.at(-1);
   const before = read.at(-2);
   const open =
     last && before && (before.kind === "list" || !isBlank(lines[last.line - 1])) ? before : last;
-  return { blocks, resume: open ? (starts[open.line] ?? from) : from };
+  if (!open) return { blocks, resume: from };
+  const within = open.last ?? null;
+  const at = within ? (starts[within.line] ?? from.at) : startOf(open);
+  return { blocks, resume: { start: startOf(open), at, within } };
 }
 
 export function renderMarkdown(source: string): string {

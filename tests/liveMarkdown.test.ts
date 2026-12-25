@@ -95,6 +95,10 @@ describe("LiveMarkdown", () => {
       "- ",
       "1. ",
       "2) ",
+      "\n99. ",
+      "\n1000. ",
+      "\n- a",
+      "\n1 | 2",
       "    ",
       "---",
       "**",
@@ -172,11 +176,50 @@ describe("LiveMarkdown", () => {
     expect(letters?.textContent).toBe("abc\nd");
   });
 
+  it("leaves what he marked and scrolled alone in a list whose numbers grow by a figure", () => {
+    const live = new LiveMarkdown(reply);
+    live.show("98. a\n99. b");
+    const [list, first] = [reply.firstElementChild, reply.querySelector("li")];
+    live.show("98. a\n99. b\n100. c");
+    expect(reply.firstElementChild).toBe(list);
+    expect(reply.querySelector("li")).toBe(first);
+    expect(reply.innerHTML).toBe(
+      '<ol start="98" data-figures="3"><li>a</li><li>b</li><li>c</li></ol>',
+    );
+  });
+
+  it("reads only the last row of a long table and the last item of a long list again", () => {
+    const again = (text: string): number => text.length - markdownBlocks(text).resume.at;
+    const table = (rows: number): string =>
+      `| a | b |\n|---|---|\n${"| 1 | 2 |\n".repeat(rows)}| 3`;
+    expect(again(table(500))).toBe("| 3".length);
+    expect(again(table(1))).toBe("| 3".length);
+    // Its first row: the line above it is read again too, since that makes it a table.
+    expect(again(table(0))).toBe(table(0).length);
+    const list = (items: number): string => `${"1. one\n   - in it\n".repeat(items)}1. last`;
+    expect(again(list(500))).toBe("1. last".length);
+    expect(again(list(0))).toBe("1. last".length);
+    // The words after a list can still become one of its items.
+    expect(again(`${list(500)}\n\nafter`)).toBe("1. last\n\nafter".length);
+  });
+
+  it("adds to a long table and a long list without touching what they hold", () => {
+    const live = new LiveMarkdown(reply);
+    const text = `| a | b |\n|---|---|\n${"| 1 | 2 |\n".repeat(40)}\n${"1. one\n   - in it\n".repeat(40)}`;
+    for (let end = 7; end < text.length + 7; end += 7) live.show(text.slice(0, end));
+    const [row, item] = [reply.querySelectorAll("tr")[20], reply.querySelectorAll("ol > li")[20]];
+    live.show(`${text}1. two\n\nwords`);
+    expect(reply.innerHTML).toBe(drawnAtOnce(`${text}1. two\n\nwords`));
+    expect(reply.querySelectorAll("tr")).toHaveLength(41);
+    expect(reply.querySelectorAll("tr")[20]).toBe(row);
+    expect(reply.querySelectorAll("ol > li")[20]).toBe(item);
+  });
+
   it("reads no more again at the end of a long reply than at its start", () => {
     const part = "Some words about it.\n\n1. one\n2. two\n\n```js\nlet a;\n```\n\n";
     const again = (parts: number): number => {
       const text = oneLineEnd(part.repeat(parts) + "Last words");
-      return text.length - markdownBlocks(text).resume;
+      return text.length - markdownBlocks(text).resume.at;
     };
     expect(again(1)).toBeLessThan(part.length);
     expect(again(500)).toBe(again(1));

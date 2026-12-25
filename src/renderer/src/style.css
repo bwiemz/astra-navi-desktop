@@ -735,6 +735,11 @@ body[data-mood="sad"] {
   padding-left: 1.6em;
 }
 
+/* More of them (markdown.ts counts) need more still, or the first ones would be cut off. */
+.rich ol[data-figures] {
+  padding-left: calc(attr(data-figures type(<number>)) * 1ch + 0.6em);
+}
+
 .rich li::marker {
   color: var(--holo);
 }
@@ -904,17 +909,17 @@ body[data-mood="sad"] {
   white-space: pre-wrap;
 }
 
-.code-box code {
-  padding: 0;
-  background: none;
-  color: var(--starlight);
-}
 /* A line ends between words, so an option such as --exclude is not cut after its dashes. */
 .code-box .word {
   display: inline-block;
   max-width: 100%;
 }
 
+.code-box code {
+  padding: 0;
+  background: none;
+  color: var(--starlight);
+}
 
 /* When what she said and what actually happened do not match. */
 .caution {
@@ -2113,14 +2118,14 @@ a:focus-visible,
   .status-pill[data-kind="thinking"] .status-dot {
     animation: none;
   }
+  .reply {
+    --caret-blinks: none;
+  }
   .button:hover,
   .button:active {
     transform: none;
   }
   .controls-island {
-  .reply {
-    --caret-blinks: none;
-  }
     transition: none;
   }
 }
