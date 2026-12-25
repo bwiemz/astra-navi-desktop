@@ -96,6 +96,8 @@ const OrderSchema = z.object({
   /** Whether the condition held at the last look. Null before the first. */
   held: z.boolean().nullable().default(null),
   lastCheckedAt: z.string().nullable().default(null),
+  /** Put on hold by the user: nothing is looked at. Its week goes on all the same. */
+  paused: z.boolean().default(false),
 });
 export type StandingOrder = z.infer<typeof OrderSchema>;
 const FileSchema = z.object({ version: z.literal(1), orders: z.array(z.unknown()) });
@@ -322,6 +324,7 @@ export function makeOrder(
       baseline: null,
       held: null,
       lastCheckedAt: null,
+      paused: false,
     },
   };
 }
@@ -359,6 +362,27 @@ export function describeCheck(check: OrderCheck): string {
   return `run \`${check.command}\` on ${place}`;
 }
 
+/** "Every 30 minutes she runs `df -h /` on this PC and tells you when …", for his own list. */
+export function orderSentence(order: StandingOrder): string {
+  const { everyMinutes: minutes, check } = order;
+  const often =
+    minutes === 1
+      ? "Every minute"
+      : minutes === 60
+        ? "Every hour"
+        : minutes === 24 * 60
+          ? "Once a day"
+          : minutes % 60 === 0
+            ? `Every ${minutes / 60} hours`
+            : `Every ${minutes} minutes`;
+  const look =
+    check.kind === "address"
+      ? `asks ${check.address} whether it answers`
+      : describeCheck(check).replace(/^run /, "runs ");
+  const tells = order.repeat ? "tells you each time" : "tells you once";
+  return `${often} she ${look} and ${tells} ${describeCondition(order)}.`;
+}
+
 export function describeCondition(order: Pick<StandingOrder, "tellWhen" | "value">): string {
   switch (order.tellWhen) {
     case "contains":
@@ -384,7 +408,7 @@ export function everyMinutes(minutes: number): string {
 }
 
 export function describeOrder(order: StandingOrder): string {
-  return `[${order.id}] "${order.title}": every ${order.everyMinutes} min, ${describeCheck(order.check)}; tells you when ${describeCondition(order)}${order.repeat ? ", each time" : ""}. Ends ${order.expiresAt.slice(0, 10)}.`;
+  return `[${order.id}] "${order.title}": every ${order.everyMinutes} min, ${describeCheck(order.check)}; tells you when ${describeCondition(order)}${order.repeat ? ", each time" : ""}${order.paused ? " (paused)" : ""}. Ends ${order.expiresAt.slice(0, 10)}.`;
 }
 
 /** True for an order read back from disk that could have been made by `makeOrder`. */
@@ -542,6 +566,7 @@ export class StandingOrders {
         expiresAt: order.expiresAt,
         held: order.held,
         lastCheckedAt: order.lastCheckedAt,
+        paused: order.paused,
       }),
     );
   }
@@ -648,6 +673,7 @@ export class StandingOrders {
             baseline: row.baseline === null ? null : open("baseline", row.baseline),
             held: flag(meta["held"] ?? null),
             lastCheckedAt: meta["lastCheckedAt"] ?? null,
+            paused: flag(meta["paused"] ?? false),
           });
           if (parsed.success && isSoundOrder(parsed.data)) loaded.push(parsed.data);
         } catch {
@@ -765,6 +791,21 @@ export class StandingOrders {
     return true;
   }
 
+  /**
+   * Puts an order on hold, or takes it up again. It keeps the end it was made with: an order
+   * never outlives its week. What comes true meanwhile is told at the first look afterwards.
+   */
+  async setPaused(id: string, paused: boolean): Promise<StandingOrder | null> {
+    await this.ensureLoaded();
+    const order = this.orders.find((entry) => entry.id === id.trim());
+    if (!order) return null;
+    if (order.paused !== paused) {
+      order.paused = paused;
+      await this.save();
+    }
+    return { ...order };
+  }
+
   /** Looks at every order that is due. Public so that tests can drive the clock. */
   async tick(): Promise<void> {
     const now = this.now();
@@ -779,13 +820,18 @@ export class StandingOrders {
         );
         this.deps.onNews({
           order,
-          text: `Your standing order "${order.title}" has run for a week without the thing happening, so you have stopped watching. ${tellExpired}`,
+          text: order.paused
+            ? `Your standing order "${order.title}" was paused and its week is over, so it has ended. ${tellExpired}`
+            : `Your standing order "${order.title}" has run for a week without the thing happening, so you have stopped watching. ${tellExpired}`,
           outside: "",
-          plain: `Standing order "${order.title}": a week has passed without it happening, so it is no longer being watched.`,
+          plain: order.paused
+            ? `Standing order "${order.title}": it was paused and its week is over, so it has ended.`
+            : `Standing order "${order.title}": a week has passed without it happening, so it is no longer being watched.`,
           reason: "expired",
         });
         continue;
       }
+      if (order.paused) continue;
       const last = order.lastCheckedAt === null ? 0 : Date.parse(order.lastCheckedAt);
       if (now.getTime() - last < order.everyMinutes * 60_000 || this.looking.has(order.id)) {
         continue;
@@ -803,7 +849,7 @@ export class StandingOrders {
 
   private async look(id: string): Promise<void> {
     const order = this.orders.find((entry) => entry.id === id);
-    if (!order || this.looking.has(id)) return;
+    if (!order || order.paused || this.looking.has(id)) return;
     this.looking.add(id);
     // Checked every time: nothing may run under an order that could not be made today.
     let allowed = whyNotThisCheck(order.check) === null;
@@ -876,7 +922,7 @@ export class StandingOrders {
       if (writtenSeq) seqGuard?.refresh(writtenSeq);
       if (this.stop.signal.aborted) return;
       const current = this.orders.find((entry) => entry.id === id);
-      if (!current) return; // cancelled while the check ran
+      if (!current || current.paused) return; // cancelled or paused while the check ran
       const holds = conditionHolds(current, reading);
       const news = holds && current.held !== true;
       current.held = holds;

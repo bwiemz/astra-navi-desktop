@@ -215,6 +215,7 @@ describe("AstraDaemon dataDirOverride & Vitest global isolation (M1.1)", () => {
         baseline: null,
         held: null,
         lastCheckedAt: null,
+        paused: false,
       });
 
       await daemon.getMissionBoard()?.add({

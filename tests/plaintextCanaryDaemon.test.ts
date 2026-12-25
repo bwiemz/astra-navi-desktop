@@ -374,6 +374,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       baseline: null,
       held: null,
       lastCheckedAt: null,
+      paused: false,
     });
     let seen: string | null = GAME;
     let clock = Date.now();
