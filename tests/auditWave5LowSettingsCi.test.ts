@@ -82,7 +82,7 @@ describe("Wave D: Low items, no-op settings, tests/CI, structure, claims, bundle
       newConversation,
       reach: () => null,
       initiative: () => null,
-      voiceBackend: () => null,
+      speakingVoice: () => "light",
       designedVoices: () => [],
       fullVoiceReady: () => false,
       startAtLogin: () => false,

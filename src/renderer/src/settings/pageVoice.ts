@@ -1,6 +1,12 @@
 import type { LiveSubtitlesMode } from "../../../shared/ipc.ts";
 import { DEFAULT_LIVE_SUBTITLES_CONFIG } from "../../../shared/liveSubtitles.ts";
 import type { SettingsView } from "../../../shared/settings.ts";
+import {
+  speakingVoice,
+  voiceChoices,
+  voiceLanguageNote,
+  voiceSetting,
+} from "../../../shared/voiceNames.ts";
 import { bridge, element, fill } from "./dom.ts";
 import { drawLiveStatus } from "./liveStatus.ts";
 import { commaList, onChange, onToggles, showText, type BuildPage } from "./pageContext.ts";
@@ -8,8 +14,6 @@ import { mountVoiceSectionPanel } from "./phase1Panels.ts";
 import { showVocabulary, wireVocabulary } from "./vocabulary.ts";
 
 /** "Voice": how she speaks, how she listens, the words she was taught, and subtitles. */
-
-const LIGHT_VOICE = "light";
 
 type Voice = ReturnType<typeof mountVoiceSectionPanel>;
 let voice: Voice | null = null;
@@ -25,11 +29,9 @@ export const buildVoice: BuildPage = (page) => {
   onChange<HTMLSelectElement>(page, "language", (control) => ({
     language: control.value as SettingsView["language"],
   }));
-  onChange<HTMLSelectElement>(page, "voice", (control) =>
-    control.value === LIGHT_VOICE
-      ? { voice: { engine: "light", design: "" } }
-      : { voice: { engine: "full", design: control.value } },
-  );
+  onChange<HTMLSelectElement>(page, "voice", (control) => ({
+    voice: voiceSetting(control.value),
+  }));
   onChange<HTMLInputElement>(page, "speed", (control) => ({ speed: Number(control.value) }));
   element<HTMLInputElement>("speed").addEventListener("input", (event) => {
     element("speed-shown").textContent =
@@ -67,22 +69,17 @@ export const buildVoice: BuildPage = (page) => {
       view.languages.map((language) => ({ value: language.code, label: language.label })),
       view.language,
     );
-    fill(
-      element<HTMLSelectElement>("voice"),
-      [
-        ...(view.designedVoicesReady
-          ? view.voices.map((name) => ({
-              value: name,
-              label: `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`,
-            }))
-          : []),
-        { value: LIGHT_VOICE, label: "Light (English only)" },
-      ],
-      view.voiceEngine === "light" || !view.designedVoicesReady ? LIGHT_VOICE : view.voiceDesign,
-    );
-    element("voice-note").textContent = view.designedVoicesReady
-      ? "She says a line in it when you choose one."
-      : 'More voices are an extra download. You find it in "Run set-up again".';
+    const voice = speakingVoice(view);
+    fill(element<HTMLSelectElement>("voice"), voiceChoices(view), voice);
+    const language = view.languages.find(({ code }) => code === view.language);
+    element("voice-note").textContent = [
+      language ? voiceLanguageNote(voice, language) : "",
+      view.designedVoicesReady
+        ? "She says a line in it when you choose one."
+        : 'More voices are an extra download. You find it in "Run set-up again".',
+    ]
+      .filter(Boolean)
+      .join(" ");
     element<HTMLInputElement>("speed").value = String(view.speed);
     element("speed-shown").textContent = `${view.speed.toFixed(2)}×`;
     element<HTMLSelectElement>("speak").value = view.speak;

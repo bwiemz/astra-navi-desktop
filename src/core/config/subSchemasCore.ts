@@ -164,7 +164,7 @@ export const VoiceConfigSchema = z
     /**
      * "full": the designed voice (every language; needs a graphics card and a one-time
      * set-up). "light": a small built-in voice (English only; runs anywhere).
-     * "auto": full when it has been set up, light otherwise.
+     * "auto": nothing chosen yet, which is the light one: "full" starts only when chosen.
      */
     engine: z.enum(["auto", "full", "light"]).default("auto"),
     /** Which designed voice the full engine uses: a file name in assets/voice, without ".wav". */

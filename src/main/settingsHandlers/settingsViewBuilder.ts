@@ -247,7 +247,7 @@ export function buildSettingsViewSnapshot(
     })),
     language: config.value.language,
     languages: LANGUAGE_CODES.map((code) => ({ code, label: LANGUAGES[code].label })),
-    voiceEngine: voice.engine === "light" || !fullVoiceReady ? "light" : "full",
+    voiceEngine: voice.engine === "full" && fullVoiceReady ? "full" : "light",
     voiceDesign: voice.design,
     voices: designedVoices,
     designedVoicesReady: fullVoiceReady,

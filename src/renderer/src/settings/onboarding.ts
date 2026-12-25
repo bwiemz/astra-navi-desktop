@@ -6,7 +6,14 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { planHonestVoicePreview } from "../../../shared/voicePreview.ts";
+import {
+  LIGHT_VOICE,
+  speakingVoice,
+  voiceChoices,
+  voiceLabel,
+  voiceLanguageNote,
+  voiceSetting,
+} from "../../../shared/voiceNames.ts";
 import { mountSlotsIn } from "../settingsPanels/index.ts";
 import { fetchBrain, gigabytes, onDownload, showTwoSteps, type BrainDownload } from "./downloads.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
@@ -441,6 +448,38 @@ export function refreshHardwareWizard(): void {
     });
 }
 
+function playSample(voice: string, note: HTMLElement): void {
+  note.textContent = "One moment.";
+  void bridge
+    .previewVoice(voice)
+    .then(async (dataUri) => {
+      if (!dataUri) {
+        note.textContent = "There is no sample of this voice.";
+        return;
+      }
+      activePreviewAudio?.pause();
+      activePreviewAudio = new Audio(dataUri);
+      await activePreviewAudio.play();
+      note.textContent = `This is how ${voiceLabel(voice)} sounds.`;
+    })
+    .catch(() => {
+      note.textContent = "It could not be played.";
+    });
+}
+
+/** How the voices sound that "More voices" would add, before anything is downloaded for them. */
+function samplesOfMoreVoices(): HTMLElement[] {
+  return (latestView?.voices ?? []).map((voice) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "quiet";
+    button.dataset["voiceSample"] = voice;
+    button.textContent = `Hear ${voiceLabel(voice)}`;
+    button.addEventListener("click", () => playSample(voice, element("wiz-bootstrap-note")));
+    return button;
+  });
+}
+
 function renderBootstrapList(status: SettingsView["bootstrapStatus"]): void {
   const container = element<HTMLDivElement>("wiz-bootstrap-list");
   const rows: {
@@ -481,6 +520,9 @@ function renderBootstrapList(status: SettingsView["bootstrapStatus"]): void {
       desc.textContent =
         entry.detail ?? (entry.ready ? "Ready" : "Only if you want it");
       left.append(title, desc);
+      if (entry.task === "voice" && latestView?.designedVoicesReady === false) {
+        left.append(...samplesOfMoreVoices());
+      }
       const btn = document.createElement("button");
       btn.type = "button";
       btn.textContent = entry.ready ? "Do it again" : "Set up";
@@ -612,7 +654,7 @@ export function showWizardStep(step: number): void {
 }
 
 const wizardDirtyFields = new Set<
-  "brain" | "early" | "language" | "voice" | "alwaysListening"
+  "brain" | "early" | "language" | "alwaysListening"
 >();
 
 /** Opens where it was left, or at the first step. */
@@ -666,25 +708,18 @@ function fillWizard(view: SettingsView): void {
     view.languages.map((language) => ({ value: language.code, label: language.label })),
     wizardOpen && wizardDirtyFields.has("language") && prevLang ? prevLang : view.language,
   );
-  const voiceList = view.voices.length > 0 ? view.voices : [...BUNDLED_VOICE_NAMES];
-  const voiceSelect = element<HTMLSelectElement>("wiz-voice");
-  const prevVoice = voiceSelect.value;
-  const desiredVoice =
-    wizardOpen && wizardDirtyFields.has("voice") && prevVoice
-      ? prevVoice
-      : voiceList.includes(view.voiceDesign)
-        ? view.voiceDesign
-        : (voiceList[0] ?? "aria");
-  fill(
-    voiceSelect,
-    voiceList.map((name) => {
-      const cap = `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
-      if (view.designedVoicesReady) return { value: name, label: cap };
-      const tag = BUILTIN_ONNX_VOICE_NAMES.has(name.toLowerCase()) ? "ready" : "sample";
-      return { value: name, label: `${cap} (${tag})` };
-    }),
-    desiredVoice,
-  );
+  const voice = speakingVoice(view);
+  fill(element<HTMLSelectElement>("wiz-voice"), voiceChoices(view), voice);
+  element("wiz-voice-preview").hidden = voice === LIGHT_VOICE;
+  const language = view.languages.find(({ code }) => code === langSelect.value);
+  element("wiz-voice-status").textContent = [
+    language ? voiceLanguageNote(voice, language) : "",
+    view.designedVoicesReady
+      ? ""
+      : 'More voices are an extra download, under "Helper models and extras" below.',
+  ]
+    .filter(Boolean)
+    .join(" ");
   if (!(wizardOpen && wizardDirtyFields.has("alwaysListening"))) {
     element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
   }
@@ -748,15 +783,8 @@ function wireSteps(): void {
     showOffer();
   });
   element<HTMLSelectElement>("wiz-voice").addEventListener("change", (event) => {
-    wizardDirtyFields.add("voice");
-    // A voice that needs nothing more is hers at once; for the others there is only a sample.
     const { value } = event.currentTarget as HTMLSelectElement;
-    const { patch, statusText } = planHonestVoicePreview(
-      value,
-      latestView?.designedVoicesReady === true,
-    );
-    element("wiz-voice-status").textContent = patch ? "" : statusText;
-    if (patch) void savePatch(patch);
+    void savePatch({ voice: voiceSetting(value) });
   });
   const address = element<HTMLInputElement>("wiz-user-address");
   address.addEventListener("change", () => {
@@ -823,30 +851,7 @@ function wireSteps(): void {
     void savePatch({ alwaysListening: (event.currentTarget as HTMLInputElement).checked });
   });
   element<HTMLButtonElement>("wiz-voice-preview").addEventListener("click", () => {
-    const voice = element<HTMLSelectElement>("wiz-voice").value;
-    const note = element("wiz-voice-status");
-    note.textContent = "One moment.";
-    void bridge
-      .previewVoice(voice)
-      .then((dataUri) => {
-        if (!dataUri) {
-          note.textContent = "There is no sample of this voice.";
-          return;
-        }
-        if (activePreviewAudio) activePreviewAudio.pause();
-        activePreviewAudio = new Audio(dataUri);
-        void activePreviewAudio.play().catch(() => {
-          note.textContent = "It could not be played.";
-        });
-        const plan = planHonestVoicePreview(voice, latestView?.designedVoicesReady === true);
-        note.textContent = plan.statusText;
-        if (plan.patch) {
-          void savePatch(plan.patch);
-        }
-      })
-      .catch(() => {
-        note.textContent = "It could not be played.";
-      });
+    playSample(element<HTMLSelectElement>("wiz-voice").value, element("wiz-voice-status"));
   });
   element<HTMLButtonElement>("wiz-audit-rerun").addEventListener("click", () =>
     refreshPolicyAuditWizard(),

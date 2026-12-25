@@ -1252,7 +1252,7 @@ async function reportsFor(
     gameWatch: () => daemon?.getGameWatch() ?? null,
     initiative: () => daemon?.getInitiative() ?? null,
     reach: () => daemon?.getReach() ?? null,
-    voiceBackend: () => null,
+    voiceName: () => null,
     speaker: () => null,
     listening: () => false,
     brainAsleepFor: () => null,

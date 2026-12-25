@@ -43,6 +43,7 @@ import type { RegisteredAutoUpdaterHandle } from "../signedUpdater.ts";
 import type { StageWindow } from "../stageWindow.ts";
 import { registerStoriesIpc, type StoriesAccess } from "../storiesIpc.ts";
 import { registerMarksIpc, type TheseTwoDesktop } from "../theseTwoDesktop.ts";
+import { voiceLabel } from "../../shared/voiceNames.ts";
 import { createTrayMenu } from "../tray.ts";
 import type { VoiceController } from "../voiceControl.ts";
 import type { WindowPerchController } from "../windowPerching.ts";
@@ -340,7 +341,7 @@ export function createDesktopReportsController(ctx: {
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,
     initiative: () => ctx.getDaemon()?.getInitiative() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
-    voiceBackend: () => ctx.voice.voiceBackend(),
+    voiceName: () => (ctx.voice.voiceBackend() ? voiceLabel(ctx.voice.speakingVoice()) : null),
     speaker: () => ctx.voice.speaker(),
     listening: () => ctx.voice.listening(),
     brainAsleepFor: ctx.getBrainAsleepFor,
@@ -394,7 +395,7 @@ export function createDesktopTrayController(ctx: {
     newConversation: ctx.newConversation,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
     initiative: () => ctx.getDaemon()?.getInitiative() ?? null,
-    voiceBackend: () => ctx.voice.voiceBackend(),
+    speakingVoice: () => ctx.voice.speakingVoice(),
     designedVoices: () => ctx.voice.designedVoices(),
     fullVoiceReady: () => ctx.voice.fullVoiceReady(),
     startAtLogin: () => ctx.settings.startAtLogin(),
