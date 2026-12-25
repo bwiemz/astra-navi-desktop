@@ -200,6 +200,30 @@ describe("searching in Settings", () => {
     expect(settings.document.activeElement).toBe(settings.input("settings-search"));
   }, 60_000);
 
+  it("reads the pages once for many searches, and again when another page was opened", async () => {
+    const settings = await open({ show: "one-page" });
+    const asked = vi.spyOn(settings.document, "querySelectorAll");
+    /** Searches, and counts how often that went through the pages. */
+    const readsFor = async (words: string): Promise<number> => {
+      asked.mockClear();
+      expect((await search(settings, words)).length).toBeGreaterThan(0);
+      return asked.mock.calls.filter(([selector]) => selector === "main > .panel").length;
+    };
+    const first = await readsFor("voice");
+    const later = await readsFor("brave");
+    expect(later).toBe(first - 1);
+    settings.press("settings-search", "Escape");
+    expect(await readsFor("voice")).toBe(later);
+    settings.click("settings-search-clear");
+    expect(await readsFor("voice")).toBe(later);
+
+    // Opening a page puts more on it than was known before.
+    settings.press("settings-search", "Escape");
+    settings.click("cc-tab-voice");
+    await settings.settle();
+    expect(await readsFor("voice")).toBe(first);
+  }, 60_000);
+
   it("shows the closest twelve first and the rest on request", async () => {
     const settings = await open({ show: "one-page" });
     expect(await search(settings, "voice")).toHaveLength(12);
