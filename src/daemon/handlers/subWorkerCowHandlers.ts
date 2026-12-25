@@ -335,7 +335,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           truncated: diff?.truncated ?? false,
           diffDigest: diff?.diffDigest ?? "",
           worktreePath: wt.worktreePath,
-          running: missions.isWorkerRunning(wt.missionId),
+          running: (await missions.workerState(wt.missionId)) === "running",
           ...(diff
             ? {
                 onOwnBranch: diff.onOwnBranch,
@@ -772,7 +772,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: "Missing valid 64-hex expectedDiffDigest for isolated worktree merge.",
       };
     }
-    if (missions.isWorkerRunning(missionId)) {
+    if ((await missions.workerState(missionId)) === "running") {
       return { ok: false, code: "WORKER_RUNNING", message: WORKER_RUNNING_REASON };
     }
     await missions.restorePersistedWorktrees(missionId);

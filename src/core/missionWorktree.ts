@@ -28,6 +28,7 @@ import {
   isSensitivePath,
 } from "./riskRules.ts";
 import { isInsideDataDir } from "./transientDirs.ts";
+import { WORKER_NOTE_SUFFIX, WorktreeWorkers, type WorkerState } from "./worktreeWorkers.ts";
 
 /**
  * SA-7a Missions 2.0 — Isolated Git Worktree Manager.
@@ -459,6 +460,7 @@ export class MissionWorktreeManager {
   /** Missions whose copy is being made: on disk already, but not yet in `worktrees`. */
   private readonly beingCreated = new Set<string>();
   private readonly consumedTokens = new Map<string, number>();
+  private readonly workers = new WorktreeWorkers();
 
   constructor(options: MissionWorktreeManagerOptions) {
     if (typeof options.runtimeDir !== "string" || !isAbsolute(options.runtimeDir)) {
@@ -774,6 +776,14 @@ export class MissionWorktreeManager {
 
     const discovered: MissionWorktreeInfo[] = [];
     for (const dirent of entries) {
+      if (dirent.isFile() && dirent.name.endsWith(WORKER_NOTE_SUFFIX)) {
+        // What was kept beside a copy, when the copy's folder was deleted by hand.
+        const file = join(baseReal, dirent.name);
+        if (!existsSync(file.slice(0, -WORKER_NOTE_SUFFIX.length))) {
+          await rm(file, { force: true }).catch(() => undefined);
+        }
+        continue;
+      }
       if (!dirent.isDirectory() || dirent.isSymbolicLink()) continue;
       const idFromFolder = missionIdOfCopy(dirent.name);
       if (idFromFolder !== null && isKnown(idFromFolder)) continue;
@@ -1648,6 +1658,27 @@ export class MissionWorktreeManager {
     }
   }
 
+  /** The process that now writes in the copy; see `WorktreeWorkers`. */
+  async noteWorker(missionId: string, pid: number): Promise<void> {
+    const entry = this.worktrees.get(missionId);
+    if (entry) await this.workers.note(entry.worktreePath, pid);
+  }
+
+  async forgetWorker(missionId: string): Promise<void> {
+    const entry = this.worktrees.get(missionId);
+    if (entry) await this.workers.forget(entry.worktreePath);
+  }
+
+  async leftoverWorkerState(missionId: string): Promise<WorkerState> {
+    const entry = this.worktrees.get(missionId);
+    return entry ? this.workers.leftoverState(entry.worktreePath) : "ended";
+  }
+
+  async stopLeftoverWorker(missionId: string): Promise<void> {
+    const entry = this.worktrees.get(missionId);
+    if (entry) await this.workers.stopLeftover(entry.worktreePath);
+  }
+
   /**
    * Removes an isolated worktree (`git worktree remove --force` + fallback `rm` + `git worktree prune`)
    * and deletes its temporary `astra/mission-<id>` branch (`git branch -D`), whatever they hold.
@@ -1690,6 +1721,7 @@ export class MissionWorktreeManager {
       };
     }
     await this.gitExec(["worktree", "prune"], { cwd: entry.repoRoot }).catch(() => undefined);
+    await rm(`${entry.worktreePath}${WORKER_NOTE_SUFFIX}`, { force: true }).catch(() => undefined);
 
     if (options.keepBranch !== true) {
       try {
