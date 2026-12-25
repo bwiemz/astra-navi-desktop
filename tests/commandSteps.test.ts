@@ -130,6 +130,15 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "dotnet publish -c Release -r linux-x64 -p:PublishSingleFile=true",
     "cargo clean",
     "dotnet clean",
+    "npm run build:staging",
+    "./build.sh production",
+    "npm run test:prod-build",
+    // Set for it are a mode and some paths, and nothing more to do.
+    "NODE_ENV=production npm run build",
+    "PATH=/opt/deploy/bin:$PATH npm test",
+    "export PATH=/opt/deploy/bin:$PATH && npm test",
+    "npx cross-env NODE_ENV=test npm test",
+    "dotnet build /p:Configuration=Release",
   ])("counts %j", (line) => {
     expect(kindOf(line)).toBe("again");
   });
@@ -208,12 +217,23 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "npm run verify:release",
     "npm --workspace app run ci:release",
     "time npm run ci:release",
+    // Nor is it one in front of the word for a build or a test.
+    "npm run release:test",
+    "npm run release:build",
+    "./release-build.sh",
+    "make release-dist",
     // An option or a setting can send what is built somewhere.
     "docker buildx build --output type=registry .",
     "docker build -o type=image,push=true .",
     "docker compose build --push",
     "dotnet publish -p:DeployOnBuild=true",
     "dotnet publish /p:WebPublishMethod=MSDeploy",
+    "dotnet publish /t:PublishContainer",
+    "dotnet build /t:Publish",
+    // It may be told to upload what it exports.
+    "xcodebuild -exportArchive -archivePath a -exportOptionsPlist a.plist",
+    "export PUBLISH=1 && npm run build",
+    "npx cross-env PUBLISH=1 ./deploy.sh",
     "rm -rf /s build",
   ])("does not count %j", (line) => {
     expect(kindOf(line)).toBe("change");
@@ -239,6 +259,18 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "make build PUBLISH=1",
     "./gradlew build -Ppublish",
     "mvn verify -Pdeploy",
+    // Told by what is set for it.
+    "PUBLISH=1 npm run build",
+    "env DEPLOY=1 make build",
+    "SEND_REPORT=1 npm test",
+    "npx cross-env PUBLISH=always npm run build",
+    // Run against a place others use.
+    "npm run e2e:production",
+    "npm run test:staging",
+    "npm run e2e -- --env=prod",
+    "./smoke-test.sh production",
+    "STAGE=prod npm run e2e",
+    "tox -e prod",
   ])("leaves open whether %j is only that", (line) => {
     expect(kindOf(line)).toBe("unsure");
   });
@@ -445,12 +477,22 @@ describe("what a command line clears away and writes", () => {
     ["rm -f a.txt b.txt", ["a.txt", "b.txt"], true],
     ["make clean", ["*"], true],
     ["cd app && ./gradlew clean build", ["app/*"], true],
-    ["make -C app clean", ["-"], true],
+    ["make -C app clean", ["app/*"], true],
+    ["rm -rf dist photos", ["dist", "photos"], true],
+    ["rm -rf -- -old dist", ["-old", "dist"], true],
     // A build may make way for what it makes.
     ["make", ["*"], false],
     ["npm run build", ["*"], false],
     ["cd app && ./build.sh", ["app/*"], false],
     ["npx vite build", ["*"], false],
+    ["npm --prefix=app/web run build", ["app/web/*"], false],
+    ["cd app && npm --prefix web run build", ["app/web/*"], false],
+    // It is the script that does it, whatever starts it.
+    ["bash build.sh", ["*"], false],
+    ["cd app && node scripts/build.js --fast", ["app/*"], false],
+    ["npx cross-env CI=1 npm run build", ["*"], false],
+    ["python -m build", ["*"], false],
+    ["npx eslint clean dist", [], false],
     ["mkdir dist", [], false],
     ["git add dist", [], false],
     ["eslint dist", [], false],
@@ -472,7 +514,20 @@ describe("what a command line clears away and writes", () => {
       expect(does(line)).toEqual(app);
     }
     expect(does("rm -rf dist app/dist")).toEqual([...does("rm -rf dist"), ...app]);
+    expect(does("rm -rf ./dist/*")).toEqual(does("rm -r dist"));
+    expect(does("rm -rf ./photos/")).toEqual(does("rm -r photos"));
     expect(does("rm -rf dist")).not.toEqual(app);
+  });
+
+  it("tells what may be cleared again from what may not, folder by folder", () => {
+    const [dist, photos] = commandSteps("rm -rf dist photos");
+    expect(dist).toMatchObject({ kind: "again", shown: "rm dist" });
+    expect(photos).toMatchObject({ kind: "change", shown: "rm photos" });
+    // Too many to keep apart: as one, which is known by all of them.
+    const many = Array.from({ length: 300 }, (_, at) => `d${at}/dist`);
+    const all = commandSteps(`rm -rf ${many.join(" ")}`);
+    expect(all).toHaveLength(1);
+    expect(all[0]?.clears).toHaveLength(300);
   });
 
   it.each([

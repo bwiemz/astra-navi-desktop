@@ -6,6 +6,7 @@ import {
   commandKind,
   commonName,
   programName,
+  REMOVES,
   SYSTEM_FOLDER,
   type CommandKind,
 } from "./commandKinds.ts";
@@ -93,7 +94,6 @@ const MAX_NESTED_LINES = 3;
 /** Ends one list of `&&` and `||` and begins the next. */
 const LIST_END = /^(?:[;&\n]|;;&?|;&)$/;
 const PIPE = /^\|&?$/;
-const REMOVES = /^(?:rd|rm|rmdir)$/;
 const CHANGES_FOLDER = /^(?:cd|chdir|pushd|set-location)$/i;
 /** Files that keep nothing and hand over nothing. */
 const NO_FILE = /^(?:\/dev\/(?:null|stderr|stdout|tty)|\$null|nul)$/i;
@@ -325,7 +325,7 @@ class LineReader {
 
     const named = fromItsScript(program, words);
     const files = outputFiles(command);
-    const ownKind = this.kindOf(program, named, args, files, piped);
+    const ownKind = this.kindOf(program, named, settings, files, piped);
     // A look that is written to a file changes that file. What a check or a script prints on the
     // way may be kept beside the code, and is no other deed for it.
     const writes = files.length > 0 && (ownKind === "look" || !files.every(isScratchFile));
@@ -339,7 +339,7 @@ class LineReader {
     const fromFiles = given.map(({ op, text, body }) => `${op}${body ?? text}`).join("\n");
     const reads = inputs.length === 0 ? piped.input : fromFiles && digest(fromFiles);
     const located = (path: string): string => folderIn(folder, path.replace(/\\/g, "/"));
-    const { paths, isCertain: surelyClears } = clearedBy(words);
+    const { paths, isCertain: surelyClears } = clearedBy(named);
     const cleared =
       surelyClears || kind === "again" ? paths.map((path) => located(path) || ".") : [];
     const step: CommandStep = {
@@ -359,10 +359,13 @@ class LineReader {
       surelyClears,
       shown: [...settings, ...words].join(" "),
     };
-    if (kind !== "again" || !REMOVES.test(program)) return [step];
+    const others = cleared.length - 1;
+    if (!REMOVES.test(program) || others < 0 || others > this.reading.commandsLeft) return [step];
+    this.reading.commandsLeft -= others;
     // "rm -r a/dist" and "cd a && rm -rf ./dist b/out" both clear away "a/dist", however it is told.
     return cleared.map((path) => ({
       ...step,
+      kind: writes ? "change" : commandKind(["rm", path]),
       does: JSON.stringify(["rm", path]),
       folder: "",
       file: {
@@ -370,6 +373,7 @@ class LineReader {
         folder: folderIn("", posix.dirname(path)),
       },
       clears: [path],
+      shown: cleared.length > 1 ? `${first} ${path}` : step.shown,
     }));
   }
 
@@ -377,12 +381,12 @@ class LineReader {
   private kindOf(
     program: string,
     words: readonly string[],
-    args: readonly string[],
+    settings: readonly string[],
     files: string[],
     piped: Piped,
   ): CommandKind {
-    if (program !== "tee") return commandKind(words);
-    files.push(...args.filter((arg) => !arg.startsWith("-")));
+    if (program !== "tee") return commandKind(words, settings);
+    files.push(...words.slice(1).filter((arg) => !arg.startsWith("-")));
     // It keeps what a check or a script says; behind nothing but looks it writes a file.
     return piped.works ? "again" : "look";
   }

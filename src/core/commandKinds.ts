@@ -199,8 +199,10 @@ const TEST_WORD =
   /^(?:benchmarks?|checks?|ci|coverage|e2e|fmt|format|integration|lint|smoke|specs?|tests?|testing|tsc|typecheck|unit|unittests?|validate|verify)$/;
 /** ... or a build. */
 const BUILD_WORD = /^(?:assemble|[bs]?dist|builds?|bundle|compile)$/;
-/** Beside these "release" says how, as "debug" does. Beside "ci" or "check" it is a deed. */
+/** Behind these "release" says how, as "debug" does. Anywhere else it is a deed ("release:test"). */
 const HAS_RELEASE_MODE = /^(?:assemble|[bs]?dist|builds?|bundle|compile|tests?)$/;
+/** How a build is made. A test with one of these may be run against that very place. */
+const PLACE_WORD = /^(?:prod|production|staging)$/;
 /** What says how, for what or on which part that is done, and nothing more. */
 const DETAIL_WORDS: ReadonlySet<string> = new Set([
   "aab", "acceptance", "all", "android", "api", "apk", "app", "apps", "arm", "assets", "backend",
@@ -211,18 +213,18 @@ const DETAIL_WORDS: ReadonlySet<string> = new Set([
   "headless", "html", "imports", "instrumented", "ios", "java", "js", "json", "jsx", "kotlin",
   "lib", "libs", "links", "linux", "local", "mac", "macos", "main", "md", "minified", "mobile",
   "modules", "native", "node", "once", "only", "osx", "package", "packages", "parallel",
-  "preload", "prod", "production", "project", "py", "python", "quick", "react", "regression",
-  "release", "renderer", "root", "run", "runner", "rust", "safari", "schema", "scripts", "scss",
-  "server", "shared", "single", "size", "snapshot", "snapshots", "source", "sources", "spelling",
-  "src", "staged", "staging", "storybook", "strict", "style", "styles", "suite", "swift",
-  "system", "ts", "tsx", "types", "ui", "umd", "visual", "vue", "wasm", "watch", "web", "webkit",
-  "wheel", "win", "windows", "workspace", "workspaces", "write",
+  "preload", "project", "py", "python", "quick", "react", "regression", "release", "renderer",
+  "root", "run", "runner", "rust", "safari", "schema", "scripts", "scss", "server", "shared",
+  "single", "size", "snapshot", "snapshots", "source", "sources", "spelling", "src", "staged",
+  "storybook", "strict", "style", "styles", "suite", "swift", "system", "ts", "tsx", "types",
+  "ui", "umd", "visual", "vue", "wasm", "watch", "web", "webkit", "wheel", "win", "windows",
+  "workspace", "workspaces", "write",
 ]); // prettier-ignore
 /** A version, a size or a count: "node20", "x64", "py311". */
 const NUMBER_WORD = /^(?:arm|e|es|net|node|py|python|v|x)?\d+$/;
 /** What it may not say beside that: "build:deploy" and "test:email" do more. */
 const MORE_WORD =
-  /^(?:delet|deploy|drop$|e?mail|install|migrat|notif|post$|publish|purge|push|registry$|releas|remov|reset|restart|seed|send|serve$|start|submit|transfer|upload)/;
+  /^(?:delet|deploy|drop$|e?mail|export(?!s)|install|migrat|notif|post$|publish|purge|push|registry$|releas|remov|reset|restart|seed|send|serve$|start|submit|transfer|upload)/;
 /** Joins two deeds in one name, each of which has to be a test or a build: "test-and-commit". */
 const JOINING_WORD = /^(?:and|n|then)$/;
 /** Targets every makefile has, which only make or clear away what a build makes. */
@@ -329,11 +331,25 @@ function saysMore(text: string, hasReleaseMode = false): boolean {
   );
 }
 
+/** "/t:Publish", as msbuild takes its options beside "-t:Publish". */
+const SLASH_OPTION = /^\/[a-z]+:/i;
+
 /** True when an option or a setting tells a test or a build to do more: "--push", "PUBLISH=1". */
 function isToldMore(args: readonly string[]): boolean {
   return args.some(
     (arg) =>
-      (isOption(arg) || arg.includes("=")) && saysMore(arg.replace(DOTNET_FORM, ""), true),
+      (isOption(arg) || arg.includes("=") || SLASH_OPTION.test(arg)) &&
+      saysMore(arg.replace(DOTNET_FORM, ""), true),
+  );
+}
+
+/** The same of what is set for it. A path or an address in there says nothing: "PATH=/opt/send". */
+function isSetToMore(settings: readonly string[]): boolean {
+  return isToldMore(
+    settings.map((setting) => {
+      const value = setting.indexOf("=") + 1;
+      return /[\\/]/.test(setting.slice(value)) ? setting.slice(0, value) : setting;
+    }),
   );
 }
 
@@ -341,18 +357,35 @@ function isTestWord(word: string): boolean {
   return TEST_WORD.test(word) || CHECKING_PROGRAMS.has(word);
 }
 
+function isBuildWord(word: string): boolean {
+  return BUILD_WORD.test(word) || BUILDING_PROGRAMS.has(word);
+}
+
 function isTaskWord(word: string): boolean {
-  return isTestWord(word) || BUILD_WORD.test(word) || BUILDING_PROGRAMS.has(word);
+  return isTestWord(word) || isBuildWord(word);
+}
+
+/** True for "prod", "--env=prod" and "STAGE=prod". */
+function saysPlace(word: string): boolean {
+  return PLACE_WORD.test(word.slice(word.lastIndexOf("=") + 1));
+}
+
+/** True where "release", when it is one of these words, says how something is built. */
+function hasReleaseMode(words: readonly string[]): boolean {
+  const release = words.indexOf("release");
+  const before = release < 0 ? words : words.slice(0, release);
+  return before.some((word) => HAS_RELEASE_MODE.test(word));
 }
 
 /** True for a name with no word in it that could be a deed of its own. */
-function isClearName(name: string): boolean {
+function isClearName(name: string, isOfBuild: boolean): boolean {
   return wordsIn(name).every(
     (word) =>
       isTaskWord(word) ||
       DETAIL_WORDS.has(word) ||
       NUMBER_WORD.test(word) ||
-      TASK_RUNNERS.has(word),
+      TASK_RUNNERS.has(word) ||
+      (isOfBuild && PLACE_WORD.test(word)),
   );
 }
 
@@ -369,10 +402,10 @@ function nameKind(name: string): CommandKind {
     deeds.map((words): CommandKind => {
       const deed = words.join(" ");
       const tasks = words.filter(isTaskWord);
-      const hasMode = tasks.some((word) => HAS_RELEASE_MODE.test(word));
-      if (tasks.length === 0 || saysMore(deed, hasMode)) return "change";
+      if (tasks.length === 0 || saysMore(deed, hasReleaseMode(words))) return "change";
       // "ci" alone says where it runs, and not what.
-      return isClearName(deed) && tasks.some((word) => word !== "ci") ? "again" : "unsure";
+      const saysWhat = tasks.some((word) => word !== "ci");
+      return saysWhat && isClearName(deed, tasks.some(isBuildWord)) ? "again" : "unsure";
     }),
   );
 }
@@ -387,7 +420,7 @@ const SHORT_OPTION = /(?:^|\s)-[a-z][\s=]([\p{L}\p{N}_:][\p{L}\p{N}_:-]*)(?=\s|$
 function buildKind(args: readonly string[]): CommandKind {
   if (args.some((arg) => saysMore(arg, true))) return "change";
   const told = [...args.join(" ").matchAll(SHORT_OPTION)];
-  return told.every(([, value = ""]) => isClearName(value)) ? "again" : "unsure";
+  return told.every(([, value = ""]) => isClearName(value, true)) ? "again" : "unsure";
 }
 
 /** A task with the words after it. A test runs on them; a build can be told to do more. */
@@ -396,8 +429,10 @@ function taskKind(name: string, rest: readonly string[]): CommandKind {
   if (kind !== "again") return kind;
   const words = wordsIn(name);
   if (!words.some(isTestWord)) return buildKind(rest);
-  const hasMode = words.some((word) => HAS_RELEASE_MODE.test(word));
-  return rest.some((word) => PLAIN_WORD.test(word) && saysMore(word, hasMode)) ? "unsure" : "again";
+  const hasMode = hasReleaseMode(words);
+  const isTold = (word: string): boolean => PLAIN_WORD.test(word) && saysMore(word, hasMode);
+  const isPlace = !words.some(isBuildWord) && rest.some(saysPlace);
+  return isPlace || rest.some(isTold) ? "unsure" : "again";
 }
 
 /** Curl's options for showing an answer: how it is asked for, waited for and printed. */
@@ -463,7 +498,8 @@ function sedLooks(args: readonly string[]): boolean {
 }
 
 function onlyLooks(program: string, args: readonly string[]): boolean {
-  if (LINE_SETTINGS.has(program)) return true;
+  // "export PUBLISH=1" is told to everything after it.
+  if (LINE_SETTINGS.has(program)) return !isSetToMore(args);
   const changes = Object.hasOwn(CHANGES_WITH, program) ? CHANGES_WITH[program] : undefined;
   if (args.some((arg) => changes?.test(arg))) return false;
   if (LOOKING_PROGRAMS.has(program) || LOOKING_CMDLET.test(program)) return true;
@@ -564,7 +600,9 @@ function packageRunnerKind(program: string, args: readonly string[]): CommandKin
 function targetsKind(program: string, args: readonly string[]): CommandKind {
   const targets = operands(args).filter((word) => !word.includes("=") && !/^\d+$/.test(word));
   if (targets.length === 0) {
-    return BUILDS_BY_DEFAULT.has(program) && !args.some((arg) => saysMore(arg)) ? "again" : "change";
+    return BUILDS_BY_DEFAULT.has(program) && !args.some((arg) => saysMore(arg))
+      ? "again"
+      : "change";
   }
   // Maven's "install" puts what it built in this account's own store, where a build looks.
   const isMaven = program === "mvn" || program === "mvnw";
@@ -599,13 +637,18 @@ function runnerKind(program: string, args: readonly string[]): CommandKind {
 
 function sessionsKind(args: readonly string[]): CommandKind {
   if (args.some((arg) => saysMore(arg))) return "change";
-  return operands(args).every(isClearName) ? "again" : "unsure";
+  return operands(args).every((session) => isClearName(session, false)) ? "again" : "unsure";
 }
 
 /** The folders and files "rm" and its like are told to remove. */
 function removedFolders(program: string, args: readonly string[]): string[] {
+  const end = args.indexOf("--");
   return args
-    .filter((word) => !isOption(word) && (program === "rm" || !/^\/[fsq]$/i.test(word)))
+    .filter(
+      (word, at) =>
+        (end >= 0 && at > end) ||
+        (!isOption(word) && (program === "rm" || !/^\/[fsq]$/i.test(word))),
+    )
     .map((folder) => folder.replace(/(?<=[^\\/])[\\/]+$/, ""));
 }
 
@@ -658,8 +701,9 @@ function scriptKind(path: string, args: readonly string[]): CommandKind {
       .some((part) => TEST_FOLDER.test(part));
   const said = taskKind(inTests ? `test ${name}` : name, args);
   // What it makes of the words it is given is its own affair.
+  const isOfBuild = wordsIn(name).some(isBuildWord);
   const isTold = args.some(
-    (word) => !isOption(word) && PLAIN_WORD.test(word) && !isClearName(word),
+    (word) => !isOption(word) && PLAIN_WORD.test(word) && !isClearName(word, isOfBuild),
   );
   return lightest([
     said === "again" && isTold ? "unsure" : said,
@@ -669,10 +713,23 @@ function scriptKind(path: string, args: readonly string[]): CommandKind {
   ]);
 }
 
-/** The kind of one simple command, given as its words without settings (see `CommandKind`). */
-export function commandKind(words: readonly string[]): CommandKind {
+/**
+ * The kind of one simple command (see `CommandKind`), given as its words and the settings it is
+ * started with. "PUBLISH=1 npm run build" is told as much as "npm run build -- --publish" is.
+ */
+export function commandKind(
+  words: readonly string[],
+  settings: readonly string[] = [],
+): CommandKind {
+  const kind = kindOfWords(words);
+  if (kind !== "again") return kind;
+  const isPlace = settings.some(saysPlace) && !words.flatMap(wordsIn).some(isBuildWord);
+  return isPlace || isSetToMore(settings) ? "unsure" : "again";
+}
+
+function kindOfWords(words: readonly string[]): CommandKind {
   const inner = unwrapped(words, TRANSPARENT) ?? unwrapped(words, REPEATERS);
-  if (inner !== null) return commandKind(inner.words);
+  if (inner !== null) return commandKind(inner.words, inner.settings);
   const [first, ...args] = words;
   // Settings alone, or `env` with nothing to start.
   if (first === undefined) return "look";
@@ -687,7 +744,10 @@ export function commandKind(words: readonly string[]): CommandKind {
     if (name === undefined) return "change";
     // It may be a script of the project's: "pdm run test" is not the shell's own `test`.
     const said = taskKind(name, rest);
-    return said === "again" ? said : lightest([said, commandKind(launched)]);
+    const kind = said === "again" ? said : lightest([said, commandKind(launched)]);
+    // "cross-env PUBLISH=1 npm run build"
+    const before = args.slice(0, args.length - launched.length);
+    return kind === "again" && isSetToMore(before) ? "unsure" : kind;
   }
   const kind = programKind(program, args);
   if (kind !== "change") return kind;
@@ -701,23 +761,23 @@ export function commandKind(words: readonly string[]): CommandKind {
   return isScript ? scriptKind(first, args) : "change";
 }
 
-/** Told to work in another folder than the one it is started in. */
-const ELSEWHERE = /^(?:-[CFfp]|--(?:cwd|dir|directory|prefix|project-dir))(?:=|$)/;
+/** Told to work in another folder than the one it is started in: that one, or the word after it. */
+const ELSEWHERE = /^(?:-C|--(?:cwd|dir|directory|prefix|project-dir))(?:=(.+))?$/;
 
-const REMOVES = /^(?:del|erase|rd|remove-item|ri|rm|rmdir)$/;
+/** They take away the files and folders they are told. */
+export const REMOVES = /^(?:del|erase|rd|remove-item|ri|rm|rmdir)$/;
 /** They may be told of a build folder, and put nothing of their own in one. */
 const BUILDS_NOTHING_HERE = /^(?:chmod|docker|docker-compose|git|md|mkdir|touch)$/;
+const CLEARS_NOTHING = { paths: [], isCertain: false } as const;
 
-/** What a command takes away: what it names, or one of the marks below. */
+/** What a command takes away: what it names, or folders with the mark below behind them. */
 export interface Clearing {
   readonly paths: readonly string[];
   /** False for a build: it may make room first for what it makes. */
   readonly isCertain: boolean;
 }
-/** In `Clearing`: whatever a build makes in the folder the command runs in. */
+/** In `Clearing`: whatever a build makes in the folder before it, or else where the command runs. */
 const EVERY_OUTPUT = "*";
-/** In `Clearing`: the same in a folder that is not told here. */
-const OUTPUT_ELSEWHERE = "-";
 
 /** What a command takes away of what is there when it starts. */
 export function clearedBy(words: readonly string[]): Clearing {
@@ -725,6 +785,12 @@ export function clearedBy(words: readonly string[]): Clearing {
   if (inner !== null) return clearedBy(inner.words);
   const [first = "", ...args] = words;
   const program = programName(first);
+  // What does it is the script or the program that is started: "node scripts/build.js".
+  const started =
+    launchedBy(program, args) ??
+    (INTERPRETERS.has(program) ? fromFirstOperand(args, INTERPRETER_OPTIONS) : []);
+  if (started.length > 0) return clearedBy(started);
+  if (CHECKING_PROGRAMS.has(program)) return CLEARS_NOTHING;
   if (REMOVES.test(program)) {
     // Of "dist/*" and "*" it is the folder.
     const paths = removedFolders(program, args).map(
@@ -737,11 +803,13 @@ export function clearedBy(words: readonly string[]): Clearing {
     .flatMap(wordsIn);
   const isCertain = said.includes("clean");
   const isBuild =
-    !CHECKING_PROGRAMS.has(program) &&
     !BUILDS_NOTHING_HERE.test(program) &&
-    (said.some((word) => BUILD_WORD.test(word) || BUILDING_PROGRAMS.has(word)) ||
-      (BUILDS_BY_DEFAULT.has(program) && operands(args).length === 0));
-  if (!isCertain && !isBuild) return { paths: [], isCertain };
-  const isElsewhere = args.some((arg) => ELSEWHERE.test(arg));
-  return { paths: [isElsewhere ? OUTPUT_ELSEWHERE : EVERY_OUTPUT], isCertain };
+    (said.some(isBuildWord) || (BUILDS_BY_DEFAULT.has(program) && operands(args).length === 0));
+  if (!isCertain && !isBuild) return CLEARS_NOTHING;
+  const elsewhere = args.flatMap((arg, at) => {
+    const told = ELSEWHERE.exec(arg);
+    const folder = told && (told[1] ?? args[at + 1]);
+    return folder ? [`${folder.replace(/[\\/]+$/, "")}/${EVERY_OUTPUT}`] : [];
+  });
+  return { paths: elsewhere.length > 0 ? elsewhere : [EVERY_OUTPUT], isCertain };
 }
