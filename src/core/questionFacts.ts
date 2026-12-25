@@ -194,7 +194,7 @@ function textWarnings(parts: readonly string[]): string[] {
  * What the app itself said about a question. Each is made one line, so that a name or a text of
  * hers inside it cannot pass for a line of the app's own.
  */
-function inOneLine(reasons: readonly (string | null | undefined)[]): string[] {
+function reasonLines(reasons: readonly (string | null | undefined)[]): string[] {
   const lines = reasons.map((text) =>
     writtenOut(text ?? "")
       .replace(/\s+/g, " ")
@@ -548,7 +548,7 @@ export async function toolQuestionFacts(
   around: ToolSurroundings,
 ): Promise<QuestionFacts> {
   const { toolName, input } = question;
-  const reasons = inOneLine(question.reasons ?? []);
+  const reasons = reasonLines(question.reasons ?? []);
   const remoteRun = toolName === TOOLS.remote && field(input, "action") === "run";
   if (toolName === TOOLS.runCommand || toolName === TOOLS.startMission || remoteRun) {
     const elsewhere = remoteRun ? field(input, "machine") || "your other PC" : undefined;
@@ -840,7 +840,7 @@ export function requestFacts(request: {
         : { kind: "change", label: QUESTION_WORDS.exactChange, text },
     ...standing({ title, sensitive, pcOnly: true, pcOnlyReason: QUESTION_WORDS.chatAtPc }),
     warnings: textWarnings(parts),
-    reasons: inOneLine(request.reasons ?? []),
+    reasons: reasonLines(request.reasons ?? []),
   };
 }
 
