@@ -149,7 +149,8 @@ shows a **question card** before changing anything:
 
 1. **What it touches:** Which files or folders, and how many.
 2. **Can it be undone?** Whether she keeps a copy first (so you can click **Undo**).
-3. **Is anything sent?** Whether something leaves your PC, and where to.
+3. **Is anything sent?** Whether something leaves your PC, and where to. "Not by her" means that she
+   sends nothing, but a program that syncs the folder, if you use one, takes the file along.
 4. **Exactly what will run or change:** The whole text. **Allow once** only works after you have seen
    its end; **Don't allow** always works.
 
