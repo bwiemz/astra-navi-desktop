@@ -223,6 +223,8 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "Sources/AstraStationCore/WatchApprovalClient.swift",
       "Sources/AstraStationCore/WatchPTTController.swift",
       "Sources/AstraStationCore/PresenceClient.swift",
+      "Sources/AstraStationCore/PairedStation.swift",
+      "Sources/AstraStationCore/WatchPairing.swift",
       "Sources/AstraStationCore/OfflineOutboxQueue.swift",
       "Sources/AstraStationCore/StationRequests.swift",
       "Sources/AstraStationCore/HandoffContinuityClient.swift",
@@ -919,7 +921,35 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
     });
 
     // 5. POST /api/phone/presence (Bearer-only Away & Home + WelcomeBack schema match)
-    await check("POST /api/phone/presence round-trips Bearer-only Away and Home with SHA-256 bssidHash", async () => {
+    await check("POST /api/phone/presence round-trips Bearer-only Away and Home, and the PC keeps no router's hash", async () => {
+      for (const { request } of [watchFixture.presence.away, watchFixture.presence.home]) {
+        assert.deepEqual(Object.keys(request.body).sort(), ["deviceName", "immediate", "source", "state", "timestamp"]);
+      }
+      // An older app still names the router it is connected to.
+      const olderApp = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.phonePresence,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: { ...watchFixture.presence.home.request.body, bssidHash: watchFixture.sample.bssidSha256 },
+      });
+      assert.equal(olderApp.status, 200);
+      assert.equal(olderApp.json.state, "home");
+      const kept = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.phonePresence,
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      });
+      assert.equal(kept.status, 200);
+      assert.equal(kept.json.state, "home");
+      assert.ok(!JSON.stringify(kept.json).includes(watchFixture.sample.bssidSha256));
+
       const awayResp = await sendPinned({
         port,
         pin,

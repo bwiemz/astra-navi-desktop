@@ -266,7 +266,6 @@
           "state": "away",
           "source": "wifi",
           "deviceName": "Captain iPhone",
-          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
           "timestamp": 1765044060000,
           "immediate": true
         }
@@ -298,7 +297,6 @@
           "state": "home",
           "source": "combined",
           "deviceName": "Captain iPhone",
-          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
           "timestamp": 1765044120000,
           "immediate": true
         }

@@ -477,6 +477,56 @@ describe("the iPhone and iPad app", () => {
     expect(home).toMatch(/if isOwner \{\s*lockProblem = ""\s*isUnlocked = true/);
   });
 
+  it("tells the PC home or away and nothing of a Wi-Fi, and says so at the switch", async () => {
+    const [client, reporter, settings, view, readme, privacy] = await Promise.all([
+      core("PresenceClient.swift"),
+      app("PresenceReporter.swift"),
+      app("CompanionSettingsView.swift"),
+      app("AstraStationApp.swift"),
+      readFile(join(IOS, "README.md"), "utf8"),
+      readFile(join(IOS, "..", "docs", "PRIVACY_POLICY.md"), "utf8"),
+    ]);
+    const payload = /struct PresenceReportPayload[\s\S]*?\n\}\n/.exec(client)?.[0] ?? "";
+    expect([...payload.matchAll(/public let (\w+):/g)].map((found) => found[1]).sort()).toEqual([
+      "deviceName",
+      "immediate",
+      "source",
+      "state",
+      "timestamp",
+    ]);
+    // The router is compared on the phone, and its hash is handed to nothing that sends.
+    expect(reporter).toContain("HomeCheck.state(");
+    expect(client).not.toContain("bssidHash");
+    const report = /await client\.report\(([\s\S]*?)\n {8}\)/.exec(reporter)?.[1] ?? "";
+    expect([...report.matchAll(/^ {12}(\w+):/gm)].map((found) => found[1])).toEqual([
+      "state",
+      "source",
+      "deviceName",
+      "immediate",
+      "using",
+    ]);
+    // Another PC is told nothing until he switches it on again.
+    expect(view).toMatch(/if isAnother \{\s*presence\.enabled = false/);
+
+    // The same four things wherever it is explained.
+    expect(settings).toContain(
+      String.raw`Your PC is told \u{201C}home\u{201D} or \u{201C}away\u{201D}, when, whether Wi-Fi or Bluetooth showed it, and this phone's name.`,
+    );
+    expect(readme).toContain(
+      "The PC is then told **home** or **away**, when, whether Wi-Fi or Bluetooth showed it, and the phone's name;",
+    );
+    expect(privacy).toContain(
+      'sends your PC only `"home"` or `"away"`, the time, whether Wi-Fi or Bluetooth showed it, and the phone\'s name: no Wi-Fi name, no router and no hash of one.',
+    );
+
+    // iOS names no router without this one.
+    for (const file of ["Entitlements/AstraStationApp.entitlements", "project.yml"]) {
+      expect(await readFile(join(IOS, file), "utf8"), file).toContain(
+        "com.apple.developer.networking.wifi-info",
+      );
+    }
+  });
+
   it("puts nothing over the page, and says why there is none", async () => {
     const home = await app("AstraStationApp.swift");
     expect(home).not.toContain("companionToolsMenu");

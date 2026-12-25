@@ -12,6 +12,8 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Unpair this phone** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC and **Forget this pairing** on the page do the same. What was said, answered or allowed for one PC is never sent to another, also when the pairing changes while it is on its way: it is dropped, on the phone and on the watch.
 
+   *Home and away* is off until switched on, and off again after pairing with another PC. The PC is then told **home** or **away**, when, whether Wi-Fi or Bluetooth showed it, and the phone's name; a report you send by hand also asks to count at once. Without a home Wi-Fi chosen, any Wi-Fi counts as home. With **This Wi-Fi is my home** the phone keeps a hash of that router and compares it itself: nothing about any router or Wi-Fi is sent, at home or elsewhere, and when iOS doesn't name the router nothing is sent at all. iOS names it only with the `wifi-info` entitlement and the exact location allowed, which the app asks for at that button. A PC that still gets a router's hash from another or an older app neither keeps it nor gives it out.
+
    *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. Messages kept on the phone go out while the app is open, unlocked and somebody is signed in; after a restart that takes a new sign-in. It locks after 5 minutes in the background and is covered in the app switcher.
 
    **`AstraStationCore`** (`Sources/AstraStationCore/`) is cross-platform companion logic (Foundation, Security, CryptoKit only — zero UIKit/SwiftUI/WebKit/AVFoundation/WidgetKit/ActivityKit/FoundationModels/AppIntents), shared across iOS 16+, watchOS 9+, and macOS 13+ (for `swift test`):
@@ -47,7 +49,7 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    **XcodeGen App & Extension Entrypoints (`ios-app/AppEntries/`, `ios-app/Entitlements/`, `ios-app/project.yml`):**
    - Kept outside `Sources/` so SwiftPM `.library` builds (`swift build`, `swift test`, `xcodebuild -scheme AstraStation`) stay clean and never emit conflicting `@main` symbols.
-   - `Entitlements/AstraStationApp.entitlements` declares `group.app.astranavi.station` and `com.apple.developer.kernel.increased-memory-limit` (for `>= 8 GB` Tier 2 MLX headroom).
+   - `Entitlements/AstraStationApp.entitlements` declares `group.app.astranavi.station`, `com.apple.developer.kernel.increased-memory-limit` (for `>= 8 GB` Tier 2 MLX headroom) and `com.apple.developer.networking.wifi-info` (so that the phone can tell its home router from others).
 
 ## Building & Testing on macOS
 
@@ -75,13 +77,13 @@ open AstraStation.xcodeproj
 
 1. **TestFlight / Apple Developer Program (Recommended for Personal & Family Devices):**
    - Open `AstraStation.xcodeproj`, set `DEVELOPMENT_TEAM` to your Apple Developer Team ID across `AstraStationApp`, `AstraStatusWidgetExtension`, `AstraWatchApp`, and `AstraWatchWidgetExtension`.
-   - Keep `group.app.astranavi.station` enabled on all targets and `com.apple.developer.kernel.increased-memory-limit` enabled on `AstraStationApp` (requires a paid Apple Developer profile for `increased-memory-limit` provisioning).
+   - Keep `group.app.astranavi.station` enabled on all targets, and `com.apple.developer.kernel.increased-memory-limit` and `com.apple.developer.networking.wifi-info` on `AstraStationApp` (both require a paid Apple Developer profile).
    - Archive (`Product -> Archive`) and upload to App Store Connect / Internal TestFlight for 90-day builds across your iPhone, iPad, and paired Apple Watch without cables.
 
 2. **AltStore / SideStore (Free Personal Apple ID Sideloading — No Paid Developer Account):**
-   - Generate `AstraStation.xcodeproj` with `xcodegen generate`, export an unsigned or ad-hoc `.ipa` of `AstraStationApp` (removing or disabling `AstraWatchApp` / `com.apple.developer.kernel.increased-memory-limit` if your free Apple ID hits the 3-App-ID or paid-entitlement limit).
+   - Generate `AstraStation.xcodeproj` with `xcodegen generate`, export an unsigned or ad-hoc `.ipa` of `AstraStationApp` (removing `com.apple.developer.kernel.increased-memory-limit` and `com.apple.developer.networking.wifi-info`, which a free Apple ID can't sign, and disabling `AstraWatchApp` if you hit the 3-App-ID limit).
    - Install via **AltStore** (Mac/Windows AltServer over Wi-Fi) or **SideStore** (on-device Wi-Fi/WireGuard refresh every 7 days).
-   - Note: Free Apple ID signing profiles automatically rewrite App Group IDs to include your Team prefix and do not grant `com.apple.developer.kernel.increased-memory-limit`; Tier 1 (`FoundationModels` on iOS 26+) and Tier 0 (offline outbox) continue working with zero increased-memory entitlement, while Tier 2 MLX recommends `qwen3.5-0.8b` under free-profile memory caps.
+   - Note: Free Apple ID signing profiles automatically rewrite App Group IDs to include your Team prefix and do not grant the two entitlements above. Without `wifi-info`, **This Wi-Fi is my home** can't read the router, so any Wi-Fi counts as home. Tier 1 (`FoundationModels` on iOS 26+) and Tier 0 (offline outbox) continue working with zero increased-memory entitlement, while Tier 2 MLX recommends `qwen3.5-0.8b` under free-profile memory caps.
 
 ## What Is Verified on Linux vs. macOS CI
 

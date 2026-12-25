@@ -67,6 +67,8 @@ targets:
         com.apple.security.application-groups:
           - group.app.astranavi.station
         com.apple.developer.kernel.increased-memory-limit: true
+        # Without it iOS names no router, and "This Wi-Fi is my home" can't be chosen.
+        com.apple.developer.networking.wifi-info: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.astranavi.station
