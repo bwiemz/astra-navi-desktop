@@ -61,6 +61,15 @@ export function openTestPage(): TestPage {
   };
 }
 
+/** Notes the class of every element that is scrolled to. */
+export function noteScrolls(page: TestPage): string[] {
+  const seen: string[] = [];
+  page.win.Element.prototype.scrollIntoView = function noted(this: { className: string }): void {
+    seen.push(this.className);
+  };
+  return seen;
+}
+
 /** An observer the test drives: `show()` says that what is watched came on the screen. */
 export function watchTheScreen(): { show(): void } {
   const watching = new Set<(entries: { isIntersecting: boolean }[]) => void>();
