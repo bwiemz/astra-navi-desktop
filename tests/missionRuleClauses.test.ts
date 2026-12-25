@@ -350,6 +350,59 @@ describe("no changes as an instruction or as a description", () => {
   });
 });
 
+describe("package manager flags under a package.json rule", () => {
+  const PACKAGE = "Do not edit package.json. Get the API running.";
+
+  it.each([
+    "npm install -w packages/api",
+    "npm install -w api -w web",
+    "npm install --workspace=packages/api",
+    "npm -w api install",
+    "npm install -c x",
+    "npm install -C packages/api",
+    "npm version",
+    "npm version -w api",
+    "yarn version check",
+    "yarn workspace api build",
+    "pnpm install -w",
+    "pnpm -w install",
+    "pnpm install -C web",
+  ])("allows: %s", (command) => {
+    expect(commandAllowed(PACKAGE, command)).toBe(true);
+  });
+
+  it.each([
+    "npm install lodash",
+    "npm install -w api lodash",
+    "npm install lodash -w api",
+    "npm -w api install lodash",
+    "npm --workspaces install lodash",
+    "npm install -C web lodash",
+    "npm version patch",
+    "npm version -w api patch",
+    "npm version minor -m x",
+    "yarn version --patch",
+    "yarn version --new-version 1.2.3",
+    "yarn version patch",
+    "yarn workspace api add lodash",
+    "pnpm add -w lodash",
+    "pnpm -w add lodash",
+    "pnpm install -w lodash",
+    "pnpm -F api add lodash",
+  ])("refuses: %s", (command) => {
+    expect(commandAllowed(PACKAGE, command)).toBe(false);
+  });
+
+  it("sees the script behind a workspace flag", () => {
+    for (const command of ["pnpm -w test", "npm --workspaces test", "yarn workspace api test"]) {
+      expect(commandAllowed("Do not run tests", command), command).toBe(false);
+    }
+    expect(commandAllowed("Do not run tests", "pnpm -w build")).toBe(true);
+    // The lockfile is written whether or not a package is named.
+    expect(commandAllowed("Do not edit package-lock.json", "npm install -w packages/api")).toBe(false);
+  });
+});
+
 describe("what a mission does with it", () => {
   /** Runs one step under `goal` with a judge that allows it, and says what the owner was asked. */
   async function carryOut(goal: string, command: string): Promise<{ asked: string[]; ran: string[]; refused: string }> {

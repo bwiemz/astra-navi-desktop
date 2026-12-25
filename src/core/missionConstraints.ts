@@ -355,6 +355,23 @@ export function extractMentionedFiles(text: string): string[] {
   return out;
 }
 
+/** Flags whose next word is their value, so it is neither a subcommand nor a package. */
+const PM_VALUE_FLAGS = new Set([
+  "--prefix", "--dir", "--cwd", "--workspace", "--filter", "--package", "--registry", "--cache", "--userconfig", "--globalconfig",
+  "--loglevel", "--omit", "--include", "--tag", "--otp", "--save-prefix", "--install-strategy", "--message", "--preid",
+  "--tag-version-prefix", "-c", "-m",
+]);
+
+/**
+ * Commands are compared in lower case, so `-C <folder>` is `-c` here. `-w` names a workspace to npm
+ * and npx (`npm install -w packages/api`); to pnpm and yarn it only says "in the workspace root"
+ * (`pnpm add -w lodash`), and what follows is a package.
+ */
+function packageManagerFlagTakesValue(manager: string, flag: string): boolean {
+  if (flag === "-w") return manager === "npm" || manager === "npx";
+  return PM_VALUE_FLAGS.has(flag);
+}
+
 export function normalizeCommandToken(raw: string): string {
   let cmd = stripWrappingQuotes(raw.trim()).replace(/\s+/g, " ").toLowerCase();
   for (let pass = 0; pass < 8; pass += 1) {
@@ -389,13 +406,13 @@ export function normalizeCommandToken(raw: string): string {
     }
     if (exe === "npm" || exe === "npx" || exe === "pnpm" || exe === "yarn") {
       const kept = [exe];
-      let i = 1;
+      // `yarn workspace api add x` is `yarn add x` in packages/api.
+      let i = exe === "yarn" && tokens[1] === "workspace" && tokens.length > 3 ? 3 : 1;
       while (i < tokens.length) {
         const tok = tokens[i] ?? "";
         if (tok === "--") { kept.push(...tokens.slice(i)); break; }
         if (tok.startsWith("-") && kept.length === 1) {
-          const takesArg = !tok.includes("=") && /^--(?:prefix|dir|cwd|workspace|workspaces|filter|package|loglevel|cache|userconfig|registry)$|^-[cpw]$/.test(tok);
-          i += takesArg ? 2 : 1;
+          i += packageManagerFlagTakesValue(exe, tok) || (tok === "-p" && exe === "npx") || (tok === "-f" && exe === "pnpm") ? 2 : 1;
           continue;
         }
         kept.push(...tokens.slice(i));
@@ -1402,23 +1419,6 @@ function isNetworkInvokingScriptCommand(normSubCmd: string): boolean {
   return false;
 }
 
-const PM_VALUE_FLAGS = new Set([
-  "--prefix",
-  "--dir",
-  "--cwd",
-  "--workspace",
-  "--filter",
-  "--registry",
-  "--cache",
-  "--userconfig",
-  "--loglevel",
-  "--omit",
-  "--include",
-  "--tag",
-  "--otp",
-  "-C",
-]);
-
 function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
   const tokens = normSubCmd.split(" ").filter(Boolean);
   let i = 2; // skip `<pm> <subcommand>`
@@ -1426,8 +1426,7 @@ function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
     const tok = tokens[i] ?? "";
     if (tok === "--") return i + 1 < tokens.length;
     if (tok.startsWith("-")) {
-      const takesArg = !tok.includes("=") && PM_VALUE_FLAGS.has(tok);
-      i += takesArg ? 2 : 1;
+      i += packageManagerFlagTakesValue(tokens[0] ?? "", tok) ? 2 : 1;
       continue;
     }
     return true;
@@ -1464,7 +1463,12 @@ function implicitPathsMutatedByPackageManager(normSubCmd: string): string[] {
     return [];
   }
   if (/^yarn\s+version\b/.test(normSubCmd)) {
-    if (hasPackageManagerPositionalArgs(normSubCmd) || /\s--new-version\b/.test(normSubCmd)) {
+    // `yarn version check` only looks; `yarn version --patch` and `yarn version patch` both write.
+    if (/^yarn\s+version\s+check\b/.test(normSubCmd)) return [];
+    if (
+      hasPackageManagerPositionalArgs(normSubCmd) ||
+      /\s--(?:new-version|major|minor|patch|premajor|preminor|prepatch|prerelease)\b/.test(normSubCmd)
+    ) {
       return ["package.json", "yarn.lock"];
     }
     return [];
