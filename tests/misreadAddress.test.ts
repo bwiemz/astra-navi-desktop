@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { BANK_PAGE_DOMAINS, isBankPage, isBankPageHost } from "../src/core/bankingSites.ts";
-import { isBankPageWithoutDots, mayBeMisreadBankPage } from "../src/core/misreadAddress.ts";
+import {
+  isBankPageWithoutDots,
+  lacksFirstLetterOf,
+  mayBeMisreadBankPage,
+} from "../src/core/misreadAddress.ts";
 
 describe("an address read from a picture", () => {
   // As the readers gave them for real Chrome windows on these banks.
@@ -53,5 +57,31 @@ describe("an address read from a picture", () => {
     for (const text of ["bank.ts", "", "no address", "chrome://settings", "192.168.1.1:8080/a"]) {
       expect(mayBeMisreadBankPage(text), text).toBe(false);
     }
+  });
+
+  it.each([
+    ["ing.com/maps", "bing.com/maps"],
+    ["ing.com", "https://www.ring.com/products"],
+    ["ING.com/news", "king.com/news"],
+    ["ank.barclays.co.uk", "bank.barclays.co.uk"],
+  ])("lost its first letter when another reading has it: %s beside %s", (read, other) => {
+    // As the readers did it: "www." is not on show in the bar, so the name itself is cut.
+    const shown = other.replace("https://www.", "");
+    expect(lacksFirstLetterOf(read, shown)).toBe(true);
+    expect(lacksFirstLetterOf(shown, read)).toBe(false);
+  });
+
+  it.each([
+    // The reload arrow, the mark of a secure page and a cursor read as a letter: a bank all the same.
+    ["ing.com/login", "cing.com/login"],
+    ["ing.com", "2ing.com"],
+    ["ing.com", "ling.com"],
+    // The same address, one that differs elsewhere, one that differs in its first letter only.
+    ["ing.com/a", "ing.com/b"],
+    ["ing.com", "bing.co"],
+    ["web.archive.org", "veb.archive.org"],
+    ["ing.com", "thing.com"],
+  ])("did not lose it: %s beside %s", (read, other) => {
+    expect(lacksFirstLetterOf(read, other)).toBe(false);
   });
 });

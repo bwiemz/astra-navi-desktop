@@ -810,6 +810,42 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       expect(slash.said).toMatch(REFUSED);
     });
 
+    it("goes by the reading that has the first letter, when the other one lost it", async () => {
+      const read = async (words: string, closeUpWords: string): Promise<string> => {
+        const o = { words: bar(words), closeUpWords: bar(closeUpWords) };
+        return (await look(ordered(chrome), o)).said;
+      };
+      for (const [whole, cut] of [
+        ["bing.com/maps", "ing.com/maps"],
+        ["ring.com/products/doorbell", "ing.com/products/doorbell"],
+      ] as const) {
+        expect(await read(cut, whole), whole).toMatch(/^What is on the screen/);
+        expect(await read(whole, cut), whole).toMatch(/^What is on the screen/);
+        expect(await read(cut, cut), cut).toMatch(REFUSED);
+      }
+      // A letter that is an icon: the bank's own page.
+      expect(await read("cing.com/login", "ing.com/login")).toMatch(REFUSED);
+      expect(await read("ing.com/login", "2ing.com/login")).toMatch(REFUSED);
+    });
+
+    it("takes the title of a tab for no address, though one reading did not see that it is one", async () => {
+      const page = word("Balance 4,210.55", 13, 105);
+      const tab = [word("rabobank.nl", 73, 20)];
+      const closeButton = [word("x", 253, 20), word("+", 288, 20)];
+      const seen = { closeUpWords: [...tab, ...closeButton, word("nu.nl", 159, 64), page] };
+      const { said } = await look(ordered(chrome), { ...seen, words: [...tab, word("unl", 159, 64), page] });
+      expect(said).toMatch(/^What is on the screen/);
+      // An address and a tab of the same name: the page is there.
+      const both = { closeUpWords: [...tab, ...closeButton, word("rabobank.nl/a", 159, 64), page] };
+      expect((await look(ordered(chrome), { ...both, words: [...tab, page] })).said).toMatch(REFUSED);
+      // Two readings of one address that differ in its first letter do not cancel each other.
+      const archived = await look(ordered(chrome), {
+        words: [word("paypal.com/home", 73, 20), ...closeButton, ...bar("veb.archive.org/web/2020").slice(2)],
+        closeUpWords: [word("paypal.com/home", 73, 20), ...bar("web.archive.org/web/2020").slice(1)],
+      });
+      expect(archived.said).toMatch(/^What is on the screen/);
+    });
+
     it("gives nothing out when an address may be a bank's, and does not call it one", async () => {
       for (const [address, bank] of [
         ["126.cor/account", false],

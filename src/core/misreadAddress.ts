@@ -32,6 +32,9 @@ const MISREAD_ENDINGS: Readonly<Record<string, string>> = {
 /** The reload button and the mark of a secure page, read as a letter that sticks to the address. */
 const STUCK_ICON_RE = /^[cegoqs028]/;
 
+/** What icons, the line beside them and a cursor are read as at the start of an address. */
+const MADE_UP_LETTER_RE = /^[acegiloqs01238]/;
+
 /** What stands before a bank's name most, in case the dot after it was not seen: "wwwtd.com". */
 const STUCK_LABEL_RE = /^(?:www|mijn|meine|online|secure|login|app|my|mobile|web|ebanking|banking)/;
 
@@ -107,4 +110,17 @@ export function mayBeMisreadBankPage(address: string): boolean {
     if (names.some((name) => isOneMisreadingApart(name, bank, meant !== undefined))) return true;
   }
   return false;
+}
+
+const hostOf = (address: string): string =>
+  (extractHostnameFromUrlLike(address) ?? address).toLowerCase();
+
+/**
+ * Whether `read` is what is left of `other`, a second reading of the same address, with its first
+ * letter lost: `ing.com` beside `bing.com`. A letter goes missing at the edge of a text, but is not
+ * made up there, unless it may be an icon: `cing.com` may well be `ing.com`.
+ */
+export function lacksFirstLetterOf(read: string, other: string): boolean {
+  const more = hostOf(other);
+  return !MADE_UP_LETTER_RE.test(more) && hostOf(read) === more.slice(1);
 }
