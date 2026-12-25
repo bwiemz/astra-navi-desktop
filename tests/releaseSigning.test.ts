@@ -22,6 +22,7 @@ import {
   signPluginManifest,
 } from "../src/core/pluginSdk.ts";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "../src/core/pluginSigning.ts";
+import { signRuntimeManifest } from "../src/core/signedRuntimeManifest.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 // The release signing scripts, run as the release workflow and the owner run them: as
@@ -751,6 +752,58 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
       tsKey.publicFile,
     ]);
     expect(verifyCli.code, verifyCli.out).toBe(0);
+    expect(verifyCli.out).not.toMatch(/warning/i);
+
+    // A root signature 150 days old still verifies, and the command says how long it lasts.
+    const agedPath = join(dir, "runtime-manifest.aged.json");
+    const agedMs = Date.now() - 151 * 24 * 60 * 60 * 1000;
+    const { signature: _signature, timestampAttestation: _attestation, ...unsigned } = renewed;
+    void _signature;
+    void _attestation;
+    await writeFile(
+      agedPath,
+      JSON.stringify(
+        signRuntimeManifest(
+          {
+            ...unsigned,
+            issuedAt: new Date(agedMs).toISOString(),
+            expiresAt: new Date(agedMs + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          },
+          rootKey.privatePem,
+        ),
+      ),
+      "utf8",
+    );
+    const agedRenewed = join(dir, "runtime-manifest.aged-renewed.json");
+    const warningsFile = join(dir, "warnings.txt");
+    const keyFlags = ["--public-key-file", rootKey.publicFile, "--timestamp-public-key-file", tsKey.publicFile];
+    const agedRenew = await run("sign-release.ts", [
+      "renew-runtime-manifest",
+      "--timestamp-key-file",
+      tsKey.privateFile,
+      "--manifest",
+      agedPath,
+      "--checksums",
+      sumsPath,
+      "--out",
+      agedRenewed,
+      ...keyFlags,
+    ]);
+    expect(agedRenew.code, agedRenew.out).toBe(0);
+    const agedVerify = await run("sign-release.ts", [
+      "verify-runtime-manifest",
+      "--file",
+      agedRenewed,
+      "--manifest-only",
+      "--checksums",
+      sumsPath,
+      "--warnings-file",
+      warningsFile,
+      ...keyFlags,
+    ]);
+    expect(agedVerify.code, agedVerify.out).toBe(0);
+    expect(agedVerify.out).toMatch(/151 days old.*180-day cap/);
+    expect(await readFile(warningsFile, "utf8")).toMatch(/^v\S+: .*151 days old.*\n$/);
 
     // Fail-closed: wrong timestamp key or root key passed as timestamp key.
     await expect(

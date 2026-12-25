@@ -159,7 +159,7 @@ manifest renewal uses a **TUF two-key split**:
 06:00 UTC) or on manual dispatch, without re-downloading installer binaries. It renews both the
 latest published stable release and any newer published pre-release/beta (`resolve-release-tags`),
 keeps a backup before uploading (restoring it if `--clobber` is interrupted), and opens an alert
-issue if a run fails.
+issue if a run fails or, from day 150, when a root signature nears its 180-day cap.
 
 - **Rotating the timestamp key without breaking older installs (two-release overlap):**
   1. Generate a new Ed25519 timestamp keypair and **add** the new public key alongside the existing
@@ -187,13 +187,16 @@ node scripts/sign-release.ts renew-runtime-manifest \
 - **180-day root-manifest renewal cap (warning from day 150):**
   Online timestamp renewals cannot extend a root-signed base manifest past **180 days**
   (`MAX_ROOT_MANIFEST_AGE_DAYS = 180`). Starting on **day 150** (`ROOT_MANIFEST_RENEWAL_WARNING_DAYS`),
-  `verifySignedRuntimeManifest` and `checkSignedRuntimeUpdate` emit a `rootRenewalWarning` and
-  log how many days remain before updates stop accepting the aged base manifest. Before day 180,
+  the weekly renewal run stays green but shows a warning and opens (or comments on) the issue
+  _Update signature is close to its 180-day limit_, and **Check for Updates** in Settings tells
+  people the date after which this app version can no longer check for updates. Before day 180,
   either publish a new tagged release (which signs a fresh base manifest with `PLUGIN_RELEASE_KEY_PEM`)
-  or re-sign the current release's base manifest locally with your offline root release key and upload it:
+  or re-sign the current release's base manifest locally with your offline root release key and
+  upload it. The app looks for the exact name `runtime-manifest.json`, so rename the new file before
+  the upload (`file#label` in `gh release upload` changes only the label, not the name):
 
 ```bash
-# Download the current release's signed checksum list, signature, and runtime manifest first, then:
+gh release download <tag> -p runtime-manifest.json -p SHA256SUMS.txt -p SHA256SUMS.txt.sig
 node scripts/sign-release.ts renew-runtime-manifest \
   --key-file /path/to/plugin-release-key.pem \
   --manifest runtime-manifest.json \
@@ -204,7 +207,8 @@ node scripts/sign-release.ts verify-runtime-manifest \
   --file runtime-manifest.renewed.json \
   --manifest-only \
   --checksums SHA256SUMS.txt
-gh release upload <tag> runtime-manifest.renewed.json#runtime-manifest.json --clobber
+mv runtime-manifest.renewed.json runtime-manifest.json
+gh release upload <tag> runtime-manifest.json --clobber
 ```
 
 - To enable automated AMO unlisted Firefox `.xpi` signing and self-hosted `firefox-updates.json`

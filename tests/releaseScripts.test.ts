@@ -113,6 +113,29 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(job).toMatch(/\n {4}environment: manifest-renewal\n/);
     expect(job).toContain("npm ci --ignore-scripts");
     expect(job).not.toMatch(/npm (?:ci|install)\s*\n/);
+    // From day 150 the job stays green, so the warning has to be seen somewhere: on the run's
+    // page and in an issue, opened by a job that holds no key.
+    const verifyStep = stepsOf(job).find((step) => step.includes("verify-runtime-manifest"));
+    expect(verifyStep).toContain("--warnings-file renew-work/root-age-warnings.txt");
+    expect(verifyStep).toContain("GITHUB_STEP_SUMMARY");
+    expect(verifyStep).toContain("GITHUB_OUTPUT");
+    const ageJob = jobOf(renew, "notify-root-signature-age");
+    expect(ageJob).toContain("needs.renew-runtime-manifest.outputs.root_age_warnings != ''");
+    expect(ageJob).toContain("issues: write");
+    expect(ageJob).toContain("GH_REPO: ${{ github.repository }}");
+    expect(ageJob).not.toContain("environment:");
+    expect(ageJob).not.toContain(SECRET);
+
+    // The app looks for the exact asset name, and "file#label" in gh changes only the label.
+    const releasing = readFileSync(join(ROOT, "docs", "RELEASING.md"), "utf8");
+    const uploads = releasing.match(/^gh release upload .*$/gm) ?? [];
+    expect(uploads).toContain("gh release upload <tag> runtime-manifest.json --clobber");
+    for (const upload of uploads) expect(upload).not.toContain("#");
+    expectInOrder(releasing, [
+      "mv runtime-manifest.renewed.json runtime-manifest.json",
+      "gh release upload <tag> runtime-manifest.json --clobber",
+    ]);
+
     // Never interpolate workflow inputs directly inside shell run scripts.
     for (const line of job.split("\n")) {
       if (!line.trim().startsWith("INPUT_")) {
