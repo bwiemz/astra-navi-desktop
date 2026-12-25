@@ -221,6 +221,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
   }
 
   for (const mt of sleepBatch.triples) {
+    if (shouldHalt()) return { halted: true, multilingualTriplesCount };
     if (mt.language !== "en") multilingualTriplesCount += 1;
     if (
       journal?.isTombstoned(mt.fingerprint) ||
@@ -299,6 +300,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
   }
 
   for (const lesson of sleepBatch.lessons) {
+    if (shouldHalt()) return { halted: true, multilingualTriplesCount };
     if (
       journal?.isTombstoned(lesson.fingerprint) ||
       journal?.isTombstoned(buildMemoryTextFingerprint(lesson.text))

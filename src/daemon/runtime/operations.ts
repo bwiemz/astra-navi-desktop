@@ -343,9 +343,15 @@ const PLACES_FROM_TALK = WORD_PLACE_IDS.filter(
  * keeps the rest from being forgotten: each step is done, and what could not be is then named.
  * Those with an owner running here are written over by it once the file is free.
  */
-export async function forgetDaemonPastExchanges(
+export function forgetDaemonPastExchanges(
   self: DaemonRuntimeHost,
 ): Promise<ConversationsForgotten> {
+  const forget = (): Promise<ConversationsForgotten> => forgetExchangesNow(self);
+  // What she has read of them to tidy her memory would be written down after they are gone.
+  return self.memoryDreamer ? self.memoryDreamer.whileStill(forget) : forget();
+}
+
+async function forgetExchangesNow(self: DaemonRuntimeHost): Promise<ConversationsForgotten> {
     const brain = self.brain;
     if (brain?.isTurnActive()) {
       brain.interrupt();

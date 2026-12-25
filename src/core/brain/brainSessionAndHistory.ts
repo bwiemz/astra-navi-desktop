@@ -353,11 +353,17 @@ const SURELY_THE_SAME = 200;
  * meanwhile, and `waiting` names it. Asking again before anything more was said finishes that one
  * and never takes the message before it.
  */
-export async function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<ForgotLastTurn> {
+export function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<ForgotLastTurn> {
+  brain.interrupt();
+  const forget = (): Promise<ForgotLastTurn> => forgetLastTurnNow(brain);
+  const dreamer = brain.deps.memoryDreamer?.();
+  return dreamer ? dreamer.whileStill(forget) : forget();
+}
+
+async function forgetLastTurnNow(brain: BrainTurnRuntime): Promise<ForgotLastTurn> {
   const state = getRecoveryState(brain);
   // The last run left it and it is done: what he asks for now is another message.
   if (state.lastForget?.takenUp && state.lastForget.steps.size === 0) state.lastForget = null;
-  brain.interrupt();
   await brain.whenIdle();
   await brain.loadSavedConversationOnce();
   const record = brain.lastTurnRecord;

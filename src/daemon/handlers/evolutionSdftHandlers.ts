@@ -469,7 +469,7 @@ export function createEvolutionSdftController(
   }
 
   function createLocalSleepTimeDistiller(): SleepTimeDistillerFn {
-    return async (cleanTurns): Promise<SleepTimeDistillerRawOutput | null> => {
+    return async (cleanTurns, signal): Promise<SleepTimeDistillerRawOutput | null> => {
       if (cleanTurns.length === 0) return null;
       if (deps.config.value.handsOff || deps.isLocked()) return null;
       const engine = deps.getEngine();
@@ -486,7 +486,7 @@ export function createEvolutionSdftController(
         .join("\n\n");
 
       try {
-        const raw = await engine.sideQuestion(SLEEP_TIME_DISTILL_SYSTEM_PROMPT, body);
+        const raw = await engine.sideQuestion(SLEEP_TIME_DISTILL_SYSTEM_PROMPT, body, signal);
         if (!raw) return null;
         const parsed = parseJsonObjectFromText(raw);
         if (!parsed) return null;

@@ -35,6 +35,7 @@ import type { WhiteBoxProbeMonitor } from "../whiteBoxProbes.ts";
 import type { McpHub } from "../mcpClient.ts";
 import type { MemoryStore } from "../memory.ts";
 import type { MemoryConnectorManager } from "../memoryConnectors/index.ts";
+import type { MemoryDreamer } from "../memoryDreamer.ts";
 import type { NoticeWatch } from "../notices.ts";
 import type { OfflineCoordinator } from "../offlineCoordinator.ts";
 import type { OpenLoopTracker } from "../openLoops.ts";
@@ -112,6 +113,8 @@ export interface BrainDeps {
   semanticCache?: SemanticCommandCache;
   /** The places that keep words of a turn beside the conversation, and take them out again. */
   wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince">;
+  /** What tidies her memory at night: it rests while a message is forgotten. */
+  memoryDreamer?: () => Pick<MemoryDreamer, "whileStill"> | null;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */

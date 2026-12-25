@@ -8,6 +8,7 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import type { ErasureCascadeExecutionResult } from "../src/core/erasureCascade.ts";
 import { PlaceEraser, type WordStores } from "../src/core/erasurePlaces.ts";
 import { erasedHolding } from "../src/core/erasureLiveSurfaces.ts";
+import type { DreamingWindowState } from "../src/core/memoryDreamer.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import { PureStringMemo } from "../src/core/pathCheckMemo.ts";
 import { RetryWhenFree } from "../src/core/sealedFile.ts";
@@ -984,6 +985,80 @@ describe("which message is his last", () => {
       const brain = present(daemon.getBrain());
       expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: LAST });
       await onlyTheLastIsGone(rig, daemon);
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("while she tidies her memory", () => {
+  const WINDOW: DreamingWindowState = {
+    enabled: true,
+    localOnly: true,
+    userAway: true,
+    gameActive: false,
+    conversationActive: false,
+    idleMinutes: 30,
+    minIdleMinutes: 15,
+    idleSignal: "desktop",
+    onAcPower: true,
+    gpuTempC: 50,
+    cpuThrottled: false,
+    vramYielded: false,
+  };
+
+  it.each([
+    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE)],
+    ["'forget that last message'", (daemon) => present(daemon.getBrain()).forgetLastTurn()],
+    ["'Forget our conversations'", (daemon) => rpc(daemon, "chat.forgetAll", {})],
+  ] satisfies [string, (daemon: AstraDaemon) => Promise<unknown>][])(
+    "%s is not undone by what she had read before it",
+    async (_what, forget) => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, "How do I boil an egg?");
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, `I'm working on a new site with ${GONE}`);
+      const dreamer = present(daemon.getMemoryDreamer());
+      // Her local model is given the talk, and does not hear that it is no longer wanted.
+      let answer = (): void => undefined;
+      const given = new Promise<void>((resolve) => {
+        const { deps } = dreamer as unknown as { deps: Record<string, unknown> };
+        deps["sleepTimeDistiller"] = () => {
+          resolve();
+          return new Promise<null>((done) => (answer = () => done(null)));
+        };
+      });
+      const pass = dreamer.dream(WINDOW);
+      await given;
+      await forget(daemon);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      answer();
+      expect(await pass).toMatchObject({ ran: true, haltedForGameMode: true });
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect(JSON.stringify(dreamer.latestReport)).not.toContain(GONE);
+
+      // The next one is not held up, and finds what is left.
+      const next = dreamer.dream(WINDOW);
+      await vi.waitFor(() => answer());
+      expect(await next).toMatchObject({ ran: true });
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "does not begin until what takes words out of it is done, well or badly",
+    async () => {
+      const { daemon } = await rigged();
+      const dreamer = present(daemon.getMemoryDreamer());
+      let done = (): void => undefined;
+      const held = dreamer.whileStill(() => new Promise<void>((resolve) => (done = resolve)));
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: false });
+      done();
+      await held;
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: true });
+      const inUse = (): Promise<never> => Promise.reject(new Error("in use"));
+      await expect(dreamer.whileStill(inUse)).rejects.toThrow("in use");
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: true });
     },
     testLimit(60_000),
   );
