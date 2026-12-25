@@ -21,6 +21,17 @@ const CONNECTED_AFTER_MS = 2_000;
 /** Until it is started again after it ended: the sound service restarts, or is not there. */
 const RETRY_MS = 60_000;
 const MAX_LINE = 4_096;
+/** What a shell ends with when the program it was to become is not there. */
+const NOT_FOUND = 127;
+/**
+ * The shell becomes the program, and the system ends that one when she ends, however she does:
+ * by itself `pactl` would notice only at the next sound. Where `setpriv` is missing or too old
+ * to do so (util-linux before 2.33, busybox) the program runs all the same.
+ */
+const ENDS_WITH_HER = `if setpriv --pdeathsig TERM true 2>/dev/null
+then exec setpriv --pdeathsig TERM "$@"
+else exec "$@"
+fi`;
 
 export interface PactlAudioChangesOptions {
   /** The program that prints the events; replaced in tests. */
@@ -79,10 +90,9 @@ export class PactlAudioChanges implements AudioChanges {
   }
 
   private open(): void {
-    const [program, ...args] = this.command;
     let child: ChildProcessByStdio<null, Readable, null>;
     try {
-      child = spawn(program, args, {
+      child = spawn("sh", ["-c", ENDS_WITH_HER, "sh", ...this.command], {
         stdio: ["ignore", "pipe", "ignore"],
         // In the C locale the words are the ones looked for below.
         env: { ...process.env, LC_ALL: "C" },
@@ -106,7 +116,10 @@ export class PactlAudioChanges implements AudioChanges {
       if (error.code === "ENOENT") retryMs = ABSENT_PROGRAM_MS;
       ended();
     });
-    child.on("exit", ended);
+    child.on("exit", (code) => {
+      if (code === NOT_FOUND) retryMs = ABSENT_PROGRAM_MS;
+      ended();
+    });
     let rest = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (text: string) => {

@@ -1,4 +1,5 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -523,5 +524,94 @@ describe.runIf(process.platform !== "win32")("the programs themselves", () => {
       expect(heard).toEqual([]);
       changes.stop();
     }
+  });
+
+  it("are looked for again after five minutes where there is none, after one where it ended", async () => {
+    vi.useRealTimers();
+    const ended = await standIn("exit 1");
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    cleanups.push(() => timers.mockRestore());
+    for (const [command, again] of [
+      [`${ended}-missing`, ABSENT_PROGRAM_MS],
+      [ended, 60_000],
+    ] as const) {
+      timers.mockClear();
+      const changes = new PactlAudioChanges({ command: [command, "subscribe"] });
+      changes.start();
+      await vi.waitFor(() => expect(timers.mock.calls.map(([, ms]) => ms)).toContain(again), {
+        timeout: 10_000,
+      });
+      changes.stop();
+    }
+  });
+
+  /** Whether the process `pid` still runs: one that ended and waits to be read does not. */
+  async function runs(pid: number): Promise<boolean> {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+    return stat !== null && !/\) Z /.test(stat);
+  }
+
+  const canEndWithHer =
+    process.platform === "linux" &&
+    spawnSync("setpriv", ["--pdeathsig", "TERM", "true"]).status === 0;
+
+  it.runIf(canEndWithHer).each([
+    { how: "is killed", end: "process.kill(process.pid, 'SIGKILL')" },
+    { how: "exits without stop()", end: "process.exit(0)" },
+  ])("end with her when she $how, and not before", async ({ end }) => {
+    vi.useRealTimers();
+    // Silent, as on a PC without a sound: writing nothing, it does not notice a closed pipe.
+    const file = await standIn('echo "$$" > "$0.pid"\nexec sleep 60');
+    const module = new URL("../src/core/platform/audioChanges.ts", import.meta.url).href;
+    const her = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { PactlAudioChanges } from ${JSON.stringify(module)};
+         new PactlAudioChanges({ command: [${JSON.stringify(file)}, "subscribe"] }).start();
+         process.stdin.once("data", () => { ${end}; });`,
+      ],
+      { stdio: ["pipe", "ignore", "ignore"] },
+    );
+    cleanups.push(() => void her.kill("SIGKILL"));
+    let pid = 0;
+    await vi.waitFor(
+      async () => {
+        pid = Number(await readFile(`${file}.pid`, "utf8"));
+        expect(pid).toBeGreaterThan(0);
+      },
+      { timeout: 15_000 },
+    );
+    cleanups.push(async () => {
+      if (await runs(pid)) process.kill(pid, "SIGKILL");
+    });
+    await new Promise((done) => setTimeout(done, 300));
+    expect(await runs(pid)).toBe(true);
+    her.stdin.write("end");
+    await vi.waitFor(async () => expect(await runs(pid)).toBe(false), { timeout: 10_000 });
+  });
+
+  it.each([
+    { where: "there is no setpriv", script: null },
+    { where: "it does not know the option", script: "exit 1" },
+  ])("run all the same where $where", async ({ script }) => {
+    vi.useRealTimers();
+    const file = await standIn("echo \"Event 'new' on sink-input #60\"\nexec /bin/sleep 60");
+    if (script !== null) {
+      await writeFile(join(dirname(file), "setpriv"), `#!/bin/sh\n${script}\n`);
+      await chmod(join(dirname(file), "setpriv"), 0o755);
+    }
+    await symlink("/bin/sh", join(dirname(file), "sh"));
+    cleanups.push(() => {
+      vi.unstubAllEnvs();
+    });
+    vi.stubEnv("PATH", dirname(file));
+    const changes = new PactlAudioChanges({ command: ["pactl", "subscribe"] });
+    const heard: (AudioChange | null)[] = [];
+    changes.onChange((change) => heard.push(change));
+    changes.start();
+    await vi.waitFor(() => expect(heard).toContain("playing"), { timeout: 10_000 });
+    changes.stop();
   });
 });
