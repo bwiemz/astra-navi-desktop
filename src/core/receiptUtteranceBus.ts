@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
+  outcomeOfVerifiedReceipt,
   OutcomeLedger,
   type ToolOutcomeRecord,
 } from "./characterState.ts";
@@ -616,7 +617,7 @@ export class ReceiptBoundUtteranceBus {
       explicitKind:
         params.explicitKind ??
         (v.postConditionStatus === "verified"
-          ? "verified_complete"
+          ? outcomeOfVerifiedReceipt(v)
           : v.postConditionStatus === "failed"
             ? "failed"
             : "executed_unverified"),
@@ -701,7 +702,7 @@ export class ReceiptBoundUtteranceBus {
         callOutcome: integrityOk ? receipt.verifiedToolReceipt.callOutcome : "failed",
         ok: integrityOk,
         explicitKind: integrityOk
-          ? "verified_complete"
+          ? outcomeOfVerifiedReceipt(receipt.verifiedToolReceipt)
           : receipt.outcome === "failed"
             ? "failed"
             : "executed_unverified",

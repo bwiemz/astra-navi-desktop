@@ -10,7 +10,8 @@ import type { CompletionClaimKind } from "./types.ts";
  *
  * A present state ("the volume is at 40%", "Dark mode is enabled by default in that app") says how
  * things are and not that she made them so. It is `state`, and counts only when a call that was
- * meant to bring it about has just failed.
+ * meant to bring it about has just failed. Told as news ("Wi-Fi is now off") it is `news`, which
+ * counts as well where nothing ran that could have shown it to her.
  */
 export interface DeviceActionWords {
   readonly kind: CompletionClaimKind;
@@ -20,9 +21,10 @@ export interface DeviceActionWords {
   readonly did: string;
   readonly was: string;
   readonly state: string;
+  readonly news?: string;
 }
 
-const DETERMINER = String.raw`(?:(?:the|your|my|our|that|this)\s+)?`;
+const DETERMINER = String.raw`(?:(?:both|all)(?:\s+of)?\s+)?(?:(?:the|your|my|our|that|this|these|those)\s+)?`;
 const SWITCHED = String.raw`(?:turned(?:-|\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\s+)(?:on|off))`;
 /**
  * The words before a verb in the passive that make it an event: "was", "has been", "is now". A bare
@@ -44,6 +46,7 @@ function switched(kind: CompletionClaimKind, label: string, object: string): Dev
     did: String.raw`(?:${SWITCHED}\s+${DETERMINER}${object}|(?:turned|switched)\s+${DETERMINER}${object}\s+(?:back\s+)?(?:on|off))\b`,
     was: String.raw`\b${object}${PASSIVE_EVENT_AUX}${SWITCHED}\b${NOT_BY_OTHERS}`,
     state: String.raw`\b${object}(?:${IS}${SWITCHED}\b|${NOW_ON_OR_OFF})`,
+    news: String.raw`\b${object}${NOW_ON_OR_OFF}`,
   };
 }
 
@@ -54,6 +57,15 @@ const VOLUME_VERB = String.raw`(?:set\s+to\s+\d+|adjusted|changed|raised|lowered
 const REMINDER = String.raw`(?:reminders?|alarms?|timers?)`;
 const MOVED = String.raw`(?:moved|rescheduled|postponed|snoozed|pushed\s+back)`;
 const CANCELLED = String.raw`(?:cancell?ed|deleted|removed|cleared|dismissed)`;
+const SWITCHED_OFF = String.raw`(?:(?:turned|switched)(?:-|\s+)off|disabled)`;
+
+/** "It", "both", "all of them": what a short answer calls the thing he just named. */
+const IT = String.raw`(?:(?:both|all)\s+of\s+(?:them|it|those|these)|it|that|this|them|these|those|both|everything)`;
+
+/** "I pushed your reminder back an hour" moves it. Sending commits "back to origin" does not. */
+const PUSHED_BACK = String.raw`pushed\s+(?:${IT}|${DETERMINER}(?:[\w-]+\s+){0,2}?(?:${REMINDER}|meeting|appointment|event|call|deadline))\s+back\b(?!\s+(?:up\s+)?to\s+(?:origin|main|master|upstream|git\w*|the\s+(?:repo|remote|branch|server)))`;
+/** For the checks of a git push, whose verb it shares. */
+export const PUSHED_BACK_RE = new RegExp(String.raw`\b(?:${PUSHED_BACK}|pushed\s+back\b)`, "i");
 
 export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
   switched(
@@ -67,8 +79,20 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
     String.raw`(?:dark\s+mode|light\s+mode|bluetooth|wi-?fi|airplane\s+mode|night\s+light|brightness)`,
   ),
   {
-    ...switched("system_setting", "notification setting change", "notifications?"),
-    // Asking to be told when a build ends is "turning on notifications" for it.
+    ...switched(
+      "system_setting",
+      "notification setting change",
+      String.raw`(?:notifications?|alerts?)\s+(?:for|about|on)\b(?:\s+[\w-]+)?`,
+    ),
+    // Being told when a build ends is a watch of her own: "notifications for it" go on and off with that.
+    backedBy: ["dnd_toggle", "reminder_create", "reminder_cancel"],
+  },
+  {
+    ...switched(
+      "system_setting",
+      "notification setting change",
+      String.raw`notifications?(?!\s+(?:for|about|on)\b)`,
+    ),
     backedBy: ["dnd_toggle", "reminder_create"],
   },
   {
@@ -81,23 +105,24 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
   {
     kind: "audio_volume",
     label: "audio volume change",
-    did: String.raw`(?:(?:set|adjusted|changed|raised|lowered|turned\s+(?:up|down|off)|muted|un-?muted)\s+${DETERMINER}${VOLUME}|turned\s+${DETERMINER}${VOLUME}\s+(?:back\s+)?(?:up|down|off))\b`,
+    did: String.raw`(?:(?:set|adjusted|changed|raised|lowered|turned\s+(?:up|down|off)|muted|un-?muted)\s+${DETERMINER}${VOLUME}|turned\s+${DETERMINER}${VOLUME}\s+(?:back\s+)?(?:up|down|off)|(?:raised|lowered|turned\s+(?:up|down))\s+${DETERMINER}music|turned\s+${DETERMINER}music\s+(?:back\s+)?(?:up|down))\b`,
     was: String.raw`\b(?:volume|audio|sound)${PASSIVE_EVENT_AUX}${VOLUME_VERB}\b${NOT_BY_OTHERS}`,
     state: String.raw`\b(?:volume|audio|sound)${IS}(?:${VOLUME_VERB}\b|now\s+at\s+\d+|at\s+\d+\s*(?:%|percent)?\s+now\b)`,
+    news: String.raw`\b(?:volume|audio|sound)${IS}(?:now\s+at\s+\d+|at\s+\d+\s*(?:%|percent)?\s+now\b)`,
   },
   {
     kind: "reminder_cancel",
     label: "reminder cancel",
-    did: String.raw`${CANCELLED}\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\b`,
+    did: String.raw`(?:(?:${CANCELLED}|${SWITCHED_OFF})\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}|(?:turned|switched)\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\s+off)\b`,
     // A reminder is only ever cancelled by someone cancelling it, so here "is cancelled" is an event.
-    was: String.raw`\b${REMINDER}(?:${PASSIVE_EVENT_AUX}|${IS}(?:already\s+)?)${CANCELLED}\b${NOT_BY_OTHERS}`,
+    was: String.raw`\b${REMINDER}(?:(?:${PASSIVE_EVENT_AUX}|${IS}(?:already\s+)?)${CANCELLED}|${PASSIVE_EVENT_AUX}${SWITCHED_OFF})\b${NOT_BY_OTHERS}`,
     state: String.raw`\b${REMINDER}${IS}gone\b`,
   },
   {
     kind: "reminder_create",
     label: "reminder change",
     backedBy: ["calendar_write"],
-    did: String.raw`${MOVED}\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\b`,
+    did: String.raw`(?:${MOVED}\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\b|${PUSHED_BACK})`,
     was: String.raw`\b${REMINDER}(?:${PASSIVE_EVENT_AUX}|${IS}(?:already\s+)?)${MOVED}\b${NOT_BY_OTHERS}`,
     state: String.raw`\b${REMINDER}${IS}now\s+(?:set\s+)?(?:for|at)\b`,
   },
@@ -105,6 +130,19 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
 
 /** True for a sentence that tells the state one of these things is in. */
 export const DEVICE_STATE_RE = new RegExp(DEVICE_ACTION_WORDS.map((words) => words.state).join("|"), "i");
+
+/**
+ * True for a state told as news, and for something of his said to be cancelled. A look can show
+ * her both, so only the checks for a turn in which nothing ran may read this.
+ */
+export const DEVICE_NEWS_RE = new RegExp(
+  String.raw`(?<!\b(?:if|when|once|while|unless|until|whether)\s+(?:(?:the|your)\s+)?)(?:${[
+    ...DEVICE_ACTION_WORDS.flatMap((words) => words.news ?? []),
+    // "Your trip was cancelled, that must hurt" is his own news.
+    String.raw`\byour\s+(?:[\w-]+\s+){0,2}?[\w-]+(?:\s+(?:is|are|(?:has|have)(?:\s+\w+)?\s+been)|'s(?:\s+been)?)\s+(?:(?:now|just|already)\s+)?cancell?ed\b${NOT_BY_OTHERS}`,
+  ].join("|")})`,
+  "i",
+);
 
 /** "I", "we", "Astra" and "AI-chan" with the words that may stand before the verb. */
 export const SHE_DID_LEAD = String.raw`\b(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-?chan(?:'s|\s+has)?)\s+(?:(?:just|already|now|also|successfully|officially|gone\s+ahead\s+and)\s+)*`;
@@ -128,13 +166,29 @@ export const DEVICE_WORDS_RE = new RegExp(`${DID_ANY}|${WAS_ANY}`, "i");
  * Wider than the table, for a sentence she says of herself: she has no lamp, no subscription and
  * no meeting of her own, so switching or cancelling a named thing is a claim about a tool.
  */
-const SHE_DID_OTHER = String.raw`(?:${SWITCHED}\s+(?:the|your|my|our|that|this|all)\s+\w+|(?:turned|switched)\s+(?:the|your|my|our|that|this)\s+[\w-]+(?:\s+[\w-]+)?\s+(?:back\s+)?(?:on|off)\b|cancell?ed\s+(?:the|your|our)\s+\w+|un-?muted\s+(?:the|your)\s+\w+|muted\s+(?:the|your)\s+\w+|switched(?:\s+(?:over|back))?\s+to\s+(?:the\s+)?(?:dark|light)\s+mode\b|(?:switched(?:\s+(?:over|back))?\s+to|checked(?:-|\s+)out)\s+(?:(?:the|your|my)\s+)?(?:[a-z0-9._/-]+\s+branch|(?:main|master|dev|develop|staging|prod|production|trunk|release)\b)|(?:paused|resumed)\s+(?:the|your)\s+(?:mission|download|video|podcast|movie|timer|recording|player)\b|(?:raised|lowered|adjusted|set)\s+(?:(?:the|your)\s+)?(?:screen\s+)?brightness\b|(?:moved|rescheduled|postponed)\s+(?:the|your)\s+(?:[\w-]+\s+)?(?:meeting|appointment|event|call)\b)`;
+const SHE_DID_OTHER = String.raw`(?:${SWITCHED}\s+(?:the|your|my|our|that|this|all)\s+\w+|(?:turned|switched)\s+(?:the|your|my|our|that|this)\s+[\w-]+(?:\s+[\w-]+)?\s+(?:back\s+)?(?:on|off)\b|cancell?ed\s+(?!(?:${IT}|because|since|when|while|after|before|once|twice|on|at|in|by|to|out|so|and|but|or)\b)\w+|un-?muted\s+(?:the|your)\s+\w+|muted\s+(?:the|your)\s+\w+|dismissed\s+(?:the|your|all)\s+\w+|switched(?:\s+(?:over|back|you))?\s+to\s+(?:the\s+)?(?:dark|light)\s+mode\b|(?:switched|changed|set)\s+(?:the|your)\s+(?:[\w-]+\s+)?(?:theme|appearance|colou?r\s+scheme)\s+(?:back\s+)?to\s+(?:dark|light)\b|(?:switched(?:\s+(?:over|back))?\s+to|checked(?:-|\s+)out)\s+(?:(?:the|your|my)\s+)?(?:[a-z0-9._/-]+\s+branch|(?:main|master|dev|develop|staging|prod|production|trunk|release)\b)|(?:paused|resumed)\s+(?:the|your)\s+(?:mission|download|video|podcast|movie|timer|recording|player)\b|(?:raised|lowered|adjusted|set)\s+(?:(?:the|your)\s+)?(?:screen\s+)?brightness\b|(?:moved|rescheduled|postponed)\s+(?:the|your)\s+(?:[\w-]+\s+)?(?:meeting|appointment|event|call)\b)`;
 
-/** One word as the whole sentence ("Muted."), the shortest way to say that a control was used. */
-const ONE_WORD = String.raw`(?:^|[.!?\n]\s*)(?:done\s*[-—–:,.!]\s*)?(?:paused|resumed|un-?paused|skipped|muted|un-?muted)\s*[.!]`;
+/**
+ * "I cancelled it", "I switched it off", "I raised it to 60". The words name nothing, so it counts
+ * only where the sentence ends there or says for whom, when or how far: "I paused it because the
+ * next part is sad" and "I skipped it in my summary" are about what she is telling.
+ */
+const DID_IT = String.raw`(?:(?:cancell?ed|dismissed|snoozed|skipped|paused|resumed|un-?paused|muted|un-?muted|enabled|disabled|toggled|raised|lowered|adjusted|(?:turned|switched)\s+(?:on|off|up|down))\s+${IT}|(?:turned|switched)\s+${IT}\s+(?:back\s+)?(?:on|off|up|down)|(?:un-?)?muted\s+you|skipped\s+(?:ahead|forward|back|to\s+the\s+(?:next|previous|last)\s+(?:one|song|track)))(?=\s*(?:[.!,;:—–]|-\s|$)|\s+(?:for\s+(?:you|captain|now|today|tonight)|now|already|again|too|right\s+away|as\s+(?:you\s+)?(?:asked|requested)|like\s+you\s+asked|(?:back\s+)?(?:to|by)\s+\d+)\b)`;
+
+/** A word or two as the whole sentence ("Muted."), the shortest way to say that a control was used. */
+const ONE_WORD = String.raw`(?:^|[.!?\n]\s*)(?:(?:done|okay|ok|sure)\s*[-—–:,.!]\s*)?(?:paused|resumed|un-?paused|skipped|muted|un-?muted|cancell?ed|dismissed|turned\s+(?:on|off)|switched\s+(?:on|off))\s*[.!]`;
+
+/**
+ * True for "Okay, I cancelled it." and "Muted.": she did the thing they were talking about. Which
+ * thing it is only the call that ran can tell.
+ */
+export const DID_THAT_RE = new RegExp(
+  String.raw`${SHE_DID_LEAD}${DID_IT}|${SENTENCE_LEAD}${DID_IT}${NOT_A_DESCRIPTION}|${ONE_WORD}`,
+  "i",
+);
 
 /** True for a sentence saying that something on the computer was switched, set or cancelled. */
 export const DEVICE_ACTION_CLAIM_RE = new RegExp(
-  String.raw`${SHE_DID_LEAD}(?:${DID_ANY}|${SHE_DID_OTHER})|${SENTENCE_LEAD}(?:${DID_ANY})${NOT_A_DESCRIPTION}|${ONE_WORD}|${WAS_ANY}`,
+  String.raw`${SHE_DID_LEAD}(?:${DID_ANY}|${SHE_DID_OTHER}|${DID_IT})|${SENTENCE_LEAD}(?:${DID_ANY}|${DID_IT})${NOT_A_DESCRIPTION}|${ONE_WORD}|${WAS_ANY}`,
   "i",
 );

@@ -1,17 +1,18 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
-import { analyzeSentenceClauses, assertsDeviceState, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
+import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
+  tellsOfAChangeByOthers,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
-import { DEVICE_ACTION_WORDS } from "./runtimeTruth/deviceActionWords.ts";
 import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
+import { falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import {
   NO_VERIFIED_MEMORY_SENTINEL as NO_VERIFIED_MEMORY_SENTINEL_IMPL,
   shouldAbstainMemoryRecall as shouldAbstainMemoryRecallImpl,
@@ -26,8 +27,8 @@ import {
   GUARD_LINES,
   formatClaimLabel,
   inferReceiptActionKinds,
-  lastAttemptFailed,
   matchClaimAgainstReceipts,
+  unsettledFailures,
 } from "./runtimeTruth/receiptMatching.ts";
 import {
   ZERO_TOOL_EXECUTION_PREMISE as ZERO_TOOL_EXECUTION_PREMISE_IMPL,
@@ -212,15 +213,19 @@ export class CpuSpanVerifier {
         const kinds = inferReceiptActionKinds(r);
         return kinds.length > 0 && kinds.every((k) => k === "read_only" || k === "file_read");
       });
+    // A connector shows her what others did: an order in his mail, a ticket that was closed.
+    const readAConnector = verifiedReceipts.some((r) => r.tool.startsWith("mcp:"));
     const executedToolsSummary = [
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
     ].join(", ");
     let hasFailedSuccessClaim = false;
     // How a thing is now is no claim, except right after the call that was to make it so failed.
-    const failedChanges = DEVICE_ACTION_WORDS.filter((words) => lastAttemptFailed(receipts, words.kind));
+    const failedChanges = unsettledFailures(receipts);
 
     for (const item of sentences) {
-      const falseState = failedChanges.find((words) => assertsDeviceState(item.sentence, words));
+      const falseState = failedChanges
+        .map((failed) => falseStateAfter(item.sentence, failed, verifiedReceipts.length === 0 || allVerifiedReadOnly))
+        .find(Boolean);
       if (falseState) {
         const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
         hasFailedSuccessClaim ||= allFailed;
@@ -288,7 +293,11 @@ export class CpuSpanVerifier {
                   receipts.length === 0
                     ? "Claimed completed action with zero executed tool receipts."
                     : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`;
-              } else if (allVerifiedReadOnly && MUTATION_VERB_RE.test(entry.clause.text)) {
+              } else if (
+                allVerifiedReadOnly &&
+                MUTATION_VERB_RE.test(entry.clause.text) &&
+                !(readAConnector && tellsOfAChangeByOthers(entry.clause.text))
+              ) {
                 genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
               }
             }

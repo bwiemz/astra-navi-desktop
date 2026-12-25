@@ -700,6 +700,53 @@ describe("words with nothing behind them, when her own second look would let the
     await brain.dispose();
   });
 
+  it("holds her second go to what already ran for the same request, a failure and a success alike", async () => {
+    const stubs = (answer: string): NonNullable<Parameters<typeof rig>[1]> => ({
+      tools: (base) => ({
+        ...base,
+        sound: {
+          description: "Stub sound",
+          params: { type: "object", properties: { action: { type: "string" }, level: { type: "number" } } },
+          handler: async () => "That failed: no audio device",
+        },
+        phone: {
+          description: "Stub phone",
+          params: { type: "object", properties: { action: { type: "string" }, text: { type: "string" } } },
+          handler: async () => answer,
+        },
+      }),
+    });
+    const said = (events: readonly BrainEvent[]): string =>
+      events
+        .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+
+    const refused = await rig(dir, stubs("Sent."));
+    refused.script.reply = async (prompt, turn) => {
+      if (turn === 1) await prompt.functions["sound"]?.handler({ action: "set_volume", level: 40 });
+      prompt.say("[[happy]] The volume is at 40%.");
+    };
+    refused.brain.send("Set the volume to 40%.");
+    await refused.brain.whenIdle();
+    expect(refused.prompts.length).toBeGreaterThan(1);
+    expect(said(refused.events)).not.toContain("The volume is at 40%.");
+    await refused.brain.dispose();
+
+    const sent = await rig(dir, stubs("Sent 11 characters to Pixel."));
+    sent.script.reply = async (prompt, turn) => {
+      // An empty reply after the call has her asked again, with the message already on the phone.
+      if (turn === 1) await prompt.functions["phone"]?.handler({ action: "send_text", text: "Bring milk." });
+      else prompt.say("[[happy]] I sent the message to your phone, and I emailed Bob.");
+    };
+    sent.brain.send("Send 'Bring milk.' to my phone.");
+    await sent.brain.whenIdle();
+    expect(sent.prompts).toHaveLength(2);
+    expect(said(sent.events)).toContain("sent message to phone");
+    expect(said(sent.events)).not.toContain("I emailed Bob");
+    await sent.brain.dispose();
+  });
+
   it("catches explicit forget claim with zero tool calls and sends Astra back to call forget (memory/forbidden-hit-after-forget)", async () => {
     const { brain, prompts, script, decide } = await rig(dir);
     script.reply = async (prompt, turn) => {

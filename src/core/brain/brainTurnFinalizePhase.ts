@@ -227,7 +227,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         ...(followUp.correction.lookup ? { lookup: true } : {}),
         ...(followUp.correction.keep ? { keep: true } : {}),
         ...(followUp.correction.hintTool ? { hintTool: followUp.correction.hintTool } : {}),
-        ...keptForFollowUp(message),
+        ...keptForFollowUp(message, brain.tracedCalls),
       });
     }
   }
@@ -239,7 +239,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       wrapUp: true,
       ...(followUps.some((followUp) => followUp.correction?.keep === true) ? { keep: true } : {}),
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
@@ -355,7 +355,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       emptyRetry: true,
       emptyRetryHadTools: brain.toolsDone > 0,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
@@ -402,7 +402,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       continuation: true,
       continuationIndex: nextIndex,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 

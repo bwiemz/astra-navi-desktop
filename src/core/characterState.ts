@@ -1,5 +1,6 @@
 import type { Mood } from "../shared/ipc.ts";
 import type { PostureHint } from "./multimodal.ts";
+import type { VerifiedToolReceipt } from "./runtimeTruth/types.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -356,6 +357,13 @@ function cleanSingleLine(text: string, maxLen = 140): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/** What a receipt that checked out stands for in the ledger: a message that went out, or work done. */
+export function outcomeOfVerifiedReceipt(
+  receipt: Pick<VerifiedToolReceipt, "actionKinds">,
+): "verified_sent" | "verified_complete" {
+  return receipt.actionKinds?.includes("message_send") ? "verified_sent" : "verified_complete";
 }
 
 /**

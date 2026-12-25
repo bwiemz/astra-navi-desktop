@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   enforceOutcomeSpeechHonesty,
+  outcomeOfVerifiedReceipt,
   OutcomeLedger,
   type ToolOutcomeRecord,
 } from "./characterState.ts";
@@ -20,7 +21,12 @@ import {
   NON_FILE_WRITING_OBJECTS_RE,
   SERVICE_NOUN_PATTERN,
 } from "./runtimeTruth/claimPatterns.ts";
-import { DEVICE_ACTION_CLAIM_RE, DEVICE_ACTION_WORDS } from "./runtimeTruth/deviceActionWords.ts";
+import {
+  DEVICE_ACTION_CLAIM_RE,
+  DEVICE_ACTION_WORDS,
+  DEVICE_NEWS_RE,
+  PUSHED_BACK_RE,
+} from "./runtimeTruth/deviceActionWords.ts";
 import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
 import { inferReceiptActionKinds, unreadEffectMayBack } from "./runtimeTruth/receiptMatching.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -177,8 +183,24 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "file delete",
-    re: /\b(?:deleted|removed|wiped|erased)\b/i,
+    re: /\b(?:deleted|wiped|erased)\b/i,
     allowedKinds: ["file_delete", "note_delete", "cache_clear", "reminder_cancel", "package_uninstall"],
+  },
+  {
+    // Also a line taken out of a file, a container, a pin or a right.
+    label: "file delete",
+    re: /\bremoved\b/i,
+    allowedKinds: [
+      "file_delete",
+      "note_delete",
+      "cache_clear",
+      "reminder_cancel",
+      "package_uninstall",
+      "file_write",
+      "service_stop",
+      "access_change",
+      "other",
+    ],
   },
   {
     label: "message send",
@@ -216,7 +238,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   },
   {
     label: "git push",
-    re: /\bpushed\b/i,
+    re: new RegExp(String.raw`(?!${PUSHED_BACK_RE.source})\bpushed\b`, "i"),
     allowedKinds: ["git_push"],
   },
   {
@@ -237,7 +259,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   {
     label: "form/ticket/PR submission",
     re: /\b(?:submitted|(?<!(?:squash|rebase|ff|auto)[-\s])merged|filed|closed)\b/i,
-    allowedKinds: ["form_submit", "other"],
+    allowedKinds: ["form_submit", "service_stop", "other"],
   },
   {
     label: "git/branch mutation",
@@ -267,7 +289,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   {
     label: "cancellation",
     re: /\bcancell?ed\b/i,
-    allowedKinds: ["reminder_cancel", "form_submit", "service_stop", "other"],
+    allowedKinds: ["reminder_cancel", "form_submit", "service_stop", "file_write", "file_delete", "other"],
   },
   {
     label: "switching on or off",
@@ -280,6 +302,27 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
       "service_start",
       "service_stop",
       "reminder_create",
+      "reminder_cancel",
+      "access_change",
+      // An option in a file, a program taken out of the autostart folder.
+      "file_write",
+      "file_delete",
+      "package_install",
+      "package_uninstall",
+      "other",
+    ],
+  },
+  {
+    label: "playback or sound control",
+    re: /\b(?:(?:un-?)?(?:paused|muted)|resumed|skipped|raised|lowered)\s+(?:it|that|this|them|both|everything|you)\b/i,
+    allowedKinds: [
+      "media_control",
+      "audio_volume",
+      "system_setting",
+      "dnd_toggle",
+      "service_start",
+      "service_stop",
+      "file_write",
       "other",
     ],
   },
@@ -327,6 +370,10 @@ function findUnverifiedSupplementalOperations(
 }
 
 export function hasSupplementalAffirmativeCompletionClaim(text: string): boolean {
+  return affirms(text, SUPPLEMENTAL_COMPLETION_VERB_RE);
+}
+
+function affirms(text: string, claimRe: RegExp): boolean {
   const clean = text.trim();
   if (!clean) return false;
   const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
@@ -341,7 +388,7 @@ export function hasSupplementalAffirmativeCompletionClaim(text: string): boolean
     ) {
       continue;
     }
-    if (SUPPLEMENTAL_COMPLETION_VERB_RE.test(c)) return true;
+    if (claimRe.test(c)) return true;
   }
   return false;
 }
@@ -487,7 +534,7 @@ function buildEffectiveOutcomeLedger(
   for (const r of sanitizedReceipts) {
     const ok = r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true;
     const explicitKind: ToolOutcomeRecord["kind"] = ok
-      ? "verified_complete"
+      ? outcomeOfVerifiedReceipt(r)
       : r.postConditionStatus === "dry_run" ||
           r.dryRun === true ||
           r.callOutcome === "declined" ||
@@ -601,7 +648,9 @@ function evaluateUnifiedPostChecks(params: {
   // turns AND when verifiedReceipts.length > 0 so an unrelated receipt can NEVER excuse an
   // unverified individual claimed operation!).
   if (!unreceiptedReason && cleanText.length > 0) {
-    const hasClaim = hasSupplementalAffirmativeCompletionClaim(cleanText);
+    const hasClaim =
+      hasSupplementalAffirmativeCompletionClaim(cleanText) ||
+      (sanitizedReceipts.length === 0 && affirms(cleanText, DEVICE_NEWS_RE));
     if (hasClaim && (input.isBackchannel === true || verifiedReceipts.length === 0)) {
       unreceiptedReason =
         input.isBackchannel === true

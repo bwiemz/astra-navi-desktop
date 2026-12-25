@@ -122,6 +122,13 @@ export interface VerifiedToolReceipt {
   recipients?: string[];
   /** Structured quantities/counts extracted from verified tool arguments/stdout (`P0-1`). */
   counts?: ReceiptCounts;
+  /**
+   * The kinds that the words of a command, or of a call whose effect is `unknown`, name
+   * ("sync-notes.sh", a button "Send"). They prove nothing: they only say what it may have been about.
+   */
+  namedKinds?: ReceiptActionKind[];
+  /** The state this call was to bring about, as `stateMeantBy` writes it ("wi-fi off", "sound 40"). */
+  meantState?: string;
   /** True when the tool ran in zero-side-effect dry-run simulation mode (`P0-2`). */
   dryRun?: boolean;
 }

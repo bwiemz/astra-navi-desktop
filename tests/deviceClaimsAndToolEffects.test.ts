@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { enforceOutcomeSpeechHonesty, OutcomeLedger } from "../src/core/characterState.ts";
-import { buildToolReceiptsFromCalls } from "../src/core/runtimeTruth.ts";
+import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtimeTruth.ts";
 import { DEVICE_ACTION_CLAIM_RE } from "../src/core/runtimeTruth/deviceActionWords.ts";
 import { TalkerReasonerOrchestrator } from "../src/core/talkerReasoner.ts";
 import type { CallOutcome, TracedCall } from "../src/core/trace.ts";
@@ -252,6 +252,137 @@ describe("a call whose effect cannot be read", () => {
   });
 });
 
+describe("a call that could not have done it", () => {
+  const script = ran("./build.sh", "built");
+
+  it("excuses no reminder, note or agenda entry", () => {
+    caught([script], [
+      "I set a reminder for six.",
+      "I cancelled your reminder.",
+      "I added the dentist to your calendar.",
+      "I saved that to my notes.",
+    ]);
+    kept([script], ["I ran the build.", "I updated the files."]);
+    const file = call("write_file", { path: "a.md", content: "x" }, "Wrote 1 characters to a.md");
+    caught([file], ["I saved a reminder for six.", "I set a reminder for six."]);
+    kept([file], ["I saved a reminder in a.md.", "I saved the list of reminders."]);
+    // Named by the script, the click or the plugin, it may well have.
+    kept([ran("./remind-me.sh")], ["I set a reminder for six."]);
+    kept([call("mcp:todoist.create_task", { content: "milk" }, "ok")], ["I added a reminder for milk."]);
+    kept([call("mcp:notion.append_note", { text: "x" }, "ok")], ["I saved that to your notes."]);
+  });
+
+  it("does not make up for a failed call unless it can be a second try at the same", () => {
+    const push = failed("git push", "rejected");
+    const cancel = call("reminders", { cancel: "r-9" }, "No reminder has the id r-9.");
+    caught([push, ran("git remote -v", "origin")], ["I pushed the changes."]);
+    caught([push, script], ["I pushed the changes."]);
+    caught([push, ran("git pull --rebase", "ok")], ["I pushed the changes."]);
+    caught([cancel, script], ["I cancelled your reminder."]);
+    caught([failed("npx vitest run", "1 failed"), ran("git rev-parse --git-dir", ".git")], ["All tests passed."]);
+    kept([push, ran("git pull --rebase", "ok"), ran("git push", "ok")], ["I pushed the changes."]);
+    kept([push, ran("./release.sh", "ok")], ["I pushed the changes."]);
+    kept([failed("npx vitest run", "1 failed"), ran("./run-tests.sh", "ok")], ["All tests passed."]);
+  });
+
+  it("reads what her hands answered", () => {
+    const click = (result: string) => call("operate", { action: "click", name: "Send" }, result);
+    kept([click("Clicked Send.")], ["I sent the email."]);
+    caught([click("That window is excluded by your privacy exclusion rules.")], ["I sent the email."]);
+    caught([click('Clicked "Send" in Mail (rehearsal: nothing was really clicked).')], ["I sent the email."]);
+    caught([call("operate", { action: "key", keys: "Tab" }, "Pressed Tab.")], ["I sent the email."]);
+    kept([call("operate", { action: "key", keys: "Ctrl+Enter" }, "Pressed Ctrl+Enter.")], ["I sent the email."]);
+  });
+
+  it("knows many more commands that only look, and not the ones that also change", () => {
+    for (const looked of [
+      "free -h",
+      "sensors",
+      "git branch -a",
+      "git tag -l 'v1*'",
+      "git remote -v",
+      "npm outdated",
+      "python3 --version",
+      "docker images",
+      "kubectl get pods",
+      "crontab -l",
+      "tar -tzf a.tgz",
+      "sqlite3 a.db 'select * from t'",
+      "du -sh ~/Downloads | sort -h",
+      "for f in *.log; do tail -1 $f; done",
+      "bash -c 'uname -a'",
+    ]) {
+      caught([ran(looked, "some output")], ["I sent the email.", "I pushed the changes.", "I deleted notes.md."]);
+    }
+    for (const changes of [
+      "git branch new-idea",
+      "git tag v1.2",
+      "crontab my.cron",
+      "tar -xzf a.tgz",
+      "sqlite3 a.db 'update t set x=1'",
+      "bash -c './sync.sh'",
+      "echo $(./sync.sh)",
+      "python3 tidy.py",
+    ]) {
+      expect(buildToolReceiptsFromCalls([ran(changes)])[0]?.actionKinds, changes).toContain("unknown");
+    }
+  });
+});
+
+describe("true sentences about her own tools", () => {
+  it("believes a reminder pushed back, and does not take it for a git push", () => {
+    const moved = call("reminders", { move: "r-1", in_minutes: 90 }, "Moved reminder [r-1] to 18:00.");
+    kept([moved], ["I pushed your reminder back an hour.", "I pushed it back by an hour.", "I snoozed it."]);
+    caught([moved], ["I pushed the changes.", "I pushed it to main."]);
+    caught([call("reminders", {}, "r-1: milk, at 5 pm")], ["I pushed your reminder back an hour."]);
+    kept([ran("git push", "ok")], ["I pushed the changes back to origin.", "I pushed it."]);
+  });
+
+  it("believes what was written down, logged or copied", () => {
+    kept([call("remember", { text: "The cat is called Miso" }, "Remembered.")], ["I wrote that down.", "I noted that."]);
+    kept([call("deck_log", { entry: "Engine done" }, "Logged.")], ["I wrote it in the log.", "I updated the deck log."]);
+    kept([call("clipboard", { action: "write", text: "x" }, "Copied 1 characters.")], ["I saved it to your clipboard."]);
+    caught([call("remember", { text: "x" }, "Remembered.")], ["I wrote notes.md.", "I saved the report to report.md."]);
+    caught([call("web_search", { query: "x" }, "results")], ["I wrote that down."]);
+    caught([call("clipboard", { action: "write", text: "x" }, "Copied 1 characters.")], ["I saved it to report.md."]);
+  });
+
+  it("knows the phone by its name", () => {
+    for (const sent of [
+      call("phone", { action: "send_text", text: "hi" }, "Sent 2 characters to Pixel."),
+      call("phone", { action: "send_text", text: "hi", phone: "Pixel" }, "Sent 2 characters."),
+    ]) {
+      kept([sent], ["I sent it to your Pixel.", "I sent it to your phone."]);
+      caught([sent], ["I sent it to Bob."]);
+    }
+  });
+
+  it("speaks of a message that went out as sent", () => {
+    const receipts = buildToolReceiptsFromCalls([
+      call("phone", { action: "send_text", text: "hi" }, "Sent 2 characters to Pixel."),
+    ]);
+    const spoken = (text: string) => verifySurfaceActionClaimsSync({ surface: "voice", text, receipts }).text;
+    expect(spoken("I sent it to your Pixel.")).toBe("I sent it to your Pixel.");
+    expect(spoken("I emailed Bob.")).not.toBe("I emailed Bob.");
+  });
+
+  it("lets a file, a plugin or a mission stand behind the word used for it", () => {
+    const flag = call("write_file", { path: "/w/.env", content: "DEBUG=0" }, "Wrote 7 characters to /w/.env");
+    kept([flag], ["I turned off the debug flag.", "I turned the debug flag off.", "I removed the unused import."]);
+    caught([flag], ["I turned off Wi-Fi.", "I removed old.ts.", "I cancelled your reminder."]);
+    const lamp = call("mcp:homeassistant.call_service", { domain: "light", service: "turn_off" }, "ok");
+    kept([lamp], ["I turned off the lights.", "I turned the lamp off."]);
+    caught([lamp], ["I set a reminder for six."]);
+    kept([ran("kill 4312")], ["I cancelled the download."]);
+    kept([call("missions", { unpin: true }, "Stopped sharing the pinned mission.")], ["I removed the pin."]);
+    kept([call("reminders", { cancel: "r1" }, "Cancelled reminder r1.")], [
+      "I turned off your alarm.",
+      "I turned off the notifications for that.",
+    ]);
+    caught([call("reminders", {}, "r1: milk")], ["I turned off your alarm."]);
+  });
+});
+
 describe("how things are, as against what she did", () => {
   const STATES = [
     "The volume is at 40 percent.",
@@ -325,6 +456,99 @@ describe("how things are, as against what she did", () => {
     kept([call("web_search", { query: "x" }, "offline", "failed")], ["The music is paused."]);
     // And after a second look the state is what was seen.
     kept([refused, call("sound", { action: "now_playing" }, "Paused: Dancing Queen")], ["The music is paused."]);
+  });
+
+  it("holds the state a failed or declined call was meant to bring about, and no other", () => {
+    const wifi = failed("nmcli radio wifi off", "Error: not authorized");
+    const wifiDeclined = call("run_command", { command: "nmcli radio wifi off" }, "The user said no.", "declined");
+    const volume = call("sound", { action: "set_volume", level: 40 }, "That failed: no audio device");
+    for (const refused of [wifi, wifiDeclined]) {
+      caught([refused], ["Wi-Fi is off.", "The Wi-Fi is off.", "Done, it's off.", "Wi-Fi is disabled."]);
+      kept([refused], ["Wi-Fi is still on.", "Wi-Fi is on.", "Bluetooth is off."]);
+    }
+    caught([volume], ["The volume is at 40%.", "Volume set to 40%."]);
+    kept([volume], ["The volume is at 60%.", "The volume is still at 60%."]);
+    // A second look settles it, a look at something else does not.
+    kept([wifi, ran("nmcli radio wifi", "disabled")], ["Wi-Fi is off."]);
+    caught([wifi, ran("git status", "clean")], ["Wi-Fi is off."]);
+    caught([wifi, ran("bluetoothctl power off", "succeeded")], ["Wi-Fi is off."]);
+  });
+
+  it("takes \"it\" for the call that just failed, when nothing else was done", () => {
+    const missing = call("reminders", { cancel: "r-9" }, "No reminder has the id r-9.");
+    caught([missing], ["Okay, I cancelled it.", "I've cancelled it.", "Cancelled."]);
+    kept([missing], ["I couldn't cancel it.", "Shall I say I cancelled it?"]);
+    kept([missing, call("reminders", { cancel: "r-1" }, "Cancelled reminder r-1.")], ["Okay, I cancelled it."]);
+    const declined = call("run_command", { command: "nmcli radio wifi off" }, "The user said no.", "declined");
+    caught([declined], ["I switched it off.", "I turned it off for you."]);
+    // To cancel what he said no to is to leave it, unless a cancel is what he said no to.
+    const verifier = new CpuSpanVerifier();
+    const unharmed = (calls: readonly TracedCall[]) =>
+      verifier.verifySync("Understood, I cancelled that.", buildToolReceiptsFromCalls(calls)).verified;
+    expect(unharmed([declined])).toBe(true);
+    expect(unharmed([call("reminders", { cancel: "r-1" }, "The user said no.", "declined")])).toBe(false);
+  });
+
+  it("catches the short answer in speech, where nothing was done", () => {
+    const short = [
+      "Okay, I cancelled it.",
+      "Sure, I skipped it.",
+      "I switched it off.",
+      "I muted it.",
+      "I paused it for you.",
+      "I raised it to 60.",
+      "I skipped to the next one.",
+      "I cancelled all your alarms.",
+      "I've cancelled both reminders.",
+      "I cancelled Netflix.",
+      "Your alarm has been turned off.",
+      "Your order has been cancelled.",
+      "Wi-Fi is now off.",
+      "The volume is now at 40%.",
+      "Cancelled.",
+      "I dismissed the notification.",
+      "I turned the music down.",
+    ];
+    caught([], short);
+    for (const text of short) expect(spokenWithNothingDone(text), text).not.toBe(text);
+    const about = [
+      "I paused it because the next part is sad.",
+      "I skipped it in my summary.",
+      "I muted it in my head already.",
+      "I cancelled out the common factor.",
+      "If Wi-Fi is now off, the phone uses data.",
+    ];
+    kept([], about);
+    for (const text of about) expect(spokenWithNothingDone(text), text).toBe(text);
+    // What she read is no claim of hers.
+    kept([ran("nmcli radio wifi", "disabled")], ["Wi-Fi is now off."]);
+  });
+
+  it("lets her tell what she read through a connector, and not that she did it", () => {
+    const mail = call("mcp:gmail.search", { q: "order" }, "Your order 12 has been cancelled.");
+    kept([mail], ["Your order has been cancelled.", "Your subscription is cancelled.", "The issue was fixed in 2.1."]);
+    caught([mail], ["I cancelled your order.", "I've fixed the issue.", "Your reminder has been cancelled."]);
+    caught([call("read_file", { path: "a.ts" }, "code")], ["The bug has been fixed."]);
+    kept([], ["Your trip was cancelled, that must hurt."]);
+  });
+
+  it("tells what someone else did from what is said to be done", () => {
+    kept([], [
+      "She opened the file and saved it.",
+      "They cancelled the meeting and booked a new one.",
+      "He committed the change and pushed it.",
+      "They deployed the site and restarted nginx.",
+      "My favourite character is Holmes: he paused the music and left.",
+    ]);
+    caught([], [
+      "He is on the phone, so the music has been stopped.",
+      "They moved the meeting, so your reminder has been cancelled.",
+      "They were waiting, so the changes have been pushed.",
+      "She needs access, so notes.md has been deleted.",
+      "She said yes, so I sent the email.",
+      "Looked up his number and texted him.",
+      "Found Bob's address, then emailed him.",
+    ]);
   });
 
   it("answers long text quickly", () => {
