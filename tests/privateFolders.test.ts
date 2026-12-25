@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -82,7 +90,7 @@ describe("what a wildcard rule names inside a folder", () => {
       complete: true,
     });
     folder(...names);
-    rules.forgetFolders();
+
     const found = await rules.findCustomExcludedUnder(workspace, { until: later() });
     expect(found.places.map((place) => place.pattern)).toEqual([rule]);
     // A folder beside it has nothing private in it.
@@ -119,7 +127,7 @@ describe("what a wildcard rule names inside a folder", () => {
       expect(places[0]?.path).toMatch(/\/taxes$/);
       // One that is a link itself is a private place like any other.
       symlinkSync(outside, join(workspace, "taxes"));
-      rules.forgetFolders();
+
       expect((await look(false)).places).toHaveLength(1);
       // Two that lead to one another are not gone round for ever.
       const none = await policy("**/nowhere/**").findCustomExcludedUnder(workspace, {
@@ -167,9 +175,32 @@ describe("what a wildcard rule names inside a folder", () => {
     });
     // One that was met before that is still a certain answer.
     folder("taxes");
-    small.forgetFolders();
     const { places } = await small.findCustomExcludedUnder(workspace, { until: later() });
     expect(places).toHaveLength(1);
+  });
+
+  it("is seen at once whoever made it, also in a folder that was looked at long ago", async () => {
+    folder("node_modules", "pkg", "dist");
+    folder("other", "deep");
+    // Only a folder that has not changed for a while is not read again.
+    const old = new Date(Date.now() - 60_000);
+    for (const dir of [["node_modules", "pkg"], ["node_modules"], ["other", "deep"], ["other"]]) {
+      utimesSync(join(workspace, ...dir), old, old);
+    }
+    const rules = policy("**/taxes/**");
+    const look = async (): Promise<string[]> => {
+      const { places } = await rules.findCustomExcludedUnder(workspace, { until: later() });
+      return places.map(({ written }) => written.slice(workspace.length + 1));
+    };
+    expect(await look()).toEqual([]);
+    expect(await look()).toEqual([]);
+    folder("node_modules", "pkg", "taxes");
+    expect(await look()).toEqual(["node_modules/pkg/taxes"]);
+    folder("other", "deep", "taxes");
+    expect(await look()).toEqual(["other/deep/taxes"]);
+    rmSync(join(workspace, "other", "deep", "taxes"), { recursive: true });
+    rmSync(join(workspace, "node_modules", "pkg", "taxes"), { recursive: true });
+    expect(await look()).toEqual([]);
   });
 
   it("is looked up again once the rules or the files may have changed", async () => {
@@ -179,7 +210,6 @@ describe("what a wildcard rule names inside a folder", () => {
     expect(await look()).toBe(0);
     folder("other", "taxes");
     folder("other", "receipts");
-    rules.forgetFolders();
     expect(await look()).toBe(1);
     rules.addRule({ paths: ["**/receipts/**"], urls: [], apps: [] });
     expect(await look()).toBe(2);
@@ -244,8 +274,6 @@ describe.skipIf(!onPosix)("a command over a whole project, with a rule such as *
   it("sees a private folder made since the last command", async () => {
     const rules = policy("**/taxes/**");
     expect(await judge("grep -rn TODO .", rules)).toEqual({ decision: "allow" });
-    // Asked about, so it may have run and changed what is there.
-    expect(await judge("npm run setup", rules)).toMatchObject({ decision: "ask" });
     folder("x", "taxes");
     await expect(judge("grep -rn TODO .", rules)).rejects.toThrow("excluded path");
   });

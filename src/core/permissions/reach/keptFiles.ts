@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import type { NamedPlace } from "../../exclusionPolicy/privateFolders.ts";
 import { gitRepositoryRunsPrograms, withGitSafetySettings } from "../../gitRepoSafety.ts";
-import type { GitNames } from "./operands.ts";
+import type { GitNames, GitQuestion } from "./operands.ts";
 
 /**
  * Asks git which files a command would show, by their names alone, and looks for a private one.
@@ -45,9 +45,9 @@ export async function findKeptPrivate(
       found = named;
       return true;
     };
-    let ending = await names(git, git.args, isPrivate, until);
-    for (const args of ending === "failed" ? (git.otherwise ?? []) : []) {
-      ending = await names(git, args, isPrivate, until);
+    let ending = await names(git, git, isPrivate, until);
+    for (const question of ending === "failed" ? (git.otherwise ?? []) : []) {
+      ending = await names(git, question, isPrivate, until);
       if (ending !== "done") break;
     }
     if (found !== null) return { found, complete: true };
@@ -58,15 +58,28 @@ export async function findKeptPrivate(
   return { found: null, complete: true };
 }
 
+/** The arguments for git; null when one of the revisions would be read as a flag. */
+export function gitArguments({ words, paths }: GitQuestion): string[] | null {
+  const args: string[] = [];
+  for (const word of words) {
+    if (typeof word === "string") args.push(word);
+    else if (word.revision.startsWith("-")) return null;
+    else args.push(word.revision);
+  }
+  return [...args, "--", ...paths];
+}
+
 /** Runs one question, handing on each name until `isPrivate` says yes to one. */
 function names(
   git: GitNames,
-  args: readonly string[],
+  question: GitQuestion,
   isPrivate: (name: string) => boolean,
   until: number,
 ): Promise<Ending> {
   const left = until - performance.now();
   if (left <= 0) return Promise.resolve("late");
+  const args = gitArguments(question);
+  if (args === null) return Promise.resolve("failed");
   return new Promise((resolve) => {
     const where = git.gitDir ? [`--git-dir=${git.gitDir}`, `--work-tree=${git.from}`] : [];
     const child = spawn("git", ["--no-pager", "-C", git.folder, ...where, ...args], {

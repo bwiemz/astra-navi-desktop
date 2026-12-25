@@ -544,20 +544,16 @@ export class ExclusionPolicy {
     return this.customRules.some((rule) => rule.paths.length > 0);
   }
 
-  /** What was found on disk is not trusted any longer: something may have changed it. */
-  forgetFolders(): void {
-    this.folders?.forget();
-  }
-
   /**
    * The places the user's own path rules (such as `taxes/**`) name inside `rawDirPath`, for a
    * command that reads all of it (`grep -r SSN .`). A rule that spells its folder out counts
    * whether or not the folder is there; one with a wildcard in it is looked up on disk, and the
    * answer says when that could not be finished.
    */
-  async findCustomExcludedUnder(rawDirPath: string, look: FolderLook): Promise<PrivatePlacesFound> {
+  async findCustomExcludedUnder(rawDirPath: string, how: FolderLook): Promise<PrivatePlacesFound> {
     const trimmed = rawDirPath.trim();
     if (!trimmed || !this.hasCustomPathRules()) return { places: [], complete: true };
+    const look = { ...how, since: how.since ?? performance.now() };
     const found = await this.placesUnder(trimmed, look);
     if (found.places.length > 0 || !look.followsLinks) return found;
     const beyond = await this.placesThroughLinks(trimmed, look, new Set());
@@ -603,6 +599,7 @@ export class ExclusionPolicy {
       if (!folder || (maxDepth !== undefined && maxDepth <= 0)) continue;
       const beyond: FolderLook = {
         until: look.until,
+        ...(look.since === undefined ? {} : { since: look.since }),
         ...(maxDepth === undefined ? {} : { maxDepth }),
         counts: (further, place) => look.counts?.([...below, ...further], place) ?? true,
       };
@@ -661,17 +658,24 @@ export class ExclusionPolicy {
 
   /**
    * Tells the private place a file below `rawDirPath` is, or is in, by its name from there: for
-   * files that need not be on disk. Only for rules with a wildcard in them, as the others are
-   * found without looking; null when none of those can name anything there.
+   * files that need not be on disk. Rules without a wildcard only count when `spelledOut` is
+   * given, as what they name is found without looking; null when none can name anything there.
    */
-  privateNamesBelow(rawDirPath: string): ((name: string) => NamedPlace | null) | null {
+  privateNamesBelow(
+    rawDirPath: string,
+    spelledOut = false,
+  ): ((name: string) => NamedPlace | null) | null {
     const { real } = canonicalSync(rawDirPath.trim(), this.home, this.workspace);
     const top = normalizePosix(real, this.caseInsensitivePaths);
     const reaches = this.rulePlaces().some(
       ({ wildcard, at }) =>
         wildcard && (at === null || isAtOrUnder(at, top) || isAtOrUnder(top, at)),
     );
-    if (!reaches) return null;
+    const named = new Map<string, string>();
+    for (const { wildcard, at, pattern } of spelledOut ? this.rulePlaces() : []) {
+      if (!wildcard && at !== null) named.set(at, pattern);
+    }
+    if (!reaches && named.size === 0) return null;
     const base = real.replaceAll(sep, "/").replace(/\/$/, "");
     const clear = new Set<string>();
     return (name) => {
@@ -681,7 +685,7 @@ export class ExclusionPolicy {
         if (!clear.has(part)) {
           const written = `${base}/${part}`;
           const path = normalizePosix(written, this.caseInsensitivePaths);
-          const pattern = this.wildcardMatcher(path);
+          const pattern = named.get(path) ?? this.wildcardMatcher(path);
           if (pattern !== null) {
             const place = { path, written, folder: end !== -1, pattern, inDependency: false };
             return { place, below: part };

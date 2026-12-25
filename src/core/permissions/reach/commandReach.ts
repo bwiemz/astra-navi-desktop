@@ -69,8 +69,11 @@ interface ShellState {
   /** Something ran that may have made folders, or taken them away. */
   wrote: boolean;
   removed: boolean;
+  /** Git ran and may have changed what it keeps. */
+  gitWrote: boolean;
   /** `set -e`: the first command that fails ends the line. */
   stopsOnFailure: boolean;
+  functions: ReadonlyMap<string, ShellTree>;
 }
 
 /** How the shell is left when a command succeeds and when it fails; null when it never does. */
@@ -79,6 +82,12 @@ interface Outcome {
   no: ShellState | null;
   /** Which of the two it will be, when that can be told. */
   expect?: "yes" | "no";
+}
+
+/** A loop or function that is being run, and the state it was left in on the way (`break`). */
+interface Frame {
+  kind: "loop" | "function";
+  left: ShellState | null;
 }
 
 const NO_INPUT: Input = { piped: false, names: [ANY] };
@@ -101,6 +110,12 @@ const DECLARING: ReadonlySet<string> = new Set([
   "typeset",
 ]);
 const LEAVING: ReadonlySet<string> = new Set(["exit", "return", "break", "continue"]);
+/** What `set -e` ends the line for, when it fails where nothing asks whether it does. */
+const ENDS_ON_FAILURE: ReadonlySet<ShellTree["kind"]> = new Set([
+  "command",
+  "pipeline",
+  "subshell",
+]);
 /** Commands that print nothing unless something is wrong. */
 const SILENT: ReadonlySet<string> = new Set([
   "cd", "chdir", "true", "false", ":", "unset", "read", "mapfile", "readarray", "set", "shopt",
@@ -110,6 +125,11 @@ const REMOVING: ReadonlySet<string> = new Set(["rm", "rmdir", "mv", "rd", "move"
 /** What git does that may take a folder away. */
 const GIT_REMOVING: ReadonlySet<string> = new Set([
   "checkout", "switch", "reset", "clean", "stash", "pull", "merge", "rebase", "rm", "mv", "worktree",
+]); // prettier-ignore
+/** What git does without changing anything it keeps, or on disk. */
+const GIT_LOOKING: ReadonlySet<string> = new Set([
+  "status", "diff", "log", "show", "grep", "rev-parse", "rev-list", "ls-files", "ls-tree", "blame",
+  "describe", "cat-file", "shortlog", "diff-tree", "diff-index", "diff-files", "version", "help",
 ]); // prettier-ignore
 /** Commands that change no files, besides the ones that only read them. */
 const LOOKING: ReadonlySet<string> = new Set([
@@ -132,9 +152,12 @@ export function commandReach(
     made: new Set(),
     wrote: false,
     removed: false,
+    gitWrote: false,
     stopsOnFailure: false,
+    functions: new Map(),
   };
   reader.script(withoutMarks(command), start);
+  reader.neverCalled();
   return { reaches: reader.reaches, complete: reader.complete };
 }
 
@@ -193,7 +216,10 @@ function either(a: ShellState | null, b: ShellState | null): ShellState | null {
     made: new Set([...a.made, ...b.made]),
     wrote: a.wrote || b.wrote,
     removed: a.removed || b.removed,
+    gitWrote: a.gitWrote || b.gitWrote,
     stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
+    functions:
+      a.functions === b.functions ? a.functions : new Map([...a.functions, ...b.functions]),
   };
 }
 
@@ -203,6 +229,7 @@ function isSettled(before: ShellState, after: ShellState): boolean {
     before.folders === after.folders &&
     before.wrote === after.wrote &&
     before.removed === after.removed &&
+    before.gitWrote === after.gitWrote &&
     [...after.variables].every(([name, values]) => before.variables.get(name) === values)
   );
 }
@@ -248,6 +275,13 @@ class LineReader {
   /** All that it prints, when the line itself says so. */
   private printedText: string | undefined;
   private readonly outputs = new Map<string, readonly string[]>();
+  private frames: Frame[] = [];
+  /** True while a command runs only for whether it succeeds. */
+  private asking = false;
+  /** Functions being run, with the folders the shell was in when each was called. */
+  private readonly running = new Map<ShellTree, readonly Folder[]>();
+  private readonly called = new Set<ShellTree>();
+  private readonly defined = new Map<ShellTree, ShellState>();
 
   constructor(home: string, windows: boolean) {
     this.home = home;
@@ -264,9 +298,74 @@ class LineReader {
     this.prints([ANY]);
     const tree = this.trees.get(line) ?? parseShell(line, this.windows);
     this.trees.set(line, tree);
-    this.run(tree, state);
+    const { asking } = this;
+    this.asking = false;
+    // `set -e` is not handed down.
+    this.apart(() => this.run(tree, { ...state, stopsOnFailure: false }));
+    this.asking = asking;
     this.depth -= 1;
     return this.printed;
+  }
+
+  /** Reads the functions nothing on the line calls: what does may not have been made out. */
+  neverCalled(): void {
+    for (const [body, state] of this.defined) if (!this.called.has(body)) this.call(body, state);
+  }
+
+  /** Runs what is in a shell of its own: a `break` in it does not leave a loop around it. */
+  private apart<T>(run: () => T): T {
+    const { frames } = this;
+    this.frames = [];
+    const result = run();
+    this.frames = frames;
+    return result;
+  }
+
+  /** Runs a command that may fail without ending the line, `set -e` or not. */
+  private asked<T>(run: () => T): T {
+    const { asking } = this;
+    this.asking = true;
+    const result = run();
+    this.asking = asking;
+    return result;
+  }
+
+  /** Runs `body`; also returns how the shell was where `break` or `return` left it. */
+  private within<T>(kind: Frame["kind"], body: () => T): { result: T; left: ShellState | null } {
+    const frame: Frame = { kind, left: null };
+    const { frames } = this;
+    this.frames = kind === "loop" ? [...frames, frame] : [frame];
+    const result = body();
+    this.frames = frames;
+    return { result, left: frame.left };
+  }
+
+  /** `break`, `continue`, `return`: out of a loop or function; null where there is none. */
+  private leave(verb: string, times: string | undefined, state: ShellState): Outcome | null {
+    const loops = this.frames.filter(({ kind }) => kind === "loop");
+    const count = Math.max(1, Number(times) || 1);
+    const frame =
+      verb === "return"
+        ? this.frames.find(({ kind }) => kind === "function")
+        : loops[Math.max(0, loops.length - count)];
+    if (!frame) return null;
+    frame.left = either(frame.left, state);
+    return { yes: null, no: null };
+  }
+
+  private call(body: ShellTree, state: ShellState): Outcome {
+    this.called.add(body);
+    const folders = this.running.get(body);
+    if (folders) {
+      // It calls itself: what it does was followed, unless it does it somewhere else each time.
+      if (folders !== state.folders) this.complete = false;
+      return same(state);
+    }
+    this.running.set(body, state.folders);
+    const { result, left } = this.within("function", () => this.run(body, state));
+    this.running.delete(body);
+    const { yes, no } = result;
+    return left ? { yes: either(yes, left), no: either(no, left) } : result;
   }
 
   private prints(names: readonly string[], text?: string): void {
@@ -292,9 +391,28 @@ class LineReader {
       this.complete = false;
       return same(state);
     }
+    const outcome = this.follow(tree, state);
+    const ends = state.stopsOnFailure && !this.asking && ENDS_ON_FAILURE.has(tree.kind);
+    return ends ? { ...outcome, no: null } : outcome;
+  }
+
+  private follow(tree: ShellTree, state: ShellState): Outcome {
     switch (tree.kind) {
       case "command":
         return this.simple(tree, state);
+      case "not": {
+        const { yes, no, expect } = this.asked(() => this.run(tree.body, state));
+        const swapped = expect && (expect === "yes" ? "no" : "yes");
+        return { yes: no, no: yes, ...(swapped ? { expect: swapped } : {}) };
+      }
+      case "function":
+        this.defined.set(tree.body, state);
+        this.stepsLeft -= stepsToCopy(state.functions);
+        return {
+          yes: { ...state, functions: new Map(state.functions).set(tree.name, tree.body) },
+          no: null,
+          expect: "yes",
+        };
       case "and":
       case "or": {
         // Taken apart from its end, as a line may string together any number of commands.
@@ -305,13 +423,14 @@ class LineReader {
           first = first.left;
         }
         return this.inTurn((one) => {
-          let outcome = one(() => this.run(first, state));
-          for (const { kind, right } of chain.reverse()) {
-            outcome = one(() =>
+          let outcome = one(() => this.asked(() => this.run(first, state)));
+          for (const [index, { kind, right }] of chain.reverse().entries()) {
+            const next = (): Outcome =>
               kind === "and"
                 ? this.andThen(outcome, right, state)
-                : this.orElse(outcome, right, state),
-            );
+                : this.orElse(outcome, right, state);
+            const isLast = index === chain.length - 1;
+            outcome = one(() => (isLast ? next() : this.asked(next)));
           }
           return outcome;
         });
@@ -321,7 +440,7 @@ class LineReader {
         let after = state;
         for (const stage of tree.stages) {
           this.prints([ANY]);
-          const left = settled(this.run(stage, { ...state, input }));
+          const left = settled(this.apart(() => this.run(stage, { ...state, input })));
           if (left) after = this.keepDeeds(after, left);
           const text = this.printedText;
           input = { piped: true, names: this.printed, ...(text === undefined ? {} : { text }) };
@@ -331,12 +450,12 @@ class LineReader {
       case "list":
         return this.list(tree, state);
       case "subshell": {
-        const left = settled(this.run(tree.body, state));
+        const left = settled(this.apart(() => this.run(tree.body, state)));
         return same(left ? this.keepDeeds(state, left) : state);
       }
       case "if":
         return this.inTurn((one) => {
-          const asked = one(() => this.run(tree.condition, state));
+          const asked = one(() => this.asked(() => this.run(tree.condition, state)));
           const then = one(() => this.run(tree.body, asked.yes ?? asked.no ?? state));
           const skipped = asked.no ?? asked.yes ?? state;
           const { otherwise: other } = tree;
@@ -378,8 +497,8 @@ class LineReader {
 
   /** What a shell of its own leaves behind: the files it changed, not the folder it was in. */
   private keepDeeds(state: ShellState, after: ShellState): ShellState {
-    const { made, wrote, removed } = after;
-    return { ...state, made, wrote, removed };
+    const { made, wrote, removed, gitWrote } = after;
+    return { ...state, made, wrote, removed, gitWrote };
   }
 
   private list(tree: Extract<ShellTree, { kind: "list" }>, state: ShellState): Outcome {
@@ -395,16 +514,15 @@ class LineReader {
     let last: Outcome = same(state);
     let ended = false;
     for (const { tree: item, background } of tree.items) {
-      const outcome = one(() => this.run(item, now));
       // To cmd.exe `&` is only a separator.
       if (background && !this.windows) {
-        const left = settled(outcome);
+        const left = settled(this.apart(() => one(() => this.run(item, now))));
         now = left ? this.keepDeeds(now, left) : now;
         last = same(now);
         continue;
       }
-      last = outcome;
-      const next = now.stopsOnFailure ? (outcome.yes ?? outcome.no) : settled(outcome);
+      last = one(() => this.run(item, now));
+      const next = settled(last);
       if (next === null) ended = true;
       else now = next;
     }
@@ -419,20 +537,29 @@ class LineReader {
       this.add(state, this.namedPaths(values, false));
       start = withVariable(state, tree.variable, tree.values.length === 0 ? [ANY] : values);
     }
+    const { condition } = tree;
+    /** How the shell is once the loop is over. */
+    let after: ShellState | null = null;
     return this.inTurn((one) => {
       const round = (now: ShellState): ShellState => {
-        const { condition } = tree;
-        const asked = condition ? one(() => this.run(condition, now)) : same(now);
+        const asked = condition
+          ? one(() => this.asked(() => this.run(condition, now)))
+          : { ...same(now), no: now };
+        after = either(after, asked.no);
         const from = asked.yes ?? asked.no ?? now;
-        return either(now, settled(one(() => this.run(tree.body, from))) ?? now) ?? now;
+        const { result, left } = this.within("loop", () => one(() => this.run(tree.body, from)));
+        // `continue` goes on from where it is, `break` leaves the loop there.
+        after = either(after, left);
+        if (asked.expect === "no" && asked.no) return now;
+        return either(now, either(settled(result), left)) ?? now;
       };
       let now = start;
       // Each time round starts from where the one before left off, until that changes nothing.
       for (let rounds = 1; ; rounds += 1) {
-        const after = round(now);
-        if (isSettled(now, after)) return same(after);
-        if (rounds > MAX_ROUNDS) return same(afterManyRounds(now, after));
-        now = rounds === MAX_ROUNDS ? afterManyRounds(now, after) : after;
+        const next = round(now);
+        if (isSettled(now, next)) return same(after ?? next);
+        now = rounds >= MAX_ROUNDS ? afterManyRounds(now, next) : next;
+        if (rounds > MAX_ROUNDS) return same(either(after, condition ? null : now) ?? now);
       }
     });
   }
@@ -546,7 +673,10 @@ class LineReader {
     const args = node.words.flatMap((word) => this.expand(word, local));
     this.prints(SILENT.has(verbOf(args[0] ?? "")) ? [] : [ANY]);
     const body = documents.map((document) => document.body).join("\n");
-    const outcome = this.invoke(args, { ...local, input }, body);
+    const called = local.functions.get(args[0] ?? "");
+    const outcome = called
+      ? this.call(called, { ...local, input })
+      : this.invoke(args, { ...local, input }, body);
     // Values set in front of a command, and its input, are gone after it.
     const back = (after: ShellState | null): ShellState | null =>
       after && {
@@ -562,6 +692,7 @@ class LineReader {
   private assign(word: ShellWord, state: ShellState): ShellState {
     const name = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+)?=/.exec(word.text);
     if (!name?.[1]) return state;
+    this.stepsLeft -= stepsToCopy(state.variables);
     if (name[2] || name[3]) return withVariable(state, name[1], [ANY]);
     const skip = name[0].length;
     const values = this.values(word, state).map((value) =>
@@ -609,7 +740,9 @@ class LineReader {
     }
     if (verb === "true" || verb === ":") return { yes: state, no: null, expect: "yes" };
     if (verb === "false") return { yes: null, no: state, expect: "no" };
-    if (LEAVING.has(verb)) return { yes: null, no: null };
+    if (verb === "exit") return { yes: null, no: null };
+    // Outside of a loop or function they only say so.
+    if (LEAVING.has(verb)) return this.leave(verb, args[0], state) ?? same(state);
     if (DECLARING.has(verb)) {
       let after = state;
       for (const arg of args) {
@@ -768,7 +901,7 @@ class LineReader {
     if (verb === "git") {
       const variable = (name: string): string | undefined => state.variables.get(name)?.[0];
       const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, { folder: path, loose, home: this.home, variable }),
+        gitReading(rest, { folder: path, loose, home: this.home, variable, wrote: state.gitWrote }),
       );
       const named = this.namedPaths(
         rest.filter((word) => !isExcludingPathspec(word)),
@@ -782,8 +915,10 @@ class LineReader {
       );
       const only = readings.length === 1 ? readings[0] : undefined;
       this.prints(only?.prints ?? [ANY]);
+      const subcommand = readings[0]?.subcommand ?? "";
+      if (GIT_LOOKING.has(subcommand)) return same(state);
       const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
-      return same({ ...state, wrote: true, removed });
+      return same({ ...state, wrote: true, removed, gitWrote: true });
     }
     const reading = fileReading(verb, rest, state.input);
     const operands = reading?.operands ?? [];
@@ -855,8 +990,9 @@ class LineReader {
 
   private lookup(operand: Operand, folder: Folder): Lookup {
     const { text, from, loose, ...how } = operand;
-    const isLoose = from === undefined ? folder.loose : (loose ?? false);
-    return { ...locate(text, from ?? folder.path, isLoose, this.home), ...how };
+    // What has a folder of its own to start from is git's.
+    if (from !== undefined) return { ...locate(text, from, loose ?? false, this.home), ...how };
+    return { ...locate(text, folder.path, folder.loose, this.home, true), ...how };
   }
 
   private add(state: ShellState, operands: readonly Operand[]): void {
@@ -887,6 +1023,11 @@ function withLast(state: ShellState, last: Outcome): Outcome {
     no: last.no && state,
     ...(last.expect ? { expect: last.expect } : {}),
   };
+}
+
+/** What is remembered is copied for each new name, which adds up on a line with thousands. */
+function stepsToCopy(names: ReadonlyMap<string, unknown>): number {
+  return 1 + Math.floor(names.size / 64);
 }
 
 function withVariable(state: ShellState, name: string, values: readonly string[]): ShellState {

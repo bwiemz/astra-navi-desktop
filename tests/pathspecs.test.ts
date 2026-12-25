@@ -26,8 +26,18 @@ const FILES = [
   "app/src/a.ts",
   "README.md",
   ".hidden/taxes/k",
+  "taxes [2026]/june.txt",
+  "app/[draft]*",
 ];
-const FOLDERS = ["taxes", "taxes/deep", "mytaxes", "clients", "clients/acme/taxes", ".hidden"];
+const FOLDERS = [
+  "taxes",
+  "taxes/deep",
+  "mytaxes",
+  "clients",
+  "clients/acme/taxes",
+  ".hidden",
+  "taxes [2026]",
+];
 
 const SPECS = [
   "taxes", "taxes/", "taxes/.", "app/taxes/", ":/app/taxes/", ":/taxes/", ":/taxes//", "tax", "tax*s", "t*", "ta?es", "[t]axes", "[!a]axes/*", "*axes", "*taxes*",
@@ -38,6 +48,12 @@ const SPECS = [
   ":(glob)t*", ":(glob)taxes*", ":(glob)taxes/*", ":(glob)taxes/**", ":(glob)**/taxes/**",
   ":(glob)**/2026.txt", ":(glob)clients/**/x*", ":(glob)**", ":(literal)t*", ":(literal)taxes",
   ":(icase)TAXES", ":(icase)TAXES/2026.TXT", ":(icase)T*", ":(icase,glob)T*/*", ":(top,icase)TAXES",
+  // What looks like a pattern may be a name.
+  "taxes [2026]", "taxes [2026]/", "taxes [2026]/june.txt", "TAXES [2026]", ":(icase)TAXES [2026]",
+  ":(glob)taxes [2026]", "taxes [2026]*", "taxes [0-9]", "app/[draft]*", "[draft]*", "app/[d]*",
+  // A colon is only the beginning of magic.
+  ":", "::", ":taxes", "::taxes", ":../taxes", ":.", ":*.txt", ":t*", ":/:taxes", ":/:", ":$x", ":+",
+  ":-taxes", ":@taxes", ":_", ":,taxes",
 ]; // prettier-ignore
 
 let top = "";
