@@ -181,7 +181,9 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     /// Keeps what the watch face shows up to date, and has it drawn again only for news.
-    private func keep(_ news: CompanionWidgetSnapshot) {
+    private func keep(_ said: CompanionWidgetSnapshot, from station: PairedStation) {
+        var news = said
+        news.station = station.pin?.hex
         news.save()
         if let shown = shownNews, !news.isNews(after: shown) { return }
         shownNews = news
@@ -252,6 +254,8 @@ public final class WatchStationViewModel: ObservableObject {
         guard now.isLater(than: station) else { return }
         let before = station
         station = now
+        // The face may have been cleared for it, so what comes next is news there.
+        shownNews = nil
         // After a start the watch hears which PC it is a moment later. What he began by then,
         // a recording above all, was for no other one.
         guard before.pin != nil else { return }
@@ -317,7 +321,7 @@ public final class WatchStationViewModel: ObservableObject {
             state = newState
             pendingHandoff = nextHandoff
             reachNotice = nil
-            keep(CompanionWidgetSnapshot(from: newState, pendingHandoff: nextHandoff))
+            keep(CompanionWidgetSnapshot(from: newState, pendingHandoff: nextHandoff), from: station)
             await triggerTransitionHaptics(newState, pendingHandoff: nextHandoff)
         case .unpaired:
             if await askThroughPhone(for: station) { return }
@@ -355,7 +359,6 @@ public final class WatchStationViewModel: ObservableObject {
         quickPrompt = ""
         if audio.isRecording { _ = audio.stopRecording() }
         audio.stopSpeaking()
-        shownNews = nil
         previousApprovalIds = []
         previousRecoveryIds = []
         previousHandoffId = nil
@@ -388,7 +391,7 @@ public final class WatchStationViewModel: ObservableObject {
         if let mirroredActivity = answer.liveActivityState {
             mirroredActivity.save()
         }
-        keep(CompanionWidgetSnapshot(from: relayedState, pendingHandoff: answer.pendingHandoff))
+        keep(CompanionWidgetSnapshot(from: relayedState, pendingHandoff: answer.pendingHandoff), from: station)
         await triggerTransitionHaptics(relayedState, pendingHandoff: answer.pendingHandoff)
         return true
         #else
@@ -1334,7 +1337,8 @@ public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchec
         let before = lastNews
         lastNews = Task {
             await before?.value
-            if await news.apply(to: .shared, outbox: .shared) { WatchFaceNews.forget() }
+            let isOver = await news.apply(to: .shared, outbox: .shared)
+            if isOver || news.ends(.load()) { WatchFaceNews.forget() }
             await MainActor.run {
                 NotificationCenter.default.post(name: .astraPairingWasSaid, object: nil)
             }

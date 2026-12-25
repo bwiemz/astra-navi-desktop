@@ -335,6 +335,50 @@ final class PairedStationTests: XCTestCase {
         XCTAssertEqual(kept, 1)
     }
 
+    func testTheWatchFaceShowsNoPCThatThePhoneHasLeft() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let firstAddress = try XCTUnwrap(StationAddress(setup.fixture.address))
+        let same = WatchPairing(try XCTUnwrap(WatchPairing.context(address: firstAddress, pin: setup.firstPin)))
+        let other = WatchPairing(
+            try XCTUnwrap(WatchPairing.context(address: setup.secondAddress, pin: setup.secondPin))
+        )
+        let none = WatchPairing(WatchPairing.none)
+        var face = CompanionWidgetSnapshot(displayStatus: .missionRunning, activeMissionTitle: "Tidy up")
+        face.station = setup.firstPin.hex
+
+        // Started anew with nothing in its Keychain, the watch itself knows of no pairing that ends.
+        let isOver = await other.apply(
+            to: StationCredentialStore(secrets: InMemorySecretStore()),
+            outbox: queue
+        )
+        XCTAssertFalse(isOver)
+        XCTAssertTrue(other.ends(face))
+        XCTAssertTrue(none.ends(face))
+        XCTAssertFalse(same.ends(face))
+
+        // Kept by an app that did not yet say whose news they are.
+        let old = Data("{\"displayStatus\":\"Mission running\",\"activeMissionTitle\":\"Tidy up\"}".utf8)
+        let ofNobody = try JSONDecoder().decode(CompanionWidgetSnapshot.self, from: old)
+        for news in [same, other, none] { XCTAssertTrue(news.ends(ofNobody)) }
+
+        // A face that shows no PC is not cleared again, and what says nothing of a pairing ends none.
+        for news in [same, other, none] {
+            XCTAssertFalse(news.ends(CompanionWidgetSnapshot(displayStatus: .offline)))
+        }
+        XCTAssertFalse(WatchPairing([:]).ends(face))
+        XCTAssertFalse(WatchPairing([WatchPairing.addressKey: ""]).ends(face))
+        XCTAssertFalse(WatchPairing(["session": setup.fixture.newerSession]).ends(face))
+
+        // It is kept with the news, and the same news from another PC are news.
+        let kept = try JSONDecoder().decode(CompanionWidgetSnapshot.self, from: JSONEncoder().encode(face))
+        XCTAssertEqual(kept.station, setup.firstPin.hex)
+        XCTAssertFalse(face.isNews(after: face.at(Date(timeIntervalSince1970: 0))))
+        var fromSecond = face
+        fromSecond.station = setup.secondPin.hex
+        XCTAssertTrue(fromSecond.isNews(after: face))
+    }
+
     // MARK: - the phone does it for the watch
 
     func testARelayedRequestNamesItsPC() throws {

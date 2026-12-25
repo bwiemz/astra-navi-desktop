@@ -289,11 +289,15 @@ describe("the iPhone and iPad app", () => {
     const view = await watch("WatchStationView.swift");
     const taken = view.slice(view.indexOf("private func applyContext("));
     expect(taken).toMatch(
-      /await before\?\.value\s*if await news\.apply\(to: \.shared, outbox: \.shared\) \{ WatchFaceNews\.forget\(\) \}[\s\S]*post\(name: \.astraPairingWasSaid/,
+      /await before\?\.value\s*let isOver = await news\.apply\(to: \.shared, outbox: \.shared\)\s*if isOver \|\| news\.ends\(\.load\(\)\) \{ WatchFaceNews\.forget\(\) \}[\s\S]*post\(name: \.astraPairingWasSaid/,
     );
     expect(view).toMatch(
       /publisher\(for: \.astraPairingWasSaid\)\) \{ _ in\s*Task \{ await model\.pairingWasSaid\(\) \}/,
     );
+    // The face says whose news it shows: after a new start nothing else may know that PC.
+    const face = /private func keep\([\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    expect(face).toMatch(/news\.station = station\.pin\?\.hex\s*news\.save\(\)/);
+    expect(view.match(/\bkeep\(CompanionWidgetSnapshot\([^\n]*, from: station\)/g)).toHaveLength(2);
     const follow =
       /private func followPairing\(\) async \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
     expect(follow).toContain("forgetWhatThePCSaid()");
