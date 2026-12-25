@@ -1,0 +1,384 @@
+/**
+ * The iPhone, iPad and Apple Watch apps, read as source: there is no Swift toolchain here, so
+ * nothing is compiled. The scripts the app puts into the Station's page are lifted out of the
+ * Swift and run, the pairing codes are held against the desktop that makes them, and the
+ * choices a compiler can't see (what Double Tap may do, which build steps CI has) are pinned.
+ */
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import vm from "node:vm";
+
+import { describe, expect, it } from "vitest";
+
+import { buildPairingUri, parsePairingUri } from "../src/core/qrCode.ts";
+import { stationPage } from "../src/core/stationPage.ts";
+
+const IOS = join(import.meta.dirname, "..", "ios-app");
+const swift = (target: string, file: string): Promise<string> =>
+  readFile(join(IOS, "Sources", target, file), "utf8");
+const core = (file: string): Promise<string> => swift("AstraStationCore", file);
+const app = (file: string): Promise<string> => swift("AstraStation", file);
+const watch = (file: string): Promise<string> => swift("AstraWatchStation", file);
+
+/** The text of the multi-line string literal that follows `opening`, with its parts filled in. */
+function lift(source: string, opening: string, parts: Record<string, string>): string {
+  const from = source.indexOf(opening);
+  if (from < 0) throw new Error(`no "${opening}"`);
+  const body = /"""\n([\s\S]*?)\n\s*"""/.exec(source.slice(from))?.[1];
+  if (body === undefined) throw new Error(`no string literal after "${opening}"`);
+  const filled = body.replace(/\\\((\w+)\)/g, (_all, name: string) => {
+    const part = parts[name];
+    if (part === undefined) throw new Error(`nothing to put in for \\(${name})`);
+    return part;
+  });
+  return filled.replaceAll("\\\\", "\\");
+}
+
+interface Told {
+  [handler: string]: unknown[];
+}
+
+function pageWorld(
+  place: { protocol: string; hostname: string; port: string },
+  kept: Map<string, string>,
+) {
+  const told: Told = {};
+  const handler = (name: string) => ({
+    postMessage: (message: unknown) => {
+      (told[name] ??= []).push(JSON.parse(JSON.stringify(message)));
+    },
+  });
+  const window: Record<string, unknown> = {
+    webkit: {
+      messageHandlers: {
+        astraSession: handler("astraSession"),
+        astraCompanion: handler("astraCompanion"),
+      },
+    },
+  };
+  const localStorage = {
+    getItem: (key: string) => kept.get(key) ?? null,
+    setItem: (key: string, value: string) => void kept.set(key, value),
+  };
+  const context = vm.createContext({ window, location: place, localStorage });
+  return { told, window, run: (script: string): unknown => vm.runInContext(script, context) };
+}
+
+describe("what the iPhone app puts into the Station's page", () => {
+  const TOKEN = "a".repeat(43);
+  const KEY = "aichan.station.token";
+
+  async function seedFor(host: string, port: string): Promise<string> {
+    return lift(await core("StationCompanionBridge.swift"), "func seedScript(", {
+      key: JSON.stringify(KEY),
+      token: JSON.stringify(TOKEN),
+      host: JSON.stringify(host),
+      port: JSON.stringify(port),
+    });
+  }
+
+  it("gives the page its pairing back, on the paired PC's own page only", async () => {
+    const script = await seedFor("192.168.1.20", "47821");
+    const here = { protocol: "https:", hostname: "192.168.1.20", port: "47821" };
+
+    const kept = new Map<string, string>();
+    pageWorld(here, kept).run(script);
+    expect(kept.get(KEY)).toBe(TOKEN);
+
+    for (const elsewhere of [
+      { ...here, protocol: "http:" },
+      { ...here, hostname: "192.168.1.21" },
+      { ...here, port: "8443" },
+      { ...here, port: "" },
+    ]) {
+      const nothing = new Map<string, string>();
+      pageWorld(elsewhere, nothing).run(script);
+      expect([...nothing], JSON.stringify(elsewhere)).toEqual([]);
+    }
+  });
+
+  it("knows an IPv6 address and the usual port, and leaves a newer pairing alone", async () => {
+    const script = await seedFor("fd7a::1", "443");
+    const kept = new Map<string, string>();
+    pageWorld({ protocol: "https:", hostname: "[FD7A::1]", port: "" }, kept).run(script);
+    expect(kept.get(KEY)).toBe(TOKEN);
+
+    const newer = new Map([[KEY, "newer"]]);
+    pageWorld({ protocol: "https:", hostname: "[fd7a::1]", port: "" }, newer).run(script);
+    expect(newer.get(KEY)).toBe("newer");
+  });
+
+  it("is the key the page itself looks under, and the calls the page makes", async () => {
+    expect(await core("StationPageBridge.swift")).toContain(`tokenStorageKey = "${KEY}"`);
+    const page = stationPage("testnonce123456789");
+    expect(page).toContain(KEY);
+    // Without these calls the app would never learn of a new pairing, or show its settings.
+    expect(page).toMatch(/app\.setDeviceToken\(/);
+    expect(page).toMatch(/app\.openCompanionSettings\(\)/);
+  });
+
+  it("adds its calls to the object of the sign-in script, and nothing without it", async () => {
+    const source = await core("StationCompanionBridge.swift");
+    const script = lift(source, "public static let script =", { handlerName: "astraCompanion" });
+    const place = { protocol: "https:", hostname: "192.168.1.20", port: "47821" };
+
+    const without = pageWorld(place, new Map());
+    without.run(script);
+    expect(without.window.AstraNaviApp).toBeUndefined();
+
+    const world = pageWorld(place, new Map());
+    const app = {} as Record<string, (value?: unknown) => void>;
+    world.window.AstraNaviApp = app;
+    world.run(script);
+    app.setDeviceToken?.(TOKEN);
+    app.setDeviceToken?.("");
+    app.openCompanionSettings?.();
+    app.notifyPttState?.("listening");
+    app.notifyPttState?.(7);
+    expect(world.told.astraCompanion).toEqual([
+      { kind: "token", token: TOKEN },
+      { kind: "token", token: "" },
+      { kind: "settings" },
+      { kind: "voice", state: "listening" },
+      { kind: "voice", state: "" },
+    ]);
+  });
+
+  it("claims she is listening only when the page says so", async () => {
+    const script = lift(await core("StationCompanionBridge.swift"), "startTalkingScript =", {});
+    const ask = (bridge: unknown): unknown => {
+      const world = pageWorld({ protocol: "https:", hostname: "h", port: "" }, new Map());
+      if (bridge !== undefined) world.window.AstraStationBridge = bridge;
+      return world.run(script);
+    };
+    expect(ask({ startTalking: () => true })).toBe(true);
+    expect(ask({ startTalking: () => "yes" })).toBe(false);
+    expect(
+      ask({
+        startTalking: () => {
+          throw new Error("no microphone");
+        },
+      }),
+    ).toBe(false);
+    expect(ask({})).toBe(false);
+    expect(ask(undefined)).toBe(false);
+  });
+});
+
+describe("pairing codes, made by the desktop and read by the iPhone", () => {
+  interface Codes {
+    fingerprint: string;
+    accepted: { address: string; code: string; uri: string }[];
+    refused: { why: string; uri: string }[];
+  }
+
+  it("are the same on both sides", async () => {
+    const file = join(IOS, "Tests", "AstraStationCoreTests", "Fixtures", "pairing-links.json");
+    const codes = JSON.parse(await readFile(file, "utf8")) as Codes;
+    expect(codes.accepted.length).toBeGreaterThan(0);
+    for (const { address, code, uri } of codes.accepted) {
+      expect(buildPairingUri({ address, fingerprint: codes.fingerprint, code })).toBe(uri);
+      expect(parsePairingUri(uri)).toEqual({ at: address, fp: codes.fingerprint, code });
+    }
+    for (const { why, uri } of codes.refused) {
+      expect(() => parsePairingUri(uri), why).toThrow();
+    }
+  });
+});
+
+describe("the iPhone and iPad app", () => {
+  it("asks before it pairs, checks the certificate, and hands the code in once", async () => {
+    const pairing = await core("StationPairing.swift");
+    expect(pairing).toContain('"/pair"');
+    // No credentials travel with a code: there are none yet, or they are another PC's.
+    expect(pairing.replace(/^\s*\/\/.*$/gm, "")).not.toMatch(/"Authorization"|"X-Session"/);
+
+    const model = await app("StationPairingModel.swift");
+    const read = /func read\(_ text: String\) \{[\s\S]*?\n {4}\}\n/.exec(model)?.[0] ?? "";
+    expect(read).toContain("question = .link(link)");
+    expect(read).not.toMatch(/client\.|store\.|Task/);
+
+    const home = await app("AstraStationApp.swift");
+    // A link that comes while the phone is locked waits until its owner has unlocked it.
+    expect(home).toMatch(/guard sheet == nil, isUnlocked \|\| !isPaired, let link = heldLink/);
+    // One PC's token is never sent to the next.
+    expect(model).toMatch(/if let current, current != pin \{[\s\S]*?await store\.forget\(\)/);
+  });
+
+  it("forgets a PC with everything it knew of it", async () => {
+    const home = await app("AstraStationApp.swift");
+    const forget = /private func forgetThisPC\(\) \{[\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
+    for (const part of [
+      "purgeUnlockKey()",
+      "StationCredentialStore.shared.forget()",
+      "outbox.remove(id: item.id)",
+      "removeOfflineTurns(",
+      "presence.enabled = false",
+      "dropWhatThePCSaid()",
+      'stationUrlString = ""',
+      'stationCertSha256 = ""',
+      "pageNumber += 1",
+      "pushForget()",
+    ]) {
+      expect(forget, part).toContain(part);
+    }
+    // The watch takes the empty address as the end of the pairing.
+    expect(await watch("WatchStationView.swift")).toMatch(
+      /if address\.isEmpty \{\s*await StationCredentialStore\.shared\.forget\(\)/,
+    );
+  });
+
+  it("covers what it shows in the app switcher and locks again after a while", async () => {
+    const home = await app("AstraStationApp.swift");
+    expect(home.match(/\.overlay \{ appSwitcherCover \}/g)).toHaveLength(2);
+    expect(home).toMatch(/timeIntervalSince\(left\) > Self\.locksAfter/);
+    expect(home).toMatch(/locksAfter: TimeInterval = 5 \* 60/);
+    // The only way to `isUnlocked = true` is the system's own answer.
+    expect(home.match(/isUnlocked = true/g)).toHaveLength(1);
+    expect(home).toMatch(/if isOwner \{\s*lockProblem = ""\s*isUnlocked = true/);
+  });
+
+  it("puts nothing over the page, and says why there is none", async () => {
+    const home = await app("AstraStationApp.swift");
+    expect(home).not.toContain("companionToolsMenu");
+    expect(home).toContain("StationFootBar(");
+    expect(home).toMatch(/case \.openSettings:\s*show\(\.settings\)/);
+    const states = await app("StationStateViews.swift");
+    expect(states).toContain("Can't reach your PC");
+    expect(states).toContain("This isn't the PC you paired");
+
+    const view = await app("StationWebView.swift");
+    for (const heard of [
+      "didFailProvisionalNavigation",
+      "webViewWebContentProcessDidTerminate",
+      "decidePolicyFor navigationAction",
+      "underPageBackgroundColor",
+    ]) {
+      expect(view, heard).toContain(heard);
+    }
+    // Declared without `@MainActor`, the certificate check is no delegate method any more.
+    for (const handler of view.matchAll(
+      /(completionHandler|decisionHandler): @escaping ([^\n]+)/g,
+    )) {
+      expect(handler[2], handler[0]).toMatch(/^@MainActor /);
+    }
+  });
+
+  it("stops looking for a PC by itself, and never takes a fingerprint from the network", async () => {
+    const discovery = await app("StationDiscovery.swift");
+    expect(discovery).toMatch(/case searching/);
+    expect(discovery).toMatch(/case done/);
+    expect(discovery).toMatch(/Task\.sleep\(/);
+    expect(await app("StationSetupView.swift")).toContain("draft.addressText = station.address");
+    expect(discovery.replace(/^\s*\/\/.*$/gm, "")).not.toMatch(/pinText|sha256/i);
+  });
+});
+
+describe("questions of hers on a phone and a watch", () => {
+  it("leaves Double Tap to talking and going on from the PC", async () => {
+    const view = await watch("WatchStationView.swift");
+    const uses = [...view.matchAll(/\.astraDoubleTapPrimary\(enabled: ([^\n]+)\)/g)].map(
+      (use) => use[1],
+    );
+    expect(uses).toEqual(["page == Self.handoffTag", "isInFront"]);
+    const question =
+      /private struct WatchQuestionPage: View \{[\s\S]*?\n\}\n/.exec(view)?.[0] ?? "";
+    expect(question).toContain('Button("Don\'t allow")');
+    expect(question).not.toMatch(/DoubleTap|handGestureShortcut|keyboardShortcut|onTapGesture/);
+    // The safe answer is the first one; both come after the whole command.
+    expect(question.indexOf("Text(question.command)")).toBeLessThan(
+      question.indexOf('Button("Don\'t allow")'),
+    );
+    expect(question.indexOf('Button("Don\'t allow")')).toBeLessThan(
+      question.indexOf('"Allow once"'),
+    );
+    expect(question).not.toContain("lineLimit");
+    // Whatever the page shows, the model refuses what is not for a watch to answer.
+    expect(view).toMatch(
+      /func answer\([^)]*\) async \{[^}]*guard question\.place == \.here else \{ return \}/,
+    );
+  });
+
+  it("shows a command whole or offers no yes", async () => {
+    const card = await app("HybridRecoveryCardView.swift");
+    const order = [
+      "proposal.effectivePcOnly",
+      "!proposal.isWithinAttemptCap",
+      "proposal.mayBeCutShort",
+    ];
+    const answer = card.slice(
+      card.indexOf("private var answer"),
+      card.indexOf("private var buttons"),
+    );
+    const places = order.map((rule) => answer.indexOf(rule));
+    expect(places.every((place) => place >= 0)).toBe(true);
+    expect(answer.lastIndexOf("buttons")).toBeGreaterThan(Math.max(...places));
+    expect(card).not.toContain("lineLimit");
+
+    // As long as the PC's own limit: a preview of that length may have been cut there.
+    const inbox = await readFile(join(IOS, "..", "src", "core", "missionInbox.ts"), "utf8");
+    const limit = /const MAX_PREVIEW_CHARS = (\d+);/.exec(inbox)?.[1];
+    expect(await core("HybridRecoveryClient.swift")).toContain(`previewLimit = ${limit}`);
+  });
+
+  it("puts no words of a question on a widget, a watch face or a Live Activity", async () => {
+    for (const source of [
+      await app("AstraStatusWidget.swift"),
+      await app("AstraLiveActivityManager.swift"),
+      await watch("WatchComplicationWidget.swift"),
+    ]) {
+      expect(source).not.toMatch(
+        /proposedCommandPreview|\.command\b|decideRecovery|submitApproval/,
+      );
+    }
+  });
+
+  it("gives every widget a background, without which iOS 17 and watchOS 10 draw none", async () => {
+    expect(await app("AstraTheme.swift")).toMatch(
+      /#available\(iOS 17\.0, \*\)[\s\S]*containerBackground\(/,
+    );
+    const widget = await app("AstraStatusWidget.swift");
+    expect(widget.match(/\.astraWidgetGround\(/g)?.length).toBe(4);
+    expect(await watch("WatchComplicationWidget.swift")).toMatch(
+      /#available\(watchOS 10\.0, \*\) \{\s*self\.containerBackground\(/,
+    );
+  });
+});
+
+describe("how the Apple apps are built", () => {
+  it("has one entry point for each program, outside of the libraries", async () => {
+    for (const target of ["AstraStationCore", "AstraStation", "AstraWatchStation"]) {
+      for (const file of await readdir(join(IOS, "Sources", target))) {
+        expect(await swift(target, file), file).not.toMatch(/^\s*@main\b/m);
+      }
+    }
+    const project = await readFile(join(IOS, "project.yml"), "utf8");
+    const entries = await readdir(join(IOS, "AppEntries"));
+    expect(entries.length).toBe(4);
+    for (const entry of entries) {
+      const source = await readFile(join(IOS, "AppEntries", entry), "utf8");
+      expect(source.match(/^@main$/gm), entry).toHaveLength(1);
+      expect(project.split(`- path: AppEntries/${entry}`).length, entry).toBe(2);
+      // The bundle builder has no `else`.
+      expect(source, entry).not.toMatch(/@WidgetBundleBuilder[\s\S]*?else if #available/);
+    }
+  });
+
+  it("builds the watch app and the code only a real iPhone has", async () => {
+    const ci = await readFile(join(IOS, "..", ".github", "workflows", "ci.yml"), "utf8");
+    const job = /\n {2}verify-ios-app-build:\n([\s\S]*?)(?=\n {2}\S)/.exec(ci)?.[1] ?? "";
+    expect(job).toMatch(/-scheme AstraStation\s+-destination 'generic\/platform=iOS Simulator'/);
+    expect(job).toMatch(/-scheme AstraStation\s+-destination 'generic\/platform=iOS'/);
+    expect(job).toMatch(
+      /-scheme AstraWatchStation\s+-destination 'generic\/platform=watchOS Simulator'/,
+    );
+    // The logs are piped: without `bash` named there is no pipefail, and a failed build passes.
+    expect(job).toMatch(/shell: bash\n/);
+    expect(job).toContain('grep -h "nearly matches"');
+    expect(job).not.toContain("continue-on-error");
+    for (const entry of await readdir(join(IOS, "AppEntries"))) {
+      expect(job, entry).toContain(entry.replace(/\.swift$/, ""));
+    }
+    expect(ci).toContain("node ios-app/Tests/AstraStationCoreTests/verify-companion-protocol.mjs");
+  });
+});
