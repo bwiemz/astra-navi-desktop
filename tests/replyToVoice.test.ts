@@ -144,10 +144,14 @@ async function onTheDesktop(
   }
 }
 
-/** A real speech server that notes what it is asked, and gives its sound out whole or bit by bit. */
+/**
+ * A real speech server that notes what it is asked, and gives its sound out whole or bit by bit:
+ * because it is still being made, or because the way to here is slow and the clip was made before.
+ */
 async function speechServer(options: {
   soundMs: number;
   streams: boolean;
+  msPerLetter?: number;
   voiceBackend?: VoiceBackend;
 }) {
   const asked: string[] = [];
@@ -164,10 +168,13 @@ async function speechServer(options: {
       const sound = Buffer.alloc((RATE * 2 * options.soundMs) / 1000, 20);
       const half = sound.subarray(0, sound.length / 2);
       response.writeHead(200, { "content-type": "audio/pcm" });
-      if (options.streams) {
+      const inHalves = (): void => {
         response.write(half);
         setTimeout(() => response.end(half), 90);
-      } else setTimeout(() => response.end(sound), 60);
+      };
+      if (options.msPerLetter) setTimeout(inHalves, options.msPerLetter * input.length);
+      else if (options.streams) inHalves();
+      else setTimeout(() => response.end(sound), 60);
     });
   });
   servers.push(server);
@@ -182,6 +189,18 @@ async function speechServer(options: {
   );
   expect(coordinator.getStatus().activeTalkerBackend).toBe("llama-server-audio-speech");
   return { asked, coordinator };
+}
+
+const LONG_AND_SHORT = `${REMINDER} Good night. ${REMINDER}`;
+/** Has replies said until the server has shown that a long text is heard as soon as a short one. */
+async function untilAskedForWholeSentences(server: {
+  asked: string[];
+  coordinator: ThinkerTalkerDuplexCoordinator;
+}): Promise<void> {
+  for (let time = 0; time < 40 && server.asked[0] !== REMINDER; time += 1) {
+    server.asked.length = 0;
+    await onThePhone(server.coordinator, LONG_AND_SHORT);
+  }
 }
 
 const PRIVATE: [string, string[]][] = [
@@ -516,19 +535,33 @@ describe("a speech server", () => {
   );
 
   it(
+    "that answers in whole clips over a slow link is asked for the beginning first, every time",
+    async () => {
+      const server = await speechServer({ soundMs: 2_000, streams: false, msPerLetter: 4 });
+      for (let time = 0; time < 5; time += 1) {
+        server.asked.length = 0;
+        await onThePhone(server.coordinator, LONG_AND_SHORT);
+        expect(server.asked[0]).toBe("Your reminder to call the");
+      }
+    },
+    testLimit(20_000),
+  );
+
+  it(
     "that streams its sound is asked for whole sentences once that has been seen",
     async () => {
-      const { asked, coordinator } = await speechServer({ soundMs: 20, streams: true });
-      await onThePhone(coordinator, `${DAY} ${REMINDER}`);
-      // Its first answer ever shows how it gives its sound out.
+      const server = await speechServer({ soundMs: 2_000, streams: true });
+      const { asked, coordinator } = server;
+      await onThePhone(coordinator, LONG_AND_SHORT);
+      // Its first answers may only have come in bit by bit.
       expect(asked).toEqual([
-        "You have three things today,",
-        "the dentist at nine, lunch with Sam at noon, and the school play at six.",
+        "Your reminder to call the",
+        REMINDER.slice("Your reminder to call the ".length),
+        "Good night.",
         REMINDER,
       ]);
-      asked.length = 0;
-      await onThePhone(coordinator, `${DAY} ${REMINDER}`);
-      expect(asked).toEqual([DAY, REMINDER]);
+      await untilAskedForWholeSentences(server);
+      expect(asked).toEqual([REMINDER, "Good night.", REMINDER]);
 
       // Another server has shown nothing yet.
       const other = await speechServer({ soundMs: 2_000, streams: false });
@@ -543,17 +576,18 @@ describe("a speech server", () => {
     "that fails gives way to her own voice, which is given the beginning first from then on",
     async () => {
       const own = clipVoice({ soundMs: 1_500, tookMs: 5 });
-      const { asked, coordinator } = await speechServer({
-        soundMs: 20,
+      const server = await speechServer({
+        soundMs: 2_000,
         streams: true,
         voiceBackend: own.backend,
       });
-      await onThePhone(coordinator, `${DAY} ${REMINDER}`);
-      expect(asked.at(-1)).toBe(REMINDER);
+      const { asked, coordinator } = server;
+      await untilAskedForWholeSentences(server);
+      expect(asked[0]).toBe(REMINDER);
       expect(own.asked).toHaveLength(0);
-      for (const server of servers) {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+      for (const closing of servers) {
+        closing.closeAllConnections();
+        await new Promise((resolve) => closing.close(resolve));
       }
       servers.length = 0;
       await onThePhone(coordinator, `${REMINDER} ${REMINDER}`);

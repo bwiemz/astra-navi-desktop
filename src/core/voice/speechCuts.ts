@@ -24,6 +24,49 @@ export class SpeechPace {
   }
 }
 
+interface Wait {
+  readonly letters: number;
+  readonly ms: number;
+}
+
+const SHORT_TEXT = 40;
+const LONG_TEXT = 60;
+/** One answer may be late, or lucky, for reasons of its own. */
+const ANSWERS_OF_EACH = 3;
+/** After a longer rest a server may have to be called up, or to load its voice, anew. */
+const STILL_AWAKE_MS = 1_000;
+/** Nobody hears that a sound comes so much later. */
+const UNHEARD_MS = 20;
+
+/**
+ * Whether the first sound of a speech server comes as soon for a long text as for a short one, so
+ * that nothing is gained by asking for the beginning of a sentence first. Only the waiting can
+ * tell: a clip that was made whole comes in bit by bit as well when the way to here is slow.
+ */
+export class FirstSounds {
+  private readonly short: Wait[] = [];
+  private readonly long: Wait[] = [];
+  private answeredAtMs = Number.NEGATIVE_INFINITY;
+
+  note(text: string, askedAtMs: number, heardAtMs: number, answeredAtMs: number): void {
+    const wasAwake = askedAtMs - this.answeredAtMs < STILL_AWAKE_MS;
+    this.answeredAtMs = answeredAtMs;
+    if (!wasAwake || (text.length >= SHORT_TEXT && text.length < LONG_TEXT)) return;
+    const waits = text.length < SHORT_TEXT ? this.short : this.long;
+    waits.push({ letters: text.length, ms: heardAtMs - askedAtMs });
+    if (waits.length > ANSWERS_OF_EACH) waits.shift();
+  }
+
+  /** False as well while too little is known. */
+  comeAsSoonFor(text: string): boolean {
+    if (Math.min(this.short.length, this.long.length) < ANSWERS_OF_EACH) return false;
+    const soonest = this.short.reduce((one, other) => (other.ms < one.ms ? other : one));
+    const latest = this.long.reduce((one, other) => (other.ms > one.ms ? other : one));
+    const msPerLetter = (latest.ms - soonest.ms) / (latest.letters - soonest.letters);
+    return msPerLetter * text.length <= UNHEARD_MS;
+  }
+}
+
 /** Nothing shorter is worth a piece of its own. */
 const LEAST_LETTERS = 4;
 /** As many letters as it takes until there is enough to hear to make the rest meanwhile. */
