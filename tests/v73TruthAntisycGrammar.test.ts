@@ -53,11 +53,11 @@ import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtime
 import { registerTruthfulnessIpc, TRUTHFULNESS_IPC_CHANNELS } from "../src/main/settingsHandlers/truthfulnessIpc.ts";
 import type { TruthfulnessStatusView } from "../src/shared/v73TruthfulnessIpc.ts";
 import { MOODS } from "../src/shared/ipc.ts";
-import { fastestBusyMs } from "./helpers/fastestRun.ts";
+import { asFirstRunMs, fastestBusyMs } from "./helpers/fastestRun.ts";
 
-/** The smallest time that five runs of `work` report of themselves: a pause of the machine is not the code's. */
+/** The smallest time that `work`, which has run before, reports of itself: a pause of the machine is not the code's. */
 function fastestReportedMs(work: () => { readonly latencyMs: number }): number {
-  return Math.min(...Array.from({ length: 5 }, () => work().latencyMs));
+  return Math.min(...Array.from({ length: 5 }, () => asFirstRunMs(work().latencyMs, 1)));
 }
 
 const mockIpcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();

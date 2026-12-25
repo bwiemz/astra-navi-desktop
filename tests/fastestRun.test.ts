@@ -101,6 +101,19 @@ describe("timing work by how long it kept the thread busy", () => {
     expect(runs).toBe(1);
   });
 
+  it("does not let slower work pass because it is run again, when its code is compiled", () => {
+    const fastest = (timesSlower: number): number => {
+      let runs = 0;
+      return fastestBusyMs(() => {
+        runs += 1;
+        cpuTimeOfProcess((runs === 1 ? 10 : 5) * timesSlower);
+      }, 16);
+    };
+    expect(fastest(1)).toBeLessThan(16);
+    // 30 ms the first time, and 15 ms after it.
+    expect(fastest(3)).toBeGreaterThanOrEqual(16);
+  });
+
   it("finds work that is only a little too slow every time, down to a few ms", () => {
     for (const [took, budget] of [
       [30, 15],

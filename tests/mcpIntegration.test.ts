@@ -34,7 +34,7 @@ import { describeRequest } from "../src/core/requestWords.ts";
 import { buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 import { ToolRouter } from "../src/core/toolRouter.ts";
 import { buildMcpServerViews } from "../src/main/mcpIpc.ts";
-import { fastestBusyMs } from "./helpers/fastestRun.ts";
+import { busySince, fastestBusyMs } from "./helpers/fastestRun.ts";
 
 const tempDirs: string[] = [];
 
@@ -1477,9 +1477,9 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
         }
       }
 
-      const tStart = performance.now();
+      const spent = busySince();
       const out = normalizeMcpParamsSchema(schema);
-      const elapsed = performance.now() - tStart;
+      const elapsed = spent();
       // Generous per-trial bound avoids CI CPU-load flakes; adversarial DAGs below enforce tight < 50 ms.
       expect(elapsed, `Trial ${trial} took ${elapsed.toFixed(1)}ms`).toBeLessThan(250);
 
