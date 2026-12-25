@@ -5173,9 +5173,10 @@ describe("one line above the message box, and the sheets", () => {
   });
 
   it("takes the room for a line above the message box from that line, not from the header or the box", () => {
+    const css = STATION_STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
     const rule = (selector: string): string =>
-      [...STATION_STYLE.matchAll(/(?:^|\})\s*([^{}]+?)\s*\{([^{}]*)\}/g)]
-        .filter((found) => found[1]?.replace(/\/\*[\s\S]*?\*\//g, "").trim() === selector)
+      [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+        .filter((found) => found[1]?.trim() === selector)
         .map((found) => found[2])
         .join("\n");
     expect(rule(".app")).toContain(
