@@ -11,7 +11,8 @@ import { freePort } from "./helpers/sealedKeysRig.ts";
 
 /**
  * A watch or a phone that asks and waits is given her answer to that, over the real station: not
- * what she says meanwhile to another device, and not her late answer to the question before.
+ * what she says meanwhile to another device, and not her late answer to the question before. One
+ * that lost its connection while it waited may ask again, and she takes the question once.
  */
 
 const PASSWORD = "tea at midnight";
@@ -25,7 +26,14 @@ interface Said {
   json: Record<string, unknown>;
 }
 
-function post(port: number, path: string, body: unknown, pass: Record<string, string>): Promise<Said> {
+function post(
+  port: number,
+  path: string,
+  body: unknown,
+  pass: Record<string, string>,
+  /** Breaks the connection. */
+  line?: AbortSignal,
+): Promise<Said> {
   return new Promise((resolve, reject) => {
     const req = httpsRequest(
       {
@@ -34,6 +42,7 @@ function post(port: number, path: string, body: unknown, pass: Record<string, st
         path,
         method: "POST",
         rejectUnauthorized: false,
+        ...(line ? { signal: line } : {}),
         headers: { "Content-Type": "application/json", ...pass },
       },
       (res) => {
@@ -55,8 +64,13 @@ class OneAtATime {
   tell: (event: BrainEvent) => void = () => undefined;
   waiting: string[] = [];
   answering: string | null = null;
+  /** Everything she was given, in order. */
+  taken: string[] = [];
+  full = false;
 
   take(text: string): boolean {
+    if (this.full) return false;
+    this.taken.push(text);
     this.waiting.push(text);
     if (this.answering === null) this.begin();
     return true;
@@ -88,8 +102,10 @@ class OneAtATime {
 
 async function rig(): Promise<{
   brain: OneAtATime;
-  ask(text: string, waitForReplyMs?: number): Promise<Said>;
-  write(text: string): Promise<Said>;
+  ask(text: string, waitForReplyMs?: number, id?: unknown, line?: AbortSignal): Promise<Said>;
+  /** The same way in, from the other device. */
+  askThere(text: string, id: unknown): Promise<Said>;
+  write(text: string, id?: unknown): Promise<Said>;
 }> {
   const dir = await mkdtemp(join(tmpdir(), "astra-answers-"));
   const brain = new OneAtATime();
@@ -128,9 +144,10 @@ async function rig(): Promise<{
   const [asks, writes] = [await device("Galaxy Watch7"), await device("Pixel 9")];
   return {
     brain,
-    ask: (text, waitForReplyMs = 5_000) =>
-      post(port, "/api/companion/ptt", { text, waitForReplyMs }, asks),
-    write: (text) => post(port, "/say", { text }, writes),
+    ask: (text, waitForReplyMs = 5_000, id, line) =>
+      post(port, "/api/companion/ptt", { text, waitForReplyMs, id }, asks, line),
+    askThere: (text, id) => post(port, "/api/companion/ptt", { text, id }, writes),
+    write: (text, id) => post(port, "/say", { text, id }, writes),
   };
 }
 
@@ -201,5 +218,72 @@ describe("her answer goes to whoever asked", () => {
     brain.start();
     brain.end();
     expect((await answer).json["reply"]).toBe("about three");
+  });
+});
+
+describe("a question whose answer got lost on the way", () => {
+  const ID = "0b9f3c1e-6f0a-4f7e-9b53-1d2c7e8a4b60";
+
+  /** Asks, and loses the connection once she has the question. */
+  async function askAndLose(r: Awaited<ReturnType<typeof rig>>, text: string, id: unknown): Promise<void> {
+    const line = new AbortController();
+    const lost = r.ask(text, 5_000, id, line.signal).catch((error: Error) => error.name);
+    await vi.waitFor(() => expect(r.brain.taken).toEqual([text]));
+    line.abort();
+    expect(await lost).toBe("AbortError");
+  }
+
+  it("is taken once, and whoever asks again is given the answer to it", async () => {
+    const r = await rig();
+    await askAndLose(r, "add milk to my list", ID);
+    const again = r.ask("add milk to my list", 5_000, ID);
+    // The answer comes while it waits; asked again later still, it is the same one.
+    r.brain.start();
+    r.brain.end();
+    const answer = { status: 200, json: { status: "replied", reply: "about add milk to my list" } };
+    expect(await again).toMatchObject(answer);
+    expect(await r.ask("add milk to my list", 5_000, ID)).toMatchObject(answer);
+    expect(r.brain.taken).toEqual(["add milk to my list"]);
+  });
+
+  it("is taken once as well when it then comes as a written message, or the other way round", async () => {
+    const r = await rig();
+    await askAndLose(r, "add milk to my list", ID);
+    // At once, though her answer to it is still to come: a page gives up on a PC that keeps it waiting.
+    expect(await r.write("add milk to my list", ID)).toMatchObject({ status: 202, json: { ok: true } });
+    const other = `${ID}-2`;
+    expect((await r.write("and bread", other)).status).toBe(202);
+    expect(await r.ask("and bread", 5_000, other)).toMatchObject({
+      status: 202,
+      json: { status: "accepted", reply: "" },
+    });
+    expect(r.brain.taken).toEqual(["add milk to my list", "and bread"]);
+  });
+
+  it("is not answered to another device that asks with the same id", async () => {
+    const r = await rig();
+    await askAndLose(r, "what is my doctor's number?", ID);
+    r.brain.start();
+    r.brain.end();
+    const there = await r.askThere("what is my doctor's number?", ID);
+    expect(there).toMatchObject({ status: 202, json: { status: "accepted", transcript: "", reply: "" } });
+    expect(r.brain.taken).toHaveLength(1);
+  });
+
+  it("is taken the next time when she had no room for it", async () => {
+    const r = await rig();
+    r.brain.full = true;
+    expect((await r.ask("add milk to my list", 0, ID)).status).toBe(429);
+    r.brain.full = false;
+    expect((await r.ask("add milk to my list", 0, ID)).status).toBe(202);
+    expect(r.brain.taken).toEqual(["add milk to my list"]);
+  });
+
+  it("is another question when it has another id, or none that is one", async () => {
+    const r = await rig();
+    for (const id of [ID, `${ID}x`, undefined, undefined, "1", "1", 7, 7]) {
+      expect((await r.ask("once more", 0, id)).status).toBe(202);
+    }
+    expect(r.brain.taken).toHaveLength(8);
   });
 });

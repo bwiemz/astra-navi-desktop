@@ -78,8 +78,8 @@ export interface CompanionRoutesHost {
   getHandoffContinuity(): HandoffContinuityManager;
   readonly says: Tally;
   readonly talk: Pick<TalkPermissions, "carries">;
-  /** The messages she took, by device and by the id the device gave them. */
-  readonly takenSays: Taken;
+  /** The messages she took, whichever way they came in. */
+  readonly takenSays: Taken<TakenMessage>;
   readonly pttWaiters: PttWaiter[];
   readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[];
   readonly fallbackOfflineTurnIds: Set<string>;
@@ -96,6 +96,19 @@ export interface CompanionRoutesHost {
   pendingRecoveryProposals(): HybridRecoveryProposal[];
   broadcast(event: StationEvent): void;
   broadcastToTarget(event: StationEvent, targetDeviceId?: string, ownerOnly?: boolean): void;
+}
+
+/** What a device is told of the message it sent. */
+interface Told {
+  status: 200 | 202;
+  body: Record<string, unknown>;
+}
+
+export interface TakenMessage {
+  /** The device that sent it. */
+  readonly from: string;
+  /** Her answer, or that she has it when nobody waits for one or it takes too long. */
+  readonly told: Promise<Told>;
 }
 
 export interface CompanionStateSnapshot {
@@ -281,6 +294,23 @@ export function buildCompanionState(
   };
 }
 
+/** She has the message, and the answer comes later or elsewhere. */
+function accepted(host: CompanionRoutesHost, transcript: string): Told {
+  const moodSnap = host.moodChannel.snapshot();
+  return {
+    status: 202,
+    body: {
+      ok: true,
+      status: "accepted",
+      transcript,
+      reply: "",
+      mood: moodSnap.mood,
+      expression: moodSnap.expression,
+      at: new Date(host.now()).toISOString(),
+    },
+  };
+}
+
 export async function handleCompanionPttRoute(
   host: CompanionRoutesHost,
   request: IncomingMessage,
@@ -297,24 +327,29 @@ export async function handleCompanionPttRoute(
 
   const contentType =
     (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  let transcript: string;
+  let words: () => Promise<string>;
   let waitForReplyMs = 15_000;
+  let id: unknown;
   /** Set by a phone that passes on what was said to a watch: whose words they are. */
   let talkFor: unknown;
 
+  const { onVoice } = host.deps;
+  const heard = async (samples: Float32Array): Promise<string> =>
+    (await onVoice?.(samples, publicView(device)))?.replace(/\s+/g, " ") ?? "";
   if (contentType === "application/json") {
     const body = await readJsonWithLimit(request, MAX_PTT_JSON_BYTES);
     const rawWait = field(body, "waitForReplyMs");
     if (typeof rawWait === "number" && Number.isFinite(rawWait)) {
       waitForReplyMs = Math.max(0, Math.min(30_000, Math.trunc(rawWait)));
     }
+    id = field(body, "id");
     talkFor = field(body, "talkFor");
     const rawText = field(body, "text");
     const rawAudio = field(body, "audioBase64");
     if (typeof rawText === "string" && rawText.trim().length > 0) {
-      transcript = rawText.trim().slice(0, MAX_SAY_CHARS);
+      words = () => Promise.resolve(rawText);
     } else if (typeof rawAudio === "string" && rawAudio.trim().length > 0) {
-      if (!host.deps.onVoice) {
+      if (!onVoice) {
         throw new Refusal(503, "Voice notes are not available right now.");
       }
       const cleaned = rawAudio.replace(/\s+/g, "");
@@ -326,18 +361,17 @@ export async function handleCompanionPttRoute(
         throw new Refusal(413, "That voice clip is too long.");
       }
       const mimeType = String(field(body, "mimeType") ?? "audio/wav").toLowerCase();
-      const samples = await decodeAudioTo16kMono(audioBytes, mimeType).catch((err: unknown) => {
-        throw new Refusal(400, err instanceof Error ? err.message : "Could not decode audio.");
-      });
-      transcript = (await host.deps.onVoice(samples, publicView(device)))
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, MAX_SAY_CHARS);
+      words = async () =>
+        heard(
+          await decodeAudioTo16kMono(audioBytes, mimeType).catch((err: unknown) => {
+            throw new Refusal(400, err instanceof Error ? err.message : "Could not decode audio.");
+          }),
+        );
     } else {
       throw new Refusal(400, "Provide either text or audioBase64 for push-to-talk.");
     }
   } else if (contentType.startsWith("audio/")) {
-    if (!host.deps.onVoice) {
+    if (!onVoice) {
       throw new Refusal(503, "Voice notes are not available right now.");
     }
     const waitHeader = request.headers["x-wait-reply-ms"];
@@ -345,31 +379,55 @@ export async function handleCompanionPttRoute(
       waitForReplyMs = Math.max(0, Math.min(30_000, Number(waitHeader.trim())));
     }
     const raw = await readBinary(request, MAX_VOICE_BYTES);
-    const samples = await decodeAudioTo16kMono(raw, contentType).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : "Could not decode that voice note.";
-      throw new Refusal(/ffmpeg|Send voice notes as WAV/i.test(message) ? 415 : 400, message);
-    });
-    transcript = (await host.deps.onVoice(samples, publicView(device)))
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, MAX_SAY_CHARS);
+    words = async () =>
+      heard(
+        await decodeAudioTo16kMono(raw, contentType).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : "Could not decode that voice note.";
+          throw new Refusal(/ffmpeg|Send voice notes as WAV/i.test(message) ? 415 : 400, message);
+        }),
+      );
   } else {
     throw new Refusal(415, "Push-to-talk requires application/json or audio/*.");
   }
 
-  if (!transcript) {
-    throw new Refusal(422, "I could not make out any words in that push-to-talk request.");
-  }
-  if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
-  // It took a while to hear the words, and the permission may have been taken back meanwhile.
-  if (!pass.stillGood()) throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
-  // The phone's sign-in does not stand in for the watch's permission. No 401: the phone's is good.
-  if (talkFor !== undefined && !host.talk.carries(String(talkFor))) {
-    throw new Refusal(403, WATCH_MAY_NOT_TALK, "ask");
-  }
+  const mayStillTalk = (): void => {
+    if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
+    if (!pass.stillGood()) throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
+    // The phone's sign-in does not stand in for the watch's permission. No 401: the phone's is good.
+    if (talkFor !== undefined && !host.talk.carries(String(talkFor))) {
+      throw new Refusal(403, WATCH_MAY_NOT_TALK, "ask");
+    }
+  };
+  // Asked of a message that comes again too: what became of the first is not told to just anybody.
+  mayStillTalk();
+  const { from, told } = await host.takenSays.once(id, async () => {
+    const transcript = (await words()).trim().slice(0, MAX_SAY_CHARS);
+    if (!transcript) {
+      throw new Refusal(422, "I could not make out any words in that push-to-talk request.");
+    }
+    // It took a while to hear the words, and the permission may have been taken back meanwhile.
+    mayStillTalk();
+    const talkOnly = pass.is === "talk" || talkFor !== undefined;
+    return giveToHer(host, device, transcript, waitForReplyMs, talkOnly);
+  });
+  // Sent again by another device, she has it: the answer is for the one that asked first.
+  const { status, body } = from === device.id ? await told : accepted(host, "");
+  sendJson(response, status, body);
+}
 
+/** Ends when she has taken the words. What comes of them is wrapped, so as not to be waited for. */
+async function giveToHer(
+  host: CompanionRoutesHost,
+  device: StoredDevice,
+  transcript: string,
+  waitForReplyMs: number,
+  talkOnly: boolean,
+): Promise<TakenMessage> {
   const view = publicView(device);
-  const talkOnly = pass.is === "talk" || talkFor !== undefined;
+  const told = (what: Told | Promise<Told>): TakenMessage => ({
+    from: device.id,
+    told: Promise.resolve(what),
+  });
   if (!talkOnly && host.deps.onFastVoiceCommand && host.isOwnerDevice(device)) {
     const fast = await host.deps.onFastVoiceCommand({
       transcript,
@@ -385,17 +443,20 @@ export async function handleCompanionPttRoute(
       host.broadcastToTarget({ type: "reply-start" }, undefined, true);
       if (reply) host.broadcastToTarget({ type: "text", delta: reply }, undefined, true);
       host.broadcastToTarget({ type: "reply-end" }, undefined, true);
-      return sendJson(response, 200, {
-        ok: fast.ok,
-        status: "replied",
-        fastPath: true,
-        transcript,
-        reply,
-        ...(fast.earcon ? { earcon: fast.earcon } : {}),
-        ...(fast.telemetry ? { telemetry: fast.telemetry } : {}),
-        mood: moodSnap.mood,
-        expression: moodSnap.expression,
-        at: new Date(host.now()).toISOString(),
+      return told({
+        status: 200,
+        body: {
+          ok: fast.ok,
+          status: "replied",
+          fastPath: true,
+          transcript,
+          reply,
+          ...(fast.earcon ? { earcon: fast.earcon } : {}),
+          ...(fast.telemetry ? { telemetry: fast.telemetry } : {}),
+          mood: moodSnap.mood,
+          expression: moodSnap.expression,
+          at: new Date(host.now()).toISOString(),
+        },
       });
     }
   }
@@ -407,14 +468,17 @@ export async function handleCompanionPttRoute(
     host.broadcast({ type: "reply-start" });
     if (reply) host.broadcast({ type: "text", delta: reply });
     host.broadcast({ type: "reply-end" });
-    return sendJson(response, 200, {
-      ok: true,
-      status: "replied",
-      transcript,
-      reply,
-      mood: moodSnap.mood,
-      expression: moodSnap.expression,
-      at: new Date(host.now()).toISOString(),
+    return told({
+      status: 200,
+      body: {
+        ok: true,
+        status: "replied",
+        transcript,
+        reply,
+        mood: moodSnap.mood,
+        expression: moodSnap.expression,
+        at: new Date(host.now()).toISOString(),
+      },
     });
   }
 
@@ -449,30 +513,21 @@ export async function handleCompanionPttRoute(
   }
   host.broadcast({ type: "said", text: transcript, from: device.name });
 
-  if (!waiterPromise) {
-    const moodSnap = host.moodChannel.snapshot();
-    return sendJson(response, 202, {
-      ok: true,
-      status: "accepted",
-      transcript,
-      reply: "",
-      mood: moodSnap.mood,
-      expression: moodSnap.expression,
-      at: new Date(host.now()).toISOString(),
-    });
-  }
-
-  const waited = await waiterPromise;
-  const moodSnap = host.moodChannel.snapshot();
-  sendJson(response, waited.timedOut ? 202 : 200, {
-    ok: true,
-    status: waited.timedOut ? "accepted" : "replied",
-    transcript,
-    reply: withoutSecrets(redactDataImageUris(waited.reply)),
-    mood: waited.mood ?? moodSnap.mood,
-    expression: moodExpressionLabel(waited.mood ?? moodSnap.mood),
-    at: new Date(host.now()).toISOString(),
-  });
+  if (!waiterPromise) return told(accepted(host, transcript));
+  return told(
+    waiterPromise.then((waited) => ({
+      status: waited.timedOut ? 202 : 200,
+      body: {
+        ok: true,
+        status: waited.timedOut ? "accepted" : "replied",
+        transcript,
+        reply: withoutSecrets(redactDataImageUris(waited.reply)),
+        mood: waited.mood,
+        expression: moodExpressionLabel(waited.mood),
+        at: new Date(host.now()).toISOString(),
+      },
+    })),
+  );
 }
 
 export async function handleCompanionDndRoute(
@@ -749,29 +804,23 @@ export async function handleSayRoute(
   }
   // Still paired? It could have been removed on the PC while the message was arriving.
   if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
-  // A device that did not hear the answer sends its message again, with the same id.
-  const given = field(body, "id");
-  const taken =
-    typeof given === "string" && /^[\w-]{8,64}$/.test(given) ? `${device.id} ${given}` : null;
-  if (taken !== null && host.takenSays.has(taken)) {
-    sendJson(response, 202, { ok: true });
-    return;
-  }
-  if (!host.deps.onSay(text, publicView(device))) {
-    throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
-  }
-  if (taken !== null) host.takenSays.add(taken);
-  // Her reply arrives after this, so it lands beneath the message it answers.
-  if (host.isOwnerDevice(device)) {
-    host.getHandoffContinuity().recordThreadTurn({
-      role: "user",
-      source: "mobile",
-      from: device.name,
-      text,
-      emit: false,
-    });
-  }
-  host.broadcast({ type: "said", text, from: device.name });
+  await host.takenSays.once(field(body, "id"), async () => {
+    if (!host.deps.onSay(text, publicView(device))) {
+      throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
+    }
+    // Her reply arrives after this, so it lands beneath the message it answers.
+    if (host.isOwnerDevice(device)) {
+      host.getHandoffContinuity().recordThreadTurn({
+        role: "user",
+        source: "mobile",
+        from: device.name,
+        text,
+        emit: false,
+      });
+    }
+    host.broadcast({ type: "said", text, from: device.name });
+    return { from: device.id, told: Promise.resolve(accepted(host, text)) };
+  });
   sendJson(response, 202, { ok: true });
 }
 

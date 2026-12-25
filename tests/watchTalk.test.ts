@@ -400,6 +400,54 @@ describe("a watch that is allowed to talk to her", () => {
     expect(r.heard).toEqual([]);
   });
 
+  it("is heard once when its words come over the phone too, because the PC's answer got lost", async () => {
+    const r = await rig();
+    const session = await letIn(r);
+    const said = { text: "add milk to my list", id: "0b9f3c1e-6f0a-4f7e-9b53-1d2c7e8a4b60" };
+    const talkFor = createHash("sha256").update(session).digest("hex");
+    const direct = (): Promise<Reply> =>
+      call(r.port, "POST /api/companion/ptt", { token: r.watch.token, session }, said);
+    const passOn = (): Promise<Reply> =>
+      call(r.port, "POST /api/companion/ptt", r.phone, { ...said, talkFor, waitForReplyMs: 0 });
+
+    expect((await direct()).status).toBe(200);
+    // The phone learns that she has it, and nothing of what she said to the watch.
+    expect(await passOn()).toMatchObject({ status: 202, json: { status: "accepted", reply: "" } });
+    expect(await direct()).toMatchObject({ json: { reply: "You said: add milk to my list" } });
+    expect(r.heard).toEqual(["add milk to my list"]);
+
+    // An id she knows is no way in: the watch has to be allowed each time.
+    r.station.endTalk(r.watch.id);
+    expect((await passOn()).status).toBe(403);
+    expect((await direct()).status).toBe(401);
+  });
+
+  it("is heard once when it sends a recording again while the first is still being written down", async () => {
+    const written: (() => void)[] = [];
+    const r = await rig({
+      onVoice: () => new Promise((resolve) => written.push(() => resolve("add milk to my list"))),
+    });
+    const session = await letIn(r);
+    const send = (): Promise<Reply> =>
+      call(
+        r.port,
+        "POST /api/companion/ptt",
+        { token: r.watch.token, session },
+        { audioBase64: wav().toString("base64"), mimeType: "audio/wav", id: "recording-0001" },
+      );
+    const first = send();
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    const again = send();
+    // Long enough for the second to have got as far as the first.
+    await call(r.port, "GET /api/companion/state", { token: r.watch.token });
+    written.forEach((done) => done());
+    for (const answer of [await first, await again]) {
+      expect(answer).toMatchObject({ status: 200, json: { transcript: "add milk to my list" } });
+    }
+    expect(written).toHaveLength(1);
+    expect(r.heard).toEqual(["add milk to my list"]);
+  });
+
   it("is not heard any more when that ends while its words are being written down", async () => {
     const written: (() => void)[] = [];
     const r = await rig({
