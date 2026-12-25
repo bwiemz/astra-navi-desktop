@@ -70,6 +70,47 @@ describe("how the commands of a line hang together", () => {
   });
 });
 
+describe("the folders a loop may be in", () => {
+  /** Where `ls` looks, with `*` in front when it may be any folder below that one as well. */
+  const listed = (line: string): string[] => {
+    // Something ran before, so that a folder that is not there may have been made.
+    const { reaches } = commandReach(`touch x; ${line}`, "/w/x/y/z", "/root", false);
+    const paths = reaches.flatMap(({ choices }) =>
+      choices.flat().map(({ path, rest }) => (rest.length > 0 ? `*${path}` : path)),
+    );
+    return [...new Set(paths)].filter((path) => !path.endsWith("/ls")).sort();
+  };
+
+  it("are each of them for the first rounds, and then any there may be", () => {
+    expect(listed("for d in a b; do (cd $d && ls .); done")).toEqual(["/w/x/y/z/a", "/w/x/y/z/b"]);
+    expect(listed("while true; do ls .; done")).toEqual(["/w/x/y/z"]);
+    expect(listed("while true; do ls .; cd sub; done")).toEqual(
+      expect.arrayContaining(["/w/x/y/z", "/w/x/y/z/sub", "*/w/x/y/z"]),
+    );
+    expect(listed("while true; do cd ..; ls .; done")).toEqual(
+      expect.arrayContaining(["/w/x/y", "/w/x", "*/w"]),
+    );
+  });
+
+  it("take in what a round before has put in a variable", () => {
+    expect(listed("d=a; for i in 1 2; do ls $d; d=b; done")).toEqual(["/w/x/y/z/a", "/w/x/y/z/b"]);
+  });
+
+  it("are the ones the shell itself has names for", () => {
+    expect(listed("cd a && ls ~-")).toEqual(["/w/x/y/z"]);
+    expect(listed("cd a && ls ~+/b")).toEqual(["/w/x/y/z/a/b"]);
+    expect(listed("cd a && ls ./~-")).toEqual(["/w/x/y/z/a/~-"]);
+    expect(listed("cd a && ls '~-'")).toEqual(["/w/x/y/z/a/~-"]);
+    expect(listed("cd a && ls $PWD/b")).toEqual(["/w/x/y/z/a/b"]);
+    expect(listed("cd a && ls $(cd .. && pwd)")).toEqual(["/w/x/y/z"]);
+  });
+
+  it("are not lost when there are many", () => {
+    const maybe = Array.from({ length: 40 }, (_, i) => `[ -f x ] && cd /w/${i}`).join("; ");
+    expect(listed(`${maybe}; ls .`)).toEqual(["*/w"]);
+  });
+});
+
 describe("a line made to be costly", () => {
   // Each would be 2^30 words, or thousands of commands inside one another, if written out.
   it.each([
@@ -84,6 +125,18 @@ describe("a line made to be costly", () => {
     ["brackets", `${"( ".repeat(500)}a`],
     ["substitutions", `echo ${"$(echo ".repeat(500)}`],
     ["conditions", "if a; then ".repeat(3_000)],
+    [
+      "loops that each go to another folder",
+      `touch x; ${"for i in 1 2; do cd a$i; ".repeat(9)}ls${"; done".repeat(9)}`,
+    ],
+    [
+      "loops around a folder that is read",
+      `touch x; ${"while read x; do ".repeat(12)}cd $x${"; done".repeat(12)}`,
+    ],
+    [
+      "choices of a folder one after the other",
+      `touch x; ${Array.from({ length: 200 }, (_, i) => `if [ -d b${i} ]; then cd b${i}; fi`).join("; ")}; cat *`,
+    ],
     ["folders", `${Array.from({ length: 300 }, (_, i) => `cd a${i}`).join(" || ")}; cat *`],
   ])("is read quickly: %s", (_what, line) => {
     const began = performance.now();
@@ -94,6 +147,10 @@ describe("a line made to be costly", () => {
   it("says so when it is not read to its end", () => {
     const deep = `${"echo $(".repeat(40)}cat x${")".repeat(40)}`;
     expect(commandReach(deep, "/tmp", "/root", false).complete).toBe(false);
+    const long = Array.from({ length: 9_000 }, (_, i) => `cat f${i}`).join("; ");
+    expect(commandReach(long, "/tmp", "/root", false).complete).toBe(false);
+    const many = Array.from({ length: 900 }, (_, i) => `cat f${i}`).join(" && ");
+    expect(commandReach(many, "/tmp", "/root", false).complete).toBe(true);
     expect(commandReach("echo $(echo $(cat x))", "/tmp", "/root", false).complete).toBe(true);
   });
 });

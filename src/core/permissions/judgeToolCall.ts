@@ -51,7 +51,7 @@ async function evaluateCoreVerdict(
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
-  const mayInclude = await checkToolCallExclusions(toolName, input, context);
+  const doubt = await checkToolCallExclusions(toolName, input, context);
   const seq = askSequenceGuard(toolName, input, context);
   if (seq?.blocked) {
     throw new Error(
@@ -59,7 +59,7 @@ async function evaluateCoreVerdict(
     );
   }
   const ruled = await evaluateRuleVerdict(toolName, input, context);
-  const verdict = mayInclude === null ? ruled : askedForPrivacy(ruled, mayInclude);
+  const verdict = doubt === null ? ruled : askedForPrivacy(ruled, doubt.notice);
   // Whatever may change files may also make a folder the privacy rules name.
   if (verdict.decision !== "allow") context.exclusionPolicy?.forgetFolders();
   return seq?.stepUpRequired ? withSequenceStepUp(verdict, seq, toolName) : verdict;

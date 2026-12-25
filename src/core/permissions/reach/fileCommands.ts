@@ -15,12 +15,16 @@ export interface Input {
   piped: boolean;
   /** The names it may hold; `ANY` when that is not known. */
   names: readonly string[];
+  /** All of it, when the line itself says what it is. */
+  text?: string;
 }
 
 export interface FileReading {
   operands: Operand[];
   /** The names the command prints, for what comes after it; left out when not known. */
   prints?: readonly string[];
+  /** All that it prints, when the line itself says so. */
+  text?: string;
 }
 
 const GREP_FLAGS: FlagSpec = {
@@ -139,6 +143,28 @@ export function readsFiles(verb: string): boolean {
 }
 
 const HERE = ".";
+/** How a program is told to go through the links it meets in a folder. */
+const LINK_FLAGS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["rg", ["L", "follow"]],
+  ["ag", ["f", "follow"]],
+  ["ack", ["follow"]],
+  ["fd", ["L", "follow"]],
+  ["tree", ["l"]],
+  ["du", ["L", "dereference"]],
+  ["ls", ["L", "dereference"]],
+  ["tar", ["h", "dereference"]],
+  ["cp", ["L", "dereference"]],
+  ["rsync", ["L", "k", "copy-links", "copy-unsafe-links", "copy-dirlinks"]],
+]);
+
+/** What an operand says when links below it are gone through as well. */
+function links(follows: boolean): Pick<Operand, "followsLinks"> {
+  return follows ? { followsLinks: true } : {};
+}
+
+function toldToFollow(verb: string, read: ReadArgs): Pick<Operand, "followsLinks"> {
+  return links(read.has(...(LINK_FLAGS.get(verb) ?? [])));
+}
 
 /** `grep`, `rg` and their like: a pattern, then files and folders. */
 function search(verb: string, args: readonly string[], input: Input): FileReading {
@@ -165,6 +191,7 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
   const depth = numberOf(
     read.values("max-depth", "maxdepth", "depth", ...(verb === "rg" ? ["d"] : [])),
   );
+  const follows = isGrep ? links(read.has("R", "dereference-recursive")) : toldToFollow(verb, read);
   const operands: Operand[] = patternFiles.map((text) => ({ text }));
   // Flags that are known only as the line runs may make it look through folders.
   const mayRecurse = !recursive && args.some((arg) => arg === ANY);
@@ -172,7 +199,7 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
     if (text === "-") continue;
     operands.push({
       text,
-      ...(recursive || mayRecurse ? { whole: true } : {}),
+      ...(recursive || mayRecurse ? { whole: true, ...follows } : {}),
       ...(mayRecurse ? { unsure: true } : {}),
       ...(depth === null ? {} : { maxDepth: depth }),
     });
@@ -190,7 +217,12 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
   }
   // `grep -r` never reads what is piped to it; the others do, but for a list of files.
   if (input.piped && !isGrep && !listsFiles) return { operands, prints: input.names };
-  operands.push({ text: HERE, whole: true, ...(depth === null ? {} : { maxDepth: depth }) });
+  operands.push({
+    text: HERE,
+    whole: true,
+    ...follows,
+    ...(depth === null ? {} : { maxDepth: depth }),
+  });
   return { operands, ...(depth === null ? { prints: [SEEN] } : {}) };
 }
 
@@ -203,21 +235,30 @@ function numberOf(values: readonly string[]): number | null {
 function find(args: readonly string[]): FileReading {
   if (args.some((arg) => /^--?(?:version|help)$/.test(arg))) return { operands: [] };
   let at = 0;
-  while (/^-(?:[HLP]|O\d?|D)$/.test(args[at] ?? "")) at += args[at] === "-D" ? 2 : 1;
+  let follows = args.includes("-follow");
+  for (; /^-(?:[HLP]|O\d?|D)$/.test(args[at] ?? ""); at += args[at] === "-D" ? 2 : 1) {
+    if (/^-[HLP]$/.test(args[at] ?? "")) follows = args[at] === "-L";
+  }
   const roots: string[] = [];
   for (; at < args.length && !/^(?:-.|[(!,])/.test(args[at] ?? ""); at += 1)
     roots.push(args[at] ?? "");
   if (roots.length === 0) roots.push(HERE);
   const depthAt = args.indexOf("-maxdepth");
-  return walked(roots, depthAt === -1 ? null : numberOf([args[depthAt + 1] ?? ""]));
+  const depth = depthAt === -1 ? null : numberOf([args[depthAt + 1] ?? ""]);
+  return walked(roots, depth, links(follows));
 }
 
 /** Folders listed all the way down, or to `depth`. */
-function walked(folders: readonly string[], depth: number | null): FileReading {
+function walked(
+  folders: readonly string[],
+  depth: number | null,
+  follows: Pick<Operand, "followsLinks">,
+): FileReading {
   return {
     operands: folders.map((text) => ({
       text,
       whole: true,
+      ...follows,
       ...(depth === null ? {} : { maxDepth: depth }),
     })),
     prints:
@@ -240,6 +281,7 @@ function fd(args: readonly string[]): FileReading {
   const reading = walked(
     folders.length > 0 ? folders : base.length > 0 ? base : [HERE],
     numberOf(read.values("d", "max-depth", "exact-depth")),
+    toldToFollow("fd", read),
   );
   // It says only the names that fit its pattern, and those may all be elsewhere.
   if ((read.operands[0] ?? ".") === ".") return reading;
@@ -269,13 +311,14 @@ function tar(args: readonly string[]): FileReading {
   ); // prettier-ignore
   if (!packs) return { operands: [] };
   const operands: Operand[] = [];
+  const how = { whole: true, ...toldToFollow("tar", read) };
   let from = "";
   for (const item of read.items) {
-    if ("operand" in item) operands.push({ text: inFolder(from, item.operand), whole: true });
+    if ("operand" in item) operands.push({ text: inFolder(from, item.operand), ...how });
     else if (item.flag === "C" || item.flag === "directory")
       from = inFolder(from, item.value ?? "");
     else if (item.flag === "T" || item.flag === "files-from") {
-      operands.push({ text: inFolder(from, ANY), whole: true });
+      operands.push({ text: inFolder(from, ANY), ...how });
     }
   }
   return { operands };
@@ -296,10 +339,11 @@ function zip(args: readonly string[]): FileReading {
   }
   const read = new ReadArgs(words, ZIP_FLAGS);
   const whole = read.has("r", "R", "recurse-paths", "recurse-patterns");
+  const how = { whole, ...links(whole && !read.has("y", "symlinks")) };
   const operands: Operand[] = read.operands
     .slice(1)
-    .map((text) => (text === "@" ? { text: ANY, whole } : { text, whole }));
-  if (read.has("@")) operands.push({ text: ANY, whole });
+    .map((text) => ({ text: text === "@" ? ANY : text, ...how }));
+  if (read.has("@")) operands.push({ text: ANY, ...how });
   return { operands };
 }
 
@@ -316,10 +360,11 @@ function copy(verb: string, args: readonly string[]): FileReading {
     (verb === "cp" && read.has("R"));
   const intoFlag = verb === "cp" || verb === "mv" ? read.has("t", "target-directory") : false;
   const sources = intoFlag ? read.operands : read.operands.slice(0, -1);
+  const how = { whole, ...(verb === "scp" ? links(whole) : toldToFollow(verb, read)) };
   const operands: Operand[] = sources
     .filter((text) => !/^(?:[\w.@-]{2,}:|rsync:\/\/)/.test(text))
-    .map((text) => ({ text, whole }));
-  if (read.has("files-from")) operands.push({ text: ANY, whole });
+    .map((text) => ({ text, ...how }));
+  if (read.has("files-from")) operands.push({ text: ANY, ...how });
   return { operands };
 }
 
@@ -345,7 +390,11 @@ const WALKS: ReadonlyMap<string, Walk> = new Map<string, Walk>([
       const read = new ReadArgs(args, TREE_FLAGS);
       if (read.has("version", "help")) return { operands: [] };
       const folders = read.operands;
-      return walked(folders.length > 0 ? folders : [HERE], numberOf(read.values("L")));
+      return walked(
+        folders.length > 0 ? folders : [HERE],
+        numberOf(read.values("L")),
+        toldToFollow("tree", read),
+      );
     },
   ],
   [
@@ -355,7 +404,7 @@ const WALKS: ReadonlyMap<string, Walk> = new Map<string, Walk>([
       if (read.has("version", "help")) return { operands: [] };
       const folders = read.operands.length > 0 ? read.operands : [HERE];
       if (read.has("s", "summarize")) return { operands: folders.map((text) => ({ text })) };
-      return walked(folders, numberOf(read.values("d", "max-depth")));
+      return walked(folders, numberOf(read.values("d", "max-depth")), toldToFollow("du", read));
     },
   ],
   [
@@ -370,7 +419,9 @@ const WALKS: ReadonlyMap<string, Walk> = new Map<string, Walk>([
     "7z",
     (args) => ({
       operands: /^[au]$/.test(args[0] ?? "")
-        ? new ReadArgs(args.slice(1), {}).operands.slice(1).map((text) => ({ text, whole: true }))
+        ? new ReadArgs(args.slice(1), {}).operands
+            .slice(1)
+            .map((text) => ({ text, whole: true, ...links(!args.includes("-snl")) }))
         : [],
     }),
   ],
@@ -384,7 +435,7 @@ function list(args: readonly string[]): FileReading {
     return { operands: named.map((text) => ({ text })), prints: named.length > 0 ? named : [HERE] };
   }
   const folders = named.length > 0 ? named : [HERE];
-  if (read.has("R", "recursive")) return walked(folders, null);
+  if (read.has("R", "recursive")) return walked(folders, null, toldToFollow("ls", read));
   return {
     operands: folders.map((text) => ({ text, lists: true })),
     prints: [STAR, `.${STAR}`, ...named.filter(hasMark)],
@@ -405,9 +456,10 @@ export function fileReading(
     const scriptFlags = SCRIPT_FIRST.get(verb);
     const files = read.operands.slice(scriptFlags && !read.has(...scriptFlags) ? 1 : 0);
     const whole = /^(?:diff|colordiff)$/.test(verb) && read.has("r", "recursive");
+    const how = { whole, ...links(whole && !read.has("no-dereference")) };
     const passes = files.length === 0 && input.piped && FILTERS.has(verb);
     return {
-      operands: files.filter((text) => text !== "-").map((text) => ({ text, whole })),
+      operands: files.filter((text) => text !== "-").map((text) => ({ text, ...how })),
       ...(passes ? { prints: input.names } : {}),
     };
   }
@@ -420,7 +472,10 @@ export function fileReading(
   }
   if (verb === "echo" || verb === "printf") {
     const words = args.filter((arg) => !/^-[neE]+$/.test(arg));
+    // `printf` writes its words one after the other; lines apart, each is read for itself.
+    const text = words.join(verb === "printf" ? "\n" : " ").replaceAll("\\n", "\n");
     return {
+      ...(hasMark(text) ? {} : { text }),
       operands: words
         .filter((text) => hasMark(text) && !text.includes(ANY))
         .map((text) => ({ text, lists: false })),
