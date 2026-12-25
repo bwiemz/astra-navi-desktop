@@ -15,7 +15,7 @@ import type {
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
 } from "../../shared/nativeVoiceIpc.ts";
-import type { VoiceBackend } from "./backend.ts";
+import { HEARD_WHOLE, type SpeechContext, type VoiceBackend } from "./backend.ts";
 import {
   ExpressiveGpuTtsBackend,
   selectStreamingTtsTier,
@@ -125,6 +125,17 @@ export interface SpeechRequest {
   /** Enforce receipt verification for autonomous/model-generated completion claims (default false for direct caller-supplied TTS). */
   enforceToolReceipts?: boolean;
   signal?: AbortSignal;
+  /**
+   * Given every clause as soon as it is made, in order; the whole is returned all the same. It
+   * must only take the sound: the next request waits for this one. A request that fails after some
+   * parts were given is still refused, so what was given is then not all of it.
+   */
+  onPart?: (samples: Float32Array, sampleRate: number) => void;
+  /**
+   * The parts are played as they come. The start of a long first clause may then be cut off to be
+   * heard sooner, which costs a little of its flow.
+   */
+  heardAsMade?: boolean;
 }
 
 export interface Speech {
@@ -545,16 +556,20 @@ export class DaemonVoice {
     const parts: Float32Array[] = [];
     let total = 0;
     let sampleRate = 24_000;
+    let heardUntil = 0;
+    const context: SpeechContext = request.heardAsMade
+      ? { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) }
+      : HEARD_WHOLE;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
       const stream =
         typeof plan.backend.synthesizeStream === "function"
-          ? plan.backend.synthesizeStream(plan.text, plan.language)
+          ? plan.backend.synthesizeStream(plan.text, plan.language, undefined, context)
           : (async function* () {
               const spoken = await plan.backend.synthesize(plan.text, plan.language);
               yield { chunkIndex: 0, text: plan.text, ...spoken };
             })();
-      for await (const chunk of stream) {
+      const goOn = (): void => {
         if (this.disposed) {
           throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
         }
@@ -565,6 +580,9 @@ export class DaemonVoice {
         ) {
           throw cancelled();
         }
+      };
+      for await (const chunk of stream) {
+        goOn();
         if (parts.length === 0) sampleRate = chunk.sampleRate;
         total += chunk.samples.length;
         if (total > maxSamples) {
@@ -574,6 +592,11 @@ export class DaemonVoice {
           );
         }
         parts.push(chunk.samples);
+        heardUntil =
+          Math.max(performance.now(), heardUntil) + (chunk.samples.length / chunk.sampleRate) * 1000;
+        if (chunk.samples.length > 0) request.onPart?.(chunk.samples, chunk.sampleRate);
+        // Whoever takes the parts may have ended the request: the next clause is then not made.
+        goOn();
       }
       if (total === 0) {
         // Said as a failure: an empty sound handed back would look like speech that worked.
