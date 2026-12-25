@@ -989,7 +989,15 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
     const session = String(signed.json["session"]);
 
     const ws = await connectVoiceWs({ port, token, session });
-    ws.sendText({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20 });
+    // Reply audio is sent to a raw Opus client only when it asks what it will be (the PC sends PCM16).
+    ws.sendText({
+      type: "start",
+      codec: "opus",
+      sampleRate: 48_000,
+      frameMs: 20,
+      replyCodec: "pcm16",
+      replySampleRate: 24_000,
+    });
     await ws.waitForFrame((f) => f.opcode === 0x1 && f.payload.toString("utf8").includes('"started"'));
     ws.sendBinary(encodeVoiceAudioFrame("opus", 1, silentOpusPacket));
     ws.sendBinary(encodeVoiceAudioFrame("opus", 2, silentOpusPacket));

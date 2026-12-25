@@ -471,12 +471,15 @@ export interface StationDeps {
     packets: readonly Buffer[],
     opts: { sampleRate: number; frameMs: number; signal: AbortSignal },
   ): Promise<Float32Array>;
-  /** Optional voice reply synthesizer returning binary reply frames streamed before `reply-end`. */
+  /**
+   * Optional voice reply synthesizer returning the reply's sound, streamed before `reply-end`:
+   * frames of 16-bit little-endian mono PCM at `sampleRate`.
+   */
   synthesizeVoiceReply?(
     replyText: string,
     opts: {
-      codec: "opus" | "pcm16";
-      sampleRate: 48_000 | 16_000;
+      codec: "pcm16";
+      sampleRate: 48_000 | 24_000 | 16_000;
       frameMs: number;
       preferZeroVramTts: boolean;
       signal: AbortSignal;

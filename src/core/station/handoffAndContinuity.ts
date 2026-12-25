@@ -993,10 +993,10 @@ export async function handleVoiceStreamTurn(
   if (!transcript || turn.signal.aborted) return;
 
   const synthesizeReply = async (replyText: string) => {
-    if (!replyText || !host.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
+    const format = turn.replyFormat;
+    if (!replyText || !format || !host.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
     return host.deps.synthesizeVoiceReply(replyText, {
-      codec: turn.codec,
-      sampleRate: turn.sampleRate,
+      ...format,
       frameMs: turn.frameMs,
       preferZeroVramTts: turn.preferZeroVramTts,
       signal: turn.signal,
@@ -1023,7 +1023,7 @@ export async function handleVoiceStreamTurn(
       return {
         transcript,
         reply,
-        ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+        ...(audioChunks ? { audioChunks, codec: "pcm16" } : {}),
       };
     }
   }
@@ -1042,7 +1042,7 @@ export async function handleVoiceStreamTurn(
     return {
       transcript,
       reply,
-      ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+      ...(audioChunks ? { audioChunks, codec: "pcm16" } : {}),
     };
   }
   if (host.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {

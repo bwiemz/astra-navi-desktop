@@ -52,6 +52,8 @@ import org.json.JSONObject;
  *   <li>Encodes and decodes 20 ms mono Opus frames via framework {@link MediaCodec}
  *       ({@link MediaFormat#MIMETYPE_AUDIO_OPUS}, 48 kHz = 960 samples = 1920 B PCM16), with clean
  *       PCM16 fallback when an emulator lacks a software Opus codec.
+ *   <li>Asks for her spoken reply as PCM16 and plays it as what the Station's {@code started}
+ *       event says it is, never as what this phone sends itself.
  *   <li>Uses {@link MediaRecorder.AudioSource#VOICE_COMMUNICATION} + {@link AcousticEchoCanceler},
  *       API 31+ Bluetooth HFP/LE Audio routing via {@link AudioManager#setCommunicationDevice},
  *       and instant {@link #triggerBargeIn()} ({@code AudioTrack.pause(); AudioTrack.flush();} +
@@ -80,6 +82,8 @@ final class OpusVoiceStreamClient {
     static final int PCM_FALLBACK_FRAME_BYTES =
             ((PCM_FALLBACK_SAMPLE_RATE * FRAME_DURATION_MS) / 1000) * 2; // 640
     private static final int OPUS_BITRATE_BPS = 24_000;
+    /** The rate her voice is made at, so the reply is asked for as it is. */
+    static final int REPLY_SAMPLE_RATE = 24_000;
 
     static final int CLOSE_NORMAL = 1000;
     static final int CLOSE_POLICY_VIOLATION = 1008;
@@ -152,12 +156,15 @@ final class OpusVoiceStreamClient {
     private volatile Thread captureThread;
     private volatile String activeCodec = "opus";
     private volatile int activeSampleRate = OPUS_SAMPLE_RATE;
+    /** What the Station says her reply is sent as; empty while it has not said. */
+    private volatile String replyCodec = "";
+    private volatile int replySampleRate;
 
     private MediaCodec opusEncoder;
     private MediaCodec opusDecoder;
     private AudioRecord audioRecord;
     private AcousticEchoCanceler aec;
-    private AudioTrack audioTrack;
+    private volatile ReplyPlayer replyPlayer;
     private int savedAudioMode = AudioManager.MODE_INVALID;
     private boolean commDeviceBound;
     private long encoderPtsUs;
@@ -482,7 +489,8 @@ final class OpusVoiceStreamClient {
                 return true;
             }
             return false;
-        } catch (IOException err) {
+        } catch (IOException | IllegalStateException err) {
+            // A codec that breaks says so with an IllegalStateException, on this thread of ours.
             Log.w(TAG, "Failed to send audio frame err=" + err.getClass().getSimpleName());
             return false;
         }
@@ -500,23 +508,14 @@ final class OpusVoiceStreamClient {
     }
 
     /**
-     * Instant barge-in: flushes local {@link AudioTrack} output immediately (without zero-muting
-     * volume so hardware AEC reference remains intact) and emits {@code {"type":"interrupt"}}.
+     * Instant barge-in: empties what is still to play and flushes the {@link AudioTrack} (without
+     * zero-muting volume so hardware AEC reference remains intact), and emits
+     * {@code {"type":"interrupt"}}. What the Station sent before it heard of it is not played.
      */
     void triggerBargeIn() {
         bargeInSent.set(true);
-        synchronized (audioLock) {
-            if (audioTrack != null) {
-                try {
-                    if (audioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
-                        audioTrack.pause();
-                    }
-                    audioTrack.flush();
-                } catch (IllegalStateException ignored) {
-                    // track already torn down
-                }
-            }
-        }
+        ReplyPlayer player = this.replyPlayer;
+        if (player != null) player.cut();
         if (active.get()) {
             try {
                 sendTextFrame("{\"type\":\"interrupt\"}");
@@ -647,7 +646,9 @@ final class OpusVoiceStreamClient {
                             .put("codec", activeCodec)
                             .put("sampleRate", activeSampleRate)
                             .put("frameMs", FRAME_DURATION_MS)
-                            .put("raw", true);
+                            .put("raw", true)
+                            .put("replyCodec", "pcm16")
+                            .put("replySampleRate", REPLY_SAMPLE_RATE);
             sendTextFrame(start.toString());
         } catch (Exception err) {
             throw new IOException("Failed to build start control frame", err);
@@ -861,7 +862,16 @@ final class OpusVoiceStreamClient {
                 String lane = obj.optString("lane", "default");
                 String reason = obj.optString("reason", "");
                 if (listener != null) listener.onLaneChanged(lane, reason);
+            } else if ("started".equals(type)) {
+                bargeInSent.set(false);
+                String codec = obj.optString("replyCodec", "");
+                int rate = obj.optInt("replySampleRate", 0);
+                if (!codec.isEmpty() && rate > 0) {
+                    replySampleRate = rate;
+                    replyCodec = codec;
+                }
             } else if ("interrupted".equals(type)) {
+                bargeInSent.set(false);
                 if (listener != null) listener.onInterrupted();
             } else if ("reply-end".equals(type)
                     || "done".equals(type)
@@ -878,15 +888,23 @@ final class OpusVoiceStreamClient {
     }
 
     private void handleIncomingAudioFrame(byte[] packet) {
-        if (packet == null || packet.length == 0) return;
-        byte[] pcmBytes = "opus".equals(activeCodec) ? decodeOpusFrame(packet) : packet;
+        // After a barge-in, what still arrives is the rest of the reply he cut off.
+        if (packet == null || packet.length == 0 || bargeInSent.get()) return;
+        String codec = replyCodec;
+        byte[] pcmBytes = null;
+        if ("pcm16".equals(codec)) {
+            pcmBytes = packet;
+        } else if ("opus".equals(codec)) {
+            pcmBytes = decodeOpusFrame(packet);
+        }
         if (pcmBytes == null || pcmBytes.length == 0) return;
         int frames = receivedAudioFrames.incrementAndGet();
         long totalBytes = receivedAudioBytes.addAndGet(pcmBytes.length);
         if (frames == 1 || frames % 25 == 0) {
             Log.i(TAG, "Received audio frames=" + frames + " bytes=" + totalBytes);
         }
-        playPcmChunk(pcmBytes);
+        ReplyPlayer player = this.replyPlayer;
+        if (player != null) player.play(pcmBytes, replySampleRate);
         if (listener != null) {
             listener.onAudioReplyChunk(pcmBytes.length, frames);
         }
@@ -949,8 +967,12 @@ final class OpusVoiceStreamClient {
                 this.activeCodec = "pcm16";
                 this.activeSampleRate = PCM_FALLBACK_SAMPLE_RATE;
             }
-            this.audioTrack = createStreamingAudioTrack(this.activeSampleRate);
         }
+        // A Station from before it said what it sends always sends PCM16 at the rate of the turn.
+        // It fits a PCM16 turn; in an Opus turn it would be taken for Opus, so nothing is played.
+        this.replyCodec = opusReady ? "" : "pcm16";
+        this.replySampleRate = this.activeSampleRate;
+        this.replyPlayer = new ReplyPlayer(TrackOutput::open);
     }
 
     private static MediaCodec createOpusEncoder() throws IOException {
@@ -1053,6 +1075,16 @@ final class OpusVoiceStreamClient {
     }
 
     private byte[] decodeOpusFrame(byte[] opusPacket) {
+        try {
+            return decodeOpus(opusPacket);
+        } catch (IllegalStateException broken) {
+            // One frame a codec cannot take must not end the call, nor the app.
+            Log.w(TAG, "Opus frame not decoded err=" + broken.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private byte[] decodeOpus(byte[] opusPacket) {
         synchronized (audioLock) {
             MediaCodec dec = this.opusDecoder;
             if (dec == null) return null;
@@ -1094,6 +1126,43 @@ final class OpusVoiceStreamClient {
         }
     }
 
+    /** Her voice on the phone's own speaker or headset. */
+    private static final class TrackOutput implements ReplyPlayer.Output {
+        private final AudioTrack audioTrack;
+
+        private TrackOutput(AudioTrack audioTrack) {
+            this.audioTrack = audioTrack;
+        }
+
+        static ReplyPlayer.Output open(int sampleRate) {
+            AudioTrack created = createStreamingAudioTrack(sampleRate);
+            return created == null ? null : new TrackOutput(created);
+        }
+
+        @Override
+        public int write(byte[] pcm, int offset, int length) {
+            if (audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) audioTrack.play();
+            return audioTrack.write(pcm, offset, length, AudioTrack.WRITE_BLOCKING);
+        }
+
+        @Override
+        public void flush() {
+            try {
+                // Only a paused track lets go of what it holds.
+                audioTrack.pause();
+                audioTrack.flush();
+            } catch (IllegalStateException ignored) {
+                // track already torn down
+            }
+        }
+
+        @Override
+        public void release() {
+            flush();
+            audioTrack.release();
+        }
+    }
+
     private static AudioTrack createStreamingAudioTrack(int sampleRate) {
         try {
             int minBuf =
@@ -1128,20 +1197,6 @@ final class OpusVoiceStreamClient {
         } catch (RuntimeException err) {
             Log.w(TAG, "AudioTrack init skipped err=" + err.getClass().getSimpleName());
             return null;
-        }
-    }
-
-    private void playPcmChunk(byte[] pcmBytes) {
-        synchronized (audioLock) {
-            if (audioTrack == null) return;
-            try {
-                if (audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-                    audioTrack.play();
-                }
-                audioTrack.write(pcmBytes, 0, pcmBytes.length, AudioTrack.WRITE_NON_BLOCKING);
-            } catch (IllegalStateException ignored) {
-                // ignore if torn down concurrently
-            }
         }
     }
 
@@ -1200,29 +1255,17 @@ final class OpusVoiceStreamClient {
     private void releaseAudioAndCodecs() {
         MediaCodec enc;
         MediaCodec dec;
-        AudioTrack track;
+        ReplyPlayer player = this.replyPlayer;
+        this.replyPlayer = null;
+        if (player != null) player.close();
         synchronized (audioLock) {
             enc = this.opusEncoder;
             dec = this.opusDecoder;
-            track = this.audioTrack;
             this.opusEncoder = null;
             this.opusDecoder = null;
-            this.audioTrack = null;
         }
         releaseCodecQuietly(enc);
         releaseCodecQuietly(dec);
-        if (track != null) {
-            try {
-                if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause();
-                }
-                track.flush();
-                track.stop();
-            } catch (IllegalStateException ignored) {
-                // already stopped
-            }
-            track.release();
-        }
         clearCommunicationAudioRouting();
     }
 
