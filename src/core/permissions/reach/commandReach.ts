@@ -69,6 +69,8 @@ interface ShellState {
   /** Something ran that may have made folders, or taken them away. */
   wrote: boolean;
   removed: boolean;
+  /** Git ran and may have changed what it keeps. */
+  gitWrote: boolean;
   /** `set -e`: the first command that fails ends the line. */
   stopsOnFailure: boolean;
 }
@@ -111,6 +113,11 @@ const REMOVING: ReadonlySet<string> = new Set(["rm", "rmdir", "mv", "rd", "move"
 const GIT_REMOVING: ReadonlySet<string> = new Set([
   "checkout", "switch", "reset", "clean", "stash", "pull", "merge", "rebase", "rm", "mv", "worktree",
 ]); // prettier-ignore
+/** What git does without changing anything it keeps, or on disk. */
+const GIT_LOOKING: ReadonlySet<string> = new Set([
+  "status", "diff", "log", "show", "grep", "rev-parse", "rev-list", "ls-files", "ls-tree", "blame",
+  "describe", "cat-file", "shortlog", "diff-tree", "diff-index", "diff-files", "version", "help",
+]); // prettier-ignore
 /** Commands that change no files, besides the ones that only read them. */
 const LOOKING: ReadonlySet<string> = new Set([
   "echo", "printf", "pwd", "test", "[", "[[", "which", "type", "date", "whoami", "uname", "sleep",
@@ -132,6 +139,7 @@ export function commandReach(
     made: new Set(),
     wrote: false,
     removed: false,
+    gitWrote: false,
     stopsOnFailure: false,
   };
   reader.script(withoutMarks(command), start);
@@ -193,6 +201,7 @@ function either(a: ShellState | null, b: ShellState | null): ShellState | null {
     made: new Set([...a.made, ...b.made]),
     wrote: a.wrote || b.wrote,
     removed: a.removed || b.removed,
+    gitWrote: a.gitWrote || b.gitWrote,
     stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
   };
 }
@@ -203,6 +212,7 @@ function isSettled(before: ShellState, after: ShellState): boolean {
     before.folders === after.folders &&
     before.wrote === after.wrote &&
     before.removed === after.removed &&
+    before.gitWrote === after.gitWrote &&
     [...after.variables].every(([name, values]) => before.variables.get(name) === values)
   );
 }
@@ -378,8 +388,8 @@ class LineReader {
 
   /** What a shell of its own leaves behind: the files it changed, not the folder it was in. */
   private keepDeeds(state: ShellState, after: ShellState): ShellState {
-    const { made, wrote, removed } = after;
-    return { ...state, made, wrote, removed };
+    const { made, wrote, removed, gitWrote } = after;
+    return { ...state, made, wrote, removed, gitWrote };
   }
 
   private list(tree: Extract<ShellTree, { kind: "list" }>, state: ShellState): Outcome {
@@ -768,7 +778,7 @@ class LineReader {
     if (verb === "git") {
       const variable = (name: string): string | undefined => state.variables.get(name)?.[0];
       const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, { folder: path, loose, home: this.home, variable }),
+        gitReading(rest, { folder: path, loose, home: this.home, variable, wrote: state.gitWrote }),
       );
       const named = this.namedPaths(
         rest.filter((word) => !isExcludingPathspec(word)),
@@ -782,8 +792,10 @@ class LineReader {
       );
       const only = readings.length === 1 ? readings[0] : undefined;
       this.prints(only?.prints ?? [ANY]);
+      const subcommand = readings[0]?.subcommand ?? "";
+      if (GIT_LOOKING.has(subcommand)) return same(state);
       const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
-      return same({ ...state, wrote: true, removed });
+      return same({ ...state, wrote: true, removed, gitWrote: true });
     }
     const reading = fileReading(verb, rest, state.input);
     const operands = reading?.operands ?? [];
@@ -855,8 +867,9 @@ class LineReader {
 
   private lookup(operand: Operand, folder: Folder): Lookup {
     const { text, from, loose, ...how } = operand;
-    const isLoose = from === undefined ? folder.loose : (loose ?? false);
-    return { ...locate(text, from ?? folder.path, isLoose, this.home), ...how };
+    // What has a folder of its own to start from is git's.
+    if (from !== undefined) return { ...locate(text, from, loose ?? false, this.home), ...how };
+    return { ...locate(text, folder.path, folder.loose, this.home, true), ...how };
   }
 
   private add(state: ShellState, operands: readonly Operand[]): void {

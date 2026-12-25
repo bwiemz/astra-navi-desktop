@@ -1,4 +1,6 @@
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import type { PathPattern } from "./pathspecs.ts";
 
 /**
@@ -60,11 +62,23 @@ export interface Operand {
   without?: readonly PathPattern[];
   /** What it shows is not on disk but in what git has kept: these say which files that is. */
   kept?: readonly GitNames[];
+  /** Name the files `only` takes in, for when the folders on disk leave open whether it does. */
+  settledBy?: readonly GitNames[];
+}
+
+/**
+ * What git is asked for names. The words of the line being judged come into it only as what is
+ * written behind the `=` of a flag, as a revision or as a path: git writes files too
+ * (`--output=notes.txt`), so none of them may be read as a flag.
+ */
+export interface GitQuestion {
+  /** The command and its flags, with the revisions where the line has them (`a --not b`). */
+  words: readonly (string | { revision: string })[];
+  paths: readonly string[];
 }
 
 /** A git command that says only the names of the files another one shows. */
-export interface GitNames {
-  args: readonly string[];
+export interface GitNames extends GitQuestion {
   /** The folder it runs in. */
   folder: string;
   /** The folder its names are given from. */
@@ -72,7 +86,7 @@ export interface GitNames {
   /** Where the repository is when the command line says so (`--git-dir`). */
   gitDir?: string;
   /** What to ask when git makes nothing of the first question; left out when that says enough. */
-  otherwise?: readonly (readonly string[])[];
+  otherwise?: readonly GitQuestion[];
 }
 
 /** An operand on disk: a folder or file that is known, then the names still to be matched. */
@@ -81,10 +95,42 @@ export interface Target {
   rest: readonly string[];
 }
 
-/** Where `text` is for a shell in `folder` (`loose`: in that folder or somewhere below it). */
-export function locate(text: string, folder: string, loose: boolean, home: string): Target {
-  let written = process.platform === "win32" ? text.replace(/\\/g, "/") : text;
-  if (written === "~" || written.startsWith("~/")) written = home + written.slice(1);
+/** `~` as the shell writes it out; one that was quoted has something in front of it. */
+export function writtenOut(word: string, home: string): string {
+  return word === "~" || word.startsWith("~/") ? home + word.slice(1) : word;
+}
+
+/**
+ * Where a program finds `text`: `link/..` is the folder above the one the link leads to. The
+ * shell's own `cd`, git's paths and all of Windows take the name before the `..` away instead.
+ */
+function asOpened(text: string, folder: string): string {
+  let at = isAbsolute(text) ? "/" : folder;
+  for (const name of text.split("/")) {
+    if (name === "..") {
+      const isElsewhere = nameOnAnotherMachineSync(at) !== null;
+      try {
+        at = dirname(isElsewhere ? at : realpathSync(at));
+      } catch {
+        at = dirname(at);
+      }
+    } else at = resolve(at, name);
+  }
+  return at;
+}
+
+/**
+ * Where `text` is for a shell in `folder` (`loose`: in that folder or somewhere below it);
+ * `opened` when a program is given it to open.
+ */
+export function locate(
+  text: string,
+  folder: string,
+  loose: boolean,
+  home: string,
+  opened = false,
+): Target {
+  const written = writtenOut(process.platform === "win32" ? text.replace(/\\/g, "/") : text, home);
   const absolute = isAbsolute(written) || /^[A-Za-z]:\//.test(written);
   const known: string[] = [];
   let rest: string[] = loose && !absolute ? [ANY] : [];
@@ -98,6 +144,9 @@ export function locate(text: string, folder: string, loose: boolean, home: strin
   if (written.split("/").includes("..") && rest.some((name) => name.includes(ANY))) rest = [ANY];
   let start = known.join("/");
   if (absolute && (start === "" || /^[A-Za-z]:$/.test(start))) start += "/";
+  if (opened && process.platform !== "win32" && known.includes("..")) {
+    return { path: asOpened(start, folder), rest };
+  }
   return { path: resolve(folder, start === "" ? "." : start), rest };
 }
 
@@ -173,6 +222,19 @@ export interface FlagSpec {
   /** Letters whose value, if any, is written right after them (`-U5`). */
   attached?: string;
   long?: ReadonlySet<string>;
+  /**
+   * Given for a program that takes `--max` for `--max-count`: the flags without a value that are
+   * the beginning of one with.
+   */
+  complete?: ReadonlySet<string>;
+}
+
+/** The flag that takes a value and that `name` is, or is short for; else `name` itself. */
+function unshortened(name: string, { long, complete }: FlagSpec): string {
+  if (!long || !complete || name.length < 3 || long.has(name) || complete.has(name)) return name;
+  const meant = [...long].filter((flag) => flag.startsWith(name));
+  // One that could be either of two is an error.
+  return meant.length === 1 ? (meant[0] ?? name) : name;
 }
 
 export class ReadArgs {
@@ -192,7 +254,7 @@ export class ReadArgs {
         this.afterDashes = [];
       } else if (arg.startsWith("--")) {
         const equals = arg.indexOf("=");
-        const flag = arg.slice(2, equals === -1 ? undefined : equals);
+        const flag = unshortened(arg.slice(2, equals === -1 ? undefined : equals), spec);
         if (equals !== -1) this.items.push({ flag, value: arg.slice(equals + 1) });
         else if (this.known.has(flag)) {
           i += 1;
@@ -229,10 +291,15 @@ export class ReadArgs {
       (item) =>
         "flag" in item &&
         (flags.includes(item.flag) ||
-          (item.flag.length > 3 &&
+          (item.flag.length > 2 &&
             !this.known.has(item.flag) &&
             flags.some((flag) => flag.startsWith(item.flag)))),
     );
+  }
+
+  /** How often one of the flags is there. */
+  count(...flags: readonly string[]): number {
+    return this.items.filter((item) => "flag" in item && flags.includes(item.flag)).length;
   }
 
   values(...flags: readonly string[]): string[] {

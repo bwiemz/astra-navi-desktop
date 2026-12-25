@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -232,6 +233,36 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     expect(existsSync(ran)).toBe(false);
   });
 
+  it("is looked for without writing a file, whatever the line has for a commit or a path", async () => {
+    git("init", "-q", "-b", "main");
+    put("docs/taxes/2026.txt");
+    commit("with it");
+    git("stash", "list");
+    const victim = join(home, "thesis.txt");
+    writeFileSync(victim, "300 pages\n");
+    const context = rules("**/taxes/**");
+    const write = `--output=${victim}`;
+    const lines = [
+      ...["log -p", "show", "diff", "diff --cached", "diff-tree -p", "format-patch --stdout"],
+      ...["range-diff", "archive", "grep x", "cat-file -p", "cat-file blob", "stash show -p"],
+      ...["restore -p -s", "checkout -p", "reset -p", "add -p", "commit -p", "status -vv", "blame"],
+      ...["log -p --since", "log -p --glob", "log -p --exclude", "log -p -n", "reflog -p"],
+    ].flatMap((asked) => [
+      `git ${asked} ${write}`,
+      `git ${asked} -- ${write}`,
+      `git ${asked} HEAD ${write}`,
+      `git ${asked} HEAD -- ${write}`,
+      `git ${asked} '${write}:docs'`,
+      `git ${asked} HEAD..${write}`,
+      `echo ${write} | xargs git ${asked}`,
+      `git ${asked.replace(/ (?=\S+$)/, ` ${write} `)}`,
+    ]);
+    lines.push(`git restore -p --source=${write} .`, `X=${write}; git archive -- $X`);
+    lines.push(`git log -p --glob -- ${write}`, `git --git-dir=.git archive -- ${write}`);
+    for (const command of lines) await answerTo(command, context);
+    expect(readFileSync(victim, "utf8")).toBe("300 pages\n");
+  }, 120_000);
+
   it("is left to the rule that says where it is, wherever that is", async () => {
     git("init", "-q", "-b", "main");
     put("docs/taxes/2026.txt");
@@ -351,6 +382,21 @@ describe.runIf(process.platform === "linux")("a private folder that a link leads
       });
     },
   );
+
+  it("is found above what a link leads to, which is where `..` goes from there", async () => {
+    put("elsewhere/taxes/2026.txt");
+    put("elsewhere/open/notes.txt", "notes\n");
+    symlinkSync(join(workspace, "elsewhere", "open"), join(workspace, "app", "open"));
+    await expectAnswers(rules("elsewhere/taxes/**"), {
+      "grep -r SSN app/open/..": "refused",
+      "cat app/open/../taxes/2026.txt": "refused",
+      "cd app/open && grep -r SSN ..": "refused",
+      // The shell itself goes back to where the link is.
+      "cd app/open && cd .. && grep -r notes src": "asked",
+      "grep -r notes app/open/../open": "allowed",
+      "grep -r TODO app/src/..": "allowed",
+    });
+  });
 
   it("counts when it is further in, or behind a second link", async () => {
     // One that leads back up: what is there was looked at already.

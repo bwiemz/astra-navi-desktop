@@ -3,9 +3,10 @@ import { ANY, hasMark, ONE, SET, STAR } from "./operands.ts";
 
 /**
  * The paths git is given, with their "magic" (`:/`, `:!taxes`, `:(top,icase)Taxes`). Git
- * compares them with the whole path of a file, from the top of the repository: a plain name
- * stands for everything below it, a pattern only for the files whose path fits it from end to
- * end. `taxes*` so takes in all of a folder, `*axes` nothing of what is in it.
+ * compares them with the whole path of a file, from the top of the repository: a name stands
+ * for everything below it, a pattern only for the files whose path fits it from end to end.
+ * `taxes*` so takes in all of a folder, `*axes` nothing of what is in it. What looks like a
+ * pattern may be a name all the same: `taxes [2026]` is both.
  */
 
 /** Magic that holds for every pathspec of a command (`git --icase-pathspecs`). */
@@ -33,6 +34,8 @@ export interface Pathspec {
 /** What git takes for part of a pattern. */
 const WILD = /[*?[\\]/;
 const MAGIC: ReadonlySet<string> = new Set(["top", "exclude", "icase", "glob", "literal", ""]);
+/** The short form: signs, then a path that may have a colon in front. `:taxes` has no sign. */
+const SHORT_MAGIC = /^:(?!\()([/!^"#%&',\-;<=>@_`~]*):?(.*)$/s;
 
 /** Whether a word tells git what to leave out: nothing is read by its name. */
 export function isExcludingPathspec(word: string): boolean {
@@ -61,7 +64,8 @@ export function readPathspec(
 ): Pathspec {
   const plain = given.has("literal");
   const long = plain ? null : /^:\(([^)]*)\)(.*)$/s.exec(spec);
-  const short = plain || long ? null : /^:([/!^]+):?(.*)$/s.exec(spec);
+  const short = plain || long ? null : SHORT_MAGIC.exec(spec);
+  const signs = short?.[1] ?? "";
   const magic = long?.[1]?.split(",").map((word) => word.trim()) ?? [];
   const said = long?.[2] ?? short?.[2] ?? spec;
   const path = process.platform === "win32" ? said.replace(/\\/g, "/") : said;
@@ -70,8 +74,8 @@ export function readPathspec(
   const written = asGitReadsIt(path);
   return {
     path,
-    fromTop: magic.includes("top") || (short?.[1]?.includes("/") ?? false),
-    excludes: magic.includes("exclude") || /[!^]/.test(short?.[1] ?? ""),
+    fromTop: magic.includes("top") || signs.includes("/"),
+    excludes: magic.includes("exclude") || /[!^]/.test(signs),
     ignoresCase: magic.includes("icase") || given.has("icase"),
     wildcards:
       literal || !WILD.test(written)
@@ -79,7 +83,7 @@ export function readPathspec(
         : magic.includes("glob") || given.has("glob")
           ? "within"
           : "through",
-    known: !hasMark(written) && magic.every((word) => MAGIC.has(word)),
+    known: !hasMark(written) && magic.every((word) => MAGIC.has(word)) && !/[^/!^]/.test(signs),
   };
 }
 
@@ -138,10 +142,10 @@ const inCase = ({ ignoresCase }: PathPattern, text: string): string =>
 export function takesAll(pattern: PathPattern, path: string, isFolder: boolean): boolean {
   const text = inCase(pattern, pattern.text);
   const at = inCase(pattern, path);
-  if (pattern.wildcards === "none") {
-    const inside = text.endsWith("/") ? text : `${text}/`;
-    return text === "" || at === text || (isFolder ? `${at}/` : at).startsWith(inside);
-  }
+  const inside = text.endsWith("/") ? text : `${text}/`;
+  // Git compares it as a name first, whatever is in it.
+  if (text === "" || at === text || (isFolder ? `${at}/` : at).startsWith(inside)) return true;
+  if (pattern.wildcards === "none") return false;
   const steps = stepsOf(text, pattern.wildcards === "within");
   if (steps === null) return false;
   if (!isFolder) return follow(steps, at).next.has(steps.length);
@@ -160,7 +164,8 @@ export function takesSome(
   if (!isFolder) return "no";
   const text = inCase(pattern, pattern.text);
   const inside = `${inCase(pattern, path)}/`;
-  if (pattern.wildcards === "none") return text.startsWith(inside) ? "maybe" : "no";
+  if (text.startsWith(inside)) return "maybe";
+  if (pattern.wildcards === "none") return "no";
   const steps = stepsOf(text, pattern.wildcards === "within");
   if (steps === null) return "maybe";
   return [...follow(steps, inside).next].some((index) => index < steps.length) ? "maybe" : "no";
