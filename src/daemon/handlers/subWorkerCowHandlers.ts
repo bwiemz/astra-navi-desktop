@@ -344,6 +344,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           diffDigest: diff?.diffDigest ?? "",
           worktreePath: wt.worktreePath,
           running: worker === "running",
+          ...(worker === "background" ? { backgroundRunning: true } : {}),
           ...(worker === "unknown" ? { workerUnknown: true } : {}),
           ...(diff
             ? {

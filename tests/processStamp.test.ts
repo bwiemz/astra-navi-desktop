@@ -1,11 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { processIsAlive } from "../src/core/cryptoPrimitives.ts";
-import { processStartStamp } from "../src/core/processStamp.ts";
+import { processGroupFolders, processStartStamp } from "../src/core/processStamp.ts";
 import { runCommand, stopLeftCommand } from "../src/core/shell.ts";
 import { WorktreeWorkers } from "../src/core/worktreeWorkers.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -80,6 +80,53 @@ describe("processStartStamp", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("processGroupFolders", () => {
+  it("finds what a command that has ended left running, and where", async () => {
+    const folder = await realpath(await mkdtemp(join(tmpdir(), "astra-group-")));
+    let group = 0;
+    try {
+      const { exitCode } = await runCommand("(cd /; exec sleep 60) >/dev/null 2>&1 & sleep 60 >/dev/null 2>&1 &", {
+        cwd: folder,
+        timeoutMs: 30_000,
+        onStarted: (pid) => {
+          group = pid;
+        },
+      });
+      expect(exitCode).toBe(0);
+      expect(processIsAlive(group)).toBe(false);
+      await waitFor(async () => {
+        expect((await processGroupFolders(group))?.sort()).toEqual(["/", folder]);
+      });
+      await stopLeftCommand(group);
+      await waitFor(async () => expect(await processGroupFolders(group)).toEqual([]));
+    } finally {
+      if (group > 1) await stopLeftCommand(group);
+      await rm(folder, { recursive: true, force: true });
+    }
+    for (const wrong of [0, 1, -1, 1.5]) expect(await processGroupFolders(wrong)).toEqual([]);
+  }, testLimit(30_000));
+
+  it("asks lsof where there is no /proc, and says so when that can't tell", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    started.push(child);
+    await new Promise((resolvePromise) => child.once("spawn", resolvePromise));
+    const group = child.pid ?? 0;
+    const asked: string[] = [];
+    const answer = await processGroupFolders(group, "darwin", (program, args) => {
+      asked.push([program, ...args].join(" "));
+      return Promise.resolve("p12\nfcwd\nn/private/tmp/a copy\np13\nfcwd\nn/\n");
+    });
+    expect(answer).toEqual(["/private/tmp/a copy", "/"]);
+    expect(asked).toEqual([`/usr/sbin/lsof -a -g ${group} -d cwd -Fn`]);
+    const fails = (): Promise<string> => Promise.reject(new Error("no lsof"));
+    expect(await processGroupFolders(group, "darwin", fails)).toBeNull();
+    expect(await processGroupFolders(group, "win32", fails)).toEqual([]);
+  }, testLimit(30_000));
+});
+
 describe("stopLeftCommand", () => {
   it("ends a command with what it started, and nothing for a number that is no command", async () => {
     const node = `"${process.execPath}"`;
@@ -115,7 +162,7 @@ describe("WorktreeWorkers", () => {
       const note = `${copy}.worker.json`;
       const workers = new WorktreeWorkers();
       const noting = workers.note(copy, process.pid);
-      await workers.forget(copy);
+      await workers.commandEnded(copy);
       await noting;
       expect(existsSync(note)).toBe(false);
 
@@ -124,7 +171,7 @@ describe("WorktreeWorkers", () => {
       expect(readFileSync(note, "utf8")).toContain(`"pid":${process.pid}`);
       expect(await new WorktreeWorkers().leftoverState(copy)).toBe("running");
       expect(await new WorktreeWorkers().leftoverState(join(folder, "other"))).toBe("ended");
-      await workers.forget(copy);
+      await workers.commandEnded(copy);
       expect(existsSync(note)).toBe(false);
     } finally {
       await rm(folder, { recursive: true, force: true });

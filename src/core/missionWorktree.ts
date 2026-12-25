@@ -1808,7 +1808,17 @@ export class MissionWorktreeManager {
         return merged;
       }
 
-      // The copy may go only if it still holds just what was merged.
+      // The copy may go only if nothing works in it any more and it still holds just what was
+      // merged.
+      const worker = await this.workers.leftoverState(entry.worktreePath);
+      if (worker === "running" || worker === "background") {
+        await this.recordInCopy(entry, preview, commit);
+        return {
+          ...merged,
+          keptReason:
+            "Something the worker started is still running in its copy, so the copy is kept. What it still writes shows up there as new changes.",
+        };
+      }
       const now = await this.contentNow(entry).catch(() => null);
       if (
         now === null ||
@@ -1868,9 +1878,9 @@ export class MissionWorktreeManager {
     if (entry) await this.workers.note(entry.worktreePath, pid);
   }
 
-  async forgetWorker(missionId: string): Promise<void> {
+  async workerCommandEnded(missionId: string): Promise<void> {
     const entry = this.worktrees.get(missionId);
-    if (entry) await this.workers.forget(entry.worktreePath);
+    if (entry) await this.workers.commandEnded(entry.worktreePath);
   }
 
   async leftoverWorkerState(missionId: string): Promise<WorkerState> {

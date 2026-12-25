@@ -86,6 +86,11 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
   if (wt.running) {
     notes.push("The worker is still running. You can merge its changes once it has finished.");
   }
+  if (wt.backgroundRunning) {
+    notes.push(
+      "The worker's command has ended, but something it started is still running in this copy. A merge brings in what is shown here and keeps the copy, so nothing that is still written is lost. Discarding the copy stops it.",
+    );
+  }
   if (wt.workerUnknown) {
     notes.push(
       "Astra can't tell whether this worker ended when the app last closed. If it is still at work, a merge misses what it writes later.",
@@ -132,6 +137,9 @@ function isolatedMergeLabel(wt: IsolatedWorkerWorktreeView): string {
 function isolatedDiscardQuestion(wt: IsolatedWorkerWorktreeView): string {
   const parts = ["Discard this copy for good?"];
   if (wt.running) parts.push("Its worker is still running and will be stopped.");
+  if (wt.backgroundRunning) {
+    parts.push("Something its worker started is still running and will be stopped.");
+  }
   if (wt.workerUnknown) parts.push("Its worker may still be at work.");
   if (wt.problem) {
     parts.push("It can't be read, so what you would lose is not known.");

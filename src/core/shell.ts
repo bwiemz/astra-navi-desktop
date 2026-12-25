@@ -145,10 +145,11 @@ function stopTreeWithTaskkill(
 const POSIX_KILL_AFTER_MS = 2_000;
 
 /**
- * Stops a command that `runCommand` started in an earlier run of the app, with everything the
- * command started, the way `runCommand` stops its own. The caller must be certain that `pid` is
- * still that command: a number may have gone to another program since. Settles when it is gone,
- * or once the stop has done all it can. Never rejects.
+ * Stops a command that `runCommand` started and no longer looks after, with everything the
+ * command started, the way `runCommand` stops its own. On POSIX that includes what a command that
+ * has ended left running. The caller must be certain that `pid` still stands for that command: a
+ * number may have gone to another program since. Settles when all is gone, or once the stop has
+ * done all it can. Never rejects.
  */
 export async function stopLeftCommand(pid: number): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 1) return;

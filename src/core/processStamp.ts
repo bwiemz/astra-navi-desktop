@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
 import { processStartTime } from "./workspaceXDisplay.ts";
 
@@ -49,4 +50,51 @@ export async function processStartStamp(
   } catch {
     return null;
   }
+}
+
+/**
+ * The folders that the processes of a POSIX process group work in. A group outlives the process
+ * it is named after, and no new process gets its number until the last one of it is gone. Empty
+ * when nothing of the group is left; null when there is something and the system does not say
+ * where. Windows has no such groups.
+ */
+export async function processGroupFolders(
+  group: number,
+  platform: NodeJS.Platform = process.platform,
+  run: (program: string, args: readonly string[]) => Promise<string> = runProgram,
+): Promise<string[] | null> {
+  if (platform === "win32" || !Number.isInteger(group) || group <= 1) return [];
+  try {
+    process.kill(-group, 0);
+  } catch {
+    // Gone, or all of it belongs to somebody else.
+    return [];
+  }
+  try {
+    if (platform === "linux") return await linuxGroupFolders(group);
+    // Every process as `p<number>`, the kind of file as `f`, its folder as `n<path>`.
+    const answer = await run("/usr/sbin/lsof", ["-a", "-g", String(group), "-d", "cwd", "-Fn"]);
+    return answer
+      .split("\n")
+      .filter((line) => line.startsWith("n"))
+      .map((line) => line.slice(1));
+  } catch {
+    return null;
+  }
+}
+
+async function linuxGroupFolders(group: number): Promise<string[]> {
+  const folderOf = async (pid: string): Promise<string | null> => {
+    try {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      // After the program's name in brackets: its state, its parent and its group.
+      const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+      return fields[2] === String(group) ? await readlink(`/proc/${pid}/cwd`) : null;
+    } catch {
+      // Ended meanwhile, or not ours to look at.
+      return null;
+    }
+  };
+  const processes = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
+  return (await Promise.all(processes.map(folderOf))).filter((folder) => folder !== null);
 }

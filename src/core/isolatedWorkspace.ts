@@ -668,11 +668,11 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.noteWorker(missionId, pid);
   }
 
-  async forgetWorker(missionId: string): Promise<void> {
-    return this.gitWorktrees.forgetWorker(missionId);
+  async workerCommandEnded(missionId: string): Promise<void> {
+    return this.gitWorktrees.workerCommandEnded(missionId);
   }
 
-  /** Whether a worker an earlier run of the app started in this worktree is still at it. */
+  /** Whether anything of a worker whose command no longer runs here is still at it. */
   async leftoverWorkerState(missionId: string): Promise<WorkerState> {
     return this.gitWorktrees.leftoverWorkerState(missionId);
   }

@@ -139,6 +139,8 @@ export interface IsolatedWorkerWorktreeView {
   readonly worktreePath?: string;
   /** The worker's command still runs, so its copy may still change. */
   readonly running?: boolean;
+  /** The worker's command has ended, but something it started still works in the copy. */
+  readonly backgroundRunning?: boolean;
   /** True when it can't be told whether a worker that a crash cut loose has ended. */
   readonly workerUnknown?: boolean;
   /** False when the worker left its own branch; merging then needs `mergeInspectedCommit`. */

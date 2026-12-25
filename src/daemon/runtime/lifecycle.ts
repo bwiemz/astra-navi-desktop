@@ -861,6 +861,10 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
         }
       }
 
+      // Her background jobs from here on, beside the rest: a worker that an earlier run left
+      // behind is only found while the workspaces, one of the subsystems, are still attached.
+      const jobsStopped = self.missions?.stopAll().catch(() => undefined);
+
       // Stop registered subsystems in reverse registration order.
       const reversed = [...self.subsystems.values()].reverse();
       for (const sub of reversed) {
@@ -942,7 +946,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       self.tacticalOfficer = null;
       self.initiative?.dispose();
       await self.gameWatch?.stop().catch(() => undefined);
-      await self.missions?.stopAll().catch(() => undefined);
+      await jobsStopped;
       await self.board?.dispose().catch(() => undefined);
       await self.research?.stopAll().catch(() => undefined);
       await self.actions?.flush().catch(() => undefined);

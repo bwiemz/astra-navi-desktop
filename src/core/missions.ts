@@ -864,6 +864,13 @@ export class MissionControl {
       typeof startOptions.missionId === "string" && startOptions.missionId.trim()
         ? startOptions.missionId.trim()
         : randomBytes(3).toString("hex");
+    if (this.missions.get(missionId)?.state === "running") {
+      // A second one under the same name would take the first one's place, and nothing here
+      // could stop that one any more.
+      throw new Error(
+        `Mission "${missionId}" is already running. Wait for it to finish or stop it.`,
+      );
+    }
     const mission: Mission = {
       id: missionId,
       title: title.replace(/\s+/g, " ").trim().slice(0, 120) || "Untitled mission",
@@ -1135,7 +1142,8 @@ export class MissionControl {
           mission.worktree?.worktreePath ?? execCwd,
         );
       } else {
-        // After a crash of the app such a command runs on; one in bubblewrap ends with the app.
+        // What such a command starts can outlive it, and after a crash of the app so can the
+        // command itself. One in bubblewrap ends with the app, and takes all of its own along.
         const workspace = mission.worktree ? this.options.isolatedWorkspace : undefined;
         try {
           result = await runCommand(command, {
@@ -1147,7 +1155,7 @@ export class MissionControl {
             },
           });
         } finally {
-          await workspace?.forgetWorker(mission.id).catch(() => undefined);
+          await workspace?.workerCommandEnded(mission.id).catch(() => undefined);
         }
       }
     } catch (error) {
@@ -1203,12 +1211,12 @@ export class MissionControl {
   }
 
   /**
-   * Whether a mission's command may still write into its worktree. One that a crash of the app
-   * cut loose runs on without a mission here; `unknown` when it can't be told that it ended.
+   * Whether a mission's worker may still write into its worktree. A mission that is not running
+   * here proves nothing: a crash of the app may have cut its command loose, or the command may
+   * have left something behind.
    */
   async workerState(missionId: string): Promise<WorkerState> {
-    const mission = this.missions.get(missionId);
-    if (mission) return mission.state === "running" ? "running" : "ended";
+    if (this.missions.get(missionId)?.state === "running") return "running";
     await this.restorePersistedWorktrees(missionId);
     return (await this.options.isolatedWorkspace?.leftoverWorkerState?.(missionId)) ?? "ended";
   }
@@ -1359,15 +1367,18 @@ export class MissionControl {
     missionId: string,
     options: WorktreeCleanupOptions = {},
   ): Promise<WorktreeCleanupResult> {
-    if (await this.isWorkerRunning(missionId)) {
-      if (!this.stop(missionId)) {
-        await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
-      }
+    const isAtWork = async (): Promise<boolean> => {
+      const state = await this.workerState(missionId);
+      return state === "running" || state === "background";
+    };
+    if (await isAtWork()) {
+      this.stop(missionId);
+      await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
       const deadline = Date.now() + DISCARD_STOP_WAIT_MS;
-      while ((await this.isWorkerRunning(missionId)) && Date.now() < deadline) {
+      while ((await isAtWork()) && Date.now() < deadline) {
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
       }
-      if (await this.isWorkerRunning(missionId)) {
+      if (await isAtWork()) {
         return {
           ok: false,
           missionId,
@@ -1441,14 +1452,19 @@ export class MissionControl {
     await leftStopped;
   }
 
-  /** Stops the workers that ran on after a crash of the app, which have no stopper here. */
+  /**
+   * Stops what earlier commands left at work, which has no stopper here: workers that ran on
+   * after a crash of the app, and what commands that have ended started.
+   */
   private async stopLeftoverWorkers(): Promise<void> {
+    // Held on to: a closing app detaches it while this is still under way.
     const workspace = this.options.isolatedWorkspace;
     if (!workspace) return;
-    const copies = await this.listActiveWorktrees();
+    await this.restorePersistedWorktrees();
     await Promise.all(
-      copies
-        .filter((copy) => !this.missions.has(copy.missionId))
+      workspace
+        .listWorktrees()
+        .filter((copy) => this.missions.get(copy.missionId)?.state !== "running")
         .map((copy) => workspace.stopLeftoverWorker(copy.missionId).catch(() => undefined)),
     );
   }
