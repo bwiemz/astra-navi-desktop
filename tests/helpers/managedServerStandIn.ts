@@ -47,6 +47,7 @@ export async function serveManaged(
     countText?: (text: string) => number;
     /** Waited for before a chat request is answered. */
     before?: (body: SentChat, signal: AbortSignal | undefined) => Promise<void>;
+    cacheRamMb?: number;
     server?: Partial<ManagedLlamaServerBackendOptions>;
   } = {},
 ): Promise<ServerStandIn> {
@@ -77,7 +78,14 @@ export async function serveManaged(
       headers: { "content-type": "application/json" },
     });
   const backend = new ManagedLlamaServerBackend({
-    config: { enabled: true, binaryPath: process.execPath, modelPath, modelId, contextSize },
+    config: {
+      enabled: true,
+      binaryPath: process.execPath,
+      modelPath,
+      modelId,
+      contextSize,
+      cacheRamMb: options.cacheRamMb,
+    },
     allocatePort: async () => 19_801,
     probeCapabilities: async (bin) => parseLlamaServerHelpOutput(HELP, bin, 1),
     spawnImpl: spawn,

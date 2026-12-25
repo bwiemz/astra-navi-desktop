@@ -79,6 +79,7 @@ import type { InterruptionRecordInput } from "./interruptionRecord.ts";
 import type { ToolRecord } from "./learner.ts";
 import type {
   ManagedLlamaStepTelemetry,
+  Slot0PrewarmSpec,
   TokenLogprobEntry,
 } from "./llamaServerBackend.ts";
 import type { SecondThoughtCandidate, SpeculationSandbox } from "./lumineSecondThought.ts";
@@ -125,6 +126,7 @@ import {
 } from "./riskRules.ts";
 import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJournal.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { resolveMaxToolSteps } from "./sharedToolLoop.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { StillThinking } from "./stillThinking.ts";
 import type { ToolRouter } from "./toolRouter.ts";
@@ -141,7 +143,11 @@ import {
   type TurnBudget,
 } from "./turnBudget.ts";
 import type { TracedCall, TracedCheck } from "./trace.ts";
-import type { TtcRouteDecision, TurnInferenceTelemetry } from "./ttcRouter.ts";
+import {
+  routeTestTimeCompute,
+  type TtcRouteDecision,
+  type TurnInferenceTelemetry,
+} from "./ttcRouter.ts";
 import {
   createConformalCalibrationTurnHook,
   TurnHookPipeline,
@@ -271,6 +277,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
+import { toolsForTurn } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -1430,27 +1437,51 @@ export class Brain implements BrainTurnRuntime {
     );
   }
 
-  /** Builds the immutable local static prefix + canonical core tool schemas for slot-0 KV prewarm. */
-  buildPrewarmPrefixSpec() {
+  /**
+   * What his next message goes on from, for the server to read before he has sent it. It changes
+   * nothing of hers: the tools are chosen as for a message that asks for none in particular.
+   */
+  async buildPrewarmPrefixSpec(): Promise<Slot0PrewarmSpec | null> {
+    const { engine, config } = this.deps;
     const locality =
-      this.deps.engine.effectiveLocality?.(this.activeTaskId) ??
-      this.deps.engine.inferenceLocality?.();
-    if (this.deps.config.value.handsOff || locality?.leavesMachine) return null;
-    const prewarmAbort = new AbortController();
-    const builtInTools = this.buildBuiltInTools(
-      this.toolHost(),
-      { text: "", spoken: false, event: false },
-      "default",
-      prewarmAbort.signal,
-      new Set<string>(),
-      new Set<ProvenanceClass>(),
-      () => null,
-    );
+      engine.effectiveLocality?.(this.activeTaskId) ?? engine.inferenceLocality?.();
+    if (config.value.handsOff || locality?.leavesMachine) return null;
+    await this.loadSavedConversationOnce();
+    const open = this.instructionsDirty ? null : engine.startOfNext?.();
+    if (open) return open;
+    const ahead: FittingToolsState = {
+      offeredFewer: false,
+      pickedOut: [],
+      pickedFor: null,
+      savedTaskPicks: [],
+      router: this.router,
+    };
+    const { selected } = await toolsForTurn(this, {
+      host: this.toolHost(resolveMaxToolSteps(this.deps.maxToolSteps)),
+      message: { text: "", spoken: false, event: false },
+      taskId: "default",
+      signal: new AbortController().signal,
+      dataKinds: new Set<string>(),
+      provenance: new Set<ProvenanceClass>(),
+      clipboardCheck: () => null,
+      ahead,
+    });
+    const thinking = routeTestTimeCompute({
+      text: "",
+      offeredToolNames: ahead.pickedFor ? [] : Object.keys(selected),
+      configuredThinkingTokens: config.value.thinkingTokens,
+    });
     return buildBrainSlot0PrewarmSpecHelper({
-      handsOff: this.deps.config.value.handsOff,
+      handsOff: config.value.handsOff,
       leavesMachine: locality?.leavesMachine === true,
       instructions: this.instructions(locality),
-      builtInTools,
+      tools: selected,
+      history: engine.getHistory(),
+      options: {
+        budgets: { thoughtTokens: thinking.thoughtTokens },
+        ttcTier: thinking.tier,
+        preferredSlotId: thinking.preferredSlotId,
+      },
     });
   }
 
@@ -1484,8 +1515,9 @@ export class Brain implements BrainTurnRuntime {
   async fitting(
     all: ChatSessionModelFunctions,
     message: QueuedMessage,
+    ahead?: FittingToolsState,
   ): Promise<ChatSessionModelFunctions> {
-    const state: FittingToolsState = {
+    const state: FittingToolsState = ahead ?? {
       offeredFewer: this.offeredFewer,
       pickedOut: this.pickedOut,
       pickedFor: this.pickedFor,
@@ -1496,8 +1528,8 @@ export class Brain implements BrainTurnRuntime {
       deps: this.deps,
       all,
       message,
-      pinnedBuiltinSet: this.pinnedBuiltinSet,
-      pinnedBuiltinOrder: this.pinnedBuiltinOrder,
+      pinnedBuiltinSet: ahead ? new Set(this.pinnedBuiltinSet) : this.pinnedBuiltinSet,
+      pinnedBuiltinOrder: ahead ? [...this.pinnedBuiltinOrder] : this.pinnedBuiltinOrder,
       toolsOfLate: this.toolsOfLate,
       usedMcpOfLate: this.usedMcpOfLate,
       pickedMcpLastTurn: this.pickedMcpLastTurn,
@@ -1505,6 +1537,7 @@ export class Brain implements BrainTurnRuntime {
       resolveWorkflowRecorder: () => this.resolveWorkflowRecorder(),
       state,
     });
+    if (ahead) return result;
     this.offeredFewer = state.offeredFewer;
     this.pickedOut = state.pickedOut;
     this.pickedFor = state.pickedFor;

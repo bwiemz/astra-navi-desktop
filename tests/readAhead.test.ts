@@ -2,8 +2,12 @@
  * Reading a conversation ahead. When it was made smaller between two replies it is written anew
  * from the start, and the server has to read it again: while he is idle, not when he writes.
  */
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Brain, BrainDeps } from "../src/core/brain.ts";
 import {
   makeRoomInHistoryHelper,
 } from "../src/core/brain/brainPromptAssembly.ts";
@@ -11,8 +15,10 @@ import type {
   ManagedLlamaServerBackend,
   ManagedLlamaSessionPromptOptions,
 } from "../src/core/llamaServerBackend.ts";
+import type { McpHub } from "../src/core/mcpClient.ts";
 import type { ChatSessionLike } from "../src/core/openaiBackend.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
+import { scriptedBrain } from "./helpers/scriptedBrain.ts";
 
 const functions = {
   read_file: {
@@ -119,6 +125,185 @@ describe("reading the conversation ahead", () => {
     expect(given.aborted).toBe(true);
     expect(await ahead).toBe(false);
     answer();
+  });
+});
+
+/** A server of his with one tool, which every message offers if `alwaysOffer`. */
+const mcpServer = (alwaysOffer: boolean): McpHub =>
+  new Proxy(
+    {
+      listPrefixedTools: () => [
+        {
+          fullName: "mcp:tea:brew",
+          serverId: "tea",
+          tool: { name: "brew", description: "Brews tea.", inputSchema: { type: "object" } },
+        },
+      ],
+      getClient: () => ({ config: { name: "Tea", alwaysOffer } }),
+      isReadOnlyTool: () => false,
+      getPinnedToolSha256: () => null,
+    } as Record<string, unknown>,
+    { get: (hub, key: string) => hub[key] ?? (() => undefined) },
+  ) as unknown as McpHub;
+
+/** Her whole brain on the managed server, whose requests are kept in `sent`. */
+async function onServer(
+  options: {
+    modelId?: string;
+    saved?: ChatHistoryItem[];
+    deps?: Partial<BrainDeps>;
+    cacheRamMb?: number;
+    config?: Parameters<Awaited<ReturnType<typeof scriptedBrain>>["config"]["update"]>[0];
+  } = {},
+): Promise<ServerStandIn & { brain: Brain; say: (words: string) => Promise<void> }> {
+  const { modelId = "Qwen3.5-9B-Q4_K_M", saved = [] } = options;
+  let brain: Brain | null = null;
+  const server = await serve({
+    modelId,
+    cacheRamMb: options.cacheRamMb,
+    server: { slot0PrewarmProvider: async () => (await brain?.buildPrewarmPrefixSpec()) ?? null },
+  });
+  let session: ChatSessionLike | null = null;
+  let instructions = "";
+  let kept = saved;
+  const dir = await mkdtemp(join(tmpdir(), "astra-read-ahead-"));
+  const { config, ...rig } = await scriptedBrain(dir, {
+    locality: {
+      provider: "local-llama",
+      scope: "local-loopback",
+      host: "127.0.0.1",
+      leavesMachine: false,
+      label: "Here",
+    },
+    engine: {
+      session: async (system: string) => {
+        if (session) return session;
+        instructions = system;
+        session = server.backend.createSession({ taskId: "chat", modelId, systemPrompt: system });
+        session.setChatHistory([{ type: "system", text: system }, ...kept]);
+        return session;
+      },
+      getHistory: () =>
+        session?.getChatHistory().filter((item) => item.type !== "system") ?? kept,
+      setHistory: (items: ChatHistoryItem[]) => {
+        // Nothing is saved on disk here; what the test says was saved stays.
+        if (session) session.setChatHistory([{ type: "system", text: instructions }, ...items]);
+        else if (items.length > 0) kept = items;
+      },
+      startOfNext: () => session?.startOfNext?.() ?? null,
+    },
+    deps: options.deps,
+  });
+  if (options.config) await config.update(options.config);
+  brain = rig.brain;
+  const { brain: made } = rig;
+  cleanups.push(async () => {
+    await made.dispose();
+    await config.whenSaved();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return {
+    ...server,
+    brain: made,
+    say: async (words) => {
+      made.send(words);
+      await made.whenIdle();
+    },
+  };
+}
+
+const saved: ChatHistoryItem[] = [
+  { type: "user", text: "Good evening." },
+  { type: "model", response: ["Good evening, Captain."] },
+];
+
+describe("reading the start of a message that is about to come", () => {
+  it.each<[string, Parameters<typeof onServer>[0]]>([
+    ["the first of all", {}],
+    ["the first since she was started", { saved }],
+    ["one that only some tools are offered to", { config: { fittingTools: true } }],
+    ["one with a server of his connected", { deps: { mcp: mcpServer(false) } }],
+    ["one that always gets a tool of his server", { deps: { mcp: mcpServer(true) } }],
+    ["one with many tools held back", { config: { deferredToolCatalog: "on" } }],
+    ["one to a model that thinks in the other slot", { modelId: "Qwen4-35B-A3B-IQ4_XS" }],
+  ])("reads all of it but his words: %s", async (_, options) => {
+    const { backend, sent, say } = await onServer(options);
+    expect((await backend.prewarmSlot0Prefix()).warmed).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ max_tokens: 1, tool_choice: "none" });
+    await say("How was your day?");
+    expect(sent[1]?.messages.at(-1)?.content).toContain("How was your day?");
+    expect(sent[1]?.tools?.length).toBeGreaterThan(5);
+    expect(sent[0] && start(sent[0])).toEqual(sent[1] && start(sent[1]));
+  });
+
+  it("offers a tool of his server only where his message would get it", async () => {
+    const names = async (alwaysOffer: boolean) => {
+      const { backend, sent } = await onServer({ deps: { mcp: mcpServer(alwaysOffer) } });
+      await backend.prewarmSlot0Prefix();
+      return sent[0]?.tools?.map((tool) => tool.function.name) ?? [];
+    };
+    expect((await names(false)).filter((name) => name.includes("brew"))).toEqual([]);
+    expect((await names(true)).filter((name) => name.includes("brew"))).toHaveLength(1);
+  });
+
+  it("does nothing while the server holds the conversation, and reads it all in a new one", async () => {
+    const { backend, sent, say, starts } = await onServer();
+    await say("How was your day?");
+    expect((await backend.prewarmSlot0Prefix()).skippedReason).toBe("holds-conversation");
+    expect(sent).toHaveLength(1);
+
+    await backend.stop();
+    await backend.prewarmSlot0Prefix();
+    expect(starts()).toBe(2);
+    expect(sent[1]?.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ]);
+    await say("And now?");
+    expect(sent[1] && start(sent[1])).toEqual(sent[2] && start(sent[2]));
+  });
+
+  it("reads it again once, when a request of another kind took its place", async () => {
+    const { backend, sent } = await onServer({ cacheRamMb: 0 });
+    await backend.prewarmSlot0Prefix();
+    expect((await backend.prewarmSlot0Prefix()).skippedReason).toBe("already-warm");
+    expect(sent).toHaveLength(1);
+    await backend.complete({
+      messages: [{ role: "user", content: "A long page. ".repeat(2_400) }],
+      maxTokens: 900,
+    } as unknown as Parameters<typeof backend.complete>[0]);
+    expect((await backend.prewarmSlot0Prefix()).skippedReason).toBeUndefined();
+    expect(sent.map((body) => body.max_tokens)).toEqual([1, 900, 1]);
+  });
+
+  it("chooses nothing for her: her next message is routed as if nothing had been read", async () => {
+    const { backend, brain } = await onServer({
+      config: { fittingTools: true },
+      deps: { mcp: mcpServer(true) },
+    });
+    const chosen = () => [
+      brain.pickedOut,
+      brain.pickedFor,
+      brain.savedTaskPicks,
+      brain.pinnedBuiltinOrder,
+      brain.offeredNow,
+    ];
+    const before = structuredClone(chosen());
+    await backend.prewarmSlot0Prefix();
+    expect(chosen()).toEqual(before);
+  });
+
+  it("stays within the context when the saved conversation is a long one", async () => {
+    const long = Array.from({ length: 60 }, () => [
+      { type: "user" as const, text: "And what about that one? ".repeat(20) },
+      { type: "model" as const, response: ["It is much like the other. ".repeat(20)] },
+    ]).flat();
+    const { backend, sent } = await onServer({ saved: long });
+    await backend.prewarmSlot0Prefix();
+    expect(sent[0]?.messages.map((message) => message.role)).toEqual(["system", "user"]);
   });
 });
 

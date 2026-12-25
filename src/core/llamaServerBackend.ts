@@ -77,6 +77,7 @@ import { promptTokensOf, type PromptTokens } from "./llamaServerBackend/promptTo
 import {
   chatStepSlot,
   executeManagedLlamaChatStep,
+  newStepMetrics,
   postChatCompletionRequest,
   resolveWordLogitBiasRequest,
   type ChatStepHost,
@@ -113,6 +114,7 @@ import {
   executeSlot0PrefixPrewarm,
   SharedBootCoordinator,
   waitForManagedLlamaHealth,
+  stepBeforeHisMessage,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
 import { resolveAndVerifyPreSpawnDraft } from "./llamaServerBackend/speculativeAndBatch.ts";
@@ -149,6 +151,7 @@ import {
   type Slot0PrewarmProvider,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
+  type WireMessage,
   type WordLogitBias,
 } from "./llamaServerBackend/types.ts";
 import { redactToken } from "./llamaServerBackend/wireAndThinking.ts";
@@ -217,7 +220,6 @@ export {
   type Qwen3OmniThinkerLaunchPlanResult,
 } from "./llamaServerBackend/resourceFootprint.ts";
 export {
-  buildSlot0PrewarmPayload,
   computeSlot0PrewarmFingerprint,
 } from "./llamaServerBackend/slotPrewarm.ts";
 export {
@@ -1687,10 +1689,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
    * Has the server read ahead what his next message goes on from, by asking for one token.
    * Never starts the server, runs only while nothing else does, and stops when he writes.
    */
-  async readAhead(
-    step: Omit<ManagedLlamaChatStepInput, "captureLogprobs" | "captureStepMetrics">,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
+  async readAhead(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean> {
     const conn = this.conn;
     if (
       !conn ||
@@ -1707,17 +1706,27 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.slot0PrewarmAbort = ctrl;
     const stop = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
     try {
-      await this.runChatStep(conn, {
-        ...step,
-        toolChoice: step.tools.length > 0 ? "none" : undefined,
-        options: { ...step.options, maxTokens: 1, signal: stop },
-      });
+      await this.readStart(conn, start, stop);
       return true;
     } catch {
       // He wrote, or the server went away; his message reads what is left.
       return false;
     } finally {
       if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
+    }
+  }
+
+  private async readStart(
+    conn: RunningConnection,
+    start: Slot0PrewarmSpec,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const step = stepBeforeHisMessage(conn, start, signal);
+    const metrics = newStepMetrics(conn);
+    await this.runChatStep(conn, { ...step, captureStepMetrics: metrics });
+    const { cacheN, promptN } = metrics.timings ?? { cacheN: null, promptN: null };
+    if (cacheN !== null && promptN !== null) {
+      this.promptTokens(conn).note(step.messages, step.tools, cacheN + promptN);
     }
   }
 
@@ -1830,7 +1839,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     );
   }
 
-  /** Attaches or clears the provider supplying the immutable static prompt + core tools for slot-0 KV prewarm. */
+  /** Attaches or clears the provider supplying what his next message goes on from. */
   setSlot0PrewarmProvider(provider: Slot0PrewarmProvider | null): void {
     this.slot0PrewarmProvider = provider;
   }
@@ -1856,8 +1865,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       setLastPrewarmedPrefixFingerprint: (fp) => {
         this.lastPrewarmedPrefixFingerprint = fp;
       },
-      postChatCompletion: (conn, baseBody, signal, acceptHeader, requestOpts) =>
-        this.postChatCompletion(conn, baseBody, signal, acceptHeader, requestOpts),
+      readStart: (conn, start, signal) => this.readStart(conn, start, signal),
+      promptTokens: (conn) => this.promptTokens(conn),
       resolveWordLogitBias: (conn, words, signal) =>
         this.resolveWordLogitBias(conn, words, signal),
     };
@@ -1889,9 +1898,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   /**
-   * Explicitly prewarms slot 0's in-RAM KV prefix (and per-model `FIRST_PERSON_WORDS` `/tokenize`
-   * cache) with the immutable static system prompt + canonical core tool schemas so the user's
-   * very first turn hits warm KV cache immediately. Strictly abort-safe and zero-disk-write.
+   * For a sign that he is about to write: starts the server if need be and has it read what his
+   * message will go on from, so that only the message itself is left to read. In mid-conversation
+   * the server has all that already, and nothing is done. Abort-safe and zero-disk-write.
    */
   async prewarmSlot0Prefix(
     spec?: Slot0PrewarmSpec | null,
@@ -1909,6 +1918,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const cfg = this.currentConfig();
     if (!cfg.enabled) {
       return { warmed: false, skippedReason: "disabled", elapsedMs: 0 };
+    }
+    if (options.force !== true && this.conn && chatSlotOf(this.conn).holdsConversation()) {
+      this.scheduleIdleUnload();
+      return { warmed: true, skippedReason: "holds-conversation", elapsedMs: 0 };
     }
     const resolvedSpec = spec !== undefined ? spec : await this.slot0PrewarmProvider?.();
     if (!resolvedSpec || !resolvedSpec.systemPrompt.trim()) {

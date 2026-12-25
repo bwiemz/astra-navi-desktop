@@ -19,6 +19,7 @@ import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
 import { parseCbEvalResidualTelemetry } from "../whiteBoxProbes.ts";
 import { chatSlotOf } from "./chatSlot.ts";
 import {
+  CHAT_SLOT_ID,
   DEFAULT_LLAMA_REPEAT_LAST_N,
   DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -29,6 +30,7 @@ import {
   type PostChatCompletionOptions,
   type RunningConnection,
   type WordLogitBias,
+  type StepMetricsCapture,
 } from "./types.ts";
 import {
   buildThinkingChatTemplateKwargs,
@@ -359,6 +361,20 @@ export async function postChatCompletionRequest(
     host.scheduleIdleUnload();
   }
   return res;
+}
+
+/** To be filled in by the step it is given to. */
+export function newStepMetrics(conn: RunningConnection): StepMetricsCapture {
+  return {
+    slotId: CHAT_SLOT_ID,
+    enableThinking: false,
+    ttftMs: null,
+    timings: null,
+    specType: conn.activeSpecType,
+    specAcceptanceRate: null,
+    specAutoDisabled: false,
+    slot0Flushed: false,
+  };
 }
 
 function stepThinks(

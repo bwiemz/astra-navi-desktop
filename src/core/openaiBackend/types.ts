@@ -2,7 +2,7 @@ import type {
   ChatHistoryItem,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type { OmniAudioTransportEnvelope } from "../llamaServerBackend.ts";
+import type { OmniAudioTransportEnvelope, Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
 import type { InferenceProvider, OpenAiServerPreset } from "../../shared/openaiPresets.ts";
 
@@ -206,6 +206,8 @@ export interface ChatSessionLike {
    * read. Only while nothing else runs, and only on this machine. False when it was not done.
    */
   readAhead?(signal?: AbortSignal): Promise<boolean>;
+  /** What his next message goes on from here; null before the first, which the brain knows. */
+  startOfNext?(): Slot0PrewarmSpec | null;
   decide(
     options: unknown,
     extra?: {

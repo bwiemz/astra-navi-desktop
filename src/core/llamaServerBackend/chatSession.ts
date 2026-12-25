@@ -21,13 +21,11 @@ import {
   type OmniAudioInputPayload,
 } from "../omniAudioInput.ts";
 import {
-  buildOpenAiToolNameMap,
   convertFunctionsToOpenAiTools,
   parseClaimDecisionScore,
   scrubSerializedJsonArguments,
   type ChatSessionLike,
   type ChatSessionPromptOptions,
-  type OpenAiToolNameMap,
   type OpenAiToolSpec,
 } from "../openaiBackend.ts";
 import {
@@ -39,6 +37,7 @@ import {
   prepareMultimodalUserContent,
   scrubMultimodalAudioParts,
 } from "./omniAudio.ts";
+import { newStepMetrics } from "./chatStep.ts";
 import { PromptTokens } from "./promptTokens.ts";
 import {
   CHAT_SLOT_ID,
@@ -49,11 +48,11 @@ import {
   type OpenAiMultimodalContentPart,
   type PostChatCompletionOptions,
   type RunningConnection,
-  type StepMetricsCapture,
+  type Slot0PrewarmSpec,
   type TokenLogprobEntry,
   type WireMessage,
 } from "./types.ts";
-import { historyToWireMessages } from "./wireAndThinking.ts";
+import { historyToWireMessages, toolNamesOf } from "./wireAndThinking.ts";
 
 export interface ManagedLlamaChatSessionHost {
   ensureStarted(
@@ -91,7 +90,7 @@ export interface ManagedLlamaChatSessionHost {
     maxTokens: number,
   ): number;
   /** Has the server read a request ahead, if nothing else runs. */
-  readAhead?(step: ManagedLlamaChatStepInput, signal?: AbortSignal): Promise<boolean>;
+  readAhead?(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean>;
   /** What requests to this server come to. */
   promptTokens?(conn: RunningConnection): PromptTokens;
   /** The tools a step that may use none is sent with; see `ChatSlot.toolsUnused`. */
@@ -123,7 +122,8 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
   /** What decides the slot and the first lines of a prompt, as in the last turn that offered tools. */
   private lastTurn: {
     readonly toolNames: readonly string[];
-    readonly step: Pick<ManagedLlamaChatStepInput, "tools" | "options" | "forceDisableThinking">;
+    readonly tools: readonly unknown[];
+    readonly options: NonNullable<Slot0PrewarmSpec["options"]>;
   } | null = null;
   private promptTokens: PromptTokens = new PromptTokens(async () => null);
   private readonly kvPrefixStabilizer = new SessionKvPrefixStabilizer<OpenAiToolSpec>();
@@ -183,7 +183,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     kept: number;
     fixed?: number;
   } {
-    const nameMap = this.nameMapFor([]);
+    const nameMap = toolNamesOf([], this.history);
     const wire = historyToWireMessages(this.systemPrompt, this.history, nameMap);
     const held = this.promptTokens.count(wire, this.lastTools);
     const fixed = this.promptTokens.fixed(wire, this.lastTools);
@@ -202,36 +202,21 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     };
   }
 
-  async readAhead(signal?: AbortSignal): Promise<boolean> {
+  startOfNext(): Slot0PrewarmSpec | null {
     const last = this.lastTurn;
-    if (!last || !this.backend.readAhead || this.history.length === 0) return false;
-    const nameMap = this.nameMapFor(last.toolNames);
-    return this.backend.readAhead(
-      {
-        model: this.modelId,
-        // What he writes next takes the place of the last message; all before it stays read.
-        messages: historyToWireMessages(
-          this.systemPrompt,
-          [...this.history, { type: "user", text: "." }],
-          nameMap,
-        ),
-        ...last.step,
-        nameMap,
-      },
-      signal,
-    );
+    if (!last || this.history.length === 0) return null;
+    return {
+      systemPrompt: this.systemPrompt,
+      tools: last.tools,
+      modelId: this.modelId,
+      history: historyToWireMessages("", this.history, toolNamesOf(last.toolNames, this.history)),
+      options: last.options,
+    };
   }
 
-  /** Her tools and those of the conversation so far, under the names the server knows them by. */
-  private nameMapFor(offered: readonly string[]): OpenAiToolNameMap {
-    const names = new Set(offered);
-    for (const item of this.history) {
-      if (item.type !== "model") continue;
-      for (const part of item.response) {
-        if (typeof part === "object" && part.type === "functionCall") names.add(part.name);
-      }
-    }
-    return buildOpenAiToolNameMap(names);
+  async readAhead(signal?: AbortSignal): Promise<boolean> {
+    const start = this.startOfNext();
+    return start !== null && ((await this.backend.readAhead?.(start, signal)) ?? false);
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
@@ -239,7 +224,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     const promptTokens = this.backend.promptTokens?.(conn) ?? this.promptTokens;
     this.promptTokens = promptTokens;
     const userItem: ChatHistoryItem = { type: "user", text };
-    const nameMap = this.nameMapFor(Object.keys(options.functions ?? {}));
+    const nameMap = toolNamesOf(Object.keys(options.functions ?? {}), this.history);
     const wire = historyToWireMessages(this.systemPrompt, [...this.history, userItem], nameMap);
     let ephemeralMultimodalParts: OpenAiMultimodalContentPart[] | null = null;
     let ephemeralAudioPayload: OmniAudioInputPayload | null = null;
@@ -578,16 +563,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 : fitted.effectiveMaxTokens;
             try {
               const stepCapture: TokenLogprobEntry[] = [];
-              const stepMetrics: StepMetricsCapture = {
-                slotId: CHAT_SLOT_ID,
-                enableThinking: false,
-                ttftMs: null,
-                timings: null,
-                specType: conn.activeSpecType,
-                specAcceptanceRate: null,
-                specAutoDisabled: false,
-                slot0Flushed: false,
-              };
+              const stepMetrics = newStepMetrics(conn);
               stepRes = await this.backend.runChatStep(conn, {
                 model: this.modelId || conn.modelId,
                 messages: fitted.messages,
@@ -660,10 +636,11 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 const { budgets, ttcTier, preferredSlotId } = stepOptions;
                 this.lastTurn = {
                   toolNames: Object.keys(options.functions ?? {}),
-                  step: {
-                    tools: sentTools,
-                    options: { budgets, ttcTier, preferredSlotId },
-                    forceDisableThinking: forceDisableThinkingForStep,
+                  tools: sentTools,
+                  options: {
+                    budgets: forceDisableThinkingForStep ? { thoughtTokens: 0 } : budgets,
+                    ttcTier,
+                    preferredSlotId,
                   },
                 };
               }

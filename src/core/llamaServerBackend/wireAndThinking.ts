@@ -1,6 +1,6 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { stripFoldedBranchMarkup } from "../contextFolding.ts";
-import type { OpenAiToolNameMap } from "../openaiBackend.ts";
+import { buildOpenAiToolNameMap, type OpenAiToolNameMap } from "../openaiBackend.ts";
 import {
   buildThinkingChatTemplateKwargs,
   detectThinkingTemplateFamily,
@@ -195,6 +195,21 @@ export function prependNoThinkRecoveryInstruction(messages: readonly WireMessage
     return [{ ...messages[0], content: nextSystem }, ...messages.slice(1)];
   }
   return [{ role: "system", content: hint }, ...messages];
+}
+
+/** Her tools and those of the conversation so far, under the names the server knows them by. */
+export function toolNamesOf(
+  offered: readonly string[],
+  history: readonly ChatHistoryItem[],
+): OpenAiToolNameMap {
+  const names = new Set(offered);
+  for (const item of history) {
+    if (item.type !== "model") continue;
+    for (const part of item.response) {
+      if (typeof part === "object" && part.type === "functionCall") names.add(part.name);
+    }
+  }
+  return buildOpenAiToolNameMap(names);
 }
 
 export function historyToWireMessages(

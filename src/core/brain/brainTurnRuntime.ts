@@ -80,6 +80,7 @@ import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { VHarnessTurnHandle } from "../vharnessKernel.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { characterOverrideFromConfig } from "../characterLayer.ts";
+import type { FittingToolsState } from "./brainPromptAssembly.ts";
 import type { createBeforeModelStepHelper } from "./brainToolLoopHelpers.ts";
 import type {
   BrainDeps,
@@ -365,7 +366,11 @@ export interface BrainTurnRuntime {
     host: ToolHost,
     builtInTools: ChatSessionModelFunctions,
   ): Promise<ChatSessionModelFunctions>;
-  fitting(all: ChatSessionModelFunctions, message: QueuedMessage): Promise<ChatSessionModelFunctions>;
+  fitting(
+    all: ChatSessionModelFunctions,
+    message: QueuedMessage,
+    ahead?: FittingToolsState,
+  ): Promise<ChatSessionModelFunctions>;
   isBeingWritten(turn: AbortSignal | undefined): boolean;
   noteCutCall(
     tool: string,

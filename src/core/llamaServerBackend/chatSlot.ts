@@ -66,6 +66,11 @@ export class ChatSlot {
     return this.held !== null && this.talked;
   }
 
+  /** Whether what every message begins with is in a slot, with or without a conversation. */
+  holdsAnything(): boolean {
+    return this.held !== null;
+  }
+
   /**
    * The tools a step of his conversation that may use none is sent with. The template writes the
    * tools first, so in the conversation's slot they must be the ones it was last sent with, or

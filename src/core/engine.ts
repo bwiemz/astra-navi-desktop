@@ -1425,16 +1425,20 @@ export class LocalEngine {
     };
   }
 
-  /** See `ChatSessionLike.readAhead`; for a model served beside the app. */
+  /** The conversation open with a model served beside the app, unless it is to be opened anew. */
+  private servedSession(): ChatSessionLike | null {
+    if (this.routedSession) return this.routedStale ? null : this.routedSession.session;
+    return this.remoteStale ? null : this.remoteSession;
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
   async readAhead(signal?: AbortSignal): Promise<boolean> {
-    const session = this.routedSession
-      ? this.routedStale
-        ? null
-        : this.routedSession.session
-      : this.remoteStale
-        ? null
-        : this.remoteSession;
-    return (await session?.readAhead?.(signal)) ?? false;
+    return (await this.servedSession()?.readAhead?.(signal)) ?? false;
+  }
+
+  /** See `ChatSessionLike.startOfNext`. */
+  startOfNext(): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.servedSession()?.startOfNext?.() ?? null;
   }
 
   /** How many tokens a text comes to for the model in memory, or null when there is none. */
