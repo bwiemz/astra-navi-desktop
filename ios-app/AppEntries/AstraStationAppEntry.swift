@@ -1,4 +1,5 @@
 #if os(iOS)
+import AppIntents
 import AstraStation
 import SwiftUI
 
@@ -9,6 +10,13 @@ enum AstraStationMain {
     @MainActor
     static func main() {
         AstraStationApp.main()
+    }
+}
+
+@available(iOS 17.0, *)
+struct AstraAppIntentsPackage: AppIntentsPackage {
+    static var includedPackages: [any AppIntentsPackage.Type] {
+        [AstraStationIntents.self]
     }
 }
 #endif

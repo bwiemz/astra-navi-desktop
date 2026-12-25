@@ -428,8 +428,9 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(watchView).toContain("#available(watchOS 11.0, *)");
 
     const watchComp = await watch("WatchComplicationWidget.swift");
-    expect(watchComp).toContain(".supplementalActivityFamilies([.small])");
-    expect(watchComp).toContain("@available(watchOS 11.0, *)");
+    // The phone's Live Activity comes to the Smart Stack by itself (watchOS 11), in the layout
+    // the phone declares above. ActivityKit is not part of the watch's own code.
+    expect(watchComp).not.toMatch(/ActivityKit|ActivityConfiguration|DynamicIsland/);
 
     // 7. XcodeGen spec & entitlements present and valid
     const projectYml = await readFile(join(IOS, "project.yml"), "utf8");

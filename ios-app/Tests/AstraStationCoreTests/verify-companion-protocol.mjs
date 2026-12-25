@@ -357,7 +357,8 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.ok(watchViewSwift.includes("func sendRelayRequest("));
     assert.ok(watchViewSwift.includes(".handGestureShortcut(.primaryAction)"));
     assert.ok(watchViewSwift.includes("#available(watchOS 11.0, *)"));
-    assert.ok(watchCompSwift.includes(".supplementalActivityFamilies([.small])"));
+    // The phone's Live Activity reaches the Smart Stack by itself; the watch declares none.
+    assert.ok(!/ActivityKit|ActivityConfiguration|DynamicIsland/.test(watchCompSwift));
     assert.ok(!watchCompSwift.includes("@main"));
     assert.ok(!watchViewSwift.includes("@main"));
 

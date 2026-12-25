@@ -1,4 +1,5 @@
 #if os(iOS) && canImport(WidgetKit)
+import AppIntents
 import AstraStation
 import SwiftUI
 import WidgetKit
@@ -38,6 +39,13 @@ struct AstraWidgetBundleBefore18: WidgetBundle {
     var body: some Widget {
         AstraStatusWidget()
         AstraLiveActivityWidget()
+    }
+}
+
+@available(iOS 17.0, *)
+struct AstraWidgetIntentsPackage: AppIntentsPackage {
+    static var includedPackages: [any AppIntentsPackage.Type] {
+        [AstraStationIntents.self]
     }
 }
 #endif

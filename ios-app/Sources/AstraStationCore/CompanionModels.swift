@@ -801,6 +801,37 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         return decoded
     }
 
+    /// The same news with another time.
+    public func at(_ date: Date) -> CompanionWidgetSnapshot {
+        CompanionWidgetSnapshot(
+            mood: mood,
+            displayStatus: displayStatus,
+            activeMissionTitle: activeMissionTitle,
+            activeMissionDoneSteps: activeMissionDoneSteps,
+            activeMissionTotalSteps: activeMissionTotalSteps,
+            pendingApprovalsCount: pendingApprovalsCount,
+            pendingRecoveryCount: pendingRecoveryCount,
+            pendingRecoveryPcOnly: pendingRecoveryPcOnly,
+            pendingRecoveryStepNumber: pendingRecoveryStepNumber,
+            pendingRecoveryAttempt: pendingRecoveryAttempt,
+            pendingRecoveryMaxAttempts: pendingRecoveryMaxAttempts,
+            pendingHandoffTitle: pendingHandoffTitle,
+            pendingHandoffTicketId: pendingHandoffTicketId,
+            dndActive: dndActive,
+            gameName: gameName,
+            unreadNotifications: unreadNotifications,
+            queuedNotifications: queuedNotifications,
+            presenceState: presenceState,
+            updatedAt: date
+        )
+    }
+
+    /// Whether a widget has something else to show than for `other`. The system allows a widget
+    /// only so many reloads a day; the same news again is not worth one.
+    public func isNews(after other: CompanionWidgetSnapshot) -> Bool {
+        at(other.updatedAt) != other
+    }
+
     /// Persists the non-secret snapshot (never contains tokens, sessions, or approval commands).
     public func save(to defaults: UserDefaults? = UserDefaults(suiteName: appGroupSuite)) {
         guard let data = try? JSONEncoder().encode(self) else { return }

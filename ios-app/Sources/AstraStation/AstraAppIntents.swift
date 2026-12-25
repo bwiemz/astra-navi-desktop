@@ -29,6 +29,11 @@ private enum AstraIntentStationConfig {
     }
 }
 
+/// Tells the system that there are intents in this package. The app and the widget extension
+/// each name it in a package of their own (`AppEntries/`).
+@available(iOS 17.0, *)
+public struct AstraStationIntents: AppIntentsPackage {}
+
 @available(iOS 16.0, *)
 public struct AskAstraIntent: AppIntent {
     public static var title: LocalizedStringResource = "Ask Astra Navi"
@@ -244,4 +249,14 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
         }
     }
 }
+
+// The device token is in the app's Keychain and the session in the app's memory: a widget's
+// button has to run in the app, not in the widget's process. This is how iOS is told so.
+@available(iOS 16.4, *)
+@available(iOSApplicationExtension, unavailable)
+extension QuickMissionStatusIntent: ForegroundContinuableIntent {}
+
+@available(iOS 16.4, *)
+@available(iOSApplicationExtension, unavailable)
+extension ToggleHandsOffPauseIntent: ForegroundContinuableIntent {}
 #endif
