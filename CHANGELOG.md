@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked, and the widget leads to the question instead of answering it.
 - **Watch app:** What waits has a page of its own with the whole command before the answers; a command the watch does not know in full, or that is too long for it, is answered on the phone. All texts in English, Japanese and Chinese.
+- **Her window:** A new look in dark and light that stays readable on any desktop picture. The question before a change says first what it touches, whether it can be undone and whether anything is sent, and "Allow once" waits until the whole text was seen. Four named buttons when you point at her, a list that says what every sign beside her means, errors in one plain sentence with a button that helps, examples of what you can ask, search and older messages in the conversation. She stands on her ring at the same height whichever character you use; a place you had given her in the window is reset once.
 
 ### Removed
 
