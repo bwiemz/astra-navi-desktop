@@ -39,6 +39,11 @@ export const DEFAULT_REQUIRED_CI_CHECKS = Object.freeze([
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 
+/** Answers that asking again cannot change: bad request, bad token, no such repository or commit. */
+const FINAL_HTTP_STATUSES = new Set([400, 401, 404, 422]);
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CONSECUTIVE_ERRORS = 15;
+
 /**
  * Picks the newest check-run record when GitHub reports multiple attempts for the same check name
  * (for example, a failed attempt followed by a green rerun on the same commit SHA).
@@ -172,16 +177,16 @@ export async function fetchCommitCheckRuns(opts) {
     if (opts.token) {
       headers["Authorization"] = `Bearer ${opts.token}`;
     }
-    const resp = await fetchFn(url, { headers });
-    if (resp.status === 502 || resp.status === 503 || resp.status === 504 || resp.status === 429) {
-      const err = /** @type {Error & { transient?: boolean }} */ (
-        new Error(`GitHub check-runs API returned transient HTTP ${resp.status}`)
-      );
-      err.transient = true;
-      throw err;
-    }
+    const resp = await fetchFn(url, {
+      headers,
+      signal: globalThis.AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
     if (!resp.ok) {
-      throw new Error(`GitHub check-runs API returned HTTP ${resp.status} for ${opts.repo}@${opts.sha}`);
+      const err = /** @type {Error & { final?: boolean }} */ (
+        new Error(`GitHub check-runs API returned HTTP ${resp.status} for ${opts.repo}@${opts.sha}`)
+      );
+      err.final = FINAL_HTTP_STATUSES.has(resp.status);
+      throw err;
     }
     const json = /** @type {{ check_runs?: unknown[] }} */ (await resp.json());
     const batch = Array.isArray(json.check_runs) ? json.check_runs : [];
@@ -197,7 +202,8 @@ export async function fetchCommitCheckRuns(opts) {
 
 /**
  * Polls GitHub check-runs until all required CI checks pass, any required check fails, or the
- * timeout expires.
+ * timeout expires. A request that gets no usable answer is repeated, whatever went wrong on the
+ * way; only an answer that is final, or too many failures in a row, stops the gate.
  * @param {{
  *   repo: string;
  *   sha: string;
@@ -226,35 +232,37 @@ export async function waitForCommitCiGate(opts) {
   const deadline = nowMs() + timeoutMs;
   /** @type {ReturnType<typeof evaluateCommitCheckRuns> | null} */
   let lastVerdict = null;
-  let transientErrors = 0;
+  let consecutiveErrors = 0;
 
   for (;;) {
+    /** @type {string | null} */
+    let lastError = null;
+    /** @type {Record<string, unknown>[] | null} */
+    let runs = null;
     try {
-      const runs = await fetchCommitCheckRuns({
+      runs = await fetchCommitCheckRuns({
         repo: opts.repo,
         sha: opts.sha,
         ...(opts.token ? { token: opts.token } : {}),
         ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       });
-      transientErrors = 0;
+      consecutiveErrors = 0;
+    } catch (error) {
+      const isFinal = error instanceof Error && "final" in error && error.final === true;
+      if (isFinal || consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+        throw error;
+      }
+      consecutiveErrors += 1;
+      lastError = String(error);
+      console.warn(`GitHub API error (${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}), asking again: ${lastError}`);
+    }
+    if (runs) {
       const verdict = evaluateCommitCheckRuns(runs, requiredChecks);
       lastVerdict = verdict;
       if (verdict.status === "pass" || verdict.status === "fail") {
         return verdict;
       }
       console.log(verdict.summary);
-    } catch (error) {
-      const isTransient = Boolean(
-        error &&
-          typeof error === "object" &&
-          ("transient" in error ||
-            /502|503|504|429|ECONNRESET|ETIMEDOUT|fetch failed/i.test(String(error))),
-      );
-      if (!isTransient || transientErrors >= 15) {
-        throw error;
-      }
-      transientErrors += 1;
-      console.warn(`Transient GitHub API error (${transientErrors}/15): ${String(error)}`);
     }
 
     if (nowMs() >= deadline) {
@@ -268,7 +276,7 @@ export async function waitForCommitCiGate(opts) {
         pending: lastVerdict?.pending ?? [],
         missing: lastVerdict?.missing ?? [],
         failed: waiting.map((name) => ({ name, conclusion: "timed_out_waiting", htmlUrl: null })),
-        summary: `Release CI gate TIMED OUT waiting for required checks on ${opts.sha}: ${waiting.join(", ") || "no check runs reported"}`,
+        summary: `Release CI gate TIMED OUT waiting for required checks on ${opts.sha}: ${waiting.join(", ") || "no check runs reported"}${lastError ? ` (last GitHub API error: ${lastError})` : ""}`,
       };
     }
     await sleep(pollIntervalMs);
