@@ -108,6 +108,8 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
     public let missionResume: Bool?
     public let kind: String?
     public let category: String?
+    /// What the PC has checked about it; nil from a PC that does not say.
+    public let facts: QuestionFacts?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -125,6 +127,7 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         case missionResume
         case kind
         case category
+        case facts
     }
 
     public init(
@@ -142,7 +145,8 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         sensitive: Bool? = nil,
         missionResume: Bool? = nil,
         kind: String? = nil,
-        category: String? = nil
+        category: String? = nil,
+        facts: QuestionFacts? = nil
     ) {
         self.id = id
         self.mission = mission
@@ -159,6 +163,29 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         self.missionResume = missionResume
         self.kind = kind
         self.category = category
+        self.facts = facts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let checked = QuestionFacts.on(c, forKey: .facts)
+        id = try c.decode(String.self, forKey: .id)
+        mission = try c.decode(String.self, forKey: .mission)
+        missionId = try c.decode(String.self, forKey: .missionId)
+        step = try c.decode(Int.self, forKey: .step)
+        steps = try c.decode(Int.self, forKey: .steps)
+        title = try c.decode(String.self, forKey: .title)
+        whereLocation = try c.decode(String.self, forKey: .whereLocation)
+        command = try c.decode(String.self, forKey: .command)
+        reason = try c.decode(String.self, forKey: .reason)
+        askedAt = try c.decode(String.self, forKey: .askedAt)
+        let marked = try c.decodeIfPresent(Bool.self, forKey: .pcOnly)
+        pcOnly = checked.onlyAtPC ? true : marked
+        sensitive = try c.decodeIfPresent(Bool.self, forKey: .sensitive)
+        missionResume = try c.decodeIfPresent(Bool.self, forKey: .missionResume)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        facts = checked.facts
     }
 
     /// Fail-closed PC-only classification matching desktop `isPcOnlyApprovalCard`.
