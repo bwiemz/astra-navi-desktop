@@ -8,7 +8,12 @@ import {
   MemoryContractError,
   type ProvenanceClass,
 } from "./memory.ts";
-import { compileErasureTokenMatcher, cutTermLength, savedTextMatches } from "./memory/policy.ts";
+import {
+  compileErasureTokenMatcher,
+  cutTermLength,
+  savedTextMatches,
+  type ErasureMatcher,
+} from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import {
   leftAfterErase,
@@ -373,20 +378,23 @@ export function slotHoldsErased(
 export interface CompanionSlots {
   recentTopic?: string | null;
   rapportStyle?: string | null;
-  recentHighlights?: { id?: string; summary?: string }[];
+  recentHighlights?: { id?: string; summary?: string; recordedAt?: string }[];
   runningJokes?: { id?: string; label?: string }[];
 }
+
+/** Whether a slot holds what is erased, given its text and, for a recent moment, when it was noted. */
+type SlotHolds = (slot: string, notedAt?: string) => boolean;
 
 /** A copy of `state` without each slot that `holds` what is erased, and what those were. */
 export function eraseCompanionSlots<T extends CompanionSlots>(
   state: T,
-  holds: (slot: string) => boolean,
+  holds: SlotHolds,
 ): { next: T; count: number; excerpts: LiveSurfaceExcerpt[] } {
   const next = { ...state };
   const excerpts: LiveSurfaceExcerpt[] = [];
   let count = 0;
-  const gone = (id: string, slot: string | null | undefined): boolean => {
-    if (!slot || !holds(slot)) return false;
+  const gone = (id: string, slot: string | null | undefined, notedAt?: string): boolean => {
+    if (!slot || !holds(slot, notedAt)) return false;
     count += 1;
     if (excerpts.length < 5) {
       excerpts.push({
@@ -400,7 +408,9 @@ export function eraseCompanionSlots<T extends CompanionSlots>(
   if (gone("recentTopic", next.recentTopic)) next.recentTopic = null;
   if (gone("rapportStyle", next.rapportStyle)) next.rapportStyle = null;
   if (Array.isArray(next.recentHighlights)) {
-    next.recentHighlights = next.recentHighlights.filter((h) => !gone(`highlight:${h.id}`, h.summary));
+    next.recentHighlights = next.recentHighlights.filter(
+      (h) => !gone(`highlight:${h.id}`, h.summary, h.recordedAt),
+    );
   }
   if (Array.isArray(next.runningJokes)) {
     next.runningJokes = next.runningJokes.filter((j) => !gone(`joke:${j.id}`, j.label));
@@ -807,9 +817,11 @@ function trustTierForCleanTurns(turns: number, current: CompanionTrustTier): Com
   return rank[earned] > rank[current] ? earned : current;
 }
 
+/** More than she has slots. */
+const MAX_NOTED_AT = 32;
+
 interface PendingErasure {
-  /** Whether a slot holds what is erased. */
-  holds(slot: string): boolean;
+  readonly holds: SlotHolds;
   /** The same of a whole saved file, whatever shape it has. */
   holdsText(text: string): boolean;
 }
@@ -829,6 +841,8 @@ export class CompanionStateStore {
   private readonly retry: RetryWhenFree;
   private previousSnapshot: { turnId: string | null; state: CompanionStateData } | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  /** When she noted what a slot says, for the slots filled since the start: see `purgeForErasure`. */
+  private readonly notedAtMs = new Map<string, number>();
 
   constructor(
     plainFile: string,
@@ -1527,6 +1541,19 @@ export class CompanionStateStore {
       next.trustTier = trustTierForCleanTurns(next.cleanTurnCount, next.trustTier);
     }
     next.updatedAt = now.toISOString();
+    for (const slot of [
+      input.recentTopic ? next.recentTopic : null,
+      input.rapportStyle ? next.rapportStyle : null,
+      input.addRunningJoke ? next.runningJokes.at(-1)?.label : null,
+    ]) {
+      if (!slot) continue;
+      this.notedAtMs.delete(slot);
+      this.notedAtMs.set(slot, now.getTime());
+    }
+    for (const slot of this.notedAtMs.keys()) {
+      if (this.notedAtMs.size <= MAX_NOTED_AT) break;
+      this.notedAtMs.delete(slot);
+    }
 
     const prior = cloneState(this.state);
     this.state = next;
@@ -1622,17 +1649,26 @@ export class CompanionStateStore {
   /**
    * Atomically reverts the last companion-state mutation (wired to `Brain.forgetLastTurn()`).
    * If `turnId` is provided and does not match the last recorded turn, performs a safe no-op.
+   * When that could not be saved it throws, and the next call only saves it.
    */
   async rollbackLastTurn(turnId?: string): Promise<boolean> {
+    if (this.unsavedRollback) {
+      await this.persist();
+      this.unsavedRollback = false;
+      return true;
+    }
     if (!this.previousSnapshot) return false;
     if (turnId !== undefined && this.previousSnapshot.turnId !== null && this.previousSnapshot.turnId !== turnId) {
       return false;
     }
     this.state = cloneState(this.previousSnapshot.state);
     this.previousSnapshot = null;
+    this.unsavedRollback = true;
     await this.persist();
+    this.unsavedRollback = false;
     return true;
   }
+  private unsavedRollback = false;
 
   /**
    * Atomically forgets either specific matching affective continuity slots or the entire
@@ -1710,15 +1746,33 @@ export class CompanionStateStore {
    * Erases each slot that holds a term, or was made from one of `erasedTexts` (messages erased
    * with it), from what she knows, from what a "forget that" would bring back, and from
    * `companion-state.enc`. `executed` is false only while that file cannot be read or written;
-   * the erase is then done on what it holds once it is free.
+   * the erase is then done on what it holds once it is free. One finished late leaves what she
+   * noted after `untilMs` alone.
    */
   async purgeForErasure(
     matchTokens: readonly string[],
     erasedTexts: readonly string[] = [],
+    untilMs = Number.POSITIVE_INFINITY,
   ): Promise<LiveSurfacePurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-    const holds = (slot: string): boolean => slotHoldsErased(slot, matcher, erasedTexts);
+    return this.eraseSlots(matcher, erasedTexts, untilMs);
+  }
+
+  /** Lets go of what she noted from this message of his. Throws while the file is in use. */
+  async forgetMessage(message: string, untilMs: number): Promise<void> {
+    const { executed } = await this.eraseSlots(compileErasureTokenMatcher([]), [message], untilMs);
+    if (!executed) throw new Error("What she noted of you is in use by another program.");
+  }
+
+  private eraseSlots(
+    matcher: ErasureMatcher,
+    erasedTexts: readonly string[],
+    untilMs: number,
+  ): Promise<LiveSurfacePurgeResult> {
+    const holds: SlotHolds = (slot, notedAt) =>
+      !((this.notedAtMs.get(slot) ?? Date.parse(notedAt ?? "")) > untilMs) &&
+      slotHoldsErased(slot, matcher, erasedTexts);
     const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
     const onDisk = async (): Promise<{ state: CompanionStateData | null; count: number }> => {
       const { state, slots } = await this.readSaved();

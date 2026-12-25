@@ -10,6 +10,7 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  ForgotLastTurn,
   IdeCanOpenAnswer,
   IdeOpenAnswer,
   LiveSubtitlesTelemetry,
@@ -82,12 +83,7 @@ const bridge: AichanBridge = {
   setHandsOff: (off: boolean) => ipcRenderer.send("hands:off", off),
   handleDroppedFiles: (paths: string[]) =>
     ipcRenderer.invoke("files:drop", paths) as Promise<DropFilesResult>,
-  forgetLastTurn: () =>
-    ipcRenderer.invoke("chat:forget-last") as Promise<{
-      removed: boolean;
-      userText: string | null;
-      forgottenMemories: number;
-    }>,
+  forgetLastTurn: () => ipcRenderer.invoke("chat:forget-last") as Promise<ForgotLastTurn>,
   reportAiOutput: (input: AiReportSubmission) =>
     ipcRenderer.invoke("ai:report-output", input) as Promise<AiReportResult>,
   pathForFile: (file) => {

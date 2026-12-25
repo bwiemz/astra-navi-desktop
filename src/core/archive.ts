@@ -816,11 +816,25 @@ export class ConversationArchive {
 
   /** Removes and returns the newest archived turn (for Forget Last Turn / Edit & Resend). */
   async removeLast(): Promise<ArchivedTurn | null> {
+    return (await this.newest()?.remove()) ?? null;
+  }
+
+  /**
+   * The newest exchange, and how to take that very one out, whatever is kept meanwhile. `remove`
+   * may be called again after it threw, as while the file is busy: it then does what is left.
+   */
+  newest(): { readonly turn: ArchivedTurn | null; remove(): Promise<ArchivedTurn | null> } | null {
     this.assertWritable();
-    const newest = [...this.waiting].at(-1);
-    if (newest) {
-      this.waiting.delete(newest);
-      return archivedTurn(newest);
+    const waiting = [...this.waiting].at(-1);
+    if (waiting) {
+      const turn = archivedTurn(waiting);
+      return {
+        turn,
+        remove: async () => {
+          this.waiting.delete(waiting);
+          return turn;
+        },
+      };
     }
     if (this.store) {
       const store = this.store;
@@ -831,20 +845,34 @@ export class ConversationArchive {
       if (!latest) return null;
       const opened = this.openTurnRow(latest);
       const when = opened ? this.turnMeta(latest) : null;
-      store.together(() => {
-        store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
-        store.run("DELETE FROM turns WHERE id = ?", latest.id);
-      });
-      store.vacuum();
-      await this.purgeBackups();
-      return opened && when ? { ...when, ...opened } : null;
+      const turn = opened && when ? { ...when, ...opened } : null;
+      return {
+        turn,
+        remove: async () => {
+          store.together(() => {
+            store.run("DELETE FROM turn_words WHERE rowid = ?", latest.id);
+            store.run("DELETE FROM turns WHERE id = ?", latest.id);
+          });
+          store.vacuum();
+          await this.purgeBackups();
+          return turn;
+        },
+      };
     }
-    await this.writeChain.catch(() => undefined);
-    const removed = this.turns.pop();
-    if (!removed) return null;
-    await this.rewrite();
-    await this.purgeBackups();
-    return archivedTurn(removed);
+    const last = this.turns.at(-1);
+    if (!last) return null;
+    const turn = archivedTurn(last);
+    return {
+      turn,
+      remove: async () => {
+        await this.writeChain.catch(() => undefined);
+        const at = this.turns.indexOf(last);
+        if (at >= 0) this.turns.splice(at, 1);
+        await this.rewrite();
+        await this.purgeBackups();
+        return turn;
+      },
+    };
   }
 
   /**

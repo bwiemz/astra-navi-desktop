@@ -672,19 +672,49 @@ export class Learner {
    * Purges matching turns, and what is left of messages erased with them (`erasedTexts`), from
    * memory and `journal.enc`, stopping any in-flight reflection. `executed` is false only while
    * the saved journal cannot be read or written (in use, or her key is locked): the erase is then
-   * done when it is read back.
+   * done when it is read back. One finished late leaves what he said after `untilMs` alone.
    */
   async purgeJournalForErasure(
     matchTokens: readonly string[],
     erasedTexts: readonly string[] = [],
+    untilMs = Number.POSITIVE_INFINITY,
   ): Promise<OwnerWordsPurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
     await this.settle();
-    const erase = (turns: readonly JournalTurn[]): JournalErasure<JournalTurn> =>
-      eraseFromJournal(turns, matcher, erasedTexts);
-    const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
+    return this.eraseTurns(
+      (turns) => eraseFromJournal(turns, matcher, erasedTexts, untilMs),
+      (text) => savedTextMatches(matcher, text),
+    );
+  }
 
+  /**
+   * Forgets the turns `which` says yes to, so that no write-up is given them. Throws while the
+   * saved journal is in use; they are then taken out of it once it is free.
+   */
+  async forgetTurns(
+    which: (turn: JournalTurn, index: number, turns: readonly JournalTurn[]) => boolean,
+  ): Promise<void> {
+    await this.settle();
+    const { executed } = await this.eraseTurns(
+      (turns) => {
+        const gone = turns.filter(which);
+        return {
+          kept: turns.filter((turn) => !gone.includes(turn)),
+          gone,
+          changed: gone.length > 0,
+        };
+      },
+      // The copies set aside are older than a message that was just said.
+      () => false,
+    );
+    if (!executed) throw new Error("Her journal is in use by another program.");
+  }
+
+  private eraseTurns(
+    erase: (turns: readonly JournalTurn[]) => JournalErasure<JournalTurn>,
+    holdsText: (text: string) => boolean,
+  ): Promise<OwnerWordsPurgeResult> {
     return this.enqueue(async () => {
       const mine = erase(this.turns);
       const goneTexts = new Set(mine.gone.map((turn) => turn.said));

@@ -447,7 +447,8 @@ export function isTurnTaintProvenance(value: unknown): value is TurnTaintProvena
     typeof rec["visualTaint"] === "boolean" &&
     (rec["visualTaintSource"] === undefined || typeof rec["visualTaintSource"] === "string") &&
     (rec["compactedSummary"] === undefined || typeof rec["compactedSummary"] === "boolean") &&
-    (rec["ownChars"] === undefined || typeof rec["ownChars"] === "number")
+    (rec["ownChars"] === undefined || typeof rec["ownChars"] === "number") &&
+    (rec["began"] === undefined || typeof rec["began"] === "string")
   );
 }
 

@@ -650,7 +650,6 @@ export async function syncPostTurnStateHelper(ctx: {
     turnId: string;
     startedAtIso: string;
     userText: string;
-    archived: boolean;
   }) => void;
   turnRecordId: string;
   traceBegan: number;
@@ -756,15 +755,15 @@ export async function syncPostTurnStateHelper(ctx: {
     ctx.setExchangeTaints(liveTaints);
   }
   if (!message.event && !message.correction) {
+    const began = new Date(ctx.traceBegan).toISOString();
+    const newest = liveTaints.at(-1);
+    if (newest && liveTaints.length === afterExchanges.length) {
+      ctx.setExchangeTaints([...liveTaints.slice(0, -1), { ...newest, began }]);
+    }
     ctx.setLastTurnRecord({
       turnId: ctx.turnRecordId,
-      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      startedAtIso: began,
       userText: message.text,
-      archived:
-        Boolean(deps.archive) &&
-        deps.config.value.keepConversations &&
-        !falseClaim &&
-        !ctx.turnReadUnsaved,
     });
   }
   ctx.journal(message, falseClaim);

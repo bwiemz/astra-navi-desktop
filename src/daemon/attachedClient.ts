@@ -22,6 +22,7 @@ import type {
   PastExchange,
   PermissionDecision,
   VoiceHoldRelease,
+  ForgotLastTurn,
 } from "../shared/ipc.ts";
 import {
   BinaryAudioPlaneClient,
@@ -866,11 +867,7 @@ export class AttachedDaemonClient {
     return Array.isArray(res?.exchanges) ? res.exchanges : [];
   }
 
-  forgetLastTurn(): Promise<{
-    removed: boolean;
-    userText: string | null;
-    forgottenMemories: number;
-  }> {
+  forgetLastTurn(): Promise<ForgotLastTurn> {
     return this.call("chat.forgetLast");
   }
 

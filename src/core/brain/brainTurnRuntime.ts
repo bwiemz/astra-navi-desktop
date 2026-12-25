@@ -121,7 +121,8 @@ export interface BrainLastTurnRecord {
   turnId: string;
   startedAtIso: string;
   userText: string;
-  archived: boolean;
+  /** He stopped her reply: only the conversation can hold it, and only if she had begun. */
+  stopped?: boolean;
 }
 
 export interface BrainPermissionQuestionRequest extends RequestSummary {

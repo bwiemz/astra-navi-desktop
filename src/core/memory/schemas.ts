@@ -690,6 +690,8 @@ export interface MemoryStoreContext {
   encryptedStore: EncryptedStore | null;
   memories: Memory[];
   rules: OwnerRule[];
+  /** Gone from `memories`, and not yet from the disk: a file was busy (`forgetCreatedSince`). */
+  unsavedForget?: { ids: string[]; reopened: ReopenedNote[] } | null;
   edges: BiTemporalEdge[];
   loaded: boolean;
   loadError: unknown;

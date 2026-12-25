@@ -965,8 +965,8 @@ export class MemoryStore {
   }
 
   /** Removes memories newly created on or after `sinceIso` and returns their IDs. */
-  async forgetCreatedSince(sinceIso: string): Promise<string[]> {
-    return forgetCreatedSinceMutation(this.host, sinceIso);
+  async forgetCreatedSince(sinceIso: string, untilMs?: number): Promise<string[]> {
+    return forgetCreatedSinceMutation(this.host, sinceIso, untilMs);
   }
 
   /** Search by shared words over active trusted memories only. */
