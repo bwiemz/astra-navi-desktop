@@ -39,12 +39,19 @@ export interface GoalSegment {
 }
 
 export const FILE_EXT_PATTERN =
-  "md|txt|json|ts|tsx|js|jsx|mjs|cjs|yml|yaml|toml|csv|log|html|css|svg|sh|bat|ps1|cmd|py|rs|kt|java|ini|env|cfg|conf|xml|sql|lock|properties|" +
+  "md|txt|json|ts|tsx|js|jsx|mjs|cjs|yml|yaml|toml|csv|log|html|css|svg|sh|bat|ps1|cmd|py|rs|kt|kts|gradle|java|ini|env|cfg|conf|xml|sql|lock|properties|" +
   "blend|fbx|glb|gltf|obj|mtl|stl|usd|usda|usdc|abc|png|jpg|jpeg|exr|hdr|osl|" +
   "cs|unity|prefab|asset|mat|shader|hlsl|cginc|asmdef|csproj|sln|meta|uxml|uss|" +
   "uproject|uplugin|cpp|h|hpp|cc|c|usf|ush|uasset|umap";
 
-export const FILE_PATH_TOKEN_SOURCE = `(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+\\.(?:${FILE_EXT_PATTERN})`;
+/**
+ * What a file or folder name is made of, for use inside [...]: Latin letters and digits, and the
+ * letters of other languages. Without them "büro.txt" would be read as "ro.txt", another file.
+ */
+export const NAME_CHARS =
+  "a-zA-Z0-9_.\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u167F\\u1681-\\u1FFF\\u2C00-\\u2DFF\\u3040-\\uDFFF\\uF900-\\uFDFF\\uFE70-\\uFEFE\\uFF10-\\uFFDC-";
+
+export const FILE_PATH_TOKEN_SOURCE = `(?:[${NAME_CHARS}]+[/\\\\])*[${NAME_CHARS}]+\\.(?:${FILE_EXT_PATTERN})`;
 
 export const SAFE_RELATIVE_FILE_RE = new RegExp(
   `(?:^|[\\s"'\`(])(${FILE_PATH_TOKEN_SOURCE})(?=$|[\\s"'\`),;:!?]|\\.(?=$|[\\s"'\`),;:!?]))`,
@@ -131,22 +138,22 @@ const FOLDER_STOPWORDS = new Set([
   "each", "every", "some", "no", "one", "two",
 ]);
 
-const DOTFILE_PATH_RE =
-  /(?:^|[\s"'`(])((?:[a-zA-Z0-9_.-]+\/)*\.[a-zA-Z][a-zA-Z0-9._-]{0,60})(?=$|[\s"'`),;:!?])/g;
+const DOTFILE_PATH_RE = new RegExp(`(?:^|[\\s"'\`(])((?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][${NAME_CHARS}]{0,60})(?=$|[\\s"'\`),;:!?])`, "g");
 
-const FOLDER_SUFFIX_RE =
-  /\b([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/?\s+(?:folder|directory|dir|sub[\s-]?folder|sub[\s-]?directory)\b/gi;
+const FOLDER_PATH_SOURCE = `[${NAME_CHARS}]+(?:/[${NAME_CHARS}]+)*`;
 
-const FOLDER_PREFIX_RE =
-  /\b(?:folder|directory|dir)\s+[`"']?([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/?[`"']?(?=$|[\s"'`),;:!?])/gi;
+const FOLDER_SUFFIX_RE = new RegExp(
+  `(?<![${NAME_CHARS}/])(${FOLDER_PATH_SOURCE})/?\\s+(?:folder|directory|dir|sub[\\s-]?folder|sub[\\s-]?directory)\\b`,
+  "gi",
+);
 
-const TRAILING_SLASH_DIR_RE =
-  /(?:^|[\s"'`(])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/(?=$|[\s"'`),;:!?])/g;
+const FOLDER_PREFIX_RE = new RegExp(`\\b(?:folder|directory|dir)\\s+[\`"']?(${FOLDER_PATH_SOURCE})/?[\`"']?(?=$|[\\s"'\`),;:!?])`, "gi");
 
-const MULTI_SEG_PATH_RE =
-  /(?:^|[\s"'`(])([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)(?=$|[\s"'`),;:!?])/g;
+const TRAILING_SLASH_DIR_RE = new RegExp(`(?:^|[\\s"'\`(])(${FOLDER_PATH_SOURCE})/(?=$|[\\s"'\`),;:!?])`, "g");
 
-const QUOTED_SINGLE_TARGET_RE = /[`"']([a-zA-Z0-9_.-]{1,64})[`"']/g;
+const MULTI_SEG_PATH_RE = new RegExp(`(?:^|[\\s"'\`(])([${NAME_CHARS}]+/${FOLDER_PATH_SOURCE})(?=$|[\\s"'\`),;:!?])`, "g");
+
+const QUOTED_SINGLE_TARGET_RE = new RegExp(`[\`"']([${NAME_CHARS}]{1,64})[\`"']`, "g");
 
 const OFFLINE_OR_NO_NETWORK_GOAL_RE =
   /\boffline[\s-]+only\b|\bno\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?))?\b/i;
