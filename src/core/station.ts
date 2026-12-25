@@ -78,8 +78,6 @@ import {
   sendPage,
   sendSample2dRigAsset,
   sendServiceWorker,
-  sendStationScript,
-  sendStationStyle,
   sendTouchIcon,
   sendVrmModel,
   STATION_SVG_SANDBOX_CSP,
@@ -1352,9 +1350,7 @@ export class Station {
     const address = plainAddress(caller ?? "");
     const route = `${request.method} ${path}`;
 
-    if (route === "GET /") return sendPage(response);
-    if (route === "GET /station-app.js") return sendStationScript(response);
-    if (route === "GET /station-app.css") return sendStationStyle(response);
+    if (route === "GET /") return sendPage(request, response);
     if (route === "GET /manifest.webmanifest") return sendManifest(response);
     if (route === "GET /apple-touch-icon.png") return await sendTouchIcon(response);
     if (route === "GET /sw.js") return sendServiceWorker(response);

@@ -274,10 +274,10 @@ describe("Phase 5 C-6: Shared MIT 2D sample-2d-rig schema & frame resolver", () 
 });
 
 describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig endpoint & versioned Cache API /sw.js", () => {
-  it("serves /station-app.js, /station-app.css, allowlisted /assets/sample-2d-rig/* with strict headers and rejects path traversal with 404", async () => {
+  it("serves the page as one document, allowlisted /assets/sample-2d-rig/* with strict headers, and rejects path traversal with 404", async () => {
     const { port } = await startTestStation();
 
-    // 1. GET / keeps strict nonce + 'self' CSP and references external static PWA assets + offline shell banner
+    // 1. GET / keeps strict nonce + 'self' CSP and carries its own script and style once, inline
     const pageRes = await httpsGet(port, "/");
     expect(pageRes.status).toBe(200);
     const csp = String(pageRes.headers["content-security-policy"] ?? "");
@@ -289,33 +289,20 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
     expect(csp).toContain("frame-ancestors 'none'");
     expect(csp).not.toContain("unsafe-inline");
     expect(csp).not.toContain("unsafe-eval");
-    expect(pageRes.headers["link"]).toContain("</station-app.css>");
-    expect(pageRes.headers["link"]).toContain("</station-app.js>");
-    expect(pageRes.text).toContain("/station-app.css");
-    expect(pageRes.text).toContain("/station-app.js");
     expect(pageRes.text).toContain('id="offline-shell-banner"');
+    expect(pageRes.text.split(STATION_SCRIPT)).toHaveLength(2);
+    expect(pageRes.text.split(STATION_STYLE)).toHaveLength(2);
+    expect(() => new Function(STATION_SCRIPT)).not.toThrow();
+    expect(STATION_SCRIPT).not.toMatch(
+      /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/,
+    );
 
-    // 2. GET /station-app.js
-    const jsRes = await httpsGet(port, "/station-app.js");
-    expect(jsRes.status).toBe(200);
-    expect(jsRes.headers["content-type"]).toBe("application/javascript; charset=utf-8");
-    expect(jsRes.headers["x-content-type-options"]).toBe("nosniff");
-    expect(jsRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
-    expect(jsRes.headers["cache-control"]).toBe("no-cache");
-    expect(jsRes.text).toBe(STATION_SCRIPT);
-    expect(() => new Function(jsRes.text)).not.toThrow();
-    expect(jsRes.text).not.toMatch(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
+    // 2. There is no second copy of the script and the style to fetch
+    expect(String(pageRes.headers["link"])).not.toContain("station-app");
+    expect((await httpsGet(port, "/station-app.js")).status).toBe(404);
+    expect((await httpsGet(port, "/station-app.css")).status).toBe(404);
 
-    // 3. GET /station-app.css
-    const cssRes = await httpsGet(port, "/station-app.css");
-    expect(cssRes.status).toBe(200);
-    expect(cssRes.headers["content-type"]).toBe("text/css; charset=utf-8");
-    expect(cssRes.headers["x-content-type-options"]).toBe("nosniff");
-    expect(cssRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
-    expect(cssRes.headers["cache-control"]).toBe("no-cache");
-    expect(cssRes.text).toBe(STATION_STYLE);
-
-    // 4. GET /assets/sample-2d-rig/rig.json
+    // 3. GET /assets/sample-2d-rig/rig.json
     const rigRes = await httpsGet(port, "/assets/sample-2d-rig/rig.json");
     expect(rigRes.status).toBe(200);
     expect(rigRes.headers["content-type"]).toBe("application/json; charset=utf-8");
@@ -334,7 +321,7 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
     expect(rigValidation.ok, rigValidation.ok ? "" : rigValidation.errors.join("; ")).toBe(true);
     expect(validateRig2dManifest(rigJson, { source: "third-party-anpack" }).ok).toBe(false);
 
-    // 5. GET /assets/sample-2d-rig/layers/base.svg (and body.svg) with sandboxed SVG CSP
+    // 4. GET /assets/sample-2d-rig/layers/base.svg (and body.svg) with sandboxed SVG CSP
     for (const svgPath of [
       "/assets/sample-2d-rig/layers/base.svg",
       "/assets/sample-2d-rig/layers/body.svg",
@@ -351,7 +338,7 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
       expect(svgRes.text).toContain("<svg");
     }
 
-    // 6. Path traversal & non-allowlisted filenames MUST return 404
+    // 5. Path traversal & non-allowlisted filenames MUST return 404
     const traversalPaths = [
       "/assets/sample-2d-rig/../../package.json",
       "/assets/sample-2d-rig/%2e%2e/package.json",
@@ -403,8 +390,6 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
     }
     for (const assetUrl of [
       "/",
-      "/station-app.js",
-      "/station-app.css",
       "/audio-worklet.js",
       "/manifest.webmanifest",
       ...SAMPLE_2D_RIG_ASSET_URLS,
@@ -510,13 +495,14 @@ describe("Phase 5 C-6: Live HTTPS Station static PWA shell, allowlisted 2D rig e
       },
     });
     await installPromise;
-    const v5Bucket = cacheBuckets.get(STATION_SW_CACHE_NAME);
-    expect(v5Bucket).toBeDefined();
-    expect(v5Bucket?.has("/")).toBe(true);
-    expect(v5Bucket?.has("/station-app.js")).toBe(true);
-    expect(v5Bucket?.has("/station-app.css")).toBe(true);
-    expect(v5Bucket?.has("/assets/sample-2d-rig/rig.json")).toBe(true);
-    expect(v5Bucket?.has("/assets/sample-2d-rig/layers/body.svg")).toBe(true);
+    const shellBucket = cacheBuckets.get(STATION_SW_CACHE_NAME);
+    expect(shellBucket).toBeDefined();
+    expect(shellBucket?.has("/")).toBe(true);
+    expect(shellBucket?.has("/audio-worklet.js")).toBe(true);
+    expect(shellBucket?.has("/station-app.js")).toBe(false);
+    expect(shellBucket?.has("/station-app.css")).toBe(false);
+    expect(shellBucket?.has("/assets/sample-2d-rig/rig.json")).toBe(true);
+    expect(shellBucket?.has("/assets/sample-2d-rig/layers/body.svg")).toBe(true);
     expect(fetchedUrls.every((f) => f.credentials === "omit")).toBe(true);
 
     // 2. Activate cleans old cache version (v4 deleted, v5 retained)
@@ -793,8 +779,10 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
         rel: el.getAttribute("rel"),
         href: el.getAttribute("href"),
       }));
-      expect(headLinks).toContainEqual({ rel: "stylesheet", href: "/station-app.css" });
-      expect(headLinks).toContainEqual({ rel: "preload", href: "/station-app.js" });
+      expect(headLinks).toEqual([
+        { rel: "manifest", href: "/manifest.webmanifest" },
+        { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
+      ]);
     } finally {
       await loaded.win.happyDOM.close();
     }
@@ -821,12 +809,12 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
         textContent: string;
       };
       expect(banner.hidden).toBe(false);
-      expect(banner.textContent).toContain("Offline Shell");
+      expect(banner.textContent).toContain("Can't reach your PC");
 
-      // SW offline-shell postMessage also keeps banner visible with cache notice
+      // SW offline-shell postMessage also keeps banner visible, and says the same in the same words
       h.swListeners.get("message")?.({ data: { type: "astra-offline-shell", cached: true } });
       expect(banner.hidden).toBe(false);
-      expect(h.doc.getElementById("offline-shell-text")?.textContent).toContain("Service Worker cache");
+      expect(h.doc.getElementById("offline-shell-text")?.textContent).toBe("Can't reach your PC");
 
       // Station comes back online -> clicking Reconnect probes /account and hides the banner
       h.setAccountDown(false);
