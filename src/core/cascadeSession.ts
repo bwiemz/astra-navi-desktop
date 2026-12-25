@@ -110,6 +110,10 @@ export class CascadeAwareSession implements ChatSessionLike {
     return this.primary.startOfNext?.() ?? null;
   }
 
+  thinkingLeadsPrompt(): boolean {
+    return this.primary.thinkingLeadsPrompt?.() ?? false;
+  }
+
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
     if (options?.omniAudio) this.readLocalOnly = true;
     const priorHistory = this.primary.getChatHistory();

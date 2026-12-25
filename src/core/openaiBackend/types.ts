@@ -208,6 +208,8 @@ export interface ChatSessionLike {
   readAhead?(signal?: AbortSignal): Promise<boolean>;
   /** What his next message goes on from here; null before the first, which the brain knows. */
   startOfNext?(): Slot0PrewarmSpec | null;
+  /** Whether the prompt of this model begins with how much it is to think, so that a change of it changes all. */
+  thinkingLeadsPrompt?(): boolean;
   decide(
     options: unknown,
     extra?: {

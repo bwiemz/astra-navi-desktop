@@ -28,6 +28,11 @@ export interface TtcRouteInput {
   emptyRetry?: boolean;
   /** Tool names offered to the model for this turn. */
   offeredToolNames?: readonly string[];
+  /**
+   * True for a message that only chats (`smallTalk.ts`) and names nothing a tool does. That tools
+   * for large tasks are on offer, as they are in every turn, then is no reason to think.
+   */
+  smallTalk?: boolean;
   /** Count of domain tools explicitly matched beyond everyday core tools. */
   matchedToolCount?: number;
   /** True when the turn carries attached images or active visual/screen inspection input. */
@@ -485,9 +490,9 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     input.priorUncertaintyScore >= 0.55;
 
   const matchedTools = Math.max(0, Math.trunc(input.matchedToolCount ?? 0));
-  const hasComplexOrchestrationTool = (input.offeredToolNames ?? []).some((name) =>
-    COMPLEX_ORCHESTRATION_TOOLS.has(name),
-  );
+  const hasComplexOrchestrationTool =
+    input.smallTalk !== true &&
+    (input.offeredToolNames ?? []).some((name) => COMPLEX_ORCHESTRATION_TOOLS.has(name));
   const externalUrlInPrompt = EXTERNAL_URL_IN_PROMPT_RE.test(rawText);
 
   let score = 0.08;

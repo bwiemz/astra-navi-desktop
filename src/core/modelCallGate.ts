@@ -402,6 +402,9 @@ export function gateSessionSteps(
       ? { readAhead: async (signal) => (await session.readAhead?.(signal)) ?? false }
       : {}),
     ...(session.startOfNext ? { startOfNext: () => session.startOfNext?.() ?? null } : {}),
+    ...(session.thinkingLeadsPrompt
+      ? { thinkingLeadsPrompt: () => session.thinkingLeadsPrompt?.() ?? false }
+      : {}),
     prompt: (text: string, options: ChatSessionPromptOptions = {}) =>
       run(options.beforeModelStep, options.signal, (hook) =>
         session.prompt(text, { ...options, ...(hook ? { beforeModelStep: hook } : {}) }),

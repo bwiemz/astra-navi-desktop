@@ -17,6 +17,7 @@ export interface SentChat {
   messages: { role: string; content: string }[];
   tools?: { function: { name: string } }[];
   tool_choice?: string;
+  chat_template_kwargs?: { enable_thinking?: boolean; reasoning_effort?: string };
 }
 
 export interface ServerStandIn {

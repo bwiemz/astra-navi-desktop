@@ -33,6 +33,7 @@ import {
   runSharedToolLoop,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
+import { isEffortInSystemPrefixModel } from "../thinkingTemplateControl.ts";
 import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
 import {
   prepareMultimodalUserContent,
@@ -87,6 +88,7 @@ export interface ManagedLlamaChatSessionHost {
   getContextSize?(): number;
   /** Has the server read a request ahead, if nothing else runs. */
   readAhead?(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean>;
+  status?(): { modelId: string; modelPath: string };
   /** Of a real server; without them a request goes to the slots it always went to. */
   readonly slot0FlushGuard?: Slot0ThinkingFlushGuard;
   readonly fetchImpl?: typeof fetch;
@@ -200,6 +202,11 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       history: historyToWireMessages("", this.history, toolNamesOf(last.toolNames, this.history)),
       options: last.options,
     };
+  }
+
+  thinkingLeadsPrompt(): boolean {
+    const status = this.backend.status?.();
+    return isEffortInSystemPrefixModel(`${status?.modelId ?? this.modelId} ${status?.modelPath ?? ""}`);
   }
 
   async readAhead(signal?: AbortSignal): Promise<boolean> {
