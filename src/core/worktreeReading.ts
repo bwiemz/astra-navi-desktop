@@ -1,34 +1,48 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants, existsSync } from "node:fs";
-import { copyFile, lstat, mkdtemp, readdir, realpath, rename, utimes } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { existsSync, type Dirent } from "node:fs";
+import { copyFile, lstat, mkdtemp, open, opendir, rename } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { gitDirOfWorkTree, readSmallFile } from "./gitRepoSafety.ts";
-import { openNoFollow } from "./noFollowOpen.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import {
+  failureOf,
   GIT_FILES_TIMEOUT_MS,
-  type GitOutput,
   type OwnRepository,
   type WorktreeGit,
 } from "./worktreeGit.ts";
 import {
+  addAll,
+  lendIndex,
+  lendSharedIndex,
+  putBack,
+  unhideFiles,
+  type NestedRepository,
+} from "./worktreeIndex.ts";
+import {
   GITLINK_MODE,
-  parseIndexEntries,
+  gitPath,
+  onDisk,
+  parseFilterNames,
   parseRawDiff,
+  quotedLine,
   readsAsText,
   readSections,
   shortList,
+  shownPath,
   splitNul,
+  splitPaths,
+  textOf,
   type ChangedEntry,
+  type GitPath,
 } from "./worktreeListing.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import {
-  filtersOfProject,
+  filtersForCopy,
   laterPrograms,
-  lendSharedIndexes,
   makeObjectStore,
   makeOwnRepository,
   withViewDir,
+  type StartSettings,
 } from "./worktreeSettings.ts";
 import type { MissionWorktreeInfo, WorktreeDiffPreview } from "./worktreeTypes.ts";
 
@@ -38,10 +52,14 @@ const MAX_DIFF_PREVIEW_BYTES = 256 * 1024;
 const MAX_IGNORED_PATHS_LISTED = 50;
 const MAX_STAT_FILES = 200;
 const MAX_LOOSE_COMMITS = 20;
+/**
+ * A worker can hold git up for good, such as with a pipe in the place of a repository's HEAD. The
+ * list of all copies waits for each, so one that git gave up on is left alone for a while.
+ */
+const STUCK_FOR_MS = 5 * 60_000;
 const MAX_REMOTE_BRANCHES = 5000;
-const NO_OBJECT = "0".repeat(40);
 export const NOT_CARRIED_WHY =
-  "they can't be read, need a filter program that Astra must not run on a worker's files, or are a git repository of their own (a submodule's commits must be pushed first)";
+  "they can't be read, need a filter program of your project that Astra can't run safely on a worker's files, or are a git repository of their own (a submodule's commits must be pushed first)";
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
 export const KEPT_INDEX_SUFFIX = ".index";
 
@@ -62,17 +80,8 @@ export interface CopyContent {
   head: string;
   tree: string;
   unreadable: string[];
-  /** The nested repositories in the index it was read into. */
+  /** The nested repositories in the copy's own index: their folders may be there without files. */
   nested: NestedRepository[];
-}
-
-/** A nested repository that an index holds as a commit number. */
-interface NestedRepository {
-  path: string;
-  object: string;
-  skipWorktree: boolean;
-  /** In the copy's own index, so its folder may be there without its files. */
-  known: boolean;
 }
 
 /** The difference between two trees, as the owner is shown it. */
@@ -113,7 +122,9 @@ interface View {
   dir: string;
   worktreePath: string;
   opened: OpenCopy;
-  /** Filters among the project's settings that must not run on the copy's files. */
+  /** The project's settings with its filters made fit for the copy's files. */
+  settings: StartSettings;
+  /** The filters that can't be. */
   withoutFilters: ReadonlySet<string>;
   /** For new objects that are only looked at. It also has every object of the repository. */
   store: string;
@@ -121,14 +132,6 @@ interface View {
   files: OwnRepository;
   /** Compares and shows content as it is: no attribute or setting calls text binary there. */
   plain: OwnRepository;
-}
-
-/** Whether a folder holds any file or link at all. */
-async function holdsFiles(folder: string): Promise<boolean> {
-  for (const entry of await readdir(folder, { withFileTypes: true })) {
-    if (!entry.isDirectory() || (await holdsFiles(join(folder, entry.name)))) return true;
-  }
-  return false;
 }
 
 /** The commits a nested repository last saw on its remotes, read from its files as data. */
@@ -140,19 +143,41 @@ async function remoteCommits(gitDir: string): Promise<string[]> {
   );
   for (const [, commit = ""] of packed.matchAll(/^([0-9a-f]{40}) refs\/remotes\//gm))
     commits.add(commit);
-  const folder = join(gitDir, "refs", "remotes");
-  const names = await readdir(folder, { recursive: true }).catch((): string[] => []);
-  for (const name of names.slice(0, MAX_REMOTE_BRANCHES)) {
-    const text = await readSmallFile(join(folder, name), 256).catch(() => null);
+  for await (const entry of entriesUnder(join(gitDir, "refs", "remotes"))) {
+    if (commits.size >= MAX_REMOTE_BRANCHES) break;
+    if (!entry.isFile()) continue;
+    const text = await readSmallFile(join(entry.parentPath, entry.name), 256).catch(() => null);
     const commit = text?.toString("latin1").trim() ?? "";
     if (/^[0-9a-f]{40}$/.test(commit)) commits.add(commit);
   }
   return [...commits].slice(0, MAX_REMOTE_BRANCHES);
 }
 
+/** All that is in a folder and the folders in it, but nothing of where a link leads. */
+async function* entriesUnder(folder: string): AsyncGenerator<Dirent> {
+  if (!(await lstat(folder).catch(() => null))?.isDirectory()) return;
+  // Leaving the loop closes the folder.
+  yield* (await opendir(folder, { recursive: true })) as AsyncIterable<Dirent>;
+}
+
+/**
+ * Whether the objects of a worker's repository are all files right there. Git would wait for a
+ * pipe among them, and go on to where a link or the list of borrowed stores leads, which may be
+ * another machine.
+ */
+async function isPlainStore(objects: string): Promise<boolean> {
+  if (existsSync(join(objects, "info", "alternates"))) return false;
+  let isEmpty = true;
+  for await (const entry of entriesUnder(objects)) {
+    if (!entry.isFile() && !entry.isDirectory()) return false;
+    isEmpty = false;
+  }
+  return !isEmpty;
+}
+
 /** The first `limit` bytes of a text file, and whether that is all of it. */
 async function readStart(file: string, limit: number): Promise<{ text: string; whole: boolean }> {
-  const handle = await openNoFollow(file, fsConstants.O_RDONLY);
+  const handle = await open(file, "r");
   try {
     const { size } = await handle.stat();
     const bytes = Buffer.alloc(Math.min(size, limit));
@@ -172,6 +197,7 @@ export class CopyReader {
   private readonly git: WorktreeGit;
   private readonly records: CopyRecords;
   private readonly lastLooks = new Map<string, LastLook>();
+  private readonly stuck = new Map<string, { error: unknown; since: number }>();
 
   constructor(git: WorktreeGit, records: CopyRecords) {
     this.git = git;
@@ -180,6 +206,7 @@ export class CopyReader {
 
   forget(missionId: string): void {
     this.lastLooks.delete(missionId);
+    this.stuck.delete(missionId);
   }
 
   private async withView<T>(
@@ -194,12 +221,14 @@ export class CopyReader {
       const { record, settings } = opened;
       const objects = join(record.commonDir, "objects");
       const store = await makeObjectStore(join(dir, "objects"), objects);
-      const withoutFilters = filtersOfProject(settings, worktreePath, repoRoot);
+      const filters = filtersForCopy(settings.config, repoRoot, dirname(worktreePath));
+      const fit = { ...settings, config: filters.config };
+      const withoutFilters = filters.unusable;
       const files = await makeOwnRepository(join(dir, "files"), {
         // A merge needs the content in the repository itself.
         objects: forMerge ? objects : store,
         head: state.head,
-        settings,
+        settings: fit,
         withoutFilters,
         workTree: worktreePath,
         index: join(dir, "index"),
@@ -209,8 +238,18 @@ export class CopyReader {
         objects: store,
         throwaway: true,
       });
-      await lendSharedIndexes(record.adminDir, files);
-      return look({ dir, worktreePath, opened, withoutFilters, store, files, plain }, state);
+      await lendSharedIndex(state.indexFile, record.adminDir, files);
+      const view = {
+        dir,
+        worktreePath,
+        opened,
+        settings: fit,
+        withoutFilters,
+        store,
+        files,
+        plain,
+      };
+      return look(view, state);
     });
   }
 
@@ -260,42 +299,38 @@ export class CopyReader {
     state: CopyState,
     last: LastLook | null,
   ): Promise<CopyContent> {
-    const run = (args: readonly string[], input?: string): Promise<GitOutput> =>
-      this.git.inOwn(view.files, args, {
-        timeoutMs: GIT_FILES_TIMEOUT_MS,
-        ...(input === undefined ? {} : { input }),
-      });
-    await this.lendIndex(
-      last ? `${view.worktreePath}${KEPT_INDEX_SUFFIX}` : state.indexFile,
-      join(view.dir, "index"),
-    );
-    const nested = last?.nested ?? (await this.unhideFiles(view.files, view.opened));
-
+    const index = join(view.dir, "index");
+    await lendIndex(last ? `${view.worktreePath}${KEPT_INDEX_SUFFIX}` : state.indexFile, index);
+    let nested = last?.nested;
     let addError: unknown = null;
     const unreadable = new Set<string>();
     // Twice at most: a file written between the two commands looks left behind the first time.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      addError = null;
       unreadable.clear();
-      if (nested.length > 0) await this.takeOut(view.files, nested);
-      try {
-        await run(["add", "-A", "--ignore-errors"]);
-      } catch (error) {
-        addError = error;
+      const added = await addAll(this.git, view.files, () => this.isSparse(view.opened));
+      addError = added.error;
+      // Something in the copy holds git up, and would again.
+      if (failureOf(addError).timedOut) throw addError;
+      nested ??= added.nested;
+      for (const path of await putBack(this.git, view.files, view.worktreePath, nested)) {
+        unreadable.add(shownPath(path));
       }
-      for (const path of await this.putBack(view, nested)) unreadable.add(path);
       // Whatever still differs from the files on disk is what git could not take in.
-      const left = await run([
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "-uall",
-        "--no-renames",
-        // Here, or a `.gitmodules` in the copy has git start in a submodule after all.
-        "--ignore-submodules=dirty",
-      ]);
+      const left = await this.git.inOwn(
+        view.files,
+        [
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "-uall",
+          "--no-renames",
+          // Here, or a `.gitmodules` in the copy has git start in a submodule after all.
+          "--ignore-submodules=dirty",
+        ],
+        { timeoutMs: GIT_FILES_TIMEOUT_MS, bytes: true },
+      );
       for (const line of splitNul(left.stdout)) {
-        if (line[1] !== " ") unreadable.add(line.slice(3));
+        if (line[1] !== " ") unreadable.add(shownPath(line.slice(3) as GitPath));
       }
       for (const line of left.stderr.split("\n")) {
         const folder = line.match(/could not open directory '(.+)'/)?.[1];
@@ -306,117 +341,22 @@ export class CopyReader {
     if (addError !== null && unreadable.size === 0) throw addError;
 
     // What an earlier look stored is gone, and a partial clone never had it all.
-    const tree = (await run(["write-tree", "--missing-ok"])).stdout.trim();
-    return { head: state.head, tree, unreadable: [...unreadable].sort(), nested };
-  }
-
-  private async lendIndex(from: string, to: string): Promise<void> {
-    const st = await lstat(from).catch(() => null);
-    if (!st?.isFile()) return;
-    await copyFile(from, to);
-    // Git trusts a file's size and times only when they are older than the index. The copy
-    // must therefore not look newer than the original, or a quick same-size edit is missed.
-    const seconds = Math.floor(st.mtimeMs / 1000);
-    await utimes(to, seconds, seconds);
-  }
-
-  /**
-   * Takes the marks out of an index that make git pass over changed files: "assume unchanged" and
-   * "skip". A worker may have set them, and what it did there would be neither shown nor merged,
-   * and gone with the copy. A sparse checkout marks files as "skip" that are not on disk on
-   * purpose; those marks stay, and git itself looks past them when such a file is there after all.
-   * Returns the nested repositories in the index.
-   */
-  private async unhideFiles(
-    own: OwnRepository,
-    sparse: OpenCopy | null,
-  ): Promise<NestedRepository[]> {
-    // Names go from one command to the next quoted, so that any bytes in them survive.
-    const { stdout } = await this.git.inOwn(own, [
-      "-c",
-      "core.quotePath=true",
-      "ls-files",
-      "-v",
-      "-s",
-    ]);
-    const entries = parseIndexEntries(stdout);
-    const unmark = async (flag: string, marked: typeof entries): Promise<void> => {
-      if (marked.length === 0) return;
-      const input = `${marked.map((entry) => entry.quoted).join("\n")}\n`;
-      await this.git.inOwn(own, ["update-index", flag, "--stdin"], { input });
+    const written = await this.git.inOwn(view.files, ["write-tree", "--missing-ok"], {
+      timeoutMs: GIT_FILES_TIMEOUT_MS,
+    });
+    return {
+      head: state.head,
+      tree: written.stdout.trim(),
+      unreadable: [...unreadable].sort(),
+      nested: nested ?? [],
     };
-    await unmark(
-      "--no-assume-unchanged",
-      entries.filter((entry) => entry.assumeUnchanged),
-    );
-    const skipped = entries.filter((entry) => entry.skipWorktree);
-    const isSparse =
-      skipped.length > 0 &&
-      sparse !== null &&
-      (await this.git
-        .onRecord(sparse.record, ["config", "--type=bool", "--get", "core.sparseCheckout"])
-        .then(({ stdout: value }) => value.trim() === "true")
-        .catch(() => false));
-    if (!isSparse) await unmark("--no-skip-worktree", skipped);
-    return entries
-      .filter((entry) => entry.nested)
-      .map(({ path, object, skipWorktree }) => ({
-        path,
-        object,
-        skipWorktree: skipWorktree && isSparse,
-        known: true,
-      }));
   }
 
-  /**
-   * Git looks into every nested repository that the index knows, with the settings it finds
-   * there, which may be a worker's. One that is not in the index is only taken note of.
-   */
-  private async takeOut(own: OwnRepository, nested: readonly NestedRepository[]): Promise<void> {
-    const input = nested.map(({ path }) => `0 ${NO_OBJECT}\t${path}\0`).join("");
-    await this.git.inOwn(own, ["update-index", "-z", "--index-info"], { input });
-  }
-
-  /**
-   * Puts submodules back that `git add` could not find again: those never checked out, and those
-   * that git ignores. Returns the folders that hold files git would pass over without a word.
-   */
-  private async putBack(view: View, nested: readonly NestedRepository[]): Promise<string[]> {
-    if (nested.length === 0) return [];
-    const asBefore: NestedRepository[] = [];
-    const checkedOut: NestedRepository[] = [];
-    const unclear: string[] = [];
-    const top = await realpath(view.worktreePath);
-    for (const one of nested.filter(({ known }) => known)) {
-      const folder = join(top, one.path);
-      const st = await lstat(folder).catch(() => null);
-      if (st === null && one.skipWorktree) asBefore.push(one);
-      if (!st?.isDirectory() || (await realpath(folder)) !== resolve(folder)) continue;
-      if (existsSync(join(folder, ".git"))) {
-        checkedOut.push(one);
-      } else {
-        asBefore.push(one);
-        if (await holdsFiles(folder).catch(() => true)) unclear.push(one.path);
-      }
-    }
-    const names = (some: readonly NestedRepository[]): string =>
-      some.map(({ path }) => `${path}\0`).join("");
-    const update = (args: readonly string[], input: string): Promise<GitOutput> =>
-      this.git.inOwn(view.files, ["update-index", ...args], { input });
-    for (const one of checkedOut) {
-      // Reads which commit the submodule is on, and nothing else of it.
-      await update(["--add", "-z", "--stdin"], names([one])).catch(() => {
-        asBefore.push(one);
-        unclear.push(one.path);
-      });
-    }
-    if (asBefore.length > 0) {
-      const lines = asBefore.map(({ path, object }) => `${GITLINK_MODE} ${object}\t${path}\0`);
-      await update(["-z", "--index-info"], lines.join(""));
-    }
-    const skipped = asBefore.filter((one) => one.skipWorktree);
-    if (skipped.length > 0) await update(["--skip-worktree", "-z", "--stdin"], names(skipped));
-    return unclear;
+  private isSparse({ record }: OpenCopy): Promise<boolean> {
+    return this.git
+      .onRecord(record, ["config", "--type=bool", "--get", "core.sparseCheckout"])
+      .then(({ stdout }) => stdout.trim() === "true")
+      .catch(() => false);
   }
 
   /** The copy's content now, read as cheaply as the last look allows. For comparing only. */
@@ -482,13 +422,28 @@ export class CopyReader {
     entry: MissionWorktreeInfo,
     forMerge: boolean,
   ): Promise<{ preview: WorktreeDiffPreview; content: CopyContent }> {
+    const { missionId } = entry;
+    const stuck = this.stuck.get(missionId);
+    if (stuck && !forMerge && performance.now() - stuck.since < STUCK_FOR_MS) throw stuck.error;
+    this.stuck.delete(missionId);
+    return this.lookAt(entry, forMerge).catch((error: unknown) => {
+      if (failureOf(error).timedOut) this.stuck.set(missionId, { error, since: performance.now() });
+      throw error;
+    });
+  }
+
+  private lookAt(
+    entry: MissionWorktreeInfo,
+    forMerge: boolean,
+  ): Promise<{ preview: WorktreeDiffPreview; content: CopyContent }> {
     return this.withView(entry, forMerge, async (view, state) => {
       const listOthers = (...which: string[]): Promise<string[]> =>
         this.git
           .inOwn(view.files, ["ls-files", "-z", "--others", "--exclude-standard", ...which], {
             env: { GIT_INDEX_FILE: state.indexFile },
+            bytes: true,
           })
-          .then(({ stdout }) => splitNul(stdout));
+          .then(({ stdout }) => splitPaths(stdout).map(shownPath));
       const [tips, untrackedFiles, ignored, left] = await Promise.all([
         this.tipsOf(entry),
         listOthers(),
@@ -504,7 +459,12 @@ export class CopyReader {
         last?.history.from === from &&
         last.settingsStamp === state.settingsStamp;
       const kept = forMerge ? null : this.lastLookFor(entry, state);
-      let content = kept ? await this.captureContent(view, state, kept).catch(() => null) : null;
+      let content = kept
+        ? await this.captureContent(view, state, kept).catch((error: unknown) => {
+            if (failureOf(error).timedOut) throw error;
+            return null;
+          })
+        : null;
       if (!content || !isShown(content.tree))
         content = await this.captureContent(view, state, null);
       const changes =
@@ -515,14 +475,6 @@ export class CopyReader {
         this.heldByNothing(entry.repoRoot, left, [state.head, tips.baseTip]),
         this.strandedRepositories(entry, view, content, changes.nested),
       ]);
-      const found = changes.nested
-        .filter(({ path }) => !content.nested.some((one) => one.path === path))
-        .map(({ path, newObject }) => ({
-          path,
-          object: newObject,
-          skipWorktree: false,
-          known: false,
-        }));
       const isKept = await rename(
         join(view.dir, "index"),
         `${entry.worktreePath}${KEPT_INDEX_SUFFIX}`,
@@ -536,7 +488,7 @@ export class CopyReader {
           indexStamp,
           settingsStamp,
           tree: content.tree,
-          nested: [...content.nested, ...found],
+          nested: content.nested,
           history,
           changes,
         });
@@ -675,7 +627,7 @@ export class CopyReader {
             from,
             to,
           ],
-          { timeoutMs: GIT_FILES_TIMEOUT_MS },
+          { timeoutMs: GIT_FILES_TIMEOUT_MS, bytes: true },
         )
         .then(({ stdout }) => stdout);
     const show = (to: string): Promise<[string, string]> =>
@@ -692,6 +644,8 @@ export class CopyReader {
     const entries = parseRawDiff(raw);
     const filtered = await this.filteredFiles(view, entries, tree, later.filters);
     const [stat] = filtered.shownTree === tree ? asKept : await show(filtered.shownTree);
+    const shown = (paths: readonly GitPath[]): string[] =>
+      [...new Set(paths.map(shownPath))].sort();
 
     const { text, whole } = await readStart(patchFile, MAX_DIFF_PREVIEW_BYTES);
     const { leftOut, calledBinary } = readSections(text, whole, entries);
@@ -699,24 +653,26 @@ export class CopyReader {
     // for binary, or the owner would merge what nobody showed.
     for (const changed of calledBinary) {
       if (!changed.newMode.startsWith("100")) continue;
-      const hidden = await readsAsText(join(view.worktreePath, changed.path)).catch(() => true);
+      const name = textOf(changed.path);
+      const hidden =
+        name === null || (await readsAsText(join(view.worktreePath, name)).catch(() => true));
       if (hidden) leftOut.push(changed.path);
     }
     const notes = [
       filtered.shownAsInCopy.length > 0
-        ? `[Shown as in the copy. Git keeps them in another form, through a filter such as Git LFS, and what was there before is shown in that form: ${shortList(filtered.shownAsInCopy)}]`
+        ? `[Shown as in the copy. Git keeps them in another form, through a filter such as Git LFS, and what was there before is shown in that form: ${shortList(shown(filtered.shownAsInCopy))}]`
         : "",
       later.keys.length > 0
         ? `[Since this worker started, your project's git settings name programs they did not name before (${shortList(later.keys)}). Nothing was started from them here, but git in ${entry.repoRoot} would. If you did not set them, remove each with "git config --unset-all <name>" there.]`
         : "",
     ];
     return {
-      paths: entries.map((changed) => changed.path),
+      paths: shown(entries.map((changed) => changed.path)),
       nested: entries.filter((changed) => changed.newMode === GITLINK_MODE),
-      stat: stat.trim(),
+      stat: shownPath(stat.trim() as GitPath),
       text: [text.trimEnd(), ...notes].filter(Boolean).join("\n"),
-      cutFiles: [...new Set([...leftOut, ...filtered.standIns])].sort(),
-      filterMissing: filtered.filterMissing,
+      cutFiles: shown([...leftOut, ...filtered.standIns]),
+      filterMissing: shown(filtered.filterMissing),
     };
   }
 
@@ -733,37 +689,35 @@ export class CopyReader {
     laterFilters: ReadonlySet<string>,
   ): Promise<{
     shownTree: string;
-    shownAsInCopy: string[];
-    standIns: string[];
-    filterMissing: string[];
+    shownAsInCopy: GitPath[];
+    standIns: GitPath[];
+    filterMissing: GitPath[];
   }> {
     const { config } = view.opened.settings;
     const program = (filter: string, part: string): string =>
       config.findLast(({ key }) => key === `filter.${filter}.${part}`)?.value?.trim() ?? "";
     const out = {
       shownTree: tree,
-      shownAsInCopy: [] as string[],
-      standIns: [] as string[],
-      filterMissing: [] as string[],
+      shownAsInCopy: [] as GitPath[],
+      standIns: [] as GitPath[],
+      filterMissing: [] as GitPath[],
     };
     const files = entries.filter((changed) => changed.newMode.startsWith("100"));
     if (files.length === 0) return out;
     const { stdout } = await this.git.inOwn(view.files, ["check-attr", "-z", "--stdin", "filter"], {
       input: files.map(({ path }) => `${path}\0`).join(""),
+      bytes: true,
     });
-    // Three for each file: its path, the attribute's name, and its value.
-    const answers = stdout.split("\0");
+    const filters = parseFilterNames(stdout);
     const inCopy: Array<ChangedEntry & { filter: string; isEmpty: boolean }> = [];
     for (const [i, file] of files.entries()) {
-      const filter = answers[i * 3 + 2] ?? "";
+      const filter = filters[i] ?? "";
       if (view.withoutFilters.has(filter) || laterFilters.has(filter)) {
         out.filterMissing.push(file.path);
       } else if (["clean", "smudge", "process"].some((part) => program(filter, part) !== "")) {
-        const st = await lstat(join(view.worktreePath, file.path)).catch(() => null);
-        // Names go in one on a line here, and git has no other way.
-        if (st?.isFile() && !file.path.includes("\n")) {
-          inCopy.push({ ...file, filter, isEmpty: st.size === 0 });
-        } else out.standIns.push(file.path);
+        const st = await lstat(onDisk(view.worktreePath, file.path)).catch(() => null);
+        if (st?.isFile()) inCopy.push({ ...file, filter, isEmpty: st.size === 0 });
+        else out.standIns.push(file.path);
       }
     }
     if (inCopy.length === 0) return out;
@@ -773,7 +727,10 @@ export class CopyReader {
       view.files,
       ["hash-object", "-w", "--no-filters", "--stdin-paths"],
       {
-        input: inCopy.map(({ path }) => `${join(view.worktreePath, path)}\n`).join(""),
+        input: inCopy
+          .map(({ path }) => quotedLine(`${gitPath(view.worktreePath)}/${path}`))
+          .join(""),
+        bytes: true,
         env: looking,
         timeoutMs: GIT_FILES_TIMEOUT_MS,
       },
@@ -798,6 +755,7 @@ export class CopyReader {
     const env = { ...looking, GIT_INDEX_FILE: index };
     await this.git.inOwn(view.files, ["update-index", "-z", "--index-info"], {
       input: replaced.join(""),
+      bytes: true,
       env,
     });
     const written = await this.git.inOwn(view.files, ["write-tree", "--missing-ok"], { env });
@@ -817,20 +775,24 @@ export class CopyReader {
     content: CopyContent,
     changed: readonly ChangedEntry[],
   ): Promise<string[]> {
-    const paths = [...new Set([...content.nested, ...changed].map(({ path }) => path))];
-    if (paths.length === 0) return [];
+    const paths = new Set([...content.nested, ...changed].map(({ path }) => path));
+    if (paths.size === 0) return [];
     const listed =
       changed.length === 0
         ? []
         : await this.git
-            .inOwn(view.plain, [
-              "config",
-              "-z",
-              "--blob",
-              `${content.tree}:.gitmodules`,
-              "--get-regexp",
-              "^submodule\\..*\\.path$",
-            ])
+            .inOwn(
+              view.plain,
+              [
+                "config",
+                "-z",
+                "--blob",
+                `${content.tree}:.gitmodules`,
+                "--get-regexp",
+                "^submodule\\..*\\.path$",
+              ],
+              { bytes: true },
+            )
             .then(
               ({ stdout }) => splitNul(stdout).map((line) => line.slice(line.indexOf("\n") + 1)),
               (): string[] => [],
@@ -839,17 +801,23 @@ export class CopyReader {
     for (const path of paths) {
       const isChanged = changed.some((one) => one.path === path);
       if (isChanged && !listed.includes(path)) {
-        stranded.push(path);
+        stranded.push(shownPath(path));
         continue;
       }
-      const gitDir = await gitDirOfWorkTree(join(view.worktreePath, path));
+      const name = textOf(path);
+      if (name === null) {
+        if (existsSync(onDisk(view.worktreePath, `${path}/.git` as GitPath)))
+          stranded.push(shownPath(path));
+        continue;
+      }
+      const gitDir = await gitDirOfWorkTree(join(view.worktreePath, name));
       if (gitDir === "none") continue;
       const isWhole =
         gitDir !== null &&
-        (await this.isAllKept(entry, view, content.tree, path, gitDir, isChanged).catch(
+        (await this.isAllKept(entry, view, content.tree, name, gitDir, isChanged).catch(
           () => false,
         ));
-      if (!isWhole) stranded.push(path);
+      if (!isWhole) stranded.push(name);
     }
     return stranded;
   }
@@ -867,21 +835,23 @@ export class CopyReader {
     gitDir: string,
     needsCommit: boolean,
   ): Promise<boolean> {
+    if (!(await isPlainStore(join(gitDir, "objects")))) return false;
     const found = await this.git.inOwn(view.plain, ["rev-parse", "--verify", `${tree}:${path}`]);
     const commit = found.stdout.trim();
     const dir = await mkdtemp(join(view.dir, "nested-"));
     const nested = await makeOwnRepository(join(dir, "git"), {
       objects: await makeObjectStore(join(dir, "objects"), join(gitDir, "objects")),
       head: commit,
-      settings: view.opened.settings,
+      settings: view.settings,
       withoutFilters: view.withoutFilters,
       workTree: join(view.worktreePath, path),
       index: join(dir, "index"),
       throwaway: true,
     });
-    await lendSharedIndexes(gitDir, nested);
-    await this.lendIndex(join(gitDir, "index"), join(dir, "index"));
-    await this.unhideFiles(nested, null);
+    const index = join(gitDir, "index");
+    await lendSharedIndex(index, gitDir, nested);
+    await lendIndex(index, join(dir, "index"));
+    await unhideFiles(this.git, nested, async () => false);
     const status = await this.git.inOwn(
       nested,
       ["status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=dirty"],

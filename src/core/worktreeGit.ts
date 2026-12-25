@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 
 /**
@@ -15,7 +15,8 @@ import { withGitSafetySettings } from "./gitRepoSafety.ts";
  * 2. A call that reads the copy's files runs in a git folder of our own (`makeOwnRepository` in
  *    `worktreeSettings.ts`), with the settings the project had before the worker started. The
  *    copy's own `.git` is only ever read as data (`worktreeRecords.ts`), and git is never sent
- *    into a repository inside the copy.
+ *    into a repository inside the copy (`addAll` in `worktreeIndex.ts`). The owner's own filters
+ *    are started in his folder, not among the worker's files (`filtersForCopy`).
  * 3. Everything else runs in the owner's folder, or on what the owner's repository notes about
  *    the copy (`CopyRecord`). Where such a call writes or compares files, filters that were set
  *    up after the worker started are switched off (`laterFiltersOff`).
@@ -85,6 +86,8 @@ export interface GitExecOptions {
   env?: Readonly<Record<string, string>>;
   /** Written to the command's standard input. */
   input?: string;
+  /** `input` and `stdout` hold file names, one character for each byte: see `GitPath`. */
+  bytes?: boolean;
 }
 
 export interface GitOutput {
@@ -92,39 +95,78 @@ export interface GitOutput {
   stderr: string;
 }
 
-/** Fails with an Error whose `cause` is all that git wrote about it; the message has the start. */
+/** The `cause` of the error that a failed call ends in; its message has the start of `stderr`. */
+export interface GitFailure {
+  stderr: string;
+  timedOut: boolean;
+}
+
+export function failureOf(error: unknown): GitFailure {
+  const cause =
+    error instanceof Error ? (error.cause as Partial<GitFailure> | undefined) : undefined;
+  return {
+    stderr: cause?.stderr ?? (error instanceof Error ? error.message : String(error)),
+    timedOut: cause?.timedOut === true,
+  };
+}
+
+/** Fails with an Error whose `cause` is a `GitFailure`. */
 export type GitExecRunner = (
   args: readonly string[],
   options: GitExecOptions,
 ) => Promise<GitOutput>;
 
 function gitEnvironment(own: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {
-  const inherited = Object.entries(process.env).filter(
-    ([name]) => !/^GIT_/i.test(name) || KEPT_VARIABLE.test(name),
-  );
+  const inherited = Object.entries(process.env)
+    .filter(([name]) => !/^GIT_/i.test(name) || KEPT_VARIABLE.test(name))
+    .map(([name, value]) => {
+      if (!/^path$/i.test(name)) return [name, value];
+      // Any other entry is looked up from the folder a filter runs in, which may be a worker's.
+      const isFixed = (folder: string): boolean => isAbsolute(folder.replace(/^"/, ""));
+      return [name, (value ?? "").split(delimiter).filter(isFixed).join(delimiter)];
+    });
   return withGitSafetySettings({ ...Object.fromEntries(inherited), ...FIXED_ENV, ...own });
 }
 
+/** How git is started, for a call that needs its output as it comes. All others use `runGit`. */
+export function gitCommand(
+  args: readonly string[],
+  cwd: string,
+  env?: Readonly<Record<string, string>>,
+): { args: string[]; options: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: true } } {
+  return {
+    args: ["-C", cwd, ...FIXED_ARGS, ...args],
+    // Windows looks for a program in the folder it is started in first, and `cwd` may hold a
+    // git.exe that a worker wrote.
+    options: { cwd: dirname(process.execPath), env: gitEnvironment(env), windowsHide: true },
+  };
+}
+
 export function runGit(args: readonly string[], options: GitExecOptions): Promise<GitOutput> {
+  const encoding = options.bytes ? "latin1" : "utf8";
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const command = gitCommand(args, options.cwd, options.env);
   return new Promise((resolvePromise, rejectPromise) => {
     const child = execFile(
       "git",
-      ["-C", options.cwd, ...FIXED_ARGS, ...args],
+      command.args,
       {
-        // Windows looks for a program in the folder it is started in first, and `options.cwd` may
-        // hold a git.exe that a worker wrote.
-        cwd: dirname(process.execPath),
-        env: gitEnvironment(options.env),
-        timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
+        ...command.options,
+        timeout: timeoutMs,
         maxBuffer: GIT_MAX_OUTPUT_BYTES,
-        encoding: "utf8",
-        windowsHide: true,
+        encoding,
       },
-      (error, stdout, stderr) => {
+      (error, stdout, said) => {
+        const stderr = options.bytes ? Buffer.from(said, "latin1").toString("utf8") : said;
         if (error) {
-          const detail = (stderr || error.message || "git command failed").trim().slice(0, 400);
-          const command = args.find((arg, i) => arg !== "-c" && args[i - 1] !== "-c") ?? "";
-          rejectPromise(new Error(`git ${command} failed: ${detail}`, { cause: stderr }));
+          const timedOut =
+            error.killed === true && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+          const detail = timedOut
+            ? `it did not finish within ${Math.round(timeoutMs / 1000)} seconds`
+            : (stderr || error.message || "git command failed").trim().slice(0, 400);
+          const name = args.find((arg, i) => arg !== "-c" && args[i - 1] !== "-c") ?? "";
+          const cause: GitFailure = { stderr, timedOut };
+          rejectPromise(new Error(`git ${name} failed: ${detail}`, { cause }));
           return;
         }
         resolvePromise({ stdout, stderr });
@@ -133,7 +175,7 @@ export function runGit(args: readonly string[], options: GitExecOptions): Promis
     if (options.input !== undefined) {
       // A command that fails early closes its input; its exit says what was wrong.
       child.stdin?.on("error", () => undefined);
-      child.stdin?.end(options.input);
+      child.stdin?.end(options.input, encoding);
     }
   });
 }
@@ -154,6 +196,7 @@ interface CallOptions {
   timeoutMs?: number;
   env?: Readonly<Record<string, string>>;
   input?: string;
+  bytes?: boolean;
 }
 
 export class WorktreeGit {

@@ -9,7 +9,7 @@ import { writeFileDurably } from "./durableFile.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { runGit } from "./worktreeGit.ts";
-import { parseIndexEntries } from "./worktreeListing.ts";
+import { onDisk, parseIndexEntries, shownPath } from "./worktreeListing.ts";
 
 /**
  * Phase v7.2 Track 2 — Isolated CoW `git worktree` + OS Micro-Sandbox for `build_fix` Sub-Workers
@@ -1031,14 +1031,14 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   }
 
   // The worktree was made with these folders empty, and git was told to say nothing of them.
-  const listed = await runGit(["-c", "core.quotePath=true", "ls-files", "-v", "-s"], {
-    cwd: worktreePath,
-  });
+  const listed = await runGit(["ls-files", "-v", "-s", "-z"], { cwd: worktreePath, bytes: true });
   for (const { path, nested } of parseIndexEntries(listed.stdout)) {
     if (!nested) continue;
-    const inside = await readdir(join(worktreePath, path)).catch(() => []);
+    const inside = await readdir(onDisk(worktreePath, path)).catch(() => []);
     if (inside.length > 0) {
-      securityViolations.push(`Refused files in the submodule folder "${path}" of the CoW worktree.`);
+      securityViolations.push(
+        `Refused files in the submodule folder "${shownPath(path)}" of the CoW worktree.`,
+      );
     }
   }
 

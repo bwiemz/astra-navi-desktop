@@ -5,8 +5,10 @@ import { readSmallFile } from "./gitRepoSafety.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { isInside } from "./riskRules.ts";
 import type { CopyRecord, WorktreeGit } from "./worktreeGit.ts";
+import { letIndexAge } from "./worktreeIndex.ts";
 import {
   asSettings,
+  filtersForCopy,
   guessStartSettings,
   readStartSettings,
   type StartSettings,
@@ -200,6 +202,9 @@ export class CopyRecords {
     await writeFile(join(record.adminDir, START_RECORD_FILE), JSON.stringify(note), {
       mode: 0o600,
     }).catch(() => undefined);
+    if (filtersForCopy(settings.config, repoRoot, dirname(info.worktreePath)).unusable.size > 0) {
+      await letIndexAge(join(record.adminDir, "index")).catch(() => undefined);
+    }
   }
 
   /** What is needed to read a copy. Its own `.git` must still be the file that git made. */

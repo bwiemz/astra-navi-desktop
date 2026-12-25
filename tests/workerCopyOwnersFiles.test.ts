@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
 import { runGit } from "../src/core/worktreeGit.ts";
-import type { ChangedEntry } from "../src/core/worktreeListing.ts";
+import { gitPath, type ChangedEntry } from "../src/core/worktreeListing.ts";
 import { ownersFilesInTheWay } from "../src/core/worktreeMerging.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import {
@@ -391,9 +391,15 @@ describe("something that happens in the owner's folder during a merge", () => {
 });
 
 describe("ownersFilesInTheWay", () => {
-  const change = (status: string, path: string, newMode = "100644"): ChangedEntry => ({
+  const change = (
+    status: string,
+    path: string,
+    newMode = "100644",
+    oldMode = "100644",
+  ): ChangedEntry => ({
     status,
-    path,
+    path: gitPath(path),
+    oldMode: status === "A" ? "000000" : oldMode,
     newMode: status === "D" ? "000000" : newMode,
     newObject: "0".repeat(40),
   });

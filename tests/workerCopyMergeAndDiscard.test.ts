@@ -275,6 +275,31 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(git(repo, "ls-files")).toContain("worker.txt");
   }, testLimit(30_000));
 
+  it.each([
+    ["a project", (): void => undefined],
+    [
+      "a project with a submodule",
+      (repo: string): void => {
+        const commit = git(repo, "rev-parse", "HEAD");
+        git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},lib`);
+        git(repo, "commit", "-qm", "a submodule");
+      },
+    ],
+  ])("sees an edit of the same length right after the copy was made: %s", async (_what, prepare) => {
+    const { repo, manager } = await makeRig();
+    prepare(repo);
+    const mgr = manager();
+    // Within a second, which is as exactly as git notes when a file was written.
+    for (const missionId of ["one", "two", "three"]) {
+      const wt = await mgr.createWorktree({ missionId, repoPath: repo });
+      writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
+    }
+    for (const missionId of ["one", "two", "three"]) {
+      expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
+      expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
+    }
+  }, testLimit(40_000));
+
   it("names the files of a conflict and leaves both sides as they were", async () => {
     const { repo, manager } = await makeRig();
     const mgr = manager();

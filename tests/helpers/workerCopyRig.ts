@@ -44,10 +44,10 @@ export interface Rig {
   manager(gitExec?: GitExecRunner): MissionWorktreeManager;
 }
 
-export async function makeRig(): Promise<Rig> {
+export async function makeRig(name = "repo"): Promise<Rig> {
   const root = await mkdtemp(join(tmpdir(), "astra-worker-copy-"));
   tempDirs.push(root);
-  const repo = join(root, "repo");
+  const repo = join(root, name);
   const copies = join(root, "copies");
   mkdirSync(repo);
   mkdirSync(copies);
