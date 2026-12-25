@@ -3,6 +3,7 @@ package app.astranavi.watch;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
+import app.astranavi.core.QuestionFacts;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -71,6 +72,8 @@ final class WatchStationClient {
         /** What the second try would run, and why the step failed. Empty when the PC did not say. */
         final String command;
         final String reason;
+        /** What the PC has checked about it; null when it did not say. */
+        final QuestionFacts facts;
 
         RecoveryCard(
                 String proposalId,
@@ -82,7 +85,8 @@ final class WatchStationClient {
                 int maxAttempts,
                 boolean pcOnly,
                 String command,
-                String reason) {
+                String reason,
+                QuestionFacts facts) {
             this.proposalId = proposalId;
             this.stepNumber = stepNumber;
             this.totalSteps = totalSteps;
@@ -93,12 +97,13 @@ final class WatchStationClient {
             this.pcOnly = pcOnly;
             this.command = command;
             this.reason = reason;
+            this.facts = facts;
         }
     }
 
     /** One question as the PC sends it to a signed-in device. */
     static final class ApprovalCard {
-        static final ApprovalCard NONE = new ApprovalCard("", "", "", "", "", false);
+        static final ApprovalCard NONE = new ApprovalCard("", "", "", "", "", false, null);
 
         final String id;
         final String title;
@@ -106,15 +111,24 @@ final class WatchStationClient {
         final String where;
         final String reason;
         final boolean pcOnly;
+        /** What the PC has checked about it; null when it did not say. */
+        final QuestionFacts facts;
 
         ApprovalCard(
-                String id, String title, String command, String where, String reason, boolean pcOnly) {
+                String id,
+                String title,
+                String command,
+                String where,
+                String reason,
+                boolean pcOnly,
+                QuestionFacts facts) {
             this.id = id;
             this.title = title;
             this.command = command;
             this.where = where;
             this.reason = reason;
             this.pcOnly = pcOnly;
+            this.facts = facts;
         }
     }
 
@@ -404,9 +418,8 @@ final class WatchStationClient {
                                     first.optString("command", ""),
                                     first.optString("where", ""),
                                     first.optString("reason", ""),
-                                    first.optBoolean("pcOnly", false)
-                                            || first.optBoolean("sensitive", false)
-                                            || first.optBoolean("missionResume", false));
+                                    QuestionFacts.onlyAtPc(first),
+                                    QuestionFacts.of(first));
                 }
                 if (approvalsCount == 0) approvalsCount = approvals.length();
             }
@@ -441,9 +454,6 @@ final class WatchStationClient {
                     int totalSteps = Math.max(stepNum, rawRecovery.optInt("totalSteps", stepNum));
                     int attempt = Math.max(1, Math.min(2, rawRecovery.optInt("recoveryAttempt", 1)));
                     int maxAtt = Math.max(1, Math.min(2, rawRecovery.optInt("maxAttempts", 2)));
-                    boolean pcOnly =
-                            rawRecovery.optBoolean("pcOnly", false)
-                                    || rawRecovery.optBoolean("sensitive", false);
                     pendingRecovery =
                             new RecoveryCard(
                                     propId,
@@ -453,9 +463,10 @@ final class WatchStationClient {
                                     rawRecovery.optString("proposedStepTitle", "").trim(),
                                     attempt,
                                     maxAtt,
-                                    pcOnly,
+                                    QuestionFacts.onlyAtPc(rawRecovery),
                                     rawRecovery.optString("proposedCommandPreview", ""),
-                                    rawRecovery.optString("failureReason", "").trim());
+                                    rawRecovery.optString("failureReason", "").trim(),
+                                    QuestionFacts.of(rawRecovery));
                 }
             }
             // Ended on the PC, on the phone, or by itself: the watch says so before anyone speaks.
@@ -1003,8 +1014,8 @@ final class WatchStationClient {
             return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
         }
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        boolean asked = false;
         for (boolean again = false; ; again = true) {
-            boolean asked = false;
             HttpsURLConnection conn = null;
             try {
                 conn = WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt");
@@ -1026,7 +1037,8 @@ final class WatchStationClient {
                     return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
                 }
                 if (status < 200 || status >= 300) {
-                    return new PttResult(false, status, "", "", "neutral", context.getString(R.string.problem_other));
+                    String need = parseField(readErrorBody(conn), "need");
+                    return new PttResult(false, status, "", "", "neutral", context.getString(whyNot(status, need)));
                 }
                 JSONObject json = new JSONObject(readBody(conn));
                 String transcript = json.optString("transcript", "");
@@ -1036,12 +1048,26 @@ final class WatchStationClient {
             } catch (Exception err) {
                 // The PC may have the words and only its answer got lost: asked again, it repeats it.
                 if (asked && !again) continue;
-                return new PttResult(false, 0, "", "", "offline", context.getString(R.string.problem_no_answer));
+                // Written words stay in their field and are the same message when they go again.
+                // Spoken ones are gone, and said once more they would be another one.
+                boolean unsure = asked && body.has("audioBase64");
+                int words = unsure ? R.string.talk_unanswered : R.string.problem_no_answer;
+                return new PttResult(false, 0, "", "", "offline", context.getString(words));
             } finally {
                 if (conn != null) conn.disconnect();
             }
         }
     }
+
+    /** Why the PC does not take what was said. */
+    private static int whyNot(int status, String need) {
+        if ("speech-model".equals(need)) return R.string.talk_no_model;
+        if (status == 422) return R.string.talk_unclear;
+        return status == 429 ? R.string.talk_too_many : R.string.problem_other;
+    }
+
+    /** Room for many questions at once, each with a long command: one cut short cannot be read. */
+    private static final int MOST_READ = 1_000_000;
 
     private static String readBody(HttpsURLConnection conn) throws Exception {
         StringBuilder sb = new StringBuilder();
@@ -1050,7 +1076,7 @@ final class WatchStationClient {
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
             char[] buf = new char[1024];
             int n;
-            while ((n = br.read(buf)) != -1 && sb.length() < 64_000) {
+            while ((n = br.read(buf)) != -1 && sb.length() < MOST_READ) {
                 sb.append(buf, 0, n);
             }
         }

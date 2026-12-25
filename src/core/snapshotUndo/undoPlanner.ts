@@ -2,8 +2,10 @@ import type { Stats } from "node:fs";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { isDarwinRootSystemSymlink, isInside } from "../riskRules.ts";
 import {
+  changedSince,
   collectDirectoryInventory,
   type FileMarks,
+  fingerprint,
   hasAncestorSymlink,
   hasAnySymlinkInDir,
   hasSymlinkComponent,
@@ -60,7 +62,21 @@ async function stillHers(path: string, hash: string, after: MarksAfter): Promise
   return (
     stat?.isFile() === true &&
     !marksSetSince(stat, after) &&
-    (await sha256File(path).catch(() => null)) === hash
+    (await fingerprint(path).catch(() => null)) === hash
+  );
+}
+
+/** Whether a file holds just what the copy of it does. */
+async function sameAsCopy(
+  path: string,
+  now: Stats,
+  sha256: string | null,
+  sizeBytes: number | null,
+): Promise<boolean> {
+  return (
+    sha256 !== null &&
+    (sizeBytes === null || now.size === sizeBytes) &&
+    (await sha256File(path).catch(() => null)) === sha256
   );
 }
 
@@ -297,10 +313,19 @@ export async function planUndoOperations(
         continue;
       }
       if (target.postRecorded) {
-        if (target.kindAfter !== "file" || !target.sha256After || !cur.isFile()) {
+        if (target.kindAfter !== "file" || !cur.isFile()) {
           recordConflict(
             target.path,
             "Target file was created after the action; refusing destructive removal.",
+          );
+          continue;
+        }
+        if (!target.sha256After) {
+          // Closed to her by the action itself (`install -m 000`).
+          recordConflict(
+            target.path,
+            "What the action put into it could not be read; refusing destructive removal.",
+            "unsafe",
           );
           continue;
         }
@@ -333,7 +358,7 @@ export async function planUndoOperations(
           ? cur === null
           : target.kindAfter === "file" &&
             cur?.isFile() === true &&
-            (await sha256File(target.path).catch(() => null)) === target.sha256After;
+            (await fingerprint(target.path).catch(() => null)) === target.sha256After;
       if (curErr || !asSheLeftIt) {
         recordConflict(target.path, curErr ?? "What stands where the link was is not known.");
         continue;
@@ -353,6 +378,7 @@ export async function planUndoOperations(
         pushUniqueSkip(
           target.path,
           target.captureErrors?.[0]?.reason ?? "Missing backup path from partial capture.",
+          "noCopy",
         );
         addBlockedPath(target.path);
         continue;
@@ -379,12 +405,13 @@ export async function planUndoOperations(
         addBlockedPath(target.path);
         continue;
       }
-      if (cur?.isFile() && target.sha256Before) {
-        const liveHash = await sha256File(target.path).catch(() => null);
-        if (liveHash === target.sha256Before && isOwnFile(cur, target.inode)) {
-          planMarks(target.path, target, cur, target);
-          continue;
-        }
+      if (
+        cur?.isFile() &&
+        isOwnFile(cur, target.inode) &&
+        (await sameAsCopy(target.path, cur, target.sha256Before, target.sizeBytes))
+      ) {
+        planMarks(target.path, target, cur, target);
+        continue;
       }
       if (target.postRecorded) {
         if (target.kindAfter === "missing") {
@@ -403,7 +430,7 @@ export async function planUndoOperations(
             );
             continue;
           }
-          const liveHash = await sha256File(target.path).catch(() => null);
+          const liveHash = await fingerprint(target.path).catch(() => null);
           if (!target.sha256After || liveHash !== target.sha256After) {
             recordConflict(
               target.path,
@@ -532,8 +559,7 @@ export async function planUndoOperations(
           );
           continue;
         }
-        const liveHash = await sha256File(target.path).catch(() => null);
-        if (!target.sha256Before || liveHash !== target.sha256Before) {
+        if (!(await sameAsCopy(target.path, cur, target.sha256Before, target.sizeBytes))) {
           recordConflict(
             target.path,
             "Post-action state was not recorded; refusing overwrite of modified file.",
@@ -639,7 +665,12 @@ export async function planUndoOperations(
       // now, or when the action changed it. An older record only says that it was there.
       for (const omitted of target.dirOmittedEntries ?? []) {
         const there = !removeNonDir && (await lstatSafe(onDisk(omitted))).stat !== null;
-        if (there && (omitted.look === undefined || omitted.unchanged === true)) continue;
+        const touched =
+          there &&
+          target.changedFrom !== undefined &&
+          (omitted.touched ??
+            (await changedSince(onDisk(omitted), target.changedFrom, { left: Infinity })));
+        if (there && !touched) continue;
         hadLostOmittedEntries = true;
         pushUniqueSkip(
           omitted.path,
@@ -668,6 +699,7 @@ export async function planUndoOperations(
         pushUniqueSkip(
           target.path,
           "Directory capture was truncated without full inventory; skipped deleting added files to protect pre-existing files.",
+          "noCopy",
         );
       } else if (dirInfo?.isDirectory()) {
         const knownPreExisting = new Set<string>([
@@ -840,7 +872,7 @@ export async function planUndoOperations(
         if (
           cur?.isFile() &&
           isOwnFile(cur, item.inode) &&
-          (await sha256File(dstPath).catch(() => null)) === item.sha256
+          (await sameAsCopy(dstPath, cur, item.sha256, item.sizeBytes))
         ) {
           planMarks(dstPath, item, cur, marksAfterIn(target, item.relPath));
           continue;
@@ -980,7 +1012,7 @@ export async function planUndoOperations(
               );
               continue;
             }
-            const liveHash = await sha256File(dstPath).catch(() => null);
+            const liveHash = await fingerprint(dstPath).catch(() => null);
             if (liveHash !== afterHash) {
               recordConflict(
                 dstPath,
@@ -997,8 +1029,7 @@ export async function planUndoOperations(
             );
             continue;
           }
-          const liveHash = await sha256File(dstPath).catch(() => null);
-          if (liveHash !== item.sha256) {
+          if (!(await sameAsCopy(dstPath, cur, item.sha256, item.sizeBytes))) {
             recordConflict(
               dstPath,
               "Post-action state was not recorded; refusing overwrite of modified file.",
@@ -1068,7 +1099,7 @@ export async function planUndoOperations(
             target.dirAfterHashes &&
             Object.hasOwn(target.dirAfterHashes, relSubdir)
           ) {
-            const liveHash = await sha256File(subAbs).catch(() => null);
+            const liveHash = await fingerprint(subAbs).catch(() => null);
             if (liveHash === target.dirAfterHashes[relSubdir]) {
               addPreUndoPath(subAbs);
               plannedOps.push({

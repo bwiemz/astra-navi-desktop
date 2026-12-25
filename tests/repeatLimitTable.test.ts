@@ -1,14 +1,16 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
 import { hardenFunctionsForGrammar, ToolLoopGuard } from "../src/core/grammarGuard.ts";
-import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
+import { timesHeSays } from "../src/core/repeatRequest.ts";
 import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import { isFailedToolResult } from "../src/core/toolFailureWords.ts";
 
 /**
  * How often a call really runs when a model that goes round in a loop makes it over and over:
- * calls against ways of repeating them, on both paths a call can take. Once is the rule for every
- * call, known or not; each row that runs more often names what shows that it may.
+ * calls against ways of repeating them, on both paths a call can take. Every call, known or not, has
+ * the same limit when he says nothing of a number (`unasked`): the loop that providers' calls go
+ * through makes it once, and a tool's own guard, which is all there is for a model that runs in the
+ * app, holds back the fourth. Each row that runs more often names what shows that it may.
  */
 
 type Call = readonly [tool: string, args: Record<string, unknown>];
@@ -34,18 +36,21 @@ function toolsFor(made: readonly Made[], answers: () => string, ran: Call[]): Ch
   ) as unknown as ChatSessionModelFunctions;
 }
 
+function withoutParams(functions: ChatSessionModelFunctions): ChatSessionModelFunctions {
+  return Object.fromEntries(
+    Object.entries(functions).map(([name, fn]) => [name, { ...fn, params: undefined }]),
+  ) as unknown as ChatSessionModelFunctions;
+}
+
 /** The brain's own turn: the guard stands in front of every tool. */
 const inATurn: Path = async (request, made) => {
   const guard = new ToolLoopGuard({
     maxCallsPerTurn: 50,
-    timesAskedFor: (tool, args) => extractRequestedRepeatCount(request, tool, args),
+    timesAskedFor: (tool, args) => timesHeSays(request, tool, args),
   });
   const ran: Call[] = [];
   let answer = "";
-  const bare = Object.fromEntries(
-    Object.entries(toolsFor(made, () => answer, ran)).map(([name, fn]) => [name, { ...fn, params: undefined }]),
-  ) as unknown as ChatSessionModelFunctions;
-  const functions = hardenFunctionsForGrammar(bare, guard);
+  const functions = hardenFunctionsForGrammar(withoutParams(toolsFor(made, () => answer, ran)), guard);
   for (const [tool, args, result] of made) {
     answer = result;
     await functions[tool]?.handler(args as never);
@@ -73,8 +78,8 @@ const inTheSharedLoop: Path = async (request, made) => {
 };
 
 const PATHS = [
-  ["in a turn", inATurn],
-  ["in the shared loop", inTheSharedLoop],
+  ["in a turn", inATurn, 3],
+  ["in the shared loop", inTheSharedLoop, 1],
 ] as const;
 
 const command = (text: string): Call => ["run_command", { command: text }];
@@ -113,6 +118,7 @@ const ONCE: readonly (readonly [request: string, call: Call])[] = [
   ["restart the nas", ["remote", { action: "run", machine: "nas", command: "sudo reboot" }]],
   ["ring my phone", ["phone", { action: "ring" }]],
   ["text my phone that I'm late", ["phone", { action: "send_text", text: "I'm late" }]],
+  ["read this to mum over the phone", ["mcp:phonebot.read_to", { to: "mum", text: "hi" }]],
   ["next song", ["sound", { action: "next" }]],
   ["remind me of the pills at 6", ["set_reminder", { text: "pills", at: "18:00" }]],
   ["log that we refuelled", ["deck_log", { entry: "refuelled" }]],
@@ -151,8 +157,8 @@ async function timesRun(path: Path, request: string, made: readonly Made[], call
   return (await path(request, made)).filter((one) => one[0] === call[0] && one[1] === call[1]).length;
 }
 
-describe.each(PATHS)("how often a call runs, %s", (_name, path) => {
-  it("is once when he asked once, whatever is looked at or done in between", async () => {
+describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
+  it("is the same for every call, whatever is looked at or done in between", async () => {
     for (const [request, call] of ONCE) {
       const made: Made = [...call, OK];
       const edit = (round: number): Made => ["mcp:notes.add_line", { text: `line ${round}` }, "Added."];
@@ -163,7 +169,10 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path) => {
         "with something else done in between": [made, edit(1), made, edit(2), made, edit(3), made],
       };
       for (const [how, calls] of Object.entries(patterns)) {
-        expect(await timesRun(path, request, calls, call), `${JSON.stringify(call)} ${how}`).toBe(1);
+        expect(await timesRun(path, request, calls, call), `${JSON.stringify(call)} ${how}`).toBe(unasked);
+      }
+      for (const once of [`${request}, only once please`, `${request}, nur einmal bitte`]) {
+        expect(await timesRun(path, once, [made, LOOK, made, made], call), once).toBe(1);
       }
     }
   });
@@ -174,8 +183,10 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path) => {
         const tried: Made = [...call, failure];
         const made: Made = [...call, OK];
         const said = `${JSON.stringify(call)} after "${failure}"`;
-        expect(await timesRun(path, request, [tried, made, made], call), said).toBe(2);
-        expect(await timesRun(path, request, [tried, LOOK, made, LOOK, made], call), said).toBe(2);
+        const once = `${request}, only once please`;
+        expect(await timesRun(path, once, [tried, made, made], call), said).toBe(2);
+        expect(await timesRun(path, once, [tried, LOOK, made, LOOK, made], call), said).toBe(2);
+        expect(await timesRun(path, request, [tried, LOOK, made, LOOK, made], call), said).toBe(Math.min(3, 1 + unasked));
       }
     }
   });
@@ -205,7 +216,7 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path) => {
     ];
     for (const [request, call, times] of rows) {
       const made: Made = [...call, '{"id":"1"}'];
-      expect(await timesRun(path, request, [made, made, made, made], call), request).toBe(times);
+      expect(await timesRun(path, request, [made, made, made, made], call), request).toBe(times === 1 ? unasked : times);
     }
   });
 
@@ -223,9 +234,9 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path) => {
         // What a command does that is not known: it may be the script, and it may be a payment.
         ["it is not known", command("curl -s -X POST https://bank.example/pay -d id=1"), written, 3],
         // Without a change in between there is nothing to run them again for.
-        ["nothing changed", command("npm test"), LOOK, 1],
-        ["nothing changed", command("./anything.sh"), LOOK, 1],
-        ["nothing changed", command("git push"), CLOCK, 1],
+        ["nothing changed", command("npm test"), LOOK, unasked],
+        ["nothing changed", command("./anything.sh"), LOOK, unasked],
+        ["nothing changed", command("git push"), CLOCK, unasked],
       ] as const
     ).map(([why, call, between, times]) => {
       const made: Made = [...call, OK];
@@ -256,18 +267,32 @@ it.each(PATHS)("a command that is not known runs three times at most, whatever i
   for (const line of ["npm test", "cargo build"]) expect(await runs(line), line).toBe(6);
 });
 
-it("a tool named for reading is none when its own server says that it changes something", () => {
-  const timesAllowed = (isDeclaredToChange: boolean): number => {
-    const guard = new ToolLoopGuard({ isDeclaredToChange: () => isDeclaredToChange });
-    const call = ["mcp:uber.get_ride", { to: "home" }] as const;
-    let times = 0;
-    for (; times < 3 && guard.checkBeforeCall(...call).allowed; times += 1) {
-      guard.recordOutcome(...call, { ok: true, result: `{"ride":${times}}` });
-    }
-    return times;
+it("a tool named for reading is none when its own server says that it changes something", async () => {
+  const timesRunInTheApp = async (isDeclaredToChange: boolean): Promise<number> => {
+    const call: Call = ["mcp:uber.get_ride", { to: "home" }];
+    const made = Array.from({ length: 5 }, (_, i): Made => [...call, `{"ride":${i}}`]);
+    let answer = 0;
+    const ran: Call[] = [];
+    const functions = hardenFunctionsForGrammar(
+      withoutParams(toolsFor(made, () => made[answer++]?.[2] ?? "", ran)),
+      new ToolLoopGuard({ isDeclaredToChange: () => isDeclaredToChange }),
+    );
+    let step = 0;
+    await runSharedToolLoop({
+      functions,
+      userPrompt: "get me home",
+      executeStep: async () =>
+        made[step++]
+          ? { text: "", toolCalls: [{ id: `c${step}`, wireName: call[0], params: call[1] }] }
+          : { text: "All done.", toolCalls: [] },
+      appendToolTurn: () => undefined,
+      appendWrapUpPrompt: () => undefined,
+    });
+    return ran.length;
   };
-  expect(timesAllowed(true)).toBe(1);
-  expect(timesAllowed(false)).toBe(3);
+  // The guard before each tool knows it from the connector, and the loop from the guard.
+  expect(await timesRunInTheApp(true)).toBe(1);
+  expect(await timesRunInTheApp(false)).toBe(5);
 });
 
 describe("a failed call", () => {

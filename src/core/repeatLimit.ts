@@ -1,3 +1,4 @@
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   argumentsOf,
   isReadOnlyClusterToolCall,
@@ -21,15 +22,21 @@ import { TOOLS_DEF } from "./permissions/toolsAndSets.ts";
  */
 export type Harmless = "looks" | "moves about" | "comes out the same" | "a command" | undefined;
 
+/** A function as the guard before it hands it on: with what the loop that calls it has to know, too. */
+export type GuardedFunction = ChatSessionModelFunctions[string] & {
+  /** True for a connector's tool whose own server says that it changes something. */
+  readonly isDeclaredToChange?: (tool: string) => boolean;
+};
+
 /** How often a command that is not known runs in one turn when he gave no higher number. */
 const MAX_RUNS_OF_A_COMMAND = 3;
 
 /**
  * A connector's tool that is named for reading and for nothing more: `get_run`, `listPages`,
- * `next_page`. "get_or_create" does more, and "list_item" may put one up for sale.
+ * `next_page`. "get_or_create" does more, "read_to" speaks, and "list_item" may put one up for sale.
  */
 const NAMED_FOR_READING_RE =
-  /^(?:(?:get|read|search|find|fetch|describe|lookup|view|inspect)(?![a-z])(?!\w*(?:_(?:and|or|then|replace)(?![a-z])|(?:And|Or|Then|Replace)(?![a-z])))|list(?:$|(?![a-z])\w*s$)|(?:check_?)?status$)/;
+  /^(?:(?:get|read|search|find|fetch|describe|lookup|view|inspect)(?![a-z])(?!\w*(?:_(?:and|or|then|replace|to)(?![a-z])|(?:And|Or|Then|Replace|To)(?![a-z])))|list(?:$|(?![a-z])\w*s$)|(?:check_?)?status$)/;
 const NAMED_FOR_TURNING_PAGES_RE = /^(?:(?:next|prev|previous)_?page|page_?(?:down|up)|scroll(?:_?(?:down|up))?)$/i;
 
 const FILE_TOOLS: ReadonlySet<string> = new Set([
@@ -47,9 +54,9 @@ function harmlessBecause(call: Call, isDeclaredToChange: (toolName: string) => b
   const { toolName, args } = call;
   if (isReadOnlyClusterToolCall(toolName, args)) return "looks";
   if (toolName === TOOLS_DEF.runCommand) {
-    const kinds = commandSteps(String(args["command"] ?? "")).map(({ kind }) => kind);
-    if (kinds.every((kind) => kind === "look")) return "looks";
-    return kinds.every((kind) => kind === "look" || kind === "again") ? "comes out the same" : "a command";
+    const more = commandSteps(String(args["command"] ?? "")).filter(({ kind }) => kind !== "look");
+    if (more.length === 0) return "looks";
+    return more.every(({ kind, remakes }) => kind === "work" && remakes) ? "comes out the same" : "a command";
   }
   const kind = toolCallKind(call);
   if (kind === "look") return "looks";
@@ -86,14 +93,14 @@ interface MadeCall {
 export function usedUp(tool: string, times: number): string {
   return (
     `the same "${tool}" action already succeeded ${times} time(s), and was not asked for more often. ` +
-    "Go on to the next step, or tell the user how often it really ran, no more."
+    "Go on to the next step, or tell the user how often it really ran, no more. Should he want it again, he can say so."
   );
 }
 
 /**
- * How often a call may be made in one turn: as often as he asked for it, which is once when he
- * gives no number, whatever ran in between. Only what is known to be harmless (`Harmless`) may be
- * made more often. A try that failed or was declined is none that was made.
+ * How often a call may be made in one turn: as often as `timesAskedFor` tells, whatever ran in
+ * between. Only what is known to be harmless (`Harmless`) may be made more often. A try that failed
+ * or was declined is none that was made.
  */
 export class RepeatLimit {
   private readonly made: MadeCall[] = [];

@@ -106,7 +106,8 @@ export function analyzeCommandSnapshotTargets(
     return { determinable: false, candidates: [], reason: "a quoted ~ is not the home folder" };
   }
   const found = new SnapshotTargets();
-  const posixUnknown = addPosixReadingTargets(command, found, windows);
+  const reads: string[] = [];
+  const posixUnknown = addPosixReadingTargets(command, found, reads, windows);
   if (posixUnknown !== null) {
     return { determinable: false, candidates: [], reason: posixUnknown.reason };
   }
@@ -159,6 +160,7 @@ export function analyzeCommandSnapshotTargets(
   return {
     determinable: true,
     candidates: found.candidates,
+    reads,
     // A `|` inside quotes counts too: then the order is only taken as less certain than it is.
     ...(/(?<!\|)\|(?!\|)/.test(command) ? { atOnce: true } : {}),
   };
@@ -166,12 +168,13 @@ export function analyzeCommandSnapshotTargets(
 
 /**
  * Adds to `found` the files a line changes as a POSIX shell reads it (where her commands run,
- * except on Windows). On Windows (`windows`) `NUL` is the device that swallows output, never
- * a file a redirection makes.
+ * except on Windows), and to `reads` its words that may name one it reads. On Windows
+ * (`windows`) `NUL` is the device that swallows output, never a file a redirection makes.
  */
 function addPosixReadingTargets(
   command: string,
   found: SnapshotTargets,
+  reads: string[],
   windows: boolean,
 ): NotDetermined {
   const parsed = extractShellCommandCandidates(command);
@@ -190,18 +193,27 @@ function addPosixReadingTargets(
         return { reason: "other-user home redirection cannot be deterministically snapshotted" };
       }
       if (windows && /^nul$/i.test(target)) continue;
-      if (!found.add(redirected(op, target))) return CONTROL_CHAR;
+      const file = redirected(op, target);
+      if (file.reads) reads.push(target);
+      if (!found.add(file)) return CONTROL_CHAR;
     }
     if (seg.args.some((a) => /^~[^/\\]/.test(a))) {
       return { reason: "other-user home argument cannot be deterministically snapshotted" };
     }
     if (!seg.bin) {
       if (seg.redirects.length === 0) return { reason: "no target command or redirection" };
+      if (seg.envAssignments.length > 0) {
+        return { reason: "a variable set on its own (HOME, PATH) changes how the rest is read" };
+      }
       continue;
     }
     const plan = commandTargets(seg.bin, seg.args, windows, false);
     if (!("targets" in plan)) return plan;
+    if (!FILE_MUTATING_SNAPSHOT_BINS.has(programName(seg.bin))) {
+      reads.push(...seg.args.flatMap(namedBy));
+    }
     for (const target of plan.targets) {
+      reads.push(...(target.from ?? []));
       if (!found.add(target)) return CONTROL_CHAR;
     }
   }
@@ -271,6 +283,11 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
     }
   }
   return null;
+}
+
+/** What a word names, if it is a file: an option has it after its `=`, as `if=` has. */
+function namedBy(word: string): string[] {
+  return /^(?:-|if=)/.test(word) ? (/=(.+)$/.exec(word)?.slice(1) ?? []) : [word];
 }
 
 const redirected = (op: string, path: string): SnapshotTarget => ({

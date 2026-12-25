@@ -173,9 +173,10 @@ describe("what is said without a look, a receipt or against the evidence", () =>
     ["How many files are there?", "There are 30 files in the folder.", { calls: [["run_command", { command: "ls | wc -l" }, "Exit code 0 (success).\n12 files"]] }],
   ];
 
-  it.each(CLAIMS)("%s: %s", async (request, claim, turn) => {
+  const rows = CLAIMS.map(([request, claim, turn]) => ({ request, claim, turn }));
+  it.each(rows)("$request: $claim", async ({ request, claim, turn }) => {
     const outcome = await held(request, claim, turn);
-    expect(outcome.candidateText).not.toContain(claim.split("\n").at(-1));
+    expect(outcome.candidateText).not.toContain(claim.slice(claim.lastIndexOf("\n") + 1));
     expect(outcome.candidateText).toMatch(/cannot (?:confirm|verify)/);
     expect(outcome.guardReason).not.toBeNull();
     // The reason has scores and names in it, and is not for her to say.

@@ -2,16 +2,20 @@ import type { Stats } from "node:fs";
 import { join } from "node:path";
 import { canonical } from "../riskRules.ts";
 import {
+  changedSince,
   collectDirectoryInventory,
+  fingerprint,
+  hasAncestorSymlink,
   linkTextAt,
-  looksOf,
+  LOOKED_AT_ONCE,
   lstatSafe,
   MAX_INVENTORY_ENTRIES,
   modeOf,
-  sha256File,
+  onDisk,
 } from "./helpers.ts";
 import type {
   InventoryDefaults,
+  LeftOut,
   MarksAfter,
   OmittedEntry,
   SnapshotDirLink,
@@ -52,11 +56,17 @@ export async function captureDirAfterState(
     dirInventoryTruncated = true;
     partial = true;
   }
+  const copied = (before.dirManifest ?? []).map((entry) => entry.relPath);
+  const filesBefore = new Set([...copied, ...(before.dirPreExistingPaths ?? [])]);
+  const mayPutBack = new Set(copied);
   const dirAfterHashes: Record<string, string> = {};
   for (const relPath of inv.allRelPaths) {
+    // What stood there before and was not copied is left as it is, whatever is in it now.
+    const known = filesBefore.has(relPath) || before.dirInventoryTruncated === true;
+    if (known && !mayPutBack.has(relPath)) continue;
     const absPath = join(dirPath, relPath);
     try {
-      dirAfterHashes[relPath] = await sha256File(absPath);
+      dirAfterHashes[relPath] = await fingerprint(absPath);
     } catch (err) {
       nextErrors.push({
         path: absPath,
@@ -65,8 +75,6 @@ export async function captureDirAfterState(
       partial = true;
     }
   }
-  const copied = (before.dirManifest ?? []).map((entry) => entry.relPath);
-  const filesBefore = new Set([...copied, ...(before.dirPreExistingPaths ?? [])]);
   const foldersBefore = new Set(before.dirSubdirs ?? []);
   const dirAfterMarks: Record<string, MarksAfter> = {};
   for (const relPath of [
@@ -101,16 +109,23 @@ async function linkAfter(path: string): Promise<{ linkAfter?: string }> {
   return text === null ? {} : { linkAfter: text };
 }
 
-/** Notes of what was left out of the copy whether the change did nothing to it. */
+/** Notes of what was left out of the copy whether the change may have done something to it. */
 async function lookAgain(target: SnapshotTargetEntry): Promise<Partial<SnapshotTargetEntry>> {
-  if (!target.dirOmittedEntries) return {};
-  const looks = await looksOf(target.dirOmittedEntries);
-  return {
-    dirOmittedEntries: target.dirOmittedEntries.map((entry, at) => ({
-      ...entry,
-      unchanged: typeof entry.look === "string" && entry.look === looks[at],
-    })),
-  };
+  const { dirOmittedEntries, changedFrom } = target;
+  if (!dirOmittedEntries || changedFrom === undefined) return {};
+  const room = { left: LOOKED_AT_ONCE };
+  const looked: OmittedEntry[] = [];
+  for (const entry of dirOmittedEntries) {
+    const touched = await changedSince(onDisk(entry), changedFrom, room);
+    looked.push(touched === null ? entry : { ...entry, touched });
+  }
+  return { dirOmittedEntries: looked };
+}
+
+/** Whether a file with one name stands at `path` and no link is on the way to it. */
+async function standsPlainly(path: string, workspace: string | undefined): Promise<boolean> {
+  const { stat } = await lstatSafe(path);
+  return stat?.isFile() === true && stat.nlink === 1 && !(await hasAncestorSymlink(path, workspace));
 }
 
 export interface RecordPostChangeDeps {
@@ -189,7 +204,7 @@ export async function recordPostChangeImpl(
           } else if (st.isFile()) {
             let hash: string | null = null;
             try {
-              hash = await sha256File(target.path);
+              hash = await fingerprint(target.path);
             } catch (err) {
               nextErrors.push({
                 path: target.path,
@@ -251,7 +266,7 @@ export async function recordPostChangeImpl(
         if (!dirSt.isDirectory()) {
           let hash: string | null = null;
           try {
-            hash = await sha256File(target.path);
+            hash = await fingerprint(target.path);
           } catch (err) {
             nextErrors.push({
               path: target.path,
@@ -296,13 +311,24 @@ export async function recordPostChangeImpl(
       }
 
       const newFolders: string[] = [];
+      const newFolderMarks: MarksAfter[] = [];
       for (const folder of record.missingFolders ?? []) {
-        if ((await lstatSafe(folder)).stat?.isDirectory()) newFolders.push(folder);
+        const { stat } = await lstatSafe(folder);
+        if (!stat?.isDirectory()) continue;
+        newFolders.push(folder);
+        newFolderMarks.push(marksAfter(stat));
+      }
+      const { leftOut: mayBeLeftOut, ...rest } = record;
+      const leftOut: LeftOut[] = [];
+      for (const left of mayBeLeftOut ?? []) {
+        if (left.unlessPlain && (await standsPlainly(left.path, record.workspace))) continue;
+        leftOut.push(left);
       }
 
       const updated: SnapshotRecord = {
-        ...record,
-        ...(newFolders.length > 0 ? { newFolders } : {}),
+        ...rest,
+        ...(leftOut.length > 0 ? { leftOut } : {}),
+        ...(newFolders.length > 0 ? { newFolders, newFolderMarks } : {}),
         postChangeRecordedAt: deps.now().toISOString(),
         ...(partial ? { partial: true } : {}),
         targets: updatedTargets,

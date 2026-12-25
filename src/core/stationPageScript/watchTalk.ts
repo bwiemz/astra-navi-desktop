@@ -7,10 +7,30 @@ export const STATION_SCRIPT_WATCH_TALK = String.raw`  // ----- letting a watch t
   var watchForm = byId("watch-form"), watchWhich = byId("watch-which"), watchWhichBox = byId("watch-which-box");
   var watchCode = byId("watch-code"), watchAllow = byId("watch-allow"), watchNote = byId("watch-note");
   var watchList = byId("watch-list"), watchSaid = byId("watch-said");
+  // What the line under the list says of one watch: { id, may, seen }.
+  var watchTold = null;
+
+  function tellWatch(text, id, may) {
+    watchSaid.textContent = text;
+    watchTold = id ? { id: id, may: may, seen: mayTalk(id) === may } : null;
+  }
+  function mayTalk(id) {
+    return watches.allowed.some(function (one) { return one.id === id; });
+  }
+  // The list may come after the answer that is told here. Once it has said the same, the line
+  // goes as soon as it says otherwise.
+  function checkTold() {
+    if (!watchTold) return;
+    if (mayTalk(watchTold.id) === watchTold.may) watchTold.seen = true;
+    else if (watchTold.seen) tellWatch("");
+  }
 
   function showWatches(message) {
     watches = { waiting: (message && message.waiting) || [], allowed: (message && message.allowed) || [] };
     clearTimeout(watchTimer);
+    // Without the PC nobody knows how it stands.
+    if (message) checkTold();
+    else tellWatch("");
     if (watches.waiting.length > 0) {
       // The PC forgets a question by itself, without a word.
       watchTimer = setTimeout(function () {
@@ -71,7 +91,7 @@ export const STATION_SCRIPT_WATCH_TALK = String.raw`  // ----- letting a watch t
     var given = { device: watchWhich.value, code: digitsIn(watchCode) };
     if (!given.device || watchAllow.disabled) return;
     watchNote.textContent = "";
-    watchSaid.textContent = "";
+    tellWatch("");
     if (given.code.length !== 4) {
       watchNote.textContent = "Type the four digits the watch shows.";
       return;
@@ -81,7 +101,7 @@ export const STATION_SCRIPT_WATCH_TALK = String.raw`  // ----- letting a watch t
       .then(function (result) {
         if (result.status === 200) {
           watchCode.value = "";
-          watchSaid.textContent = "Done. " + (result.data.name || name) + " can talk to her now.";
+          tellWatch("Done. " + (result.data.name || name) + " can talk to her now.", given.device, true);
           return;
         }
         if (refused(result.status, result.data, allowWatch)) return;
@@ -95,21 +115,21 @@ export const STATION_SCRIPT_WATCH_TALK = String.raw`  // ----- letting a watch t
 
   function endWatch(one, button) {
     button.disabled = true;
-    watchSaid.textContent = "";
+    tellWatch("");
     post("/api/watch/talk/end", { device: one.id }, true)
       .then(function (result) {
-        if (result.status === 200) { watchSaid.textContent = one.name + " can't talk to her any more."; return; }
+        if (result.status === 200) { tellWatch(one.name + " can't talk to her any more.", one.id, false); return; }
         button.disabled = false;
         if (refused(result.status, result.data)) return;
-        watchSaid.textContent = result.data.error || "That did not work. Try again.";
+        tellWatch(result.data.error || "That did not work. Try again.");
       })
-      .catch(function () { button.disabled = false; watchSaid.textContent = NO_ANSWER; });
+      .catch(function () { button.disabled = false; tellWatch(NO_ANSWER); });
   }
 
   ["watch-open", "watch-strip-open"].forEach(function (id) {
     byId(id).addEventListener("click", function () {
       watchNote.textContent = "";
-      watchSaid.textContent = "";
+      tellWatch("");
       openSheet(byId("watch-sheet"));
     });
   });

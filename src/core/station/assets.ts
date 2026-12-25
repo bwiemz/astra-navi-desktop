@@ -213,7 +213,7 @@ const gzipped = promisify(gzip);
 function takesGzip(request: IncomingMessage): boolean {
   const named = String(request.headers["accept-encoding"] ?? "")
     .split(",")
-    .map((each) => each.trim().toLowerCase().split(/\s*;\s*/));
+    .map((each) => each.toLowerCase().split(";").map((part) => part.trim()));
   const found = named.find(([name]) => name === "gzip");
   return found !== undefined && !/^q=0(\.0*)?$/.test(found[1] ?? "");
 }

@@ -1,4 +1,3 @@
-import type { CommandKind } from "./commandKinds.ts";
 import { isCodeRunTestsToolName } from "./ideBridge/testPreview.ts";
 import { isCalmKey } from "./operateRules.ts";
 import { onlyReads } from "./permissions/requestsAndState.ts";
@@ -36,28 +35,27 @@ export function isReadOnlyClusterToolCall(
   return toolName === TOOL_SEARCH || onlyReads(toolName, args);
 }
 
-/** What making a call to anything but the shell a second time would do (see `CommandKind`). */
-export function toolCallKind({ toolName, args }: Call): CommandKind {
+/** What making a call to anything but the shell a second time would do; undefined for more than that. */
+export function toolCallKind({ toolName, args }: Call): "look" | "again" | undefined {
   if (isCodeRunTestsToolName(toolName)) return "again";
   const action = args["action"];
   switch (toolName) {
     case TOOLS_DEF.operate:
-      // A text is known by what it says. What a key or a button does depends on where things
-      // stand by then: the next "tab" is another field, the next "enter" another message.
-      if (action === "type" || action === "fill") return "change";
+      // What a key or a button does depends on where things stand by then: the next "tab" is
+      // another field, the next "enter" another message.
       return action === "scroll" || (action === "key" && isCalmKey(String(args["keys"] ?? "")))
         ? "again"
-        : "unsure";
+        : undefined;
     case TOOLS_DEF.sound:
       return action === "next" || action === "previous" || action === "play_pause"
-        ? "unsure"
+        ? undefined
         : "again";
     case TOOLS_DEF.windows:
-      return action === "close" ? "change" : "again";
+      return action === "close" ? undefined : "again";
     case TOOLS_DEF.activateSkill:
       // It reads text from outside, which the tool itself has to mark as that each time.
       return "look";
     default:
-      return "change";
+      return undefined;
   }
 }

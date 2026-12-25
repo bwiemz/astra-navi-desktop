@@ -17,6 +17,7 @@ import {
   snoozedUntil,
   type EverydayRpcDeps,
 } from "../src/daemon/handlers/everydayRpc.ts";
+import type { ActivityPage } from "../src/shared/everyday.ts";
 
 const CTX = { emitEvent: () => undefined };
 
@@ -400,6 +401,8 @@ describe("the everyday pages' own RPCs", () => {
       expect(page.entries.every((item) => item.undo === undefined)).toBe(true);
       expect(await call("activity.list", { limit: 50 })).toMatchObject({ more: false });
       expect(await rpc({})("activity.list")).toEqual({ ok: false, entries: [], more: false });
+      // What is still being written would keep the folder from being removed.
+      await log.flush();
     });
 
     it("offers undo only where a copy from before is kept, once, and does it", async () => {
@@ -469,6 +472,34 @@ describe("the everyday pages' own RPCs", () => {
           'Only partly undone: 1 put back. Not as before: "link" (there was no copy of it).',
       });
       expect(await readFile(other, "utf8")).toBe("before");
+      // The link will never be: nothing more is offered, and it is not called taken back.
+      const now = { state: "undoneInPart", id: snapshotId };
+      expect(await call("activity.list")).toMatchObject({
+        entries: expect.arrayContaining([expect.objectContaining({ detail: "tidy", undo: now })]),
+      });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message: 'Nothing was undone. Not as before: "link" (there was no copy of it).',
+      });
+    });
+
+    it("offers no undo any more where nothing could be put back, and nothing ever can", async () => {
+      const { log, undo, file } = await withOneChange();
+      const { snapshotId } = await undo.capturePreChange({
+        tool: "run_command",
+        paths: [file],
+        leftOut: [{ path: join(dir, "home", "link"), reason: "It is a link." }],
+        reason: "tidy",
+        workspace: join(dir, "home"),
+      });
+      await undo.recordPostChange(snapshotId);
+      log.add(entry({ tool: "run_command", detail: "tidy", snapshotId }));
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      const row = async (): Promise<unknown> =>
+        ((await call("activity.list")) as ActivityPage).entries.find((e) => e.detail === "tidy");
+      expect(await row()).toMatchObject({ undo: { state: "possible" } });
+      await call("activity.undo", { id: snapshotId });
+      expect(await row()).not.toHaveProperty("undo");
     });
 
     it("undoes nothing that is not on her record", async () => {

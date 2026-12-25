@@ -7,7 +7,7 @@ import {
   type ContextFoldStats,
   type FoldBranchRecord,
 } from "./contextFolding.ts";
-import { RepeatLimit, usedUp } from "./repeatLimit.ts";
+import { RepeatLimit, usedUp, type GuardedFunction } from "./repeatLimit.ts";
 import { extractRequestedRepeatCount } from "./repeatRequest.ts";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
@@ -567,8 +567,10 @@ export async function runSharedToolLoop(
     options.maxParamGuardRecoveries >= 0
       ? Math.trunc(options.maxParamGuardRecoveries)
       : DEFAULT_MAX_PARAM_GUARD_RECOVERIES;
-  const repeats = new RepeatLimit((tool, params) =>
-    extractRequestedRepeatCount(options.userPrompt, tool, params),
+  const guarded = Object.values(functions ?? {}) as readonly GuardedFunction[];
+  const repeats = new RepeatLimit(
+    (tool, params) => extractRequestedRepeatCount(options.userPrompt, tool, params),
+    guarded.find((one) => one.isDeclaredToChange)?.isDeclaredToChange,
   );
   const foldTracker = options.contextFolding
     ? (options.contextFolding.tracker ??

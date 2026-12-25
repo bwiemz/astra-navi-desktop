@@ -281,6 +281,44 @@ describe("MissionInboxStore", () => {
     expect(inbox.snapshot().activeObjective?.status).toBe("undone");
   });
 
+  it("does not call a task undone of which something never comes back, nor offer it again", async () => {
+    const dir = await tempDir("astra-mission-inbox-undo-rest-");
+    const undoMgr = new SnapshotUndoManager({
+      snapshotRoot: join(dir, "snapshots"),
+      unsealedForTestsOnly: true,
+    });
+    const path = join(dir, "a.txt");
+    await writeFile(path, "before\n");
+    const { snapshotId } = await undoMgr.capturePreChange({
+      tool: "run_command",
+      paths: [path],
+      leftOut: [{ path: join(dir, "link"), reason: "It is a link." }],
+      reason: "test",
+      workspace: dir,
+    });
+    await writeFile(path, "after\n");
+    await undoMgr.recordPostChange(snapshotId);
+    const rollbackMission = vi.fn(() => Promise.resolve(true));
+    const inbox = new MissionInboxStore({
+      file: join(dir, "inbox.json"),
+      snapshotUndo: undoMgr,
+      rollbackMission,
+    });
+    const task = { taskId: "t", title: "Tidy", summary: "", missionId: "m" };
+    await inbox.upsertTask({ ...task, status: "completed", snapshotIds: [snapshotId] });
+    expect(await inbox.undoActiveTask()).toMatchObject({
+      ok: false,
+      message:
+        '"Tidy": Only partly undone: 1 put back. Not as before: "link" (there was no copy of it).',
+    });
+    expect(inbox.snapshot().items[0]).toMatchObject({ status: "completed", snapshotIds: [] });
+    expect(await inbox.undoActiveTask()).toMatchObject({
+      ok: false,
+      message: '"Tidy" can\'t be undone any further than it was.',
+    });
+    expect(rollbackMission).not.toHaveBeenCalled();
+  });
+
   it("can still be opened after an undo that had much to say", async () => {
     const dir = await tempDir("astra-mission-inbox-undo-long-");
     const undoMgr = new SnapshotUndoManager({

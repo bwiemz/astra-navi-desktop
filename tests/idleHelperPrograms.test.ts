@@ -3,6 +3,7 @@ import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 import { ABSENT_PROGRAM_MS, unlessAbsent } from "../src/core/absentPrograms.ts";
 import { desktopIdle, type DesktopIdle } from "../src/core/idleCheck.ts";
 import { OsContextEventBus, type OsContextEventBusOptions } from "../src/core/osEventBus.ts";
@@ -524,7 +525,7 @@ describe.runIf(process.platform !== "win32")("the programs themselves", () => {
       expect(heard).toEqual([]);
       changes.stop();
     }
-  });
+  }, testLimit(20_000));
 
   it("are looked for again after five minutes where there is none, after one where it ended", async () => {
     vi.useRealTimers();

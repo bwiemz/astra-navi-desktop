@@ -1,5 +1,5 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
-import { RepeatLimit, sameCallKey, usedUp } from "./repeatLimit.ts";
+import { RepeatLimit, sameCallKey, usedUp, type GuardedFunction } from "./repeatLimit.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
   StreamingToolParamGuardError,
@@ -542,8 +542,8 @@ export interface ToolLoopGuardOptions {
   perToolMaxConsecutiveFailures?: Readonly<Record<string, number>>;
   maxSchemaFailures?: number;
   maxCallsPerTurn?: number;
-  /** How often in a row his request asks for this call: `Infinity` for "until I say stop". */
-  timesAskedFor?: (tool: string, args: Record<string, unknown>) => number;
+  /** How often his request asks for this call, `Infinity` for "until I say stop", where it says so. */
+  timesAskedFor?: (tool: string, args: Record<string, unknown>) => number | undefined;
   /** True for a connector's tool whose own server says that it changes something. */
   isDeclaredToChange?: (tool: string) => boolean;
 }
@@ -585,9 +585,12 @@ export class ToolLoopGuard {
   private readonly perToolMaxConsecutiveFailures: Readonly<Record<string, number>>;
   private readonly maxSchemaFailures: number;
   private readonly maxCallsPerTurn: number;
-  private readonly timesAskedFor: (tool: string, args: Record<string, unknown>) => number;
+  private readonly timesAskedFor: NonNullable<ToolLoopGuardOptions["timesAskedFor"]>;
+  readonly isDeclaredToChange: (tool: string) => boolean;
   private readonly repeats: RepeatLimit;
   private readonly history: RecordedCall[] = [];
+  /** Calls from before the job was begun once more: a loop has to have come about since. */
+  private callsBefore = 0;
   private _schemaRejections = 0;
   private _loopBreaks = 0;
   private _lastBreakReason: string | null = null;
@@ -599,8 +602,13 @@ export class ToolLoopGuard {
       options.perToolMaxConsecutiveFailures ?? DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES;
     this.maxSchemaFailures = Math.max(1, options.maxSchemaFailures ?? 2);
     this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? DEFAULT_MAX_TOOL_STEPS);
-    this.timesAskedFor = options.timesAskedFor ?? (() => 1);
-    this.repeats = new RepeatLimit(this.timesAskedFor, options.isDeclaredToChange);
+    this.timesAskedFor = options.timesAskedFor ?? (() => undefined);
+    this.isDeclaredToChange = options.isDeclaredToChange ?? (() => false);
+    // He may mean the second message that says the same. A loop makes a fourth.
+    this.repeats = new RepeatLimit(
+      (tool, args) => this.timesAskedFor(tool, args) ?? this.maxExactRepeats,
+      this.isDeclaredToChange,
+    );
   }
 
   private trip(reason: string): LoopCheckDecision {
@@ -609,8 +617,17 @@ export class ToolLoopGuard {
     return { allowed: false, reason };
   }
 
+  /**
+   * The model no longer sees what it did and may go through its job once more. That is no loop, and
+   * is judged by itself. How often a call has done what it does still counts.
+   */
+  startOver(): void {
+    this.callsBefore += this.history.length;
+    this.history.length = 0;
+  }
+
   checkBeforeCall(tool: string, args: unknown): LoopCheckDecision {
-    if (this.history.length >= this.maxCallsPerTurn) {
+    if (this.callsBefore + this.history.length >= this.maxCallsPerTurn) {
       return this.trip(
         `Loop guard halted "${tool}": reached ${this.maxCallsPerTurn} tool calls in one turn.`,
       );
@@ -623,7 +640,7 @@ export class ToolLoopGuard {
 
     const sig = sameCallKey(tool, args);
     const sinceNews = this.history.slice(this.history.findLastIndex((h) => h.isNews) + 1);
-    const asked = this.timesAskedFor(tool, isPlainRecord(args) ? args : {});
+    const asked = this.timesAskedFor(tool, isPlainRecord(args) ? args : {}) ?? 1;
 
     // Asked for five times it is called five times; otherwise the same answer again leads nowhere.
     const timesInVain = this.timesInVain(sig, sinceNews);
@@ -743,7 +760,7 @@ export class ToolLoopGuard {
     goingInCircles: boolean;
   } {
     return {
-      totalCalls: this.history.length,
+      totalCalls: this.callsBefore + this.history.length,
       schemaRejections: this._schemaRejections,
       loopBreaks: this._loopBreaks,
       lastBreakReason: this._lastBreakReason,
@@ -770,7 +787,7 @@ export function hardenFunctionsForGrammar(
   loopGuard?: ToolLoopGuard,
   onRejected?: (entry: RejectedToolCallTrace) => void,
 ): ChatSessionModelFunctions {
-  const out: Record<string, ChatSessionModelFunctions[string]> = {};
+  const out: Record<string, GuardedFunction> = {};
   for (const [toolName, fn] of Object.entries(functions)) {
     if (!fn) continue;
     const hardenedParams = fn.params ? hardenJsonSchema(fn.params) : undefined;
@@ -779,6 +796,7 @@ export function hardenFunctionsForGrammar(
       ...(hardenedParams !== undefined
         ? { params: hardenedParams as ChatSessionModelFunctions[string]["params"] }
         : {}),
+      ...(loopGuard ? { isDeclaredToChange: loopGuard.isDeclaredToChange } : {}),
       handler: async (rawInput: unknown): Promise<string> => {
         if (hardenedParams) {
           const valid = validateToolArguments(hardenedParams, rawInput);

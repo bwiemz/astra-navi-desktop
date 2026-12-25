@@ -8,6 +8,8 @@ import { deedsOfCommand } from "./runtimeTruth/callWords.ts";
  * work until six" and "skip this song and mute the notifications until lunch" ask for one of each.
  */
 
+import { wordsIn } from "./commandWords.ts";
+
 type Asked = "next" | "previous" | "ring" | "send" | "remind";
 
 const ASKED_FOR_BY: Readonly<Record<string, Asked>> = {
@@ -221,6 +223,14 @@ function timesSaid(request: string, called: RegExp): number {
   );
 }
 
+const ONE_ONLY = String.raw`(?:only|just|exactly|no\s+more\s+than|nur|genau|höchstens)\s+(?:one|once|einmal|ein(?:e[nrsm]?)?)`;
+/** "Send just one text", "a single reminder"; and on its own, "only once, please". */
+const ONE_ONLY_RE = new RegExp(String.raw`(?<!\p{L})(?:${ONE_ONLY}|a\s+single)(?!\p{L})`, "iu");
+const SAYS_ONLY_ONCE_RE = new RegExp(
+  String.raw`^\W*(?:please\s+)?${ONE_ONLY}(?:\s+time)?(?:\s+(?:please|bitte))?\W*$`,
+  "iu",
+);
+
 const CLAUSE_END_RE =
   /[,;:.!?、。，；！？\n]+|(?<!\b(?:again|over))\s+(?:and|then|but|y|luego|et|puis|und|dann)\s+/iu;
 
@@ -247,12 +257,12 @@ function countOf(word: string): number {
   return /^\d+$/.test(word) ? Math.max(1, Number.parseInt(word, 10)) : (COUNT_WORDS.get(word.toLowerCase()) ?? 1);
 }
 
-/** `Infinity` when he gives no number, `1` when nothing asks for more than one. */
-export function extractRequestedRepeatCount(
+/** `Infinity` for "until I say stop", `1` for "only once", and undefined when he says nothing of it. */
+export function timesHeSays(
   userPrompt: string | undefined,
   toolName: string,
   params: Record<string, unknown>,
-): number {
+): number | undefined {
   // One blank at a time: a clause is looked for from each of them.
   const said = (userPrompt ?? "")
     .replace(/’/g, "'")
@@ -279,7 +289,9 @@ export function extractRequestedRepeatCount(
     called && asked ? timesSaid(request, called) : 1,
   );
   let askedBefore = false;
+  let isOneOnly = false;
   for (const clause of clauses) {
+    isOneOnly ||= SAYS_ONLY_ONCE_RE.test(clause);
     const names = named ? called.test(clause) : true;
     if (!names && (ANOTHER_TASK_RE.test(clause) || !(GOES_ON_RE.test(clause) || COUNTED_RE.test(clause)))) {
       continue;
@@ -310,6 +322,28 @@ export function extractRequestedRepeatCount(
       (listed ? TWO_RE : TWICE_RE).test(clause) || (askedBefore && AND_THE_NEXT_RE.test(clause)) ? 2 : 1,
     );
     askedBefore ||= names;
+    isOneOnly ||= isAboutIt && ONE_ONLY_RE.test(clause);
   }
-  return count;
+  return count > 1 ? count : isOneOnly ? 1 : undefined;
+}
+
+/** How often he asks for this call, which is once when he says nothing of it. */
+export function extractRequestedRepeatCount(
+  userPrompt: string | undefined,
+  toolName: string,
+  params: Record<string, unknown>,
+): number {
+  return timesHeSays(userPrompt, toolName, params) ?? 1;
+}
+
+/** In the name of a deed these do not say which one it is. */
+const NO_DEED_NAME = /^(?:code|for|http|real|run|set|start|the|to)$/;
+
+/** How often he asks for the deed that `named` are the words of; 1 where he does not name it. */
+export function timesAskedForDeed(request: string, named: readonly string[]): number {
+  const stems = named.filter((word) => !NO_DEED_NAME.test(word)).map((word) => word.slice(0, 5));
+  const naming = request
+    .split(CLAUSE_END_RE)
+    .filter((clause) => wordsIn(clause).some((word) => stems.some((stem) => word.startsWith(stem))));
+  return Math.max(1, ...naming.map((clause) => extractRequestedRepeatCount(clause, "", {})));
 }

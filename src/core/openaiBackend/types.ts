@@ -145,6 +145,10 @@ export interface RepeatedCallRules {
   watchCall(): () => boolean;
   /** Told of a call that was held back, which is a step of the reply like any other. */
   onHeld?(call: HeldCall): void;
+  /** How often his own words ask for a deed that these words name: "pay it twice". 1 by default. */
+  timesAskedFor?(named: readonly string[]): number;
+  /** Told when the turn is cut off, and the model may start its job over from the top. */
+  onCut?(): void;
   /** False where nobody is there to be asked (`askFirst`); told by default that somebody is. */
   canAsk?(): boolean;
   /**
