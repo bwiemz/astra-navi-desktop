@@ -98,6 +98,11 @@ const SHARED_KOKORO_ENGINES = new Map<string, Promise<KokoroLikeEngine>>();
 const SHARED_KOKORO_POOL_ENTRIES = new Map<string, () => void>();
 /** The engines that have made a clause since they were loaded; the first one takes longer. */
 const WARMED_KOKORO_ENGINES = new WeakSet<KokoroLikeEngine>();
+/**
+ * How long a letter takes an engine here, smoothed over the last pieces. Kept by the engine: the
+ * daemon has a voice object for every request and one engine behind them all.
+ */
+const MS_PER_LETTER = new WeakMap<KokoroLikeEngine, number>();
 
 /** Resolves an Astra voice design name or custom raw Kokoro voice ID to an ONNX voice profile. */
 export function resolveOnnxVoicePreset(
@@ -146,6 +151,23 @@ const LETTERS_PER_CALL = 20;
 const SLOWER_THAN_USUAL = 1.3;
 
 /**
+ * Whether she would fall silent before the whole of `clause` could be made. Only then is its
+ * start worth cutting off and saying first: a phrase said in two pieces sounds broken.
+ */
+function runsOutBefore(engine: KokoroLikeEngine, clause: string, context?: SpeechContext): boolean {
+  if (!context?.soundAheadMs) return true;
+  const perLetter = MS_PER_LETTER.get(engine) ?? Number.POSITIVE_INFINITY;
+  const needed = (clause.length + LETTERS_PER_CALL) * perLetter * SLOWER_THAN_USUAL;
+  return context.soundAheadMs() < needed;
+}
+
+function noteTime(engine: KokoroLikeEngine, clause: string, tookMs: number): void {
+  const now = tookMs / (clause.length + LETTERS_PER_CALL);
+  const before = MS_PER_LETTER.get(engine) ?? now;
+  MS_PER_LETTER.set(engine, before * 0.6 + now * 0.4);
+}
+
+/**
  * Splits input text along sentence/clause boundaries for low-latency CPU audio streaming. The
  * start of a long first clause is cut off as well, so sound begins sooner, unless
  * `firstClauseEarly` is false.
@@ -190,8 +212,6 @@ export class OnnxVoice implements VoiceBackend {
   private readonly onnxPoolSessionId: string;
   private engine: Promise<KokoroLikeEngine> | null = null;
   private synthesizing = false;
-  /** How long a letter takes to make here, smoothed over the last pieces; null before the first. */
-  private msPerLetter: number | null = null;
 
   static sharedCacheSize(): number {
     return SHARED_KOKORO_ENGINES.size;
@@ -351,7 +371,7 @@ export class OnnxVoice implements VoiceBackend {
     try {
       const tts = await this.getEngine();
       // Asked only now: loading takes time, and what she still has to say runs out meanwhile.
-      const clauses = this.runsOutBefore(uncut[0] ?? "", context)
+      const clauses = runsOutBefore(tts, uncut[0] ?? "", context)
         ? splitStreamingClauses(sentence)
         : uncut;
       const runGenerate = async (
@@ -381,7 +401,7 @@ export class OnnxVoice implements VoiceBackend {
             speed,
             ...(context?.signal ? { signal: context.signal } : {}),
           });
-          this.noteTime(clause, performance.now() - began);
+          noteTime(tts, clause, performance.now() - began);
           const goesOn = i + 1 < clauses.length || context?.continues === true;
           const samples = trimSilence(
             audio.audio,
@@ -407,22 +427,6 @@ export class OnnxVoice implements VoiceBackend {
     } finally {
       this.synthesizing = false;
     }
-  }
-
-  /**
-   * Whether she would fall silent before the whole of `clause` could be made. Only then is its
-   * start worth cutting off and saying first: a phrase said in two pieces sounds broken.
-   */
-  private runsOutBefore(clause: string, context?: SpeechContext): boolean {
-    if (!context?.soundAheadMs) return true;
-    const perLetter = this.msPerLetter ?? Number.POSITIVE_INFINITY;
-    const needed = (clause.length + LETTERS_PER_CALL) * perLetter * SLOWER_THAN_USUAL;
-    return context.soundAheadMs() < needed;
-  }
-
-  private noteTime(clause: string, tookMs: number): void {
-    const now = tookMs / (clause.length + LETTERS_PER_CALL);
-    this.msPerLetter = this.msPerLetter === null ? now : this.msPerLetter * 0.6 + now * 0.4;
   }
 
   async rest(): Promise<void> {

@@ -204,6 +204,19 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           const spoken = await liveVoice.speak({ text: sentence, language });
           return { samples: spoken.samples, sampleRate: spoken.sampleRate };
         },
+        synthesizeStream: async function* (sentence, language, _prosody, context) {
+          let chunkIndex = 0;
+          const parts = liveVoice.speakInParts({
+            text: sentence,
+            language,
+            ...(context?.soundAheadMs ? { soundAheadMs: context.soundAheadMs } : {}),
+            ...(context?.signal ? { signal: context.signal } : {}),
+          });
+          for await (const part of parts) {
+            yield { chunkIndex, ...part };
+            chunkIndex += 1;
+          }
+        },
         rest: () => Promise.resolve(),
         dispose: () => Promise.resolve(),
       };
