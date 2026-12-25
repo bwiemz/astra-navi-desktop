@@ -736,6 +736,24 @@ describe("signing in on the station page", () => {
     );
   });
 
+  it("tells the PC that a message is being written, at most once a minute", async () => {
+    const page = await openSignedIn();
+    page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });
+    const typing = (): number =>
+      sent(page, "/active").filter((one) => (one.body as { typing?: unknown } | null)?.typing)
+        .length;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(typing()).toBe(0);
+    page.byId("say").fire("input");
+    page.byId("say").fire("input");
+    await settle();
+    expect(typing()).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    page.byId("voice-hold").fire("pointerdown");
+    await settle();
+    expect(typing()).toBe(2);
+  });
+
   it("tells the PC it is still in use when it is touched, at most once a minute, and never by itself", async () => {
     const page = await openSignedIn();
     page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });

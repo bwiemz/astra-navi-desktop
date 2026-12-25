@@ -1033,6 +1033,8 @@ export type CoachPracticeCardAction = "hint" | "again" | "done" | "yes" | "no" |
 export interface AichanBridge {
   ready(): Promise<AppState>;
   send(text: string): void;
+  /** The ask box was opened or typed into: her brain may be got ready for what comes. */
+  messageComing?(): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
   /**

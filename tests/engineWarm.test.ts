@@ -1,0 +1,119 @@
+/** The model in this process, loaded ahead of a message: only from the disk, and put away again. */
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalEngine } from "../src/core/engine.ts";
+
+const llm = vi.hoisted(() => {
+  const state = { loads: 0, disposed: 0, gate: null as Promise<void> | null };
+  class FakeChatSession {
+    readonly chatWrapper = null;
+    readonly systemPrompt: string;
+    constructor(options: { systemPrompt?: string }) {
+      this.systemPrompt = options.systemPrompt ?? "";
+    }
+    getChatHistory(): unknown[] {
+      return this.systemPrompt === "" ? [] : [{ type: "system", text: this.systemPrompt }];
+    }
+    setChatHistory(): void {}
+    promptWithMeta(): Promise<never> {
+      return Promise.reject(new Error("no turn runs in these tests"));
+    }
+    decide(): Promise<never> {
+      return Promise.reject(new Error("no turn runs in these tests"));
+    }
+    dispose(): void {}
+  }
+  class QwenChatWrapper {
+    readonly variation = "stand-in";
+  }
+  const llama = {
+    gpu: false,
+    async loadModel(): Promise<unknown> {
+      state.loads += 1;
+      if (state.gate) await state.gate;
+      return {
+        flashAttentionSupported: false,
+        createContext: async () => ({ getSequence: () => ({}), dispose: async () => undefined }),
+        dispose: async () => {
+          state.disposed += 1;
+        },
+      };
+    },
+    dispose: async () => undefined,
+  };
+  return { state, FakeChatSession, QwenChatWrapper, llama };
+});
+
+vi.mock("node-llama-cpp", () => ({
+  getLlama: async () => llm.llama,
+  LlamaChatSession: llm.FakeChatSession,
+  QwenChatWrapper: llm.QwenChatWrapper,
+}));
+
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  Object.assign(llm.state, { loads: 0, disposed: 0, gate: null });
+});
+
+async function engineWith(options: { here: boolean; idleUnloadMs?: number }): Promise<LocalEngine> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-engine-warm-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "brain.gguf");
+  if (options.here) await writeFile(file, "weights");
+  const engine = new LocalEngine({
+    modelsDir: join(dir, "models"),
+    choice: file,
+    contextSize: 4096,
+    idleUnloadMs: options.idleUnloadMs ?? 0,
+    onStatus: () => undefined,
+  });
+  cleanups.push(() => engine.dispose());
+  return engine;
+}
+
+describe("warming the model in this process", () => {
+  it("loads it once, and the first message finds it there with its own instructions", async () => {
+    const engine = await engineWith({ here: true });
+    expect(engine.localModelFile()).toMatch(/brain\.gguf$/);
+    expect(await engine.warm()).toBe(true);
+    expect(engine.isLocalModelLoaded()).toBe(true);
+    expect(await engine.warm()).toBe(false);
+    const session = (await engine.session("Be kind.")) as unknown as { systemPrompt: string };
+    expect(session.systemPrompt).toContain("Be kind.");
+    expect(llm.state.loads).toBe(1);
+  });
+
+  it("puts it away after the usual idle time when no message comes", async () => {
+    const engine = await engineWith({ here: true, idleUnloadMs: 30 });
+    await engine.warm();
+    await vi.waitFor(() => expect(engine.isLocalModelLoaded()).toBe(false));
+    expect(llm.state.disposed).toBe(1);
+  });
+
+  it("leaves the countdown to a message that came while it loaded", async () => {
+    let open: () => void = () => undefined;
+    llm.state.gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const engine = await engineWith({ here: true, idleUnloadMs: 30 });
+    const warming = engine.warm();
+    const session = engine.session("Be kind.");
+    open();
+    await Promise.all([warming, session]);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(engine.isLocalModelLoaded()).toBe(true);
+    engine.restingNow();
+    await vi.waitFor(() => expect(engine.isLocalModelLoaded()).toBe(false));
+    expect(llm.state.loads).toBe(1);
+  });
+
+  it("never fetches one that is not here", async () => {
+    const engine = await engineWith({ here: false });
+    expect(engine.localModelFile()).toBeNull();
+    expect(await engine.warm()).toBe(false);
+    expect(llm.state.loads).toBe(0);
+  });
+});

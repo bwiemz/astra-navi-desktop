@@ -67,6 +67,7 @@ import type {
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
+  messageComing: () => ipcRenderer.send("chat:soon"),
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),

@@ -66,6 +66,7 @@ import {
   deriveSharedAttentionGazeSignal,
   type AmbientContinuityController,
 } from "../handlers/ambientContinuityHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { BuildWatchHandlers } from "../handlers/buildWatchHandlers.ts";
 import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
 import type { RoomTwinController } from "../handlers/roomTwinHandlers.ts";
@@ -97,6 +98,7 @@ export interface CompanionAndReachDeps {
   buildWatch: BuildWatchHandlers;
   watchSupervisor: WatchSupervisorHandlers;
   voiceAudio: VoiceAudioController;
+  brainWarmUp: Pick<BrainWarmUp, "soon">;
   roomTwin?: RoomTwinController;
   getBrain: () => Brain | null;
   getEngine: () => LocalEngine | null;
@@ -599,13 +601,14 @@ export async function initializeCompanionAndReach(
     ...(osEventBus ? { osEventBus } : {}),
     visualGrounder,
     actionTransactionRunner,
-    onNotice: (text, seen) =>
+    onNotice: (text, plain, seen) =>
       deps.getInitiative()?.raise({
         kind: "alert",
         requested: false,
         outsideText: true,
         ...(seen ? { seenOnScreen: [seen] } : {}),
         text,
+        plain,
       }),
     onAwayMessage: (text, device, awayOpts) => {
       const brain = deps.getBrain();
@@ -619,6 +622,7 @@ export async function initializeCompanionAndReach(
       if (taken && brain?.isDryRunMode() !== true) fastFollowUps.clear();
       return taken;
     },
+    onAwayTyping: () => deps.brainWarmUp.soon(),
     onAwayStop: () => {
       uiBridge.onAwayStop?.();
       deps.getBrain()?.interrupt();

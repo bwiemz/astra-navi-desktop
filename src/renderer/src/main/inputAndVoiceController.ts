@@ -20,6 +20,9 @@ export interface InputAndDropController {
   renderChips(): void;
 }
 
+/** Her brain stays awake far longer than this once it is up. */
+const MESSAGE_COMING_EVERY_MS = 30_000;
+
 export function createInputAndDropController(ctx: {
   bridge: AichanBridge;
   askForm: HTMLFormElement;
@@ -79,6 +82,16 @@ export function createInputAndDropController(ctx: {
     growInput();
     askInput.focus();
     ctx.updateLayout();
+    messageComing();
+  }
+
+  let saidComingAt = Number.NEGATIVE_INFINITY;
+  /** Tells the app a message is coming, at most every so often while he types. */
+  function messageComing(): void {
+    const now = performance.now();
+    if (now - saidComingAt < MESSAGE_COMING_EVERY_MS) return;
+    saidComingAt = now;
+    bridge.messageComing?.();
   }
 
   function closeAsk(): void {
@@ -149,6 +162,7 @@ export function createInputAndDropController(ctx: {
     recallIndex = -1;
     growInput();
     userAttention.typed();
+    messageComing();
   });
   askInput.addEventListener("blur", () => userAttention.typingEnded());
 

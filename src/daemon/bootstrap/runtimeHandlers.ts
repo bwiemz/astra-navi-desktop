@@ -21,6 +21,7 @@ import {
   createAmbientContinuityController,
   type AmbientContinuityController,
 } from "../handlers/ambientContinuityHandlers.ts";
+import { createBrainWarmUp, type BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import {
   createBuildWatchHandlers,
   type BuildWatchHandlers,
@@ -76,6 +77,7 @@ export interface DaemonRuntimeHandlers {
   syncConnectors: SyncConnectorsController;
   companion: CompanionController;
   chatHold: ChatHoldController;
+  brainWarmUp: BrainWarmUp;
   watchSupervisor: WatchSupervisorHandlers;
   voiceAudio: VoiceAudioController;
   v5Handlers: V5RuntimeHandlers;
@@ -319,6 +321,14 @@ export function createDaemonRuntimeHandlers(
     clearFastFollowUps: () => daemon.getFastFollowUps()?.clear(),
   });
 
+  const brainWarmUp = createBrainWarmUp({
+    getEngine: () => daemon.getEngine(),
+    getServer: () => cloudCascade.getManagedLlamaServer(),
+    isTurnActive: () => daemon.getBrain()?.isTurnActive() !== false,
+    isBlocked: () => config.value.handsOff || daemon.isLocked() || ctx.isScreenLocked(),
+    isGameRunning: () => (daemon.getGameWatch()?.current()?.game ?? null) !== null,
+  });
+
   const watchSupervisor = createWatchSupervisorHandlers({
     dataPath,
     getEncryptedStore: () => daemon.getEncryptedStore(),
@@ -539,6 +549,7 @@ export function createDaemonRuntimeHandlers(
     syncConnectors,
     companion,
     chatHold,
+    brainWarmUp,
     watchSupervisor,
     voiceAudio,
     v5Handlers,

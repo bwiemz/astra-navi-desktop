@@ -500,6 +500,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       buildWatch: self.buildWatch,
       watchSupervisor: self.watchSupervisor,
       voiceAudio: self.voiceAudio,
+      brainWarmUp: self.brainWarmUp,
       roomTwin: self.v5Handlers.roomTwin,
       getBrain: () => self.brain,
       getEngine: () => self.engine,

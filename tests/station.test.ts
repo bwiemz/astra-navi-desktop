@@ -1301,6 +1301,22 @@ describe("signing in", () => {
     expect((await call(harness.port, "POST", "/active", { token, body: {} })).status).toBe(401);
   });
 
+  it("passes on that a message is being written, from a signed-in device only", async () => {
+    const typing: string[] = [];
+    const harness = await startStation({ onTyping: (device) => typing.push(device.id) });
+    const { token } = await pair(harness);
+    const active = async (body: unknown): Promise<number> =>
+      (await call(harness.port, "POST", "/active", { token, body })).status;
+    expect(await active({})).toBe(200);
+    expect(await active({ typing: "yes" })).toBe(200);
+    expect(typing).toEqual([]);
+    expect(await active({ typing: true })).toBe(200);
+    expect(typing).toHaveLength(1);
+    sessions.delete(token);
+    expect(await active({ typing: true })).toBe(401);
+    expect(typing).toHaveLength(1);
+  });
+
   it("hands out a phone's own key only in the minutes after the password was typed", async () => {
     const harness = await startStation();
     const { token } = await pair(harness);
