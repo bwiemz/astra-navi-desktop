@@ -306,7 +306,7 @@ const ONCE_RE = new RegExp(ONCE, "i");
 const NOT_IN_TEXT = `(?<=[${TAKEN}${QUOTED}][\\s,(]*|\\(\\s*)`;
 const WHOLE_WORDS_RE = new RegExp(`${NOT_IN_TEXT}(?:(?:only|just)\\s+)?(?:as\\s+)?(?:an?\\s+)?whole\\s+words?\\b(?:\\s+only\\b)?`, "i");
 const FIRST_ONLY_RE = new RegExp(
-  `${ONCE}|${NOT_IN_TEXT}(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
+  `${ONCE}|${NOT_IN_TEXT}(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)|(?:1|one|a\\s+single)\\s+time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
   "i",
 );
 /** "The first occurrence of foo", 'the first "foo"' */
@@ -428,7 +428,8 @@ function takeQuoted(step: StepText, start: number, end: number): string | null {
 /**
  * Takes the text that a change puts in, from the start of a span. Whatever stands behind it stays in
  * the step. Without quotes it is one word, or words that can be nothing else than text: those of the
- * `old` text among them. `isLine` says that a whole line is meant, where more words are usual.
+ * `old` text among them, and all of them where it is built like the old one ("Violets are blue" and
+ * "Daisies are white"). `isLine` says that a whole line is meant, where more words are usual.
  */
 function takeNewText(step: StepText, start: number, end: number, isLine = false, old = ""): Words {
   const lead = DESCRIBING_NEW_RE.exec(step.rest.slice(start, end).replace(new RegExp(`${TAKEN}[^]*$`), ""))?.[0].length ?? 0;
@@ -448,6 +449,8 @@ function takeNewText(step: StepText, start: number, end: number, isLine = false,
   if (!text) return { reason: "" };
   if (SECOND_CHANGE_RE.test(text)) return { reason: SEVERAL_CHANGES };
   const known = wordsIn(old);
+  const words = wordsIn(text);
+  isLine ||= words.length === known.length && words.some((word, i) => word === known[i]);
   const behind = withoutBehind(text).length;
   const rest = isLine ? text : text.replace(/\s(\S+)/g, (all, word: string) => (known.includes(word) ? all.toUpperCase() : all));
   const else_ = (isLine ? LIMITS_STEP_RE : MAY_BE_ELSE_RE).exec(rest)?.index ?? (isLine && behind < text.length ? behind : extractMentionedFiles(text).some((name) => name !== text) ? 0 : -1);
@@ -564,7 +567,7 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   if (fromTo) {
     const key = contextKeyOf(step.words(...group(fromTo, 2)));
     const old = readOldText(step, ...group(fromTo, 3));
-    const next = readNew(fromTo, 4);
+    const next = readNew(fromTo, 4, false, "text" in old ? old.text : "");
     if ("reason" in old || "reason" in next || !old.text || key === null) return why(old, next);
     const contextKey = [key ? section : undefined, key].filter(Boolean).join(" ");
     return {

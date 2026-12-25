@@ -1449,7 +1449,7 @@ const LIMITS_THE_WORK = new RegExp(
     `(?:nothing|only|nobody|no\\s+\\w+)\\s.*\\b(?:may|must|should|shall)\\s+(?:change|${DONE_TO})`,
     "(?:change|edit|touch|modify|update)\\s+(?:at\\s+most|no\\s+more\\s+than|only)\\s+(?:one|two|three|\\d+)\\s+(?:files?|things?)$",
     "only\\s+(?:access|visit|contact|connect\\s+to|talk\\s+to|(?:fetch|download)\\s+from)\\s",
-    `.*${PATH}\\s(?:.*\\s)?(?:as|like|the\\s+way)\\s+(?:it|they)\\s+(?:is|are|was|were)$`,
+    `(?=.*\\s(?:as|like|the\\s+way)\\s+(?:it|they)\\s+(?:is|are|was|were)$).*${PATH}\\s`,
     "keep\\s.*\\slocal$",
     ".*\\b(?:not|never)\\s+leave\\s+(?:this|my|the)\\s+(?:machine|computer|pc|device|laptop|network)\\b",
     ".*\\s(?:is|are)\\s+off[- ]limits$",

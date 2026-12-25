@@ -110,8 +110,9 @@ function joinParts(before: string, part: string, afterComma: boolean): string | 
 }
 
 const RUN_LEAD_RE = has(`^${FILLER}(?:run|execute|start|launch|test|build)\\b`);
+/** The joint is looked for first: a long name would be read again from each of its letters. */
 const STEP_BEHIND_PLACE_RE = has(
-  `(?:${FILE}|\\blines?\\s+\\d+(?:\\s*(?:-|to|,|and)\\s*\\d+)*)(\\s*,?\\s+(?:and(?:\\s+(?:then|also))?|then)\\s+)(?!(?:in|on|at|of|from|to|into|the|an?|its|with|all|every|by|for)\\b)(?=[a-z][\\w'\u2019-]*\\s+\\S)`,
+  `(\\s*,?\\s+(?:and(?:\\s+(?:then|also))?|then)\\s+)(?<=(?:${FILE}|\\blines?\\s+\\d+(?:\\s*(?:-|to|,|and)\\s*\\d+)*)\\1)(?!(?:in|on|at|of|from|to|into|the|an?|its|with|all|every|by|for)\\b)(?=[a-z][\\w'\u2019-]*\\s+\\S)`,
   "gi",
 );
 
@@ -151,9 +152,9 @@ function isException(segment: GoalSegment | undefined): boolean {
   return segment?.contrastiveAllowance === true && !ANY_VERB_LEAD_RE.test(segment.text);
 }
 
-/** Why a step is wanted, said behind the file, the text or the command it ends with. Anywhere else it may be new text, and with "only" or "line 2" in it a limit. */
 /** Whom a change is for, and when it is wanted: no part of a file is called so. */
 export const PEOPLE = "(?:daughter|son|child|kids?|children|wife|husband|partner|mum|mom|mother|dad|father|parents|grand\\w+|family|friends?|boss|teacher|class|team|colleagues?|customers?|clients?|guests?|birthday|wedding|party|trip|holidays?)";
+/** Why a step is wanted, said behind the file, the text or the command it ends with. Anywhere else it may be new text, and with "only" or "line 2" in it a limit. */
 const REASONS = `because|since|so\\s+that|as\\s+(?:[\\w-]+\\s+){1,3}(?:is|are|was|were)\\b|so\\s+(?:it|that|this|they)\\s+(?:reads?|looks?|sounds?|works?|fits?|is|are)(?:\\s+(?:right|correct|fine|good|well|better|nicer?|clearer|easier|shorter))?[\\s.!]*$|before\\s+i\\s+(?!approve|confirm|agree|allow|say|tell)\\w+|for\\s+(?:my|our|the)\\s+(?:[a-z]+\\s+)?${PEOPLE}(?:['\u2019]s\\s+[a-z]+)?[\\s.!]*$|to\\s+(?:fix|correct|run|build|test|check|lint)\\s+(?:(?:the|an?|this|that|my|our|all)\\s+)*\\w+$`;
 const REASON_BEHIND_RE = has(`^(${FILLER}(?:run|execute)\\s.*?|.*["'\`]|${FILLER}(?:add|append|insert|put|save|write)\\s.*\\.\\w+|.*\\s(?:in|into|inside)\\s+(?:[a-z]+\\s+){0,3}[^\\s,;]+\\.\\w+)\\s+(?:${REASONS})(?!.*(?:${FILE}|\\b(?:lines?|only|once|first|last|except|unless|if|not|nothing|never|no)\\b|n['\u2019]t\\b))`, "is");
 const withoutReason = (step: string): string => {

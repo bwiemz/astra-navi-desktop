@@ -792,6 +792,8 @@ export function joinLeaveLists(segments: readonly GoalSegment[]): GoalSegment[] 
         ruled = { segment: joined, goesOn: true };
         continue;
       }
+      // A name behind this one has no rule before it either.
+      if (isName) ruled = { segment, goesOn: false };
       const sentence = `${last.text}, ${segment.text}`;
       if (splitCircumstance(sentence).clause === segment.text && (readBan(sentence) !== null || tellsOfTheProduct(sentence))) {
         (parts.length > 0 ? parts : out).pop();
