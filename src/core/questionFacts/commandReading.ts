@@ -9,6 +9,7 @@ import {
   validateReadOnlyBinArgs,
 } from "../shellSnapshotTargets/wrapperAndReadOnly.ts";
 import { ASSIGNMENT, scanShell, shellTokens, type ShellWord } from "../shellWords.ts";
+import { extractSedInPlaceTargets } from "../shellSnapshotTargets/sedTargets.ts";
 import { hasUnseen } from "../unseen.ts";
 
 /**
@@ -28,6 +29,10 @@ export interface Pick {
   pattern: readonly PatternPiece[] | null;
   /** A name found by this wildcard that starts with `-` would be read as an option. */
   namesMayBeOptions: boolean;
+  /** Written with a `/` at its end: behind a link, the folder it leads to is meant. */
+  slash?: true;
+  /** When it is a folder, the thing of this name in it is what changes (`cp a.txt folder`). */
+  into?: string;
 }
 
 export type DeedKind = "bin" | "delete" | "write" | "look" | "unknown";
@@ -38,6 +43,10 @@ export interface Deed {
   picks: Pick[];
   /** Whether folders go too, with everything in them. */
   folders: boolean;
+  /** A link at the end of a path is itself what changes, not what it leads to. */
+  itself?: true;
+  /** It can put a link or another folder where a path in the same line leads. */
+  relinks?: true;
 }
 
 export interface CommandReading {
@@ -83,26 +92,37 @@ export function readCommand(
     }
     deeds.push(readPart(part.words, folder, home));
     for (const target of part.writes) {
-      const pick = target.dynamic ? null : plainPick(target.text, folder, home);
+      const pick = target.dynamic ? null : writtenPick(target.text, folder, home);
       deeds.push(pick ? { kind: "write", picks: [pick], folders: false } : UNKNOWN);
+    }
+    for (const source of part.reads) {
+      const pick = plainPick(source.text, folder, home);
+      deeds.push(pick ? { kind: "look", picks: [pick], folders: false } : UNKNOWN);
     }
   }
   return deeds.length > 0 ? { deeds } : null;
 }
 
 const UNKNOWN: Deed = { kind: "unknown", picks: [], folders: false };
-const HARMLESS_TARGETS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr"]);
+const HARMLESS_TARGETS = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"]);
+/** To bash, a redirection to one of these is a connection to another computer, not a file. */
+const CONNECTION = /^\/+dev\/+(?:tcp|udp)(?:\/|$)/;
 
 interface Part {
   words: ShellWord[];
   /** Files its redirections write. */
   writes: ShellWord[];
+  /** Files its redirections read. */
+  reads: ShellWord[];
 }
 
-function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
+const newPart = (): Part => ({ words: [], writes: [], reads: [] });
+
+/** The commands of a line that is nothing but simple commands in a row; null for any other. */
+export function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
   const parts: Part[] = [];
   const ops: string[] = [];
-  let part: Part = { words: [], writes: [] };
+  let part = newPart();
   let redirect: string | null = null;
   for (const token of shellTokens(command, false)) {
     if (token.kind === "op") {
@@ -110,10 +130,10 @@ function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
       if (part.words.length > 0) {
         parts.push(part);
         ops.push(token.op);
-      } else if (part.writes.length > 0 || token.op !== "\n") {
+      } else if (part.writes.length + part.reads.length > 0 || token.op !== "\n") {
         return null;
       }
-      part = { words: [], writes: [] };
+      part = newPart();
     } else if (token.kind === "redirect") {
       if (redirect !== null || (token.document?.scripts.length ?? 0) > 0) return null;
       redirect = token.op;
@@ -123,15 +143,22 @@ function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
         part.words.push(token.word);
         continue;
       }
-      const reads = redirect.startsWith("<") && redirect !== "<>";
-      const handle = redirect === ">&" && /^\d$/.test(token.word.text);
-      if (!reads && !handle && !HARMLESS_TARGETS.has(token.word.text)) part.writes.push(token.word);
+      const { text, dynamic } = token.word;
+      const handle = /[<>]&$/.test(redirect) && /^(?:\d+-?|-)$/.test(text);
+      // Of the kinds that read, only `<` names a file; the others bring the text along.
+      if (CONNECTION.test(text)) return null;
+      if (redirect === "<") {
+        if (dynamic) return null;
+        if (!HARMLESS_TARGETS.has(text)) part.reads.push(token.word);
+      } else if (redirect === "<>" || redirect.includes(">")) {
+        if (!handle && !HARMLESS_TARGETS.has(text)) part.writes.push(token.word);
+      }
       redirect = null;
     }
   }
   if (redirect !== null) return null;
   if (part.words.length > 0) parts.push(part);
-  else if (part.writes.length > 0) return null;
+  else if (part.writes.length + part.reads.length > 0) return null;
   else ops.pop();
   return parts.length > 0 ? { parts, ops } : null;
 }
@@ -142,7 +169,7 @@ const RM_LONG = new Set([
 /** A name found by a leading wildcard could be an option that makes these write or run something. */
 const OPTIONS_CAN_CHANGE = new Set(["sort", "uniq", "rg", "date"]);
 
-function readPart(words: readonly ShellWord[], folder: string | null, home: string): Deed {
+export function readPart(words: readonly ShellWord[], folder: string | null, home: string): Deed {
   const [first, ...rest] = words;
   if (first === undefined || first.dynamic || ASSIGNMENT.test(first.text)) return UNKNOWN;
   const program = first.text.replace(/^\/(?:usr\/)?bin\//, "");
@@ -164,7 +191,7 @@ function readPart(words: readonly ShellWord[], folder: string | null, home: stri
       if (pick === null) return UNKNOWN;
       picks.push(pick);
     }
-    return picks.length > 0 ? { kind, picks, folders } : UNKNOWN;
+    return picks.length > 0 ? { kind, picks, folders, itself: true } : UNKNOWN;
   };
 
   switch (program) {
@@ -188,6 +215,10 @@ function readPart(words: readonly ShellWord[], folder: string | null, home: stri
     default:
   }
 
+  // Its words are text and no files, and it takes no address to go to.
+  if (program === "echo" && !rest.some((word) => word.dynamic)) {
+    return { kind: "look", picks: [], folders: false };
+  }
   if (READONLY_SNAPSHOT_SAFE_BINS.has(program)) {
     const picks: Pick[] = [];
     for (const word of rest) {
@@ -200,20 +231,49 @@ function readPart(words: readonly ShellWord[], folder: string | null, home: stri
       ? { kind: "look", picks, folders: true }
       : UNKNOWN;
   }
-  // `install` and `tee` are left out: one can run a program, the other writes what it is fed.
-  if (
-    FILE_MUTATING_SNAPSHOT_BINS.has(program) &&
-    program !== "install" &&
-    program !== "tee" &&
-    !rest.some((word) => word.dynamic)
-  ) {
-    const plan = extractFileMutatingTargets(program, texts);
-    const picks = plan.targets.map((target) => plainPick(target, folder, home));
-    if (plan.determinable && picks.every((pick) => pick !== null)) {
-      return { kind: "write", picks, folders: true };
-    }
-  }
-  return UNKNOWN;
+  if (rest.some((word) => word.dynamic)) return UNKNOWN;
+  // `install` is left out: it can run a program.
+  const plan =
+    program === "sed"
+      ? extractSedInPlaceTargets(texts)
+      : FILE_MUTATING_SNAPSHOT_BINS.has(program) && program !== "install"
+        ? extractFileMutatingTargets(program, texts)
+        : null;
+  if (plan?.determinable !== true) return UNKNOWN;
+  const picks = plan.targets.map((target) =>
+    writtenPick(typeof target === "string" ? target : target.path, folder, home),
+  );
+  if (!picks.every((pick) => pick !== null)) return UNKNOWN;
+  // `tee` without a file only passes on what it is fed.
+  if (picks.length === 0) return { kind: "look", picks, folders: false };
+  const last = picks.at(-1);
+  const into = MOVES_INTO.has(program) ? movedInto(texts) : null;
+  if (last && into !== null) last.into = into;
+  return {
+    kind: "write",
+    picks,
+    folders: true,
+    ...(REPLACES_LINKS.has(program) && !texts.includes("--follow-symlinks")
+      ? { itself: true }
+      : {}),
+    ...(program === "ln" || program === "mv" || (program === "cp" && copiesLinks(texts))
+      ? { relinks: true }
+      : {}),
+  };
+}
+
+const REPLACES_LINKS = new Set(["mv", "ln", "sed"]);
+const MOVES_INTO = new Set(["cp", "mv", "ln"]);
+const copiesLinks = (args: readonly string[]): boolean =>
+  args.some((arg) => /^-(?:-|[^-]*[adlPrRs])/.test(arg));
+
+/** The name `cp a.txt folder` gives the copy, when the line has that form; null otherwise. */
+function movedInto(args: readonly string[]): string | null {
+  if (args.some((arg) => /^-(?:-(?:no-)?target-directory|[^-]*[tT])/.test(arg))) return null;
+  const end = args.indexOf("--");
+  const named = args.filter((arg, i) => (end >= 0 && i > end) || !/^-./.test(arg));
+  const name = posix.basename(named[0] ?? "");
+  return named.length !== 2 || name === "" || name === "." || name === ".." ? null : name;
 }
 
 /** Null for a word whose files are only known as the line runs, or that is not a plain path. */
@@ -247,7 +307,15 @@ function pickOf(
 
 function plainPick(text: string, folder: string | null, home: string): Pick | null {
   const path = absolutePath(text, folder, home);
-  return path === null ? null : { path, pattern: null, namesMayBeOptions: false };
+  if (path === null) return null;
+  const pick: Pick = { path, pattern: null, namesMayBeOptions: false };
+  return /\/\.?$/.test(text) ? { ...pick, slash: true } : pick;
+}
+
+/** A place that is written to. What stands in /dev, /proc and /sys is a device or a switch. */
+function writtenPick(text: string, folder: string | null, home: string): Pick | null {
+  const pick = plainPick(text, folder, home);
+  return pick === null || /^\/(?:dev(?!\/shm\/)|proc|sys)(?:\/|$)/.test(pick.path) ? null : pick;
 }
 
 function absolutePath(text: string, folder: string | null, home: string): string | null {

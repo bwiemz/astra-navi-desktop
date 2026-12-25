@@ -1,29 +1,73 @@
+import type { Stats } from "node:fs";
 import { lstat, opendir, statfs } from "node:fs/promises";
-import { posix } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { withLinkMemo } from "../pathIdentity.ts";
+import { canonical } from "../riskRules.ts";
 import { matchesPattern, type Deed, type Pick } from "./commandReading.ts";
 
 /**
- * A short look at the disk as a question is put: how many files a wildcard stands for right
- * now, and whether they lie on a disk of this PC. Names only, never what is in a file. A
- * place that may not be looked at, is slow, or holds very much stays "not known".
+ * A short look at the disk as a question is put: where the paths of a command really lead, how
+ * many files a wildcard stands for right now, and whether they lie on a disk of this PC. Names
+ * only, never what is in a file. A place that may not be looked at, is slow, or holds very much
+ * stays "not known".
  */
 
-export type SeenPick =
+/** Where a pick is once every link on the way there is followed. */
+export interface Whereabouts {
+  /** As the path in the command says. */
+  asked: string;
+  /** By the system's own name for it. */
+  real: string;
+  /** The same place as the user would write it. */
+  place: string;
+  /** Whether a link leads there from the path in the command. */
+  linked: boolean;
+}
+
+export type SeenPick = (
   | { kind: "names"; names: string[]; anyFolder: boolean }
-  | { kind: "file" }
+  /** `shared`: the same file stands under another name as well, wherever that is. */
+  | { kind: "file"; shared: boolean }
   | { kind: "folder"; files: number | null }
   | { kind: "missing" }
-  | { kind: "unknown" };
+  /** Neither a file nor a folder: a device, a pipe, a socket. What goes in comes out elsewhere. */
+  | { kind: "other" }
+  | { kind: "unknown" }
+) & { at: Whereabouts | null };
 
 export interface DiskLook {
   picks: ReadonlyMap<Pick, SeenPick>;
   /** Every place is certainly on a disk of this PC. */
   onOwnDisks: boolean;
+  /** The system's own names for the user's folder and for hers. */
+  home: string;
+  workspace: string | null;
 }
 
 export interface LookLimits {
   ms?: number;
   entries?: number;
+}
+
+export interface LookAround {
+  home: string;
+  workspace: string | null;
+  /** Whether a place may be looked at at all. */
+  mayLook: (path: string) => boolean;
+  limits?: LookLimits | undefined;
+}
+
+/** Whether `path` is `folder` or lies in it. */
+export function isWithin(folder: string, path: string): boolean {
+  const steps = relative(folder, path);
+  return steps !== ".." && !/^\.\.[\\/]/.test(steps) && !isAbsolute(steps);
+}
+
+/** Whether two names are the same place to a system that may ignore case and accents' form. */
+function sameName(a: string, b: string): boolean {
+  const plain = (name: string): string =>
+    process.platform === "linux" ? name : name.normalize("NFC").toLowerCase();
+  return plain(a) === plain(b);
 }
 
 /** File systems that keep what is on them on this machine (their numbers in statfs(2)). */
@@ -42,29 +86,90 @@ const OWN_DISKS = new Set([
   0xf15f, // ecryptfs
 ]);
 
-/** `mayLook` says of each place whether it may be looked at at all. */
-export async function lookAtPicks(
-  deeds: readonly Deed[],
-  mayLook: (path: string) => boolean,
-  limits: LookLimits = {},
-): Promise<DiskLook> {
+/** What the disk says of every pick of `deeds`. */
+export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): Promise<DiskLook> {
+  const { limits = {}, mayLook } = around;
   const until = performance.now() + (limits.ms ?? 150);
   const budget = { left: limits.entries ?? 5000, until };
   const picks = new Map<Pick, SeenPick>();
+  const disks = new Map<string, Promise<boolean>>();
+  const roots = { home: around.home, workspace: around.workspace };
   let onOwnDisks = true;
+
+  const whereIs = (typed: string, real: string): Whereabouts => {
+    const linked = ![[typed, typed], [around.home, roots.home], [around.workspace, roots.workspace]]
+      .some(([from, to]) =>
+        from && to && isWithin(from, typed) && sameName(join(to, relative(from, typed)), real),
+      ); // prettier-ignore
+    const place = !linked
+      ? typed
+      : isWithin(roots.home, real)
+        ? join(around.home, relative(roots.home, real))
+        : real;
+    return { asked: typed, real, place, linked };
+  };
+
+  const lookAt = async (pick: Pick, deed: Deed): Promise<SeenPick> => {
+    let typed = pick.path;
+    let real =
+      deed.itself && pick.pattern === null
+        ? join(await canonical(dirname(typed)), basename(typed))
+        : await canonical(typed);
+    const inside = deed.folders && deed.kind !== "write" && deed.kind !== "look";
+    if (!mayLook(real)) return { kind: "unknown", at: whereIs(typed, real) };
+    if (pick.pattern !== null) {
+      return { ...(await namesIn(real, pick.pattern, inside, budget)), at: whereIs(typed, real) };
+    }
+    let info = await entryAt(real);
+    // `rm -r link/` empties the folder behind the link, and `mv a link` moves into it.
+    if (isLink(info) && (pick.slash || pick.into !== undefined)) {
+      const behind = await canonical(real);
+      const there = mayLook(behind) ? await entryAt(behind) : null;
+      if (there === null || (isFolder(there) && deed.kind === "bin")) {
+        return { kind: "unknown", at: null };
+      }
+      if (isFolder(there)) [real, info] = [behind, there];
+    }
+    if (pick.into !== undefined && isFolder(info)) {
+      typed = join(typed, pick.into);
+      real = deed.itself ? join(real, pick.into) : await canonical(join(real, pick.into));
+      info = mayLook(real) ? await entryAt(real) : null;
+    }
+    const at = whereIs(typed, real);
+    if (info === null) return { kind: "unknown", at };
+    if (info === "missing") return { kind: "missing", at };
+    if (info.isDirectory()) {
+      return { kind: "folder", files: inside ? await filesUnder(real, budget) : null, at };
+    }
+    // What is removed or replaced is only its name, whatever it is.
+    return info.isFile() || deed.itself
+      ? { kind: "file", shared: info.isFile() && info.nlink > 1, at }
+      : { kind: "other", at };
+  };
+
   const look = async (): Promise<void> => {
-    for (const { picks: wanted, kind, folders } of deeds) {
-      for (const pick of wanted) {
-        if (budget.left <= 0 || performance.now() > budget.until || !mayLook(pick.path)) {
-          picks.set(pick, { kind: "unknown" });
+    roots.home = await canonical(around.home);
+    if (around.workspace !== null) roots.workspace = await canonical(around.workspace);
+    for (const deed of deeds) {
+      for (const pick of deed.picks) {
+        budget.left -= 1;
+        if (budget.left < 0 || performance.now() > budget.until || !mayLook(pick.path)) {
+          picks.set(pick, { kind: "unknown", at: null });
           onOwnDisks = false;
           continue;
         }
-        const seen = await lookAt(pick, folders && kind !== "write" && kind !== "look", budget);
+        const seen = await lookAt(pick, deed);
         picks.set(pick, seen);
-        onOwnDisks &&= await isOnOwnDisk(
-          seen.kind === "missing" ? posix.dirname(pick.path) : pick.path,
-        );
+        // A folder with too much in it to count is still where it is.
+        const placed = seen.kind !== "unknown" || pick.pattern !== null;
+        if (seen.at === null || seen.kind === "other" || !placed || !mayLook(seen.at.real)) {
+          onOwnDisks = false;
+          continue;
+        }
+        const on = deed.itself && pick.pattern === null ? dirname(seen.at.real) : seen.at.real;
+        const known = disks.get(on) ?? isOnOwnDisk(on);
+        disks.set(on, known);
+        onOwnDisks = (await known) && onOwnDisks;
       }
     }
   };
@@ -73,11 +178,11 @@ export async function lookAtPicks(
   const late = new Promise<"late">((resolve) => {
     timer = setTimeout(resolve, (limits.ms ?? 150) * 2, "late");
   });
-  const outcome = await Promise.race([look().catch(() => "late" as const), late]);
+  const outcome = await Promise.race([withLinkMemo(look).catch(() => "late" as const), late]);
   clearTimeout(timer);
   return outcome === "late"
-    ? { picks: new Map(picks), onOwnDisks: false }
-    : { picks, onOwnDisks: onOwnDisks && process.platform === "linux" };
+    ? { picks: new Map(picks), onOwnDisks: false, ...roots }
+    : { picks, onOwnDisks: onOwnDisks && process.platform === "linux", ...roots };
 }
 
 interface Budget {
@@ -85,22 +190,31 @@ interface Budget {
   until: number;
 }
 
-async function lookAt(pick: Pick, inside: boolean, budget: Budget): Promise<SeenPick> {
-  if (pick.pattern === null) {
-    const info = await lstat(pick.path).catch((error: NodeJS.ErrnoException) =>
-      error.code === "ENOENT" ? "missing" : "unknown",
-    );
-    if (typeof info === "string") return { kind: info === "missing" ? "missing" : "unknown" };
-    if (!info.isDirectory()) return { kind: "file" };
-    return { kind: "folder", files: inside ? await filesUnder(pick.path, budget) : null };
-  }
+/** What stands at a path, a link as itself; null when the system does not say. */
+type Entry = Stats | "missing" | null;
+
+const entryAt = (path: string): Promise<Entry> =>
+  lstat(path).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "missing" : null));
+const isLink = (entry: Entry): boolean =>
+  entry !== null && entry !== "missing" && entry.isSymbolicLink();
+const isFolder = (entry: Entry): boolean =>
+  entry !== null && entry !== "missing" && entry.isDirectory();
+
+type Names = { kind: "names"; names: string[]; anyFolder: boolean } | { kind: "unknown" };
+
+async function namesIn(
+  folder: string,
+  pattern: NonNullable<Pick["pattern"]>,
+  inside: boolean,
+  budget: Budget,
+): Promise<Names> {
   const names: string[] = [];
   let anyFolder = false;
   try {
-    for await (const entry of await opendir(pick.path)) {
+    for await (const entry of await opendir(folder)) {
       budget.left -= 1;
       if (budget.left < 0 || performance.now() > budget.until) return { kind: "unknown" };
-      if (!matchesPattern(entry.name, pick.pattern)) continue;
+      if (!matchesPattern(entry.name, pattern)) continue;
       // Without the option for it, `rm` leaves folders where they are.
       if (entry.isDirectory()) {
         if (!inside) continue;
@@ -122,7 +236,7 @@ async function filesUnder(folder: string, budget: Budget): Promise<number | null
       for await (const entry of await opendir(next)) {
         budget.left -= 1;
         if (budget.left < 0 || performance.now() > budget.until) return null;
-        if (entry.isDirectory()) waiting.push(posix.join(next, entry.name));
+        if (entry.isDirectory()) waiting.push(join(next, entry.name));
         else files += 1;
       }
     }
@@ -132,7 +246,9 @@ async function filesUnder(folder: string, budget: Budget): Promise<number | null
   return files;
 }
 
+/** For a place that is not there yet, the disk that it will be on. */
 async function isOnOwnDisk(path: string): Promise<boolean> {
-  const info = await statfs(path).catch(() => null);
-  return info !== null && OWN_DISKS.has(info.type >>> 0);
+  const info = await statfs(path).catch((error: NodeJS.ErrnoException) => error.code);
+  if (info === "ENOENT" && dirname(path) !== path) return isOnOwnDisk(dirname(path));
+  return typeof info === "object" && OWN_DISKS.has(info.type >>> 0);
 }
