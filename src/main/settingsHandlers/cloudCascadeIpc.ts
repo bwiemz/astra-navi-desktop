@@ -58,10 +58,9 @@ import {
   type HardwareRecommendProfileRequest,
   type HardwareRecommendProfileResponse,
 } from "../../shared/customBrainIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DiskSpaceCheckView,
-  FasterRepliesChange,
-  FasterRepliesView,
   ModelDownloadStatusView,
   OfflineSettingsView,
   SettingsView,

@@ -1,4 +1,3 @@
-import type { FasterRepliesStatus } from "../core/fasterReplies.ts";
 import type { HelperModelStatus } from "../core/helperModels.ts";
 import type { AgencyMode } from "./v91CausalGroundIpc.ts";
 import type { LanguageCode } from "../core/languages.ts";
@@ -34,6 +33,7 @@ import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "./fasterReplies.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   AnlifeBundleBridge,
@@ -242,15 +242,6 @@ export type Tier10Settings = Record<Tier10Key, boolean>;
 /** Everything the settings panel shows. Secrets are never sent to the page, only whether one is set. */
 /** One helper model as Settings shows it: where it stands, what it weighs, what it is for. */
 export type HelperModelView = HelperModelStatus;
-
-/** The small model that writes ahead for her brain: whether it is in use, and why not. */
-export type FasterRepliesView = FasterRepliesStatus;
-
-export interface FasterRepliesChange {
-  readonly do: "allow" | "remove";
-  /** The helper as the view named it; a yes to one is never a yes to another. */
-  readonly id: string;
-}
 
 export interface SettingsView {
   brain: string;
@@ -1325,11 +1316,7 @@ export interface SettingsBridge {
   allowRecallModel(): Promise<SettingsView>;
   /** The user's yes to fetching one helper model from Hugging Face; starts the download. */
   allowHelperModel(key: string): Promise<SettingsView>;
-  /**
-   * Where "Faster replies" stands, after carrying out `change` when one is given: the user's yes
-   * to downloading the helper named `id`, or its removal (which also stops a download). Null
-   * while she is not running.
-   */
+  /** Where "Faster replies" stands, after `change` when one is given; null while she is not running. */
   fasterReplies(change?: FasterRepliesChange): Promise<FasterRepliesView | null>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(

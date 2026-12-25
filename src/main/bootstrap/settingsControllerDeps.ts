@@ -45,7 +45,7 @@ import {
   NATIVE_VOICE_IPC_CHANNELS,
   type MicHotplugState,
 } from "../../shared/nativeVoiceIpc.ts";
-import type { FasterRepliesView } from "../../shared/settings.ts";
+import type { FasterRepliesView } from "../../shared/fasterReplies.ts";
 import { createOffTacticalOfficerStatus } from "../../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../../shared/windowsAgentPlatform.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";

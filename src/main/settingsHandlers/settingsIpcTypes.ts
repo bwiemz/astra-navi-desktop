@@ -87,10 +87,9 @@ import type {
   DuplexVoiceStatusView,
 } from "../../shared/nativeVoiceIpc.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DreamingStatusView,
-  FasterRepliesChange,
-  FasterRepliesView,
   SyncRunResultView,
   SyncSettingsSummaryView,
 } from "../../shared/settings.ts";

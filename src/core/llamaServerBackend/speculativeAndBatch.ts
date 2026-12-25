@@ -25,7 +25,11 @@ import {
 } from "../pinnedDigest.ts";
 import { estimateManagedLlamaResourceFootprint } from "./resourceFootprint.ts";
 import { isDeltaNetRecurrentModel } from "./staticPrefixCache.ts";
-import type { LlamaServerCapabilities, ManagedLlamaServerConfig } from "./types.ts";
+import {
+  DEFAULT_PARALLEL_SLOTS,
+  type LlamaServerCapabilities,
+  type ManagedLlamaServerConfig,
+} from "./types.ts";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -315,6 +319,16 @@ export interface PrefillBatchAndCacheReuseResolution {
   readonly cacheReuseTokens: number | null;
   readonly args: string[];
   readonly scaledForTightVram: boolean;
+}
+
+/**
+ * Slots (`-np`) of a launch. Two when nothing is saved: slot 0 keeps her chat and slot 1 answers
+ * the short questions beside it. With one slot each of those throws the chat's cache away.
+ */
+export function resolveParallelSlots(configured: number | null | undefined): number {
+  return typeof configured === "number" && configured >= 1
+    ? Math.min(8, Math.floor(configured))
+    : DEFAULT_PARALLEL_SLOTS;
 }
 
 /**

@@ -1,4 +1,4 @@
-import type { FasterRepliesChange, FasterRepliesView } from "../../../shared/settings.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../../shared/fasterReplies.ts";
 import { bridge, element, ipcErrorText } from "./dom.ts";
 import { aboutSize } from "./helperModels.ts";
 

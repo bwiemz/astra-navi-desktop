@@ -37,7 +37,7 @@ import type {
   Presence,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
-import type { FasterRepliesView } from "../../src/shared/settings.ts";
+import type { FasterRepliesView } from "../../src/shared/fasterReplies.ts";
 import type { StageCropState } from "../../src/shared/stageCrop.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {

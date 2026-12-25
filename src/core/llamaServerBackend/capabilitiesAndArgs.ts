@@ -37,7 +37,6 @@ import {
   type LlamaCliSupportedFlags,
 } from "../models.ts";
 import { buildLlamaServerEnv } from "../visionSidecar.ts";
-import type { VisionServerFlags } from "../visionSidecar/types.ts";
 import {
   executionEngineCapabilitiesFromLlamaCaps,
   parseExecutionEngineHelpOutput,
@@ -65,11 +64,11 @@ import {
   hasSafeNonSymlinkDraftPath,
   PERF_ENGINE_DEFAULTS,
   resolveAutoLosslessSpeculativePlan,
+  resolveParallelSlots,
   resolvePrefillBatchAndCacheReuseArgs,
   shouldPreferF16KvForModel,
 } from "./speculativeAndBatch.ts";
 import {
-  DEFAULT_PARALLEL_SLOTS,
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   LOOPBACK_LLAMA_HOST,
@@ -319,24 +318,6 @@ export async function probeLlamaServerCapabilities(
   return caps;
 }
 
-/**
- * What the picture reader's server may be told about its memory. Null when the binary did not
- * answer `--help`: the fallback capabilities are guesses, and a server refuses to start over a
- * flag it does not know.
- */
-export async function probeVisionServerFlags(
-  binaryPath: string,
-  options?: Parameters<typeof probeLlamaServerCapabilities>[1],
-): Promise<VisionServerFlags | null> {
-  const caps = await probeLlamaServerCapabilities(binaryPath, options);
-  if (caps.probed !== true) return null;
-  return {
-    parallel: caps.supportsParallelSlots === true,
-    cacheRam: caps.supportsCacheRam === true,
-    ctxCheckpoints: caps.supportsCtxCheckpoints === true,
-  };
-}
-
 export function normalizeGpuLayers(
   gpuLayers: number | "0" | "99" | undefined,
   gpuBusy: boolean,
@@ -431,16 +412,6 @@ export function validateControlVectorLayerRange(
  * `--api-key`, `-ngl`, optional unified `--mmproj` vision projector, strictly opt-in zero-PII
  * static base-prefix `--slot-save-path`, and strictly tunneled `--rpc` (`>= b12658`, loopback-only).
  */
-/**
- * Slots (`-np`) of a launch. Two when nothing is saved: slot 0 keeps her chat and slot 1 answers
- * the short questions beside it. With one slot each of those throws the chat's cache away.
- */
-export function resolveParallelSlots(configured: number | null | undefined): number {
-  return typeof configured === "number" && configured >= 1
-    ? Math.min(8, Math.floor(configured))
-    : DEFAULT_PARALLEL_SLOTS;
-}
-
 export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput): {
   args: string[];
   gpuLayers: string;

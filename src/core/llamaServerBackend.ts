@@ -68,7 +68,6 @@ import {
   normalizeGpuLayers,
   parseLlamaServerHelpOutput as parseLlamaServerHelpOutputImpl,
   probeLlamaServerCapabilities,
-  resolveParallelSlots,
   validateControlVectorLayerRange as validateControlVectorLayerRangeImpl,
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
@@ -113,7 +112,10 @@ import {
   waitForManagedLlamaHealth,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
-import { resolveAndVerifyPreSpawnDraft } from "./llamaServerBackend/speculativeAndBatch.ts";
+import {
+  resolveAndVerifyPreSpawnDraft,
+  resolveParallelSlots,
+} from "./llamaServerBackend/speculativeAndBatch.ts";
 import {
   evaluateUnifiedEnginePromotionGate as evaluateUnifiedEnginePromotionGateImpl,
   extractExtendedManagedLlamaConfig as extractExtendedManagedLlamaConfigImpl,

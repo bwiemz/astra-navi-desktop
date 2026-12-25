@@ -4,10 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  clearLlamaServerCapabilityCache,
-  probeVisionServerFlags,
-} from "../src/core/llamaServerBackend/capabilitiesAndArgs.ts";
+import { clearLlamaServerCapabilityCache } from "../src/core/llamaServerBackend/capabilitiesAndArgs.ts";
+import { probeVisionServerFlags } from "../src/core/llamaServerBackend/visionServerFlags.ts";
 import { listCatalogDownloadAssets } from "../src/core/models.ts";
 import { recordPinVerified } from "../src/core/pinnedDigest.ts";
 import {
