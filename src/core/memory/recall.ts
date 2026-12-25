@@ -429,13 +429,9 @@ export function buildMemorySnapshot(
   }
 
   const orderedCandidates = [...pinned, ...always, ...recent];
-  const { replacedBy, ages } = noteSuccession(
-    orderedCandidates,
-    orderedCandidates,
-    insertionOrder,
-    userAddress,
-  );
-  const byId = new Map(orderedCandidates.map((memory) => [memory.id, memory]));
+  // The note that he moved counts also when it is not among the recent ones shown here.
+  const { replacedBy, ages } = noteSuccession(orderedCandidates, list, insertionOrder, userAddress);
+  const byId = new Map(list.map((memory) => [memory.id, memory]));
   // A newer note stands where the one it overtook stood, so the length limit never drops both.
   const standing = new Set<Memory>();
   for (const memory of orderedCandidates) {
