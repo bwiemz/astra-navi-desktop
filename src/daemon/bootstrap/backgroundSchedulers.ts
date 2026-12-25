@@ -13,6 +13,7 @@ import type { Reach } from "../../core/reach.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
 import type { BootStartStatus, StartupGuard } from "../../core/safeMode.ts";
 import type { StandingOrders } from "../../core/standingOrders.ts";
+import { getTruthChecksReady } from "../../core/truthCheckWarmUp.ts";
 import type { CallHushingMonitor } from "../../core/voice/callHushing.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
 import type { AgencyMissionController } from "../handlers/agencyMissionHandlers.ts";
@@ -102,6 +103,7 @@ export function scheduleDaemonBackgroundServices(deps: BackgroundSchedulerDeps):
   }
   addTimer(() => void deps.morningBriefing().catch(() => undefined), 8000);
   addTimer(() => void deps.getBoard()?.load().catch(() => undefined), 5000);
+  addTimer(() => void getTruthChecksReady(), 12_000);
   deps.getOsEventBus()?.start();
   deps.getCallHushingMonitor()?.start();
   const runRitualAndOpenLoopTick = (): void => {
