@@ -57,6 +57,8 @@ export interface Operand {
   repository?: string;
   /** The files the repository is told to ignore are read as well. */
   ignored?: boolean;
+  /** Names of folders that are left out with all that is in them, wherever below it they are. */
+  skips?: readonly string[];
   /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
   limits?: Limits;
   /** What git shows: it is git that knows which files that is, whatever is on disk. */

@@ -6,7 +6,14 @@ import {
 } from "../../riskRules/shellUnwrap.ts";
 import { parseShell, type ShellRedirect, type ShellTree } from "../../shellTree.ts";
 import type { ShellPart, ShellWord } from "../../shellWords.ts";
-import { fileReading, INTERPRETERS, readsFiles, SEARCHES, type Input } from "./fileCommands.ts";
+import {
+  fileReading,
+  INTERPRETERS,
+  readsFiles,
+  SEARCHES,
+  type Input,
+  withoutLeftOut,
+} from "./fileCommands.ts";
 import { gitReading } from "./gitCommands.ts";
 import { lookUp } from "./onDisk.ts";
 import {
@@ -1577,7 +1584,7 @@ class LineReader {
     const operands = reading?.operands ?? [];
     if (verb === "find") this.findRuns(rest, state);
     if (!SEARCHES.has(verb) && !NAMES_ONLY.has(verb)) {
-      operands.push(...this.namedPaths(args, readsFiles(verb)));
+      operands.push(...this.namedPaths(withoutLeftOut(verb, args), readsFiles(verb)));
     }
     // What a link leads to is read by whatever goes through it.
     if (verb === "ln") operands.push(...linked(rest));

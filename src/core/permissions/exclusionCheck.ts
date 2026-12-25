@@ -11,6 +11,7 @@ import {
 } from "../riskRules/shellUnwrap.ts";
 import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
 import { isTooIntricate } from "./reach/commandReach.ts";
+import { withoutLeftOut } from "./reach/fileCommands.ts";
 import { MAX_PATH_LENGTH } from "./reach/operands.ts";
 import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
 import {
@@ -524,7 +525,7 @@ function* collectCommandRefs(
       return;
     }
 
-    for (const [idx, val] of effectiveTokens.entries()) {
+    for (const [idx, val] of withoutLeftOut(verb, effectiveTokens).entries()) {
       yield;
       pushCandidateToken(val, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
     }

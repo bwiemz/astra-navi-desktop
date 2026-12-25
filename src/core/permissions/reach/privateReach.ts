@@ -274,7 +274,7 @@ type Taken = "yes" | "maybe" | "no";
 
 /** Tells whether what is looked up takes in a place, by the names on the way to it. */
 function takenBy(
-  { path, rest, whole, lists, maxDepth, repository, limits }: Lookup,
+  { path, rest, whole, lists, maxDepth, repository, limits, skips }: Lookup,
   ignoresCase: boolean,
 ): (below: readonly string[], place: PrivatePlace) => Taken {
   /** The way from the top of the repository; null when it is outside of that. */
@@ -290,9 +290,14 @@ function takenBy(
     ) {
       return "no";
     }
+    const written = place.written.split("/").slice(-below.length);
+    // What the line names itself is not left out, and by its name only a folder is.
+    const passed =
+      below.length === 0 ? [] : written.slice(rest.length, place.folder ? undefined : -1);
+    if (skips && passed.some((name) => skips.includes(name))) return "no";
     let fits: Taken = "yes";
     if (limits && fromTop !== null) {
-      const names = below.length === 0 ? [] : place.written.split("/").slice(-below.length);
+      const names = below.length === 0 ? [] : written;
       fits = limits.takes([fromTop, ...names].filter(Boolean).join("/"), place.folder);
     } else if (limits) fits = "maybe";
     if (below.length === 0 || fits === "no") return fits;
