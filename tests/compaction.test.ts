@@ -216,6 +216,45 @@ describe("compact", () => {
     expect(result.items).toHaveLength(talk.length);
   });
 
+  it.each([
+    ["her own tools", 16_384, 10_376],
+    ["a dozen tools of a server more", 16_384, 12_400],
+    ["eighteen tools more", 16_384, 13_300],
+    ["a smaller window", 12_288, 10_376],
+  ])("does not make it smaller after every reply with %s", async (_, contextTokens, fixedTokens) => {
+    const summarise = writer("Captain and she talked about the garden, the heating and a film.");
+    let talk: ChatHistoryItem[] = [];
+    let changed = 0;
+    for (let turn = 0; turn < 40; turn += 1) {
+      talk.push(user(`Question ${turn}: ${"and what about that one? ".repeat(8)}`));
+      talk.push(said(`Answer ${turn}: ${"It is much like the other. ".repeat(9)}`));
+      const result = await compact(
+        talk,
+        { contextTokens, fixedTokens },
+        { countTokens: count, summarise },
+      );
+      if (result.did !== "nothing") changed += 1;
+      talk = [...result.items];
+      // What it may grow to, with a little for the message that crosses the line.
+      const most = Math.max(contextTokens * 0.7 - fixedTokens, (contextTokens - fixedTokens) / 2);
+      expect(count(historyText(talk))).toBeLessThan(most + 130);
+    }
+    expect(changed).toBeGreaterThan(0);
+    expect(changed).toBeLessThanOrEqual(contextTokens - fixedTokens > 2_500 ? 11 : 20);
+  });
+
+  it("goes by the whole window where her instructions are a small part of it", async () => {
+    const summarise = writer("Captain and she talked about the garden, the heating and a film.");
+    const talk = chatty();
+    const size = count(historyText(talk));
+    const plan = (share: number) => ({ contextTokens: Math.ceil(size / share), fixedTokens: 0 });
+    const deps = { countTokens: count, summarise };
+    expect((await compact(talk, plan(0.69), deps)).did).toBe("nothing");
+    const folded = await compact(talk, plan(0.71), deps);
+    expect(folded.did).toBe("summarised");
+    expect(folded.tokensAfter).toBeLessThanOrEqual((size / 0.71) * 0.5);
+  });
+
   /** A conversation that is long because of talk, not tool results. */
   function chatty(): ChatHistoryItem[] {
     const talk: ChatHistoryItem[] = [];

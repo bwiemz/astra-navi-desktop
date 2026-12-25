@@ -1683,6 +1683,44 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return executeManagedLlamaChatStep(this.chatStepHost(), conn, input);
   }
 
+  /**
+   * Has the server read ahead what his next message goes on from, by asking for one token.
+   * Never starts the server, runs only while nothing else does, and stops when he writes.
+   */
+  async readAhead(
+    step: Omit<ManagedLlamaChatStepInput, "captureLogprobs" | "captureStepMetrics">,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const conn = this.conn;
+    if (
+      !conn ||
+      !this.isRunning() ||
+      this.activeTurns > 0 ||
+      this.isEffectiveHandsOff() ||
+      this.opts.gpuBusy?.() === true ||
+      signal?.aborted
+    ) {
+      return false;
+    }
+    this.cancelPendingSlot0Prewarm();
+    const ctrl = new AbortController();
+    this.slot0PrewarmAbort = ctrl;
+    const stop = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
+    try {
+      await this.runChatStep(conn, {
+        ...step,
+        toolChoice: step.tools.length > 0 ? "none" : undefined,
+        options: { ...step.options, maxTokens: 1, signal: stop },
+      });
+      return true;
+    } catch {
+      // He wrote, or the server went away; his message reads what is left.
+      return false;
+    } finally {
+      if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
+    }
+  }
+
   /** Executes a stateless Tier-2 (`deep_verify`) candidate verifier pass strictly on `STATELESS_SLOT_ID`. */
   async runStatelessVerifier(input: {
     userPrompt: string;

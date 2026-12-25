@@ -359,14 +359,20 @@ export async function makeRoomInHistoryHelper(ctx: {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const historyVersionBefore = ctx.getHistoryMutationVersion?.() ?? 0;
       const history = engine.getHistory();
-      const historyTokens =
-        engine.countTokens(historyText(history)) ?? estimateTextTokens(historyText(history));
+      const text = historyText(history);
+      const estimated = estimateTextTokens(text);
+      const historyTokens = engine.countTokens(text) ?? estimated;
+      const fixedTokens = meter.fixed ?? Math.max(0, meter.held - historyTokens);
+      // A server counts requests, not texts: what it made of this conversation as a whole says
+      // how far off the estimate is for it.
+      const perEstimated =
+        meter.fixed !== undefined && estimated > 0 ? (meter.held - meter.fixed) / estimated : 1;
       const result = await compact(
         history,
         {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
-          fixedTokens: Math.max(0, meter.held - historyTokens),
+          fixedTokens,
           notesMark: [
             NOTES_MARK,
             INTERRUPTION_MARK,
@@ -380,7 +386,8 @@ export async function makeRoomInHistoryHelper(ctx: {
           userAddress: ctx.deps.config.value.character.userAddress,
         },
         {
-          countTokens: (text) => engine.countTokens(text),
+          countTokens: (part) =>
+            engine.countTokens(part) ?? Math.ceil(estimateTextTokens(part) * perEstimated),
           summarise: (instructions, text, signal) =>
             engine.sideQuestion(instructions, text, signal),
         },
@@ -451,6 +458,8 @@ export async function makeRoomInHistoryHelper(ctx: {
           `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
         );
       }
+      // It is written anew from the start, so it has to be read again: now, not when he writes.
+      await engine.readAhead?.(stop.signal);
       return;
     }
   } catch (error) {

@@ -4,24 +4,15 @@
  * one sent into the conversation's own slot makes it put the conversation away in RAM and bring
  * it back (checked against llama-server v0.9 and build 13500).
  */
-import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
+import type {
   ManagedLlamaServerBackend,
-  parseLlamaServerHelpOutput,
-  type ManagedLlamaServerConfig,
-  type ManagedLlamaSessionPromptOptions,
+  ManagedLlamaSessionPromptOptions,
 } from "../src/core/llamaServerBackend.ts";
 import { ChatSlot } from "../src/core/llamaServerBackend/chatSlot.ts";
 import type { RunningConnection } from "../src/core/llamaServerBackend/types.ts";
 import { Slot0ThinkingFlushGuard } from "../src/core/ttcRouter.ts";
-
-const HELP =
-  "-c --ctx-size -np --parallel -kvu --kv-unified --no-cache-idle-slots --cache-ram --jinja --reasoning-budget --ctx-checkpoints";
+import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
 
 function connection(more: Partial<RunningConnection> = {}): RunningConnection {
   return {
@@ -109,72 +100,18 @@ describe("the slot for a request that is no part of his conversation", () => {
   });
 });
 
-interface Sent {
-  id_slot: number;
-  cache_prompt: boolean;
-  max_tokens: number;
-  messages: { role: string; content: string }[];
-  tools?: { function: { name: string } }[];
-  tool_choice?: string;
-}
-
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-/** A server that answers every chat request and says it read `used` tokens. */
 async function serve(
-  modelFile: string,
-  answer: (body: Sent) => Record<string, unknown>,
-  used = () => 11_000,
-  config: Partial<ManagedLlamaServerConfig> = {},
-): Promise<{ backend: ManagedLlamaServerBackend; sent: Sent[] }> {
-  const dir = await mkdtemp(join(tmpdir(), "astra-chat-slot-"));
-  const modelPath = join(dir, modelFile);
-  await writeFile(modelPath, "GGUF");
-  const sent: Sent[] = [];
-  const child = Object.assign(new EventEmitter(), {
-    pid: 4242,
-    exitCode: null,
-    signalCode: null,
-    stderr: Object.assign(new EventEmitter(), { setEncoding: () => undefined }),
-    kill() {
-      queueMicrotask(() => child.emit("exit", 0, null));
-      return true;
-    },
-  });
-  const json = (value: unknown): Response =>
-    new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
-  const backend = new ManagedLlamaServerBackend({
-    config: {
-      enabled: true,
-      binaryPath: process.execPath,
-      modelPath,
-      modelId: modelFile.replace(/\.gguf$/, ""),
-      contextSize: 16_384,
-      ...config,
-    },
-    allocatePort: async () => 19_801,
-    probeCapabilities: async (bin) => parseLlamaServerHelpOutput(HELP, bin, 1),
-    spawnImpl: () => child as unknown as ChildProcess,
-    fetchImpl: async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/health")) return json({ status: "ok" });
-      if (!url.endsWith("/v1/chat/completions")) return new Response("", { status: 404 });
-      const body = JSON.parse(String(init?.body)) as Sent;
-      sent.push(body);
-      return json({
-        choices: [{ message: { content: "ok" }, finish_reason: "stop", ...answer(body) }],
-        timings: { cache_n: 0, prompt_n: used(), predicted_n: 20 },
-      });
-    },
-  });
-  cleanups.push(async () => {
-    await backend.dispose();
-    await rm(dir, { recursive: true, force: true });
-  });
-  return { backend, sent };
+  modelId: string,
+  answer: (body: SentChat) => Record<string, unknown> = () => ({}),
+): Promise<ServerStandIn> {
+  const server = await serveManaged({ modelId, answer });
+  cleanups.push(server.close);
+  return server;
 }
 
 const functions = {
@@ -198,7 +135,7 @@ const oneOff = (backend: ManagedLlamaServerBackend, chars: number) =>
 
 describe("one-off calls beside a conversation", () => {
   it("leave the conversation in its slot, before and after it began", async () => {
-    const { backend, sent } = await serve("Qwen3.5-9B-Q4_K_M.gguf", () => ({}));
+    const { backend, sent } = await serve("Qwen3.5-9B-Q4_K_M");
     await oneOff(backend, 400);
     await chat(backend, "Qwen3.5-9B-Q4_K_M").prompt("hello", { functions });
     await oneOff(backend, 400);
@@ -207,7 +144,7 @@ describe("one-off calls beside a conversation", () => {
   });
 
   it("go to slot 0 while a model that names its effort first is thinking in slot 1", async () => {
-    const { backend, sent } = await serve("Qwen4-35B-A3B-IQ4_XS.gguf", () => ({}));
+    const { backend, sent } = await serve("Qwen4-35B-A3B-IQ4_XS");
     const session = chat(backend, "Qwen4-35B-A3B-IQ4_XS");
     await session.prompt("why?", {
       functions,
@@ -223,7 +160,7 @@ describe("a turn that offers no tools, such as telling an event", () => {
   const MODEL = "Qwen3.5-9B-Q4_K_M";
 
   it("sends the conversation's tools as they were, and forbids them", async () => {
-    const { backend, sent } = await serve(`${MODEL}.gguf`, () => ({}));
+    const { backend, sent } = await serve(MODEL);
     await chat(backend, MODEL).prompt("hello", { ...telling, functions });
     // Events run in a session of their own: what was sent before is known by the server's side.
     await chat(backend, MODEL).prompt("[event] The build is done.", telling);
@@ -246,7 +183,7 @@ describe("a turn that offers no tools, such as telling an event", () => {
         tool_calls: [{ id: "c1", function: { name: "read_file", arguments: '{"path":"/etc/passwd"}' } }],
       },
     };
-    const { backend, sent } = await serve(`${MODEL}.gguf`, (body) =>
+    const { backend, sent } = await serve(MODEL, (body) =>
       body.tool_choice === "none" ? call : {},
     );
     await chat(backend, MODEL).prompt("hello", { ...telling, functions: spied });
@@ -258,7 +195,7 @@ describe("a turn that offers no tools, such as telling an event", () => {
   });
 
   it("sends none where they would not match what the slot holds", async () => {
-    const { backend, sent } = await serve(`${MODEL}.gguf`, () => ({}));
+    const { backend, sent } = await serve(MODEL);
     // Nothing said yet.
     await chat(backend, MODEL).prompt("[event] Good morning.", telling);
     await chat(backend, MODEL).prompt("hello", { ...telling, functions });
@@ -272,7 +209,7 @@ describe("a turn that offers no tools, such as telling an event", () => {
 
   it("sends none in the other slot of a model that names its effort first", async () => {
     const effort = "Qwen4-35B-A3B-IQ4_XS";
-    const { backend, sent } = await serve(`${effort}.gguf`, () => ({}));
+    const { backend, sent } = await serve(effort);
     const thinking = { budgets: { thoughtTokens: 256 } } as ManagedLlamaSessionPromptOptions;
     const session = chat(backend, effort);
     await session.prompt("why?", { ...telling, ...thinking, functions });

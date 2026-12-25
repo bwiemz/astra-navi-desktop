@@ -986,4 +986,6 @@ export interface ManagedLlamaChatStepInput {
   prefixFingerprint?: string;
   captureLogprobs?: TokenLogprobEntry[];
   captureStepMetrics?: StepMetricsCapture;
+  /** Read ahead of his first message: the slot then holds nothing he said. */
+  beforeFirstMessage?: boolean;
 }

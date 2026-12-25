@@ -261,10 +261,25 @@ export interface CompactionPlan {
   userAddress?: string;
 }
 
-/** The conversation is made smaller once it and the fixed part pass this share of her working memory. */
-export const FULL_AT = 0.7;
-/** Folding goes on until the conversation and the fixed part are under this share. */
-const AIM_FOR = 0.5;
+/**
+ * How much of her working memory the conversation may take before it is made smaller, and how
+ * much it is brought down to. Both are shares of the whole with the fixed part counted in, but
+ * where her instructions and tools take most of it, the conversation has its share of the rest:
+ * otherwise it would be made smaller after every reply, and read again after each.
+ */
+const FULL_AT = { ofAll: 0.7, ofTheRest: 0.42 } as const;
+const AIM_FOR = { ofAll: 0.5, ofTheRest: 0.22 } as const;
+
+function talkRoom(
+  plan: Pick<CompactionPlan, "contextTokens" | "fixedTokens">,
+  share: { readonly ofAll: number; readonly ofTheRest: number },
+): number {
+  const { contextTokens, fixedTokens } = plan;
+  return Math.max(
+    contextTokens * share.ofAll - fixedTokens,
+    (contextTokens - fixedTokens) * share.ofTheRest,
+  );
+}
 
 export interface Compacted {
   items: ChatHistoryItem[];
@@ -295,20 +310,19 @@ export async function compact(
     tokensBefore: before,
     tokensAfter: before,
   };
-  const room = plan.contextTokens - plan.fixedTokens;
-  if (room <= 0 || plan.fixedTokens + before < plan.contextTokens * FULL_AT) return unchanged;
+  if (plan.contextTokens <= plan.fixedTokens || before < talkRoom(plan, FULL_AT)) return unchanged;
 
   const trimmed = trimOldResults(items, RECENT_EXCHANGES, plan.notesMark);
   const afterTrim = trimmed === items ? before : sizeOf(trimmed);
-  const aim = plan.contextTokens * AIM_FOR - plan.fixedTokens;
-  if (afterTrim <= Math.max(aim, room * 0.25)) {
+  const aim = talkRoom(plan, AIM_FOR);
+  if (afterTrim <= aim) {
     return trimmed === items
       ? unchanged
       : { items: trimmed, did: "trimmed", tokensBefore: before, tokensAfter: afterTrim };
   }
 
   // Fold enough of the oldest exchanges to get under the aim, with a little to spare.
-  const excessChars = Math.max(2000, Math.ceil((afterTrim - Math.max(aim, 0)) * 4 * 1.2));
+  const excessChars = Math.max(2000, Math.ceil((afterTrim - aim) * 4 * 1.2));
   const split = splitForSummary(trimmed, excessChars);
   const trimmedOnly: Compacted =
     trimmed === items

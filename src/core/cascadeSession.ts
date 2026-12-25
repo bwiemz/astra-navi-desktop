@@ -98,8 +98,12 @@ export class CascadeAwareSession implements ChatSessionLike {
     this.primary.setChatHistory(items);
   }
 
-  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+  meter(): ReturnType<NonNullable<ChatSessionLike["meter"]>> {
     return this.primary.meter?.() ?? null;
+  }
+
+  async readAhead(signal?: AbortSignal): Promise<boolean> {
+    return (await this.primary.readAhead?.(signal)) ?? false;
   }
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {

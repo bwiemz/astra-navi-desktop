@@ -3,11 +3,6 @@
  * long for it. The estimate by characters is far off for a pasted log or a table of numbers, so
  * the server's own numbers decide, and a cut stays where it is until the window is full again.
  */
-import type { ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ContextCut,
@@ -17,13 +12,10 @@ import {
   withoutDroppedNotice,
   type WireContextMessage,
 } from "../src/core/contextFit.ts";
-import {
-  ManagedLlamaServerBackend,
-  parseLlamaServerHelpOutput,
-  type ManagedLlamaSessionPromptOptions,
-} from "../src/core/llamaServerBackend.ts";
+import type { ManagedLlamaSessionPromptOptions } from "../src/core/llamaServerBackend.ts";
 import { PromptTokens } from "../src/core/llamaServerBackend/promptTokens.ts";
 import type { WireMessage } from "../src/core/llamaServerBackend/types.ts";
+import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
 
 /** Stands in for a tokenizer: a word is a token, and so is every digit and mark. */
 const tokensIn = (text: string): number => text.match(/[a-z]+|[^a-z\s]/gi)?.length ?? 0;
@@ -207,80 +199,23 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-interface Sent {
-  messages: { role: string; content: string }[];
-  tools?: unknown[];
-}
-
 const CONTEXT = 16_384;
 
-/** A server that counts with `tokensIn` and refuses what does not fit, as the real one does. */
-async function serve(): Promise<{
-  backend: ManagedLlamaServerBackend;
-  taken: { body: Sent; tokens: number }[];
-  refused: number[];
-}> {
-  const dir = await mkdtemp(join(tmpdir(), "astra-tokens-"));
-  const modelPath = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
-  await writeFile(modelPath, "GGUF");
-  const taken: { body: Sent; tokens: number }[] = [];
-  const refused: number[] = [];
-  const child = Object.assign(new EventEmitter(), {
-    pid: 4243,
-    exitCode: null,
-    signalCode: null,
-    stderr: Object.assign(new EventEmitter(), { setEncoding: () => undefined }),
-    kill() {
-      queueMicrotask(() => child.emit("exit", 0, null));
-      return true;
-    },
+/** A server that counts with `tokensIn`. */
+async function serve(): Promise<ServerStandIn> {
+  const server = await serveManaged({
+    contextSize: CONTEXT,
+    count: sizeOf,
+    countText: tokensIn,
   });
-  const json = (value: unknown, status = 200): Response =>
-    new Response(JSON.stringify(value), {
-      status,
-      headers: { "content-type": "application/json" },
-    });
-  const backend = new ManagedLlamaServerBackend({
-    config: {
-      enabled: true,
-      binaryPath: process.execPath,
-      modelPath,
-      modelId: "Qwen3.5-9B-Q4_K_M",
-      contextSize: CONTEXT,
-    },
-    allocatePort: async () => 19_802,
-    probeCapabilities: async (bin) =>
-      parseLlamaServerHelpOutput("-c --ctx-size -np --parallel --jinja --reasoning-budget", bin, 1),
-    spawnImpl: () => child as unknown as ChildProcess,
-    fetchImpl: async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/health")) return json({ status: "ok" });
-      const body = JSON.parse(String(init?.body)) as Sent & { content?: string };
-      if (url.endsWith("/tokenize")) {
-        return json({ tokens: Array.from({ length: tokensIn(body.content ?? "") }, () => 1) });
-      }
-      const tokens =
-        // What the Qwen tokenizer makes of her tools: four fifths of the estimate.
-        Math.ceil(JSON.stringify(body.tools ?? "").length / 4.6) +
-        body.messages.reduce((sum, m) => sum + 5 + tokensIn(m.content ?? ""), 0);
-      if (tokens >= CONTEXT) {
-        refused.push(tokens);
-        const message = `request (${tokens} tokens) exceeds the available context size (${CONTEXT} tokens), try increasing it`;
-        return json({ error: { code: 400, message, type: "exceed_context_size_error" } }, 400);
-      }
-      taken.push({ body, tokens });
-      return json({
-        choices: [{ message: { content: "Fine." }, finish_reason: "stop" }],
-        timings: { cache_n: 0, prompt_n: tokens, predicted_n: 3 },
-      });
-    },
-  });
-  cleanups.push(async () => {
-    await backend.dispose();
-    await rm(dir, { recursive: true, force: true });
-  });
-  return { backend, taken, refused };
+  cleanups.push(server.close);
+  return server;
 }
+
+/** What the Qwen tokenizer makes of her tools is four fifths of the estimate. */
+const sizeOf = (body: SentChat): number =>
+  Math.ceil(JSON.stringify(body.tools ?? "").length / 4.6) +
+  body.messages.reduce((sum, m) => sum + 5 + tokensIn(m.content ?? ""), 0);
 
 const functions = Object.fromEntries(
   Array.from({ length: 40 }, (_, i) => [
@@ -304,7 +239,7 @@ const PASTES = {
 
 describe("a pasted page the estimate is far off for", () => {
   it.each(Object.entries(PASTES))("keeps what fits of %s, and is not refused", async (_, page) => {
-    const { backend, taken, refused } = await serve();
+    const { backend, sent, refused } = await serve();
     const session = backend.createSession({
       taskId: "chat",
       modelId: "Qwen3.5-9B-Q4_K_M",
@@ -314,25 +249,25 @@ describe("a pasted page the estimate is far off for", () => {
     await session.prompt("how are you?", { functions });
     const text = `why is this?\n${page}`;
     await session.prompt(text, { functions });
-    const asked = taken.at(-1);
-    const kept = asked?.body.messages.at(-1)?.content ?? "";
+    const asked = sent.at(-1);
+    const kept = asked?.messages.at(-1)?.content ?? "";
     // The estimate by characters is what decided before.
     const before = fitWireMessagesToContext(
-      asked?.body.messages.map((m, i, all) =>
+      asked?.messages.map((m, i, all) =>
         i === all.length - 1 ? user(text) : (m as WireMessage),
       ) ?? [],
-      asked?.body.tools ?? [],
+      asked?.tools ?? [],
       Math.floor(CONTEXT * 0.95) - Math.floor(CONTEXT * 0.15),
     );
     const keptBefore = String(before.messages.at(-1)?.content);
     expect(kept.length).toBeGreaterThanOrEqual(keptBefore.length);
-    expect(asked?.tokens).toBeGreaterThan(CONTEXT * 0.8);
+    expect(asked && sizeOf(asked)).toBeGreaterThan(CONTEXT * 0.8);
     await session.prompt("and now?", { functions });
     expect(refused).toEqual([]);
   });
 
   it("loses no more than it must when it is the very first message", async () => {
-    const { backend, taken, refused } = await serve();
+    const { backend, sent, refused } = await serve();
     const session = backend.createSession({
       taskId: "chat",
       modelId: "Qwen3.5-9B-Q4_K_M",
@@ -340,6 +275,6 @@ describe("a pasted page the estimate is far off for", () => {
     });
     await session.prompt(PASTES.numbers, { functions });
     expect(refused).toEqual([]);
-    expect(taken[0]?.tokens).toBeGreaterThan(CONTEXT * 0.6);
+    expect(sent[0] && sizeOf(sent[0])).toBeGreaterThan(CONTEXT * 0.6);
   });
 });

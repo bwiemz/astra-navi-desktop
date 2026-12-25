@@ -441,6 +441,7 @@ export async function executeManagedLlamaChatStep(
         cacheN !== null && promptN !== null
           ? cacheN + promptN + (predictedN ?? 0)
           : estimateWireTokens(input.messages, input.tools),
+      ahead: input.beforeFirstMessage === true,
     });
     let specAcceptanceRate: number | null = null;
     if (
