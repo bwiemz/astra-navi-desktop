@@ -66,7 +66,17 @@ public actor OfflineOutboxQueue {
 
     private let fileURL: URL
     private let maxItems: Int
-    private var items: [OutboxItem]
+    private var items: [OutboxItem] {
+        get {
+            readIfNeeded()
+            return known
+        }
+        set { known = newValue }
+    }
+    private var known: [OutboxItem]
+    /// True while the file is there and can't be read: iOS and watchOS also start the app while the
+    /// device is locked. It is tried again with every use, and never written over until then.
+    private var isUnread: Bool
     /// True while a flush is under way: a second one started meanwhile sends nothing, so no
     /// item is ever sent twice.
     private var flushing = false
@@ -80,13 +90,24 @@ public actor OfflineOutboxQueue {
             ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("astra-outbox.json")
         self.fileURL = baseDir
         self.maxItems = max(1, maxItems)
-        if let data = try? Data(contentsOf: baseDir),
-           let decoded = try? JSONDecoder().decode([OutboxItem].self, from: data)
-        {
-            self.items = decoded
-        } else {
-            self.items = []
-        }
+        let kept = Self.read(baseDir)
+        self.known = kept ?? []
+        self.isUnread = kept == nil
+    }
+
+    /// Nil when there is a file that can't be read now. One that makes no sense is an empty one.
+    private static func read(_ file: URL) -> [OutboxItem]? {
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return (try? JSONDecoder().decode([OutboxItem].self, from: data)) ?? []
+    }
+
+    private func readIfNeeded() {
+        guard isUnread, let kept = Self.read(fileURL) else { return }
+        isUnread = false
+        let since = known
+        known = Array((kept + since).suffix(maxItems))
+        if !since.isEmpty { persist() }
     }
 
     // MARK: - keeping something for one PC
@@ -259,9 +280,14 @@ public actor OfflineOutboxQueue {
 
     /// The PC all this was meant for is no longer the paired one: nothing of it goes to another.
     public func removeAll() {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty || isUnread else { return }
         items.removeAll()
-        persist()
+        if isUnread {
+            // What can't be read can still be deleted.
+            isUnread = (try? FileManager.default.removeItem(at: fileURL)) == nil
+        } else {
+            persist()
+        }
     }
 
     /// Drops what waits for another PC than this one. It missed the end of that pairing: the app
@@ -504,6 +530,7 @@ public actor OfflineOutboxQueue {
     #endif
 
     private func persist() {
+        guard !isUnread else { return }
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(items) {
