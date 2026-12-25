@@ -397,7 +397,7 @@ const LIMITS_STEP_RE =
 /** "the current date" describes a text instead of giving it. */
 const DESCRIBES_RE = /^(?:(?:the|an?|some|any|more|my|our|its|their|this|that|today(?:'s)?|tomorrow(?:'s)?|current|latest)\s+\p{Ll}|(?:it|them|this|that|these|those|something|whatever)$)/u;
 /** "9000 and host to example.com", "bar and qux with quux": a second change inside the new text of the first. */
-const SECOND_CHANGE_RE = /(?:[,;&]|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into|with|by)\s|\s*(?:->|=>|\u2192|\u21D2|:?=)\s*)\s*\S|\s[\w.]+=\S/i;
+const SECOND_CHANGE_RE = /(?:[,;]|&(?=\s)|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into|with|by)\s|\s*(?:->|=>|\u2192|\u21D2|:?=)\s*)\s*\S|\s[\w.]+=\S/i;
 
 const unescaped = (text: string): string => text.replace(/\\(["'`])/g, "$1");
 const askForQuotes = (text: string, words: string): Words => ({
@@ -572,7 +572,7 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
         replace: next.text,
         ...(contextKey && !old.text.includes(contextKey) ? { contextKey } : {}),
         // A pair such as "port=8080" says by itself where it stands.
-        ...(old.text.includes("=") || old.quoted ? {} : { whole: true }),
+        ...(old.text.includes("=") || old.quoted ? {} : { whole: true, ...(next.quoted ? { quoted: true } : {}) }),
         ...lines,
       }),
     };
@@ -603,10 +603,10 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   if (m === assign || /^sett?/.test(verb) || old.named || section !== undefined || (!old.quoted && said !== old.text)) {
     if (!said && spans.length === 0) return { reason: `Say which setting to change, or on which line it is. For example: Set port to 9000 in ${settingsFile}.` };
     const key = [section, said].filter(Boolean).join(" ");
-    return { inSection: true, edit: (relativePath) => ({ op: "set_value", relativePath, ...(said ? { key } : {}), value: next.text, ...lines }) };
+    return { inSection: true, edit: (relativePath) => ({ op: "set_value", relativePath, ...(said ? { key } : {}), value: next.text, ...(next.quoted ? { quoted: true } : {}), ...lines }) };
   }
   return {
-    edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...(/^renam/.test(verb) ? {} : { orSetting: true }), ...lines }),
+    edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...(/^renam/.test(verb) ? {} : { orSetting: true, ...(next.quoted ? { quoted: true } : {}) }), ...lines }),
   };
 }
 

@@ -60,6 +60,76 @@ describe("setting a value in code, scripts, styles and markup", () => {
   });
 });
 
+describe("a value of another kind than the one that stands there", () => {
+  const JS = 'const port = 80;\nconst cfg = { debug: false, level: Level.Info, name: "x", none: null };\n';
+  const JSON_FILE = '{ "timeout": 30, "debug": true, "name": "x" }\n';
+  const TOML = "on = true\nn = 3\nday = 2020-01-01\n";
+  it.each([
+    ["Set debug to on in a.js", JS, JS.replace("debug: false", "debug: true")],
+    ["Set debug to TRUE in a.js", JS, JS.replace("debug: false", "debug: true")],
+    ["Set level to Level.Debug in a.js", JS, JS.replace("Level.Info", "Level.Debug")],
+    ["Set port to -1.5 in a.js", JS, JS.replace("80", "-1.5")],
+    ["Set port to 0x1F in a.js", JS, JS.replace("80", "0x1F")],
+    ["Set port to undefined in a.js", JS, JS.replace("80", "undefined")],
+    ['Set port to "auto" in a.js', JS, JS.replace("80", '"auto"')],
+    ['Set none to "abc" in a.js', JS, JS.replace("null", '"abc"')],
+    ["Set name to auto in a.js", JS, JS.replace('"x"', '"auto"')],
+    ["Set ON to no in a.py", "ON = True\n", "ON = False\n"],
+    ["Set T to none in a.py", "T = 5\n", "T = None\n"],
+    ["Set T to true in a.py", "T = 5\n", "T = True\n"],
+    ["Set X to nil in a.rb", "X = 5\n", "X = nil\n"],
+    ["Change retries from 3 to 5 in a.js", "f({ retries: 3 });\n", "f({ retries: 5 });\n"],
+    ["Set debug to off in a.json", JSON_FILE, JSON_FILE.replace("true", "false")],
+    ["Set debug to No in a.json", JSON_FILE, JSON_FILE.replace("true", "false")],
+    ["Set debug to False in a.json", JSON_FILE, JSON_FILE.replace("true", "false")],
+    ['Set debug to "off" in a.json', JSON_FILE, JSON_FILE.replace("true", '"off"')],
+    ["Set timeout to 60s in a.json", JSON_FILE, JSON_FILE.replace("30", '"60s"')],
+    ["Set name to off in a.json", JSON_FILE, JSON_FILE.replace('"x"', '"off"')],
+    ["Set on to off in a.toml", TOML, TOML.replace("true", "false")],
+    ["Set day to 2022-02-03 in a.toml", TOML, TOML.replace("2020-01-01", "2022-02-03")],
+    ["Set n to 2022-02-03 in a.toml", TOML, TOML.replace("3", '"2022-02-03"')],
+    ["Set url to http://a.b/c?x=1&y=2 in a.env", "url=x\n", "url=http://a.b/c?x=1&y=2\n"],
+  ])("is written the way the file writes it: %s", (goal, before, after) => {
+    expect(goalOnFile(goal, goal.split(" ").at(-1) ?? "", before)).toBe(after);
+  });
+
+  it.each([
+    ["Set port to auto in a.js", JS],
+    ["Set debug to enabled in a.js", JS],
+    ["Set none to abc in a.js", JS],
+    ["Set port to None in a.js", JS],
+    ["Set port to 007 in a.js", JS],
+    ["Change retries from 3 to unlimited in a.js", "f({ retries: 3 });\n"],
+    ["Set T to twenty in a.py", "T = 5\n"],
+    ["Set debug to disabled in a.json", JSON_FILE],
+    ["Set timeout to about 60 in a.json", JSON_FILE],
+    ["Set on to enabled in a.toml", TOML],
+  ])("is asked about when it may be a text: %s", (goal, before) => {
+    expect(goalOnFile(goal, goal.split(" ").at(-1) ?? "", before)).toMatch(/^REFUSED .*put it in quotes/);
+  });
+});
+
+describe("a value over several lines", () => {
+  it.each([
+    ["a.env", "MSG=\"one\ntwo=2\"\nPORT=1\n"],
+    ["a.env", "MSG='one\ntwo=2'\nPORT=1\n"],
+    ["a.toml", "msg = '''one\ntwo = 2'''\nport = 1\n"],
+    ["a.toml", 'msg = """\none\n"""\nport = 1\n'],
+    ["a.yaml", 'msg: "one\n  two: 2"\nport: 1\n'],
+    ["a.yaml", "msg: one\n  two\nport: 1\n"],
+    ["a.yaml", "msg: |\n  one\nport: 1\n"],
+  ])("is not replaced in part, and holds no settings: %s %j", (file, text) => {
+    expect(goalOnFile(`Set msg to x in ${file}`, file, text)).toMatch(/^REFUSED .*several lines/);
+    expect(goalOnFile(`Set two to 3 in ${file}`, file, text)).toMatch(/^REFUSED .*found no setting/);
+    expect(goalOnFile(`Set port to 9 in ${file}`, file, text)).toBe(text.replace(/1\n$/, "9\n"));
+  });
+
+  it("is only one when the quotes close", () => {
+    expect(goalOnFile("Set a to 2 in a.env", "a.env", "a=\"x\nb=1\n")).toBe("a=2\nb=1\n");
+    expect(goalOnFile("Set a to 2 in a.yaml", "a.yaml", "a: 1\n\n# note\nb: 1\n")).toBe("a: 2\n\n# note\nb: 1\n");
+  });
+});
+
 describe("changing a value from one to another in code", () => {
   const change = (file: string, before: string): string => goalOnFile(`Change from 30 to 60 in ${file}`, file, before);
 

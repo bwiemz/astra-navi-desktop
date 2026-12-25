@@ -266,13 +266,14 @@ export function readEditSpecs(raw: unknown): EditSpecs {
         ...(rec["first"] === true ? { first: true } : {}),
         ...(rec["whole"] === true ? { whole: true } : {}),
         ...(rec["orSetting"] === true ? { orSetting: true } : {}),
+        ...(rec["quoted"] === true ? { quoted: true } : {}),
         ...lines,
       });
     } else if (op === "set_value") {
       const key = text("key");
       const value = text("value");
       if (value === undefined) return bad(`the new value in "${relativePath}"`);
-      edits.push({ op, relativePath, ...(key ? { key } : {}), value, ...lines });
+      edits.push({ op, relativePath, ...(key ? { key } : {}), value, ...(rec["quoted"] === true ? { quoted: true } : {}), ...lines });
     } else if (op === "replace_line") {
       const expectedOld = text("expectedOld");
       if (!isLineNumber(rec["lineNumber"]) || content === undefined) return bad(`the line to replace in "${relativePath}"`);

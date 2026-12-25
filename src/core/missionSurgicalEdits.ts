@@ -1,4 +1,4 @@
-import { readCodeValues } from "./codeSettings.ts";
+import { readCodeValues, type NewValue } from "./codeSettings.ts";
 import { lineEnding, lineNumberAt, lineStartOffsets, splitRawLines, stripEol } from "./editableText.ts";
 import type { EditLines } from "./missionEditScope.ts";
 import { describeSpans, mergeSpans, spansInclude, type LineSpan } from "./missionLineRefs.ts";
@@ -55,14 +55,15 @@ export type SurgicalFileEdit =
       readonly whole?: boolean;
       /** `find` may be the name of a setting, whose value is then replaced: "change timeout to 60". */
       readonly orSetting?: boolean;
+      /** The new text stood in quotes, so it may be a text where a number was. */
+      readonly quoted?: boolean;
     } & EditLines)
   | ({
       readonly op: "set_value";
       readonly relativePath: string;
       /** Absent for "the value on line 2". */
       readonly key?: string;
-      readonly value: string;
-    } & EditLines)
+    } & NewValue & EditLines)
   | {
       readonly op: "replace_line";
       readonly relativePath: string;
@@ -248,8 +249,9 @@ function settingLines(settings: readonly Setting[]): string {
 }
 
 /** Sets the value of one setting. Returns null when the file has no setting of that name. */
-function setValue(lines: EditableLines, key: string | undefined, value: string): string | null {
+function setValue(lines: EditableLines, key: string | undefined, next: NewValue): string | null {
   const { text, name } = lines;
+  const { value } = next;
   const settings = readSettings(text, name);
   const scoped = settings.filter((s) => lines.allowed(s.line));
   // A list stands for its entries: "tags" is one setting, whatever it holds.
@@ -281,9 +283,9 @@ function setValue(lines: EditableLines, key: string | undefined, value: string):
     );
   }
   if (setting.kind !== "value") {
-    refuse(`"${settingName(setting)}" on line ${setting.line} of "${name}" holds more than one value, so I can't set it to a single one; file left untouched.`);
+    refuse(`"${settingName(setting)}" on line ${setting.line} of "${name}" holds ${setting.kind === "block" ? "a text of several lines" : "more than one value"}, so I can't set it to a single one; file left untouched.`);
   }
-  return writeValue(text, name, settings, setting, value);
+  return writeValue(text, name, settings, setting, next);
 }
 
 const isJson = (text: string): boolean => {
@@ -296,9 +298,9 @@ const isJson = (text: string): boolean => {
 };
 
 /** Puts a value in the place of a setting's, and reads the file again: only this value may have changed, and to exactly this. */
-function writeValue(text: string, name: string, settings: readonly Setting[], setting: Setting, value: string): string {
+function writeValue(text: string, name: string, settings: readonly Setting[], setting: Setting, given: NewValue): string {
   const format = settingsFormat(name);
-  const written = writeSettingValue(setting, value, format);
+  const written = writeSettingValue(setting, given, name);
   if (!written.ok) return refuse(`${written.error} File left untouched.`);
   // An empty setting: "key:" needs a space in YAML, and a comment behind the value one before it.
   const lead = format === "yaml" && text[setting.start - 1] === ":" ? " " : "";
@@ -306,10 +308,10 @@ function writeValue(text: string, name: string, settings: readonly Setting[], se
   const next = splice(text, [setting], `${lead}${written.text}${tail}`);
   const now = readSettings(next, name);
   const at = settings.indexOf(setting);
-  const isAsWritten = (s: Setting | undefined): boolean => s?.kind === "value" && (s.value === value || next.slice(s.start, s.end) === written.text);
+  const isAsWritten = (s: Setting | undefined): boolean => s?.kind === "value" && (s.value === given.value || next.slice(s.start, s.end) === written.text);
   const others = (all: readonly Setting[]): string => JSON.stringify(all.flatMap((s, i) => (i === at || s.kind !== "value" ? [] : [[s.path, s.value]])));
   if (now.length !== settings.length || !isAsWritten(now[at]) || others(now) !== others(settings) || (format === "json" && isJson(text) && !isJson(next))) {
-    refuse(`I can't write ${quoted(value)} as the value of "${settingName(setting)}" in "${name}": programs would read something else there; file left untouched.`);
+    refuse(`I can't write ${quoted(given.value)} as the value of "${settingName(setting)}" in "${name}": programs would read something else there; file left untouched.`);
   }
   return next;
 }
@@ -328,7 +330,7 @@ function hitsInside(hits: readonly Occurrence[], spans: Iterable<Occurrence>): S
 }
 
 /** "from 30 to 60", where the words before may name the setting that holds the 30. */
-function replaceWhole(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
+function replaceWhole(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined, isQuoted = false): string {
   const { text, name } = lines;
   const code = settingsFormat(name) === "code" ? readCodeValues(text, name) : null;
   const all = code?.settings ?? readSettings(text, name);
@@ -340,7 +342,7 @@ function replaceWhole(lines: EditableLines, find: string, replacement: string, c
     if (scoped.length > 0) {
       const [only] = scoped;
       // A bare value is written the way the file needs it; a unit or quotes around it stay.
-      if (only && scoped.length === 1 && only.kind === "value" && only.value === find && only.quote === "" && !code) return writeValue(text, name, all, only, replacement);
+      if (only && scoped.length === 1 && only.kind === "value" && only.value === find && only.quote === "") return writeValue(text, name, all, only, { value: replacement, quoted: isQuoted });
       const spots = scoped.flatMap((s) => occurrences(text, find, true, s.start, s.end));
       if (spots.length > 0) return lines.put(spots, replacement);
       const now = scoped.filter((s) => s.kind === "value").slice(0, 3).map((s) => `${quoted(s.value)} on line ${s.line}`).join(", ");
@@ -400,7 +402,7 @@ function replaceLiteral(lines: EditableLines, find: string, replacement: string,
 }
 
 /** "Change X to Y": X is a setting's name in a settings file, or with a new value; else it is text. */
-function changeTo(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
+function changeTo(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined, isQuoted: boolean): string {
   const format = settingsFormat(lines.name);
   const isTitle = /^title$/i.test(find) && isMarkdown(lines.name);
   const nameFirst = (format !== "text" && format !== "code") || isTitle || looksLikeValue(replacement);
@@ -413,9 +415,9 @@ function changeTo(lines: EditableLines, find: string, replacement: string, conte
     );
   }
   if (!nameFirst && literal && !named) return replaceLiteral(lines, find, replacement, contextKey);
-  const set = setValue(lines, find, replacement);
+  const set = setValue(lines, find, { value: replacement, quoted: isQuoted });
   if (set !== null) return set;
-  return number ? replaceWhole(lines, find, replacement, contextKey) : replaceLiteral(lines, find, replacement, contextKey);
+  return number ? replaceWhole(lines, find, replacement, contextKey, isQuoted) : replaceLiteral(lines, find, replacement, contextKey);
 }
 
 function applyEdit(existing: string | null, edit: SurgicalFileEdit, notes: string[]): string {
@@ -434,7 +436,7 @@ function applyEdit(existing: string | null, edit: SurgicalFileEdit, notes: strin
   if (existing === null) return refuse(`"${name}" does not exist, so there is nothing in it to change.`);
   const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? [], notes, edit.op === "replace_text" && edit.first === true);
   if (edit.op === "set_value") {
-    const next = setValue(lines, edit.key, edit.value);
+    const next = setValue(lines, edit.key, edit);
     if (next !== null) return next;
     const other = readSettings(existing, name);
     const outside = findSettings(other, edit.key ?? "").found;
@@ -443,9 +445,9 @@ function applyEdit(existing: string | null, edit: SurgicalFileEdit, notes: strin
   }
   if (edit.op === "replace_text") {
     if (!edit.find) return refuse(`Refused an empty text to look for in "${name}".`);
-    if (edit.orSetting) return changeTo(lines, edit.find, edit.replace, edit.contextKey);
+    if (edit.orSetting) return changeTo(lines, edit.find, edit.replace, edit.contextKey, edit.quoted === true);
     return edit.whole
-      ? replaceWhole(lines, edit.find, edit.replace, edit.contextKey)
+      ? replaceWhole(lines, edit.find, edit.replace, edit.contextKey, edit.quoted === true)
       : replaceLiteral(lines, edit.find, edit.replace, edit.contextKey);
   }
   const raw = splitRawLines(existing);

@@ -1,4 +1,4 @@
-import { escapeQuote, readCodeValues, writeCodeValue, type CodeFamily } from "./codeSettings.ts";
+import { asBoolean, escapeQuote, readCodeValues, writeCodeValue, type CodeFamily, type NewValue } from "./codeSettings.ts";
 import { lineEnding, splitRawLines } from "./editableText.ts";
 import { withSlashes } from "./missionPaths.ts";
 
@@ -184,6 +184,24 @@ function valueSpot(text: string, start: number, limit: number, format: SettingsF
   return { end: start + raw.length, value: raw, quote: "" };
 }
 
+/**
+ * A quoted text that opens at `start` and closes on a later line, or stands between three quotes in
+ * TOML; null when there is none. Lines inside it are no settings.
+ */
+function longText(text: string, start: number, limit: number, format: SettingsFormat): { readonly end: number; readonly value: string } | null {
+  const quote = text[start] ?? "";
+  if (!/["']/.test(quote) || format === "ini" || format === "text") return null;
+  if (format === "toml") {
+    const three = quote.repeat(3);
+    const close = text.startsWith(three, start) ? text.indexOf(three, start + 3) : -1;
+    return close < 0 ? null : { end: close + 3, value: text.slice(start + 3, close).trim() };
+  }
+  if (quotedEnd(text, start, limit, true) > 0) return null;
+  const end = quotedEnd(text, start, text.length, true);
+  const behind = text.slice(end, end + 200).split(/[\r\n]/, 1)[0] ?? "";
+  return end > 0 && REST_AFTER_QUOTED_RE.test(behind) ? { end, value: text.slice(start + 1, end - 1).trim() } : null;
+}
+
 const MARKDOWN_TITLE_RE = /^#\s+(.*?\S)\s*#*\s*$/;
 const SECTION_RE = /^\s*\[{1,2}\s*([^[\]]+?)\s*\]{1,2}\s*(?:[#;].*)?$/;
 const PLAIN_ASSIGNMENT_RE = /^(\s*(?:export\s+|[-*]\s+)?)(["']?)([^\s=:#;"'[\]{}<>(][^=:"'{}<>]*?)\2(\s*(?:=|:(?=\s|$))\s*)/;
@@ -195,10 +213,12 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
   const out: Setting[] = [];
   let section: string[] = [];
   let at = 0;
+  let inside = 0;
   let titled = !markdown;
   splitRawLines(text).forEach((raw, index) => {
     const lineStart = at;
     at += raw.length;
+    if (lineStart < inside) return;
     const body = raw.slice(0, raw.length - lineEnding(raw).length);
     const title = titled ? undefined : MARKDOWN_TITLE_RE.exec(body)?.[1];
     if (title !== undefined) {
@@ -220,10 +240,12 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
     if (!m) return;
     const start = lineStart + m.index + m[0].length;
     const limit = lineStart + body.length;
-    const spot = valueSpot(text, start, limit, format);
+    const long = longText(text, start, limit, format);
+    inside = long?.end ?? 0;
+    const spot = long ? { ...long, quote: "" } : valueSpot(text, start, limit, format);
     const key = (m[3] ?? "").trim();
     const nested = format === "toml" ? key.split(".") : [key];
-    const kind = spot.quote !== "" ? "value" : format === "text" ? (SEVERAL_SETTINGS_RE.test(spot.value) ? "expression" : "value") : /^[[{]/.test(spot.value) ? "list" : "value";
+    const kind = long ? "block" : spot.quote !== "" ? "value" : format === "text" ? (SEVERAL_SETTINGS_RE.test(spot.value) ? "expression" : "value") : /^[[{]/.test(spot.value) ? "list" : "value";
     out.push({ path: [...section, ...nested], line: index + 1, kind, value: spot.value, start, end: spot.end, quote: spot.quote });
   });
   return out;
@@ -241,14 +263,17 @@ function readYamlSettings(text: string): Setting[] {
   const itemCounts = new Map<string, number>();
   const lines = splitRawLines(text);
   let at = 0;
+  let inside = 0;
   let block: { indent: number; at: number; folded: boolean; lines: string[] } | null = null;
   const closeBlock = (): void => {
     if (!block) return;
     const owner = out[block.at];
     const used = block.lines.filter((l) => l.trim());
     const dent = Math.min(...used.map(indentOf));
-    const shown = used.length > 0 ? block.lines.map((l) => l.slice(dent)).join(block.folded ? " " : "\n").trim() : "";
-    if (owner) out[block.at] = { ...owner, value: shown };
+    const shown = used.length > 0 ? block.lines.map((l) => (block?.folded ? l.trim() : l.slice(dent))).join(block.folded ? " " : "\n").trim() : "";
+    // A plain value may go on in the lines below it, which then stand further in.
+    if (owner?.kind === "block") out[block.at] = { ...owner, value: shown };
+    else if (owner && used.length > 0) out[block.at] = { ...owner, kind: "block", value: `${owner.value} ${shown}` };
     block = null;
   };
   const addItem = (value: string): void => {
@@ -269,7 +294,7 @@ function readYamlSettings(text: string): Setting[] {
       }
       closeBlock();
     }
-    if (!body.trim() || /^\s*#/.test(body) || /^(?:---|\.\.\.|%)/.test(body)) return;
+    if (lineStart < inside || !body.trim() || /^\s*#/.test(body) || /^(?:---|\.\.\.|%)/.test(body)) return;
     let rest = body;
     let column = 0;
     for (let item = YAML_ITEM_RE.exec(rest); item; item = YAML_ITEM_RE.exec(rest)) {
@@ -299,10 +324,12 @@ function readYamlSettings(text: string): Setting[] {
     let start = lineStart + column + m[0].length;
     const limit = lineStart + body.length;
     while (start < limit && (text[start] === " " || text[start] === "\t")) start += 1;
-    const spot = valueSpot(text, start, limit, "yaml");
+    const long = longText(text, start, limit, "yaml");
+    inside = long?.end ?? 0;
+    const spot = long ? { ...long, quote: "" } : valueSpot(text, start, limit, "yaml");
     const path = [...parents.map((p) => p.name), key];
-    const isBlock = YAML_BLOCK_RE.test(text.slice(start, limit).trim()) && spot.quote === "";
-    const kind: Setting["kind"] = isBlock
+    const isBlock = long === null && YAML_BLOCK_RE.test(text.slice(start, limit).trim()) && spot.quote === "";
+    const kind: Setting["kind"] = isBlock || long !== null
       ? "block"
       : spot.value === "" && spot.quote === ""
         ? "group"
@@ -310,7 +337,7 @@ function readYamlSettings(text: string): Setting[] {
           ? "list"
           : "value";
     out.push({ path, line: index + 1, kind, value: spot.value, start, end: spot.end, quote: spot.quote });
-    if (isBlock) block = { indent: keyIndent, at: out.length - 1, folded: text[start] === ">", lines: [] };
+    if (isBlock || (kind === "value" && spot.quote === "")) block = { indent: keyIndent, at: out.length - 1, folded: text[start] !== "|", lines: [] };
     else if (kind === "group") parents.push({ indent: keyIndent, name: key, at: out.length - 1 });
   });
   closeBlock();
@@ -411,21 +438,28 @@ const NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const WORD_LITERAL_RE = /^(?:true|false|null)$/;
 /** "007" and "+49123" are read as other numbers, or not at all. */
 const NOT_AS_WRITTEN_RE = /^(?:\+[\d.]|-?0\d)[\d.eE+-]*$/;
+const TOML_DATE_RE = /^\d{4}-\d\d-\d\d(?:[Tt ]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:\d\d)?)?$/;
 /** Older YAML readers take these for true and false: "country: NO" is false to them. */
 const YAML_SWITCH_RE = /^(?:y|yes|n|no|on|off)$/i;
 
 /**
- * The text that puts `value` where a setting's value stands, in that file's own way of writing it:
- * a text stays in its quotes, a number stays bare.
+ * The text that puts a value where a setting's value stands, in that file's own way of writing it: a
+ * text stays in its quotes, a number stays bare, and "off" is false where the file knows no "off".
  */
 export function writeSettingValue(
   setting: Setting,
-  value: string,
-  format: SettingsFormat,
+  next: NewValue,
+  fileName: string,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string } {
   const { quote } = setting;
-  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value);
-  if (format === "code") return writeCodeValue(setting, value);
+  const format = settingsFormat(fileName);
+  if (format === "code") return writeCodeValue(setting, next, fileName);
+  const isTyped = quote === "" && !next.quoted && (format === "json" || format === "toml" || format === "yaml");
+  if (isTyped && (/^(?:true|false)$/i.test(setting.value) ? /^(?:enabled?|disabled?)$/i : NUMBER_RE.test(setting.value) ? /\s/ : /^$/).test(next.value)) {
+    return { ok: false, error: `The value there is ${NUMBER_RE.test(setting.value) ? "a number" : "true or false"}, and "${next.value}" is not. If it is a text, put it in quotes.` };
+  }
+  const value = (isTyped && format !== "yaml" ? asBoolean(setting.value, next.value) : null) ?? next.value;
+  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value) || (format === "toml" && TOML_DATE_RE.test(value) && TOML_DATE_RE.test(setting.value));
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
   if (quote === '"') {
     return { ok: true, text: `"${format === "ini" ? value : escapeQuote(value, '"')}"` };
