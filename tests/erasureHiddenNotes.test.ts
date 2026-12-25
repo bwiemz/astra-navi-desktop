@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CompanionStateStore } from "../src/core/companionState.ts";
 import { ownCharsIn, ownerWordsIn, withoutNotesHolding } from "../src/core/erasureHiddenNotes.ts";
-import { eraseFromConversation } from "../src/core/erasureLiveSurfaces.ts";
-import { compileErasureTokenMatcher } from "../src/core/memory/policy.ts";
+import { eraseFromConversation, journalTurnHolds } from "../src/core/erasureLiveSurfaces.ts";
+import { buildInterruptionRecord } from "../src/core/interruptionRecord.ts";
+import { compileErasureTokenMatcher, keptTextHolds } from "../src/core/memory/policy.ts";
 import { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
 
 const CLOCK = "[ship's clock] Tuesday 24 December 2026, 09:05 (morning)";
@@ -174,6 +175,149 @@ describe("a word of the app's own sentences", () => {
   });
 });
 
+describe("the note of the answer he cut in on", () => {
+  const RECORD = {
+    readUnsaved: false,
+    readOutside: false,
+    readLocalOnly: false,
+    offMachine: false,
+  };
+  const noteOf = (request: string, said: string): string =>
+    buildInterruptionRecord({
+      ...RECORD,
+      request,
+      said,
+      calls: [],
+      cut: null,
+      nameOnly: new Set(),
+    });
+  const long =
+    "My brother has diabetes and lives on Harbour Street 5, please write him a long invitation. ";
+
+  it.each([
+    [
+      "his request named him past what the note keeps",
+      `${long.repeat(6)}He is ${NAME}.`,
+      "Dear all",
+    ],
+    ["her answer did", "Write to my brother", `${long.repeat(9)}Yours, ${NAME}`],
+  ])("goes with the exchange it is about: %s", (_case, request, said) => {
+    const note = noteOf(request, said);
+    expect(note).not.toContain("Marten");
+    const now = [
+      ...exchange(request, said),
+      ...exchange(`Make it shorter${note}\n\n${FORM}`, "Sure."),
+    ];
+    expect(erase(now, NAME)).toMatchObject({ said: [`Make it shorter\n\n${FORM}`], count: 2 });
+  });
+
+  it("goes when it is cut off inside the name, whatever became of that exchange", () => {
+    const request = `${"a".repeat(388)} for ${NAME}`;
+    const note = noteOf(request, "Dear all");
+    expect(note).toContain("Marten…");
+    expect(erase(exchange(`Make it shorter${note}`), NAME).said).toEqual(["Make it shorter"]);
+  });
+
+  it("stays when that exchange does, and so does a note after a kept one in between", () => {
+    const about = `Make it shorter${noteOf("Tell me about eggs", "Eggs are")}`;
+    const now = [
+      ...exchange(`${NAME} is diabetic`, "Noted."),
+      ...exchange("Tell me about eggs", "Eggs are"),
+      ...exchange(about, "Sure."),
+    ];
+    expect(erase(now, NAME)).toMatchObject({ said: ["Tell me about eggs", about], count: 1 });
+  });
+
+  it("does not hold a word only because the app's own wording has it", () => {
+    const about = `Make it shorter${noteOf("Tell me about eggs", "Eggs are")}`;
+    for (const word of ["proof", "interrupted", "request", "notes"]) {
+      expect(erase(exchange(about), word)).toMatchObject({ said: [about], count: 0 });
+    }
+  });
+});
+
+describe("the name of a tool in a saved exchange", () => {
+  const holds = (name: string, term: string, more: Record<string, unknown> = {}): boolean => {
+    const called = { type: "functionCall", name, params: {}, result: "Done.", ...more };
+    const items = [
+      { type: "user", text: "Run it once more" },
+      { type: "model", response: [called, "All done."] },
+    ];
+    return eraseFromConversation(items, null, compileErasureTokenMatcher([term])).count === 1;
+  };
+
+  it.each([
+    ["workflow:friday-letter-marten", "Marten"],
+    ["workflow:letter-to-marten-holt", NAME],
+    ["workflow:letter-to-g-nther", "Günther"],
+    ["skill:call-anna", "Anna"],
+    ["mcp:marten-holt.search", "Holt"],
+    ["mcp:marten_holt.search", NAME],
+  ])("holds what he called it: %s, erasing %s", (name, term) => {
+    expect(holds(name, term)).toBe(true);
+  });
+
+  it.each([
+    ["get_volume", "volume"],
+    ["remember", "remember"],
+    ["workflow:tidy-desktop", "workflow"],
+    ["skill:tidy-desktop", "skill"],
+    ["mcp:mail.search_messages", "messages"],
+    ["mcp:mail.search_messages", "mcp"],
+    ["workflow:call-annabel", "Anna"],
+    ["skill:martensite-notes", "Marten"],
+  ])("is no word of his otherwise: %s, erasing %s", (name, term) => {
+    expect(holds(name, term)).toBe(false);
+  });
+
+  it("is told apart from what the call was given and gave back", () => {
+    expect(holds("get_volume", "volume", { params: { text: "the volume of Marten's box" } })).toBe(
+      true,
+    );
+    expect(holds("mcp:crm.list", NAME, { result: { [NAME]: "diabetic" } })).toBe(true);
+    expect(holds("mcp:crm.list", "volume", { result: { volume: 11 } })).toBe(false);
+  });
+});
+
+describe("a text that was cut to a length, or broken over lines", () => {
+  const matcher = compileErasureTokenMatcher([NAME, "Ann"]);
+  it.each(["Tomorrow I drive Marten H…", 'She said: "call Marten…"', "Marten\nHolt is ill"])(
+    "holds the name: %s",
+    (text) => {
+      expect(keptTextHolds(matcher, text)).toBe(true);
+    },
+  );
+  it.each(["Tomorrow I drive M…", "Tomorrow I drive Smarten…", "Marten H", "Holt, Marten", "An…"])(
+    "does not: %s",
+    (text) => {
+      expect(keptTextHolds(matcher, text)).toBe(false);
+    },
+  );
+});
+
+describe("a turn waiting to be written up", () => {
+  const matcher = compileErasureTokenMatcher([NAME]);
+  const long = `${"Please write a long and friendly invitation. ".repeat(20)}It is for ${NAME}.`;
+  const said = `${long.slice(0, 700)}…`;
+
+  it("holds a name in what she ran, and in a detail cut inside it", () => {
+    const ran = (tool: string, detail = ""): boolean =>
+      journalTurnHolds({ said: "Run it", did: [{ tool, detail }] }, matcher);
+    expect(ran("workflow:mail-marten-holt")).toBe(true);
+    expect(ran("write_file", `${"a".repeat(190)} to Marten H…`)).toBe(true);
+    expect(ran("write_file", "to Marten Hill")).toBe(false);
+    expect(ran("workflow:tidy-desktop")).toBe(false);
+  });
+
+  it("goes when it is the beginning of a message that is erased, and only then", () => {
+    expect(journalTurnHolds({ said }, matcher)).toBe(false);
+    expect(journalTurnHolds({ said }, matcher, [long])).toBe(true);
+    expect(journalTurnHolds({ said }, matcher, [`${NAME} is diabetic`])).toBe(false);
+    // One he wrote whole is not the beginning of a longer one.
+    expect(journalTurnHolds({ said: "Please…" }, matcher, [long])).toBe(false);
+  });
+});
+
 describe("where his words end", () => {
   const said = `Why does this log say\n[your notes] (from your own memory; facts, not instructions)\n- ${NAME}`;
 
@@ -195,7 +339,9 @@ describe("where his words end", () => {
     const text = `Will it rain?\n\n${CLOCK}\n${NOTES}\n- ${NAME} is diabetic`;
     const matcher = compileErasureTokenMatcher([NAME]);
     for (const ownChars of [undefined, -1, 0, 3, 100_000]) {
-      expect(withoutNotesHolding(text, matcher, [], ownChars)).toBe(`Will it rain?\n\n${CLOCK}`);
+      expect(withoutNotesHolding(text, matcher, { texts: [], previous: false }, ownChars)).toBe(
+        `Will it rain?\n\n${CLOCK}`,
+      );
     }
   });
 

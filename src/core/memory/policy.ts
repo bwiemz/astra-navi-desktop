@@ -457,6 +457,12 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** A term as whole words. Its own words may stand on two lines, or have two spaces between them. */
+function wholeTermRegExp(term: string): RegExp {
+  const words = escapeRegExpLiteral(term).replace(/\s+/g, "\\s+");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${words}(?![\\p{L}\\p{N}_])`, "iu");
+}
+
 /**
  * Normalizes and filters erasure match tokens consistently across every erasure surface:
  * non-CJK tokens require length >= 3; CJK tokens require length >= 2.
@@ -489,8 +495,7 @@ export function matchesWholeTerm(haystack: string, token: string): boolean {
   if (CJK_SCRIPT_RE.test(needle)) {
     return haystack.toLowerCase().includes(needle.toLowerCase());
   }
-  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(needle)}(?![\\p{L}\\p{N}_])`, "iu");
-  return re.test(haystack);
+  return wholeTermRegExp(needle).test(haystack);
 }
 
 /**
@@ -509,9 +514,7 @@ export function compileErasureTokenMatcher(
     if (CJK_SCRIPT_RE.test(tok)) {
       cjkTokens.push(tok);
     } else {
-      wordRegexes.push(
-        new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(tok)}(?![\\p{L}\\p{N}_])`, "iu"),
-      );
+      wordRegexes.push(wholeTermRegExp(tok));
     }
   }
   return {
@@ -526,6 +529,43 @@ export function compileErasureTokenMatcher(
       return false;
     },
   };
+}
+
+/**
+ * How much of `token` stands at the end of `text`, for one that was cut off inside it: the length
+ * of the longest beginning of it that is there as a word of its own, or 0.
+ */
+export function cutTermLength(text: string, token: string): number {
+  const said = text.trimEnd().toLowerCase();
+  const anywhere = CJK_SCRIPT_RE.test(token);
+  for (let length = token.length - 1; length > 0; length -= 1) {
+    const beginning = token.slice(0, length).trimEnd();
+    if (!said.endsWith(beginning)) continue;
+    const before = said.slice(0, said.length - beginning.length);
+    if (anywhere || !/[\p{L}\p{N}_]$/u.test(before)) return beginning.length;
+  }
+  return 0;
+}
+
+/** The shortest beginning of a term that still tells which one it was ("Marten H…", not "M…"). */
+const SHORTEST_CUT_TERM = 3;
+
+/** Whether `text` ends where the app cut it off with "…" (in quotes or not), inside a term. */
+function cutInsideTerm(matcher: { readonly tokens: readonly string[] }, text: string): boolean {
+  if (!/…"?$/.test(text)) return false;
+  const piece = text.slice(0, text.lastIndexOf("…"));
+  return matcher.tokens.some(
+    (token) =>
+      cutTermLength(piece, token) >= (CJK_SCRIPT_RE.test(token) ? 2 : SHORTEST_CUT_TERM),
+  );
+}
+
+/** Whether a text the app keeps, which it may have cut to a length, holds what is erased. */
+export function keptTextHolds(
+  matcher: { readonly tokens: readonly string[]; matches(haystack: string): boolean },
+  text: string,
+): boolean {
+  return matcher.matches(text) || cutInsideTerm(matcher, text);
 }
 
 const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;

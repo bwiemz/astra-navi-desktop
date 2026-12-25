@@ -7,7 +7,7 @@ import {
   withoutNotesHolding,
   type ErasureMatcher,
 } from "./erasureHiddenNotes.ts";
-import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
+import { compileErasureTokenMatcher, keptTextHolds, savedTextMatches } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -50,7 +50,10 @@ export interface BrainErasureSurface {
 
 export interface LearnerErasureSurface {
   previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview;
-  purgeJournalForErasure(matchTokens: readonly string[]): Promise<OwnerWordsPurgeResult>;
+  purgeJournalForErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+  ): Promise<OwnerWordsPurgeResult>;
 }
 
 export interface CompanionStateErasureSurface {
@@ -119,24 +122,42 @@ const HISTORY_NODE_TYPES = new Set([
 /** Her expression in a reply (`[[happy]]`): a direction to the app, never something said. */
 const EXPRESSION_RE = /\[\[[a-z]{1,20}\]\]/gi;
 
-/** Every string in a saved item, except the names the app gave the kinds of item and its tools. */
-function collectSaid(value: unknown, out: string[], seen: Set<object>): void {
+/**
+ * Whether the name of a tool holds what is erased. The app's own tools have plain names, which
+ * are nobody's words. One with a prefix (`workflow:<slug>`, `skill:<slug>`, `mcp:<server>.<tool>`)
+ * is named after what he called it, written as a slug: "Letter to Günther" is `letter-to-g-nther`.
+ */
+export function toolNameHolds(name: string, matcher: ErasureMatcher): boolean {
+  const given = /^[a-z0-9]+:(.+)$/is.exec(name)?.[1];
+  if (given === undefined) return false;
+  if (matcher.matches(given)) return true;
+  const slug = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const calledSo = `-${slug(given.split(/[.:/]/, 1)[0] ?? "")}-`;
+  return matcher.tokens.some((token) => {
+    const term = slug(token).replace(/^-|-$/g, "");
+    return term.length >= 2 && calledSo.includes(`-${term}-`);
+  });
+}
+
+/** Whether anything in a saved item holds what is erased, but for the app's own names in it. */
+function itemHolds(value: unknown, matcher: ErasureMatcher, seen = new Set<object>()): boolean {
+  // What a tool gave back can be JSON itself.
   if (typeof value === "string") {
-    out.push(value.replace(EXPRESSION_RE, " "));
-    return;
+    return savedTextMatches(matcher, value.replace(EXPRESSION_RE, " "));
   }
-  if (!value || typeof value !== "object" || seen.has(value)) return;
+  if (!value || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
-  if (Array.isArray(value)) {
-    for (const entry of value) collectSaid(entry, out, seen);
-    return;
-  }
+  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher, seen));
   const rec = value as Record<string, unknown>;
-  for (const [key, entry] of Object.entries(rec)) {
-    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) continue;
-    if (key === "name" && rec["type"] === "functionCall") continue;
-    collectSaid(entry, out, seen);
-  }
+  return Object.entries(rec).some(([key, entry]) => {
+    // A plain field name is the app's or a tool's; any other key is something given ("Anna Berg").
+    if (!/^[a-z]\w*$/i.test(key) && matcher.matches(key)) return true;
+    if (typeof entry === "string") {
+      if (key === "type" && HISTORY_NODE_TYPES.has(entry)) return false;
+      if (key === "name" && rec["type"] === "functionCall") return toolNameHolds(entry, matcher);
+    }
+    return itemHolds(entry, matcher, seen);
+  });
 }
 
 type SavedItem = { type?: string; text?: unknown };
@@ -152,19 +173,13 @@ function exchangeHolds(
   matcher: ErasureMatcher,
   ownChars: number | undefined,
 ): boolean {
-  const said: string[] = [];
-  const seen = new Set<object>();
-  for (const item of exchange) {
+  return exchange.some((item) => {
     const text = userTextOf(item);
-    if (text === null) {
-      collectSaid(item, said, seen);
-      continue;
-    }
-    if (ownWordsHold(text, matcher, ownChars)) return true;
-    collectSaid({ ...item, text: undefined }, said, seen);
-  }
-  // Joined by line breaks, so a term never runs from one item into the next.
-  return matcher.matches(said.join("\n"));
+    if (text === null) return itemHolds(item, matcher);
+    return (
+      ownWordsHold(text, matcher, ownChars) || itemHolds({ ...item, text: undefined }, matcher)
+    );
+  });
 }
 
 /** Where the owner's words end in an exchange, as `TurnTaintProvenance.ownChars` records it. */
@@ -187,7 +202,8 @@ export interface ConversationErasure<T, P> {
 /**
  * Takes what is erased out of a conversation. An exchange in which he or she said it is dropped.
  * One where only the app's own notes hold it stays, without each such note: a memory that names
- * him, or the `[rapport]` topic taken from a message that is dropped.
+ * him, the `[rapport]` topic taken from a message that is dropped, or the record of the answer
+ * he cut in on when that exchange is.
  */
 export function eraseFromConversation<T extends SavedItem, P>(
   items: readonly T[],
@@ -219,7 +235,8 @@ export function eraseFromConversation<T extends SavedItem, P>(
     const rest = exchange.flatMap((item) => {
       const text = userTextOf(item);
       if (dropped[i] || text === null) return [item];
-      const without = withoutNotesHolding(text, matcher, erasedTexts, ownCharsOf(aligned?.[i]));
+      const beside = { texts: erasedTexts, previous: dropped[i - 1] === true };
+      const without = withoutNotesHolding(text, matcher, beside, ownCharsOf(aligned?.[i]));
       if (without === null) return [item];
       scrubbed = true;
       return [{ ...item, text: without }];
@@ -247,17 +264,48 @@ export function eraseFromConversation<T extends SavedItem, P>(
   return { items: kept, taints: keptTaints, count, excerpts, erasedTexts };
 }
 
-/** What a turn waiting to be written up says: his words, her answer and what she did. */
-export function journalTurnText(turn: {
-  said?: string;
-  reply?: string | null;
-  did?: readonly { detail?: string }[];
-}): string {
-  return [
-    turn.said ?? "",
-    turn.reply ?? "",
-    ...(turn.did ?? []).map((did) => did.detail ?? ""),
-  ].join("\n");
+/** A turn waiting to be written up, as `journal.enc` holds it. */
+export interface SavedJournalTurn {
+  readonly at?: string;
+  readonly said?: string;
+  readonly reply?: string | null;
+  readonly did?: readonly { readonly tool?: string; readonly detail?: string }[];
+}
+
+/** A turn that goes, as he is shown it before he confirms. */
+export function journalExcerpt(turn: SavedJournalTurn, index: number): LiveSurfaceExcerpt {
+  const did = (turn.did ?? []).map(({ detail }) => detail ?? "").join(" ");
+  return {
+    surface: "journal",
+    id: `journal:${turn.at || index}`,
+    snippet: redactSnippet(turn.said || turn.reply || did),
+  };
+}
+
+/** Shorter than anything the journal cuts: such a text ends with "…" because he wrote it so. */
+const JOURNAL_CUT_MIN = 200;
+
+/**
+ * Whether a turn waiting to be written up holds what is erased: his words, her answer or what she
+ * did. Of a long message that is erased (`erasedTexts`) it kept the beginning, which goes too.
+ */
+export function journalTurnHolds(
+  turn: SavedJournalTurn,
+  matcher: ErasureMatcher,
+  erasedTexts: readonly string[] = [],
+): boolean {
+  const { said = "", reply, did = [] } = turn;
+  return (
+    [said, reply ?? "", ...did.map(({ detail }) => detail ?? "")].some((part) =>
+      keptTextHolds(matcher, part),
+    ) ||
+    did.some(({ tool }) => toolNameHolds(tool ?? "", matcher)) ||
+    (said.length > JOURNAL_CUT_MIN &&
+      said.endsWith("…") &&
+      erasedTexts.some((text) =>
+        withoutSecrets(text).replace(/\s+/g, " ").trim().startsWith(said.slice(0, -1)),
+      ))
+  );
 }
 
 /** What erasing from one saved document comes to; null when it is not in a form that can be read. */
@@ -358,20 +406,21 @@ function eraseFromSealedJournal(
   surfaces: ErasureLiveSurfacesInput,
   matcher: ErasureMatcher,
   mutate: boolean,
+  erasedTexts: readonly string[] = [],
 ): Promise<SealedFileErasure> {
   return eraseFromSealedFile(surfaces, "journal", matcher, mutate, (saved) => {
-    type Turn = { at?: string; said?: string; reply?: string | null; did?: { detail?: string }[] };
     const turns = (saved as { turns?: unknown } | null)?.turns;
     if (!Array.isArray(turns)) return null;
-    const gone = (turns as Turn[]).filter((turn) => matcher.matches(journalTurnText(turn)));
+    const gone = (turns as SavedJournalTurn[]).filter((turn) =>
+      journalTurnHolds(turn, matcher, erasedTexts),
+    );
     return {
-      next: { ...(saved as object), turns: turns.filter((turn) => !gone.includes(turn as Turn)) },
+      next: {
+        ...(saved as object),
+        turns: turns.filter((turn) => !gone.includes(turn as SavedJournalTurn)),
+      },
       count: gone.length,
-      excerpts: gone.slice(0, 5).map((turn, i) => ({
-        surface: "journal",
-        id: `journal:${turn.at ?? i}`,
-        snippet: redactSnippet(turn.said || turn.reply || journalTurnText(turn)),
-      })),
+      excerpts: gone.slice(0, 5).map((turn, i) => journalExcerpt(turn, i)),
       erasedTexts: gone.map((turn) => turn.said ?? ""),
     };
   });
@@ -461,9 +510,13 @@ export async function purgeLiveErasureSurfaces(
   }
 
   if (surfaces.learner) {
-    out.journal = reported(await surfaces.learner.purgeJournalForErasure(matcher.tokens));
+    out.journal = reported(
+      await surfaces.learner.purgeJournalForErasure(matcher.tokens, [...erasedTexts]),
+    );
   } else if (files) {
-    out.journal = reported((await eraseFromSealedJournal(surfaces, matcher, true)).purged);
+    out.journal = reported(
+      (await eraseFromSealedJournal(surfaces, matcher, true, [...erasedTexts])).purged,
+    );
   }
 
   // Last, as what she keeps of him was made from the messages erased above.
