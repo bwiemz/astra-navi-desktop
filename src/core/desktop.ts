@@ -697,6 +697,26 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "import json, gi",
   "gi.require_version('Atspi', '2.0')",
   "from gi.repository import Atspi",
+  // GNOME's own word on its monitors: the size of the only one, in the units windows are told in.
+  "def only_monitor():",
+  "    try:",
+  "        from gi.repository import Gio",
+  "        name = 'org.gnome.Mutter.DisplayConfig'",
+  "        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)",
+  "        _, monitors, logical, props = bus.call_sync(name, '/org/gnome/Mutter/DisplayConfig', name,",
+  "            'GetCurrentState', None, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()",
+  "        if len(logical) != 1:",
+  "            return None",
+  "        _, _, scale, transform, _, shown, _ = logical[0]",
+  "        modes = [m for spec, modes, _ in monitors if spec == shown[0] for m in modes]",
+  "        w, h = next((m[1], m[2]) for m in modes if m[6].get('is-current'))",
+  "        if transform % 2:",
+  "            w, h = h, w",
+  "        if props.get('layout-mode', 1) == 1:",
+  "            w, h = w / scale, h / scale",
+  "        return {'width': round(w), 'height': round(h)}",
+  "    except Exception:",
+  "        return None",
   "desktop = Atspi.get_desktop(0)",
   "windows = []",
   "for i in range(desktop.get_child_count()):",
@@ -741,7 +761,7 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "            'dialog': role == 'dialog',",
   "            'x': x, 'y': y, 'width': w, 'height': h,",
   "        })",
-  "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080}))",
+  "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080, 'onlyMonitor': only_monitor()}))",
 ].join("\n");
 
 /**
@@ -1042,10 +1062,14 @@ export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
   } catch {
     return { windows: [], width: 1920, height: 1080 };
   }
-  const width =
-    typeof parsed["width"] === "number" && parsed["width"] > 0 ? parsed["width"] : 1920;
-  const height =
-    typeof parsed["height"] === "number" && parsed["height"] > 0 ? parsed["height"] : 1080;
+  const sizeOf = (told: unknown): { width: number; height: number } | null => {
+    const { width, height } = (told ?? {}) as Record<string, unknown>;
+    return typeof width === "number" && width > 0 && typeof height === "number" && height > 0
+      ? { width, height }
+      : null;
+  };
+  const monitor = sizeOf(parsed["onlyMonitor"]);
+  const { width, height } = monitor ?? sizeOf(parsed) ?? { width: 1920, height: 1080 };
   const rawList = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
   // AT-SPI2 reports application/window registration order, not compositor stacking order.
   const windows = rawList.filter(isDetail).map((win) => {
@@ -1053,7 +1077,14 @@ export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
     void _unreliableOrder;
     return rest;
   });
-  return { windows, width, height, stackingOrderReliable: false };
+  return {
+    windows,
+    width,
+    height,
+    stackingOrderReliable: false,
+    placesReliable: false,
+    ...(monitor ? { oneMonitor: true } : {}),
+  };
 }
 
 async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
@@ -1469,6 +1500,14 @@ export interface DesktopLayout {
    * GNOME/AT-SPI2, Sway, X11 `_NET_CLIENT_LIST` fallback).
    */
   stackingOrderReliable?: boolean;
+  /**
+   * False where windows may be told at a place they are not: a Wayland program knows its size but
+   * not where it stands, and gives AT-SPI2 a position of its own, so two windows side by side can
+   * both be listed at 0,0.
+   */
+  placesReliable?: boolean;
+  /** Known to be a single monitor, `width` by `height`. Only told where places are not reliable. */
+  oneMonitor?: boolean;
 }
 
 /** Converts desktop pixel coordinates to normalized `[0..1]` virtual-desktop coordinates, honoring multi-monitor origins. */

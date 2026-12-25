@@ -63,9 +63,11 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
         : orderTold
           ? {}
           : { order: list.length - index }),
-      // Windows that draw nothing (suspended store apps, game and driver overlays) are in that
-      // list too, often as big as the screen: only the one in use certainly hides what it covers.
-      ...(w["active"] === true ? {} : { mayBeSeeThrough: true as const }),
+      // Game and driver overlays are in that list too, often as big as the screen. The helper
+      // tells them apart; without its word only the window in use certainly hides what it covers.
+      ...(w["active"] === true || w["seeThrough"] === false
+        ? {}
+        : { mayBeSeeThrough: true as const }),
       ...(typeof w["dpiScale"] === "number" && Number.isFinite(w["dpiScale"])
         ? { dpiScale: w["dpiScale"] }
         : {}),

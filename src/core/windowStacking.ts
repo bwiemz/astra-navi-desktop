@@ -46,6 +46,27 @@ export function overlap(a: ScreenRect, b: ScreenRect): ScreenRect | null {
   return width > 0 && height > 0 ? { x, y, width, height } : null;
 }
 
+/** How far two windows of one size can be apart: borders and rounding. */
+const SAME_SIZE = 4;
+
+/**
+ * Whether `lower` stands where `upper` does, and is no smaller. Without reliable places only sizes
+ * are left to go by, and those tell it for windows that both fill the only monitor there is.
+ */
+function fillsTheSamePlace(
+  upper: WindowDetail,
+  lower: WindowDetail,
+  layout: DesktopLayout,
+): boolean {
+  if (layout.placesReliable !== false) return isCovered(upper, [lower]);
+  if (!layout.oneMonitor) return false;
+  if (upper.width < layout.width * 0.9 || upper.height < layout.height * 0.9) return false;
+  const sameSize =
+    Math.abs(upper.width - lower.width) <= SAME_SIZE &&
+    Math.abs(upper.height - lower.height) <= SAME_SIZE;
+  return sameSize || (lower.width >= layout.width && lower.height >= layout.height);
+}
+
 /**
  * Whether `upper` is certain to be drawn above `lower`. False means "below, or not known": GNOME
  * tells no order at all, and the tiling desktops only which layer a window is in.
@@ -71,7 +92,7 @@ export function isSurelyAbove(
     upper.active &&
     !lower.active &&
     layout.windows.filter((w) => w.active && !w.minimized).length === 1 &&
-    isCovered(upper, [lower])
+    fillsTheSamePlace(upper, lower, layout)
   );
 }
 
@@ -102,4 +123,43 @@ export function visibleParts(
       surelyHides(other, window, layout),
   );
   return isCovered(window, above) ? [] : subtractRects(window, above);
+}
+
+/**
+ * The parts of a window that are likely on show: where the desktop tells no order, the window in
+ * use is taken to lie above the others.
+ */
+export function likelyVisibleParts(
+  window: WindowDetail,
+  layout: DesktopLayout,
+  ignore: (other: WindowDetail) => boolean = () => false,
+): ScreenRect[] {
+  const front = layout.windows.find((other) => other.active && !other.minimized);
+  const above =
+    front && front.id !== window.id && !ignore(front) && !isSurelyAbove(window, front, layout)
+      ? [front]
+      : [];
+  return visibleParts(window, layout, ignore).flatMap((part) => subtractRects(part, above));
+}
+
+/**
+ * The parts of a window whose own text the picture can be expected to show: a window above that
+ * may be see-through counts as covering what it lies over. Not one that lies over the whole
+ * window, as overlays do: it hides either nothing of it, or all.
+ */
+export function readableParts(
+  window: WindowDetail,
+  layout: DesktopLayout,
+  ignore: (other: WindowDetail) => boolean = () => false,
+): ScreenRect[] {
+  const above = layout.windows.filter(
+    (other) =>
+      other.id !== window.id &&
+      other.mayBeSeeThrough === true &&
+      !other.minimized &&
+      !ignore(other) &&
+      isSurelyAbove(other, window, layout) &&
+      !isCovered(window, [other]),
+  );
+  return likelyVisibleParts(window, layout, ignore).flatMap((part) => subtractRects(part, above));
 }
