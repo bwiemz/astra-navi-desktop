@@ -7,24 +7,37 @@ import WidgetKit
 /// honest local-first Live Activity (with watchOS 11 Smart Stack mirroring on iOS 18+), and
 /// iOS 18 Control Center / Lock Screen controls. Kept outside `Sources/` so SwiftPM library
 /// builds remain spotless.
+///
+/// Both Live Activity widgets show the same attributes, so only one may be offered. The bundle
+/// builder knows no `else`: the choice is made between two bundles.
 @main
-struct AstraStatusWidgetBundle: WidgetBundle {
+enum AstraWidgetExtensionMain {
+    @MainActor
+    static func main() {
+        if #available(iOS 18.0, *) {
+            AstraWidgetBundle.main()
+        } else {
+            AstraWidgetBundleBefore18.main()
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+struct AstraWidgetBundle: WidgetBundle {
     @WidgetBundleBuilder
     var body: some Widget {
         AstraStatusWidget()
-        #if canImport(ActivityKit)
-        if #available(iOSApplicationExtension 18.0, *) {
-            AstraSmartStackLiveActivityWidget()
-        } else if #available(iOSApplicationExtension 16.2, *) {
-            AstraLiveActivityWidget()
-        }
-        #endif
-        #if canImport(AppIntents)
-        if #available(iOSApplicationExtension 18.0, *) {
-            AstraQuickVoiceControl()
-            AstraHandsOffPauseControl()
-        }
-        #endif
+        AstraSmartStackLiveActivityWidget()
+        AstraQuickVoiceControl()
+        AstraHandsOffPauseControl()
+    }
+}
+
+struct AstraWidgetBundleBefore18: WidgetBundle {
+    @WidgetBundleBuilder
+    var body: some Widget {
+        AstraStatusWidget()
+        AstraLiveActivityWidget()
     }
 }
 #endif

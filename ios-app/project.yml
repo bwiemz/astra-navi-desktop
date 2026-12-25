@@ -25,6 +25,8 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.2"
+    sources:
+      - path: AppEntries/AstraStationAppEntry.swift
     info:
       path: Info.plist
       properties:

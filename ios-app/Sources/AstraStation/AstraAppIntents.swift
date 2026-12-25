@@ -33,7 +33,7 @@ private enum AstraIntentStationConfig {
 public struct AskAstraIntent: AppIntent {
     public static var title: LocalizedStringResource = "Ask Astra Navi"
     public static var description = IntentDescription(
-        "Send a short local request to your paired Astra Navi station or queue it while away."
+        "Sends her a message over your own PC, or keeps it until your PC can be reached."
     )
 
     @Parameter(title: "Prompt")
@@ -56,23 +56,23 @@ public struct AskAstraIntent: AppIntent {
         // What the station refused for good is dropped from the queue, and what it held
         // back for a sign-in is still queued: both are said here.
         var said: [String] = []
-        if flushed.sent > 0 { said.append("Sent to Astra Navi.") }
+        if flushed.sent > 0 { said.append("Sent to Astra.") }
         if let notice = flushed.notice { said.append(notice) }
         if !said.isEmpty {
             let message = said.joined(separator: "\n")
             return .result(dialog: "\(message)")
         }
         if saved != nil {
-            return .result(dialog: "Queued offline for Astra Navi when back on home Wi-Fi.")
+            return .result(dialog: "Kept on this phone. It goes out when your PC can be reached.")
         }
-        return .result(dialog: "Please say something to send to Astra Navi.")
+        return .result(dialog: "Say what Astra should hear.")
     }
 }
 
 @available(iOS 16.0, *)
 public struct QuickVoiceNoteIntent: AppIntent {
-    public static var title: LocalizedStringResource = "Save Quick Note for Astra"
-    public static var description = IntentDescription("Queues a quick local note in Astra Station.")
+    public static var title: LocalizedStringResource = "Note for Astra"
+    public static var description = IntentDescription("Keeps a note on this phone until she can be told.")
 
     @Parameter(title: "Note")
     public var note: String
@@ -81,7 +81,7 @@ public struct QuickVoiceNoteIntent: AppIntent {
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         _ = await OfflineOutboxQueue.shared.enqueue("Remember note: \(note)")
-        return .result(dialog: "Saved note in Astra Station outbox.")
+        return .result(dialog: "Kept. She hears about it when you are signed in.")
     }
 }
 
@@ -91,17 +91,19 @@ public struct QuickVoiceNoteIntent: AppIntent {
 public struct StartVoicePttIntent: AppIntent {
     public static var title: LocalizedStringResource = "Talk to Astra"
     public static var description = IntentDescription(
-        "Opens Astra Station to start a local voice Push-to-Talk turn over pinned TLS."
+        "Opens Astra on her page and listens as soon as you are signed in there."
     )
     public static var openAppWhenRun: Bool = true
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
+        // The app may only be starting: the wish waits for its page, for a short while.
         await MainActor.run {
+            AstraTalkWish.pending.ask()
             NotificationCenter.default.post(name: .astraStartVoicePttRequested, object: nil)
         }
-        return .result(dialog: "Opening Astra Station voice push-to-talk.")
+        return .result(dialog: "Opening Astra.")
     }
 }
 
@@ -110,9 +112,9 @@ public struct StartVoicePttIntent: AppIntent {
 /// ever approving `pcOnly` items from the Lock Screen.
 @available(iOS 16.0, *)
 public struct QuickMissionStatusIntent: AppIntent {
-    public static var title: LocalizedStringResource = "Check Astra Mission Status"
+    public static var title: LocalizedStringResource = "What is Astra doing?"
     public static var description = IntentDescription(
-        "Refreshes Astra's current mission status and widget snapshot from your paired PC over pinned TLS."
+        "Asks your PC what she is working on and whether she needs your OK."
     )
     public static var openAppWhenRun: Bool = false
 
@@ -138,19 +140,19 @@ public struct QuickMissionStatusIntent: AppIntent {
             WidgetCenter.shared.reloadAllTimelines()
             #endif
             if snapshot.pendingRecoveryCount > 0, snapshot.pendingRecoveryPcOnly {
-                return .result(dialog: "Astra has a sensitive recovery waiting. Approve on PC only.")
+                return .result(dialog: "She found a way on. Answer this at your PC.")
             }
             if snapshot.pendingApprovalsCount > 0 {
                 return .result(
-                    dialog: "Astra has \(snapshot.pendingApprovalsCount) mission approval(s) waiting. Open Astra Station to review."
+                    dialog: "Astra needs your OK. Open the app to see for what."
                 )
             }
             if let title = snapshot.activeMissionTitle {
                 return .result(
-                    dialog: "Astra is running \(title) (\(snapshot.activeMissionDoneSteps) of \(snapshot.activeMissionTotalSteps) steps)."
+                    dialog: "She is working on \(title): \(snapshot.activeMissionDoneSteps) of \(snapshot.activeMissionTotalSteps) steps done."
                 )
             }
-            return .result(dialog: "Astra is \(snapshot.displayStatus.rawValue.lowercased()) (\(snapshot.mood.displayLabel)).")
+            return .result(dialog: "She's here. Nothing is waiting for you.")
         case .unpaired:
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         case let .signInRequired(reason):
@@ -158,7 +160,7 @@ public struct QuickMissionStatusIntent: AppIntent {
         case let .refused(_, reason):
             return .result(dialog: "\(reason)")
         case .unreachable:
-            return .result(dialog: "Paired PC Station is currently unreachable.")
+            return .result(dialog: "Your PC didn't answer. It may be off or asleep.")
         }
     }
 }
@@ -167,9 +169,9 @@ public struct QuickMissionStatusIntent: AppIntent {
 /// Safe for Lock Screen & Control Center — strictly NEVER triggers `pcOnly` approvals.
 @available(iOS 16.0, *)
 public struct ToggleHandsOffPauseIntent: AppIntent {
-    public static var title: LocalizedStringResource = "Toggle Astra Hands-Off Pause"
+    public static var title: LocalizedStringResource = "Quiet, please"
     public static var description = IntentDescription(
-        "Pauses or resumes Astra companion alerts (Manual Do-Not-Disturb) on your paired PC. Never performs approvals."
+        "Tells Astra to keep quiet, or lets her speak up again. It never answers a question of hers."
     )
     public static var openAppWhenRun: Bool = false
 
@@ -182,7 +184,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         }
         guard credentials.session != nil else {
-            return .result(dialog: "Open Astra Station and sign in to toggle Hands-Off pause.")
+            return .result(dialog: "Open Astra and sign in first.")
         }
 
         let currentSnapshot = CompanionWidgetSnapshot.load()
@@ -192,7 +194,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
             json: ["manualDnd": nextPaused],
             credentials: credentials
         ) else {
-            return .result(dialog: "Open Astra Station and sign in to toggle Hands-Off pause.")
+            return .result(dialog: "Open Astra and sign in first.")
         }
 
         let pinnedSession = StationTransport.pinned.makeSession(credentials.pin)
@@ -201,7 +203,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
         do {
             let (data, response) = try await pinnedSession.data(for: request)
             guard let http = response as? HTTPURLResponse else {
-                return .result(dialog: "Invalid response from Astra Station.")
+                return .result(dialog: "Your PC answered in a way Astra doesn't know.")
             }
             if (200 ..< 300).contains(http.statusCode) {
                 let updated = CompanionWidgetSnapshot(
@@ -229,16 +231,16 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
                 #endif
-                return .result(dialog: nextPaused ? "Astra Hands-Off pause enabled." : "Astra Hands-Off pause resumed.")
+                return .result(dialog: nextPaused ? "She keeps quiet now." : "She speaks up again.")
             }
             if http.statusCode == 401 {
-                return .result(dialog: "Open Astra Station and sign in to toggle Hands-Off pause.")
+                return .result(dialog: "Open Astra and sign in first.")
             }
             let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            let fallbackMessage = message ?? "Station refused Hands-Off pause toggle (HTTP \(http.statusCode))."
+            let fallbackMessage = message ?? "Your PC said no (\(http.statusCode))."
             return .result(dialog: "\(fallbackMessage)")
         } catch {
-            return .result(dialog: "Could not reach paired PC Station.")
+            return .result(dialog: "Your PC didn't answer. It may be off or asleep.")
         }
     }
 }
