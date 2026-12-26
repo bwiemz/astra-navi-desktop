@@ -2,6 +2,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExclusionPolicy } from "../../exclusionPolicy.ts";
 import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFolders.ts";
+import { withPathCheckMemo } from "../../pathCheckMemo.ts";
 import { commandReach } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
 import { findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
@@ -40,6 +41,35 @@ export function stretches(): () => Promise<void> {
   };
 }
 
+/**
+ * So many of the paths one command names are looked up on disk, at most. It bounds what checking
+ * it costs where the disk is slow, too, as time spent there is no other command's.
+ */
+export const MOST_LOOKED_UP = 4_000;
+
+/**
+ * Calls `look` for one path after the other, as many in one go as there is time for: the folders
+ * above them are mostly the same, and so asked about once. False when it is late before the end.
+ */
+export async function inBatches(
+  paths: Iterable<string>,
+  look: (path: string) => void,
+  isLate: () => boolean,
+  breathe: () => Promise<void>,
+): Promise<boolean> {
+  const left = paths[Symbol.iterator]();
+  let next = left.next();
+  while (next.done !== true) {
+    await breathe();
+    if (isLate()) return false;
+    const end = performance.now() + STRETCH_MS;
+    withPathCheckMemo(() => {
+      for (; next.done !== true && performance.now() < end; next = left.next()) look(next.value);
+    });
+  }
+  return true;
+}
+
 /** From when on what is seen counts for a command, and how long it is waited for. */
 type Wait = Required<Pick<FolderLook, "since" | "until">>;
 
@@ -74,15 +104,30 @@ export async function checkCommandReach(
   const { reaches, unread } = commandReach(command, workspace, home);
   const wait: Wait = { since: performance.now(), until };
   let doubt: Finding = { answer: "no" };
-  let late = false;
+  const isLate = (): boolean => performance.now() >= until;
+  const paths = new Set(reaches.flatMap(({ choices }) => choices.flat().map(({ path }) => path)));
+  const places = new Map<string, boolean>();
+  const known = await inBatches(
+    [...paths].filter((path) => path.length <= MAX_PATH_LENGTH).slice(0, MOST_LOOKED_UP),
+    (path) => places.set(path, policy.isCustomExcludedPlace(path)),
+    isLate,
+    breathe,
+  );
+  let late = !known;
   for (const { choices } of reaches) {
     const found: Finding[] = [];
     for (const lookups of choices) {
       let worst: Finding = { answer: "no" };
       for (const lookup of lookups) {
+        if (worst.answer === "private" && worst.sure) break;
+        const isPrivate = places.get(lookup.path);
+        if (isPrivate) {
+          worst = graver(worst, itself(lookup));
+          continue;
+        }
         await breathe();
-        late ||= performance.now() >= until;
-        if (late || (worst.answer === "private" && worst.sure)) break;
+        late ||= isLate() || (isPrivate === undefined && lookup.path.length <= MAX_PATH_LENGTH);
+        if (late) break;
         worst = graver(worst, await findingFor(policy, lookup, wait));
       }
       found.push(worst);
@@ -161,15 +206,16 @@ function refusal(found: Extract<Finding, { answer: "private" }>): ExclusionBlock
   );
 }
 
-async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
-  const { path, rest, unsure, shown } = lookup;
-  if (path.length > MAX_PATH_LENGTH) return { answer: "no" };
+/** What is in a private folder, or one itself: whatever is read there is private. */
+function itself({ path, rest, unsure }: Lookup): Finding {
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
-  // In a private folder, or one itself: whatever is read there is private.
-  if (policy.isCustomExcludedPlace(path)) {
-    return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
-  }
+  return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
+}
+
+async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
+  const { path, shown } = lookup;
+  if (path.length > MAX_PATH_LENGTH) return { answer: "no" };
   if (shown) return shownByGit(policy, lookup, shown, wait);
   return onDisk(policy, lookup, wait);
 }

@@ -445,17 +445,22 @@ export class ExclusionPolicy {
 
   /**
    * The pattern of the first rule that names `rawPath`: as a `place` also of one that names what
-   * is in it or a folder it is in, with `lostCase` in any case (see `isExcluded`).
+   * is in it or a folder it is in, with `lostCase` in any case (see `isExcluded`), and with
+   * `asWritten` by its name alone, without a look at where links lead.
    */
   private pathRuleFor(
     rawPath: string,
     includeLocked: boolean,
-    { lostCase = false, place = false }: { lostCase?: boolean; place?: boolean } = {},
+    {
+      lostCase = false,
+      place = false,
+      asWritten = false,
+    }: { lostCase?: boolean; place?: boolean; asWritten?: boolean } = {},
   ): string | null {
     const trimmed = rawPath.trim();
     if (!trimmed) return null;
     const candidates = new Set<string>([trimmed]);
-    for (const v of getCrossSlashAtPlusVariants(trimmed)) {
+    for (const v of asWritten ? [] : getCrossSlashAtPlusVariants(trimmed)) {
       candidates.add(v);
     }
     if (process.platform !== "win32") {
@@ -475,8 +480,10 @@ export class ExclusionPolicy {
       : this.customRules;
     for (const candidate of candidates) {
       const expanded = decodeAndNormalizePathInput(candidate, this.home);
-      const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
-      this.pathsLookedUp?.set(candidate, real);
+      const { logical, real } = asWritten
+        ? { logical: resolve(this.workspace, expanded), real: resolve(this.workspace, expanded) }
+        : canonicalSync(candidate, this.home, this.workspace);
+      if (!asWritten) this.pathsLookedUp?.set(candidate, real);
       const normLogical = normalizePosix(logical, ignoreCase);
       const normReal = normalizePosix(real, ignoreCase);
       const pathVariants = [normLogical, normReal];
@@ -582,6 +589,15 @@ export class ExclusionPolicy {
   /** Whether the user's own rules keep `path` private, all that is in it, or a folder it is in. */
   isCustomExcludedPlace(path: string): boolean {
     return this.hasCustomPathRules() && this.pathRuleFor(path, false, { place: true }) !== null;
+  }
+
+  /**
+   * Whether the user's own rules keep `path` private by its name as it is written. A link that
+   * leads to a private place is not seen, nor a path within a text: for more names than can be
+   * looked up on disk.
+   */
+  isCustomExcludedAsWritten(path: string): boolean {
+    return this.pathRuleFor(path, false, { asWritten: true }) !== null;
   }
 
   /** Whether paths that differ only in upper and lower case are the same to the rules. */

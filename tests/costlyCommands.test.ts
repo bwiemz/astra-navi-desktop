@@ -2,9 +2,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
-import type { PrivacyDoubt } from "../src/core/permissions/reach/privateReach.ts";
+import { MOST_LOOKED_UP, type PrivacyDoubt } from "../src/core/permissions/reach/privateReach.ts";
 import { checkToolCallExclusions } from "../src/core/permissions/exclusionCheck.ts";
 import { commandReach } from "../src/core/permissions/reach/commandReach.ts";
 import { takingOf } from "../src/core/permissions/reach/operands.ts";
@@ -135,7 +135,7 @@ describe("a line that takes too much to look into", () => {
       Array.from({ length: size }, (_, i) => make(i)).join(" ");
     for (const line of [
       `git log ${some(9_000, (i) => `v${i}`)}`,
-      `git diff ${some(9_000, (i) => `':!d${i}'`)}`,
+      `git diff -- ${some(9_000, (i) => `':!d${i}'`)}`,
       `mkdir ${some(9_000, (i) => `d${i}`)}`,
       `cp ${some(9_000, (i) => `d${i}`)} x`,
     ]) {
@@ -144,6 +144,29 @@ describe("a line that takes too much to look into", () => {
       const used = process.cpuUsage({ user, system });
       expect((used.user + used.system) / 1e6, line.slice(0, 40)).toBeLessThan(3);
     }
+  });
+
+  it("is not looked up on disk for all that it names", async () => {
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace });
+    exclusionPolicy.addRule({ paths: ["taxes/**"], urls: [], apps: [] });
+    const context = { workspace, home, exclusionPolicy };
+    const lookingUp = [
+      vi.spyOn(exclusionPolicy, "isCustomExcluded"),
+      vi.spyOn(exclusionPolicy, "isCustomExcludedPlace"),
+    ];
+    const names = Array.from({ length: 9_000 }, (_, i) => `a/d${i}`).join(" ");
+    const check = (command: string): Promise<PrivacyDoubt | null> =>
+      checkToolCallExclusions("run_command", { command, why: "t" }, context, 60_000);
+    for (const line of [`cp ${names} x`, `cat ${names}`, `prettier --write ${names}`]) {
+      expect((await check(line))?.notice, line.slice(0, 40)).toMatch(/keeps private\.$/);
+      const looked = lookingUp.reduce((sum, { mock }) => sum + mock.calls.length, 0);
+      expect(looked, line.slice(0, 40)).toBeLessThanOrEqual(2 * MOST_LOOKED_UP);
+      for (const spy of lookingUp) spy.mockClear();
+    }
+    // By its name, one that is private is still seen among them.
+    await expect(check(`cat ${names} taxes/2026.txt`)).rejects.toMatchObject({
+      code: "EXCLUSION_BLOCKED",
+    });
   });
 
   it("does not keep anything else from having its turn", async () => {

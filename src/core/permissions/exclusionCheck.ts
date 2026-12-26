@@ -17,6 +17,8 @@ import { MAX_PATH_LENGTH } from "./reach/operands.ts";
 import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
 import {
   checkCommandReach,
+  inBatches,
+  MOST_LOOKED_UP,
   PATIENCE_MS,
   ranOutOfTime,
   stretches,
@@ -860,11 +862,18 @@ export async function checkToolCallExclusions(
   }
   if (!hasPathRules) return null;
 
-  for (const path of commandPaths) {
-    await breathe();
-    if (isLate()) return ranOutOfTime(policy);
-    assertNotCustomExcludedPath(policy, path);
-  }
+  const onDisk = commandPaths.slice(0, MOST_LOOKED_UP);
+  const compared =
+    (await inBatches(onDisk, (path) => assertNotCustomExcludedPath(policy, path), isLate, breathe)) &&
+    (await inBatches(
+      commandPaths.slice(MOST_LOOKED_UP),
+      (path) => {
+        if (policy.isCustomExcludedAsWritten(path)) throw new ExclusionBlockedError("path", path);
+      },
+      isLate,
+      breathe,
+    ));
+  if (!compared) return ranOutOfTime(policy);
   for (const rawPath of paths) {
     await breathe();
     if (isLate()) return ranOutOfTime(policy);
@@ -877,5 +886,6 @@ export async function checkToolCallExclusions(
   if (command === null) return null;
   await breathe();
   const doubt = await checkCommandReach(policy, command, resolve(workspace), home, until);
-  return doubt ?? (isRead ? null : tooIntricate(policy));
+  if (doubt) return doubt;
+  return isRead && onDisk.length === commandPaths.length ? null : tooIntricate(policy);
 }
