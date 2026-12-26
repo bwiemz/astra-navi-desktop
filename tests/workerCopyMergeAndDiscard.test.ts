@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
@@ -34,6 +34,7 @@ import {
   makeRig,
   onWindows,
   removeRigs,
+  rewriteDotGit,
   tempDirs,
 } from "./helpers/workerCopyRig.ts";
 import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
@@ -43,7 +44,10 @@ import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
  * refused, and what may delete the copy. Real git throughout, no model and no sandbox.
  */
 
-afterEach(removeRigs);
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await removeRigs();
+});
 
 describe("what a merge of a worker's copy brings in", () => {
   it("merges exactly the files that were shown, whatever their names and kinds", async () => {
@@ -306,7 +310,8 @@ describe("what a merge of a worker's copy brings in", () => {
     writeFileSync(join(repo, "app.txt"), "hello v1.1\n");
     commitAll(repo, "second");
     const clone = join(repo, "..", "clone");
-    git(repo, "clone", "-q", "--depth", "1", pathToFileURL(repo).href, clone);
+    const url = pathToFileURL(repo).href;
+    git(repo, "clone", "-q", "-c", "core.autocrlf=false", "--depth", "1", url, clone);
     git(clone, "config", "user.name", "Owner");
     git(clone, "config", "user.email", "owner@local");
     expect(git(clone, "rev-list", "--count", "HEAD")).toBe("1");
@@ -322,6 +327,54 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(readFileSync(join(clone, "two.txt"), "utf8")).toBe("two\n");
     expect(git(clone, "status", "--porcelain")).toBe("");
   }, testLimit(40_000));
+
+  // Git for Windows has it on for the whole computer.
+  it.each(["true", "false"])(
+    "leaves the line ends of the owner's files as his own git would: core.autocrlf=%s",
+    async (autocrlf) => {
+      const { repo, manager } = await makeRig();
+      const system = join(repo, "..", "system.gitconfig");
+      writeFileSync(system, `[core]\n\tautocrlf = ${autocrlf}\n`);
+      vi.stubEnv("GIT_CONFIG_SYSTEM", system);
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", undefined);
+      git(repo, "config", "--unset", "core.autocrlf");
+      writeFileSync(join(repo, "same.txt"), "same\n");
+      commitAll(repo, "more");
+      // As a clone would have them.
+      git(repo, "rm", "-rq", "--cached", ".");
+      git(repo, "reset", "-q", "--hard");
+      const end = autocrlf === "true" ? "\r\n" : "\n";
+      expect(readFileSync(join(repo, "app.txt"), "utf8")).toBe(`hello v1${end}`);
+
+      const mgr = manager();
+      const wt = await mgr.createWorktree({ missionId: "ends", repoPath: repo });
+      const at = (name: string): string => join(wt.worktreePath, name);
+      expect(readFileSync(at("app.txt"), "utf8")).toBe(`hello v1${end}`);
+      expect((await mgr.inspectWorktreeDiff("ends")).hasChanges).toBe(false);
+      writeFileSync(at("app.txt"), `hello v2${end}`);
+      writeFileSync(at("new.txt"), "new\n");
+      // Many a tool saves a file it hasn't changed with line ends of its own.
+      writeFileSync(at("same.txt"), "same\n");
+      const diff = await mgr.inspectWorktreeDiff("ends");
+      expect(diff).toMatchObject({
+        changedFiles: ["app.txt", "new.txt"],
+        cutFiles: [],
+        unreadableFiles: [],
+      });
+      expect(diff.unifiedDiff).not.toContain("\r");
+      expect((await approveAndMerge(mgr, "ends")).merged).toBe(true);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+
+      const clone = join(repo, "..", "clone");
+      git(repo, "clone", "-q", repo, clone);
+      for (const [name, text] of [["app.txt", "hello v2"], ["new.txt", "new"], ["same.txt", "same"]] as const) {
+        expect(readFileSync(join(repo, name), "utf8"), name).toBe(text + end);
+        expect(readFileSync(join(clone, name), "utf8"), name).toBe(text + end);
+        expect(git(repo, "cat-file", "-p", `HEAD:${name}`), name).toBe(text);
+      }
+    },
+    testLimit(40_000),
+  );
 
   it("names the files of a conflict and leaves both sides as they were", async () => {
     const { repo, manager } = await makeRig();
@@ -1469,7 +1522,7 @@ describe("a worker's copy and the worker", () => {
     const { missions, panel, start } = await makeMissions();
     const copy = await start("broken", script({ "a.txt": "a" }));
     await missions.waitForMission("broken");
-    writeFileSync(join(copy, ".git"), "gitdir: /nowhere\n");
+    rewriteDotGit(join(copy, ".git"), "gitdir: /nowhere\n");
     const view = (await panel.getSnapshot()).isolatedWorktrees?.[0];
     expect(view).toMatchObject({ missionId: "broken", diffDigest: "" });
     expect(view?.problem).toMatch(/git/);

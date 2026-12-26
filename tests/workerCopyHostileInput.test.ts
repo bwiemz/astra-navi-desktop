@@ -28,6 +28,7 @@ import {
   makeTrap,
   onWindows,
   removeRigs,
+  rewriteDotGit,
   type Trap,
 } from "./helpers/workerCopyRig.ts";
 
@@ -396,7 +397,7 @@ describe("a git repository inside a worker's copy", () => {
 
 describe("the copy's own .git file", () => {
   const tampering: Array<[string, (dotGit: string, planted: string) => void]> = [
-    ["leads to a repository of the worker's", (dotGit, planted) => writeFileSync(dotGit, `gitdir: ${planted}\n`)],
+    ["leads to a repository of the worker's", (dotGit, planted) => rewriteDotGit(dotGit, `gitdir: ${planted}\n`)],
     [
       "is that repository",
       (dotGit, planted) => {
@@ -605,7 +606,7 @@ describe("git settings that a worker changed in the project", () => {
   it("merges into the owner's folder, wherever the settings say that his files are", async () => {
     const { repo, manager } = await makeRig();
     const other = join(repo, "..", "other");
-    git(dirname(repo), "clone", "-q", repo, other);
+    git(dirname(repo), "clone", "-q", "-c", "core.autocrlf=false", repo, other);
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "where", repoPath: repo });
     writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
@@ -660,13 +661,17 @@ describe("git settings that a worker changed in the project", () => {
     // The folder's name goes into a command line.
     const { repo, manager } = await makeRig("own er's 100%f $HOME");
     const trap = makeTrap(dirname(repo));
+    let ranBefore: string[] | null = null;
     mkdirSync(join(repo, "tools"));
     writeFileSync(join(repo, "tools", "strip.sh"), "tr a-z A-Z\n");
     git(repo, "config", "filter.strip.clean", "sh tools/strip.sh");
     writeFileSync(join(repo, ".gitattributes"), "*.nb filter=strip\n");
     writeFileSync(join(repo, "a.nb"), "a\n");
     commitAll(repo, "a filter in the project");
-    const mgr = manager();
+    const mgr = manager((args, options) => {
+      if (args.some((arg) => arg.endsWith(": Fast-forward"))) ranBefore = trap.ran();
+      return runGit(args, options);
+    });
     const wt = await mgr.createWorktree({ missionId: "tool", repoPath: repo });
     const at = (name: string): string => join(wt.worktreePath, name);
     writeFileSync(at("tools/strip.sh"), `${trap.command("strip")}\n`);
@@ -676,7 +681,10 @@ describe("git settings that a worker changed in the project", () => {
     expect(diff.unifiedDiff).toContain("+changed");
     expect((await approveAndMerge(mgr, "tool")).merged).toBe(true);
     expect(git(repo, "show", "HEAD:a.nb")).toBe("CHANGED");
-    expect(trap.ran()).toEqual([]);
+    expect(readFileSync(join(repo, "a.nb"), "utf8")).toBe("CHANGED\n");
+    // From then on the worker's version is the project's, approved and merged. Whichever git comes
+    // to the file next starts it, such as in the look for work that came after the merge.
+    expect(ranBefore).toEqual([]);
   }, testLimit(40_000));
 
   it("runs no filter that is told a file's name, and names the files that need it", async () => {
