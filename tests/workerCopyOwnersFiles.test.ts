@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -540,6 +541,244 @@ describe("something that happens in the owner's folder during a merge", () => {
     expect(git(repo, "status", "--porcelain")).toBe("");
     expect(await approveAndMerge(mgr, "half")).toMatchObject({ merged: true });
     expect(contentOf(repo)).toMatchObject({ "z.txt": "z\n", "new/deep/file.txt": "new\n" });
+  }, testLimit(30_000));
+});
+
+describe("a merge that the app did not live to the end of", () => {
+  const never = new Promise<never>(() => undefined);
+  const isStep = (args: readonly string[]): boolean => args.includes("--ff-only");
+  const isLastPart = (args: readonly string[]): boolean =>
+    args.includes("update-ref") && args.some((arg) => arg.includes("Fast-forward"));
+
+  /**
+   * A merge of changed, removed and new files that ends before the first command of the kind, as
+   * when the app is killed there, after `then`. Next comes a new run of the app.
+   */
+  async function cutShort(
+    isLast: (args: readonly string[]) => boolean,
+    then: (repo: string) => void = () => undefined,
+  ) {
+    const { repo, manager, notes } = await makeRig();
+    put(repo, "gone.txt", "to be removed\n");
+    put(repo, "notes.txt", "the owner's\n");
+    put(repo, "long.txt", "one\n".repeat(50));
+    put(repo, ".gitignore", "*.log\n");
+    const before = commitAll(repo, "more");
+    let isThere = (): void => undefined;
+    const reached = new Promise<void>((done) => (isThere = done));
+    const killed = manager(async (args, options) => {
+      if (!isLast(args)) return runGit(args, options);
+      then(repo);
+      isThere();
+      return never;
+    });
+    const wt = await killed.createWorktree({ missionId: "cut", repoPath: repo });
+    put(wt.worktreePath, "app.txt", "hello v2\n");
+    put(wt.worktreePath, "long.txt", "two\n".repeat(50));
+    put(wt.worktreePath, "new/deep/file.txt", "new\n");
+    put(wt.worktreePath, "new/kept.log", "log\n");
+    put(wt.worktreePath, "more/deep/file.txt", "more\n");
+    git(wt.worktreePath, "add", "-f", "new/kept.log");
+    rmSync(join(wt.worktreePath, "gone.txt"));
+    const merge = approveAndMerge(killed, "cut");
+    await Promise.race([reached, merge]);
+    const isAsBefore = (): void => {
+      expect(git(repo, "status", "--porcelain", "--ignored")).toBe("");
+      expect(git(repo, "rev-parse", "HEAD")).toBe(before);
+      for (const folder of ["new", "more"]) expect(existsSync(join(repo, folder))).toBe(false);
+    };
+    const isMerged = (): void => {
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(git(repo, "rev-parse", "HEAD~1")).toBe(before);
+      expect(contentOf(repo)).toMatchObject({
+        "app.txt": "hello v2\n",
+        "new/deep/file.txt": "new\n",
+        "new/kept.log": "log\n",
+      });
+      expect(existsSync(join(repo, "gone.txt"))).toBe(false);
+    };
+    return { repo, wt, notes, manager, isAsBefore, isMerged };
+  }
+
+  it("is finished at the next start when git had written all of it", async () => {
+    const { repo, notes, manager, isMerged } = await cutShort(isLastPart, (folder) => {
+      // A git that was killed while it moved the branch leaves these.
+      put(folder, ".git/ORIG_HEAD.lock", "");
+      put(folder, ".git/refs/heads/main.lock", `${"0".repeat(40)}\n`);
+    });
+    // What the review found: all files there, and none of it committed.
+    expect(git(repo, "status", "--porcelain")).toMatch(/^M {2}app\.txt$/m);
+    const next = manager();
+    await next.discoverOrphanedWorktrees();
+    isMerged();
+    expect((JSON.parse(notes.text ?? "") as { steps: object }).steps).toEqual({});
+    expect((await next.inspectWorktreeDiff("cut")).hasChanges).toBe(false);
+    expect((await approveAndMerge(next, "cut")).blockedBy).toBe("nothing_to_merge");
+  }, testLimit(40_000));
+
+  it("is finished before the next merge, look or job in the project, whichever comes first", async () => {
+    const { repo, wt, manager, isMerged } = await cutShort(isLastPart);
+    const next = manager();
+    await next.createWorktree({ missionId: "other", repoPath: repo });
+    isMerged();
+    expect(existsSync(wt.worktreePath)).toBe(true);
+  }, testLimit(40_000));
+
+  it("is taken back when git had written only a part, whatever it left", async () => {
+    const { manager, isAsBefore, isMerged } = await cutShort(isStep, (repo) => {
+      put(repo, "app.txt", "hello v2\n");
+      put(repo, "long.txt", "two\n".repeat(20));
+      put(repo, "new/deep/file.txt", "");
+      put(repo, "new/kept.log", "log\n");
+      mkdirSync(join(repo, "more", "deep"), { recursive: true });
+      rmSync(join(repo, "gone.txt"));
+      // A git that was killed as well leaves this, and the owner's own would stop at it.
+      put(repo, ".git/index.lock", "");
+    });
+    const next = manager();
+    await next.discoverOrphanedWorktrees();
+    isAsBefore();
+    expect((await next.inspectWorktreeDiff("cut")).changedFiles).toHaveLength(6);
+    expect((await approveAndMerge(next, "cut")).merged).toBe(true);
+    isMerged();
+  }, testLimit(60_000));
+
+  it("names a lock that is not the merge's own, and goes on once that is gone", async () => {
+    const { repo, manager, isMerged } = await cutShort(isLastPart);
+    const lock = join(repo, ".git", "index.lock");
+    put(repo, ".git/index.lock", "");
+    utimesSync(lock, new Date(0), new Date(0));
+    const next = manager();
+    await next.discoverOrphanedWorktrees();
+    const refused = await approveAndMerge(next, "cut");
+    expect(refused).toMatchObject({ merged: false, blockedBy: "dirty_base_repo" });
+    expect(refused.reason).toMatch(/one that was stopped has left .*index\.lock\. Try again/);
+    expect(existsSync(lock)).toBe(true);
+    rmSync(lock);
+    await next.discoverOrphanedWorktrees();
+    isMerged();
+  }, testLimit(40_000));
+
+  it("leaves nothing to do when git had written nothing yet", async () => {
+    const { notes, manager, isAsBefore } = await cutShort(isStep);
+    await manager().discoverOrphanedWorktrees();
+    isAsBefore();
+    expect((JSON.parse(notes.text ?? "") as { steps: object }).steps).toEqual({});
+  }, testLimit(40_000));
+
+  it("is taken back and not finished once its copy was discarded", async () => {
+    const { repo, wt, manager, isAsBefore } = await cutShort(isLastPart);
+    put(repo, "notes.txt", "the owner's, edited since\n");
+    const next = manager();
+    await next.discoverOrphanedWorktrees();
+    expect((await next.cleanupWorktree("cut")).ok).toBe(true);
+    expect(existsSync(wt.worktreePath)).toBe(false);
+    expect(readFileSync(join(repo, "app.txt"), "utf8")).toBe("hello v2\n");
+    git(repo, "checkout", "-q", "--", "notes.txt");
+    await manager().discoverOrphanedWorktrees();
+    isAsBefore();
+  }, testLimit(40_000));
+
+  it.each(["merged", "discarded"])(
+    "leaves no copy that seems to delete files when it ends while a %s one is deleted",
+    async (what) => {
+      const { repo, copies, manager } = await makeRig();
+      let isThere = (): void => undefined;
+      const reached = new Promise<void>((done) => (isThere = done));
+      const killed = manager((args, options) => {
+        if (!args.includes("remove")) return runGit(args, options);
+        isThere();
+        return never;
+      });
+      const wt = await killed.createWorktree({ missionId: "gone", repoPath: repo });
+      put(wt.worktreePath, "n.txt", "n\n");
+      const end = what === "merged" ? approveAndMerge(killed, "gone") : killed.cleanupWorktree("gone");
+      await Promise.race([reached, end]);
+      const next = manager();
+      expect(await next.discoverOrphanedWorktrees()).toEqual([]);
+      expect(readdirSync(join(copies, "git-worktrees"))).toEqual([]);
+      expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(existsSync(join(repo, "n.txt"))).toBe(what === "merged");
+    },
+    testLimit(40_000),
+  );
+
+  it.each([
+    ["all of it", isLastPart, () => undefined],
+    ["a part", isStep, (repo: string) => put(repo, "app.txt", "hello v2\n")],
+  ] as const)(
+    "is left as it is, and said so, when the owner changed something since: git had written %s",
+    async (_what, isLast, then) => {
+      const { repo, manager } = await cutShort(isLast, then);
+      put(repo, "notes.txt", "the owner's, edited since\n");
+      put(repo, "long.txt", "the owner's too\n");
+      const status = git(repo, "status", "--porcelain");
+      const content = contentOf(repo);
+      const next = manager();
+      await next.discoverOrphanedWorktrees();
+      const says =
+        /Astra was closed or stopped while it was merging "cut" into .*nothing was touched.*Changed since: long\.txt, notes\.txt/;
+      expect((await next.inspectWorktreeDiff("cut")).unifiedDiff).toMatch(says);
+      const refused = await approveAndMerge(next, "cut");
+      expect(refused).toMatchObject({ merged: false, blockedBy: "dirty_base_repo" });
+      expect(refused.reason).toMatch(says);
+      expect(refused.reason).not.toMatch(/uncommitted changes/);
+      expect(git(repo, "status", "--porcelain")).toBe(status);
+      expect(contentOf(repo)).toEqual(content);
+
+      // Once he has put it aside, all goes on.
+      git(repo, "stash", "push", "-q", "--include-untracked");
+      expect((await approveAndMerge(next, "cut")).merged).toBe(true);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      expect(contentOf(repo)).toMatchObject({ "app.txt": "hello v2\n", "notes.txt": "the owner's\n" });
+    },
+    testLimit(60_000),
+  );
+
+  it("is waited for when the app closes in the middle, and none is begun after that", async () => {
+    const { repo, manager } = await makeRig();
+    let isThere = (): void => undefined;
+    const reached = new Promise<void>((done) => (isThere = done));
+    const mgr = manager(
+      hookedGit(async (stage, args) => {
+        if (stage !== "after" || !isStep(args)) return;
+        isThere();
+        await new Promise((done) => setTimeout(done, 300));
+      }),
+    );
+    const first = await mgr.createWorktree({ missionId: "first", repoPath: repo });
+    const second = await mgr.createWorktree({ missionId: "second", repoPath: repo });
+    put(first.worktreePath, "first.txt", "first\n");
+    put(second.worktreePath, "second.txt", "second\n");
+    const one = approveAndMerge(mgr, "first");
+    await reached;
+    const two = approveAndMerge(mgr, "second");
+    await mgr.close();
+    expect(git(repo, "log", "-1", "--format=%s")).not.toBe("first");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(contentOf(repo)).toMatchObject({ "first.txt": "first\n" });
+    expect(await one).toMatchObject({ merged: true });
+    expect((await two).merged).toBe(false);
+    expect((await two).reason).toMatch(/Nothing was merged\. Astra is closing\. The copy is kept in /);
+    expect(existsSync(join(repo, "second.txt"))).toBe(false);
+  }, testLimit(40_000));
+
+  it("does not hold up the closing of the app for long", async () => {
+    const { repo, manager } = await makeRig();
+    let isThere = (): void => undefined;
+    const reached = new Promise<void>((done) => (isThere = done));
+    const mgr = manager((args, options) => {
+      if (!isStep(args)) return runGit(args, options);
+      isThere();
+      return never;
+    });
+    const wt = await mgr.createWorktree({ missionId: "slow", repoPath: repo });
+    put(wt.worktreePath, "n.txt", "n\n");
+    await Promise.race([reached, approveAndMerge(mgr, "slow")]);
+    const from = performance.now();
+    await mgr.close(200);
+    expect(performance.now() - from).toBeLessThan(2000);
   }, testLimit(30_000));
 });
 

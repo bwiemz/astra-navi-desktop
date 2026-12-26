@@ -1535,13 +1535,28 @@ describe("a worker's copy and the worker", () => {
     expect(existsSync(note)).toBe(false);
   }, testLimit(30_000));
 
+  it("asks about the programs of the project also when it can't get a look at the copy", async () => {
+    const { repo, missions, panel, start } = await makeMissions();
+    await start("asked", script({ "a.txt": "a" }));
+    await missions.waitForMission("asked");
+    git(repo, "config", "filter.x.clean", "cat");
+    missions.inspectWorktreeDiff = () => Promise.reject(new Error("the clean filter failed"));
+    expect((await panel.getSnapshot()).isolatedWorktrees).toMatchObject([
+      {
+        missionId: "asked",
+        problem: "the clean filter failed",
+        laterPrograms: [{ name: "filter.x.clean", value: "cat" }],
+      },
+    ]);
+  }, testLimit(30_000));
+
   it("lists a copy it cannot read as such, instead of as one without changes", async () => {
     const { missions, panel, start } = await makeMissions();
     const copy = await start("broken", script({ "a.txt": "a" }));
     await missions.waitForMission("broken");
     rewriteDotGit(join(copy, ".git"), "gitdir: /nowhere\n");
     const view = (await panel.getSnapshot()).isolatedWorktrees?.[0];
-    expect(view).toMatchObject({ missionId: "broken", diffDigest: "" });
+    expect(view).toMatchObject({ missionId: "broken", diffDigest: "", laterPrograms: [] });
     expect(view?.problem).toMatch(/git/);
     expect(existsSync(join(copy, "a.txt"))).toBe(true);
 

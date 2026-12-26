@@ -712,7 +712,7 @@ export class CopyReader {
       nested: entries.filter((changed) => changed.newMode === GITLINK_MODE),
       stat: shownPath(stat.trim() as GitPath),
       text: [text.trimEnd(), ...notes].filter(Boolean).join("\n"),
-      cutFiles: shown([...leftOut, ...filtered.standIns]),
+      cutFiles: shown([...leftOut, ...filtered.standIns, ...filtered.filterMissing]),
       filterMissing: shown(filtered.filterMissing),
       programs: later.programs,
     };

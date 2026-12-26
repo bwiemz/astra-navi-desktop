@@ -577,6 +577,7 @@ describe("git settings that a worker changed in the project", () => {
     git(repo, "config", "merge.own.driver", `${owners.command("own")} </dev/null; cat %B > %A`);
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "sides", repoPath: repo });
+    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
     git(wt.worktreePath, "config", "merge.keep.driver", `${trap.command("keep")} </dev/null`);
     writeFileSync(join(wt.worktreePath, "docs", "CHANGES"), "first\nworker\n");
     writeFileSync(join(wt.worktreePath, "b.own"), "worker\n");
@@ -592,7 +593,6 @@ describe("git settings that a worker changed in the project", () => {
     expect(git(repo, "fsck", "--no-reflogs", "--lost-found")).toBe("");
 
     // Without the worker's program the file is merged as text, and that ends in a conflict.
-    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
     writeFileSync(join(next.worktreePath, "a.lock"), "worker\n");
     writeFileSync(join(repo, "a.lock"), "owner\n");
     commitAll(repo, "the owner's lock");
@@ -616,7 +616,7 @@ describe("git settings that a worker changed in the project", () => {
     expect(readFileSync(join(other, "app.txt"), "utf8")).toBe("hello v1\n");
   }, testLimit(30_000));
 
-  it("runs no filter it set up, neither here nor in the next copy, and uses the owner's own", async () => {
+  it("runs no filter it set up, neither here nor in the copy of another, and uses the owner's own", async () => {
     const { repo, manager } = await makeRig();
     const trap = makeTrap(dirname(repo));
     const owners = makeTrap(join(repo, "..", "copies"));
@@ -625,6 +625,7 @@ describe("git settings that a worker changed in the project", () => {
     commitAll(repo, "a filter of the owner's");
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "filter", repoPath: repo });
+    const other = await mgr.createWorktree({ missionId: "other", repoPath: repo });
     const at = (name: string): string => join(wt.worktreePath, name);
     writeFileSync(at("a.own"), "through the owner's filter\n");
     await mgr.inspectWorktreeDiff("filter");
@@ -640,10 +641,8 @@ describe("git settings that a worker changed in the project", () => {
     expect(diff.unifiedDiff).toContain("+b");
     expect(diff.unifiedDiff).toContain("filter.planted.clean");
     expect((await approveAndMerge(mgr, "filter")).blockedBy).toBe("incomplete_copy");
-    // Making a copy fills files in through filters too.
-    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
-    writeFileSync(join(next.worktreePath, "c.own"), "c\n");
-    await mgr.inspectWorktreeDiff("next");
+    writeFileSync(join(other.worktreePath, "c.own"), "c\n");
+    expect((await mgr.inspectWorktreeDiff("other")).unreadableFiles).toEqual(["c.own"]);
     expect(trap.ran()).toEqual([]);
 
     // Taken out again by the owner, the work can be merged.
