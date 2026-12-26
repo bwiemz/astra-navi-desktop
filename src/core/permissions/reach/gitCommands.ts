@@ -371,7 +371,7 @@ const PER_LOOKUP = 45;
 const PER_PATHSPEC = 30;
 
 /** A setting that has git show such changes, or that sends it to another file for more. */
-const GOES_INTO_MODULES = /^\s*(?:submodule\s*=\s*"?d|\[\s*include)/im;
+export const GOES_INTO_MODULES = /^[^\S\r\n]*(?:submodule\s*=\s*"?d|\[\s*include)/im;
 
 /** What is in a file, if there is one; null when it cannot be read. */
 function smallFile(file: string): string | null {

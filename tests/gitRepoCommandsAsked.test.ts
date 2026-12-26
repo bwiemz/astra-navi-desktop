@@ -33,7 +33,7 @@ import {
   TOOLS,
   type PolicyContext,
 } from "../src/core/permissions.ts";
-import { modulePaths } from "../src/core/permissions/reach/gitCommands.ts";
+import { GOES_INTO_MODULES, modulePaths } from "../src/core/permissions/reach/gitCommands.ts";
 import { runCommand } from "../src/core/shell.ts";
 import type { OrderCheck } from "../src/core/standingOrders.ts";
 
@@ -958,6 +958,21 @@ describe("the folders that .gitmodules names", () => {
     const size = 64 * 1024;
     expect(modulePaths(`${"\n".repeat(size)}path = a`)).toEqual(["a"]);
     expect(modulePaths(`path = a${" ".repeat(size)}""x`)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
+describe("the settings that send git into the repositories inside one", () => {
+  it("are seen on any line, whatever stands before it", () => {
+    for (const text of ["[diff]\n\tsubmodule = diff", '[diff]\r\n\r\n  submodule="diff"', "\n [ include ]\npath = x"])
+      expect(GOES_INTO_MODULES.test(text), JSON.stringify(text)).toBe(true);
+    for (const text of ["[diff]\n\tsubmodule = log", "x submodule = diff", "# [include]"])
+      expect(GOES_INTO_MODULES.test(text), JSON.stringify(text)).toBe(false);
+  });
+
+  it("are looked for at once in the longest file that is read, also one of empty lines", () => {
+    const start = performance.now();
+    expect(GOES_INTO_MODULES.test("\n".repeat(64 * 1024))).toBe(false);
     expect(performance.now() - start).toBeLessThan(2000);
   });
 });
