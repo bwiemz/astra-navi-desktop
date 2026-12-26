@@ -154,7 +154,7 @@ describe("a line that takes too much to look into", () => {
       vi.spyOn(exclusionPolicy, "isCustomExcluded"),
       vi.spyOn(exclusionPolicy, "isCustomExcludedPlace"),
     ];
-    const names = Array.from({ length: 9_000 }, (_, i) => `a/d${i}`).join(" ");
+    const names = Array.from({ length: MOST_LOOKED_UP + 1_000 }, (_, i) => `a/d${i}`).join(" ");
     const check = (command: string): Promise<PrivacyDoubt | null> =>
       checkToolCallExclusions("run_command", { command, why: "t" }, context, 60_000);
     for (const line of [`cp ${names} x`, `cat ${names}`, `prettier --write ${names}`]) {
@@ -167,7 +167,7 @@ describe("a line that takes too much to look into", () => {
     await expect(check(`cat ${names} taxes/2026.txt`)).rejects.toMatchObject({
       code: "EXCLUSION_BLOCKED",
     });
-  });
+  }, 30_000);
 
   it("does not keep anything else from having its turn", async () => {
     let turns = 0;

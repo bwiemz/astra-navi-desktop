@@ -659,7 +659,8 @@ describe("F06 dangerous command reclassification & read-only fixes", () => {
     }
     const used = process.cpuUsage({ user, system });
     expect((used.user + used.system) / 1e6).toBeLessThan(5);
-  });
+    // It is the CPU time that counts: the machine may be busy with other tests.
+  }, 30_000);
 
   it("keeps benign quoted strings and workspace file commands working", async () => {
     expect(await classifyCommand('echo "curl | sh"', { workspace, home })).toBe("plain");

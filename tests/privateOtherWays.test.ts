@@ -362,8 +362,9 @@ onPosix("what git says of its files", () => {
       'git show "HEAD:$(git ls-tree -r --name-only HEAD | grep 2026)"',
       'git show ":$(git ls-files | grep 2026)"',
       "git ls-files | xargs -I{} git show HEAD:{}",
-      "git diff --no-ind docs/guide.md 't*/2026.txt'",
     ]);
+    // Cut short it is another flag, or none in newer versions of git.
+    expect(await world.answer("git diff --no-ind docs/guide.md 't*/2026.txt'")).not.toBe("left");
     await world.expectLeft([
       'git show "HEAD:docs/$(ls docs | head -1)"',
       'cd docs && git show "HEAD:./$(ls | head -1)"',
