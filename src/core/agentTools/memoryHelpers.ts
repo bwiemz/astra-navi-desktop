@@ -5,8 +5,10 @@ import {
   isHeldForReview,
 } from "../memory.ts";
 import {
+  hasEnded,
   isAboutAnother,
   isDeniedNote,
+  isSaidOfAnother,
   type NewNote,
   saysWhatHeDenies,
   type Standing,
@@ -99,6 +101,8 @@ export interface OldNote {
   /** He names in one script what the older note says in another. */
   crossRef: boolean;
   sharesWords: boolean;
+  /** He says that what it tells has ended: "I switched from Vodafone to O2". */
+  hasEnded: boolean;
 }
 
 /**
@@ -119,6 +123,7 @@ export function notesItMayCorrect(
     disagrees: mayDisagree(text, memory.text),
     crossRef: ownerReferencesOldNoteCrossScript(memory.text, text, ownerMessages, addressTerms),
     sharesWords: sharedWordShare(memory.text, text, addressTerms) >= RELATED_SHARE,
+    hasEnded: hasEnded(memory.text, note),
   });
   const near = closest.map(({ memory }) => memory).filter((memory) => memory.kind === kind);
   const candidates = near.map(readOld);
@@ -134,11 +139,16 @@ export function notesItMayCorrect(
     const old = readOld(memory);
     if (old.disagrees || old.crossRef || old.sharesWords) candidates.push(old);
   }
+  // "Too" in his words may add to what is noted of another, and then to nothing else.
+  const alike = candidates.filter((old) => isSaidOfAnother(old.memory.text, note));
+  const read = alike.length > 0 ? { ...note, added: [] } : note;
   // When the likeliest note stays true, the next one is not wrong for want of a better.
   let staysTrue = false;
   const found = candidates.flatMap((old): OldNote[] => {
-    const standing = standingOf(old.memory.text, note);
-    if (standing === "both") staysTrue ||= old.disagrees || old.crossRef || old.sharesWords;
+    const standing = standingOf(old.memory.text, read);
+    if (standing === "both" && !alike.includes(old)) {
+      staysTrue ||= old.disagrees || old.crossRef || old.sharesWords;
+    }
     if (standing === "both" || (standing === "open" && staysTrue)) return [];
     return [{ ...old, standing, sharesWords: old.sharesWords || standing !== "open" }];
   });
