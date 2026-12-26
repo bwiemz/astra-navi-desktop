@@ -175,15 +175,14 @@ export function wishForThisRun(engine: {
   use(tier: BrainChoice): Promise<void>;
 }): BrainWishKeeper {
   let kept: (BrainWish & { meanwhile: BrainChoice }) | null = null;
-  const holds = (): boolean => kept?.meanwhile === engine.choice();
   return {
-    read: () => kept && { ...kept, holds: holds() },
+    read: () => kept,
     write: (wish) => {
       kept = wish && { ...wish, meanwhile: engine.choice() };
       return Promise.resolve();
     },
     use: async (tier) => {
-      const isChosen = holds();
+      const isChosen = kept?.meanwhile === engine.choice();
       if (kept?.tier === tier) kept = null;
       if (!isChosen) return;
       if (kept) kept = { ...kept, meanwhile: tier };

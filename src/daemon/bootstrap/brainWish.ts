@@ -24,13 +24,7 @@ export function brainWishInSettings(deps: {
   return {
     read() {
       const asked = config.value.brainOnItsWay;
-      return (
-        asked && {
-          tier: asked.tier,
-          sooner: asked.sooner !== false,
-          holds: brainToCome(config.value) !== null,
-        }
-      );
+      return asked && { tier: asked.tier, sooner: asked.sooner !== false };
     },
     async write(wish) {
       if (wish === null && config.value.brainOnItsWay === null) return;

@@ -88,15 +88,12 @@ export interface BrainWish {
 
 /** Keeps the brain he asked for until it is here or given up. */
 export interface BrainWishKeeper {
-  /**
-   * What he asked for, also in an earlier run of the app. `holds` is false once he has chosen
-   * another brain for her: then the file is fetched, and she stays with his choice.
-   */
-  read(): (BrainWish & { readonly holds: boolean }) | null;
+  /** What he asked for, also in an earlier run of the app. */
+  read(): BrainWish | null;
   write(wish: BrainWish | null): Promise<void>;
   /**
-   * `tier` is here: makes it her brain while the wish holds, at the end of a reply and never in
-   * the middle of one. A better one that is still to come stays asked for.
+   * `tier` is here: makes it her brain at the end of a reply, never in the middle of one, unless
+   * he has chosen another one since. A better one that is still to come stays asked for.
    */
   use(tier: BrainChoice): Promise<void>;
 }
