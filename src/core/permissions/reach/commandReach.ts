@@ -9,7 +9,7 @@ import type { Input } from "./fileCommands.ts";
 import { DECLARING, LEAVING, LinePrograms, runsLines, SILENT } from "./linePrograms.ts";
 import { type CommandReach, IGNORE_FILE, PER_CHARACTER, TooMuch } from "./lineWords.ts";
 import { lookUp } from "./onDisk.ts";
-import { ANY, hasMark, physical, SEEN, SPLIT, withoutMarks } from "./operands.ts";
+import { ANY, hasMark, isPattern, physical, SEEN, SPLIT, withoutMarks } from "./operands.ts";
 import { verbOf } from "./scripts.ts";
 import {
   afterManyRounds,
@@ -124,6 +124,15 @@ function scriptFile(args: readonly string[]): string | null {
     if (arg === "-s" || arg === "-") return null;
     if (/^[-+][oO]$|^--(?:rcfile|init-file)$/.test(arg)) i += 1;
     else if (!/^[-+]/.test(arg)) return arg;
+  }
+  return null;
+}
+
+/** The file `xargs` takes its names from instead of what it is fed. */
+function argumentFile(own: readonly string[]): string | null {
+  for (const [index, arg] of own.entries()) {
+    const named = /^(?:-a|--arg-file(?:=|$))(.*)$/s.exec(arg);
+    if (named) return named[1] || (own[index + 1] ?? "");
   }
   return null;
 }
@@ -522,10 +531,11 @@ class LineReader extends LinePrograms {
       }
       // Some file was written, and which one is not known.
       if (op.includes(">") && files.some(hasMark)) local = this.wrote(local);
-      // Where output goes is looked at only when the line says it.
+      // Where output goes is looked at only when the line says it, if by a wildcard.
+      const seen = files.filter((text) => reads || !hasMark(text) || isPattern(text));
       this.add(
         local,
-        files.filter((text) => reads || !hasMark(text)).map((text) => ({ text })),
+        seen.map((text) => (!reads && hasMark(text) ? { text, unsure: true } : { text })),
       );
     }
     return { state: local, input, written };
@@ -1002,8 +1012,9 @@ class LineReader extends LinePrograms {
 
   private xargs(own: readonly string[], words: readonly string[], state: ShellState): Outcome {
     if (words.length === 0) return same(state);
-    const fromFile = own.some((arg) => /^(?:-a|--arg-file)/.test(arg));
-    let names = fromFile ? [ANY] : state.input.names;
+    const file = argumentFile(own);
+    const input = file === null ? state.input : this.asInput(this.contentsOf([file], state));
+    let { names } = input;
     if (names.length === 0) return same(state);
     let token: string | null = null;
     for (const [index, arg] of own.entries()) {
@@ -1013,13 +1024,13 @@ class LineReader extends LinePrograms {
     const quiet = { ...state, input: NO_INPUT };
     // With `-d` or `-0` the names it is given are not told apart by blanks.
     const isWhole = own.some((arg) => /^(?:-[a-zA-Z]*0$|-d|--null|--delim)/.test(arg));
-    if (isWhole && !fromFile) names = this.linesIn(state.input);
+    if (isWhole) names = this.linesIn(input);
     // Of what a shell is given only the first is its script, and that may be any of them.
     if (!token && runsLines(verbOf(words[0] ?? ""))) {
       return this.forEachName([...words, ANY], ANY, names, quiet);
     }
     if (token) {
-      if (!fromFile) names = this.linesIn(state.input);
+      names = this.linesIn(input);
       return this.forEachName(words, token, names, quiet);
     }
     const after = this.settled(this.invoke([...words, ...names], quiet));
