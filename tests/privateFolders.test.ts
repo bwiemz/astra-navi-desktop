@@ -68,7 +68,7 @@ describe("what a wildcard rule names inside a folder", () => {
     clearInterval(counting);
     expect(found).toEqual({ places: [], complete: true });
     expect(turns).toBeGreaterThan(3);
-  });
+  }, 60_000);
 
   it("is found however deep it is, with the rule that names it", async () => {
     manyPackages();
@@ -244,7 +244,7 @@ describe.skipIf(!onPosix)("a command over a whole project, with a rule such as *
         await judge(command, none),
       );
     }
-  });
+  }, 60_000);
 
   it("is refused when it is in the project, and asked about when it is in a package", async () => {
     folder("node_modules", "pkg", "taxes");

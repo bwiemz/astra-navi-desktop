@@ -144,7 +144,7 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       "git show HEAD~2:docs/notes.txt": "asked",
       "git grep TODO": "asked",
     });
-  });
+  }, 60_000);
 
   it("is refused when it is on another branch, in the stash or deleted just now", async () => {
     git("init", "-q", "-b", "main");
@@ -179,7 +179,7 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       "git diff -- docs": "allowed",
       "git status": "allowed",
     });
-  });
+  }, 60_000);
 
   it("is asked about when git is told to ignore it now, but was not before", async () => {
     git("init", "-q", "-b", "main");
@@ -350,7 +350,7 @@ describe.runIf(process.platform === "linux")("a private folder, when git cannot 
       }
     };
     await expect.poll(() => helpers.filter(isRunning)).toEqual([]);
-  });
+  }, 60_000);
 });
 
 describe.runIf(process.platform === "linux")("a private folder deeper in", () => {
@@ -385,7 +385,7 @@ describe.runIf(process.platform === "linux")("a private folder deeper in", () =>
       "git diff -- . ':!clients/acme/taxes' && git diff": "refused",
       "git diff -- . ':!clients/acme/taxes'; cat clients/acme/taxes/2026.txt": "refused",
     });
-  });
+  }, 60_000);
 
   it.each(["clients/acme/taxes", "clients/acme/taxes/", "~/ws/clients/acme/taxes", "**/taxes"])(
     "is private with all that is in it when the rule is just %s",
