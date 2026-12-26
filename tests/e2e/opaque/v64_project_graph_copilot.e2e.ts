@@ -592,11 +592,18 @@ export class BossRunner {
           "Show full solution opt-in toggle checked",
         );
 
-        // 4. Click 1-click "Erase Project (7-Surface)" button and verify 0-residual SHA-256 receipt!
+        // 4. Click "Erase Project", confirm, and verify 0-residual SHA-256 receipt!
         await wbCdp.eval(`(() => {
           document.getElementById('pg-project-id-input').value = ${JSON.stringify(projectId)};
           document.getElementById('pg-erase-project-btn').click();
         })()`);
+        // It first shows what would go; only the second button erases.
+        await wbCdp.waitFor<boolean>(
+          `document.getElementById('pg-erase-confirm-btn')?.checkVisibility() === true`,
+          15_000,
+          "what the erasure would take away is shown",
+        );
+        await wbCdp.eval(`document.getElementById('pg-erase-confirm-btn').click()`);
         await wbCdp.waitFor<boolean>(
           `(document.getElementById('pg-erasure-receipt')?.textContent || '').includes('Verified 0 residual rows')`,
           15_000,
