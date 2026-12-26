@@ -26,7 +26,7 @@ public final class QuestionFacts {
         FINAL
     }
 
-    /** A text exactly as the PC sends it; the last four have a place to fill in. */
+    /** A text exactly as the PC sends it; those with a {@code %1$s} have a place to fill in. */
     public enum Known {
         ONLY_LOOKS("It only looks. No file is changed."),
         NO_IDEA("I can't tell everything it touches. Read all of it below."),
@@ -47,7 +47,14 @@ public final class QuestionFacts {
         SENT_BRAIN("Yes, what she finds goes to her brain, which is not on this PC"),
         SENT_PAGE("Only to the page that is open"),
         SENT_NOTHING("No, everything stays on your PC"),
+        SENT_NOTHING_NEW("No, nothing new leaves your PC"),
+        SENT_FILE_NOT_BY_HER("Not by her. If this folder is synced, the file goes along."),
+        SENT_CHANGE_NOT_BY_HER("Not by her. If a folder here is synced, the change goes along."),
         SENT_UNKNOWN("I can't tell. Treat it as a yes."),
+        SENT_FILE_ALONG(
+                "Yes. Her file goes into a synced folder (%1$s), so it is copied to that service."),
+        SENT_CHANGE_ALONG(
+                "Yes. This changes a synced folder (%1$s), so the change is copied to that service."),
         UNSEEN("It holds characters that can't be seen. They are written as numbers, like <U+200B>."),
         LARGE_GAP("There is a large gap in it. Read on to the very end."),
         NAME_AS_OPTION(
@@ -83,6 +90,8 @@ public final class QuestionFacts {
     private static final Pattern HOSTS =
             Pattern.compile("[A-Za-z0-9._:\\[\\]-]{1,255}(?:, [A-Za-z0-9._:\\[\\]-]{1,255}){0,2}");
     private static final String AND_OTHERS = " and maybe others";
+    /** The PC has a list of its own of the services; what is no plain name is not one of them. */
+    private static final Pattern SERVICE = Pattern.compile("[A-Za-z]{1,30}(?: [A-Za-z]{1,30})?");
 
     /** The question in one sentence; what she wrote about it herself is {@link #herWords}. */
     public final String title;
@@ -150,6 +159,10 @@ public final class QuestionFacts {
     }
 
     public String sent(Words words) {
+        for (Known known : List.of(Known.SENT_FILE_ALONG, Known.SENT_CHANGE_ALONG)) {
+            String service = placeIn(known, sent);
+            if (SERVICE.matcher(service).matches()) return words.of(known, service);
+        }
         for (Known known : Known.values()) {
             String start = known.english + " (";
             if (!known.name().startsWith("SENT_") || !sent.startsWith(start) || !sent.endsWith(")")) {
@@ -208,6 +221,18 @@ public final class QuestionFacts {
         if (text.length() <= most) return text;
         int end = Character.isHighSurrogate(text.charAt(most - 2)) ? most - 2 : most - 1;
         return text.substring(0, end) + "…";
+    }
+
+    /** What stands at the place of {@code known} in {@code text}; empty when it is another text. */
+    private static String placeIn(Known known, String text) {
+        int place = known.english.indexOf("%1$s");
+        String start = known.english.substring(0, place);
+        String end = known.english.substring(place + "%1$s".length());
+        return text.length() > start.length() + end.length()
+                        && text.startsWith(start)
+                        && text.endsWith(end)
+                ? text.substring(start.length(), text.length() - end.length())
+                : "";
     }
 
     private static String said(String text, Words words) {

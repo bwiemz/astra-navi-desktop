@@ -9,6 +9,7 @@ import {
 } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { isSameOrInsideName, nameOnAnotherMachineSync } from "./pathIdentity.ts";
 
 /**
  * Roadmap v8 Phase `v8.3` Track 1 — Ed25519-Signed Verifiable Mission Envelopes
@@ -468,8 +469,25 @@ export function checkPathWithinMissionEnvelope(
       reason: "Write target path contains NUL byte.",
     };
   }
+  const { allowedWriteRoots } = envelope.payload;
+  const outside = (path: string): EnvelopeWriteBoundsResult => ({
+    allowed: false,
+    normalizedPath: path,
+    matchedRoot: null,
+    reason: `Path "${path}" is outside signed Mission Envelope CoW write bounds [${allowedWriteRoots.join(", ")}].`,
+  });
+  // The user has signed for these folders only: any other place on another machine is told by
+  // its name, and never looked up to find out that it is not in them.
+  const elsewhere = nameOnAnotherMachineSync(trimmed);
+  if (elsewhere !== null) {
+    const signed = allowedWriteRoots.some((root) => {
+      const there = nameOnAnotherMachineSync(root);
+      return there !== null && isSameOrInsideName(elsewhere, there);
+    });
+    if (!signed) return outside(elsewhere);
+  }
   const resolvedCandidate = resolveRealPathWithMissingTail(trimmed);
-  for (const rawRoot of envelope.payload.allowedWriteRoots) {
+  for (const rawRoot of allowedWriteRoots) {
     const resolvedRoot = resolveRealPathWithMissingTail(rawRoot);
     const rel = relative(resolvedRoot, resolvedCandidate);
     const inside =
@@ -484,12 +502,7 @@ export function checkPathWithinMissionEnvelope(
       };
     }
   }
-  return {
-    allowed: false,
-    normalizedPath: resolvedCandidate,
-    matchedRoot: null,
-    reason: `Path "${resolvedCandidate}" is outside signed Mission Envelope CoW write bounds [${envelope.payload.allowedWriteRoots.join(", ")}].`,
-  };
+  return outside(resolvedCandidate);
 }
 
 /** Fails closed with `ENVELOPE_WRITE_OUT_OF_BOUNDS` if `candidatePath` escapes CoW roots. */

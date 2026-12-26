@@ -3,7 +3,7 @@ import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { PRIVATE_PLACE } from "../../shared/undoWords.ts";
-import { isNetworkPath } from "../pathIdentity.ts";
+import { isNetworkPath, networkPathDoNotLook } from "../pathIdentity.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { canonical, isPrivatePath, isSensitivePath } from "../riskRules.ts";
 import { analyzeCommandSnapshotTargets, type SnapshotTarget } from "../shellSnapshotTargets.ts";
@@ -63,8 +63,8 @@ async function realFolder(folder: string): Promise<string | null> {
   return canonical(folder);
 }
 
-/** The place `text` names from `workspace`: the name itself, not what a link there leads to. */
-async function placeOf(text: string, workspace: string, home: string): Promise<string | null> {
+/** `text` in full, as it is named from `workspace`. */
+function wholeName(text: string, workspace: string, home: string): string {
   const written = /^~(?:[\\/]|$)/.test(text)
     ? home + text.slice(1)
     : isAbsolute(text)
@@ -72,7 +72,11 @@ async function placeOf(text: string, workspace: string, home: string): Promise<s
       : sep === "/"
         ? `${workspace}/${text}`
         : resolve(workspace, text);
-  const trimmed = written.replace(sep === "/" ? /(?<=[^/])\/+$/ : /(?<=[^\\/:])[\\/]+$/, "");
+  return written.replace(sep === "/" ? /(?<=[^/])\/+$/ : /(?<=[^\\/:])[\\/]+$/, "");
+}
+
+/** The place `trimmed` names: the name itself, not what a link there leads to. */
+async function placeOf(trimmed: string): Promise<string | null> {
   const name = basename(trimmed);
   if (name === "" || name === "." || name === "..") return realFolder(trimmed);
   const folder = await realFolder(dirname(trimmed));
@@ -118,24 +122,30 @@ export async function planCommandCopies(
   command: string,
   policy: PolicyContext,
   unseenProgram: string | null,
+  when: { beforeYes?: boolean } = {},
 ): Promise<CopyPlan | { unknown: string }> {
   if (unseenProgram !== null) {
     return { unknown: `it may run ${unseenProgram}, which can change any file` };
   }
   const { determinable, candidates, reason, ...more } = analyzeCommandSnapshotTargets(command);
   return determinable
-    ? planUndoCopies(candidates, policy, more)
+    ? planUndoCopies(candidates, policy, { ...more, ...when })
     : { unknown: reason ?? "unknown targets" };
 }
 
 /**
  * `atOnce`: parts of the change run at the same time, so the order of `targets` is not certain.
  * `reads`: the files it may read, which tell how much it writes, about.
+ * `beforeYes`: for a question; nothing on another machine is looked at (`networkPathDoNotLook`).
  */
 export async function planUndoCopies(
   targets: readonly SnapshotTarget[],
   policy: PolicyContext,
-  { atOnce = false, reads = [] }: { atOnce?: boolean; reads?: readonly string[] } = {},
+  {
+    atOnce = false,
+    reads = [],
+    beforeYes = false,
+  }: { atOnce?: boolean; reads?: readonly string[]; beforeYes?: boolean } = {},
 ): Promise<CopyPlan> {
   const home = policy.home ?? homedir();
   const { workspace } = policy;
@@ -149,9 +159,13 @@ export async function planUndoCopies(
     const name = reason === "private" ? PRIVATE_PLACE : path;
     leftOut.set(name, { path: name, reason: NO_COPY[reason] });
   };
+  const mayNotLook = (text: string): boolean =>
+    beforeYes && networkPathDoNotLook(wholeName(text, workspace, home));
+  const find = async (text: string): Promise<string | null> =>
+    mayNotLook(text) ? null : placeOf(wholeName(text, workspace, home));
   const sizeRead = async (text: string): Promise<number> => {
-    if (isNetworkPath(text)) return Infinity;
-    const at = (await placeOf(text, workspace, home)) ?? "";
+    if (isNetworkPath(text) || mayNotLook(text)) return Infinity;
+    const at = (await find(text)) ?? "";
     const info = await stat(at).catch(() => null);
     if (info === null || info.isDirectory() || at === "/dev/null") return 0;
     return info.isFile() ? info.size : Infinity;
@@ -193,7 +207,7 @@ export async function planUndoCopies(
   for (const target of atOnce ? [...targets, ...targets] : targets) {
     const { path: text, way, from = [] } = target;
     if (target.reads) continue;
-    const at = await placeOf(text, workspace, home);
+    const at = await find(text);
     if (at === null) {
       leaveOut(text, "unclear");
       continue;
@@ -210,7 +224,7 @@ export async function planUndoCopies(
     let puts: Stands = "file";
     let movedUncopied = false;
     for (const source of from) {
-      const place = await placeOf(source, workspace, home);
+      const place = await find(source);
       const stands = await sourceAt(source, place, way === undefined);
       if (stands !== "file") puts = stands;
       movedUncopied ||= way === "move" && (place === null || uncopied.has(place));
