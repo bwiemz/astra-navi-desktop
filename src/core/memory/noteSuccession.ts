@@ -80,7 +80,6 @@ const PLAIN_TAIL = new RegExp(
 /** Words that take it back, or put it into another time or a story. */
 const DOUBT =
   /\b(?:but|not|no|never|\w+n['’]t|back|again|aber|nicht|wieder|zurück|return\w*|left(?!\s(?:his|her|their|my)\sjob)|cancel\w*|called\soff|mind|go\shome|unfortunately|father|mother|parents|gap|summer\sjob|war|army|school|stud(?:y|i)\w*|games?|novel|story|film|dream\w*|plan\w*|until|only|temporar\w*|moved|switched)\b/i;
-/** The long pattern costs more to build than all other work of a turn: most notes end here. */
 const isPlainTail = (tail: string): boolean =>
   /^[\s.!]*$/.test(tail) || (PLAIN_TAIL.test(tail) && !DOUBT.test(tail));
 const ONLY_FOR_NOW = /\b(?:because|while|for)\b/;
@@ -89,6 +88,18 @@ const NO_PLACE = /\d|\p{Ll}\p{Lu}/u;
 /** "The standup moved to Friday." */
 const A_TIME = new RegExp(String.raw`^(?:${MONTH}|\p{Lu}\p{Ll}+day)\b`, "u");
 const TALKS_OF_THE_NEWS = /^(?:It|That|This|The\s(?:move|switch|change))\b/u;
+
+/**
+ * Looks for a long pattern only where `word` is found. The patterns here take longer to build
+ * than all other work of a turn, and the first of a day would wait for them.
+ */
+const readWith = (pattern: RegExp, word: RegExp, text: string): RegExpExecArray | null =>
+  word.test(text) ? pattern.exec(text) : null;
+/** Works something out when it is first asked for. */
+function lazily<T>(work: () => T): () => T {
+  let kept: { value: T } | undefined;
+  return () => (kept ??= { value: work() }).value;
+}
 
 const AUX = String.raw`(?:['’](?:s|ve)|\s(?:has|have)|\s(?:was|were)|\s(?:is|are))?(?:\s(?:just|recently|finally|now|already|since)){0,3}`;
 /** "To a new flat in", which says no more than the place after it. */
@@ -193,16 +204,16 @@ function whoDidIt(head: string, names: ReadonlySet<string>): Doer | null {
 /** The home a note tells of. */
 interface Home {
   /** The whole note, folded like a place, and its words. */
-  folded: string;
-  words: ReadonlySet<string>;
+  folded: () => string;
+  words: () => ReadonlySet<string>;
   /** Null when it is not plain whose home it is. */
   subject: NoteSubject | null;
   place: string;
   isRegion: boolean;
   /** What else an older note says, as words. */
-  besides: ReadonlySet<string>;
+  besides: () => ReadonlySet<string>;
   /** For a newer note: that the home is new, and that nothing leaves this open. */
-  news: "plain" | "open" | "none";
+  news: () => "plain" | "open" | "none";
   /** False when only the words "moved to" tell that it is a place. */
   isKnown: boolean;
   from: string;
@@ -219,7 +230,7 @@ interface Change {
   about: ReadonlySet<string>;
   /** "Banks" in "switched banks", which the older note need not say. */
   sort: ReadonlySet<string>;
-  isPlain: boolean;
+  isPlain: () => boolean;
 }
 
 /** What is read from a note, kept with all it was read from: a note changes in place. */
@@ -236,6 +247,8 @@ interface Reading {
 
 const SAYS_NEWS =
   /\b(?:moved|relocated|shifted|switched|changed|migrated|upgraded|replaced|transferred|converted|(?:went|gone)\s+from|liv(?:es?|ing)|based|resides?|gewechselt|wechselten?|umgestiegen|umgestellt|(?:um)?gezogen)\b/i;
+const TELLS_OF_HOME = /moved|relocated|shifted|liv|based|resid/;
+const CHANGED_FROM = /\s(?:from|replaced|von)\s/;
 const LONGEST_READ = 400;
 
 const sentencesOf = (text: string): string[] =>
@@ -264,31 +277,35 @@ function readHome(
   sentence: string,
   names: ReadonlySet<string>,
 ): Omit<Home, "folded" | "words"> | null {
-  const moved = MOVED.exec(sentence);
-  const { head = "", place, said = "", start = "" } = (moved ?? LIVES.exec(sentence))?.groups ?? {};
+  const moved = readWith(MOVED, /moved|relocated|shifted/, sentence);
+  const found = moved ?? readWith(LIVES, /liv|based|resid/, sentence);
+  const { head = "", place, said = "", start = "" } = found?.groups ?? {};
   if (place === undefined || A_TIME.test(place)) return null;
-  const country = COUNTRY.exec(said)?.[0] ?? "";
-  const later = FROM.exec(said.slice(country.length));
+  const country = readWith(COUNTRY, /^\s?[,(]/, said)?.[0] ?? "";
+  const later = readWith(FROM, /^\s?\(?from\s/, said.slice(country.length));
   const tail = said.slice(country.length + (later?.[0].length ?? 0));
   const from = foldPlace(start || (later?.[1] ?? ""));
   const doer = whoDidIt(head, names);
-  const own = doer ? wordsOf(namesOf(doer.subject), names) : new Set<string>();
-  const besides = [...wordsOf(`${head} ${tail.replace(SINCE, "")}`, names)];
   // "Moved to Slack": a name that is not known to be a place has to be told as one.
   const isPlace = isKnown(place) || isKnown(from) || country !== "" || moved === null;
-  const isPlain =
+  const isNews = moved !== null || /\b(?:now|currently)\b/.test(sentence);
+  const isPlain = (): boolean =>
     doer !== null &&
     (isPlace || !NO_PLACE.test(place)) &&
-    isPlainTail(tail) &&
     // "Now lives in Berlin while his flat is renovated"
-    (moved !== null || !ONLY_FOR_NOW.test(tail));
+    (moved !== null || !ONLY_FOR_NOW.test(tail)) &&
+    isPlainTail(tail);
   return {
     subject: doer?.subject ?? null,
     place: foldPlace(place),
     isRegion: placeKinds(place)[0] === "region",
     // An older note that he moved says more than where he lives.
-    besides: new Set([...besides.filter((word) => !own.has(word)), ...(moved ? ["moved"] : [])]),
-    news: !moved && !/\b(?:now|currently)\b/.test(sentence) ? "none" : isPlain ? "plain" : "open",
+    besides: () => {
+      const own = doer ? wordsOf(namesOf(doer.subject), names) : new Set<string>();
+      const words = [...wordsOf(`${head} ${tail.replace(SINCE, "")}`, names)];
+      return new Set([...words.filter((word) => !own.has(word)), ...(moved ? ["moved"] : [])]);
+    },
+    news: lazily(() => (!isNews ? "none" : isPlain() ? "plain" : "open")),
     isKnown: isPlace,
     from,
   };
@@ -301,7 +318,10 @@ function finderOf(value: string): RegExp {
 }
 
 function readChange(sentence: string, names: ReadonlySet<string>): Change | null {
-  const found = CHANGED.exec(sentence) ?? REPLACED.exec(sentence) ?? GEWECHSELT.exec(sentence);
+  const found =
+    readWith(CHANGED, /\sfrom\s/, sentence) ??
+    readWith(REPLACED, /\sreplaced\s/, sentence) ??
+    readWith(GEWECHSELT, /\svon\s/, sentence);
   if (!found) return null;
   const [, head = "", object = "", from = "", to = "", rest = ""] = found;
   const doer = whoDidIt(head, names);
@@ -319,7 +339,7 @@ function readChange(sentence: string, names: ReadonlySet<string>): Change | null
     to: finderOf(to),
     about: wordsOf(`${doer.text} ${isSort ? "" : object} ${scope}`, names),
     sort: wordsOf(isSort ? object : "", names),
-    isPlain: isPlainTail(tail),
+    isPlain: lazily(() => isPlainTail(tail)),
   };
 }
 
@@ -343,17 +363,16 @@ function readingOf(memory: Memory, names: ReadonlySet<string>, namesKey: string)
       others.slice(0, index).some((other) => /\b(?:says?|said|wr[io]tes?|told)\b/.test(other)) ||
       others.slice(index).some((other) => DOUBT.test(other) || TALKS_OF_THE_NEWS.test(other));
     if (home) {
-      const besides = new Set([...home.besides, ...wordsOf(others.join(" "), names)]);
-      const news = isOpen && home.news === "plain" ? "open" : home.news;
+      const { besides, news } = home;
       reading.home = {
         ...home,
-        besides,
-        news,
-        folded: foldPlace(text),
-        words: wordsOf(text, names),
+        besides: lazily(() => new Set([...besides(), ...wordsOf(others.join(" "), names)])),
+        news: isOpen ? () => (news() === "plain" ? "open" : news()) : news,
+        folded: lazily(() => foldPlace(text)),
+        words: lazily(() => wordsOf(text, names)),
       };
     }
-    if (change) reading.change = { ...change, isPlain: change.isPlain && !isOpen };
+    if (change) reading.change = isOpen ? { ...change, isPlain: () => false } : change;
     break;
   }
   const years = text.match(/\b(?:19|20)\d\d\b/g);
@@ -408,16 +427,16 @@ function comparePeopleOf(older: NoteSubject | null, newer: NoteSubject | null): 
 }
 
 function judgeHome(home: Home, news: Home): Verdict {
-  if (home.folded.includes(news.place)) return "none";
+  if (home.folded().includes(news.place)) return "none";
   const who = comparePeopleOf(home.subject, news.subject);
   if (who === "different") return "none";
   const isFromThere = news.from === home.place;
   // A country said after a city may be the same home seen from further away.
   const isWider = news.isRegion && !home.isRegion;
-  if (who === "unsure" || news.news !== "plain") return "unsure";
+  if (who === "unsure" || news.news() !== "plain") return "unsure";
   if (!isFromThere && (news.from !== "" || isWider)) return "unsure";
   if (!news.isKnown) return "it seems";
-  return [...home.besides].every(isIn(news.words)) ? "replaced" : "outdated";
+  return [...home.besides()].every(isIn(news.words())) ? "replaced" : "outdated";
 }
 
 /** Whether an older note tells what these people have or use, with `found` as the thing. */
@@ -448,7 +467,7 @@ function judgeChange(
   if (!found || change.to.test(older.text)) return "none";
   const said = wordsWithout(older.text.replace(change.from, " "));
   if (![...change.about].every(isIn(said))) return "none";
-  if (!change.isPlain) return "unsure";
+  if (!change.isPlain()) return "unsure";
   if ([...said].every((word) => change.about.has(word) || change.sort.has(word))) return "replaced";
   // "Captain works for Deloitte in Frankfurt" is over too, and says more than for whom.
   return isAboutThat(older.text, found, change, names) ? "outdated" : "unsure";
@@ -512,6 +531,28 @@ function* keysOfOlder({ subject }: Home): Iterable<string> {
   }
 }
 
+const wordsIn = (text: string): readonly string[] => text.toLowerCase().match(LETTERS) ?? [];
+
+/**
+ * Tells without reading a note whether it can bear on one of the few that are shown: it has to be
+ * newer than the oldest of them, and tell of a home when one of them does, or of a change from
+ * something one of them names.
+ */
+function bearingOn(shown: readonly Note[]): (memory: Memory) => boolean {
+  const oldest = Math.min(...shown.map(({ savedMs }) => savedMs));
+  const tellOfHome = shown.some(({ reading }) => reading.home !== null);
+  const words = new Set(shown.flatMap(({ memory }) => wordsIn(memory.text)));
+  return ({ text, updatedAt }) => {
+    if (Date.parse(updatedAt) < oldest) return false;
+    if (tellOfHome && TELLS_OF_HOME.test(text)) return true;
+    // The word after "from", or the next when an article stands between.
+    return text
+      .split(CHANGED_FROM)
+      .slice(1)
+      .some((from) => wordsIn(from.slice(0, 200)).slice(0, 2).some(isIn(words)));
+  };
+}
+
 /**
  * Reads what newer notes in `sources` do to the notes in `shown`. `order` breaks the tie
  * between notes saved in the same instant. With `isPastOnly`, only what was replaced is told:
@@ -534,11 +575,14 @@ export function noteSuccession(
     savedMs: Date.parse(memory.updatedAt),
     order: order.get(memory.id) ?? 0,
   });
+  const isNews = (memory: Memory): boolean => takesPart(memory) && SAYS_NEWS.test(memory.text);
+  const mayBearOnShown =
+    shown === sources ? () => true : bearingOn(shown.filter(takesPart).map(noteOf));
   const newest = sources
-    .filter((memory) => takesPart(memory) && SAYS_NEWS.test(memory.text) && mayOvertake(memory))
+    .filter((memory) => isNews(memory) && mayBearOnShown(memory) && mayOvertake(memory))
     .map(noteOf)
     .filter(({ reading: { home, change } }) =>
-      isPastOnly ? home?.news === "plain" || change?.isPlain : home !== null || change !== null,
+      isPastOnly ? home?.news() === "plain" || change?.isPlain() : home !== null || change !== null,
     )
     .sort((a, b) => (isNewer(a, b) ? -1 : 1));
   if (newest.length === 0) return { replacedBy, ages };
