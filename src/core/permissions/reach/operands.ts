@@ -23,9 +23,12 @@ export const SEEN = "\uE004";
 /** `{` where the shell acts on it, and where the shell takes one word for two. */
 export const BRACE = "\uE005";
 export const SPLIT = "\uE006";
+/** Around a number: any name of a list that git prints, by the number that list has on this line. */
+export const LISTED = "\uE007";
 
-const MARK = /[\uE000-\uE006]/;
-const MARKS = /[\uE000-\uE006]/g;
+const MARK = /[\uE000-\uE007]/;
+const MARKS = /[\uE000-\uE007]/g;
+export const FROM_LIST = /\uE007(\d+)\uE007/g;
 
 /** The line without characters that could pass for one of the marks. */
 export function withoutMarks(line: string): string {
@@ -34,6 +37,11 @@ export function withoutMarks(line: string): string {
 
 export function hasMark(word: string): boolean {
   return MARK.test(word);
+}
+
+/** Whether a word is not all known, but only for wildcards the shell acts on. */
+export function isPattern(word: string): boolean {
+  return hasMark(word) && !hasMark(word.replace(/[\uE000-\uE002]/g, ""));
 }
 
 /** Something a command reads, as the command names it. */
@@ -57,8 +65,14 @@ export interface Operand {
   repository?: string;
   /** The files the repository is told to ignore are read as well. */
   ignored?: boolean;
+  /** The program itself leaves out what git is told to ignore. */
+  notIgnored?: true;
+  /** Only what is in a repository inside of this one counts. */
+  inModules?: true;
   /** Names of folders that are left out with all that is in them, wherever below it they are. */
   skips?: readonly string[];
+  /** The last name on the way to it, which a wildcard stands for, is left out like them. */
+  skipsNamed?: true;
   /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
   limits?: Limits;
   /** What git shows: it is git that knows which files that is, whatever is on disk. */
@@ -75,6 +89,8 @@ export interface GitQuestion {
   words: readonly (string | { revision: string })[];
   /** The paths it is kept to; "private" for those the user's rules name, and no others. */
   paths: readonly string[] | "private";
+  /** The paths the line itself keeps it to, for when git is not given the private ones. */
+  within?: readonly string[];
 }
 
 /** A git command that says only the names of files. */
@@ -88,6 +104,20 @@ export interface GitNames extends GitQuestion {
   /** True when git making nothing of it (there is no such revision) says enough. */
   mayFail?: boolean;
 }
+
+/** What a line names in a repository (`v1`, `HEAD:app`), of which git has to say what it is. */
+export interface GitObjects {
+  /** The names, each without the path behind it. */
+  words: readonly string[];
+  /** Git commands that print the ids of what the line takes together (`--tags`). */
+  lists: readonly (readonly string[])[];
+  /** The folder git runs in, and where the repository is when the line says so. */
+  folder: string;
+  gitDir?: string;
+}
+
+/** Like `log`, but newer versions of git run it only with a flag that says so, or not at all. */
+export const WHATCHANGED = "whatchanged";
 
 /** A git command as it can be given by itself. */
 export interface GitLine {
@@ -112,6 +142,11 @@ export interface GitShown {
    * what is not known, as the line may make one first.
    */
   elsewhere: "nothing" | "files" | "unknown";
+  /**
+   * It shows nothing beyond what is judged by its name when each of these is a commit of the
+   * history she is in: any other may be a private folder itself, whose files have other names.
+   */
+  unlessCommits?: GitObjects;
   /** To be given again with what it is to leave out; null when it takes no paths. */
   command: GitLine | null;
 }
@@ -165,7 +200,11 @@ export function locate(
   home: string,
   opened = false,
 ): Target {
-  const written = writtenOut(process.platform === "win32" ? text.replace(/\\/g, "/") : text, home);
+  const plain = text.replace(FROM_LIST, ANY);
+  const written = writtenOut(
+    process.platform === "win32" ? plain.replace(/\\/g, "/") : plain,
+    home,
+  );
   const absolute = isAbsolute(written) || /^[A-Za-z]:\//.test(written);
   const known: string[] = [];
   let rest: string[] = loose && !absolute ? [ANY] : [];

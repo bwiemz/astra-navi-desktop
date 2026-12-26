@@ -476,6 +476,7 @@ export interface UnwrappedSegmentResult {
   rendered: string[];
   innermostTokenLists: ShellToken[][];
   allTokenLists: ShellToken[][];
+  /** The scripts the segment hands to a shell or `eval`, without those that are inside them. */
   nestedScripts: string[];
 }
 
@@ -505,10 +506,13 @@ export function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): Unw
   const allTokenLists: ShellToken[][] = [cur];
   const nestedScripts: string[] = [];
 
-  const mergeResult = (sub: UnwrappedSegmentResult): void => {
+  const mergeInner = (sub: UnwrappedSegmentResult): void => {
     for (const line of sub.rendered) rendered.push(line);
     for (const tl of sub.innermostTokenLists) nestedInnermost.push(tl);
     for (const tl of sub.allTokenLists) allTokenLists.push(tl);
+  };
+  const mergeResult = (sub: UnwrappedSegmentResult): void => {
+    mergeInner(sub);
     for (const s of sub.nestedScripts) nestedScripts.push(s);
   };
 
@@ -517,7 +521,7 @@ export function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): Unw
     for (const rawSeg of splitRawShellSegments(scriptText)) {
       for (const subTokens of shellTokenReadings(rawSeg)) {
         if (subTokens.length > 0) {
-          mergeResult(unwrapShellTokens(subTokens, depth + 1));
+          mergeInner(unwrapShellTokens(subTokens, depth + 1));
         }
       }
     }
@@ -680,32 +684,46 @@ export function unwrapShellTokens(tokens: readonly ShellToken[], depth = 0): Unw
   };
 }
 
-export function extractUnwrappedPipelines(rawCommand: string, depth = 0): ShellToken[][][][] {
-  if (depth >= 8) return [];
-  const pipelines: ShellToken[][][][] = [];
+/** How deep scripts within scripts are followed. */
+const MAX_SCRIPT_DEPTH = 16;
+
+/** How much of the scripts within a line is still followed, in characters; 0 when not all was. */
+export class ScriptBudget {
+  left = 256 * 1024;
+}
+
+/**
+ * The pipelines of a line, wrappers unwrapped, those of each script it hands to a shell in front
+ * of its own. They come one at a time, an empty one ahead of each script, so that whoever judges
+ * a long line can stop in between.
+ */
+export function* unwrappedPipelines(
+  rawCommand: string,
+  budget: ScriptBudget,
+  depth = 0,
+): Generator<ShellToken[][][]> {
+  budget.left = depth === MAX_SCRIPT_DEPTH ? 0 : Math.max(0, budget.left - rawCommand.length);
+  if (budget.left === 0) return;
   for (const rawChain of splitRawShellChains(rawCommand)) {
-    const rawStages = splitRawPipelineStages(rawChain);
     const stageTokenGroups: ShellToken[][][] = [];
-    for (const rawStage of rawStages) {
+    for (const rawStage of splitRawPipelineStages(rawChain)) {
       // Each reading's token lists are variants of the one stage.
       const valid: ShellToken[][] = [];
+      const scripts = new Set<string>();
       for (const tokens of shellTokenReadings(rawStage)) {
         if (tokens.length === 0) continue;
         const res = unwrapShellTokens(tokens, 0);
         valid.push(...res.allTokenLists.filter((tl) => tl.length > 0));
-        for (const script of res.nestedScripts) {
-          for (const nested of extractUnwrappedPipelines(script, depth + 1)) {
-            pipelines.push(nested);
-          }
-        }
+        for (const script of res.nestedScripts) scripts.add(script);
+      }
+      for (const script of scripts) {
+        yield [];
+        yield* unwrappedPipelines(script, budget, depth + 1);
       }
       if (valid.length > 0) stageTokenGroups.push(valid);
     }
-    if (stageTokenGroups.length > 0) {
-      pipelines.push(stageTokenGroups);
-    }
+    if (stageTokenGroups.length > 0) yield stageTokenGroups;
   }
-  return pipelines;
 }
 
 /**

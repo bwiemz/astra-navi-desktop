@@ -154,6 +154,9 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
 /** Names known to be clear that are kept while one command's files are gone through. */
 const MAX_CLEAR_NAMES = 100_000;
 
+/** Folders above a path that are compared with the rules, from the top. */
+const MOST_ABOVE = 100;
+
 /** Where a rule about paths applies. */
 interface RulePlace {
   /** As the user wrote it. */
@@ -441,18 +444,23 @@ export class ExclusionPolicy {
   }
 
   /**
-   * The pattern of the first rule that names `rawPath`: with `within` also of one that names
-   * what is in it, with `lostCase` in any case (see `isExcluded`).
+   * The pattern of the first rule that names `rawPath`: as a `place` also of one that names what
+   * is in it or a folder it is in, with `lostCase` in any case (see `isExcluded`), and with
+   * `asWritten` by its name alone, without a look at where links lead.
    */
   private pathRuleFor(
     rawPath: string,
     includeLocked: boolean,
-    { lostCase = false, within = false }: { lostCase?: boolean; within?: boolean } = {},
+    {
+      lostCase = false,
+      place = false,
+      asWritten = false,
+    }: { lostCase?: boolean; place?: boolean; asWritten?: boolean } = {},
   ): string | null {
     const trimmed = rawPath.trim();
     if (!trimmed) return null;
     const candidates = new Set<string>([trimmed]);
-    for (const v of getCrossSlashAtPlusVariants(trimmed)) {
+    for (const v of asWritten ? [] : getCrossSlashAtPlusVariants(trimmed)) {
       candidates.add(v);
     }
     if (process.platform !== "win32") {
@@ -472,8 +480,10 @@ export class ExclusionPolicy {
       : this.customRules;
     for (const candidate of candidates) {
       const expanded = decodeAndNormalizePathInput(candidate, this.home);
-      const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
-      this.pathsLookedUp?.set(candidate, real);
+      const { logical, real } = asWritten
+        ? { logical: resolve(this.workspace, expanded), real: resolve(this.workspace, expanded) }
+        : canonicalSync(candidate, this.home, this.workspace);
+      if (!asWritten) this.pathsLookedUp?.set(candidate, real);
       const normLogical = normalizePosix(logical, ignoreCase);
       const normReal = normalizePosix(real, ignoreCase);
       const pathVariants = [normLogical, normReal];
@@ -481,7 +491,16 @@ export class ExclusionPolicy {
         const posixDirect = normalizePosix(posix.normalize(expanded), ignoreCase);
         if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
       }
-      if (within) pathVariants.push(...pathVariants.map((p) => `${p}/__astra_excl_probe__`));
+      if (place) {
+        for (const path of [...pathVariants]) {
+          pathVariants.push(`${path}/__astra_excl_probe__`);
+          let end = path.indexOf("/", 1);
+          for (let above = 0; end !== -1 && above < MOST_ABOVE; above += 1) {
+            pathVariants.push(path.slice(0, end));
+            end = path.indexOf("/", end + 1);
+          }
+        }
+      }
       for (const rule of rules) {
         for (const glob of rule.paths) {
           for (const re of this.pathRegExpsFor(glob, ignoreCase)) {
@@ -567,9 +586,18 @@ export class ExclusionPolicy {
     return false;
   }
 
-  /** Whether the user's own rules keep `path` private, or all that is in it. */
+  /** Whether the user's own rules keep `path` private, all that is in it, or a folder it is in. */
   isCustomExcludedPlace(path: string): boolean {
-    return this.hasCustomPathRules() && this.pathRuleFor(path, false, { within: true }) !== null;
+    return this.hasCustomPathRules() && this.pathRuleFor(path, false, { place: true }) !== null;
+  }
+
+  /**
+   * Whether the user's own rules keep `path` private by its name as it is written. A link that
+   * leads to a private place is not seen, nor a path within a text: for more names than can be
+   * looked up on disk.
+   */
+  isCustomExcludedAsWritten(path: string): boolean {
+    return this.pathRuleFor(path, false, { asWritten: true }) !== null;
   }
 
   /** Whether paths that differ only in upper and lower case are the same to the rules. */

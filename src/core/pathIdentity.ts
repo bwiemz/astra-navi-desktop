@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import nodePath from "node:path";
+import { memoInPathCheckScope } from "./pathCheckMemo.ts";
 
 /**
  * One place can have several names. A link is the plain case; the rest only the system
@@ -164,8 +165,9 @@ function linkAnswer(candidate: string, host: PathHost): LinkAnswer {
       return { link: true, target: null };
     }
   };
-  const memo = host === NODE_PATH_HOST ? linkMemo.getStore()?.links : undefined;
-  if (memo === undefined) return ask();
+  if (host !== NODE_PATH_HOST) return ask();
+  const memo = linkMemo.getStore()?.links;
+  if (memo === undefined) return memoInPathCheckScope("link", candidate, ask);
   const known = memo.get(candidate);
   if (known !== undefined) return known;
   const answer = ask();

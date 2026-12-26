@@ -1,10 +1,13 @@
-import { basename, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExclusionPolicy } from "../../exclusionPolicy.ts";
 import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFolders.ts";
-import { commandReach, type Lookup } from "./commandReach.ts";
+import { withPathCheckMemo } from "../../pathCheckMemo.ts";
+import { commandReach } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
-import { findKeptPrivate } from "./keptFiles.ts";
+import { areCommitsHere, findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
+import type { Lookup } from "./lineWords.ts";
+import { lookUp } from "./onDisk.ts";
 import {
   ANY,
   MAX_PATH_LENGTH,
@@ -36,6 +39,35 @@ export function stretches(): () => Promise<void> {
     await nextTurn();
     began = performance.now();
   };
+}
+
+/**
+ * So many of the paths one command names are looked up on disk, at most. It bounds what checking
+ * it costs where the disk is slow, too, as time spent there is no other command's.
+ */
+export const MOST_LOOKED_UP = 4_000;
+
+/**
+ * Calls `look` for one path after the other, as many in one go as there is time for: the folders
+ * above them are mostly the same, and so asked about once. False when it is late before the end.
+ */
+export async function inBatches(
+  paths: Iterable<string>,
+  look: (path: string) => void,
+  isLate: () => boolean,
+  breathe: () => Promise<void>,
+): Promise<boolean> {
+  const left = paths[Symbol.iterator]();
+  let next = left.next();
+  while (next.done !== true) {
+    await breathe();
+    if (isLate()) return false;
+    const end = performance.now() + STRETCH_MS;
+    withPathCheckMemo(() => {
+      for (; next.done !== true && performance.now() < end; next = left.next()) look(next.value);
+    });
+  }
+  return true;
 }
 
 /** From when on what is seen counts for a command, and how long it is waited for. */
@@ -72,15 +104,30 @@ export async function checkCommandReach(
   const { reaches, unread } = commandReach(command, workspace, home);
   const wait: Wait = { since: performance.now(), until };
   let doubt: Finding = { answer: "no" };
-  let late = false;
+  const isLate = (): boolean => performance.now() >= until;
+  const paths = new Set(reaches.flatMap(({ choices }) => choices.flat().map(({ path }) => path)));
+  const places = new Map<string, boolean>();
+  const known = await inBatches(
+    [...paths].filter((path) => path.length <= MAX_PATH_LENGTH).slice(0, MOST_LOOKED_UP),
+    (path) => places.set(path, policy.isCustomExcludedPlace(path)),
+    isLate,
+    breathe,
+  );
+  let late = !known;
   for (const { choices } of reaches) {
     const found: Finding[] = [];
     for (const lookups of choices) {
       let worst: Finding = { answer: "no" };
       for (const lookup of lookups) {
+        if (worst.answer === "private" && worst.sure) break;
+        const isPrivate = places.get(lookup.path);
+        if (isPrivate) {
+          worst = graver(worst, itself(lookup));
+          continue;
+        }
         await breathe();
-        late ||= performance.now() >= until;
-        if (late || (worst.answer === "private" && worst.sure)) break;
+        late ||= isLate() || (isPrivate === undefined && lookup.path.length <= MAX_PATH_LENGTH);
+        if (late) break;
         worst = graver(worst, await findingFor(policy, lookup, wait));
       }
       found.push(worst);
@@ -159,24 +206,57 @@ function refusal(found: Extract<Finding, { answer: "private" }>): ExclusionBlock
   );
 }
 
-async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
-  const { path, rest, unsure, shown } = lookup;
-  if (path.length > MAX_PATH_LENGTH) return { answer: "no" };
+/** What is in a private folder, or one itself: whatever is read there is private. */
+function itself({ path, rest, unsure }: Lookup): Finding {
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
-  // In a private folder, or one itself: whatever is read there is private.
-  if (policy.isCustomExcludedPlace(path)) {
-    return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
-  }
+  return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
+}
+
+async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
+  const { path, shown } = lookup;
+  if (path.length > MAX_PATH_LENGTH) return { answer: "no" };
   if (shown) return shownByGit(policy, lookup, shown, wait);
   return onDisk(policy, lookup, wait);
 }
 
+/** Of so many private places it is found out whether git is told to ignore them. */
+const MOST_IGNORED = 8;
+
 async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
+  const { path, rest } = lookup;
+  // Where to start is known only without a wildcard, and that is gone through at any rate.
+  const notIgnored = lookup.notIgnored && rest.length === 0;
+  const ignored = new Set<string>();
+  for (;;) {
+    const { finding, at } = await placeOnDisk(policy, lookup, wait, ignored);
+    if (at === null || !notIgnored || ignored.size === MOST_IGNORED) return finding;
+    if (hasOtherRules(at) || !(await isIgnoredBelow(path, at, wait.until))) return finding;
+    ignored.add(at);
+  }
+}
+
+/** Whether a file that is not git's may say what is left out at a path, or that it is not. */
+function hasOtherRules(path: string): boolean {
+  const folder = dirname(path);
+  if (folder === path) return false;
+  const files = [".ignore", ".fdignore", ".rgignore"];
+  return files.some((name) => lookUp(join(folder, name)) !== "nothing") || hasOtherRules(folder);
+}
+
+/** The first private place that is taken in, but for the `ignored` ones, and where it is. */
+async function placeOnDisk(
+  policy: ExclusionPolicy,
+  lookup: Lookup,
+  wait: Wait,
+  ignored: ReadonlySet<string>,
+): Promise<{ finding: Finding; at: string | null }> {
   const { path, rest, whole, maxDepth, repository, unsure, mayAppear } = lookup;
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
-  if (maxDepth === 0 || (rest.length === 0 && !whole)) return { answer: "no" };
+  if (maxDepth === 0 || (rest.length === 0 && !whole)) {
+    return { finding: { answer: "no" }, at: null };
+  }
   const taken = takenBy(lookup, policy.ignoresCase);
   const deepest = maxDepth === undefined ? undefined : maxDepth + rest.length;
   const levels = guessed || whole ? deepest : rest.length;
@@ -190,7 +270,8 @@ async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Prom
     followsLinks,
     ...(mayAppear ? { mayAppear } : {}),
     counts: (below, place) => {
-      const answer = taken(below, place);
+      const isOut = ignored.has(place.written) || (lookup.inModules && !isInModule(path, below));
+      const answer = isOut ? "no" : taken(below, place);
       if (answer !== "no") answers.set(place, answer);
       return answer !== "no";
     },
@@ -199,15 +280,19 @@ async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Prom
     answers.get(place) === "yes" && !place.inDependency && !place.absent && unsure !== true;
   const place = places.find(isSure) ?? places[0];
   if (place) {
+    const { pattern, written } = place;
+    const named = shownPath(path, place.path);
     return {
-      answer: "private",
-      sure: isSure(place),
-      place: shownPath(path, place.path),
-      pattern: place.pattern,
-      folder,
+      finding: { answer: "private", sure: isSure(place), place: named, pattern, folder },
+      at: written,
     };
   }
-  return complete ? { answer: "no" } : { answer: "unknown", folder };
+  return { finding: complete ? { answer: "no" } : { answer: "unknown", folder }, at: null };
+}
+
+/** Whether a folder on the way to a place below `path` is a repository of its own. */
+function isInModule(path: string, below: readonly string[]): boolean {
+  return below.some((_, at) => lookUp(join(path, ...below.slice(0, at + 1), ".git")) !== "nothing");
 }
 
 /** Whether a private file is among those git shows, which git knows and the disk does not. */
@@ -242,6 +327,8 @@ async function shownByGit(
     if (!repository) return "no repository";
     return complete ? { answer: "no" } : null;
   };
+  const { unlessCommits: objects } = shown;
+  if (objects && (await areCommitsHere(objects, wait.until))) return { answer: "no" };
   let said = await ask(shown.now);
   if (said !== null && said !== "no repository") {
     if (said.answer === "private" || !shown.later) return said;
@@ -282,7 +369,7 @@ type Taken = "yes" | "maybe" | "no";
 
 /** Tells whether what is looked up takes in a place, by the names on the way to it. */
 function takenBy(
-  { path, rest, whole, lists, maxDepth, repository, limits, skips }: Lookup,
+  { path, rest, whole, lists, maxDepth, repository, limits, skips, skipsNamed }: Lookup,
   ignoresCase: boolean,
 ): (below: readonly string[], place: PrivatePlace) => Taken {
   /** The way from the top of the repository; null when it is outside of that. */
@@ -300,8 +387,8 @@ function takenBy(
     }
     const written = place.written.split("/").slice(-below.length);
     // What the line names itself is not left out, and by its name only a folder is.
-    const passed =
-      below.length === 0 ? [] : written.slice(rest.length, place.folder ? undefined : -1);
+    const from = Math.max(0, rest.length - (skipsNamed ? 1 : 0));
+    const passed = below.length === 0 ? [] : written.slice(from, place.folder ? undefined : -1);
     if (skips && passed.some((name) => skips.includes(name))) return "no";
     let fits: Taken = "yes";
     if (limits && fromTop !== null) {

@@ -3,6 +3,7 @@ import {
   ANY,
   flagNames,
   hasMark,
+  isPattern,
   MAX_NAME,
   ReadArgs,
   SEEN,
@@ -31,7 +32,14 @@ export interface FileReading {
   some?: true;
   /** All that it prints, when the line itself says so. */
   text?: string;
+  /** Commands it runs on what it finds, with `EACH` where the name goes. */
+  runs?: readonly (readonly string[])[];
+  /** The folder it goes to first, and runs them in. */
+  base?: string;
 }
+
+/** Where a command that is run on each file has the name of it. */
+export const EACH = "{}";
 
 const GREP_FLAGS: FlagSpec = {
   short: "efmABCdD",
@@ -63,13 +71,27 @@ const ACK_FLAGS: FlagSpec = {
   long: flagNames(`after-context before-context context max-count output pager match`),
 };
 const FD_FLAGS: FlagSpec = {
-  short: "tedEoScjxX",
+  short: "tedEoScj",
   long: flagNames(
     `type extension max-depth min-depth exact-depth exclude owner size color threads
-     changed-within changed-before base-directory search-path format max-results ignore-file and
-     exec exec-batch path-separator`,
+     changed-within changed-before change-newer-than change-older-than changed-after newer older
+     base-directory search-path format max-results ignore-file and batch-size path-separator`,
   ),
 };
+/** `-x command`, `--exec=command`, and of `-Hx` what stands in front of it. */
+const FD_RUNS = /^(-[^-tedEoScjxX]*)[xX](.*)$|^--exec(?:-batch)?(?:=(.*))?$/s;
+/** What such a command has written where a part of the name goes: `{/}`, `{//}`, `{.}`, `{/.}`. */
+const PART_OF_EACH = /\{(?:\/{1,2}|\/?\.)\}/g;
+/** Flags with which `fd` still says every name it comes by. */
+const FD_SAYS_ALL: ReadonlySet<string> = flagNames(
+  `H hidden I no-ignore no-ignore-vcs no-ignore-parent u unrestricted L follow a absolute-path
+   l list-details 0 print0 p full-path i ignore-case s case-sensitive g glob c color j threads
+   d max-depth E exclude strip-cwd-prefix path-separator base-directory search-path batch-size`,
+);
+/** Flags by which it goes through what git is told to ignore, or by links to anywhere. */
+const FD_EVERYTHING = [
+  "I", "no-ignore", "no-ignore-vcs", "no-ignore-parent", "u", "unrestricted", "L", "follow",
+]; // prettier-ignore
 const TREE_FLAGS: FlagSpec = {
   short: "LPIoHT",
   long: flagNames("filelimit charset timefmt gitfile infofile"),
@@ -108,6 +130,14 @@ const TAR_FLAGS: FlagSpec = {
   complete: new Set(),
 };
 const ZIP_FLAGS: FlagSpec = { short: "btnP" };
+const DIFF_FLAGS: FlagSpec = {
+  short: "xXFILSWUCD",
+  long: flagNames(
+    `exclude exclude-from show-function-line ignore-matching-lines label starting-file width
+     horizon-lines ifdef tabsize line-format palette from-file to-file`,
+  ),
+  complete: new Set(),
+};
 
 /** Flags whose values are no files, of the programs below that read what they are given. */
 const READER_FLAGS: ReadonlyMap<string, FlagSpec> = new Map([
@@ -125,6 +155,8 @@ const READER_FLAGS: ReadonlyMap<string, FlagSpec> = new Map([
   ["nl", { short: "bdfhilnsvw" }],
   ["column", { short: "csNo" }],
   ["awk", { short: "vF", long: flagNames("assign field-separator") }],
+  ["diff", DIFF_FLAGS],
+  ["colordiff", DIFF_FLAGS],
   ["bat", { short: "rlHm", long: flagNames("line-range language highlight-line style theme") }],
 ]);
 /** Programs that show or copy what is in the files they are given. */
@@ -189,6 +221,8 @@ const LEAVING_OUT: ReadonlyMap<string, readonly string[]> = new Map([
   ["bsdtar", ["--exclude"]],
   ["du", ["--exclude"]],
   ["rsync", ["--exclude"]],
+  ["diff", ["-x", "--exclude"]],
+  ["colordiff", ["-x", "--exclude"]],
   ["fd", ["-E", "--exclude"]],
   ["fdfind", ["-E", "--exclude"]],
   ["ls", ["-I", "--ignore"]],
@@ -213,12 +247,24 @@ function skipping(names: readonly string[]): Pick<Operand, "skips"> {
   return skips.length > 0 ? { skips } : {};
 }
 
-/** The names that ripgrep's globs leave out: of two that fit a file the last one counts. */
+/**
+ * The names that ripgrep's globs leave out: of two that fit a file the last one counts, and
+ * `--iglob` comes after all others wherever it stands.
+ */
 function leftOutBy(globs: readonly string[]): string[] {
   const last = globs.findLastIndex((glob) => !glob.startsWith("!"));
   return globs
     .slice(last + 1)
     .map((glob) => glob.replace(/^!\*\*\/([^/]+)\/\*\*$|^!(?:\*\*\/)?([^/]+)\/?$/, "$1$2"));
+}
+
+/** What a search is told to leave out by name. */
+function namesLeftOut(verb: string, read: ReadArgs): string[] {
+  if (verb === "rg") return leftOutBy([...read.values("g", "glob"), ...read.values("iglob")]);
+  if (verb !== "ag") return read.has("include-dir") ? [] : read.values("exclude-dir", "ignore-dir");
+  // Told to search all files, it goes by none of these.
+  const isAll = read.has("a", "t", "u", "all-types", "all-text", "unrestricted");
+  return isAll ? [] : read.values("ignore", "ignore-dir");
 }
 
 /** `grep`, `rg` and their like: a pattern, then files and folders. */
@@ -246,16 +292,14 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
   const depth = numberOf(
     read.values("max-depth", "maxdepth", "depth", ...(verb === "rg" ? ["d"] : [])),
   );
+  const left = skipping(namesLeftOut(verb, read));
   const how = {
     ...(isGrep ? links(read.has("R", "dereference-recursive")) : toldToFollow(verb, read)),
-    ...skipping(
-      verb === "rg"
-        ? leftOutBy(read.values("g", "glob", "iglob"))
-        : read.has("include-dir")
-          ? []
-          : read.values("exclude-dir", "ignore-dir"),
-    ),
+    ...left,
   };
+  // `./*`: of the folders the shell names for it as well, but not of `*/` and `*/.`.
+  const skipsNamed = (text: string): boolean =>
+    isGrep && left.skips !== undefined && isPattern(text) && !/[\\/]\.{0,2}$/.test(text);
   const operands: Operand[] = patternFiles.map((text) => ({ text }));
   // Flags that are known only as the line runs may make it look through folders.
   const mayRecurse = !recursive && args.some((arg) => arg === ANY);
@@ -264,6 +308,7 @@ function search(verb: string, args: readonly string[], input: Input): FileReadin
     operands.push({
       text,
       ...(recursive || mayRecurse ? { whole: true, ...how } : {}),
+      ...(skipsNamed(text) ? { skipsNamed: true } : {}),
       ...(mayRecurse ? { unsure: true } : {}),
       ...(depth === null ? {} : { maxDepth: depth }),
     });
@@ -309,8 +354,15 @@ function find(args: readonly string[]): FileReading {
   for (; at < args.length && !/^(?:-.|[(!,])/.test(args[at] ?? ""); at += 1)
     roots.push(args[at] ?? "");
   if (roots.length === 0) roots.push(HERE);
-  const depthAt = args.indexOf("-maxdepth");
-  const depth = depthAt === -1 ? null : numberOf([args[depthAt + 1] ?? ""]);
+  // What it runs may have flags of the same name, and of its own the last one counts.
+  const own: string[] = [];
+  for (; at < args.length; at += 1) {
+    if (/^-(?:exec|ok)(?:dir)?$/.test(args[at] ?? "")) {
+      while (at < args.length && args[at] !== ";" && args[at] !== "+") at += 1;
+    } else own.push(args[at] ?? "");
+  }
+  const depthAt = own.lastIndexOf("-maxdepth");
+  const depth = depthAt === -1 ? null : numberOf([own[depthAt + 1] ?? ""]);
   return walked(roots, depth, links(follows));
 }
 
@@ -340,20 +392,59 @@ function walked(
 
 const maybe = (operand: Operand): Operand => ({ ...operand, unsure: true });
 
+/** The words of `fd` that are its own, and the commands it is to run on what it finds. */
+function fdRuns(args: readonly string[]): { own: string[]; runs: string[][] } {
+  const own: string[] = [];
+  const runs: string[][] = [];
+  for (let at = 0; at < args.length; at += 1) {
+    const arg = args[at] ?? "";
+    if (arg === "--") return { own: [...own, ...args.slice(at)], runs };
+    const [run, before, short, long] = FD_RUNS.exec(arg) ?? [];
+    if (run === undefined) {
+      own.push(arg);
+      continue;
+    }
+    if (before && before !== "-") own.push(before);
+    const attached = short || long;
+    // All that follows is the command's, flags as well, unless it was written right behind.
+    const end = attached ? at + 1 : args.indexOf(";", at + 1);
+    const words = attached ? [attached] : args.slice(at + 1, end === -1 ? undefined : end);
+    if (words.length > 0) {
+      const isGiven = words.some((word) => word.replace(PART_OF_EACH, EACH).includes(EACH));
+      runs.push(
+        [...words, ...(isGiven ? [] : [EACH])].map((word) => word.replace(PART_OF_EACH, ANY)),
+      );
+    }
+    if (!attached) at = end === -1 ? args.length : end;
+  }
+  return { own, runs };
+}
+
 function fd(args: readonly string[]): FileReading {
-  const read = new ReadArgs(args, FD_FLAGS);
+  const { own, runs } = fdRuns(args);
+  const read = new ReadArgs(own, FD_FLAGS);
   if (read.has("version", "help")) return { operands: [] };
   const named = read.values("search-path");
-  const base = read.values("base-directory");
+  const base = read.values("base-directory").at(-1);
   const folders = named.length > 0 ? named : read.operands.slice(1);
+  const left = read.values("E", "exclude");
+  const how = { ...toldToFollow("fd", read), ...skipping(left) };
   const reading = walked(
-    folders.length > 0 ? folders : base.length > 0 ? base : [HERE],
+    (folders.length > 0 ? folders : [HERE]).map((folder) => inFolder(base ?? "", folder)),
     numberOf(read.values("d", "max-depth", "exact-depth")),
-    { ...toldToFollow("fd", read), ...skipping(read.values("E", "exclude")) },
+    how,
   );
   // It says only the names that fit its pattern, and those may all be elsewhere.
-  if ((read.operands[0] ?? ".") === ".") return reading;
-  return { ...reading, operands: reading.operands.map(maybe) };
+  const saysAll =
+    /^\.?$/.test(read.operands[0] ?? "") &&
+    read.items.every((item) => "operand" in item || FD_SAYS_ALL.has(item.flag)) &&
+    (how.skips?.length ?? 0) === left.length;
+  const operands = reading.operands.map((operand) => ({
+    ...operand,
+    ...(saysAll ? {} : { unsure: true }),
+    ...(read.has(...FD_EVERYTHING) ? {} : { notIgnored: true as const }),
+  }));
+  return { ...reading, operands, runs, ...(base === undefined ? {} : { base }) };
 }
 
 function tar(args: readonly string[]): FileReading {
@@ -376,18 +467,20 @@ function tar(args: readonly string[]): FileReading {
   ); // prettier-ignore
   if (!packs) return { operands: [] };
   const operands: Operand[] = [];
-  const how = {
-    whole: true,
-    ...toldToFollow("tar", read),
-    // Only at the start of a path when it is told so.
-    ...skipping(read.has("anchored") ? [] : read.values("exclude")),
-  };
+  let how: Omit<Operand, "text"> = { whole: true, ...toldToFollow("tar", read) };
+  // Only at the start of a path when it is told so.
+  const isAnchored = read.has("anchored");
+  const left: string[] = [];
   let from = "";
   for (const item of read.items) {
     if ("operand" in item) operands.push({ text: inFolder(from, item.operand), ...how });
     else if (item.flag === "C" || item.flag === "directory")
       from = from.length > MAX_NAME ? ANY : inFolder(from, item.value ?? "");
-    else if (item.flag === "T" || item.flag === "files-from") {
+    else if (item.flag === "exclude" && !isAnchored) {
+      // It holds for what is named after it, and for nothing in front of it.
+      left.push(...(skipping([item.value ?? ""]).skips ?? []));
+      how = { ...how, skips: left.slice() };
+    } else if (item.flag === "T" || item.flag === "files-from") {
       operands.push({ text: inFolder(from, ANY), ...how });
     }
   }
@@ -570,8 +663,14 @@ export function fileReading(
     const read = new ReadArgs(args, READER_FLAGS.get(verb) ?? {});
     const scriptFlags = SCRIPT_FIRST.get(verb);
     const files = read.operands.slice(scriptFlags && !read.has(...scriptFlags) ? 1 : 0);
-    const whole = /^(?:diff|colordiff)$/.test(verb) && read.has("r", "recursive");
-    const how = { whole, ...links(whole && !read.has("no-dereference")) };
+    const isDiff = verb === "diff" || verb === "colordiff";
+    const whole = isDiff && read.has("r", "recursive");
+    const how = {
+      whole,
+      ...links(whole && !read.has("no-dereference")),
+      ...skipping(isDiff ? read.values("x", "exclude") : []),
+    };
+    if (isDiff) files.push(...read.values("from-file", "to-file"));
     // Of a folder that is on one side only it says the name, not what is in it.
     const isEach = read.has("N", "new-file", "unidirectional-new-file");
     const passes = files.length === 0 && input.piped && FILTERS.has(verb);

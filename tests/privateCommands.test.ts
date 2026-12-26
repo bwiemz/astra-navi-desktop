@@ -152,6 +152,36 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
       expect(await repository.answer(`git diff ${paths}`), paths).toMatch(/^Refused/);
     }
     expect(await repository.answer("git diff app docs/../app")).toBe("nothing");
+    // What goes by git's rules is told not to, or finds others when it gets there.
+    for (const command of [
+      "fd -HI . -x cat {}",
+      "fd -u . -x cat {}",
+      "fd --no-ignore-vcs . -x cat {}",
+      "fd . taxes -x cat {}",
+      "echo > .gitignore; fd . -x cat {}",
+      "sed -i /taxes/d .gitignore; fd . -x cat {}",
+      "git rm -qf .gitignore; fd . -x cat {}",
+      "echo '!taxes' > .ignore; fd . -x cat {}",
+      "git ls-files -o | xargs cat",
+      "git ls-files --others --ignored --exclude-standard | xargs cat",
+      "git grep --no-index SSN",
+      "fd . */ -x cat",
+      // Git is told of it all the same.
+      "git add -f taxes; git diff --cached",
+      "git add -Af && git commit -qm x && git show",
+      "git add -f .; git ls-files | xargs cat",
+      "bash -c 'git add -f .'; git diff --cached",
+      "ls | xargs git add --force; git grep --cached SSN",
+      "git stash -a; git stash show -p --include-untracked",
+      "echo > .gitignore; git add .; git diff --cached",
+      "echo '!taxes/' >> .gitignore; git add .; git diff --cached",
+      "rm .gitignore; git add .; git diff --cached",
+      "sed -i /taxes/d .gitignore; git add .; git diff --cached",
+    ]) {
+      expect(await repository.answer(command), command).toSatisfy(namesIt);
+    }
+    repository.put(".ignore", "!taxes\n");
+    expect(await repository.answer("fd . -x cat {}")).toSatisfy(namesIt);
   }, 120_000);
 
   it("is nothing for a folder that is not there, unless the line may bring it back", async () => {
@@ -170,6 +200,31 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
     });
     expect(await away.answer("grep -r SSN .")).toBe("nothing");
     expect(await away.wronglyAnswered("shows what git brings back", namesIt)).toEqual([]);
+  }, 120_000);
+
+  it("is nothing for what git was not told of, unless the line tells it", async () => {
+    const repository = new Repository("untold");
+    repository.history(() => undefined);
+    repository.putPrivate("PRIV");
+    const heading = "shows once git is told of it";
+    expect(await repository.wronglyAnswered(heading, namesIt)).toEqual([]);
+    for (const command of [
+      "git stash list; git diff --cached",
+      "git branch -a; git diff --cached",
+      "git remote -v; git log -p",
+      "git config user.name; git log -p",
+      "bash -c 'git status'; git log -p",
+      "git diff $(git merge-base HEAD v1)",
+      'git log -p --author="$(git config user.name)"',
+      "git show $(git stash list | head -1 | cut -d: -f1)",
+      "git log --oneline $(git tag | tail -1)..HEAD -p",
+      "git reflog; git show",
+      "git diff",
+      "git diff --cached",
+      "git log -p --all",
+    ]) {
+      expect(await repository.answer(command), command).toBe("nothing");
+    }
   }, 120_000);
 
   it("is about the folder a link leads to, for all but the shell's own cd", async () => {

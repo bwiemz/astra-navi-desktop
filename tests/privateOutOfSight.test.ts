@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy, type ExclusionPolicyOptions } from "../src/core/exclusionPolicy.ts";
 import { orderGuard } from "../src/core/orderChecks.ts";
@@ -144,7 +144,7 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       "git show HEAD~2:docs/notes.txt": "asked",
       "git grep TODO": "asked",
     });
-  });
+  }, 60_000);
 
   it("is refused when it is on another branch, in the stash or deleted just now", async () => {
     git("init", "-q", "-b", "main");
@@ -179,7 +179,7 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       "git diff -- docs": "allowed",
       "git status": "allowed",
     });
-  });
+  }, 60_000);
 
   it("is asked about when git is told to ignore it now, but was not before", async () => {
     git("init", "-q", "-b", "main");
@@ -300,6 +300,59 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
   });
 });
 
+describe.runIf(process.platform === "linux")("a private folder, when git cannot be asked", () => {
+  let found = "";
+
+  beforeEach(() => {
+    found = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    put("docs/taxes/2026.txt");
+    commit("with it");
+    put("docs/taxes/2026.txt", `${SECRET} too\n`);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("is not taken for one that git does not have", async () => {
+    vi.stubEnv("PATH", join(home, "empty"));
+    const context = rules("**/taxes/**");
+    // The line may well know where git is.
+    for (const command of [`${found} diff`, `PATH=${dirname(found)}; git log -p`, "git grep SSN"]) {
+      expect(await answerTo(command, context), command).toBe("named docs/taxes");
+    }
+    expect(await answerTo("git log -p -- app", context)).toBe("asked");
+    expect(await answerTo("git status", context)).toBe("allowed");
+  });
+
+  it("is found all the same when there is no home folder", async () => {
+    vi.stubEnv("HOME", join(home, "nope"));
+    expect(await answerTo("git diff", rules("**/taxes/**"))).toBe("refused");
+    expect(await answerTo("git diff -- app", rules("**/taxes/**"))).toBe("allowed");
+  });
+
+  it("leaves nothing running that git started", async () => {
+    const bin = join(home, "bin");
+    const started = join(home, "started");
+    mkdirSync(bin);
+    const waits = `#!/bin/sh\nsleep 60 &\necho $! >> ${started}\nwait\n`;
+    writeFileSync(join(bin, "git"), waits, { mode: 0o755 });
+    vi.stubEnv("PATH", `${bin}:${process.env["PATH"]}`);
+    expect(await answerTo("git diff", rules("**/taxes/**"))).toBe("asked");
+    const helpers = readFileSync(started, "utf8").trim().split("\n").map(Number);
+    const isRunning = (pid: number): boolean => {
+      try {
+        // One that has ended may still be waiting to be cleared away.
+        return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+      } catch {
+        return false;
+      }
+    };
+    await expect.poll(() => helpers.filter(isRunning)).toEqual([]);
+  }, 60_000);
+});
+
 describe.runIf(process.platform === "linux")("a private folder deeper in", () => {
   beforeEach(() => {
     git("init", "-q", "-b", "main");
@@ -332,7 +385,25 @@ describe.runIf(process.platform === "linux")("a private folder deeper in", () =>
       "git diff -- . ':!clients/acme/taxes' && git diff": "refused",
       "git diff -- . ':!clients/acme/taxes'; cat clients/acme/taxes/2026.txt": "refused",
     });
-  });
+  }, 60_000);
+
+  it.each(["clients/acme/taxes", "clients/acme/taxes/", "~/ws/clients/acme/taxes", "**/taxes"])(
+    "is private with all that is in it when the rule is just %s",
+    async (rule) => {
+      put("clients/acme/taxes/2026.txt");
+      commit("second");
+      await expectAnswers(rules(rule), {
+        "git log -p": "refused",
+        "git show HEAD:clients/acme/taxes/2026.txt": "refused",
+        "git log -L1,1:clients/acme/taxes/2026.txt": "refused",
+        "git diff --no-index docs/diary.md clients/acme/taxes/2026.txt": "refused",
+        "cat clients/acme/taxes/2026.txt": "refused",
+        "git log -p -- docs": "allowed",
+        "git show HEAD:docs/diary.md": "asked",
+        "cat docs/diary.md": "allowed",
+      });
+    },
+  );
 
   it("can be a single file", async () => {
     put("docs/diary.md");

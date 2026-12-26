@@ -2,9 +2,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
-import type { PrivacyDoubt } from "../src/core/permissions/reach/privateReach.ts";
+import { MOST_LOOKED_UP, type PrivacyDoubt } from "../src/core/permissions/reach/privateReach.ts";
 import { checkToolCallExclusions } from "../src/core/permissions/exclusionCheck.ts";
 import { commandReach } from "../src/core/permissions/reach/commandReach.ts";
 import { takingOf } from "../src/core/permissions/reach/operands.ts";
@@ -135,7 +135,7 @@ describe("a line that takes too much to look into", () => {
       Array.from({ length: size }, (_, i) => make(i)).join(" ");
     for (const line of [
       `git log ${some(9_000, (i) => `v${i}`)}`,
-      `git diff ${some(9_000, (i) => `':!d${i}'`)}`,
+      `git diff -- ${some(9_000, (i) => `':!d${i}'`)}`,
       `mkdir ${some(9_000, (i) => `d${i}`)}`,
       `cp ${some(9_000, (i) => `d${i}`)} x`,
     ]) {
@@ -146,6 +146,29 @@ describe("a line that takes too much to look into", () => {
     }
   });
 
+  it("is not looked up on disk for all that it names", async () => {
+    const exclusionPolicy = new ExclusionPolicy({ home, workspace });
+    exclusionPolicy.addRule({ paths: ["taxes/**"], urls: [], apps: [] });
+    const context = { workspace, home, exclusionPolicy };
+    const lookingUp = [
+      vi.spyOn(exclusionPolicy, "isCustomExcluded"),
+      vi.spyOn(exclusionPolicy, "isCustomExcludedPlace"),
+    ];
+    const names = Array.from({ length: MOST_LOOKED_UP + 1_000 }, (_, i) => `a/d${i}`).join(" ");
+    const check = (command: string): Promise<PrivacyDoubt | null> =>
+      checkToolCallExclusions("run_command", { command, why: "t" }, context, 60_000);
+    for (const line of [`cp ${names} x`, `cat ${names}`, `prettier --write ${names}`]) {
+      expect((await check(line))?.notice, line.slice(0, 40)).toMatch(/keeps private\.$/);
+      const looked = lookingUp.reduce((sum, { mock }) => sum + mock.calls.length, 0);
+      expect(looked, line.slice(0, 40)).toBeLessThanOrEqual(2 * MOST_LOOKED_UP);
+      for (const spy of lookingUp) spy.mockClear();
+    }
+    // By its name, one that is private is still seen among them.
+    await expect(check(`cat ${names} taxes/2026.txt`)).rejects.toMatchObject({
+      code: "EXCLUSION_BLOCKED",
+    });
+  }, 30_000);
+
   it("does not keep anything else from having its turn", async () => {
     let turns = 0;
     const counting = setInterval(() => (turns += 1), 0);
@@ -153,6 +176,33 @@ describe("a line that takes too much to look into", () => {
     await doubtAbout(files.map((file) => `cat ${file}`).join("; "), [], 1_000);
     clearInterval(counting);
     expect(turns).toBeGreaterThan(5);
+  });
+
+  it("is read once, however its parts are repeated or put within each other", async () => {
+    for (const line of [
+      `${"eval ".repeat(15)}cat docs/api.md`,
+      `echo ${"1".repeat(120_000)}`,
+      `python3 -c "${"walkdir".repeat(17_000)}"`,
+      `awk '${"print.".repeat(19_000)}' docs/a.md`,
+    ]) {
+      const { user, system } = process.cpuUsage();
+      expect(await doubtAbout(line), line.slice(0, 40)).toBeNull();
+      const used = process.cpuUsage({ user, system });
+      expect((used.user + used.system) / 1e6, line.slice(0, 40)).toBeLessThan(1);
+    }
+  });
+
+  it("is followed into scripts within scripts, or put to the user", async () => {
+    for (const depth of [1, 3, 15]) {
+      const refused = doubtAbout(`${"eval ".repeat(depth)}cat taxes/2026.txt`);
+      await expect(refused, `${depth}`).rejects.toMatchObject({ code: "EXCLUSION_BLOCKED" });
+    }
+    for (const depth of [17, 40, 9_900]) {
+      const before = process.memoryUsage().heapUsed;
+      const doubt = await doubtAbout(`${"eval ".repeat(depth)}cat docs/api.md`);
+      expect(doubt?.notice, `${depth}`).toMatch(/"taxes\/\*\*" keeps private\.$/);
+      expect(process.memoryUsage().heapUsed - before, `${depth}`).toBeLessThan(300e6);
+    }
   });
 
   it("may well be long when it is simple", async () => {
