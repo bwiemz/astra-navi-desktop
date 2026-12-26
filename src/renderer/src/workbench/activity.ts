@@ -4,7 +4,9 @@ import {
   MAX_ACTIVITY,
   type ActivityEntry,
   type ActivityPage,
+  type ActivityUndoState,
   type EverydayBridge,
+  type EverydayResult,
 } from "../../../shared/everyday.ts";
 import {
   button,
@@ -30,7 +32,7 @@ import { icon, type IconName } from "./icons.ts";
  */
 
 export interface ActivityHandlers {
-  readonly everyday: Pick<EverydayBridge, "listActivity" | "undoActivity">;
+  readonly everyday: Pick<EverydayBridge, "listActivity" | "undoActivity" | "undoingActivity">;
   setStatus(message: string): void;
 }
 
@@ -45,13 +47,18 @@ export interface ActivityView {
 const TONE_ICON: Record<ActivityTone, IconName> = { ok: "check", calm: "x", problem: "warn" };
 const TAKEN_BACK = {
   possible: "",
+  underWay: "Being taken back right now",
+  cutOff: "The undo was cut off. Press Undo again to finish it.",
   partly: "Taken back in part",
   undoneInPart: "Taken back in part",
   undone: "Taken back",
 } as const;
+const ON_OFFER: ReadonlySet<ActivityUndoState> = new Set(["possible", "cutOff", "partly"]);
 /** The undo that is still on offer. */
 const undoOf = ({ undo }: ActivityEntry): ActivityEntry["undo"] =>
-  undo?.state === "possible" || undo?.state === "partly" ? undo : undefined;
+  undo && ON_OFFER.has(undo.state) ? undo : undefined;
+/** So often it is asked how far an undo that he waits for is. */
+const PROGRESS_EVERY_MS = 1_000;
 /** Longer details are cut to this until he asks for the rest. */
 const DETAIL_CHARS = 160;
 
@@ -112,6 +119,24 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
   list.appendChild(loadingState());
   more.hidden = true;
 
+  /** Undoes a change, and says now and then how far it is while he waits. */
+  const takeBack = async (id: string): Promise<EverydayResult> => {
+    let waits = true;
+    const tell = async (): Promise<void> => {
+      const far = await handlers.everyday.undoingActivity(id).catch(() => null);
+      if (waits && far?.ok) handlers.setStatus(far.message);
+    };
+    const timer = setInterval(() => void tell(), PROGRESS_EVERY_MS);
+    try {
+      return await handlers.everyday.undoActivity(id);
+    } catch {
+      return { ok: false, message: "That did not get through. Try again." };
+    } finally {
+      waits = false;
+      clearInterval(timer);
+    }
+  };
+
   const rows = new Map<string, { entry: ActivityEntry; signature: string; node: HTMLElement }>();
   const rowFor = (entry: ActivityEntry): HTMLElement => {
     const signature = JSON.stringify(entry);
@@ -147,9 +172,7 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
             about: `${words.title}, ${entry.detail}`,
           },
           async () => {
-            const result = await handlers.everyday
-              .undoActivity(undo.id)
-              .catch(() => ({ ok: false, message: "That did not get through. Try again." }));
+            const result = await takeBack(undo.id);
             handlers.setStatus(result.message);
             await reload();
           },

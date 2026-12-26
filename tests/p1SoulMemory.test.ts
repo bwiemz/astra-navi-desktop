@@ -1513,6 +1513,14 @@ describe("V-5a: 0-VRAM Pure-CPU Vocal Tone Empathy Classifier & Brain [tone] asi
       expect(brain.resolvePromptTier()).toBe("large");
       expect(brain.instructions()).not.toBe(defaultPrompt);
       expect(brain.instructions()).toContain("expanding smoothly");
+      // The same model by its catalog name: not a word of her instructions is another.
+      const large = brain.instructions();
+      await config.update({ brain: "qwen3.8-27b" });
+      expect(brain.instructions()).toBe(large);
+      await config.update({ brain: "standard" });
+      const standard = brain.instructions();
+      await config.update({ brain: "qwen3.5-9b" });
+      expect(brain.instructions()).toBe(standard);
     } finally {
       await brain.dispose();
     }

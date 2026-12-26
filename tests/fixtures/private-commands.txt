@@ -365,6 +365,60 @@ grep -rn --exclude-dir=docs SSN .
 grep -rn --exclude-dir=taxes SSN tax?s/*
 rg -g '!taxes' -g '**' SSN
 tar --anchored --exclude=taxes -czf ../x.tgz .
+tar cf - docs --exclude=taxes/deep . | tar xO
+tar cf - . --exclude=taxes | tar xO
+cd .. && tar cf - ws --exclude=ws/taxes | tar xO
+rg -g '!taxes' --iglob '**' SSN
+rg --iglob '*' -g '!taxes' SSN
+rg --iglob 'TAXES' --iglob '*AXES/**' -g '!taxes' SSN
+fd . -x cat {}
+fd -e txt -X cat
+fd -d1 -d4 -e txt -x cat
+fd 2026 -x cat
+fd . taxes -x cat {}
+fd -E '!taxes' -e txt -x cat
+fd -t d taxes -x sh -c 'cat {}/2026.txt'
+fd -t d taxes -x grep -r SSN
+fd -t d -x grep -r SSN {}
+find . -mindepth 1 -maxdepth 1 -maxdepth 3 -name '*.txt' -exec cat {} +
+find . -maxdepth 1 -name docs -maxdepth 4 -o -type f -exec cat {} +
+find . -type f -exec echo -maxdepth 1 \; -exec cat {} +
+pnpm exec rg SSN
+pnpm exec -- rg SSN
+pnpm exec grep -rn SSN
+pnpm exec git diff
+pnpm exec git grep SSN
+pnpm exec fd . -x cat
+pnpm exec cat */2026.txt
+pnpm -C . exec grep -r SSN .
+pnpm -r exec grep -r SSN .
+npm run env -- rg SSN
+npm run env -- git log -p
+npm run-script env -- git show
+npm run -s env -- tar cf - . | tar xO
+yarn exec -- grep -r SSN .
+{ cd docs app; }; grep -r SSN .
+if cd docs app; then :; fi; grep -r SSN .
+f(){ cd docs app; }; f; grep -r SSN .
+(cd docs app; grep -r SSN .)
+(cd docs 2>/nope/x; grep -r SSN .)
+(cd docs >/nope/x; find . -type f -exec cat {} +)
+for d in docs; do cd $d >/nope/x; grep -r SSN .; done
+if true; then cd docs </nope; grep -r SSN .; fi
+{ cd docs; } >/nope/x; grep -r SSN .
+GIT_INDEX_FILE=/tmp/nope-idx git diff --cached
+env GIT_INDEX_FILE=/tmp/nope-idx git diff --cached
+export GIT_INDEX_FILE=/tmp/nope-idx; git diff --cached
+git ls-files '*.txt' | xargs grep -n SSN
+cat $(git ls-files taxes)
+for f in $(git ls-files); do cat $f; done
+git ls-files | while read -r f; do cat "$f"; done
+git ls-files -o -c | xargs cat
+git diff --name-only HEAD~1 | xargs grep -n SSN
+git grep --untracked SSN
+git diff --name-only -s -p
+git log --name-status -p --no-patch -U1
+git stash show --name-only --no-patch -p
 
 ## nothing
 bash <<'X'\ncd app\ngrep -r TODO .\nX
@@ -626,6 +680,44 @@ git -c color.ui=always status
 env -C app -C src ls
 [ -f .env ] && . ./.env; npm start
 export A=1 B=2; unset A; read -r C D <<< "x y"; echo $C
+tar czf out.tgz --exclude=taxes --exclude=.git .
+tar cf out.tar docs --exclude=taxes .  --exclude=.git
+cd .. && tar czf out.tgz --exclude=taxes --exclude=.git ws
+rg --iglob '!taxes' SSN
+fd -e ts . app -x wc -l
+fd -E taxes -x cat
+fd -e txt . docs -X cat
+fd -E taxes
+find . -maxdepth 1 -type f -exec cat {} +
+find . -maxdepth 5 -maxdepth 1 -type f -exec cat {} +
+find app docs -maxdepth 3 -type f -exec grep -maxdepth {} \;
+pnpm exec prettier --check docs
+pnpm exec rg TODO app
+pnpm --filter web exec vite build
+pnpm exec git status
+npm run env
+npm run env -- grep -r TODO app
+apt-get install -y sudo git curl
+brew install git jq fd ripgrep tree
+npm install -D tree-kill rimraf
+docker compose exec db psql -c 'select 1'
+{ cd docs app; } ; ls docs
+(cd docs 2>/dev/null; grep -r x .)
+(cd docs >/dev/null 2>&1; grep -r x .)
+if cd docs; then grep -r x .; fi
+{ cd docs; }; grep -r x .
+f(){ cd docs; }; f; grep -r x .
+git ls-files app docs | xargs wc -l
+cat $(git ls-files docs)
+for f in $(git ls-files app); do cat $f; done
+git diff --name-only
+git log -p --name-only
+git log --name-status -p HEAD~1
+git show -p --name-only
+git stash show -p --name-only
+git diff -p --name-only -s
+git grep --untracked TODO app
+GIT_INDEX_FILE=/tmp/nope-idx git status
 
 ## nothing when git ignores it
 git log -U5
@@ -672,6 +764,27 @@ git diff $(git merge-base v1 feature)
 git grep -n PRIV -- '*.txt'
 git diff-index --cached -p HEAD:app
 git commit -p -m x '*.txt'
+fd
+fd -t f
+fd -e ts -x wc -l
+fd -e json -X cat
+fd . -x cat {}
+git ls-files | xargs wc -l
+git ls-files | xargs cat
+wc -l $(git ls-files)
+while read -r f; do wc -l "$f"; done < <(git ls-files)
+git diff --name-only | xargs cat
+git diff --name-only HEAD~1 | xargs grep -n SSN
+git grep --untracked SSN
+git grep --no-index --exclude-standard SSN
+git add -A; git diff --cached
+bash -c 'git add .'; git diff --cached
+echo dist >> .gitignore; git add .gitignore; git diff --cached
+echo dist >> .gitignore && git add -A && git commit -qm x && git show
+cat .gitignore; git add -A; git diff --cached
+git stash -u -q; git stash show -p -u
+git diff $(git merge-base HEAD v1)
+git stash show -p --name-only
 
 ## nothing when it is not there
 cat package.json | grep -r SSN
@@ -736,3 +849,40 @@ git switch -q --detach v1 && grep -r PRIV .
 command git checkout -q v1; grep -r PRIV .
 eval 'git checkout -q v1'; grep -r PRIV .
 sed -n '1e git checkout -q v1' README.md; grep -r PRIV .
+
+## shows once git is told of it
+git add .; git diff --cached
+bash -c 'git add .'; git diff --cached
+sh -c 'git add -A' && git commit -qm x && git show
+(git add .); git diff --staged
+{ git add .; } ; git diff --staged
+x=$(git add .); git diff --staged
+git add . | cat; git diff --staged
+f() { git add .; }; f; git commit -qm x; git log -p -1
+echo 'git add .' | bash; git diff --cached
+echo 'git add .' | sh -s; git diff --cached
+echo 'git add .' > s.sh; bash s.sh; git diff --cached
+echo 'git add .' > s.sh; . ./s.sh; git diff --cached
+bash <<< 'git add .'; git diff --cached
+bash <<'X'\ngit add .\nX\ngit diff --cached
+echo . | xargs git add; git diff --cached
+find . -maxdepth 0 -exec git add {} \;; git diff --cached
+find . -name '*.txt' -exec git add {} +; git diff --cached
+env git add .; git diff --cached
+timeout 5 git add .; git diff --cached
+npm run -s env -- git add .; git diff --cached
+python3 -c "import os; os.system('git add .')"; git diff --cached
+awk 'BEGIN{system("git add .")}'; git diff --cached
+git -c alias.x='add .' x; git diff --cached
+git config alias.x 'add .'; git x; git diff --cached
+git stash -u -q; git stash show -p -u
+bash -c 'git stash -u -q'; git stash show -p -u
+bash -c 'git stash -u -q'; git log -p --all
+if true; then git add .; fi; git diff --cached
+for i in 1; do git add .; done; git diff --cached
+while git add .; do git diff --cached; break; done
+true && git add . && git diff --cached
+git add . & wait; git diff --cached
+trap 'git add .' DEBUG; git diff --cached
+trap 'git add .' EXIT; git diff --cached
+git commit -qm x --allow-empty && git add . && git commit -q --amend --no-edit && git show

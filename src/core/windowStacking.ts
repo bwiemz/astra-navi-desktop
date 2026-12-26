@@ -229,3 +229,24 @@ export function readableParts(
     .flatMap((part) => onDesktop(part, layout) ?? [])
     .flatMap((part) => subtractRects(part, above));
 }
+
+/**
+ * The layer of a window on a tiling desktop (Hyprland, Sway): tiled windows lie under floating
+ * ones, pinned ones over both. `place` (0 to 1) is where a floating window stands in the
+ * desktop's list, which holds them bottom first. Beside a full-screen window that no longer
+ * tells: older floating windows are under it, newer ones over it, so all of them share its layer.
+ */
+export function tilingLayer(w: {
+  floating: boolean;
+  fullScreen: boolean;
+  besideFullScreen: boolean;
+  pinned?: boolean;
+  overlayWorkspace?: boolean;
+  place: number;
+}): number {
+  const base = w.overlayWorkspace ? 3 : 0;
+  if (w.pinned) return base + 2 + w.place;
+  if (w.fullScreen) return base + 1;
+  if (!w.floating) return base;
+  return base + 1 + (w.besideFullScreen ? 0 : w.place);
+}

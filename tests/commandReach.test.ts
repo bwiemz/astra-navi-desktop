@@ -197,7 +197,6 @@ const REFUSED = {
     "git log -c -p",
     "git log --patch-with-stat",
     "git diff --stat -p",
-    "git whatchanged -p",
     "git diff-tree -p HEAD",
     "git format-patch -1 --stdout",
     "git status -vv",
@@ -414,6 +413,15 @@ describe.skipIf(!onPosix)("a private folder that a command reads without naming 
     },
     120_000,
   );
+
+  // Since 2.51 git refuses to run this one unless it is told with a flag that older ones do not know.
+  it("is asked of the git she has where one version runs a command and another does not", async () => {
+    const lines = ["git whatchanged -p", "git whatchanged --i-still-use-this -p"];
+    const answers = await Promise.all(lines.map((line) => answerTo(line)));
+    expect([...answers].sort()).toEqual(["left", "refused"]);
+    if (process.platform !== "linux") return;
+    expect(answers.map((answer) => answer === "refused")).toEqual(lines.map(showsThePrivateText));
+  });
 
   it("is named by where it is when the rule only gives its name", async () => {
     const anywhere = { ...ruled, exclusionPolicy: policy("**/taxes/**") };

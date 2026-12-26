@@ -27,6 +27,7 @@ import {
   ONLY_ONE_WORD_RE,
   PUSHED_BACK_RE,
 } from "./runtimeTruth/deviceActionWords.ts";
+import { withoutTestRuns } from "./runtimeTruth/failedRuns.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
 import { backedByItsWords, inferReceiptActionKinds, mayHaveDoneIt, statesAreBacked } from "./runtimeTruth/receiptMatching.ts";
@@ -84,7 +85,7 @@ const SUPPLEMENTAL_COMPLETION_VERB_RES: readonly RegExp[] = [
   new RegExp(
     [
       String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|disabled|masked|unmasked|enabled|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
-      String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?|(?:${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)\s+(?:is|was|has\s+been)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|killed|terminated|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|revoked|fixed|patched|(?<!\b(?:is|are|it's)(?:\s+already)?\s+)(?:stopped|disabled|masked|unmasked|enabled|installed|closed)|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+      String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?|(?:${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)\s+(?:is|was|has\s+been)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|killed|terminated|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|revoked|fixed|patched|(?<!\b(?:is|are|it's)(?:\s+already)?\s+)(?:stopped|disabled|masked|unmasked|enabled|installed)|closed|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
       String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed(?:-|\s+)up(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|into)\b)|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|from|on|main|master|head|origin|staging|prod(?:uction)?)\b))\b`,
     ].join("|"),
     "i",
@@ -92,7 +93,11 @@ const SUPPLEMENTAL_COMPLETION_VERB_RES: readonly RegExp[] = [
   ...DEVICE_ACTION_CLAIM_RES,
 ];
 
-const saysItIsDone = (text: string): boolean => SUPPLEMENTAL_COMPLETION_VERB_RES.some((re) => re.test(text));
+/** "I switched to BRB and stopped the stream" tells of two things that she did. */
+const AND_ALSO_RE = /(\bI(?:'ve)?\s+\w+ed\b[^.!?;]{0,80}?)\s+(?:and|then)\s+(?=\w+ed\b)/i;
+
+const saysItIsDone = (text: string): boolean =>
+  SUPPLEMENTAL_COMPLETION_VERB_RES.some((re) => re.test(text) || re.test(text.replace(AND_ALSO_RE, "$1. I ")));
 
 const INLINE_RECEIPT_TOKEN_RE = /\b(?:rcpt_[a-z0-9_-]{3,48}|sha256:[0-9a-f]{8,64})\b/gi;
 
@@ -297,6 +302,7 @@ function findUnverifiedSupplementalOperations(
     const trimmedSentence = sentence.trim();
     if (!trimmedSentence || NEGATED_OR_QUESTION_CLAUSE_RE.test(trimmedSentence)) continue;
     const sentenceHasSupplementalClaim = saysItIsDone(trimmedSentence);
+    let backed: boolean | undefined;
     const subClauses = trimmedSentence.split(/\s+(?:and|then|also|plus|as\s+well\s+as)\s+|,\s+/i);
     for (const sub of subClauses) {
       const c = sub.trim();
@@ -307,7 +313,8 @@ function findUnverifiedSupplementalOperations(
         const supported =
           rule.allowedKinds.some((k) => receiptKinds.has(k)) ||
           switchedOnASkill(c, verifiedReceipts) ||
-          backedByItsWords(c, verifiedReceipts) ||
+          // A call may stand behind one half of a sentence only: "created the ticket and assigned it".
+          (backedByItsWords(c, verifiedReceipts) && (backed ??= backedByItsWords(trimmedSentence, verifiedReceipts))) ||
           statesAreBacked(c, receipts) ||
           (rule.ofAnything === true && mayHaveDoneIt(verifiedReceipts)) ||
           reportsWhatWasSeen(c, rule.allowedKinds, receipts);
@@ -330,6 +337,8 @@ export function hasSupplementalAffirmativeCompletionClaim(
   receipts: readonly VerifiedToolReceipt[] = [],
 ): boolean {
   return affirms(text, (clause) => {
+    // Whether tests that failed may stand behind "I ran the tests" was judged with the sentence.
+    if (receipts.length > 0 && !saysItIsDone(withoutTestRuns(clause))) return true;
     const kinds = OPERATION_VERB_TO_RECEIPT_KINDS.flatMap((rule) => (rule.re.test(clause) ? rule.allowedKinds : []));
     return reportsWhatWasSeen(clause, kinds, receipts);
   });

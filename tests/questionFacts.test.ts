@@ -21,7 +21,13 @@ import { matchesPattern, readCommand } from "../src/core/questionFacts/commandRe
 import { lookAtPicks } from "../src/core/questionFacts/diskLook.ts";
 import { buildActionPreview, SENSITIVE_REASON } from "../src/core/riskRules.ts";
 import { annotateApprovalCard } from "../src/core/station/types.ts";
-import { questionFactRows, type QuestionFacts } from "../src/shared/questionFacts.ts";
+import {
+  questionFactRows,
+  SENT,
+  SENT_ALONG,
+  UNDO,
+  type QuestionFacts,
+} from "../src/shared/questionFacts.ts";
 
 const posixOnly = process.platform !== "win32";
 const HOME = "/home/kim";
@@ -174,10 +180,33 @@ describe("can it be undone: only a certain yes is a yes", () => {
     ["a link is made before it is written through", "ln -s ~/notes y && echo x > y/a.txt"],
     ["a folder is copied to where it writes", "cp -r ~/notes y; echo x > y/a.txt"],
   ])("does not say that a copy is kept when %s", (_why, command) => {
-    expect(facts(command, { copyKept: true }).undo).toMatchObject({
-      answer: "unknown",
-      text: CANT_UNDO,
-    });
+    // cmd.exe takes no `'` for a quote, so on Windows the rules read what stands in them too. A
+    // deletion found there makes the answer the worse one, and never a better one.
+    const found = !posixOnly && command.includes("$(rm ");
+    expect(facts(command, { copyKept: true }).undo).toMatchObject(
+      found ? UNDO.final : { answer: "unknown", text: CANT_UNDO },
+    );
+  });
+
+  it("goes by the shell that the command would run in, and is only ever more careful", () => {
+    const own = process.platform;
+    const undoOn = (platform: NodeJS.Platform, command: string): string => {
+      Object.defineProperty(process, "platform", { value: platform });
+      try {
+        const place = { startsIn: `${HOME}/workspace`, home: HOME, searchPath: "/usr/bin" };
+        return commandFacts(command, place, ABOUT, { copyKept: true }).undo.text;
+      } finally {
+        Object.defineProperty(process, "platform", { value: own });
+      }
+    };
+    // Bash runs what is in the brackets as it sets the variable, cmd.exe only passes it on.
+    const hidden = "printf -v 'a[$(rm ~/x)]' x > c.log";
+    expect([undoOn("linux", hidden), undoOn("win32", hidden)]).toEqual([
+      CANT_UNDO,
+      UNDO.final.text,
+    ]);
+    const plain = "cat a.txt > b.txt";
+    expect([undoOn("linux", plain), undoOn("win32", plain)]).toEqual([COPY, CANT_UNDO]);
   });
 
   it.each([
@@ -966,8 +995,34 @@ describe.runIf(posixOnly)("with a look at the disk", () => {
       expect((await looked("gio trash a.txt; python3 x", policy, here)).sent.text).toBe(CANT_SEND);
       await mkdir(join(home, "Dropbox"));
       await writeFile(join(home, "Dropbox", "a.txt"), "x");
-      expect((await looked("rm ~/Dropbox/a.txt", policy, here)).sent.text).toBe(CANT_SEND);
+      expect((await looked("rm ~/Dropbox/a.txt", policy, here)).sent).toMatchObject({
+        answer: "yes",
+        text: SENT_ALONG.change("Dropbox"),
+      });
       expect((await looked("curl example.com", policy, here)).sent.answer).toBe("yes");
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "tells a brain elsewhere apart from the words that this brain wrote itself",
+    async () => {
+      const { home, policy } = await homeOnDisk();
+      await mkdir(join(home, "notes"));
+      await mkdir(join(home, "Dropbox"));
+      const saidOf = async (command: string, brain: { thinksHere?: boolean }): Promise<string> =>
+        (await looked(command, policy, brain)).sent.text;
+      for (const brain of [{ thinksHere: false }, {}]) {
+        expect(await saidOf("echo hi > note.txt", brain)).toBe(SENT.nothingNew.text);
+        expect(await saidOf("mkdir -p a && touch a/b.txt", brain)).toBe(SENT.nothingNew.text);
+        expect(await saidOf("echo hi > ~/notes/n.txt", brain)).toBe(SENT.changeNotByHer.text);
+        expect(await saidOf("cp a.txt ~/Dropbox/", brain)).toBe(SENT_ALONG.change("Dropbox"));
+        expect(await saidOf("echo hi > /proc/self/comm", brain)).toBe(CANT_SEND);
+      }
+      // What a program prints, an error too, may name files that were not in the line.
+      for (const command of ["cp -r ~/Pictures ~/notes/p", "rm a.txt", "echo ~/*", "cat a.txt > b"]) {
+        expect(await saidOf(command, { thinksHere: false }), command).toBe(SENT.brain.text);
+        expect(await saidOf(command, {}), command).toBe(CANT_SEND);
+      }
     },
   );
 
@@ -988,7 +1043,13 @@ describe.runIf(posixOnly)("with a look at the disk", () => {
       await writeFile(join(cloud, "both.txt"), "x");
       await link(join(cloud, "both.txt"), join(home, "workspace", "both.txt"));
       const here = { thinksHere: true };
-      for (const command of [
+      const says = async (text: string, commands: string[]): Promise<void> => {
+        for (const command of commands) {
+          expect((await looked(command, policy, here)).sent.text, command).toBe(text);
+        }
+      };
+      // Behind every one of these is the folder of a service that says so by its name.
+      await says(SENT_ALONG.change("Nextcloud"), [
         "cp ~/notes/secret.txt ~/Documents/s.txt",
         "cp ~/notes/secret.txt ~/Documents",
         "cp ~/notes/secret.txt ~/Documents/",
@@ -996,17 +1057,30 @@ describe.runIf(posixOnly)("with a look at the disk", () => {
         "cp ~/notes/secret.txt papers/s.txt",
         "cp ~/notes/secret.txt papers",
         "cat ~/notes/secret.txt > dangling",
-        "cat ~/notes/secret.txt > both.txt",
+        "rm ~/Documents/*.txt",
+        "echo hi > ~/Nextcloud/new.txt; echo hi > ~/notes/new.txt",
+      ]);
+      await says(SENT_ALONG.change("Seafile"), ["cp ~/notes/secret.txt ~/Seafile/s.txt"]);
+      // The deed sends nothing, and whether another program does is not known.
+      await says(SENT.changeNotByHer.text, [
         "cat ~/notes/secret.txt > mine/s.txt",
-        "cp ~/notes/secret.txt ~/Seafile/s.txt",
+        "cp ~/notes/secret.txt ~/notes/copy.txt",
+        "cp a.txt b.txt ~/notes",
+        "mkdir -p ~/notes",
+        "mv ~/Pictures/Phone/doubles/IMG_1.jpg ~/Pictures/Phone/doubles/IMG_2.jpg ~/notes",
         `cp ~/notes/secret.txt '${home}/Resilio Sync/s.txt'`,
         `cp ~/notes/secret.txt '${home}/Some new tool/s.txt'`,
+      ]);
+      await says(CANT_SEND, [
+        // The other name of the file is in another folder, wherever that is.
+        "cat ~/notes/secret.txt > both.txt",
         "ln -s ~/Documents y && cp ~/notes/secret.txt y/s.txt",
-        "rm ~/Documents/*.txt",
         "cat ~/Documents/both.txt",
-      ]) {
-        expect((await looked(command, policy, here)).sent.text, command).toBe(CANT_SEND);
-      }
+        // What the folder holds was not looked at, and a link in it may lead anywhere.
+        "chmod -R 700 ~/notes",
+        "echo hi > ~/notes/new.txt; python3 x",
+        "cp ~/notes/secret.txt /proc/self/comm",
+      ]);
       for (const command of [
         "cp ~/notes/secret.txt s.txt",
         "mkdir -p new/folder",
@@ -1110,8 +1184,8 @@ describe("questions of her other tools", () => {
     const out = await write(join(home, "workspace", "out", "a.md"));
     expect(out.touches.text).toBe('"a.md" in Dropbox');
     expect(out.warnings).toEqual(["Workspace > out leads to another place: Dropbox."]);
-    expect(out.sent.text).toBe(CANT_SEND);
-    expect((await write(join(home, "Pictures", "a.md"))).sent.text).toBe(CANT_SEND);
+    expect(out.sent.text).toBe(SENT_ALONG.file("Dropbox"));
+    expect((await write(join(home, "Pictures", "a.md"))).sent.text).toBe(SENT.fileNotByHer.text);
     if (process.platform === "linux") {
       expect((await write(join(home, "workspace", "a.md"))).sent.text).toBe(STAYS);
     }

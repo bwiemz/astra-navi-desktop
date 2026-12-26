@@ -31,7 +31,7 @@ import {
 } from "./missionSubWorkers.ts";
 import type { MissionWorktreeInfo, WorktreeDiffPreview } from "./missionWorktree.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
-import { isNetworkPath } from "./pathIdentity.ts";
+import { isNetworkPath, networkPathDoNotLook } from "./pathIdentity.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import {
   evaluatePlanConsensus,
@@ -44,6 +44,7 @@ import { verifyShellCommandPreExec } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { createPlanConsensusHook, type TurnHook, type TurnHookContext } from "./turnHooks.ts";
+import { noHooksFolder } from "./worktreeGit.ts";
 
 /**
  * H1.3a Parallel Sub-Workers (`spawn_scout`), Isolated Worktree/bwrap Write Workers
@@ -114,7 +115,7 @@ const SAFE_GIT_PREFIX_ARGS: readonly string[] = [
   "-c",
   "core.fsmonitor=false",
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${noHooksFolder(process.platform, process.execPath)}`,
   "-c",
   "protocol.ext.allow=never",
 ];
@@ -224,6 +225,10 @@ async function resolveSafeScoutPath(
     return { ok: false, reason: "Network/UNC paths are refused inside read-only scouts." };
   }
   const candidate = isAbsolute(raw) ? resolve(raw) : resolve(cleanRoot, raw);
+  // Scouts run without a question, so nobody has said yes to a link that leads to a share.
+  if (networkPathDoNotLook(candidate)) {
+    return { ok: false, reason: "Network/UNC paths are refused inside read-only scouts." };
+  }
   const directBlock = isScoutPathBlocked(candidate, policy, exclusionPolicy);
   if (directBlock) return { ok: false, reason: directBlock };
 

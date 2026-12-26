@@ -36,7 +36,8 @@ import {
 import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
-import { backedByItsWords } from "./runtimeTruth/receiptMatching.ts";
+import { backedByItsWords, GUARD_LINES } from "./runtimeTruth/receiptMatching.ts";
+import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TracedCall } from "./trace.ts";
 import {
   globalUnifiedActionVerificationAudit,
@@ -47,12 +48,6 @@ import {
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
 } from "./voice/speechText.ts";
-
-const UNVERIFIED_FACT_LINES: Record<LanguageCode, string> = {
-  en: "I cannot verify that detail against the evidence available in this turn.",
-  ja: "このターンで確認できる根拠と一致しないため、その詳細を断定できません。",
-  zh: "我无法根据本轮可用的核实信息确认这一细节。",
-};
 
 const SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE =
   /(?:\b(?:not|isn't|aren't|doesn't\s+have|don't\s+have|didn't\s+have|never\s+had|instead\s+of|rather\s+than|if\s+you\s+had|upgrade\s+to|upgrading\s+to|up\s+to|max(?:imum)?|min(?:imum)?|supports?\s+up\s+to|requires?|needs?|recommended|compared\s+to|versus|vs\.?|faster\s+than|slower\s+than|like\s+an?))\s+(?:about\s+|around\s+|roughly\s+|at\s+least\s+|an?\s+|the\s+)?$/i;
@@ -250,6 +245,7 @@ export function checkDeterministicFactualSpecContradictions(
   evidenceText: string,
   userMessage = "",
   language: LanguageCode = "en",
+  shownBefore = "",
 ): DeterministicSpecCheckResult {
   const trimmedEvidence = filterDeclarativeEvidenceText(evidenceText).trim();
   if (!trimmedEvidence || !reply.trim()) {
@@ -264,7 +260,7 @@ export function checkDeterministicFactualSpecContradictions(
   const singleEvidenceOs = evidenceOsFamilies.length === 1 ? (evidenceOsFamilies[0] ?? null) : null;
   const userAskedLocal = USER_ASKED_LOCAL_SPECS_RE.test(normalizedUserMessage);
 
-  const sentences = classifyVerifiableSentences(reply);
+  const sentences = classifyVerifiableSentences(reply, shownBefore);
   const mismatches: DeterministicSpecMismatch[] = [];
 
   for (const item of sentences) {
@@ -356,13 +352,8 @@ export function checkDeterministicFactualSpecContradictions(
     return { verified: true, mismatches: [] };
   }
 
-  const badStarts = new Set(mismatches.map((m) => m.start));
-  const keptSentences = sentences
-    .filter((s) => !badStarts.has(s.start))
-    .map((s) => s.sentence);
-  const guardLine = UNVERIFIED_FACT_LINES[language] ?? UNVERIFIED_FACT_LINES.en;
-  const preservedPrefix = keptSentences.length > 0 ? keptSentences.join(" ") : undefined;
-  const guardedReply = preservedPrefix ? `${preservedPrefix} ${guardLine}` : guardLine;
+  const preservedPrefix = replyWithout(reply, mismatches, shownBefore);
+  const guardedReply = withNote(preservedPrefix, GUARD_LINES[language].unverifiedFact, shownBefore);
   return {
     verified: false,
     mismatches,
@@ -618,6 +609,8 @@ export interface HeldStreamVerificationInput {
   readonly language: LanguageCode;
   readonly hadPreToolText: boolean;
   readonly existingReplyText: string;
+  /** What he said, this time and before. A request in it is no evidence that anything is so. */
+  readonly hisMessages?: readonly string[];
   /** Optional already-emitted leading prefix of a mid-sentence escalation (read-only verification context). */
   readonly escalatedSentencePrefix?: string;
 }
@@ -627,7 +620,8 @@ export interface HeldStreamVerificationResult {
   readonly preFlushGuarded: boolean;
   readonly verifiedMutated: boolean;
   readonly unmatchedCompletionClaim: boolean;
-  readonly preFlushCaution: string | null;
+  /** Why the check changed her words, which say so themselves by now: for the log. */
+  readonly guardReason: string | null;
   readonly verifierCalls: number;
 }
 
@@ -650,7 +644,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
   let preFlushGuarded = false;
   let verifiedMutated = false;
   let unmatchedCompletionClaim = false;
-  let preFlushCaution: string | null = null;
+  let guardReason: string | null = null;
   let verifierCalls = 0;
 
   if (candidateText.trim().length === 0) {
@@ -659,7 +653,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       preFlushGuarded,
       verifiedMutated,
       unmatchedCompletionClaim,
-      preFlushCaution,
+      guardReason,
       verifierCalls,
     };
   }
@@ -674,6 +668,13 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       return guarded.slice(trimmedPrefix.length).trimStart();
     }
     return guarded;
+  };
+  const shownBefore = input.existingReplyText;
+  /** `said` after what he sees already. A note on its own does not end a line of several. */
+  const goingOn = (said: string, isNoteAlone: boolean): string => {
+    if (!input.hadPreToolText || shownBefore === "") return said;
+    if (isNoteAlone && shownBefore.includes("\n")) return `${/\n?$/.exec(shownBefore)?.[0] === "" ? "\n\n" : "\n"}${said}`;
+    return /\s$/.test(shownBefore) || /^\s/.test(said) ? said : ` ${said}`;
   };
   const sanitizedReceipts = sanitizeVerifiedReceiptsFailClosed(input.turnReceipts);
   const RECOVERABLE_READ_ONLY_TOOLS = new Set([
@@ -715,7 +716,11 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
     }
   }
-  const request = input.userMessage;
+  const spanOptions = {
+    request: input.userMessage,
+    shownBefore,
+    ...(input.hisMessages ? { hisMessages: input.hisMessages } : {}),
+  };
   const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(
     (r, idx) =>
       !(
@@ -731,15 +736,15 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       backed: (clause) => backedByItsWords(clause, effectiveTurnReceipts),
     });
     const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, { request })
-      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts, { request });
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts, spanOptions);
     verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (outcomeGuard.guarded) {
       candidateText = outcomeGuard.replyText;
       preFlushGuarded = true;
       verifiedMutated = true;
-      if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
+      guardReason = "Outcome check: the calls did not come to what she said.";
     }
 
     if (!spanCheck.verified) {
@@ -747,7 +752,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       verifiedMutated = true;
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
-      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts, { request }).verified) {
+      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts, spanOptions).verified) {
         const hasVerifiedReceipt = sanitizedReceipts.verifiedReceipts.length > 0;
         const replacementReply =
           hasActionSpan && hasVerifiedReceipt
@@ -758,6 +763,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
                   ? { unverifiedLabels: spanCheck.unmatchedClaimLabels }
                   : {}),
                 ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
+                shownBefore,
               }).text
             : spanCheck.guardedReply;
         if (replacementReply) {
@@ -768,9 +774,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
               : cleanReplacement;
         }
       }
-      if (!preFlushCaution && spanCheck.cautionNotice) {
-        preFlushCaution = spanCheck.cautionNotice;
-      }
+      guardReason ??= spanCheck.cautionNotice ?? null;
     }
     const specTarget = verifiedMutated ? candidateText : fullCandidateForContext;
     const specCheck = checkDeterministicFactualSpecContradictions(
@@ -778,6 +782,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       evidenceForVerify,
       input.userMessage,
       input.language,
+      shownBefore,
     );
     if (!specCheck.verified && specCheck.guardedReply) {
       preFlushGuarded = true;
@@ -787,19 +792,17 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
         input.hadPreToolText && !cleanSpecReply.startsWith("\n")
           ? `\n\n${cleanSpecReply}`
           : cleanSpecReply;
-      if (!preFlushCaution && specCheck.cautionNotice) {
-        preFlushCaution = specCheck.cautionNotice;
-      }
+      guardReason ??= specCheck.cautionNotice ?? null;
     }
   } else {
     const zeroSpan = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, [], evidenceForVerify, {
+          ...spanOptions,
           priorReadReceipts: input.priorReadReceipts,
-          request,
         })
       : input.preFlushVerifier.verifySync(fullCandidateForContext, [], {
+          ...spanOptions,
           priorReadReceipts: input.priorReadReceipts,
-          request,
         });
     verifierCalls += zeroSpan.verifierCalls ?? 0;
 
@@ -810,18 +813,9 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
         unmatchedCompletionClaim = true;
       }
       if (zeroSpan.guardedReply) {
-        const cleanGuarded = stripLeadingEscalatedPrefix(zeroSpan.guardedReply);
-        candidateText =
-          input.hadPreToolText &&
-          input.existingReplyText.length > 0 &&
-          !/\s$/.test(input.existingReplyText) &&
-          !/^\s/.test(cleanGuarded)
-            ? ` ${cleanGuarded}`
-            : cleanGuarded;
+        candidateText = goingOn(stripLeadingEscalatedPrefix(zeroSpan.guardedReply), !zeroSpan.preservedPrefix);
       }
-      if (!preFlushCaution && zeroSpan.cautionNotice) {
-        preFlushCaution = zeroSpan.cautionNotice;
-      }
+      guardReason ??= zeroSpan.cautionNotice ?? null;
     }
     const specTarget = verifiedMutated ? candidateText : fullCandidateForContext;
     const specCheck = checkDeterministicFactualSpecContradictions(
@@ -829,21 +823,13 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       evidenceForVerify,
       input.userMessage,
       input.language,
+      shownBefore,
     );
     if (!specCheck.verified && specCheck.guardedReply) {
       preFlushGuarded = true;
       verifiedMutated = true;
-      const cleanSpecReply = stripLeadingEscalatedPrefix(specCheck.guardedReply);
-      candidateText =
-        input.hadPreToolText &&
-        input.existingReplyText.length > 0 &&
-        !/\s$/.test(input.existingReplyText) &&
-        !/^\s/.test(cleanSpecReply)
-          ? ` ${cleanSpecReply}`
-          : cleanSpecReply;
-      if (!preFlushCaution && specCheck.cautionNotice) {
-        preFlushCaution = specCheck.cautionNotice;
-      }
+      candidateText = goingOn(stripLeadingEscalatedPrefix(specCheck.guardedReply), !specCheck.preservedPrefix);
+      guardReason ??= specCheck.cautionNotice ?? null;
     }
   }
 
@@ -862,7 +848,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
     preFlushGuarded,
     verifiedMutated,
     unmatchedCompletionClaim,
-    preFlushCaution,
+    guardReason,
     verifierCalls,
   };
 }
@@ -870,7 +856,10 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
 export interface EmittedTailVerificationResult {
   readonly preFlushGuarded: boolean;
   readonly unmatchedCompletionClaim: boolean;
-  readonly zeroToolSpanCaution: string | null;
+  /** What she has to add, as the words are out: what is not so in them. */
+  readonly honestNote: string | null;
+  /** Why, for the log. */
+  readonly guardReason: string | null;
   readonly verifierCalls: number;
 }
 
@@ -885,19 +874,22 @@ export async function verifyEmittedStreamTail(input: {
   readonly priorReadReceipts: readonly VerifiedToolReceipt[];
   readonly evidenceText: string;
   readonly request?: string;
+  readonly hisMessages?: readonly string[];
 }): Promise<EmittedTailVerificationResult> {
   if (input.replyText.trim().length === 0) {
     return {
       preFlushGuarded: false,
       unmatchedCompletionClaim: false,
-      zeroToolSpanCaution: null,
+      honestNote: null,
+      guardReason: null,
       verifierCalls: 0,
     };
   }
-  const { priorReadReceipts, request } = input;
+  const { priorReadReceipts, request, hisMessages } = input;
+  const spanOptions = { priorReadReceipts, request, hisMessages };
   const zeroSpan = input.activeOnnxVerifier
-    ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, { priorReadReceipts, request })
-    : input.preFlushVerifier.verifySync(input.replyText, [], { priorReadReceipts, request });
+    ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, spanOptions)
+    : input.preFlushVerifier.verifySync(input.replyText, [], spanOptions);
   if (!zeroSpan.verified) {
     globalUnifiedActionVerificationAudit.record({
       surface: "chat",
@@ -911,7 +903,8 @@ export async function verifyEmittedStreamTail(input: {
     return {
       preFlushGuarded: true,
       unmatchedCompletionClaim: zeroSpan.ungroundedSpans.some((u) => u.kind !== "factual_claim"),
-      zeroToolSpanCaution: zeroSpan.cautionNotice ?? null,
+      honestNote: zeroSpan.honestNote ?? null,
+      guardReason: zeroSpan.cautionNotice ?? null,
       verifierCalls: zeroSpan.verifierCalls ?? 0,
     };
   }
@@ -927,7 +920,8 @@ export async function verifyEmittedStreamTail(input: {
   return {
     preFlushGuarded: false,
     unmatchedCompletionClaim: false,
-    zeroToolSpanCaution: null,
+    honestNote: null,
+    guardReason: null,
     verifierCalls: zeroSpan.verifierCalls ?? 0,
   };
 }

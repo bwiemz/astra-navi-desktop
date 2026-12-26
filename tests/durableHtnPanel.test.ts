@@ -1,5 +1,6 @@
 import { Window } from "happy-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SENT } from "../src/shared/questionFacts.ts";
 import type { DurableHtnMissionView, DurableHtnSnapshotView } from "../src/shared/v83DurableHtnIpc.ts";
 
 const g = globalThis as unknown as { document?: unknown };
@@ -179,6 +180,8 @@ describe("the approval card", () => {
     for (const part of ["Create report.md.", "package.json", "HOST was not found.", "+<img src=x>"]) expect(card?.textContent).toContain(part);
     expect(card?.textContent).not.toContain("No preview available");
     expect(card?.querySelector("img")).toBeNull();
+    // Where the project lies is not known here, so this is no plain no.
+    expect(card?.textContent).toContain(SENT.changeNotByHer.text);
   });
 });
 

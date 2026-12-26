@@ -4,8 +4,10 @@ import {
   flagNames,
   hasMark,
   STAR,
+  WHATCHANGED,
   type GitNames,
   type GitQuestion,
+  type ReadArg,
   type ReadArgs,
 } from "./operands.ts";
 import { lookUp } from "./onDisk.ts";
@@ -28,6 +30,8 @@ export interface KeptIn {
   top: string;
   magic: ReadonlySet<PathspecMagic>;
   gitDir?: string;
+  /** True when git may have been told of files that it is told to ignore. */
+  tookIgnored?: boolean;
 }
 
 /** The names of the files a command shows; `sure` when it shows every one of them. */
@@ -38,7 +42,7 @@ export interface Names {
 
 const NAMES = ["--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff"];
 /** Git leaves out commits a path makes no difference to in the end; the patches show them. */
-const COMMITS = ["log", "--format=", "--full-history", ...NAMES];
+const COMMITS = ["--format=", "--full-history", ...NAMES];
 /** A tree without files: compared with it, a tree is all of its names. */
 const NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -50,8 +54,8 @@ const CHOOSING: ReadonlySet<string> = flagNames(
 );
 /** The same, with a value that has to be there. */
 const CHOOSING_BY: ReadonlySet<string> = flagNames(
-  `glob exclude since until after before author committer grep grep-reflog min-parents max-parents
-   diff-filter`,
+  `glob exclude since since-as-filter until after before max-age min-age author committer grep grep-reflog
+   min-parents max-parents diff-filter`,
 );
 /** Flags that count commits, or follow them, by the paths they are given. */
 const COUNTING: ReadonlySet<string> = flagNames("n max-count skip");
@@ -69,10 +73,18 @@ const SHOWING: ReadonlySet<string> = flagNames(
    no-ext-diff ext-diff textconv no-textconv notes no-notes show-signature show-pulls source
    log-size encoding expand-tabs no-expand-tabs relative no-relative no-pager stdout o
    output-directory cover-letter signoff s no-patch include-untracked verbose v index full-diff
-   follow L submodule ignore-submodules numbered`,
+   follow L submodule ignore-submodules numbered decorate-refs decorate-refs-exclude color-moved-ws
+   ws-error-highlight output-indicator-new output-indicator-old output-indicator-context stat-width
+   stat-name-width stat-graph-width stat-count`,
 );
 /** Flags whose commits are named somewhere else. */
 const ELSEWHERE = ["stdin", "alternate-refs", "bisect", "do-walk"];
+
+/** False for a flag that may take the word after it for its value without this being known. */
+export function isKnownFlag(item: ReadArg): boolean {
+  if (!("flag" in item) || item.value !== null || /^(?:\d+$|no-)/.test(item.flag)) return true;
+  return [CHOOSING, COUNTING, SHOWING].some((flags) => flags.has(item.flag));
+}
 
 interface Words {
   revisions: readonly string[];
@@ -85,6 +97,8 @@ interface Walking {
   how?: readonly string[];
   /** Where to begin when no revision says so. */
   from?: readonly string[];
+  /** The command that goes through them when it is not `log`. */
+  command?: string;
   /** True for the commits that are named alone: what is no commit then has no files to name. */
   only?: boolean;
 }
@@ -103,12 +117,13 @@ export class KeptNames {
 
   /** Every file git has: what it was told of, what any commit changed, and with `added` new ones. */
   all(added = false): readonly GitNames[] {
-    return [this.held(added), this.names([...COMMITS, "-m", "--all", "--reflog"])];
+    return [this.held(added), this.names(["log", ...COMMITS, "-m", "--all", "--reflog"])];
   }
 
   /** The files git was told of; with `added` those it could be told of as well. */
   held(added = false): GitNames {
-    const others = added ? ["--cached", "--others", "--exclude-standard"] : [];
+    const others = added ? ["--cached", "--others"] : [];
+    if (added && !this.at.tookIgnored) others.push("--exclude-standard");
     const { words, ...how } = this.names(["ls-files", "-z", "--full-name", ...others]);
     // Unlike the others it keeps to its folder when no path says otherwise.
     return { words, ...how, folder: this.at.gitDir ? this.at.folder : this.at.top };
@@ -118,7 +133,7 @@ export class KeptNames {
   ofCommits(
     read: ReadArgs,
     { revisions, specs }: Words,
-    { how = [], from = [], only = false }: Walking = {},
+    { how = [], from = [], only = false, command = "log" }: Walking = {},
   ): Names | null {
     if (read.has(...ELSEWHERE) || !revisions.every(canBeAsked)) return null;
     const flags = read.items.flatMap((item) => ("flag" in item ? [item] : []));
@@ -156,15 +171,18 @@ export class KeptNames {
         chosen.push(
           flag.length === 1 ? `-${flag}` : `--${flag}${value === null ? "" : `=${value}`}`,
         );
+      } else if (command === WHATCHANGED && flag === "i-still-use-this") {
+        chosen.push(`--${flag}`);
       } else if (!SHOWING.has(flag)) sure = false;
     }
     if (byPaths && !sure) {
       // The first few by one flag are not the first few when another is left out.
-      return { names: [this.names([...COMMITS, "-m", ...this.without(chosen)])], sure };
+      return { names: [this.names([command, ...COMMITS, "-m", ...this.without(chosen)])], sure };
     }
     // What was worked out for the words (`HEAD~3..HEAD`) instead of what is written.
     const worked = [...named].map(asked);
     const words: (string | { revision: string })[] = [
+      command,
       ...COMMITS,
       ...(byPaths ? how.filter((flag) => flag !== "--no-walk") : how),
     ];
@@ -173,7 +191,11 @@ export class KeptNames {
     const paths = this.paths(specs);
     if (follows && read.has("follow")) words.push("--follow");
     if (follows && read.has("full-diff")) words.push("--full-diff");
-    if (!byPaths) return { names: [this.names(words)], sure };
+    if (!byPaths) {
+      // Read in another way than usual, they are left to be compared here.
+      const within = this.at.magic.size === 0 ? paths : null;
+      return { names: [{ ...this.names(words), ...(within ? { within } : {}) }], sure };
+    }
     return paths === null ? null : { names: [this.names(words, paths)], sure };
   }
 

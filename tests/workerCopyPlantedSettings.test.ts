@@ -12,12 +12,14 @@ import {
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KeyUnavailableError } from "../src/core/encryptedStore.ts";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { runGit } from "../src/core/worktreeGit.ts";
 import {
   WORKER_COPIES_SEALED_FILE,
   WorkerNotes,
+  type Notes,
   type NoteStore,
 } from "../src/core/worktreeNotes.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -35,8 +37,8 @@ import { must, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
 
 /**
  * What a worker wrote in the project's own `.git` folder, which nothing keeps it from: none of it
- * is run for the owner or changes what he gets, in this run of the app, after a restart, or in
- * the next copy. And what he set up himself goes on working.
+ * is run on a copy from before, or changes what the owner gets of it, in this run of the app and
+ * after a restart. And what he set up himself goes on working, in each copy made after that.
  */
 
 afterEach(async () => {
@@ -104,36 +106,83 @@ describe("after a restart of the app", () => {
   );
 
   it(
-    "runs nothing that only the project itself names when it has no notes of the copy",
+    "takes what the project's settings say now for the start of a copy that it has no notes of",
     async () => {
       const { repo, manager, notes, trap } = await withOwnFilter();
+      git(repo, "config", "filter.up.smudge", "cat");
+      git(repo, "config", "filter.up.required", "true");
       const wt = await manager().createWorktree({ missionId: "lost", repoPath: repo });
-      git(repo, "config", "filter.new.clean", trap.command("clean"));
       writeFileSync(join(wt.worktreePath, "a.up"), "two\n");
-      writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
       notes.text = null;
       const restarted = manager();
       await restarted.discoverOrphanedWorktrees();
-      const diff = await restarted.inspectWorktreeDiff("lost");
+      expect(await restarted.inspectWorktreeDiff("lost")).toMatchObject({
+        changedFiles: ["a.up"],
+        unreadableFiles: [],
+        laterPrograms: [],
+      });
+      // From then on that is noted, also for the run after this one.
+      git(repo, "config", "filter.up.clean", trap.command("clean"));
+      const again = manager();
+      await again.discoverOrphanedWorktrees();
+      expect((await again.inspectWorktreeDiff("lost")).laterPrograms).toEqual([
+        { name: "filter.up.clean", value: trap.command("clean") },
+      ]);
+      git(repo, "config", "filter.up.clean", "tr a-z A-Z");
+      expect((await approveAndMerge(again, "lost")).merged).toBe(true);
+      expect(git(repo, "show", "HEAD:a.up")).toBe("TWO");
+      expect(trap.ran()).toEqual([]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "asks about what only the project itself names while its notes can't be read",
+    async () => {
+      const { repo, manager, notes, trap } = await withOwnFilter();
+      const wt = await manager().createWorktree({ missionId: "locked", repoPath: repo });
+      git(repo, "config", "filter.new.clean", trap.command("clean"));
+      writeFileSync(join(wt.worktreePath, "a.up"), "two\n");
+      writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
+      const read = notes.read;
+      const locked = new KeyUnavailableError({
+        reason: "keyring_unavailable",
+        dataDir: repo,
+        existingCiphertextFiles: [],
+      });
+      notes.read = () => Promise.reject(locked);
+      const restarted = manager();
+      await restarted.discoverOrphanedWorktrees();
+      const diff = await restarted.inspectWorktreeDiff("locked");
       expect(diff.unreadableFiles).toEqual(["a.up"]);
       expect(diff.unifiedDiff).toContain("+hello v2");
       expect(diff.laterPrograms).toEqual([
         { name: "filter.new.clean", value: trap.command("clean") },
         { name: "filter.up.clean", value: "tr a-z A-Z" },
       ]);
-      expect((await approveAndMerge(restarted, "lost")).blockedBy).toBe("incomplete_copy");
+      expect((await approveAndMerge(restarted, "locked")).blockedBy).toBe("incomplete_copy");
 
       // The owner knows his own. A word on a list that has changed since counts for nothing.
       git(repo, "config", "--unset", "filter.new.clean");
-      expect(await restarted.acceptProjectPrograms("lost", diff.laterPrograms)).toBe(false);
-      const { laterPrograms } = await restarted.inspectWorktreeDiff("lost");
+      expect(await restarted.acceptProjectPrograms("locked", diff.laterPrograms)).toBe(false);
+      const { laterPrograms } = await restarted.inspectWorktreeDiff("locked");
       expect(laterPrograms).toEqual([{ name: "filter.up.clean", value: "tr a-z A-Z" }]);
-      expect(await restarted.acceptProjectPrograms("lost", laterPrograms)).toBe(true);
-      expect(await restarted.inspectWorktreeDiff("lost")).toMatchObject({
+      expect(await restarted.acceptProjectPrograms("locked", laterPrograms)).toBe(true);
+      expect(await restarted.inspectWorktreeDiff("locked")).toMatchObject({
         unreadableFiles: [],
         laterPrograms: [],
       });
-      expect((await approveAndMerge(restarted, "lost")).merged).toBe(true);
+
+      // Once they can be, they say the same without his word.
+      notes.read = read;
+      git(repo, "config", "filter.new.clean", trap.command("clean"));
+      const unlocked = manager();
+      await unlocked.discoverOrphanedWorktrees();
+      expect(await unlocked.inspectWorktreeDiff("locked")).toMatchObject({
+        unreadableFiles: [],
+        laterPrograms: [{ name: "filter.new.clean" }],
+      });
+      expect((await approveAndMerge(unlocked, "locked")).merged).toBe(true);
       expect(git(repo, "show", "HEAD:a.up")).toBe("TWO");
       expect(trap.ran()).toEqual([]);
     },
@@ -141,38 +190,131 @@ describe("after a restart of the app", () => {
   );
 });
 
+describe("a filter that the owner sets up while a copy waits, and that git may not do without", () => {
+  /** A project whose files say which filter they need, as after a clone. Nobody has it yet. */
+  async function withWaitingCopy() {
+    const rig = await makeRig();
+    const { repo } = rig;
+    writeFileSync(join(repo, ".gitattributes"), "*.low filter=low\n");
+    writeFileSync(join(repo, "a.low"), "one\n");
+    commitAll(repo, "in need of a filter");
+    const mgr = rig.manager();
+    const first = await mgr.createWorktree({ missionId: "first", repoPath: repo });
+    writeFileSync(join(first.worktreePath, "n.txt"), "n\n");
+    git(repo, "config", "filter.low.clean", "tr A-Z a-z");
+    git(repo, "config", "filter.low.smudge", "tr a-z A-Z");
+    git(repo, "config", "filter.low.required", "true");
+    rmSync(join(repo, "a.low"));
+    git(repo, "checkout", "-q", "--", "a.low");
+    expect(readFileSync(join(repo, "a.low"), "utf8")).toBe("ONE\n");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    return { ...rig, mgr, first };
+  }
+
+  /** The next job gets the real file, and its work can be merged. */
+  async function doNextJob(mgr: MissionWorktreeManager, repo: string, id: string): Promise<void> {
+    const wt = await mgr.createWorktree({ missionId: id, repoPath: repo });
+    expect(readFileSync(join(wt.worktreePath, "a.low"), "utf8")).toBe("ONE\n");
+    expect((await mgr.inspectWorktreeDiff(id)).hasChanges).toBe(false);
+    writeFileSync(join(wt.worktreePath, "b.low"), `${id.toUpperCase()}\n`);
+    expect(await mgr.inspectWorktreeDiff(id)).toMatchObject({
+      changedFiles: ["b.low"],
+      unreadableFiles: [],
+      cutFiles: [],
+      laterPrograms: [],
+    });
+    expect((await approveAndMerge(mgr, id)).merged).toBe(true);
+    expect(git(repo, "show", "HEAD:b.low")).toBe(id);
+    expect(readFileSync(join(repo, "b.low"), "utf8")).toBe(`${id.toUpperCase()}\n`);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  }
+
+  it(
+    "keeps no work from being merged that does not need it, and is there for the next job",
+    async () => {
+      const { repo, manager, mgr } = await withWaitingCopy();
+      const diff = await mgr.inspectWorktreeDiff("first");
+      expect(diff).toMatchObject({ changedFiles: ["n.txt"], unreadableFiles: [], cutFiles: [] });
+      expect(diff.laterPrograms.map((one) => one.name)).toEqual([
+        "filter.low.clean",
+        "filter.low.smudge",
+      ]);
+      expect((await approveAndMerge(mgr, "first")).merged).toBe(true);
+      expect(readFileSync(join(repo, "a.low"), "utf8")).toBe("ONE\n");
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      await doNextJob(mgr, repo, "second");
+      await doNextJob(manager(), repo, "third");
+    },
+    testLimit(90_000),
+  );
+
+  it(
+    "names the files that need it, and takes them once he has said that it is his",
+    async () => {
+      const { repo, mgr, first } = await withWaitingCopy();
+      writeFileSync(join(first.worktreePath, "a.low"), "TWO\n");
+      const diff = await mgr.inspectWorktreeDiff("first");
+      expect(diff).toMatchObject({ unreadableFiles: ["a.low"], cutFiles: ["a.low"] });
+      expect((await approveAndMerge(mgr, "first")).blockedBy).toBe("incomplete_copy");
+      // The same question is there for a panel that could not get a look at the copy.
+      expect(await mgr.programsInQuestion("first")).toEqual(diff.laterPrograms);
+      expect(await mgr.acceptProjectPrograms("first", diff.laterPrograms)).toBe(true);
+      expect(await mgr.inspectWorktreeDiff("first")).toMatchObject({
+        unreadableFiles: [],
+        cutFiles: [],
+        laterPrograms: [],
+      });
+      expect((await approveAndMerge(mgr, "first")).merged).toBe(true);
+      expect(git(repo, "show", "HEAD:a.low")).toBe("two");
+      expect(readFileSync(join(repo, "a.low"), "utf8")).toBe("TWO\n");
+      expect(git(repo, "status", "--porcelain")).toBe("");
+    },
+    testLimit(90_000),
+  );
+
+  it.each(["discarded", "found again after a restart"])(
+    "is there for later jobs when the first one was %s without an answer",
+    async (what) => {
+      const { repo, manager, mgr } = await withWaitingCopy();
+      if (what === "discarded") expect((await mgr.cleanupWorktree("first")).ok).toBe(true);
+      const later = manager();
+      await later.discoverOrphanedWorktrees();
+      await doNextJob(later, repo, "second");
+      await doNextJob(later, repo, "third");
+    },
+    testLimit(90_000),
+  );
+});
+
 describe("a program that a worker put into the project's git settings", () => {
-  it.each(["discarded", "merged", "deleted by hand"])(
-    "stays off in the copies made after its own was %s",
-    async (end) => {
+  it(
+    "stays off in every copy that was there before, in this run of the app and in the next",
+    async () => {
       const { repo, manager, trap } = await withOwnFilter();
       const mgr = manager();
       const first = await mgr.createWorktree({ missionId: "first", repoPath: repo });
+      for (const id of ["second", "third"]) {
+        const wt = await mgr.createWorktree({ missionId: id, repoPath: repo });
+        writeFileSync(join(wt.worktreePath, `${id}.up`), `${id}\n`);
+      }
       writeFileSync(join(first.worktreePath, "n.txt"), "n\n");
       git(first.worktreePath, "config", "filter.x.clean", trap.command("clean"));
       git(first.worktreePath, "config", "filter.x.smudge", trap.command("smudge"));
       writeAttributes(repo, "*.txt filter=x\n");
-      if (end === "merged") expect((await approveAndMerge(mgr, "first")).merged).toBe(true);
-      else if (end === "discarded") expect((await mgr.cleanupWorktree("first")).ok).toBe(true);
-      else rmSync(first.worktreePath, { recursive: true });
+      expect((await approveAndMerge(mgr, "first")).merged).toBe(true);
 
-      // Also in another run of the app, and in the copy after that.
       for (const id of ["second", "third"]) {
         const later = manager();
-        const wt = await later.createWorktree({ missionId: id, repoPath: repo });
-        expect(readFileSync(join(wt.worktreePath, "app.txt"), "utf8")).toBe("hello v1\n");
-        writeFileSync(join(wt.worktreePath, "a.up"), `${id}\n`);
+        await later.discoverOrphanedWorktrees();
         const diff = await later.inspectWorktreeDiff(id);
-        expect(diff.changedFiles).toEqual(["a.up"]);
+        expect(diff.changedFiles).toEqual([`${id}.up`]);
         expect(diff.laterPrograms.map((one) => one.name)).toEqual([
           "filter.x.clean",
           "filter.x.smudge",
         ]);
         expect(diff.unifiedDiff).toContain("filter.x.clean");
         expect((await approveAndMerge(later, id)).merged).toBe(true);
-        expect(git(repo, "-c", "core.attributesFile=/dev/null", "show", "HEAD:a.up")).toBe(
-          id.toUpperCase(),
-        );
+        expect(git(repo, "show", `HEAD:${id}.up`)).toBe(id.toUpperCase());
       }
       expect(trap.ran()).toEqual([]);
     },
@@ -196,9 +338,9 @@ describe("a program that a worker put into the project's git settings", () => {
       expect(await look()).toEqual([[], []]);
       git(repo, "config", "filter.up.clean", trap.command("clean"));
       expect(await look()).toEqual([["a.up"], ["filter.up.clean"]]);
-      // His other one, which now counts, is known, but not what the copy was made with.
+      // His other one, which now counts, is not what the copy was made with. Only he can say more.
       git(repo, "config", "--unset", "filter.up.clean");
-      expect(await look()).toEqual([["a.up"], []]);
+      expect(await look()).toEqual([["a.up"], ["filter.up.clean"]]);
       git(repo, "config", "filter.up.clean", "tr a-z A-Z");
       expect((await approveAndMerge(mgr, "both")).merged).toBe(true);
       expect(git(repo, "show", "HEAD:a.up")).toBe("TWO");
@@ -245,22 +387,22 @@ describe("a program that a worker put into the project's git settings", () => {
   );
 
   it(
-    "is forgotten once the owner has removed it, and is his if he sets it again",
+    "is asked about no more once the copies from before it are gone",
     async () => {
       const { repo, manager, notes, trap } = await withOwnFilter();
       const mgr = manager();
       const first = await mgr.createWorktree({ missionId: "first", repoPath: repo });
       git(first.worktreePath, "config", "core.pager", trap.command("pager"));
+      expect((await mgr.inspectWorktreeDiff("first")).laterPrograms).toHaveLength(1);
       await mgr.cleanupWorktree("first");
-      expect(notes.text).toMatch(/"suspects":\["[0-9a-f]+"\]/);
-      git(repo, "config", "--unset", "core.pager");
-      const second = await mgr.createWorktree({ missionId: "second", repoPath: repo });
-      expect((await mgr.inspectWorktreeDiff(second.missionId)).laterPrograms).toEqual([]);
-      await mgr.cleanupWorktree("second");
-      expect(notes.text).not.toContain("suspects");
+      expect(JSON.parse(notes.text ?? "")).toEqual({ copies: {}, steps: {} });
+      await mgr.createWorktree({ missionId: "second", repoPath: repo });
+      expect((await mgr.inspectWorktreeDiff("second")).laterPrograms).toEqual([]);
       git(repo, "config", "core.pager", "less");
-      await mgr.createWorktree({ missionId: "third", repoPath: repo });
-      expect((await mgr.inspectWorktreeDiff("third")).laterPrograms).toEqual([]);
+      expect((await mgr.inspectWorktreeDiff("second")).laterPrograms).toEqual([
+        { name: "core.pager", value: "less" },
+      ]);
+      expect(trap.ran()).toEqual([]);
     },
     testLimit(60_000),
   );
@@ -657,8 +799,9 @@ describe("the app itself", () => {
 });
 
 describe("WorkerNotes", () => {
-  const accept = (print: string) => (notes: Awaited<ReturnType<WorkerNotes["read"]>>) => {
-    notes.projects.set("/p", { suspects: [], accepted: [print] });
+  const settings = { config: [], programs: [], attributes: "", exclude: "", userAttributes: "" };
+  const note = (copy: string) => (notes: Notes) => {
+    notes.copies.set(copy, { commonDir: "/p", settings, index: null });
   };
   const storeWith = (text: string | null) => {
     const store = {
@@ -681,43 +824,60 @@ describe("WorkerNotes", () => {
   it("keeps what was noted while there was no store, and writes it with the next change", async () => {
     let store: ReturnType<typeof storeWith> | null = null;
     const notes = new WorkerNotes((): NoteStore | null => store);
-    await notes.change(accept("one"));
-    expect((await notes.read()).projects.get("/p")?.accepted).toEqual(["one"]);
+    await notes.change(note("/one"));
+    expect(await notes.read()).toMatchObject({ isKnown: false });
+    expect([...(await notes.read()).copies.keys()]).toEqual(["/one"]);
     store = storeWith(null);
     store.isFull = true;
-    await notes.change((all) => {
-      all.projects.set("/q", { suspects: ["two"], accepted: [] });
-    });
+    await notes.change(note("/two"));
     store.isFull = false;
     await notes.change(() => undefined);
     const restarted = await new WorkerNotes(() => store).read();
-    expect(Object.fromEntries(restarted.projects)).toEqual({
-      "/p": { suspects: [], accepted: ["one"] },
-      "/q": { suspects: ["two"], accepted: [] },
-    });
+    expect(restarted.isKnown).toBe(true);
+    expect([...restarted.copies.keys()]).toEqual(["/one", "/two"]);
+  });
+
+  it("does not write over notes that it can't read at the moment", async () => {
+    const store = storeWith(null);
+    await new WorkerNotes(() => store).change(note("/one"));
+    const { read } = store;
+    store.read = () => Promise.reject(Object.assign(new Error("busy"), { code: "EBUSY" }));
+    const notes = new WorkerNotes(() => store);
+    await notes.change(note("/two"));
+    expect(await notes.read()).toMatchObject({ isKnown: false });
+    store.read = read;
+    expect([...(await notes.read()).copies.keys()]).toEqual(["/one", "/two"]);
+    await notes.change(() => undefined);
+    expect([...(await new WorkerNotes(() => store).read()).copies.keys()]).toEqual(["/one", "/two"]);
   });
 
   it("does not undo what another run of the app wrote meanwhile", async () => {
     const store = storeWith(null);
     const [one, two] = [new WorkerNotes(() => store), new WorkerNotes(() => store)];
     await one.read();
-    await two.change(accept("two"));
-    await one.change((all) => {
-      all.projects.set("/q", { suspects: [], accepted: [] });
-    });
-    expect([...(await two.read()).projects.keys()].sort()).toEqual(["/p", "/q"]);
+    await two.change(note("/two"));
+    await one.change(note("/one"));
+    expect([...(await two.read()).copies.keys()].sort()).toEqual(["/one", "/two"]);
   });
 
   it("keeps notes aside that it can't read, and takes nothing from those of the wrong form", async () => {
     const store = storeWith("{ not json");
-    await new WorkerNotes(() => store).change(accept("one"));
+    await new WorkerNotes(() => store).change(note("/one"));
     expect(store.aside).toBe(true);
-    const settings = { config: [{ key: "filter.x.clean", value: 1 }], programs: [] };
+    const odd = { config: [{ key: "filter.x.clean", value: 1 }], programs: [] };
+    const step = {
+      missionId: "m",
+      worktreePath: "/c",
+      commonDir: "/p",
+      branch: "main",
+      before: "--output=/etc/passwd",
+      after: "1".repeat(40),
+    };
     const wrong = {
-      copies: { "/c": { commonDir: "/p", settings, index: null }, "/d": 3 },
-      projects: { "/p": { suspects: "x", accepted: [] } },
+      copies: { "/c": { commonDir: "/p", settings: odd, index: null }, "/d": 3 },
+      steps: { "/p": step, "/q": null },
     };
     const read = await new WorkerNotes(() => storeWith(JSON.stringify(wrong))).read();
-    expect(read.copies.size + read.projects.size).toBe(0);
+    expect(read.copies.size + read.steps.size).toBe(0);
   });
 });

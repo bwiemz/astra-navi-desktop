@@ -1,5 +1,4 @@
-import type { Stats } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { canonical } from "../riskRules.ts";
 import {
   changedSince,
@@ -8,100 +7,37 @@ import {
   hasAncestorSymlink,
   linkTextAt,
   LOOKED_AT_ONCE,
-  lstatSafe,
   MAX_INVENTORY_ENTRIES,
-  modeOf,
   onDisk,
+  sha256File,
 } from "./helpers.ts";
+import {
+  fileOf,
+  idOf,
+  inoOf,
+  looksAt,
+  msOf,
+  printOnDisk,
+  settledAt,
+  untouched,
+  type Look,
+} from "./look.ts";
+import { breather, inTurns } from "./turns.ts";
 import type {
+  CopiedFrom,
   InventoryDefaults,
   LeftOut,
   MarksAfter,
   OmittedEntry,
-  SnapshotDirLink,
   SnapshotRecord,
   SnapshotTargetEntry,
 } from "./types.ts";
 
-export async function captureDirAfterState(
-  dirPath: string,
-  snapshotRootCanonical: string,
-  existingErrors: readonly { path: string; reason: string }[],
-  existingInventoryTruncated: boolean,
-  defaults: InventoryDefaults,
-  before: SnapshotTargetEntry,
-): Promise<{
-  dirAfterHashes: Record<string, string>;
-  dirAfterDirs: string[];
-  dirAfterLinks: SnapshotDirLink[];
-  dirAfterOmitted: OmittedEntry[];
-  dirAfterMarks: Record<string, MarksAfter>;
-  dirInventoryTruncated: boolean;
-  captureErrors: { path: string; reason: string }[];
-  partial: boolean;
-}> {
-  const nextErrors = [...existingErrors];
-  let partial = false;
-  const inv = await collectDirectoryInventory(dirPath, snapshotRootCanonical, defaults, {
-    copyLimit: 0,
-    byteLimit: 0,
-    maxInventory: MAX_INVENTORY_ENTRIES,
-  });
-  if (inv.captureErrors.length > 0) {
-    nextErrors.push(...inv.captureErrors);
-    partial = true;
-  }
-  let dirInventoryTruncated = existingInventoryTruncated;
-  if (inv.inventoryTruncated) {
-    dirInventoryTruncated = true;
-    partial = true;
-  }
-  const copied = (before.dirManifest ?? []).map((entry) => entry.relPath);
-  const filesBefore = new Set([...copied, ...(before.dirPreExistingPaths ?? [])]);
-  const mayPutBack = new Set(copied);
-  const dirAfterHashes: Record<string, string> = {};
-  for (const relPath of inv.allRelPaths) {
-    // What stood there before and was not copied is left as it is, whatever is in it now.
-    const known = filesBefore.has(relPath) || before.dirInventoryTruncated === true;
-    if (known && !mayPutBack.has(relPath)) continue;
-    const absPath = join(dirPath, relPath);
-    try {
-      dirAfterHashes[relPath] = await fingerprint(absPath);
-    } catch (err) {
-      nextErrors.push({
-        path: absPath,
-        reason: err instanceof Error ? err.message : String(err),
-      });
-      partial = true;
-    }
-  }
-  const foldersBefore = new Set(before.dirSubdirs ?? []);
-  const dirAfterMarks: Record<string, MarksAfter> = {};
-  for (const relPath of [
-    ...copied,
-    ...foldersBefore,
-    ...inv.allRelPaths.filter((path) => !filesBefore.has(path)),
-    ...inv.allDirRelPaths.filter((path) => !foldersBefore.has(path)),
-  ]) {
-    const { stat } = await lstatSafe(join(dirPath, relPath));
-    if (stat && !stat.isSymbolicLink()) dirAfterMarks[relPath] = marksAfter(stat);
-  }
-  return {
-    dirAfterMarks,
-    dirAfterHashes,
-    dirAfterDirs: inv.allDirRelPaths,
-    dirAfterLinks: inv.links,
-    dirAfterOmitted: inv.omittedEntries,
-    dirInventoryTruncated,
-    captureErrors: nextErrors,
-    partial,
-  };
-}
-
-const marksAfter = (stat: Stats): MarksAfter => ({
-  modeAfter: modeOf(stat),
-  ownerAfter: [stat.uid, stat.gid],
-  mtimeMsAfter: stat.mtimeMs,
+const marksAfter = (look: Look): MarksAfter => ({
+  modeAfter: look.mode,
+  ownerAfter: [look.uid, look.gid],
+  mtimeMsAfter: msOf(look.mtimeNs),
+  idAfter: idOf(look),
 });
 
 async function linkAfter(path: string): Promise<{ linkAfter?: string }> {
@@ -122,11 +58,8 @@ async function lookAgain(target: SnapshotTargetEntry): Promise<Partial<SnapshotT
   return { dirOmittedEntries: looked };
 }
 
-/** Whether a file with one name stands at `path` and no link is on the way to it. */
-async function standsPlainly(path: string, workspace: string | undefined): Promise<boolean> {
-  const { stat } = await lstatSafe(path);
-  return stat?.isFile() === true && stat.nlink === 1 && !(await hasAncestorSymlink(path, workspace));
-}
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 export interface RecordPostChangeDeps {
   snapshotRoot: string;
@@ -136,203 +69,316 @@ export interface RecordPostChangeDeps {
   writeRecord: (record: SnapshotRecord) => Promise<void>;
 }
 
+/** Notes how a change left the places that were copied before it: what an undo goes by. */
 export async function recordPostChangeImpl(
   deps: RecordPostChangeDeps,
 ): Promise<SnapshotRecord | null> {
-    const record = await deps.readRecord();
-      if (!record) return null;
-      if (record.undoneAt || record.putBack) return null;
+  const record = await deps.readRecord();
+  if (!record || record.undoneAt || record.putBack || record.undoing) return null;
+  const lookedAt = Date.now();
+  const after = new AfterLook(record, await canonical(deps.snapshotRoot), deps.inventoryDefaults);
+  await after.readRecord();
+  const targets: SnapshotTargetEntry[] = [];
+  for (const target of record.targets) targets.push(await after.target(target));
+  await after.readFiles();
 
-      const snapshotRootCanonical = await canonical(deps.snapshotRoot);
-      let partial = Boolean(record.partial);
-      const updatedTargets: SnapshotTargetEntry[] = [];
-
-      for (const target of record.targets) {
-        const nextErrors = [...(target.captureErrors ?? [])];
-        if (target.kind !== "directory") {
-          const { stat: st, error: stErr } = await lstatSafe(target.path);
-          if (stErr) {
-            nextErrors.push({ path: target.path, reason: stErr });
-            partial = true;
-            updatedTargets.push({
-              ...target,
-              postRecorded: true,
-              sha256After: null,
-              captureErrors: nextErrors,
-            });
-            continue;
-          }
-          if (!st) {
-            updatedTargets.push({
-              ...target,
-              postRecorded: true,
-              kindAfter: "missing",
-              sha256After: null,
-            });
-          } else if (st.isSymbolicLink()) {
-            updatedTargets.push({
-              ...target,
-              postRecorded: true,
-              kindAfter: "symlink",
-              sha256After: null,
-              ...(await linkAfter(target.path)),
-            });
-          } else if (st.isDirectory()) {
-            const dirAfter = await captureDirAfterState(
-              target.path,
-              snapshotRootCanonical,
-              nextErrors,
-              Boolean(target.dirInventoryTruncated),
-              deps.inventoryDefaults,
-              target,
-            );
-            if (dirAfter.partial) partial = true;
-            updatedTargets.push({
-              ...target,
-              postRecorded: true,
-              kindAfter: "directory",
-              sha256After: null,
-              ...marksAfter(st),
-              dirAfterHashes: dirAfter.dirAfterHashes,
-              dirAfterDirs: dirAfter.dirAfterDirs,
-              dirAfterLinks: dirAfter.dirAfterLinks,
-              dirAfterOmitted: dirAfter.dirAfterOmitted,
-              dirAfterMarks: dirAfter.dirAfterMarks,
-              ...(dirAfter.dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
-              ...(dirAfter.captureErrors.length > 0 ? { captureErrors: dirAfter.captureErrors } : {}),
-            });
-          } else if (st.isFile()) {
-            let hash: string | null = null;
-            try {
-              hash = await fingerprint(target.path);
-            } catch (err) {
-              nextErrors.push({
-                path: target.path,
-                reason: err instanceof Error ? err.message : String(err),
-              });
-              partial = true;
-            }
-            updatedTargets.push({
-              ...target,
-              postRecorded: true,
-              kindAfter: "file",
-              sha256After: hash,
-              ...marksAfter(st),
-              ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
-            });
-          } else {
-            // A pipe or a device: reading it could wait for ever.
-            updatedTargets.push({ ...target, postRecorded: true, sha256After: null });
-          }
-          continue;
-        }
-
-        // target.kind === "directory"
-        const { stat: dirSt, error: dirErr } = await lstatSafe(target.path);
-        if (dirErr) {
-          nextErrors.push({ path: target.path, reason: dirErr });
-          partial = true;
-          updatedTargets.push({
-            ...target,
-            postRecorded: true,
-            sha256After: null,
-            captureErrors: nextErrors,
-          });
-          continue;
-        }
-        if (!dirSt) {
-          updatedTargets.push({
-            ...target,
-            postRecorded: true,
-            kindAfter: "missing",
-            sha256After: null,
-          });
-          continue;
-        }
-        if (dirSt.isSymbolicLink()) {
-          updatedTargets.push({
-            ...target,
-            postRecorded: true,
-            kindAfter: "symlink",
-            sha256After: null,
-            ...(await linkAfter(target.path)),
-          });
-          continue;
-        }
-        if (!dirSt.isDirectory() && !dirSt.isFile()) {
-          updatedTargets.push({ ...target, postRecorded: true, sha256After: null });
-          continue;
-        }
-        if (!dirSt.isDirectory()) {
-          let hash: string | null = null;
-          try {
-            hash = await fingerprint(target.path);
-          } catch (err) {
-            nextErrors.push({
-              path: target.path,
-              reason: err instanceof Error ? err.message : String(err),
-            });
-            partial = true;
-          }
-          updatedTargets.push({
-            ...target,
-            postRecorded: true,
-            kindAfter: "file",
-            sha256After: hash,
-            ...marksAfter(dirSt),
-            ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
-          });
-          continue;
-        }
-
-        const dirAfter = await captureDirAfterState(
-          target.path,
-          snapshotRootCanonical,
-          nextErrors,
-          Boolean(target.dirInventoryTruncated),
-          deps.inventoryDefaults,
-          target,
-        );
-        if (dirAfter.partial) partial = true;
-        updatedTargets.push({
-          ...target,
-          postRecorded: true,
-          kindAfter: "directory",
-          ...marksAfter(dirSt),
-          ...(await lookAgain(target)),
-          dirAfterHashes: dirAfter.dirAfterHashes,
-          dirAfterDirs: dirAfter.dirAfterDirs,
-          dirAfterLinks: dirAfter.dirAfterLinks,
-          dirAfterOmitted: dirAfter.dirAfterOmitted,
-          dirAfterMarks: dirAfter.dirAfterMarks,
-          ...(dirAfter.dirInventoryTruncated ? { dirInventoryTruncated: true } : {}),
-          ...(dirAfter.captureErrors.length > 0 ? { captureErrors: dirAfter.captureErrors } : {}),
-        });
-      }
-
-      const newFolders: string[] = [];
-      const newFolderMarks: MarksAfter[] = [];
-      for (const folder of record.missingFolders ?? []) {
-        const { stat } = await lstatSafe(folder);
-        if (!stat?.isDirectory()) continue;
-        newFolders.push(folder);
-        newFolderMarks.push(marksAfter(stat));
-      }
-      const { leftOut: mayBeLeftOut, ...rest } = record;
-      const leftOut: LeftOut[] = [];
-      for (const left of mayBeLeftOut ?? []) {
-        if (left.unlessPlain && (await standsPlainly(left.path, record.workspace))) continue;
-        leftOut.push(left);
-      }
-
-      const updated: SnapshotRecord = {
-        ...rest,
-        ...(leftOut.length > 0 ? { leftOut } : {}),
-        ...(newFolders.length > 0 ? { newFolders, newFolderMarks } : {}),
-        postChangeRecordedAt: deps.now().toISOString(),
-        ...(partial ? { partial: true } : {}),
-        targets: updatedTargets,
-      };
-      await deps.writeRecord(updated);
-    return updated;
+  const newFolders: string[] = [];
+  const newFolderMarks: MarksAfter[] = [];
+  const folders = record.missingFolders ?? [];
+  for (const [index, look] of (await looksAt(folders)).entries()) {
+    if (!look || look instanceof Error || look.kind !== "folder") continue;
+    newFolders.push(folders[index] ?? "");
+    newFolderMarks.push(marksAfter(look));
   }
+  const { leftOut: mayBeLeftOut, ...rest } = record;
+  const leftOut: LeftOut[] = [];
+  for (const left of mayBeLeftOut ?? []) {
+    if (left.unlessPlain && (await standsPlainly(left.path, record.workspace))) continue;
+    leftOut.push(left);
+  }
+
+  const updated: SnapshotRecord = {
+    ...rest,
+    ...(leftOut.length > 0 ? { leftOut } : {}),
+    ...(newFolders.length > 0 ? { newFolders, newFolderMarks } : {}),
+    postChangeRecordedAt: deps.now().toISOString(),
+    lookedAt,
+    ...(record.partial || after.partial ? { partial: true } : {}),
+    targets,
+  };
+  await deps.writeRecord(updated);
+  return updated;
+}
+
+/** Whether a file with one name stands at `path` and no link is on the way to it. */
+async function standsPlainly(path: string, workspace: string | undefined): Promise<boolean> {
+  const [look] = await looksAt([path]);
+  if (!look || look instanceof Error || look.kind !== "file" || look.nlink !== 1) return false;
+  return !(await hasAncestorSymlink(path, workspace));
+}
+
+/** A file whose content is still to be read. */
+interface Unread {
+  path: string;
+  look: Look;
+  note: (print: string, from: CopiedFrom | null) => void;
+  failed: (reason: string) => void;
+}
+
+/** So much of the files that may have been copied is read to be sure of it; then a name does. */
+const READ_OF_SOURCES = 256 * 1024 * 1024;
+
+class AfterLook {
+  partial = false;
+  private readonly unread: Unread[] = [];
+  /** What was in each file that is copied, by what tells it again once it was moved. */
+  private readonly known = new Map<string, string>();
+  private readonly knownPrints = new Set<string>();
+  private readonly uncopied = new Set<string>();
+  /** Of the files that were there before, by place. */
+  private readonly ids = new Map<string, string>();
+  private leftToRead = READ_OF_SOURCES;
+  private readonly breathe = breather();
+
+  private readonly record: SnapshotRecord;
+  private readonly snapshotRootCanonical: string;
+  private readonly defaults: InventoryDefaults;
+
+  constructor(
+    record: SnapshotRecord,
+    snapshotRootCanonical: string,
+    defaults: InventoryDefaults,
+  ) {
+    this.record = record;
+    this.snapshotRootCanonical = snapshotRootCanonical;
+    this.defaults = defaults;
+  }
+
+  /** What stood there before, by place and by file. */
+  async readRecord(): Promise<void> {
+    const { capturedAt, targets } = this.record;
+    const noteFile = (path: string, id: string | undefined, sha256: string | null): void => {
+      if (sha256) this.knownPrints.add(sha256);
+      if (id === undefined || inoOf(id) === null || !settledAt(id, capturedAt)) return;
+      this.ids.set(path, id);
+      if (sha256) this.known.set(fileOf(id), sha256);
+      else this.uncopied.add(fileOf(id));
+    };
+    for (const target of targets) {
+      const { path, id: own, dirPreExistingIds: ids } = target;
+      if (target.kind === "file") noteFile(path, own, target.sha256Before);
+      for (const { relPath, id, sha256 } of target.dirManifest ?? []) {
+        noteFile(join(path, relPath), id, sha256);
+        await this.breathe();
+      }
+      for (const [index, rel] of (target.dirPreExistingPaths ?? []).entries()) {
+        if (ids?.[index]) noteFile(join(path, rel), ids[index], null);
+        await this.breathe();
+      }
+    }
+  }
+
+  async target(target: SnapshotTargetEntry): Promise<SnapshotTargetEntry> {
+    const errors = [...(target.captureErrors ?? [])];
+    const noted = (more: Partial<SnapshotTargetEntry>): SnapshotTargetEntry => ({
+      ...target,
+      postRecorded: true,
+      sha256After: null,
+      ...(errors.length > 0 ? { captureErrors: errors } : {}),
+      ...more,
+    });
+    const [look] = await looksAt([target.path]);
+    if (look instanceof Error) {
+      this.partial = true;
+      errors.push({ path: target.path, reason: look.message });
+      return noted({ captureErrors: errors });
+    }
+    if (!look) return noted({ kindAfter: "missing" });
+    switch (look.kind) {
+      case "other":
+        // A pipe or a device: reading it could wait for ever.
+        return noted({});
+      case "link":
+        return noted({ kindAfter: "symlink", ...(await linkAfter(target.path)) });
+      case "folder":
+        return noted({
+          kindAfter: "directory",
+          ...marksAfter(look),
+          ...(await lookAgain(target)),
+          ...(await this.folder(target, errors)),
+        });
+      case "file":
+    }
+    const entry = noted({ kindAfter: "file", ...marksAfter(look) });
+    this.unread.push({
+      path: target.path,
+      look,
+      note: (print, from) => {
+        entry.sha256After = print;
+        if (from) entry.from = from;
+      },
+      failed: (reason) => {
+        entry.captureErrors = [...errors, { path: target.path, reason }];
+      },
+    });
+    return entry;
+  }
+
+  private async folder(
+    before: SnapshotTargetEntry,
+    errors: { path: string; reason: string }[],
+  ): Promise<Partial<SnapshotTargetEntry>> {
+    const { path: dirPath } = before;
+    const inventory = await collectDirectoryInventory(
+      dirPath,
+      this.snapshotRootCanonical,
+      this.defaults,
+      { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
+    );
+    errors.push(...inventory.captureErrors);
+    const cutShort = before.dirInventoryTruncated === true || inventory.inventoryTruncated;
+    if (inventory.captureErrors.length > 0 || inventory.inventoryTruncated) this.partial = true;
+    const copied = new Set((before.dirManifest ?? []).map(({ relPath }) => relPath));
+    const uncopied = new Set(before.dirPreExistingPaths ?? []);
+    const dirAfterHashes: Record<string, string> = {};
+    const dirAfterMarks: Record<string, MarksAfter> = {};
+    for (const [index, rel] of inventory.allRelPaths.entries()) {
+      await this.breathe();
+      const look = inventory.allLooks[index];
+      if (!look || look.kind !== "file") continue;
+      const marks = marksAfter(look);
+      dirAfterMarks[rel] = marks;
+      // What stood there before and was not copied is known by its marks alone.
+      if (!copied.has(rel) && (uncopied.has(rel) || before.dirInventoryTruncated === true)) continue;
+      const path = join(dirPath, rel);
+      this.unread.push({
+        path,
+        look,
+        note: (print, from) => {
+          dirAfterHashes[rel] = print;
+          if (from) marks.from = from;
+        },
+        failed: (reason) => errors.push({ path, reason }),
+      });
+    }
+    inventory.allDirRelPaths.forEach((rel, index) => {
+      const look = inventory.allDirLooks[index];
+      if (look) dirAfterMarks[rel] = marksAfter(look);
+    });
+    return {
+      dirAfterHashes,
+      dirAfterDirs: inventory.allDirRelPaths,
+      dirAfterLinks: inventory.links,
+      dirAfterOmitted: inventory.omittedEntries,
+      dirAfterMarks,
+      ...(cutShort ? { dirInventoryTruncated: true } : {}),
+      captureErrors: errors,
+    };
+  }
+
+  /** Reads what is new or was changed, and looks for the file each was copied from. */
+  async readFiles(): Promise<void> {
+    const found: { file: Unread; print: string }[] = [];
+    await inTurns(this.unread, async (file) => {
+      await this.breathe();
+      const id = idOf(file.look);
+      const stood = this.ids.get(file.path);
+      // At its own place it may have been written into and given its old date again.
+      if (stood === undefined || fileOf(stood) !== fileOf(id) || untouched(stood, id)) {
+        const known = this.known.get(fileOf(id));
+        if (known !== undefined) return file.note(known, null);
+        // One that was only moved is told by the disk: it may be very large, and has no copy.
+        if (this.uncopied.has(fileOf(id))) return file.note(printOnDisk(file.look), null);
+      }
+      try {
+        found.push({ file, print: await fingerprint(file.path) });
+      } catch (error) {
+        this.partial = true;
+        file.failed(messageOf(error));
+      }
+    });
+    // What the change wrote itself is no source: it is hers, or was copied from one as well.
+    const sources = await this.sources(new Set(found.map(({ file }) => file.path)));
+    await inTurns(found, async ({ file, print }) => {
+      const from = this.knownPrints.has(print) ? null : await this.copiedFrom(file, print, sources);
+      file.note(print, from);
+    });
+  }
+
+  /** The files the change may have copied, as they stand now, by size and by size and name. */
+  private async sources(written: ReadonlySet<string>): Promise<Map<string, Alike>> {
+    const found = new Map<string, Alike>();
+    if (written.size === 0) return found;
+    const paths = this.record.sources ?? [];
+    const add = (path: string, look: Look | null | undefined): void => {
+      if (look?.kind !== "file" || look.size === 0n || written.has(path)) return;
+      const source = { path, id: idOf(look), size: Number(look.size) };
+      for (const key of [String(look.size), `${look.size} ${basename(path)}`]) {
+        const some = found.get(key);
+        if (some) some.all.push(source);
+        else found.set(key, { all: [source] });
+      }
+    };
+    for (const [index, look] of (await looksAt(paths)).entries()) {
+      const path = paths[index] ?? "";
+      if (look instanceof Error) continue;
+      add(path, look);
+      if (look?.kind !== "folder") continue;
+      const inside = await collectDirectoryInventory(
+        path,
+        this.snapshotRootCanonical,
+        this.defaults,
+        { copyLimit: 0, byteLimit: 0, maxInventory: MAX_INVENTORY_ENTRIES },
+      );
+      inside.allRelPaths.forEach((rel, at) => add(join(path, rel), inside.allLooks[at]));
+    }
+    return found;
+  }
+
+  private async copiedFrom(
+    { path, look }: Unread,
+    print: string,
+    sources: ReadonlyMap<string, Alike>,
+  ): Promise<CopiedFrom | null> {
+    const named = sources.get(`${look.size} ${basename(path)}`);
+    const any = sources.get(String(look.size));
+    const read = !print.startsWith("disk ");
+    const prints = named && read ? await this.printsOf(named) : null;
+    // Of one that is too large to be read, its size and its name say it.
+    const source =
+      (read ? (prints?.get(print) ?? prints?.get(null)) : named?.all[0]) ??
+      (any && read ? (await this.printsOf(any)).get(print) : undefined);
+    return source ? { path: source.path, id: source.id } : null;
+  }
+
+  /** The files by their content, each read once; one that is not read any more is under null. */
+  private printsOf(alike: Alike): Promise<ReadonlyMap<string | null, Source>> {
+    return (alike.prints ??= (async () => {
+      const prints = new Map<string | null, Source>();
+      await inTurns(alike.all, async (source) => {
+        if (source.sha256 === undefined && source.size <= this.leftToRead) {
+          this.leftToRead -= source.size;
+          source.sha256 = sha256File(source.path).catch(() => undefined);
+        }
+        const print = source.sha256 === undefined ? null : await source.sha256;
+        if (print !== undefined && !prints.has(print)) prints.set(print, source);
+      });
+      return prints;
+    })());
+  }
+}
+
+/** Files that one may have been copied from. */
+interface Alike {
+  all: Source[];
+  prints?: Promise<ReadonlyMap<string | null, Source>>;
+}
+
+interface Source {
+  path: string;
+  id: string;
+  size: number;
+  /** Undefined where it could not be read. */
+  sha256?: Promise<string | undefined>;
+}
+

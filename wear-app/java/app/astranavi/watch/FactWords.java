@@ -38,7 +38,12 @@ final class FactWords implements QuestionFacts.Words {
             case SENT_BRAIN -> R.string.fact_sent_brain;
             case SENT_PAGE -> R.string.fact_sent_page;
             case SENT_NOTHING -> R.string.fact_sent_nothing;
+            case SENT_NOTHING_NEW -> R.string.fact_sent_nothing_new;
+            case SENT_FILE_NOT_BY_HER -> R.string.fact_sent_file_not_by_her;
+            case SENT_CHANGE_NOT_BY_HER -> R.string.fact_sent_change_not_by_her;
             case SENT_UNKNOWN -> R.string.fact_sent_unknown;
+            case SENT_FILE_ALONG -> R.string.fact_sent_file_along;
+            case SENT_CHANGE_ALONG -> R.string.fact_sent_change_along;
             case UNSEEN -> R.string.fact_unseen;
             case LARGE_GAP -> R.string.fact_large_gap;
             case NAME_AS_OPTION -> R.string.fact_name_as_option;

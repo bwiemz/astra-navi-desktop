@@ -3,7 +3,7 @@ import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { PRIVATE_PLACE } from "../../shared/undoWords.ts";
-import { isNetworkPath } from "../pathIdentity.ts";
+import { isNetworkPath, networkPathDoNotLook } from "../pathIdentity.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { canonical, isPrivatePath, isSensitivePath } from "../riskRules.ts";
 import { analyzeCommandSnapshotTargets, type SnapshotTarget } from "../shellSnapshotTargets.ts";
@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_FILES,
   isBelow,
   SnapshotTargetRefusedError,
+  standsAt,
 } from "./helpers.ts";
 import type { LeftOut, TargetRefusal } from "./types.ts";
 
@@ -27,6 +28,10 @@ export interface CopyPlan {
   paths: string[];
   /** What the change touches besides. An undo says that it is not put back. */
   leftOut: LeftOut[];
+  /** What it may copy from (`CapturePreChangeRequest.sources`). */
+  sources: string[];
+  /** So many bytes the copies take, before the change and before its undo. */
+  bytes: number;
   /** Only then may a question promise an undo. */
   whole: boolean;
 }
@@ -63,8 +68,8 @@ async function realFolder(folder: string): Promise<string | null> {
   return canonical(folder);
 }
 
-/** The place `text` names from `workspace`: the name itself, not what a link there leads to. */
-async function placeOf(text: string, workspace: string, home: string): Promise<string | null> {
+/** `text` in full, as it is named from `workspace`. */
+function wholeName(text: string, workspace: string, home: string): string {
   const written = /^~(?:[\\/]|$)/.test(text)
     ? home + text.slice(1)
     : isAbsolute(text)
@@ -72,7 +77,11 @@ async function placeOf(text: string, workspace: string, home: string): Promise<s
       : sep === "/"
         ? `${workspace}/${text}`
         : resolve(workspace, text);
-  const trimmed = written.replace(sep === "/" ? /(?<=[^/])\/+$/ : /(?<=[^\\/:])[\\/]+$/, "");
+  return written.replace(sep === "/" ? /(?<=[^/])\/+$/ : /(?<=[^\\/:])[\\/]+$/, "");
+}
+
+/** The place `trimmed` names: the name itself, not what a link there leads to. */
+async function placeOf(trimmed: string): Promise<string | null> {
   const name = basename(trimmed);
   if (name === "" || name === "." || name === "..") return realFolder(trimmed);
   const folder = await realFolder(dirname(trimmed));
@@ -107,6 +116,20 @@ async function folderOpen(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * How large the file at a place is, or the one a link there leads to: 0 where there is none, and
+ * undefined where that can't be said. Nothing is read of it.
+ */
+async function bytesAt(path: string): Promise<number | undefined> {
+  if (isNetworkPath(path)) return undefined;
+  try {
+    const info = await stat(path);
+    return info.isFile() ? info.size : undefined;
+  } catch (error) {
+    return errorCode(error) === "ENOENT" ? 0 : undefined;
+  }
+}
+
 /** `links`: a folder with links in it. */
 type Stands = "file" | "folder" | "links" | "link" | "unsure";
 
@@ -118,24 +141,30 @@ export async function planCommandCopies(
   command: string,
   policy: PolicyContext,
   unseenProgram: string | null,
+  when: { beforeYes?: boolean } = {},
 ): Promise<CopyPlan | { unknown: string }> {
   if (unseenProgram !== null) {
     return { unknown: `it may run ${unseenProgram}, which can change any file` };
   }
   const { determinable, candidates, reason, ...more } = analyzeCommandSnapshotTargets(command);
   return determinable
-    ? planUndoCopies(candidates, policy, more)
+    ? planUndoCopies(candidates, policy, { ...more, ...when })
     : { unknown: reason ?? "unknown targets" };
 }
 
 /**
  * `atOnce`: parts of the change run at the same time, so the order of `targets` is not certain.
  * `reads`: the files it may read, which tell how much it writes, about.
+ * `beforeYes`: for a question; nothing on another machine is looked at (`networkPathDoNotLook`).
  */
 export async function planUndoCopies(
   targets: readonly SnapshotTarget[],
   policy: PolicyContext,
-  { atOnce = false, reads = [] }: { atOnce?: boolean; reads?: readonly string[] } = {},
+  {
+    atOnce = false,
+    reads = [],
+    beforeYes = false,
+  }: { atOnce?: boolean; reads?: readonly string[]; beforeYes?: boolean } = {},
 ): Promise<CopyPlan> {
   const home = policy.home ?? homedir();
   const { workspace } = policy;
@@ -145,13 +174,30 @@ export async function planUndoCopies(
   let copied = 0;
   let made = 0;
 
-  const leaveOut = (path: string, reason: keyof typeof NO_COPY): void => {
+  const mayNotLook = (text: string): boolean =>
+    beforeYes && networkPathDoNotLook(wholeName(text, workspace, home));
+  const leaveOut = async (path: string, reason: keyof typeof NO_COPY): Promise<void> => {
     const name = reason === "private" ? PRIVATE_PLACE : path;
-    leftOut.set(name, { path: name, reason: NO_COPY[reason] });
+    // Written through a link, some other place was changed: this one says nothing of it.
+    const looks = isAbsolute(path) && !mayNotLook(path);
+    const tells = looks && reason !== "private" && reason !== "ledElsewhere";
+    const was = tells ? await standsAt(path) : undefined;
+    const size = looks ? await bytesAt(path) : undefined;
+    // Where the link is only made by the command, it is not known yet where it leads.
+    const bytes = size === 0 && reason === "ledElsewhere" ? undefined : size;
+    leftOut.set(name, {
+      path: name,
+      reason: NO_COPY[reason],
+      ...(was ? { was } : {}),
+      ...(bytes !== undefined ? { bytes } : {}),
+    });
   };
+  const find = async (text: string): Promise<string | null> =>
+    mayNotLook(text) ? null : placeOf(wholeName(text, workspace, home));
   const sizeRead = async (text: string): Promise<number> => {
-    if (isNetworkPath(text)) return Infinity;
-    const at = (await placeOf(text, workspace, home)) ?? "";
+    if (isNetworkPath(text) || mayNotLook(text)) return Infinity;
+    const at = (await find(text)) ?? "";
+    if (at !== "") mayCopy.add(at);
     const info = await stat(at).catch(() => null);
     if (info === null || info.isDirectory() || at === "/dev/null") return 0;
     return info.isFile() ? info.size : Infinity;
@@ -160,8 +206,16 @@ export async function planUndoCopies(
   const nowAt = new Map<string, Stands>();
   const mayLead = new Set<string>();
   const uncopied = new Set<string>();
+  const mayCopy = new Set<string>();
   /** Where something may have gone through a link, and whether the line changes the place again. */
   const wentThrough = new Map<string, boolean>();
+
+  /** Whether a folder stood there before that no earlier part did anything to, nor to one above. */
+  const isFolderStill = async (at: string): Promise<boolean> => {
+    if (nowAt.has(at) || mayLead.has(at)) return false;
+    for (const changed of nowAt.keys()) if (isBelow(changed, at)) return false;
+    return (await stat(at).catch(() => null))?.isDirectory() === true;
+  };
 
   /** What is copied or moved when its turn comes, `through` a link; a folder is looked through. */
   const sourceAt = async (text: string, at: string | null, through: boolean): Promise<Stands> => {
@@ -193,9 +247,12 @@ export async function planUndoCopies(
   for (const target of atOnce ? [...targets, ...targets] : targets) {
     const { path: text, way, from = [] } = target;
     if (target.reads) continue;
-    const at = await placeOf(text, workspace, home);
+    let at = await find(text);
+    if (target.inFolder !== undefined && at !== null && (await isFolderStill(at))) {
+      at = await find(target.inFolder);
+    }
     if (at === null) {
-      leaveOut(text, "unclear");
+      await leaveOut(text, "unclear");
       continue;
     }
     for (const place of wentThrough.keys()) {
@@ -204,13 +261,14 @@ export async function planUndoCopies(
     // What is put at a link may go through it: into the folder it leads to, or over the file.
     const goesThrough = way !== "itself" || from.length > 0;
     if ([...mayLead].some((link) => (link === at ? goesThrough : isBelow(link, at)))) {
-      leaveOut(at, "ledElsewhere");
+      await leaveOut(at, "ledElsewhere");
       if (!wentThrough.has(at)) wentThrough.set(at, atOnce);
     }
     let puts: Stands = "file";
     let movedUncopied = false;
     for (const source of from) {
-      const place = await placeOf(source, workspace, home);
+      const place = await find(source);
+      if (place !== null) mayCopy.add(place);
       const stands = await sourceAt(source, place, way === undefined);
       if (stands !== "file") puts = stands;
       movedUncopied ||= way === "move" && (place === null || uncopied.has(place));
@@ -225,7 +283,7 @@ export async function planUndoCopies(
       const code = errorCode(error);
       if (code !== "ENOENT" && code !== "ENOTDIR") {
         uncopied.add(at);
-        leaveOut(at, "unclear");
+        await leaveOut(at, "unclear");
         continue;
       }
     }
@@ -248,7 +306,7 @@ export async function planUndoCopies(
           : null;
     if (left !== null) {
       uncopied.add(at);
-      leaveOut(at, left);
+      await leaveOut(at, left);
       continue;
     }
     try {
@@ -267,7 +325,7 @@ export async function planUndoCopies(
       const refusal: TargetRefusal | "unclear" =
         error instanceof SnapshotTargetRefusedError ? error.refusal : "unclear";
       uncopied.add(at);
-      leaveOut(at, refusal);
+      await leaveOut(at, refusal);
       continue;
     }
     if (!paths.has(at)) copied += info?.isFile() ? info.size : 0;
@@ -289,10 +347,19 @@ export async function planUndoCopies(
     paths.size > 0 &&
     paths.size <= WHOLE_FITS.places &&
     copied <= WHOLE_FITS.copied;
-  for (const text of whole ? reads : []) made += await sizeRead(text);
+  for (const text of reads) made += await sizeRead(text);
+  // Of a link it is the file it leads to that is copied.
+  for (const at of [...mayCopy]) {
+    if (!isNetworkPath(at)) mayCopy.add(await realpath(at).catch(() => at));
+  }
   return {
     paths: [...paths],
     leftOut: [...leftOut.values()],
+    // What is private is not read, not even to know a copy of it again.
+    sources: [...mayCopy].filter(
+      (at) => !isNetworkPath(at) && !isSensitivePath(at) && !isPrivatePath(at, policy),
+    ),
+    bytes: copied + made,
     whole: whole && made <= WHOLE_FITS.made,
   };
 }

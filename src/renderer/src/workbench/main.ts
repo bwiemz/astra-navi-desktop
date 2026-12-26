@@ -158,6 +158,7 @@ const projectGraphUiState: ProjectTimelineGraphUiState = {
   showSuperseded: true,
   lastSymbolQueryOutput: null,
   lastEraseReceipt: null,
+  eraseQuestion: null,
 };
 
 const setStatus = (msg: string): void => {

@@ -52,6 +52,10 @@ export const rolesAround = (role: string): string[] => [
   ...withRole(GROUPS, role),
 ];
 
+/** The groups someone is of: a daughter is one of the children. */
+export const groupsOf = (role: string): string[] =>
+  GROUPS.flatMap(([group = "", ...one]) => (one.includes(role) ? [group] : []));
+
 export interface Person {
   him: boolean;
   /** What someone is to him, as the first of the synonyms; or the "cat" of "his cat Mimi". */

@@ -476,11 +476,10 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
       brain.send("Draft an email to Mom");
       await brain.whenIdle();
 
-      const cautionEvent = events.find((e) => e.type === "caution");
-      expect(cautionEvent).toBeDefined();
-      if (cautionEvent?.type === "caution") {
-        expect(cautionEvent.message).toContain("I drafted it to Mom (not sent yet).");
-      }
+      const shown = events.map((e) => (e.type === "text" ? e.delta : "")).join("");
+      expect(shown.trim()).toBe("I drafted it to Mom (not sent yet).");
+      // Her words say it, so no second note stands beneath them.
+      expect(events.filter((e) => e.type === "caution")).toEqual([]);
       expect(traces.at(-1)?.reply).toBe("I drafted it to Mom (not sent yet).");
       expect(brainMachine.state).toBe("drafted_only");
     } finally {
@@ -523,7 +522,11 @@ describe("Strict Drafted-vs-Sent Speech Honesty Guard", () => {
     });
     const unverifiedRes = enforceOutcomeSpeechHonesty("I sent it to Mom.", unverifiedLedger);
     expect(unverifiedRes.guarded).toBe(true);
-    expect(unverifiedRes.replyText).toContain("delivery not verified yet");
+    expect(unverifiedRes.replyText).toBe("I tried to send it to Mom, but I can't confirm it.");
     expect(unverifiedRes.recommendedState).not.toBe("verified_complete");
+    // Nobody tried to reach Bob, and what is said of him stays as it is when it is checked again.
+    const toBob = enforceOutcomeSpeechHonesty("I sent it to Mom, and I emailed Bob.", unverifiedLedger).replyText;
+    expect(toBob).toBe("I tried to send it to Mom, but I can't confirm it, and I can't confirm having emailed Bob.");
+    expect(enforceOutcomeSpeechHonesty(toBob, unverifiedLedger).replyText).toBe(toBob);
   });
 });

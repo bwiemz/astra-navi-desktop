@@ -27,7 +27,7 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
-import { readNewNote } from "../memory/noteStanding.ts";
+import { readNewNote, saysWhatHeDenies, tellsWhatEnded } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { TOOLS } from "../permissions.ts";
@@ -120,7 +120,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             : input.text;
           const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
           const ownerCorrectionCue =
-            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|no[,.]\s+the|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|no[,.]\s+the|now,?\s+not\b|switched\s+from|(?:moved|relocated|shifted)\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
               latestOwnerNorm,
             );
           const mangledHexReplaces =
@@ -152,10 +152,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             !offMachine &&
             !isTaintedBeforeSave &&
             hasSemanticTopK &&
-            (ownerCorrectionCue || mangledHexReplaces)
+            (ownerCorrectionCue || mangledHexReplaces || tellsWhatEnded(newNote))
           ) {
             implicitOld = mayCorrect().find(
-              ({ disagrees, crossRef, sharesWords }) => disagrees || crossRef || sharesWords,
+              ({ disagrees, crossRef, sharesWords, hasEnded }) =>
+                (ownerCorrectionCue || mangledHexReplaces || hasEnded) &&
+                (disagrees || crossRef || sharesWords),
             )?.memory;
           }
           const effectiveOld = old ?? implicitOld;
@@ -373,9 +375,19 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             provenanceEnvelope.writeAuthority > 0
           ) {
             let targetToSupersede: Memory | null = null;
-            const isCorrection = unknown !== undefined || ownerCorrectionCue;
             for (const candidate of mayCorrect()) {
-              const { memory: cand, crossRef } = candidate;
+              const { memory: cand, crossRef, hasEnded } = candidate;
+              // That GMX is over is his own word, so her reading of "I switched from GMX to Proton"
+              // is not against him: it is saved beside the older note, which it overtakes. Held
+              // back for him to settle, it would leave GMX standing as if he had said nothing.
+              if (
+                provenanceClass !== "owner_direct" &&
+                tellsWhatEnded(newNote) &&
+                saysWhatHeDenies(cand.text, newNote)
+              ) {
+                break;
+              }
+              const isCorrection = unknown !== undefined || ownerCorrectionCue || hasEnded;
               const isDenied = candidate.standing === "denied" || candidate.disagrees;
               if (!isCorrection && !isDenied && !crossRef) continue;
               let contradicts = isDenied || (crossRef && ownerCorrectionCue);

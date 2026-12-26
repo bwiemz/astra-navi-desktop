@@ -335,6 +335,13 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         // Merged, discarded or dropped as empty while it was being looked at.
         if (!diff && !missions.getIsolatedWorkspace()?.getWorktree(wt.missionId)) return null;
         const worker = await missions.workerState(wt.missionId);
+        const programs =
+          diff?.laterPrograms ??
+          (await missions
+            .getIsolatedWorkspace()
+            ?.programsInQuestion?.(wt.missionId)
+            .catch(() => [])) ??
+          [];
         return {
           missionId: wt.missionId,
           branch: wt.branch,
@@ -351,6 +358,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           running: worker === "running",
           ...(worker === "background" ? { backgroundRunning: true } : {}),
           ...(worker === "unknown" ? { workerUnknown: true } : {}),
+          laterPrograms: programs.map(({ name, value }) => ({ name, value })),
           ...(diff
             ? {
                 onOwnBranch: diff.onOwnBranch,
@@ -362,7 +370,6 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
                 unreadableFiles: [...diff.unreadableFiles],
                 ignoredPaths: [...diff.ignoredPaths],
                 ignoredCount: diff.ignoredCount,
-                laterPrograms: diff.laterPrograms.map(({ name, value }) => ({ name, value })),
               }
             : { problem }),
         };

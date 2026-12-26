@@ -1,9 +1,12 @@
+import { KeyUnavailableError } from "./encryptedStore.ts";
+import { asNotedProcess, type NotedProcess } from "./processStamp.ts";
+import { isTransientSealedReadError } from "./sealedFile.ts";
 import { asSettings, type StartSettings } from "./worktreeSettings.ts";
 
 /**
  * What the app has to remember of workers' copies from one run to the next, and must not take
  * from a place that a worker can write in: which settings a project had before a worker started,
- * and which of the programs that they name now came up while one was at work.
+ * and which merge was being written into the owner's folder.
  */
 
 /** The app keeps it sealed with the owner's key. */
@@ -31,21 +34,40 @@ export interface CopyNote {
   index: StartIndex | null;
 }
 
-export interface ProjectNote {
-  /** Fingerprints of programs that came up while a worker was at work: nobody knows whose. */
-  suspects: readonly string[];
-  /** And of those that the owner has said are his. */
-  accepted: readonly string[];
+/**
+ * A merge that is being written into a folder of the owner's. It is noted before the first file is
+ * touched, and taken out once his branch has moved or the folder is as it was, so one that is
+ * still there was cut short (`CopyMerger.settle`).
+ */
+export interface MergeStep {
+  missionId: string;
+  /** The copy that it is from. */
+  worktreePath: string;
+  /** The repository's own folder. */
+  commonDir: string;
+  /** The branch the owner's folder is on; null when its HEAD is detached. */
+  branch: string | null;
+  /** The commits that the folder is on before the step and after it. */
+  before: string;
+  after: string;
+  /** The SHA-256 of all that the folder's index lists after it, by `git ls-files -s -z`. */
+  listed: string;
+  /** Set once it is to be taken back, whatever is there by then. */
+  isGoingBack: boolean;
+  /** The commit with what was shown of the copy, and where the copy itself was then. */
+  shown: string;
+  copy: { head: string; onOwnBranch: boolean };
+  /** When it began, in milliseconds, and the run of the app that makes it. */
+  at: number;
+  app: NotedProcess | null;
 }
 
 export interface Notes {
   /** By the copy's folder. */
   readonly copies: Map<string, CopyNote>;
-  /** By the repository's own folder. */
-  readonly projects: Map<string, ProjectNote>;
+  /** By the owner's folder. */
+  readonly steps: Map<string, MergeStep>;
 }
-
-export const NOTHING_NOTED: ProjectNote = { suspects: [], accepted: [] };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -69,26 +91,44 @@ function asCopyNote(value: unknown): CopyNote | null {
   return { commonDir, settings, index: isIndex ? { sha256, seconds } : null };
 }
 
-function asProjectNote(value: unknown): ProjectNote | null {
+function asMergeStep(value: unknown): MergeStep | null {
   if (!isRecord(value)) return null;
-  const { suspects, accepted } = value;
-  if (!Array.isArray(suspects) || !Array.isArray(accepted)) return null;
-  return { suspects: suspects.map(String), accepted: accepted.map(String) };
+  const { missionId, worktreePath, commonDir, branch, isGoingBack, at } = value;
+  const { before, after, listed, shown } = value;
+  const app = asNotedProcess(value["app"]);
+  const { head, onOwnBranch } = isRecord(value["copy"]) ? value["copy"] : {};
+  const isNumber = (one: unknown): one is string =>
+    typeof one === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(one);
+  if (typeof missionId !== "string" || typeof worktreePath !== "string") return null;
+  if (typeof commonDir !== "string" || (branch !== null && typeof branch !== "string")) return null;
+  if (!isNumber(before) || !isNumber(after) || !isNumber(listed)) return null;
+  if (!isNumber(shown) || !isNumber(head) || typeof at !== "number") return null;
+  return {
+    missionId,
+    worktreePath,
+    commonDir,
+    branch,
+    before,
+    after,
+    listed,
+    isGoingBack: isGoingBack === true,
+    shown,
+    copy: { head, onOwnBranch: onOwnBranch === true },
+    at,
+    app,
+  };
 }
 
 function parseNotes(text: string | null): Notes {
   const value: unknown = text === null ? null : JSON.parse(text);
-  const { copies, projects } = isRecord(value) ? value : {};
-  return {
-    copies: readTable(copies, asCopyNote),
-    projects: readTable(projects, asProjectNote),
-  };
+  const { copies, steps } = isRecord(value) ? value : {};
+  return { copies: readTable(copies, asCopyNote), steps: readTable(steps, asMergeStep) };
 }
 
-function textOf({ copies, projects }: Notes): string {
+function textOf({ copies, steps }: Notes): string {
   return JSON.stringify({
     copies: Object.fromEntries(copies),
-    projects: Object.fromEntries(projects),
+    steps: Object.fromEntries(steps),
   });
 }
 
@@ -106,16 +146,21 @@ export class WorkerNotes {
     this.storeNow = storeNow;
   }
 
-  read(): Promise<Notes> {
-    return this.inTurn(async () => (await this.load()).notes);
+  /** `isKnown` is false while nobody can say what is noted, as when the owner's data is locked. */
+  read(): Promise<Notes & { isKnown: boolean }> {
+    return this.inTurn(async () => {
+      const { notes, isKnown } = await this.load();
+      return { ...notes, isKnown };
+    });
   }
 
   /** `change` may be called more than once, each time on the notes as they are by then. */
   change(change: (notes: Notes) => void): Promise<void> {
     return this.inTurn(async () => {
       this.unsaved.push(change);
-      const { store, notes } = await this.load();
-      if (store === null) return;
+      const { store, notes, isKnown } = await this.load();
+      // What is there but can't be read now would be written over.
+      if (store === null || !isKnown) return;
       // One that fails is made again with the next change.
       await store.write(textOf(notes)).then(
         () => this.unsaved.splice(0),
@@ -124,10 +169,14 @@ export class WorkerNotes {
     });
   }
 
-  private async load(): Promise<{ store: NoteStore | null; notes: Notes }> {
+  private async load(): Promise<{ store: NoteStore | null; notes: Notes; isKnown: boolean }> {
     const store = this.storeNow();
-    // Notes that can't be read are as good as none: the copies are then taken with more care.
-    const text = await store?.read().catch(() => null);
+    let isKnown = store !== null;
+    const text = await store?.read().catch((error: unknown) => {
+      // Notes that are damaged are lost.
+      isKnown = !(error instanceof KeyUnavailableError || isTransientSealedReadError(error));
+      return null;
+    });
     let notes: Notes;
     try {
       notes = parseNotes(text ?? null);
@@ -136,7 +185,7 @@ export class WorkerNotes {
       notes = parseNotes(null);
     }
     for (const change of this.unsaved) change(notes);
-    return { store, notes };
+    return { store, notes, isKnown };
   }
 
   private inTurn<T>(work: () => Promise<T>): Promise<T> {

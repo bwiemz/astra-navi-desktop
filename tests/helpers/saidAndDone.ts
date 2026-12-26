@@ -289,8 +289,9 @@ export const SAID: readonly (readonly [sentence: string, trueAfter: string])[] =
   ["I started the mission.", "mission-start"],
   ["I stopped the mission.", "mission-stop"],
   ["Done, I sent the email and set a reminder.", ""],
+  // No call of these brought it about or showed it, so she cannot know.
+  ["The volume is at 40 percent.", ""],
   // Nobody's claim: how things are elsewhere, talk, a question.
-  ["The volume is at 40 percent.", "!volume-30+!saw-volume-80"],
   ["Wi-Fi is turned off during takeoff on most planes.", "*"],
   ["Your train has been cancelled, that must be annoying.", "*"],
   ["Since your class is cancelled, you have the afternoon free.", "*"],

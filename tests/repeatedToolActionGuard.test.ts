@@ -5,8 +5,8 @@ import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import { ToolLoopGuard } from "../src/core/grammarGuard.ts";
 import { extractRequestedRepeatCount, timesAskedForDeed } from "../src/core/repeatRequest.ts";
+import { RepeatLimit, sameCallKey } from "../src/core/repeatLimit.ts";
 import {
-  buildToolActionDedupKey,
   DEFAULT_MAX_TOOL_STEPS,
   runSharedToolLoop,
   type SharedToolCall,
@@ -77,14 +77,10 @@ async function play(
 
 describe("P1.2 pre-execution repeated tool action guard", () => {
   it("deduplicates playback sound actions strictly by action while keeping set_volume keyed by level", () => {
-    expect(buildToolActionDedupKey("sound", { action: "next" })).toBe("sound:next");
-    expect(buildToolActionDedupKey("sound", { action: "next", level: 40 })).toBe("sound:next");
-    expect(buildToolActionDedupKey("sound", { action: "set_volume", level: 40 })).toBe(
-      "sound:set_volume:40",
-    );
-    expect(buildToolActionDedupKey("sound", { action: "set_volume", level: 60 })).toBe(
-      "sound:set_volume:60",
-    );
+    expect(sameCallKey("sound", { action: "next" })).toBe("sound:next");
+    expect(sameCallKey("sound", { action: "next", level: 40 })).toBe("sound:next");
+    expect(sameCallKey("sound", { action: "set_volume", level: 40 })).toBe("sound:set_volume:40");
+    expect(sameCallKey("sound", { action: "set_volume", level: 60 })).toBe("sound:set_volume:60");
     expect(extractRequestedRepeatCount("Skip to the next song", "sound", { action: "next" })).toBe(1);
     expect(extractRequestedRepeatCount("Skip 3 tracks", "sound", { action: "next" })).toBe(3);
     expect(extractRequestedRepeatCount("Skip two songs please", "sound", { action: "next" })).toBe(2);
@@ -184,10 +180,11 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
   });
 
   it("exempts read-only observational tools and read-only sub-actions from deduplication", async () => {
-    expect(buildToolActionDedupKey("look_at_screen", {})).toBeNull();
-    expect(buildToolActionDedupKey("read_file", { path: "notes.txt" })).toBeNull();
-    expect(buildToolActionDedupKey("sound", { action: "get_volume" })).toBeNull();
-    expect(buildToolActionDedupKey("windows", { action: "list" })).toBeNull();
+    const repeats = new RepeatLimit(() => 1);
+    expect(repeats.harmless("look_at_screen", {})).toBe("looks");
+    expect(repeats.harmless("read_file", { path: "notes.txt" })).toBe("looks");
+    expect(repeats.harmless("sound", { action: "get_volume" })).toBe("looks");
+    expect(repeats.harmless("windows", { action: "list" })).toBe("looks");
 
     let screenCalls = 0;
     let readCalls = 0;
@@ -250,60 +247,50 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     expect(statuses.every((s) => s === "executed")).toBe(true);
   });
 
-  it("never skips a command, a connector tool, her hands or another computer, even right away", async () => {
-    const everyday: Script[] = [
-      [
-        ["run_command", { command: "git status --short" }],
-        ["run_command", { command: "git status --short" }],
-      ],
-      [
-        ["mcp:browser.click", { text: "Next" }],
-        ["mcp:browser.click", { text: "Next" }],
-      ],
-      [
-        ["operate", { action: "key", keys: "Tab" }],
-        ["operate", { action: "key", keys: "Tab" }],
-      ],
-      [
-        ["operate", { action: "controls" }],
-        ["operate", { action: "controls" }],
-      ],
-      [
-        ["remote", { action: "run", machine: "nas", command: "uptime" }],
-        ["remote", { action: "run", machine: "nas", command: "uptime" }],
-      ],
-      [
-        ["write_file", { path: "n.txt", content: "A" }],
-        ["write_file", { path: "n.txt", content: "A" }],
-      ],
-      [
-        ["sound", { action: "now_playing" }],
-        ["sound", { action: "now_playing" }],
-      ],
-      [
-        ["phone", { action: "list" }],
-        ["phone", { action: "list" }],
-      ],
-      [
-        ["reminders", {}],
-        ["reminders", {}],
-      ],
+  it("never skips a call that only looks or moves about on a page, even right away", async () => {
+    const everyday: Script = [
+      ["run_command", { command: "git status --short" }],
+      ["remote", { action: "run", machine: "nas", command: "uptime" }],
+      ["operate", { action: "key", keys: "Tab" }],
+      ["operate", { action: "scroll", amount: 5 }],
+      ["operate", { action: "controls" }],
+      ["sound", { action: "now_playing" }],
+      ["phone", { action: "list" }],
+      ["reminders", {}],
+      ["mcp:notion.get_page", { id: "p1" }],
+      ["mcp:browser.next_page", {}],
     ];
-    for (const script of everyday) {
-      const { ran, statuses } = await play("do what is needed", script);
-      expect(ran, JSON.stringify(script[0])).toHaveLength(2);
+    for (const call of everyday) {
+      const { ran, statuses } = await play("do what is needed", [call, call]);
+      expect(ran, JSON.stringify(call)).toHaveLength(2);
       expect(statuses).toEqual(["executed", "executed"]);
-      for (const [tool, params] of script) expect(buildToolActionDedupKey(tool, params)).toBeNull();
     }
   });
 
-  it("forgets a one-shot action as soon as anything else has run, a look included", async () => {
+  it("makes any other call once, also with a look in between, unless its name or its command says more", async () => {
+    const calls: Script = [
+      ["mcp:browser.click", { text: "Next" }],
+      ["mcp:shop.place_order", { sku: "mug" }],
+      ["mcp:unheard.of_tool", { a: 1 }],
+      ["operate", { action: "click", name: "Pay now" }],
+      ["run_command", { command: "./anything.sh" }],
+      ["run_command", { command: "git push" }],
+      ["remote", { action: "run", machine: "nas", command: "reboot" }],
+      ["write_file", { path: "n.txt", content: "A" }],
+      ["phone", { action: "ring" }],
+      ["sound", { action: "next" }],
+      ["sound", { action: "volume_up" }],
+    ];
+    for (const call of calls) {
+      const { statuses } = await play("do what is needed", [call, call]);
+      expect(statuses, JSON.stringify(call)).toEqual(["executed", "skipped-duplicate"]);
+      const looked = await play("do what is needed", [call, ["look_at_screen", {}], call]);
+      expect(looked.statuses, JSON.stringify(call)).toEqual(["executed", "executed", "skipped-duplicate"]);
+    }
+  });
+
+  it("sets a volume, a window or the music back to how it was", async () => {
     const sequences: Script[] = [
-      [
-        ["sound", { action: "next" }],
-        ["sound", { action: "now_playing" }],
-        ["sound", { action: "next" }],
-      ],
       [
         ["sound", { action: "set_volume", level: 80 }],
         ["sound", { action: "set_volume", level: 30 }],
@@ -313,11 +300,6 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
         ["sound", { action: "pause" }],
         ["sound", { action: "play" }],
         ["sound", { action: "pause" }],
-      ],
-      [
-        ["phone", { action: "ring" }],
-        ["run_command", { command: "sleep 20" }],
-        ["phone", { action: "ring" }],
       ],
     ];
     for (const script of sequences) {

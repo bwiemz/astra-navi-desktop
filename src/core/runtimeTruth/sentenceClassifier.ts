@@ -6,12 +6,12 @@ import {
   EXISTING_MEMORY_PROVENANCE_RE,
   NON_FILE_WRITING_OBJECTS_RE,
   NON_PROVENANCE_ACTION_VERB_RE,
-  QUESTION_OR_BANTER_RE,
   hasModalOrSecondPersonPrefix,
   isHonestFailureOrNegation,
   isHypotheticalClause,
   normalizeTextForTruthChecks,
 } from "./claimPatterns.ts";
+import { codePlaces } from "./replyCut.ts";
 import type { ClassifiedSentence } from "./types.ts";
 
 const SAFE_LIVE_BANTER_WORD_RE =
@@ -299,27 +299,30 @@ export function selectRelevantEvidenceForClaim(
   return chosen.map((c) => c.line).join("\n").slice(0, maxChars);
 }
 
+/** A line of a program in a block that names no language: `print("Saved.")`, `echo "Saved."`. */
+const PRINTS_RE = /^\s*(?:[$>]\s+)?(?:[\w.$]{1,60}\s?\(\s*\w?["'`]|(?:echo|printf|git)\s)/;
+
 /**
  * VeriScore-style sentence filter (arXiv:2406.19276): cleanly separates verifiable action/factual
  * claims from conversational banter, warmth, greetings, and questions so companion personality
  * is never falsely flagged by groundedness verification.
  */
-export function classifyVerifiableSentences(reply: string): ClassifiedSentence[] {
+export function classifyVerifiableSentences(reply: string, shownBefore = ""): ClassifiedSentence[] {
   const out: ClassifiedSentence[] = [];
-  for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
-    const normalized = normalizeTextForTruthChecks(trimmed);
-    const { positiveClauses } = analyzeSentenceClauses(normalized);
-    if (positiveClauses.length > 0) {
-      out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
-    } else if (normalized.endsWith("?") || normalized.endsWith("？")) {
-      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
-    } else if (containsVerifiableFactualSpecification(normalized)) {
-      out.push({ sentence: trimmed, start, end, verifiable: true, kind: "factual_claim" });
-    } else if (QUESTION_OR_BANTER_RE.test(normalized)) {
-      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
-    } else {
-      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
+  const placeAt = codePlaces(reply, shownBefore);
+  for (const { sentence, start, end } of splitVerifiableSentences(reply)) {
+    const around = placeAt(start);
+    const place = around === "printed" && PRINTS_RE.test(sentence) ? "program" : around;
+    const add = (kind: ClassifiedSentence["kind"]): void => {
+      out.push({ sentence, start, end, verifiable: kind !== "banter_or_question", kind, ...(place ? { place } : {}) });
+    };
+    if (place === "program") {
+      add("banter_or_question");
+      continue;
     }
+    const normalized = normalizeTextForTruthChecks(sentence);
+    if (analyzeSentenceClauses(normalized).positiveClauses.length > 0) add("action_claim");
+    else add(containsVerifiableFactualSpecification(normalized) ? "factual_claim" : "banter_or_question");
   }
   return out;
 }

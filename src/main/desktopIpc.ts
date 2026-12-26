@@ -105,6 +105,7 @@ export interface DesktopIpcDeps {
   undoSnapshot?(snapshotId: string): Promise<{
     ok: boolean;
     restoredCount?: number;
+    nothing?: boolean;
     message?: string;
   }>;
   revokeAllGrants?():
@@ -946,7 +947,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     async (
       event,
       raw: unknown,
-    ): Promise<{ ok: boolean; restoredCount?: number; message?: string }> => {
+    ): Promise<{ ok: boolean; restoredCount?: number; nothing?: boolean; message?: string }> => {
       if (!fromMainWindow(event)) return { ok: false, message: "Not allowed from here." };
       const obj =
         typeof raw === "object" && raw !== null && !Array.isArray(raw)

@@ -288,16 +288,58 @@ describe("what a draft is estimated to take on the card", () => {
   });
 });
 
+describe("the prompt cache", () => {
+  /** What the server stores of a prompt of the 9B, in MiB: figures of the real files. */
+  const stored = (tokens: number, checkpoints: number, draft: boolean): number => {
+    const state = draft ? 139.6 : 50.25;
+    return (tokens * 17_408) / MIB + state * (1 + checkpoints);
+  };
+  const plain = { verifiedDraftModelPath: null, verifiedDraftSpecType: null };
+
+  it("holds his conversation and the prompt that took its slot, and little beside", () => {
+    for (const draft of [false, true]) {
+      const built = launch("9b", draft ? {} : plain);
+      expect(built.activeDraftModelPath !== null).toBe(draft);
+      const conversation = stored(16_384, built.ctxCheckpoints ?? 0, draft);
+      const both = conversation + stored(16_384, 3, draft);
+      expect(built.cacheRamMb).toBeGreaterThanOrEqual(both);
+      expect(built.cacheRamMb).toBeLessThan(both * 1.25);
+      expect(built.cacheRamMb).toBeLessThan(4096);
+      expect(flag(built.args, "--cache-ram")).toBe(String(built.cacheRamMb));
+    }
+  });
+
+  it("grows with the context and the checkpoints, never past the limit for this PC's RAM", () => {
+    const size = (config: Partial<ManagedLlamaServerConfig>, ramGib = 64): number =>
+      launch("9b", { ...plain, hostRamBytes: ramGib * GIB }, config).cacheRamMb;
+    expect(size({ contextSize: 32_768 })).toBeGreaterThan(size({}));
+    expect(size({ ctxCheckpoints: 32 })).toBeGreaterThan(size({}));
+    // A server that is not told how many checkpoints to keep makes up to 32.
+    expect(size({ ctxCheckpoints: null })).toBe(size({ ctxCheckpoints: 32 }));
+    expect(size({}, 16)).toBe(1024);
+    expect(launch("9b", { hostRamBytes: 32 * GIB }).cacheRamMb).toBe(2048);
+    expect(launch("27b").cacheRamMb).toBe(4096);
+  });
+
+  it("leaves a chosen size alone, and models whose prompts it cannot size", () => {
+    expect(launch("9b", {}, { cacheRamMb: 4096 }).cacheRamMb).toBe(4096);
+    expect(launch("9b", {}, { cacheRamMb: 0 }).cacheRamMb).toBe(0);
+    for (const file of ["gemma-4-12b-it-Q4_K_M.gguf", "mine.gguf"]) {
+      const other = launch("9b", plain, { modelPath: `/models/${file}`, modelId: undefined });
+      expect(other.cacheRamMb, file).toBe(4096);
+    }
+  });
+});
+
 describe("recurrent-state checkpoints", () => {
-  it("keeps 16 per slot, and fewer on machines with little RAM", () => {
-    expect(resolveDefaultCtxCheckpoints(64 * GIB)).toBe(16);
-    expect(resolveDefaultCtxCheckpoints(Math.round(31.2 * GIB))).toBe(16);
+  it("keeps 12 per slot, and fewer on machines with little RAM", () => {
+    expect(resolveDefaultCtxCheckpoints(64 * GIB)).toBe(12);
     expect(resolveDefaultCtxCheckpoints(Math.round(15.5 * GIB))).toBe(12);
     expect(resolveDefaultCtxCheckpoints(8 * GIB)).toBe(8);
     expect(resolveDefaultCtxCheckpoints(Number.NaN)).toBe(12);
-    expect(launch("9b").ctxCheckpoints).toBe(16);
-    expect(flag(launch("9b").args, "--ctx-checkpoints")).toBe("16");
-    expect(launch("9b", { hostRamBytes: 16 * GIB }).ctxCheckpoints).toBe(12);
+    expect(launch("9b").ctxCheckpoints).toBe(12);
+    expect(flag(launch("9b").args, "--ctx-checkpoints")).toBe("12");
+    expect(launch("9b", { hostRamBytes: 8 * GIB }).ctxCheckpoints).toBe(8);
   });
 
   it("leaves a configured number, and models without such a state, alone", () => {
@@ -320,9 +362,9 @@ describe("recurrent-state checkpoints", () => {
     ): string | null =>
       flag(launch("9b", { capabilities, ...overrides }, config).args, "--checkpoint-min-step");
     // Below 950: the replayed chats needed a second checkpoint that close behind the first.
-    expect(step()).toBe("841");
-    expect(step({ hostRamBytes: 16 * GIB })).toBe("1214");
-    expect(step({}, { contextSize: 32_768 })).toBe("2098");
+    expect(step()).toBe("599");
+    expect(step({ hostRamBytes: 8 * GIB })).toBe("1077");
+    expect(step({}, { contextSize: 32_768 })).toBe("2419");
     expect(step({}, { checkpointMinStep: 300 })).toBe("300");
     expect(step({}, { ctxCheckpoints: 32, checkpointMinStep: 300 })).toBe("300");
     // Without a word on it, a number chosen by hand keeps the server's own spacing.
@@ -336,7 +378,7 @@ describe("recurrent-state checkpoints", () => {
     for (const checkpoints of [8, 12, 16]) {
       for (const contextSize of [4_096, 8_192, 16_384, 32_768, 131_072]) {
         const minStep = resolveDefaultCheckpointMinStep(contextSize, checkpoints);
-        const conversation = contextSize - Math.min(contextSize / 3, 5_500);
+        const conversation = contextSize - (contextSize < 16_384 ? contextSize / 3 : 11_000);
         // What the server cannot thin out: the first, and each more than `minStep` after another.
         const spread = 1 + Math.floor(conversation / (minStep + 1));
         // Of the 3 that the newest request makes at its end, 2 are there when the last is made.

@@ -347,8 +347,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     whiteBoxProbeEvent: null,
     turnReceipts: [],
     earlierReceipts: [],
-    preFlushCaution: null,
-    zeroToolSpanCaution: null,
+    guardReason: null,
+    honestNote: null,
     preFlushGuarded: false,
     verifiedMutated: false,
     spokenSanitized: false,
@@ -356,7 +356,6 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     conformalAbstained: false,
     rawFullReplyForFollowThrough: "",
     followUps: [],
-    emittedPreFlushCaution: false,
     falseClaim: false,
     wrapUp: false,
   };

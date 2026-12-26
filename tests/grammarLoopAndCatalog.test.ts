@@ -260,9 +260,16 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
   function runsInALoop(
     call: readonly [tool: string, args: Record<string, unknown>, result: string, ok?: boolean],
     between: Between | ((round: number) => Between),
-    timesAskedFor = 1,
+    timesAskedFor: number | undefined = 1,
   ): number {
-    const guard = new ToolLoopGuard({ timesAskedFor: () => timesAskedFor, maxCallsPerTurn: 50 });
+    return countInALoop(new ToolLoopGuard({ timesAskedFor: () => timesAskedFor, maxCallsPerTurn: 50 }), call, between);
+  }
+
+  function countInALoop(
+    guard: ToolLoopGuard,
+    call: readonly [tool: string, args: Record<string, unknown>, result: string, ok?: boolean],
+    between: Between | ((round: number) => Between),
+  ): number {
     let count = 0;
     for (let round = 0; round < 7; round += 1) {
       const other = typeof between === "function" ? between(round) : between;
@@ -275,16 +282,16 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
     return count;
   }
 
-  it("lets an action run as often as he asked, and once otherwise", () => {
+  it("lets an action run as often as he asked, and three times when he says nothing of it", () => {
     const five = Array(5).fill(next) as (typeof next)[];
     expect(runs(five, 5)).toBe(5);
     expect(runs(five, Infinity)).toBe(5);
-    expect(runs(five)).toBe(1);
+    expect(runs(five)).toBe(3);
     expect(runs(five, 1)).toBe(1);
   });
 
   it("never sends, posts, rings, skips or reminds again because something else ran in between", () => {
-    const edit = ["edit_file", { path: "a", find: "x", replace: "y" }, "Edited a."] as const;
+    const edit = (round: number) => ["edit_file", { path: "a", find: `x${round}`, replace: "y" }, "Edited a."] as const;
     const outside = [
       [["phone", { action: "send_text", text: "hi" }, "Sent 2 characters to Pixel."], ["phone", { action: "list" }, "Pixel"]],
       [["phone", { action: "ring" }, "Pixel is ringing now."], edit],
@@ -296,17 +303,22 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
     ] as const;
     for (const [call, between] of outside) {
       expect(runsInALoop(call, between), call[0]).toBe(1);
-      expect(runsInALoop(call, between, 3), call[0]).toBe(3);
+      expect(runsInALoop(call, between, 5), call[0]).toBe(5);
+      expect(countInALoop(new ToolLoopGuard({ maxCallsPerTurn: 50 }), call, between), call[0]).toBe(3);
     }
     for (const command of ["echo hi | mail -s Hi tom@x.org", "gh issue comment 7 --body done", "playerctl next"]) {
-      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], edit), command).toBe(1);
+      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], look), command).toBe(1);
     }
-    // Nor does a request over HTTP or a click say what became of it, so they get one more try.
+    // The same for a request over HTTP and a click, whatever is on the button.
     const users = ["run_command", { command: "curl https://x.org/users" }, "3 users"] as const;
     for (const command of ["curl -X POST -d '{}' https://x.org/users", "curl -X DELETE https://x.org/users/3"]) {
-      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], users), command).toBe(2);
+      expect(runsInALoop(["run_command", { command }, "Exit code 0 (success)."], users), command).toBe(1);
     }
-    expect(runsInALoop(["operate", { action: "click", name: "Send" }, 'Clicked "Send".'], look)).toBe(2);
+    for (const name of ["Send", "Next page", "Weiter"]) {
+      const click = ["operate", { action: "click", name }, "Clicked."] as const;
+      expect(runsInALoop(click, look), name).toBe(1);
+      expect(runsInALoop(click, edit), name).toBe(1);
+    }
   });
 
   it("lets it try once more after a failure, and lets work be repeated", () => {
@@ -314,20 +326,21 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
     const failed = [...text, "That failed: the phone is not in reach.", false] as const;
     const sent = [...text, "Sent 2 characters to Pixel."] as const;
     const list = ["phone", { action: "list" }, "Pixel"] as const;
-    expect(runs([failed, list, sent, list, sent])).toBe(4);
+    expect(runs([failed, list, sent, list, sent], 1)).toBe(4);
     const edit = (round: number) => ["edit_file", { path: "a", find: `x${round}`, replace: "y" }, "Edited a."] as const;
     for (const call of [
       ["run_command", { command: "npm test" }, "12 passed"],
-      ["run_command", { command: "git push" }, "main -> main"],
-      ["run_command", { command: "npm test && notify-send done" }, "12 passed"],
-      ["run_command", { command: "curl -X POST -d '{}' http://localhost:3000/orders" }, '{"id":1}'],
-      ["operate", { action: "click", name: "Next page" }, "Clicked."],
+      ["run_command", { command: "npx tsc --noEmit && npm run build" }, "12 passed"],
       ["sound", { action: "pause" }, "Paused."],
     ] as const) {
       expect(runsInALoop(call, edit), JSON.stringify(call[1])).toBe(7);
     }
-    // The same edit over and over is a loop itself, and no reason to send again.
-    expect(runsInALoop(["operate", { action: "click", name: "Send" }, 'Clicked "Send".'], edit(1))).toBeLessThan(4);
+    // What does more than test and build has the limit it always had, whatever was changed in between.
+    for (const command of ["git push", "npm test && notify-send done", "curl -X POST -d '{}' http://localhost:3000/orders"]) {
+      expect(runsInALoop(["run_command", { command }, "done"], edit), command).toBe(3);
+    }
+    // The same edit over and over is a loop itself, and no reason to push again.
+    expect(runsInALoop(["run_command", { command: "git push" }, "main -> main"], edit(1))).toBeLessThan(3);
   });
 
   it("lets a look and an action take turns", () => {

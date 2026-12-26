@@ -20,6 +20,7 @@ import { HerStore } from "../../../src/core/store.ts";
 import { assertFileMode, assertNoSecretsInOutput } from "../helpers/assertions.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -601,7 +602,7 @@ describe("E2E-M2 F12: Encrypted .anprof Exports & Key-Loss Recovery", () => {
 
     const [settingsIpc, settingsHtml, cliIndex] = await Promise.all([
       readFile(resolve(REPO_ROOT, "src", "main", "settingsIpc.ts"), "utf8"),
-      readFile(resolve(REPO_ROOT, "src", "renderer", "settings.html"), "utf8"),
+      settingsPageMarkup(REPO_ROOT),
       readFile(resolve(REPO_ROOT, "src", "cli", "index.ts"), "utf8"),
     ]);
 

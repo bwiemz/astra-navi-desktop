@@ -402,7 +402,9 @@ export function extractFileMutatingTargets(
   if (positionals.length === 2) {
     const src = positionals[0] ?? "";
     const dst = positionals[1] ?? "";
-    return { determinable: true, targets: [...moved([src]), put(dst, src)] };
+    const [within] = hasNoTargetDir ? [] : (resolveInDir(dst, [src]) ?? []);
+    const target = { ...put(dst, src), ...(within ? { inFolder: within.path } : {}) };
+    return { determinable: true, targets: [...moved([src]), target] };
   }
   const destDir = positionals[positionals.length - 1] ?? "";
   const srcs = positionals.slice(0, -1);

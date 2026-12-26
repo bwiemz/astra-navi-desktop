@@ -4,6 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+import { answerWithCheckedAddress } from "./checkedAddress.ts";
 import { isPlainWebAddress, isPublicIp } from "./permissions.ts";
 import {
   sanitizeExtractedValue,
@@ -277,11 +278,7 @@ function get(
           "accept-encoding": "gzip, br",
           ...extraHeaders,
         },
-        // Called in place of a DNS lookup: always answers with the address already vetted.
-        lookup: (_host, options, callback) => {
-          if (typeof options === "object" && options.all) callback(null, [pinned]);
-          else callback(null, pinned.address, pinned.family);
-        },
+        lookup: answerWithCheckedAddress(pinned),
       },
       resolve,
     );

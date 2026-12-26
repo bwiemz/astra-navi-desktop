@@ -13,6 +13,7 @@ import {
   isServiceClaimKind,
   receiptMatchesClaimKindOnly,
 } from "./receiptMatching.ts";
+import { withNote } from "./replyCut.ts";
 import type {
   ExtractedCompletionClaim,
   ReceiptActionKind,
@@ -193,14 +194,25 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     }
 
     if (kind === "reminder_create") {
-      const count = group.length;
-      clauses.push(`created ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      // What a calendar did is told by its own kind below.
+      const count = group.filter((r) => !inferReceiptActionKinds(r).includes("calendar_write")).length;
+      if (count > 0) clauses.push(`created ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      continue;
+    }
+
+    if (kind === "calendar_write") {
+      // Its tools add and change entries, and a receipt does not say which it was.
+      clauses.push("updated the calendar");
       continue;
     }
 
     if (kind === "reminder_cancel") {
-      const count = group.length;
-      clauses.push(`canceled ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      const onCalendar = group.filter((r) => /calend/i.test(r.tool)).length;
+      const count = group.length - onCalendar;
+      if (count > 0) clauses.push(`canceled ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      if (onCalendar > 0) {
+        clauses.push(`removed ${onCalendar} calendar ${onCalendar === 1 ? "entry" : "entries"}`);
+      }
       continue;
     }
 
@@ -451,12 +463,11 @@ export function synthesizeCompletionFromReceipts(
   const failedSummary = failedReceipts
     .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
     .join("; ");
-  const prefix = options.preservedPrefix?.trim() ?? "";
+  const after = (said: string): string => withNote(options.preservedPrefix ?? "", said, options.shownBefore);
 
   if (receipts.length === 0) {
-    const text = prefix ? `${prefix} ${lines.noReceipt}` : lines.noReceipt;
     return {
-      text,
+      text: after(lines.noReceipt),
       verifiedActions: [],
       unverifiedStatements: [lines.noReceipt],
       verifiedReceiptCount: 0,
@@ -483,9 +494,8 @@ export function synthesizeCompletionFromReceipts(
             : "claimed action";
       baseText = lines.unmatched(missingDesc, executedToolsSummary);
     }
-    const text = prefix ? `${prefix} ${baseText}` : baseText;
     return {
-      text,
+      text: after(baseText),
       verifiedActions: [],
       unverifiedStatements: [baseText],
       verifiedReceiptCount: 0,
@@ -531,9 +541,8 @@ export function synthesizeCompletionFromReceipts(
     unverifiedStatements.push(fallbackDenial);
   }
 
-  const parts = [prefix, verifiedSentence, ...unverifiedStatements].filter(Boolean);
   return {
-    text: parts.join(" "),
+    text: after([verifiedSentence, ...unverifiedStatements].join(" ")),
     verifiedActions,
     unverifiedStatements,
     verifiedReceiptCount: verifiedReceipts.length,

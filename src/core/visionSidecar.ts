@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
+import { endLeftHelpers, endsWithTheApp } from "./helperLifeline.ts";
 import { loadSharp } from "./lazySharp.ts";
 import type { VisionSpawnArbitrationDecision } from "./resourceGovernor.ts";
 import {
@@ -769,6 +770,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
         await this.ensurePinnedFiles(st.modelPath, mmprojPath);
         if (isDisposed() || signal?.aborted) return null;
 
+        await endLeftHelpers();
         await this.opts.beforeSpawn?.().catch(() => undefined);
         if (isDisposed() || signal?.aborted) return null;
 
@@ -800,12 +802,14 @@ export class LlamaVisionSidecar implements VisionDescriber {
         // Per-spawn local stderr tail so concurrent/restarted processes never clobber each other's diagnostics.
         let stderrTail = "";
         let spawnError: Error | null = null;
-        const child = spawn(binaryPath, args, {
-          stdio: ["ignore", "ignore", "pipe"],
-          shell: false,
-          windowsHide: true,
-          env: buildLlamaServerEnv(binaryPath, gpuLayers),
-        });
+        const child = endsWithTheApp(
+          spawn(binaryPath, args, {
+            stdio: ["ignore", "ignore", "pipe"],
+            shell: false,
+            windowsHide: true,
+            env: buildLlamaServerEnv(binaryPath, gpuLayers),
+          }),
+        );
         if (isDisposed() || signal?.aborted) {
           await this.terminateChild(child);
           return null;
@@ -1250,12 +1254,14 @@ export class ReflexActionSidecar {
       if (gpuLayers === "0") args.push("--no-mmproj-offload");
     }
 
-    const child = spawn(bin, args, {
-      stdio: ["ignore", "ignore", "pipe"],
-      shell: false,
-      windowsHide: true,
-      env: buildLlamaServerEnv(bin, gpuLayers),
-    });
+    const child = endsWithTheApp(
+      spawn(bin, args, {
+        stdio: ["ignore", "ignore", "pipe"],
+        shell: false,
+        windowsHide: true,
+        env: buildLlamaServerEnv(bin, gpuLayers),
+      }),
+    );
     let stderrTail = "";
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {

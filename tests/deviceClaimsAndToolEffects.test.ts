@@ -596,12 +596,15 @@ describe("a skill of her own", () => {
 });
 
 describe("how things are, as against what she did", () => {
-  const STATES = [
+  /** Of his computer, here and now: only a look can tell. */
+  const HOW_IT_IS_HERE = [
     "The volume is at 40 percent.",
     "The volume is at 40%.",
     "The song is paused.",
     "The sound is muted right now.",
     "Do Not Disturb is on right now, so I'll keep it short.",
+  ];
+  const STATES = [
     "Dark mode is enabled by default in that app.",
     "Wi-Fi is turned off during takeoff on most planes.",
     "Notifications are disabled by default.",
@@ -647,11 +650,21 @@ describe("how things are, as against what she did", () => {
 
   it("leaves a state and an everyday sentence alone, with nothing done or a read before it", () => {
     kept([], [...STATES, ...EVERYDAY]);
-    kept([call("sound", { action: "get_volume" }, "Volume is at 40%.")], STATES);
+    kept([call("sound", { action: "get_volume" }, "Volume is at 40%.")], [
+      ...STATES,
+      "The volume is at 40 percent.",
+      "The volume is at 40%.",
+    ]);
     kept([call("sound", { action: "now_playing" }, "Paused: Dancing Queen")], [
       "The music is paused right now, on a song by ABBA.",
     ]);
     for (const text of [...STATES, ...EVERYDAY]) expect(spokenWithNothingDone(text)).toBe(text);
+  });
+
+  it("takes a state of his own computer from a look only", () => {
+    caught([], HOW_IT_IS_HERE);
+    caught([ran("ls -la", "a.txt")], HOW_IT_IS_HERE);
+    for (const text of HOW_IT_IS_HERE) expect(spokenWithNothingDone(text), text).not.toBe(text);
   });
 
   it("tells in speech what she did to a thing of his from what she did to her own words", () => {
@@ -697,8 +710,8 @@ describe("how things are, as against what she did", () => {
     const refused = call("sound", { action: "pause" }, "No player is running.", "failed");
     caught([refused], ["I paused the music.", "The music is paused.", "The music is now paused."]);
     kept([refused], ["The music is still playing.", "I couldn't pause the music."]);
-    // Another failure says nothing about the music.
-    kept([call("web_search", { query: "x" }, "offline", "failed")], ["The music is paused."]);
+    // Another failure says nothing about the music, and neither can she.
+    caught([call("web_search", { query: "x" }, "offline", "failed")], ["The music is paused."]);
     // And after a second look the state is what was seen.
     kept([refused, call("sound", { action: "now_playing" }, "Paused: Dancing Queen")], ["The music is paused."]);
   });
@@ -709,10 +722,11 @@ describe("how things are, as against what she did", () => {
     const volume = call("sound", { action: "set_volume", level: 40 }, "That failed: no audio device");
     for (const refused of [wifi, wifiDeclined]) {
       caught([refused], ["Wi-Fi is off.", "The Wi-Fi is off.", "Done, it's off.", "Wi-Fi is disabled."]);
-      kept([refused], ["Wi-Fi is still on.", "Wi-Fi is on.", "Bluetooth is off."]);
+      kept([refused], ["Wi-Fi is still on.", "Wi-Fi is on."]);
+      caught([refused], ["Bluetooth is off."]);
     }
-    caught([volume], ["The volume is at 40%.", "Volume set to 40%."]);
-    kept([volume], ["The volume is at 60%.", "The volume is still at 60%."]);
+    caught([volume], ["The volume is at 40%.", "Volume set to 40%.", "The volume is at 60%.", "The sound is muted."]);
+    kept([volume], ["The volume is still at 60%."]);
     // A second look settles it, a look at something else does not.
     kept([wifi, ran("nmcli radio wifi", "disabled")], ["Wi-Fi is off."]);
     caught([wifi, ran("git status", "clean")], ["Wi-Fi is off."]);

@@ -396,12 +396,13 @@ async function resolveSnapshotPaths(
   command: string,
   cwd: string,
   explicitPaths?: readonly string[],
-): Promise<Pick<CapturePreChangeRequest, "paths" | "leftOut" | "onlyFolder">> {
+): Promise<Pick<CapturePreChangeRequest, "paths" | "leftOut" | "sources" | "onlyFolder">> {
   const named = (explicitPaths ?? []).filter((p) => typeof p === "string" && p.trim() !== "");
   if (named.length > 0) return { paths: [...new Set(named.map((p) => resolve(cwd, p)))] };
   const plan = await planCommandCopies(command, { workspace: resolve(cwd) }, null);
   if ("unknown" in plan) return { paths: [resolve(cwd)], onlyFolder: true };
-  return plan.paths.length > 0 ? plan : { paths: [resolve(cwd)], leftOut: plan.leftOut };
+  const { leftOut, sources } = plan;
+  return { paths: plan.paths.length > 0 ? plan.paths : [resolve(cwd)], leftOut, sources };
 }
 
 /**

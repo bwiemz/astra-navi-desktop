@@ -30,6 +30,10 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   },
   "src/core/keyRecovery.ts": { count: 2, why: "key files set aside for a recovery, and put back" },
   "src/core/mcpLockfile.ts": { count: 1, why: "a lockfile that does not open is set aside" },
+  "src/core/worktreeDeleting.ts": {
+    count: 1,
+    why: "a background worker's copy gets another name before it is deleted, so that one deleted in part is never taken for its work",
+  },
   "src/core/worktreeReading.ts": {
     count: 1,
     why: "the index of a finished look is kept beside the working copy; it is used only while the app remembers that look, and without it the next look reads everything again",
@@ -41,6 +45,10 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   "src/core/sealedConfigFile.ts": { count: 1, why: "a refused settings file is set aside" },
   "src/core/sealedFile.ts": { count: 2, why: "a document that does not open is set aside" },
   "src/core/snapshotUndo.ts": { count: 1, why: "a finished working folder is put in place" },
+  "src/core/snapshotUndo/look.ts": {
+    count: 1,
+    why: "an undo moves a thing back, or puts in place what it wrote beside it, checked and flushed; both ends are compared in the same breath, and a refused rename is tried again",
+  },
   "src/core/transientDirs.ts": { count: 1, why: "a leftover is moved into the transient folder" },
 };
 

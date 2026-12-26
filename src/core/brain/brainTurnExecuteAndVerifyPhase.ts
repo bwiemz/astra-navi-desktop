@@ -740,6 +740,7 @@ export async function verifyAndCommitReplyPhase(
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
+        hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
         language: deps.config.value.language,
         hadPreToolText,
         existingReplyText: brain.replyText,
@@ -751,7 +752,7 @@ export async function verifyAndCommitReplyPhase(
       if (gateOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (gateOutcome.verifiedMutated) ctx.verifiedMutated = true;
       if (gateOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;
-      if (gateOutcome.preFlushCaution) ctx.preFlushCaution = gateOutcome.preFlushCaution;
+      ctx.guardReason = gateOutcome.guardReason;
 
       if (wantsConformalCapture || turnLogprobs.length > 0) {
         const conformalRes = await brain.evaluateTurnConformalPreEmission({
@@ -771,13 +772,13 @@ export async function verifyAndCommitReplyPhase(
             candidateText = conformalRes.decision.guardedReply;
             ctx.verifiedMutated = true;
             ctx.preFlushGuarded = true;
-            ctx.preFlushCaution = conformalRes.decision.reason;
+            ctx.guardReason = conformalRes.decision.reason;
           } else if (
             conformalRes.decision.action === "hedge" &&
             conformalRes.decision.guardedReply
           ) {
             candidateText = conformalRes.decision.guardedReply;
-            if (!ctx.preFlushCaution) ctx.preFlushCaution = conformalRes.decision.reason;
+            ctx.guardReason ??= conformalRes.decision.reason;
           }
         }
       }
@@ -891,10 +892,12 @@ export async function verifyAndCommitReplyPhase(
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         request: brain.requestOwnWords || ctx.effectiveMessageText,
+        hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;
-      if (tailOutcome.zeroToolSpanCaution) ctx.zeroToolSpanCaution = tailOutcome.zeroToolSpanCaution;
+      ctx.guardReason = tailOutcome.guardReason;
+      ctx.honestNote = tailOutcome.honestNote;
     }
   }
 

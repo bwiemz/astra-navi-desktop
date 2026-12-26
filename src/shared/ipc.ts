@@ -1226,6 +1226,8 @@ export interface AichanBridge {
   undoSnapshot?(snapshotId: string): Promise<{
     ok: boolean;
     restoredCount?: number;
+    /** Everything was as before already. */
+    nothing?: boolean;
     message?: string;
   }>;
   /** Synchronously revokes all active scoped capability grants (`SA-5b`). */

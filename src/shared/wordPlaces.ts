@@ -164,6 +164,12 @@ export const KEPT_PLACES = {
     why: "end them where they are listed",
     files: ["commitments", "project-watch-ledger"],
   },
+  // Emptied, she would no longer know a program that a worker set up from one of his.
+  workerCopies: {
+    name: "her notes on the copies of your projects that background workers have",
+    why: "they keep programs that a worker set up from running; each goes when you merge or discard its copy",
+    files: ["worker-copies"],
+  },
   skills: {
     name: "the skills and workflows you taught her",
     why: "a step taken out would break them; delete the whole one instead",
@@ -175,11 +181,6 @@ export const KEPT_PLACES = {
       "skill-evolution-ledger",
     ],
     databases: [String.raw`procedural-skills\.db`],
-  },
-  workerCopies: {
-    name: "the copies of your projects that her workers work in",
-    why: "each holds work that is yours to merge or discard, where it is listed",
-    files: ["worker-copies"],
   },
   reports: {
     name: "the research reports she saved for you",

@@ -56,6 +56,8 @@ export interface SnapshotTarget {
   way?: ChangeWay;
   /** The files and folders whose contents are put there. */
   from?: readonly string[];
+  /** The place it is put at instead when `path` is a folder already: in it, under its own name. */
+  inFolder?: string;
   /** Only read (`< file`): named for its copy, and left as it is. */
   reads?: true;
   /** Left as it is when it is there already (`mkdir`). */

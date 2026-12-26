@@ -410,28 +410,20 @@ export function buildMemorySnapshot(
     .filter((m) => !pinnedIds.has(m.id) && ALWAYS_LOADED.includes(m.kind))
     .sort(byRecent);
   // Unpinned `project` notes use ACT-R activation decay (`S-5`) so stale low-hit projects
-  // naturally give way to active projects while pinned projects never decay.
-  const recentProjects = list
-    .filter((m) => !pinnedIds.has(m.id) && m.kind === "project")
-    .sort(byActr);
-  const recentOther = list
-    .filter(
-      (m) =>
-        !pinnedIds.has(m.id) &&
-        !ALWAYS_LOADED.includes(m.kind) &&
-        m.kind !== "project" &&
-        m.kind !== "topic" &&
-        m.kind !== "skill",
-    )
-    .sort(byRecent);
-  const recent = [...recentProjects, ...recentOther]
-    .sort((a, b) => {
-      const scoreOf = (m: Memory): number =>
-        m.kind === "project"
-          ? computeActrActivation(m, nowMs, lambda)
-          : computeActrActivation({ ...m, hits: Math.max(1, m.hits) }, nowMs, lambda * 0.35);
-      return scoreOf(b) - scoreOf(a) || byRecent(a, b);
-    })
+  // naturally give way to active projects while pinned projects never decay. The score is worked
+  // out once for each note: a sort of 5,000 asks for it more than 100,000 times.
+  const scores = new Map<Memory, number>();
+  for (const m of list) {
+    if (pinnedIds.has(m.id) || ALWAYS_LOADED.includes(m.kind)) continue;
+    if (m.kind === "topic" || m.kind === "skill") continue;
+    const isProject = m.kind === "project";
+    const { updatedAt, createdAt } = m;
+    const hits = isProject ? m.hits : Math.max(1, m.hits);
+    const decay = isProject ? lambda : lambda * 0.35;
+    scores.set(m, computeActrActivation({ hits, updatedAt, createdAt }, nowMs, decay));
+  }
+  const recent = [...scores.keys()]
+    .sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0) || byRecent(a, b))
     .slice(0, 12);
 
   const lines: string[] = [];

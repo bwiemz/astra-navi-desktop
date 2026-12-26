@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
+import { answerWithCheckedAddress } from "./checkedAddress.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
@@ -1563,17 +1564,7 @@ export class A2aTransport {
           rejectUnauthorized: true,
           ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
           ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
-          ...(pinned
-            ? {
-                lookup: (_host, opts, cb) => {
-                  if (typeof opts === "object" && opts !== null && opts.all) {
-                    cb(null, [pinned]);
-                  } else {
-                    cb(null, pinned.address, pinned.family);
-                  }
-                },
-              }
-            : {}),
+          ...(pinned ? { lookup: answerWithCheckedAddress(pinned) } : {}),
           ...buildPqcTlsClientOptions(),
         },
         (res) => {
@@ -1635,17 +1626,7 @@ export class A2aTransport {
           rejectUnauthorized: Boolean(this.tls?.caPem),
           ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
           ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
-          ...(pinned
-            ? {
-                lookup: (_host, opts, cb) => {
-                  if (typeof opts === "object" && opts !== null && opts.all) {
-                    cb(null, [pinned]);
-                  } else {
-                    cb(null, pinned.address, pinned.family);
-                  }
-                },
-              }
-            : {}),
+          ...(pinned ? { lookup: answerWithCheckedAddress(pinned) } : {}),
           ...buildPqcTlsClientOptions(),
         },
         (res) => {

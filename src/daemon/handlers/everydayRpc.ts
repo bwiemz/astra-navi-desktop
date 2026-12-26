@@ -17,7 +17,7 @@ import {
   type ReminderList,
   type SnoozeChoice,
 } from "../../shared/everyday.ts";
-import { undoWords } from "../../shared/undoWords.ts";
+import { undoingWords, undoWords } from "../../shared/undoWords.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /** What these answer themselves; correcting and forgetting a note is the memory subsystem's. */
@@ -32,7 +32,7 @@ export interface EverydayRpcDeps {
   getReminders(): ReminderStore | null;
   getStandingOrders(): StandingOrders | null;
   getActionLog(): ActionLog | null;
-  getSnapshotUndo(): Pick<SnapshotUndoManager, "undo" | "listSnapshots"> | null;
+  getSnapshotUndo(): Pick<SnapshotUndoManager, "undo" | "undoing" | "listSnapshots"> | null;
   getApprovalDesk(): ApprovalDesk | null;
   getMemory(): MemoryStore | null;
   /** A note is new or gone: her search and what she has in mind read it again. */
@@ -69,7 +69,10 @@ export function snoozedUntil(dueAt: string, by: SnoozeChoice, now: Date): Date {
 }
 
 /** What became of each of these copies from before a change. */
-function undoState({ undoneAt, undoneBut, putBack }: SnapshotRecord): ActivityUndoState | null {
+function undoState(record: SnapshotRecord, atWork: boolean): ActivityUndoState | null {
+  const { undoneAt, undoneBut, putBack, undoing } = record;
+  if (atWork) return "underWay";
+  if (undoing) return "cutOff";
   if (!undoneAt) return putBack ? "partly" : "possible";
   if (!undoneBut) return "undone";
   // Nothing could be put back, and nothing ever will be: there is nothing to say of an undo.
@@ -79,14 +82,15 @@ function undoState({ undoneAt, undoneBut, putBack }: SnapshotRecord): ActivityUn
 /** Which of these changes can be taken back, or were: those of which a copy is still kept. */
 async function undoStates(
   entries: readonly ActionEntry[],
-  undo: Pick<SnapshotUndoManager, "listSnapshots"> | null,
+  undo: Pick<SnapshotUndoManager, "undoing" | "listSnapshots"> | null,
 ): Promise<Map<string, ActivityUndoState>> {
   const states = new Map<string, ActivityUndoState>();
   const wanted = new Set(entries.flatMap((entry) => (entry.snapshotId ? [entry.snapshotId] : [])));
   if (wanted.size === 0 || !undo) return states;
   // Without her data opened no copy is kept, and none can be listed: then nothing is offered.
   for (const record of await undo.listSnapshots(MAX_ACTIVITY).catch(() => [])) {
-    const state = wanted.has(record.snapshotId) ? undoState(record) : null;
+    if (!wanted.has(record.snapshotId)) continue;
+    const state = undoState(record, undo.undoing(record.snapshotId) !== null);
     if (state !== null) states.set(record.snapshotId, state);
   }
   return states;
@@ -222,6 +226,10 @@ export function buildEverydayRpcHandlers(
       }
       const result = await undo.undo(id, { asked: true, by: "user" });
       return { ok: result.ok, message: undoWords([result]) };
+    },
+    "activity.undoing": (params): EverydayResult => {
+      const progress = deps.getSnapshotUndo()?.undoing(text(params, "id")) ?? null;
+      return { ok: progress !== null, message: progress ? undoingWords(progress) : "" };
     },
     "memory.list": () => {
       const memory = deps.getMemory();
