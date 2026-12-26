@@ -1,5 +1,9 @@
-import { olderCopies, type WordStores } from "../../core/erasurePlaces.ts";
+import { join } from "node:path";
+import { deckLogWords } from "../../core/deckLog.ts";
+import { olderCopies, type KeptReadable, type WordStores } from "../../core/erasurePlaces.ts";
 import { forgetTextsCheckedForRefs } from "../../core/exclusionPolicy/refExtraction.ts";
+import { deckLogFile } from "../../core/paths.ts";
+import { reportsHolding } from "../../core/research.ts";
 import { talkWordForWord } from "../../core/talkWordForWord.ts";
 import { missionsPassedOn, talkPassedOn } from "../../core/sync/wordsPassedOn.ts";
 import { rowsOfWords } from "../../core/wordsInRows.ts";
@@ -30,6 +34,11 @@ function writtenAtNight(self: DaemonRuntimeHost, words: WordsKept): WordsKept {
   };
 }
 
+/** The readable files she left in his folder that stay his. */
+export function daemonReadableFiles(self: DaemonRuntimeHost): KeptReadable {
+  return { reports: (erased) => reportsHolding(join(self.getWorkspaceDir(), "reports"), erased) };
+}
+
 /** The store of each place of `WORD_PLACES`, as they are now. */
 export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
   const otherDevices = {
@@ -58,6 +67,13 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
     ),
     repliesRecord: together(self.traces.words, self.awayTraces.words, self.traceFile.words),
     trainingExamples: self.trainingSink.words,
+    jobs: self.agentQueue?.talkWords ?? null,
+    queuedWork: together(
+      self.agentQueue?.workWords,
+      self.agentQueue?.getDurableStore()?.runWords,
+    ),
+    research: self.research?.words ?? null,
+    deckLog: deckLogWords(deckLogFile(self.getWorkspaceDir())),
     failover: self.v5Handlers.homeCluster.getFailoverController().words,
     nightNotes: writtenAtNight(
       self,

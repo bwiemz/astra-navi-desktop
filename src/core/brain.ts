@@ -972,6 +972,7 @@ export class Brain implements BrainTurnRuntime {
       outsideText?: boolean;
       seenOnScreen?: readonly VisualCaptureTarget[];
       detail?: readonly DetailItem[];
+      askedAtMs?: number;
     } = {},
   ): void {
     const trimmed = text.trim();
@@ -982,6 +983,7 @@ export class Brain implements BrainTurnRuntime {
       spoken: false,
       event: true,
       ...(options.outsideText ? { outsideText: true } : {}),
+      ...(options.askedAtMs === undefined ? {} : { askedAtMs: options.askedAtMs }),
       ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
       ...(options.detail && options.detail.length > 0 ? { detail: options.detail } : {}),
     });
@@ -1888,9 +1890,13 @@ export class Brain implements BrainTurnRuntime {
   }
 
   /** @internal */
-  reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void {
+  reportContinuation(
+    { title, taint, askedAtMs }: { title: string; taint: TaintSnapshot; askedAtMs: number },
+    outcome: CarryOnSettled,
+  ): void {
     if (outcome.status === "cancelled") return;
     this.announce(carryOnReport(title, outcome), {
+      askedAtMs,
       outsideText: outcome.readOutsideText || readFromOutside(taint),
     });
   }

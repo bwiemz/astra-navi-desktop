@@ -474,7 +474,10 @@ export interface BrainTurnRuntime {
   grantOffMachineConsent(targetKey: string): void;
   offerClock(): number;
   herName(): string;
-  reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void;
+  reportContinuation(
+    job: { title: string; taint: TaintSnapshot; askedAtMs: number },
+    outcome: CarryOnSettled,
+  ): void;
   getHistoryDocument(): SealedDocument;
 }
 

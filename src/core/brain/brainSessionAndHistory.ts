@@ -51,11 +51,13 @@ import {
 } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import {
+  dropUntold,
   exchangeTaintsOf,
   finishForgets,
   finishForgetsLeft,
   forgetLastTurn,
   type ForgetState,
+  letGoOfLastTurn,
   takeUpForgetsLeft,
 } from "./brainForgetLastTurn.ts";
 import { ForgetsLeft } from "./forgetsLeft.ts";
@@ -236,12 +238,10 @@ export async function resetBrainNewConversation(
   brain.pickedMcpLastTurn = [];
   brain.exchangeTaints = [];
   brain.toldAsleep = [];
-  brain.saidBefore = undefined;
   brain.ownerWordsThisConversation = [];
-  brain.lastTurnOwnWords = null;
-  brain.lastTurnRecord = null;
-  brain.pendingOffer = null;
-  brain.turnAsk = null;
+  letGoOfLastTurn(brain);
+  // What work he asked for in it comes back with is told only while there is still a talk to it.
+  if (options.forgetSaved) dropUntold(brain, ({ askedAtMs }) => askedAtMs !== undefined);
   brain.clock.reset();
   brain.deps.screen?.reset();
   brain.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
@@ -250,8 +250,6 @@ export async function resetBrainNewConversation(
   brain.lastEmittedBudgetTripGen = brain.approvalBudget.snapshot().tripGeneration;
   brain.evidenceStancePolicy.clear();
   brain.sessionReadReceipts = [];
-  brain.lastStanceEvaluation = null;
-  brain.lastChaperoneEvaluation = null;
   brain.lastTtcDecision = null;
   brain.lastTurnEntropyMean = null;
   brain.lastTurnUncertaintyScore = null;
@@ -331,11 +329,12 @@ export async function takeUpBrainCarryOnOffer(
   }
   const taint = mergeTaint(offer.taint, brain.taintSnapshot());
   const title = carryOnTitle(offer.words);
+  const askedAtMs = Date.now();
   const job: { id: string | null; settled: boolean } = { id: null, settled: false };
   const onSettled = (outcome: CarryOnSettled): void => {
     job.settled = true;
     if (job.id !== null) brain.continuations.delete(job.id);
-    brain.reportContinuation(title, taint, outcome);
+    brain.reportContinuation({ title, taint, askedAtMs }, outcome);
   };
   let started: { id: string; title: string } | null = null;
   try {
@@ -788,6 +787,7 @@ export function dropWorkingWords(brain: BrainTurnRuntime, erased: Erased): void 
   if (holds(brain.requestOwnWords)) brain.requestOwnWords = "";
   if (holds(brain.saidBefore)) brain.saidBefore = undefined;
   if (holds(brain.lastTurnRecord?.userText)) brain.lastTurnRecord = null;
+  dropUntold(brain, ({ text, told, detail }) => holds(text, ...textsIn([told, detail])));
   for (const forget of getRecoveryState(brain).forgets) if (holds(forget.said)) forget.said = "";
   const offer = brain.pendingOffer;
   if (offer && holds(offer.words, offer.done)) brain.pendingOffer = null;

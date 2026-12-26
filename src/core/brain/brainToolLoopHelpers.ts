@@ -756,15 +756,19 @@ export async function syncPostTurnStateHelper(ctx: {
   }
   if (!message.event && !message.correction) {
     const began = new Date(ctx.traceBegan).toISOString();
+    const job = ctx.isQueuedBackgroundTask;
     const newest = liveTaints.at(-1);
     if (newest && liveTaints.length === afterExchanges.length) {
-      ctx.setExchangeTaints([...liveTaints.slice(0, -1), { ...newest, began }]);
+      const whose = job ? { job } : { began };
+      ctx.setExchangeTaints([...liveTaints.slice(0, -1), { ...newest, ...whose }]);
     }
-    ctx.setLastTurnRecord({
-      turnId: ctx.turnRecordId,
-      startedAtIso: began,
-      userText: message.text,
-    });
+    if (!job) {
+      ctx.setLastTurnRecord({
+        turnId: ctx.turnRecordId,
+        startedAtIso: began,
+        userText: message.text,
+      });
+    }
   }
   ctx.journal(message, falseClaim);
   const turnOfferedMcp = ctx.offeredNow.some((name) => name.startsWith("mcp:"));

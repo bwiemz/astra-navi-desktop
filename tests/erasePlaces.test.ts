@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { addToDeckLog } from "../src/core/deckLog.ts";
 import { DreamingJournal } from "../src/core/dreamingJournal.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import type { ErasureCascadeExecutionResult } from "../src/core/erasureCascade.ts";
@@ -11,6 +12,7 @@ import { erasedHolding } from "../src/core/erasureLiveSurfaces.ts";
 import type { DreamingWindowState } from "../src/core/memoryDreamer.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import { PureStringMemo } from "../src/core/pathCheckMemo.ts";
+import { deckLogFile } from "../src/core/paths.ts";
 import { RetryWhenFree } from "../src/core/sealedFile.ts";
 import { EVERYTHING, listOfWords, type Erased, type WordsKept } from "../src/core/wordsKept.ts";
 import type { DaemonIpcServer } from "../src/daemon/ipcServer.ts";
@@ -177,6 +179,19 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     payload: { note: words },
   });
   const inside = daemon as unknown as DaemonRuntimeHost;
+  await addToDeckLog(deckLogFile(inside.getWorkspaceDir()), words);
+  const queue = present(daemon.getAgentQueue());
+  const run = (): Promise<string> => Promise.resolve(`Told ${name}.`);
+  await queue.enqueue({ title: words, run });
+  await queue.enqueue({ title: words, kind: "workflow", workflowId: "letters", run });
+  // Her model is not in this test: the research fails, and stands in her list as he asked for it.
+  const research = present(daemon.getResearch());
+  vi.spyOn(present(daemon.getInitiative()), "raise").mockReturnValueOnce(true);
+  research.start(`Where did ${name} buy the boat?`);
+  await vi.waitFor(() => {
+    expect(research.busy).toBe(false);
+    expect(queue.listSync().every(({ state }) => state === "done")).toBe(true);
+  });
   await present(inside.routines).note(`routine-${name}`, words, new Date().toISOString());
   present(inside.gameWatch);
   new DreamingJournal(daemon.getStore()).record({ kind: "promotion", summary: words });

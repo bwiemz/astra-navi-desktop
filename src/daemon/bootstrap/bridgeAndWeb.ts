@@ -254,6 +254,7 @@ export async function initializeBridgeAndWeb(
         kind: "mission",
         requested: true,
         outsideText: true,
+        askedAtMs: Date.parse(job.startedAt),
         text: researchReport(job),
         plain:
           job.state === "done"

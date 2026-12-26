@@ -13,7 +13,7 @@ import { withoutSecrets } from "../secrets.ts";
 import { EVERYTHING, type Erased } from "../wordsKept.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
-import type { TurnTaintProvenance } from "./brainTypes.ts";
+import type { QueuedMessage, TurnTaintProvenance } from "./brainTypes.ts";
 import type { ForgetsLeft } from "./forgetsLeft.ts";
 
 /** What a "forget that last message" empties itself, in plain words. */
@@ -33,6 +33,9 @@ const PLACES_OF_A_TURN = [
   "repliesRecord",
   "trainingExamples",
   "failover",
+  "jobs",
+  "research",
+  "deckLog",
 ] as const satisfies readonly WordPlaceId[];
 
 type ForgetStep = keyof typeof FORGET_STEPS | WordPlaceId;
@@ -110,8 +113,9 @@ function hisLastExchange(
     const item = history[at];
     if (item?.type !== "user") continue;
     index -= 1;
-    const { compactedSummary, ownChars, began } = taints[index] ?? {};
-    const isHis = began !== undefined || !(compactedSummary || item.text.startsWith(EVENT_MARK));
+    const { compactedSummary, ownChars, began, job } = taints[index] ?? {};
+    const isHis =
+      began !== undefined || !(compactedSummary || job || item.text.startsWith(EVENT_MARK));
     if (known === -1 ? !isHis : index !== known) continue;
     const words = ownerWordsIn(item.text, ownChars);
     return { at, index, text: item.text, words, ...(began ? { began } : {}) };
@@ -135,6 +139,29 @@ function sameMessage(kept: string, message: string): boolean {
 }
 const SURELY_THE_SAME = 200;
 
+/** Lets go of the last turn: his words in it, her reply, and what her tools were given and found. */
+export function letGoOfLastTurn(brain: BrainTurnRuntime): void {
+  brain.lastTurnOwnWords = null;
+  brain.requestOwnWords = "";
+  brain.lastTurnRecord = null;
+  brain.saidBefore = undefined;
+  brain.replyText = "";
+  brain.turnTools = [];
+  brain.tracedCalls = [];
+  brain.pendingOffer = null;
+  brain.turnAsk = null;
+  brain.cutCall = null;
+  brain.inFlight = null;
+  brain.lastStanceEvaluation = null;
+  brain.lastChaperoneEvaluation = null;
+  brain.lastTurnReceipts = [];
+}
+
+/** Lets go of what waits its turn to be told. What he said himself is left. */
+export function dropUntold(brain: BrainTurnRuntime, goes: (event: QueuedMessage) => boolean): void {
+  brain.backlog = brain.backlog.filter((waiting) => !(waiting.event && goes(waiting)));
+}
+
 /**
  * Removes the latest user turn and its reply from everywhere they are kept, with the notes she
  * made since. A step that meets a busy file is finished as soon as it is free, whatever is said
@@ -145,10 +172,17 @@ export function forgetLastTurn(
   brain: BrainTurnRuntime,
   state: ForgetState,
 ): Promise<ForgotLastTurn> {
-  brain.interrupt();
-  const forget = (): Promise<ForgotLastTurn> => forgetLastTurnNow(brain, state);
+  const since = Date.parse(brain.lastTurnRecord?.startedAtIso ?? "");
+  // First, as stopping her ends the turn of a job it began, which would then report what it had.
+  if (since) brain.deps.wordPlaces?.stopWork({ ...EVERYTHING, since }, PLACES_OF_A_TURN);
+  // Held till it is done: something that waits to be told would begin a turn meanwhile.
+  const held = brain.hold();
+  const forget = async (): Promise<ForgotLastTurn> => {
+    await held;
+    return forgetLastTurnNow(brain, state);
+  };
   const dreamer = brain.deps.memoryDreamer?.();
-  return dreamer ? dreamer.whileStill(forget) : forget();
+  return (dreamer ? dreamer.whileStill(forget) : forget()).finally(() => brain.release());
 }
 
 async function forgetLastTurnNow(
@@ -157,7 +191,6 @@ async function forgetLastTurnNow(
 ): Promise<ForgotLastTurn> {
   // The last run left it and it is done: what he asks for now is another message.
   if (state.lastForget?.takenUp && state.lastForget.steps.size === 0) state.lastForget = null;
-  await brain.whenIdle();
   await brain.loadSavedConversationOnce();
   const record = brain.lastTurnRecord;
   const asked = state.lastForget;
@@ -191,7 +224,8 @@ async function forgetLastTurnNow(
   // One from before `began` was kept with it is known by its words only.
   const since = record?.startedAtIso ?? exchange?.began;
   // Found before anything is changed: while her records can't be read, nothing is.
-  const newest = unfinished ? null : (brain.deps.archive?.newest() ?? null);
+  const { archive } = brain.deps;
+  const newest = archive?.newest() ?? null;
   const isIt = (turn: { at: string; said: string }): boolean =>
     since === undefined
       ? sameMessage(turn.said, userText)
@@ -209,20 +243,12 @@ async function forgetLastTurnNow(
       (entry) => entry !== taken,
     );
   }
-  brain.lastTurnOwnWords = null;
-  brain.requestOwnWords = "";
-  brain.lastTurnRecord = null;
-  brain.saidBefore = undefined;
-  brain.replyText = "";
-  brain.turnTools = [];
-  brain.tracedCalls = [];
-  brain.pendingOffer = null;
-  brain.turnAsk = null;
-  brain.cutCall = null;
-  brain.inFlight = null;
-  brain.lastStanceEvaluation = null;
-  brain.lastChaperoneEvaluation = null;
-  brain.lastTurnReceipts = [];
+  letGoOfLastTurn(brain);
+  dropUntold(
+    brain,
+    ({ askedAtMs }) =>
+      since !== undefined && askedAtMs !== undefined && askedAtMs >= Date.parse(since),
+  );
   brain.sessionReadReceipts = brain.sessionReadReceipts.filter(
     ({ recordedAtIso }) => since === undefined || Date.parse(recordedAtIso) < Date.parse(since),
   );
@@ -237,7 +263,13 @@ async function forgetLastTurnNow(
   };
   addForgetSteps(brain, state, forget, {
     inHistory,
-    takeOutArchived: archived && (() => archived.remove()),
+    // With what a job of hers said since, which is no message of his.
+    takeOutArchived:
+      archived &&
+      (() =>
+        archive && since !== undefined
+          ? archive.removeBetween(Date.parse(since), forget.until)
+          : archived.remove()),
     // As it was before the message; where that is not known any more, without what came of it.
     rollBackTo: record !== null && !unfinished ? record.turnId : null,
   });

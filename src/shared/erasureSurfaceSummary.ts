@@ -169,7 +169,7 @@ function damagedCopies(
 
 /** What he is told before all past conversations are forgotten. */
 export const FORGET_CONVERSATIONS_DETAIL =
-  "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. This stays: what she has learned (her notes) and the moments she kept, without the lines of your talks beside them; what you had her set up, such as reminders, the agenda, missions and standing orders; your settings and rules; and the record of what she did and what you allowed. This cannot be undone.";
+  'The word-for-word record of what you two have said is erased from this computer, with the unfinished matters, what she held for later, her background jobs and the research you asked for; a job or research still under way is stopped. Older copies of her data that an update or a restore left are deleted whole. This stays: what she has learned (her notes) and the moments she kept, without the lines of your talks beside them; the Deck Log, from which she may tell you things again, and the research reports in your folder "reports"; what you had her set up, such as reminders, the agenda, missions, workflow runs and standing orders; your settings and rules; and the record of what she did and what you allowed. This cannot be undone.';
 
 /** What he is told when copies of her notes could not be looked through for lines of talks. */
 export function describeDamagedNotes(copies: number): string {
@@ -228,7 +228,7 @@ export function describeWordPlaceCounts(
 export const WHAT_AN_ERASE_LOOKS_FOR =
   "She looks for exactly these words, in any letter case, also where they are joined by signs (marten.holt, Marten_Holt) or written as one word (martenholt). " +
   "Other forms of a name (with an ending or a number after it, the last name first, a nickname, another spelling) are not found: erase each of them as well. " +
-  "Your own files, their undo copies and backups you saved yourself are not looked through.";
+  "Of your own files only the Deck Log and the research reports she saved are looked through, not the others, their undo copies or backups you saved yourself.";
 
 /** Formats an honest project-erasure status line naming only surfaces that actually ran. */
 export function formatProjectErasureSummary(

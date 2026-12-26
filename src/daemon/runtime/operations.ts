@@ -346,17 +346,22 @@ const PLACES_FROM_TALK = WORD_PLACE_IDS.filter(
 export function forgetDaemonPastExchanges(
   self: DaemonRuntimeHost,
 ): Promise<ConversationsForgotten> {
-  const forget = (): Promise<ConversationsForgotten> => forgetExchangesNow(self);
+  // First, as stopping her ends the turn of a job, which would then report what it had.
+  self.wordPlaces.stopWork(EVERYTHING, PLACES_FROM_TALK);
+  // Held till it is done: something that waits to be told would begin a turn meanwhile.
+  const { brain } = self;
+  const held = brain?.hold();
+  const forget = async (): Promise<ConversationsForgotten> => {
+    await held;
+    return forgetExchangesNow(self);
+  };
   // What she has read of them to tidy her memory would be written down after they are gone.
-  return self.memoryDreamer ? self.memoryDreamer.whileStill(forget) : forget();
+  const { memoryDreamer } = self;
+  return (memoryDreamer ? memoryDreamer.whileStill(forget) : forget()).finally(() => brain?.release());
 }
 
 async function forgetExchangesNow(self: DaemonRuntimeHost): Promise<ConversationsForgotten> {
-    const brain = self.brain;
-    if (brain?.isTurnActive()) {
-      brain.interrupt();
-      await brain.whenIdle();
-    }
+    const { brain } = self;
     const unfinished: { what: string; error: unknown; finishes: boolean }[] = [];
     const step = async (
       what: string,

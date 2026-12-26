@@ -112,7 +112,7 @@ export interface BrainDeps {
   /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
   semanticCache?: SemanticCommandCache;
   /** The places that keep words of a turn beside the conversation, and take them out again. */
-  wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince">;
+  wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince" | "stopWork">;
   /** What tidies her memory at night: it rests while a message is forgotten. */
   memoryDreamer?: () => Pick<MemoryDreamer, "whileStill"> | null;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
@@ -417,6 +417,11 @@ export interface QueuedMessage {
   continuationIndex?: number;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
+  /**
+   * An event that reports on work he asked for in the talk, at this time (ms): it goes with the
+   * message that asked, and with the conversation.
+   */
+  askedAtMs?: number;
   /** Announcement carrying text read off pictures of these windows (her screen watch). */
   seenOnScreen?: readonly VisualCaptureTarget[];
   taskId?: string;
@@ -588,6 +593,8 @@ export interface TurnTaintProvenance {
   ownChars?: number;
   /** When the turn of his message began: "forget that last message" goes back to there. */
   began?: string;
+  /** The turn of a background job: its text is a task, and no message of his. */
+  job?: true;
 }
 
 /** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */

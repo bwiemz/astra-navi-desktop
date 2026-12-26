@@ -2,14 +2,16 @@
  * Every place where words of his or hers are kept, in one list: what "Erase everything about
  * ..." and "Forget our conversations" empty, what the preview counts and what the receipt
  * reports. A sealed file is given by its name without ".enc" (a pattern, matched whole), a table
- * by its name in her.db. A new file or table goes on one of the three lists below;
- * tests/wordPlaces.test.ts fails until it does.
+ * by its name in her.db, a readable file by its place in her folder. A new one goes on one of the
+ * three lists below; tests/wordPlaces.test.ts fails until it does.
  */
 interface Kept {
   readonly files?: readonly string[];
   readonly tables?: readonly string[];
   /** Database files of their own. */
   readonly databases?: readonly string[];
+  /** Readable files in her folder in his Documents, or a folder of them there. */
+  readonly readable?: readonly string[];
 }
 
 export interface WordPlace extends Kept {
@@ -95,6 +97,16 @@ export const WORD_PLACES = {
     fromTalk: true,
     files: ["cluster-failover"],
   },
+  jobs: {
+    name: "background jobs (one that waits or runs is stopped)",
+    fromTalk: true,
+    files: ["durable-execution"],
+  },
+  /** In the same file as `jobs`: what runs without her. */
+  queuedWork: { name: "workflow runs and her workers' jobs (one that waits or runs is stopped)" },
+  research: { name: "the research you asked for (one under way is stopped)", fromTalk: true },
+  /** What he had her write down as a milestone stays with the notes when the talk goes. */
+  deckLog: { name: "the Deck Log", readable: ["deck-log.md"] },
   nightNotes: { name: "her notes on what she did overnight", tables: ["dreaming_journal"] },
   reminders: { name: "reminders", files: ["reminders"] },
   timers: { name: "timers", files: ["voice-timers"] },
@@ -169,6 +181,11 @@ export const KEPT_PLACES = {
     why: "each holds work that is yours to merge or discard, where it is listed",
     files: ["worker-copies"],
   },
+  reports: {
+    name: "the research reports she saved for you",
+    why: 'they are files of yours in the folder "reports"; delete them there',
+    readable: ["reports"],
+  },
   devices: {
     name: "your paired devices, plugins and accounts",
     why: "remove them where you added them",
@@ -196,7 +213,6 @@ export const KEPT_PLACES = {
     why: "kept so that you can always check it, and undo it",
     files: [
       String.raw`repairs(?:-0\d{9})?`,
-      "durable-execution",
       "durable-htn-missions",
       "mission-lease",
       "hardware-presence-auth",
