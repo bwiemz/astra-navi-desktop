@@ -48,6 +48,9 @@ import {
   TurnHookPipeline,
   type TurnHookContext,
 } from "../src/core/turnHooks.ts";
+import { listenToGuard } from "./helpers/guardLog.ts";
+
+const guard = listenToGuard();
 
 const execFileAsync = promisify(execFile);
 const cleanups: (() => Promise<void>)[] = [];
@@ -806,7 +809,7 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     expect(strictBrain.getLastConformalDecision()?.action).toBe("admit");
     expect(strictBrain.getLastHiddenStateProbeEval()?.mode).toBe("stock_fallback");
 
-    // High-entropy uncertain turn -> calibrated abstention + caution event with ZERO pre-abstention leaks!
+    // High-entropy uncertain turn -> calibrated abstention, why in the log, with ZERO pre-abstention leaks!
     events.length = 0;
     nextLogprobs = makeUncertainLogprobs();
     nextReply = "The Mars rover license plate is XZ-991.";
@@ -815,7 +818,8 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     expect(strictBrain.getLastConformalDecision()?.modelTier).toBe("9B");
     expect(strictBrain.getLastConformalDecision()?.action).toBe("abstain");
     expect(strictBrain.getLastConformalDecision()?.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
-    expect(events.some((e) => e.type === "caution")).toBe(true);
+    expect(guard.reasons().join("\n")).toContain("tau_hat");
+    expect(events.some((e) => e.type === "caution")).toBe(false);
     for (const ev of events) {
       expect(JSON.stringify(ev).toLowerCase()).not.toContain("xz-991");
       expect(JSON.stringify(ev).toLowerCase()).not.toContain("license plate");

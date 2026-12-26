@@ -1460,7 +1460,7 @@ describe("his marks stay on this PC (R64)", () => {
       deps: { marksForTurn, onnxSpanVerifier, learner: learnerInto(learned) },
     });
     r.script.reply = (prompt) =>
-      prompt.say("[[neutral]] I can't see Source/Shooter/MyActor.cpp from here, Captain.");
+      prompt.say("[[neutral]] Source/Shooter/MyActor.cpp has 240 lines, Captain.");
     r.brain.send(ASK, { cloudConsent: true });
     await r.brain.whenIdle();
 

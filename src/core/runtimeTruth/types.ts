@@ -170,12 +170,17 @@ export type ServiceActionKind = "service_start" | "service_stop" | "service_rest
 
 // ─── 4. VeriScore Claim Filter & CPU Span Verifier Types ────────────────────────
 
+/** Inside a block between ```: a line of a program, or a command, words or what something printed. */
+export type CodePlace = "program" | "printed";
+
 export interface ClassifiedSentence {
   sentence: string;
   start: number;
   end: number;
   verifiable: boolean;
   kind: "action_claim" | "factual_claim" | "banter_or_question";
+  /** Set for a line in a block of code. A line of a program says nothing she claims. */
+  place?: CodePlace;
 }
 
 export interface ClaimWithoutSaveResult {
@@ -214,6 +219,8 @@ export interface ExtractedCompletionClaim {
    * non-dry-run receipt (and exact count match when failure/pass counts are cited).
    */
   allowFailedExecution?: boolean;
+  /** True when a call that failed as a whole counts too: nothing beside the claim tells of success. */
+  allowFailedCall?: boolean;
 }
 
 export interface AssertionClause {
@@ -248,6 +255,9 @@ export interface SpanVerificationResult {
   verifiedClaimCount: number;
   banterSentenceCount: number;
   guardedReply?: string;
+  /** The sentence of `guardedReply` that says what is not so, in her words. */
+  honestNote?: string;
+  /** Why the check stepped in, with names of tools and models and with scores: for the log and the tests. */
   cautionNotice?: string;
   /** Structured unverified/mismatched completion claims extracted during verification (`Part C`). */
   unmatchedClaims?: ExtractedCompletionClaim[];
@@ -307,6 +317,8 @@ export interface GuardLines {
   noReceipt: string;
   /** A factual/hardware specification contradicted or lacked grounding in turn evidence. */
   unverifiedFact: string;
+  /** Every look-up of the turn failed, or found nothing, and what she says is from memory or nothing much. */
+  notLookedUp: (foundNothing: boolean, isFromMemory: boolean) => string;
 }
 
 // ─── 4b. Structural Receipt-to-Completion Synthesizer Types ─────────────────────
@@ -319,6 +331,8 @@ export interface SynthesizedCompletionOptions {
   unverifiedLabels?: readonly string[];
   /** Optional honest non-claim sentences preserved before the synthesized completion. */
   preservedPrefix?: string;
+  /** What he sees of the reply already, before `preservedPrefix`. */
+  shownBefore?: string;
 }
 
 export interface SynthesizedCompletionResult {

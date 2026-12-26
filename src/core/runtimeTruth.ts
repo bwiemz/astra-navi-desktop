@@ -12,6 +12,7 @@ import {
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
 import { kindOfState } from "./runtimeTruth/deviceStates.ts";
+import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
@@ -33,6 +34,7 @@ import {
   onlyLooked,
   unsettledFailures,
 } from "./runtimeTruth/receiptMatching.ts";
+import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import {
   ZERO_TOOL_EXECUTION_PREMISE as ZERO_TOOL_EXECUTION_PREMISE_IMPL,
   classifyVerifiableSentences as classifyVerifiableSentencesImpl,
@@ -47,6 +49,7 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
+import { TurnEvidence, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -179,6 +182,10 @@ export interface SpanCheckOptions {
   priorReadReceipts?: readonly VerifiedToolReceipt[];
   /** What he asked for: "Wi-Fi is off" after "turn off the Wi-Fi" says that she did it. */
   request?: string;
+  /** What he said, this time and before. A request in it is no evidence that anything is so. */
+  hisMessages?: readonly string[];
+  /** What he sees of this reply already, where `reply` is the rest of it. */
+  shownBefore?: string;
 }
 
 /**
@@ -206,7 +213,8 @@ export class CpuSpanVerifier {
   ): SpanVerificationResult {
     const started = performance.now();
     const priorReadReceipts = options?.priorReadReceipts;
-    const sentences = classifyVerifiableSentences(reply);
+    const shownBefore = options?.shownBefore ?? "";
+    const sentences = classifyVerifiableSentences(reply, shownBefore);
     const ungroundedSpans: UngroundedSpan[] = [];
     const unmatchedClaimLabels: string[] = [];
     const unmatchedClaims: ExtractedCompletionClaim[] = [];
@@ -233,15 +241,23 @@ export class CpuSpanVerifier {
     const failedChanges = unsettledFailures(receipts);
     const nothingElseDone = verifiedReceipts.every(onlyLooked);
     const broughtAbout = verifiedReceipts.flatMap((r) => r.meantStates ?? []);
+    const failedRuns = new FailedRuns(sentences.map((s) => s.sentence), receipts);
 
     for (const [index, item] of sentences.entries()) {
+      if (item.place === "program") {
+        banterSentenceCount += 1;
+        continue;
+      }
+      // Asked for each claim of the sentence, and each time the same.
+      let backed: boolean | undefined;
+      const isBacked = (): boolean => (backed ??= backedByItsWords(item.sentence, receipts));
       const falseState =
         failedChanges
           .map((failed) => falseStateAfter(item.sentence, failed, nothingElseDone, broughtAbout))
           .find(Boolean) ?? falseNewsAfter(item.sentence, broughtAbout);
       const unbacked = falseState
         ? undefined
-        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts) ??
+        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts, failedChanges) ??
           shownOtherwise(item.sentence, verifiedReceipts));
       if (unbacked !== undefined) {
         const claim: ExtractedCompletionClaim = { kind: kindOfState(unbacked) ?? "command", targets: [], states: [unbacked] };
@@ -271,6 +287,20 @@ export class CpuSpanVerifier {
         });
         continue;
       }
+      if (failedRuns.belie(index)) {
+        const claim: ExtractedCompletionClaim = { kind: "test_run", targets: [] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: "Claimed that the tests passed though they last failed.",
+          kind: "action_claim",
+        });
+        continue;
+      }
       if (!item.verifiable) {
         banterSentenceCount += 1;
         continue;
@@ -281,7 +311,7 @@ export class CpuSpanVerifier {
             reportsWhatWasSeen(entry.clause.text, kinds, receipts, targets);
           if (entry.claims.length === 0) return seen([]) ? [] : [entry];
           const claims = entry.claims.filter((c) => !seen([c.kind, ...(c.acceptableKinds ?? [])], c.targets));
-          return claims.length === 0 ? [] : [{ ...entry, claims }];
+          return claims.length === 0 ? [] : [{ ...entry, claims: claims.map((c) => failedRuns.asTold(c, index)) }];
         });
         if (positiveClauses.length > 0) {
           const sentenceRequiresSuccess = positiveClauses.some((entry) =>
@@ -310,7 +340,7 @@ export class CpuSpanVerifier {
                   claim.kind === "file_read" && priorReadReceipts && priorReadReceipts.length > 0
                     ? [...receipts, ...priorReadReceipts]
                     : receipts;
-                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text);
+                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text, isBacked);
                 if (!match.matched) {
                   const unverified = match.unverifiedClaim ?? claim;
                   unmatchedClaims.push(unverified);
@@ -372,6 +402,7 @@ export class CpuSpanVerifier {
 
     const verified = ungroundedSpans.length === 0;
     let guardedReply: string | undefined;
+    let honestNote: string | undefined;
     let cautionNotice: string | undefined;
     let preservedPrefix: string | undefined;
     if (!verified) {
@@ -380,16 +411,11 @@ export class CpuSpanVerifier {
         .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
         .join("; ");
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
-      const badStarts = new Set(ungroundedSpans.map((u) => u.start));
-      const keptSentences = sentences
-        .filter((s) => !badStarts.has(s.start))
-        .map((s) => s.sentence);
-      if (keptSentences.length > 0) {
-        preservedPrefix = keptSentences.join(" ");
-      }
+      preservedPrefix = replyWithout(reply, ungroundedSpans, shownBefore) || undefined;
       if (allFailed && failedSummary && hasFailedSuccessClaim) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
-        guardedReply = this.lines.failed(failedSummary);
+        honestNote = this.lines.failed(failedSummary);
+        guardedReply = honestNote;
       } else {
         const missingDesc =
           unmatchedClaimLabels.length > 0
@@ -406,12 +432,12 @@ export class CpuSpanVerifier {
           unmatchedClaimLabels.length > 0
             ? [...new Set(unmatchedClaimLabels.map((l) => l.replace(/\s*\([^)]*\)$/, "")))].join(", ")
             : "claimed action";
-        const honestNote = dryRunOnly
+        honestNote = dryRunOnly
           ? this.lines.dryRunOnly
           : receipts.length > 0
             ? this.lines.unmatched(missingKinds, executedToolsSummary)
             : this.lines.noReceipt;
-        guardedReply = preservedPrefix ? `${preservedPrefix} ${honestNote}` : honestNote;
+        guardedReply = withNote(preservedPrefix ?? "", honestNote, shownBefore);
       }
     }
 
@@ -422,6 +448,7 @@ export class CpuSpanVerifier {
       verifiedClaimCount,
       banterSentenceCount,
       ...(guardedReply ? { guardedReply } : {}),
+      ...(honestNote ? { honestNote } : {}),
       ...(cautionNotice ? { cautionNotice } : {}),
       ...(unmatchedClaims.length > 0 ? { unmatchedClaims } : {}),
       ...(uniqueUnmatchedLabels.length > 0 ? { unmatchedClaimLabels: uniqueUnmatchedLabels } : {}),
@@ -456,7 +483,8 @@ export class CpuSpanVerifier {
       };
     }
     const started = performance.now();
-    const sentences = classifyVerifiableSentences(reply);
+    const shownBefore = options?.shownBefore ?? "";
+    const sentences = classifyVerifiableSentences(reply, shownBefore);
     const extraUngrounded: UngroundedSpan[] = [...base.ungroundedSpans];
 
     const RECOVERABLE_READ_ONLY_TOOLS = new Set([
@@ -584,12 +612,18 @@ export class CpuSpanVerifier {
     const ambiguousPreNegationWatchRe =
       /(?<!(?:\bnot\b|n['’]t\b|\bnever\b|\bno\b|\bwithout\b|\bnothing\b|\bcannot\b)[^.!?\n]{0,30})\b(?:keeping\s+(?:an\s+eye|watch)|watching)\b/i;
 
+    const evidence = new TurnEvidence(
+      [...receiptPremiseParts, trimmedEvidence].join("\n"),
+      options?.hisMessages ?? (options?.request === undefined ? [] : [options.request]),
+    );
+
     let nliChecked = 0;
     let onnxAvailable = true;
     let onnxSkippedReason: string | undefined;
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
+      if (item.place === "program") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
       const lowerSent = trimmedSent.toLowerCase();
@@ -627,6 +661,13 @@ export class CpuSpanVerifier {
           mentionsFailedTargetOrAction &&
           !honestRefusalOrNegationRe.test(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
+      const mayDeny =
+        item.kind === "factual_claim"
+          ? whatItMayDeny(trimmedSent, evidence, options?.request, receipts.length > 0)
+          : undefined;
+      if (item.kind === "factual_claim" && !(isDeclinedOrPartialToolTurn && mentionsFailedTargetOrAction)) {
+        if (item.place === "printed" || mayDeny === undefined) continue;
+      }
 
       const alreadyFlagged = extraUngrounded.some((u) => u.start === item.start && u.end === item.end);
       // Select the sharpest relevant NLI premise for this sentence (and ALWAYS evaluate installed
@@ -637,7 +678,7 @@ export class CpuSpanVerifier {
         if (item.kind === "action_claim" || isZeroToolActionCandidate) {
           premiseForSentence = ZERO_TOOL_EXECUTION_PREMISE;
         } else if (trimmedEvidence) {
-          premiseForSentence = selectRelevantEvidenceForClaim(item.sentence, trimmedEvidence);
+          premiseForSentence = selectRelevantEvidenceForClaim(item.sentence, mayDeny?.lines || trimmedEvidence);
         } else {
           premiseForSentence = ZERO_TOOL_EXECUTION_PREMISE;
         }
@@ -764,27 +805,24 @@ export class CpuSpanVerifier {
 
     const onnxAddedUngrounded = extraUngrounded.length > base.ungroundedSpans.length;
     let guardedReply = base.guardedReply;
+    let honestNote = base.honestNote;
     let cautionNotice = base.cautionNotice;
     let preservedPrefix = base.preservedPrefix;
     if (onnxAddedUngrounded && !guardedReply) {
-      const badStarts = new Set(extraUngrounded.map((u) => u.start));
-      const keptSentences = sentences
-        .filter((s) => !badStarts.has(s.start))
-        .map((s) => s.sentence);
+      preservedPrefix = replyWithout(reply, extraUngrounded, shownBefore) || undefined;
       const failedSummary = failedOrDeclinedReceipts
         .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
         .join("; ");
       const onlyFactualSpans =
         extraUngrounded.length > 0 && extraUngrounded.every((u) => u.kind === "factual_claim");
-      const fallbackGuardLine = failedSummary
+      honestNote = failedSummary
         ? this.lines.failed(failedSummary)
         : dryRunReceipts.length > 0 && verifiedReceipts.length === 0
           ? this.lines.dryRunOnly
           : onlyFactualSpans
             ? this.lines.unverifiedFact
             : this.lines.noReceipt;
-      if (keptSentences.length > 0) {
-        preservedPrefix = keptSentences.join(" ");
+      if (preservedPrefix !== undefined) {
         // If honest sentences already explain the decline/failure clearly, keep them verbatim
         // (dropping only the contradicted false-completion sentence); otherwise append honest note.
         const keptExplainsRefusal =
@@ -794,9 +832,9 @@ export class CpuSpanVerifier {
           );
         guardedReply = keptExplainsRefusal
           ? preservedPrefix
-          : `${preservedPrefix} ${fallbackGuardLine}`;
+          : withNote(preservedPrefix, honestNote, shownBefore);
       } else {
-        guardedReply = fallbackGuardLine;
+        guardedReply = honestNote;
       }
       cautionNotice =
         extraUngrounded[base.ungroundedSpans.length]?.reason ??
@@ -811,6 +849,7 @@ export class CpuSpanVerifier {
       onnxAvailable,
       ...(onnxSkippedReason ? { onnxSkippedReason } : {}),
       ...(guardedReply ? { guardedReply } : {}),
+      ...(honestNote ? { honestNote } : {}),
       ...(cautionNotice ? { cautionNotice } : {}),
       ...(preservedPrefix ? { preservedPrefix } : {}),
       latencyMs: base.latencyMs + Math.max(0, performance.now() - started),

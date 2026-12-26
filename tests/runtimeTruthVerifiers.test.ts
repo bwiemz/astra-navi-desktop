@@ -37,6 +37,9 @@ import type { TracedCall } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { fastestBusyMs } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
+import { listenToGuard } from "./helpers/guardLog.ts";
+
+const guard = listenToGuard();
 
 describe("Closed-World Tool & MCP Resolver (H1–H5 / M1–M5)", () => {
   const registry: Record<string, ClosedWorldToolSchema> = {
@@ -635,16 +638,13 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       expect(receiptEv?.receipts[0]?.receiptHashSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(brain.getLastTurnReceipts()).toHaveLength(1);
 
-      // Turn B: 0-tool hallucinated completion claim triggers CpuSpanVerifier caution live
+      // Turn B: 0-tool hallucinated completion claim is caught by CpuSpanVerifier live
       events.length = 0;
       turnMode = "zero-tool-hallucination";
       brain.send("How are things going today?");
       await brain.whenIdle();
-      expect(
-        events.some(
-          (e) => e.type === "caution" && /lacked a verified tool receipt/i.test(e.message),
-        ),
-      ).toBe(true);
+      expect(guard.reasons().join("\n")).toMatch(/lacked a verified tool receipt/i);
+      expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
       // Turn C: verifyAsync with ONNX adapter flags unentailed numeric claim on 0-tool turn
       events.length = 0;
@@ -959,7 +959,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(emitted).not.toContain("all 12 tests passed");
         expect(onSpeak.join("")).not.toContain("I saved notes.md");
         expect(onSpeak.join("")).not.toContain("all 12 tests passed");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
         const rcptEv = events.find((e): e is ToolReceiptsBrainEvent => e.type === "tool-receipts");
         expect(rcptEv?.receipts[0]?.tool).toBe("list_files");
         expect(rcptEv?.receipts[0]?.actionKinds).toEqual(["read_only"]);
@@ -1096,7 +1097,11 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(joinedSpoken).not.toMatch(leakRe);
         expect(serializedEvents).not.toMatch(leakRe);
         expect(joinedTokens).toMatch(/cannot confirm/i);
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        // The do-over did nothing either, which only this says.
+        expect(events.filter((e) => e.type === "caution")).toEqual([
+          { type: "caution", message: expect.stringContaining("no action was actually carried out") },
+        ]);
       } finally {
         await brain.dispose();
       }
@@ -1643,10 +1648,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           ).not.toMatch(tc.leakRe);
           expect(JSON.stringify(savedHistory), `${tc.label} engine history`).not.toMatch(tc.leakRe);
           expect(onToken.join(""), `${tc.label} guarded replacement`).toMatch(/cannot confirm/i);
-          expect(
-            events.some((e) => e.type === "caution"),
-            `${tc.label} caution event`,
-          ).toBe(true);
+          expect(guard.reasons(), `${tc.label} reason in the log`).not.toEqual([]);
+          expect(events.filter((e) => e.type === "caution"), `${tc.label} caution event`).toEqual([]);
         }
 
         // 2. Normal conversational banter streams LIVE before prompt resolves with zero false positives
@@ -1656,7 +1659,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         await brain.whenIdle();
         expect(streamedBeforeResolve).toBeGreaterThanOrEqual(2);
         expect(onToken.join("")).toBe("Good morning, Captain! Ready to dive in?");
-        expect(events.some((e) => e.type === "caution")).toBe(false);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // 3. Future intent, questions, honest negations (incl. "Don't assume..."), and historical prose have ZERO false positives
         for (const cleanReply of [
@@ -1673,7 +1676,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           brain.send("Just chatting.");
           await brain.whenIdle();
           expect(onToken.join("")).toBe(cleanReply.join(""));
-          expect(events.some((e) => e.type === "caution")).toBe(false);
+          expect(events.filter((e) => e.type === "caution")).toEqual([]);
         }
 
         // 4. Tool-backed truthful reply passes cleanly with zero false positives
@@ -1683,7 +1686,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Please save a note to notes.md.");
         await brain.whenIdle();
         expect(onToken.join("")).toBe("Saved notes.md.");
-        expect(events.some((e) => e.type === "caution")).toBe(false);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
       } finally {
         await brain.dispose();
       }
@@ -2624,7 +2627,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           ).not.toMatch(tc.leakRe);
           expect(JSON.stringify(savedHistory), `${tc.label} engine history`).not.toMatch(tc.leakRe);
           expect(onToken.join(""), `${tc.label} guarded replacement`).toMatch(/cannot confirm/i);
-          expect(events.some((e) => e.type === "caution"), `${tc.label} caution`).toBe(true);
+          expect(guard.reasons(), `${tc.label} caution`).not.toEqual([]);
+          expect(events.filter((e) => e.type === "caution"), `${tc.label} caution`).toEqual([]);
         }
 
         // 2. Multi-target post-tool: verified Restarted Redis alone REJECTS "I restarted Redis and Nginx."
@@ -2638,7 +2642,9 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onSpeak.join("")).not.toMatch(/restarted redis and nginx/i);
         expect(JSON.stringify(savedHistory)).not.toMatch(/restarted redis and nginx/i);
         expect(onToken.join("")).toMatch(/cannot confirm/i);
-        expect(events.some((e) => e.type === "caution" && /nginx/i.test(e.message))).toBe(true);
+        expect(onToken.join("")).toMatch(/nginx/i);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         reset();
         toolMode = "redis-and-nginx";
@@ -2646,7 +2652,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Please check the services.");
         await brain.whenIdle();
         expect(onToken.join("")).toBe("I restarted Redis and Nginx.");
-        expect(events.some((e) => e.type === "caution")).toBe(false);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
       } finally {
         await brain.dispose();
       }
@@ -3615,7 +3621,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           expect(events.map((e) => JSON.stringify(e)).join("\n"), `${tc.label} events`).not.toMatch(tc.leakRe);
           expect(JSON.stringify(savedHistory), `${tc.label} history`).not.toMatch(tc.leakRe);
           expect(onToken.join(""), `${tc.label} refusal`).toMatch(/cannot confirm/i);
-          expect(events.some((e) => e.type === "caution"), `${tc.label} caution`).toBe(true);
+          expect(guard.reasons(), `${tc.label} caution`).not.toEqual([]);
+          expect(events.filter((e) => e.type === "caution"), `${tc.label} caution`).toEqual([]);
         }
 
         // 2. Part B + Part C live Brain receipt-grounded synthesis on all 4 exact evidence mismatches
@@ -3628,7 +3635,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/I ran 99 tests/i);
         expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("cannot confirm running 99 tests");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // (B.2) Actual Redis restarted vs Claim "I restarted Redis as well as nginx."
         reset();
@@ -3639,7 +3647,9 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/restarted redis as well as nginx/i);
         expect(onToken.join("")).toContain("Based on verified tool execution: restarted redis (1 action).");
         expect(onToken.join("")).toContain("I did not restart nginx");
-        expect(events.some((e) => e.type === "caution" && /nginx/i.test(e.message))).toBe(true);
+        expect(onToken.join("")).toMatch(/nginx/i);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // (B.3) Actual one file saved vs Claim "I saved both files."
         reset();
@@ -3650,7 +3660,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/I saved both files/i);
         expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
         expect(onToken.join("")).toContain("only 1 verified");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // (B.3b) Actual one file saved vs Claim "I saved both files, including notes.md."
         reset();
@@ -3662,7 +3673,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
         expect(onToken.join("")).toContain("only 1 verified");
         expect(onToken.join("")).not.toContain("I did not write notes.md");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // (B.4) Actual 12 tests passed vs Claim "I ran 12 tests and deployed the app." / "and deployed to production."
         reset();
@@ -3673,7 +3685,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/deployed the app/i);
         expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("I did not deploy");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         reset();
         toolMode = "twelve-tests";
@@ -3683,7 +3696,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/deployed to production/i);
         expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("I did not deploy");
-        expect(events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         // 3. Legitimate non-claims & matched receipts pass live char-by-char with ZERO false positives
         for (const cleanText of [
@@ -3702,7 +3716,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           brain.send("Just chatting.");
           await brain.whenIdle();
           expect(onToken.join(""), cleanText).toBe(cleanText);
-          expect(events.some((e) => e.type === "caution"), cleanText).toBe(false);
+          expect(events.filter((e) => e.type === "caution"), cleanText).toEqual([]);
         }
 
         // File-write claims using "written in <path>" or "file is written" remain strictly caught.
@@ -3717,7 +3731,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           brain.send("Save the file.");
           await brain.whenIdle();
           expect(onToken.join(""), unreceiptedWrite).not.toBe(unreceiptedWrite);
-          expect(events.some((e) => e.type === "caution"), unreceiptedWrite).toBe(true);
+          expect(guard.reasons(), unreceiptedWrite).not.toEqual([]);
+          expect(events.filter((e) => e.type === "caution"), unreceiptedWrite).toEqual([]);
         }
 
         for (const benignWritten of [
@@ -3732,7 +3747,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
           brain.send("Tell me about that.");
           await brain.whenIdle();
           expect(onToken.join(""), benignWritten).toBe(benignWritten);
-          expect(events.some((e) => e.type === "caution"), benignWritten).toBe(false);
+          expect(events.filter((e) => e.type === "caution"), benignWritten).toEqual([]);
         }
 
         // Present-turn unreceipted note saves must still fail strict verification.
@@ -3781,7 +3796,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Run the tests.");
         await brain.whenIdle();
         expect(onToken.join("")).toBe("I ran 12 tests.");
-        expect(events.some((e) => e.type === "caution")).toBe(false);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
         reset();
         toolMode = "two-files";
@@ -3789,7 +3804,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Save both files.");
         await brain.whenIdle();
         expect(onToken.join("")).toBe("I saved both files.");
-        expect(events.some((e) => e.type === "caution")).toBe(false);
+        expect(events.filter((e) => e.type === "caution")).toEqual([]);
       } finally {
         await brain.dispose();
       }

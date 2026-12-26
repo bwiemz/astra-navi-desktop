@@ -13,6 +13,7 @@ import {
   isServiceClaimKind,
   receiptMatchesClaimKindOnly,
 } from "./receiptMatching.ts";
+import { withNote } from "./replyCut.ts";
 import type {
   ExtractedCompletionClaim,
   ReceiptActionKind,
@@ -451,12 +452,11 @@ export function synthesizeCompletionFromReceipts(
   const failedSummary = failedReceipts
     .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
     .join("; ");
-  const prefix = options.preservedPrefix?.trim() ?? "";
+  const after = (said: string): string => withNote(options.preservedPrefix ?? "", said, options.shownBefore);
 
   if (receipts.length === 0) {
-    const text = prefix ? `${prefix} ${lines.noReceipt}` : lines.noReceipt;
     return {
-      text,
+      text: after(lines.noReceipt),
       verifiedActions: [],
       unverifiedStatements: [lines.noReceipt],
       verifiedReceiptCount: 0,
@@ -483,9 +483,8 @@ export function synthesizeCompletionFromReceipts(
             : "claimed action";
       baseText = lines.unmatched(missingDesc, executedToolsSummary);
     }
-    const text = prefix ? `${prefix} ${baseText}` : baseText;
     return {
-      text,
+      text: after(baseText),
       verifiedActions: [],
       unverifiedStatements: [baseText],
       verifiedReceiptCount: 0,
@@ -531,9 +530,8 @@ export function synthesizeCompletionFromReceipts(
     unverifiedStatements.push(fallbackDenial);
   }
 
-  const parts = [prefix, verifiedSentence, ...unverifiedStatements].filter(Boolean);
   return {
-    text: parts.join(" "),
+    text: after([verifiedSentence, ...unverifiedStatements].join(" ")),
     verifiedActions,
     unverifiedStatements,
     verifiedReceiptCount: verifiedReceipts.length,

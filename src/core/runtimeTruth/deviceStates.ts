@@ -37,6 +37,7 @@ const THINGS: readonly Thing[] = [
   { name: "sound", said: "volume|sound|audio", kind: "audio_volume" },
   { name: "music", said: "music|song|track|playback|player", kind: "media_control" },
   { name: "notifications", said: "notifications?", kind: "system_setting" },
+  { name: "firewall", said: "firewall", kind: "system_setting" },
   { name: "mission", said: "missions?", kind: "service_stop" },
 ];
 
@@ -84,6 +85,12 @@ const SETTERS: readonly Setter[] = [
   {
     name: "sound",
     command: /\b(?:pactl\s+set-sink-volume|wpctl\s+set-volume|amixer\b[^\n]*\bs?set|pamixer\s+--set-volume)\b/i,
+  },
+  {
+    name: "firewall",
+    command: /\b(?:ufw|firewalld|advfirewall|Set-NetFirewallProfile)\b/i,
+    on: `${COMMAND_ON}|start|restart`,
+    off: `${COMMAND_OFF}|stop`,
   },
   { name: "brightness", command: /\bbrightnessctl\s+(?:-\S+\s+)*s(?:et)?\b/i },
   {
@@ -187,8 +194,8 @@ const THINGS_LISTED = String.raw`${LISTED}(?:\s*(?:,\s*(?:and\s+)?|&\s*|\band\s+
 /** "Both", "everything": every thing they were talking about. */
 const ALL_OF_IT = String.raw`(?:both|all)\s+of\s+(?:them|it|those|these)|they\s+are\s+(?:both|all)|they're\s+(?:both|all)|both|everything`;
 
-const SAID_OFF = String.raw`off|disabled|muted|silenced|paused|stopped|cancell?ed`;
-const SAID_ON = String.raw`on(?!\s+(?:the|its|your|my|a)\b)|enabled|un-?muted|un-?paused|playing|resumed|running`;
+const SAID_OFF = String.raw`off|on\s+(?:pause|hold)|disabled|muted|silenced|paused|stopped|cancell?ed`;
+const SAID_ON = String.raw`on(?!\s+(?:the|its|your|my|an?|pause|hold|top|time|sale|loan)\b)|enabled|un-?muted|un-?paused|playing|resumed|running`;
 const SAID_STATE = String.raw`(?:(?<off>${SAID_OFF})|(?<on>${SAID_ON})|(?<skipped>skipped)|(?<connected>connected)|(?<disconnected>disconnected)|(?<level>\d{1,3})(?:\s*(?:%|percent))?)(?![\w%])`;
 /** "is", "is now", "is set to"; "still off" is no word for a change that worked. */
 const IS = String.raw`(?:\s+(?:is|are)|'s|'re)\s+(?:(?:now|already|currently|back|both|all|completely|turned|switched|set|to|at|just)\s+)*`;
@@ -354,7 +361,7 @@ export function backsState(done: string, said: string): boolean {
 }
 
 /** The two ends of a state: "now on" is false after the call that turned it off. */
-function areOpposite(one: string, other: string): boolean {
+export function areOpposite(one: string, other: string): boolean {
   const ends = [valueOf(one), valueOf(other)].map((value) =>
     value === "off" || value === "0" ? "off" : value === "on" || isLevel(value) ? "on" : undefined,
   );

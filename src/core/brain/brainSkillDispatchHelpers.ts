@@ -15,6 +15,7 @@ import {
 import { isOfferableWorkflow, isSavedTask } from "../savedTasks.ts";
 import { createSaveTaskTool } from "../savedTaskTools.ts";
 import type { RepairHint } from "../selfRepair/supervisor.ts";
+import { isDeclinedOrFailedToolResult } from "../toolFailureWords.ts";
 import type { defineChatSessionFunction } from "../toolFunction.ts";
 import { WorkflowRecorder } from "../workflowRecorder.ts";
 import { WorkflowRunner } from "../workflowRunner.ts";
@@ -59,7 +60,7 @@ export async function createSkillAndWorkflowToolsHelper(ctx: {
         }
         const out = await fn.handler(renderedArgs);
         const text = typeof out === "string" ? out : JSON.stringify(out);
-        if (/^(?:That failed:|Not done\.|The user said no|Refused\b)/i.test(text)) {
+        if (isDeclinedOrFailedToolResult(text)) {
           return { ok: false, error: text };
         }
         return { ok: true, output: text };

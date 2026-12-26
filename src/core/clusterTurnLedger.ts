@@ -1,4 +1,5 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { argumentsOf, isReadOnlyClusterToolCall, realCall, type Call } from "./callKinds.ts";
 import { canonicalJson } from "./clusterFailover.ts";
 import { wordsIn } from "./commandWords.ts";
 import {
@@ -25,13 +26,14 @@ import {
 } from "./madeSince.ts";
 import type { RepeatedCallRules } from "./openaiBackend.ts";
 import { decodeFileUriInput } from "./pathHelpers.ts";
-import { onlyReads } from "./permissions/requestsAndState.ts";
 import { TOOLS_DEF } from "./permissions/toolsAndSets.ts";
 import {
   formatToolError,
   isDeclinedOrRefusedToolResult,
   isFailedToolResult,
 } from "./sharedToolLoop.ts";
+
+export { isReadOnlyClusterToolCall };
 
 /**
  * What has been done in one turn: a message of the user's with all that is done to answer it. The
@@ -55,22 +57,6 @@ import {
  * back, has not been made. A command line is taken apart: each command in it is a step of its own.
  */
 
-/** Runs another tool under the name it is given (`deferredToolCatalog.ts`). */
-const INVOKE_TOOL = "invoke_tool";
-/** Looks up tools for it. */
-const TOOL_SEARCH = "tool_search";
-
-interface Call {
-  readonly toolName: string;
-  readonly args: Record<string, unknown>;
-}
-
-function argumentsOf(params: unknown): Record<string, unknown> {
-  return params && typeof params === "object" && !Array.isArray(params)
-    ? (params as Record<string, unknown>)
-    : {};
-}
-
 /** A message as it is sent to a model, as far as it tells of calls. */
 interface WireCalls {
   readonly tool_calls?: readonly {
@@ -84,22 +70,6 @@ function parsed(json: string): unknown {
   } catch {
     return null;
   }
-}
-
-/** The tool a call really runs, and what it is given. */
-function realCall(toolName: string, args: Record<string, unknown>): Call {
-  const inner = args["name"];
-  return toolName === INVOKE_TOOL && typeof inner === "string"
-    ? { toolName: inner.trim(), args: argumentsOf(args["arguments"]) }
-    : { toolName, args };
-}
-
-/** True when a call only looks, so making it again after a hand-over is always safe. */
-export function isReadOnlyClusterToolCall(
-  toolName: string,
-  args: Record<string, unknown>,
-): boolean {
-  return toolName === TOOL_SEARCH || onlyReads(toolName, args);
 }
 
 const OWN_TOOLS: ReadonlySet<string> = new Set(Object.values(TOOLS_DEF));
