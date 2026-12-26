@@ -20,7 +20,7 @@ const COMMON_WORDS = new Set(
 );
 
 /** The words of `text` that say what it is about, and its years; in Chinese and Japanese, pairs of signs. */
-function contentWords(text: string): Set<string> {
+export function contentWords(text: string): Set<string> {
   const words = new Set<string>();
   for (const [word] of text.toLowerCase().matchAll(/[a-z\u00c0-\u024f\u0370-\u052f][\w\u00c0-\u024f\u0370-\u052f.-]*[a-z0-9\u00c0-\u024f\u0370-\u052f]/g)) {
     if (word.length < 3 || COMMON_WORDS.has(word)) continue;
@@ -102,6 +102,10 @@ const MAX_READ = 1_000;
 
 const STORY_RE =
   /\b(?:story|stories|tale|poem|joke|lyrics|limerick|haiku|fairy|geschichte|märchen|gedicht|witz)\b|物語|小説|詩を|故事|笑话|诗/i;
+export function asksForAStory(request: string): boolean {
+  return STORY_RE.test(request.slice(0, MAX_READ));
+}
+
 /** Something to be made or explained: the answer is about such things in general. */
 const IN_GENERAL_RE =
   /\b(?:write|draft|create|generate|explain|tips?|ideas?|advice|examples?|suggest\w*|how (?:do|does|can|should|to)|what(?: is|'s| are) (?:an?\s|(?!my|the|your|this)[\w.-]+\s*[?]?$)|why|was (?:ist|sind) (?:eine?\s|(?!mein|der|die|das)[\w.-]+\s*[?]?$)|schreib\w*|erstell\w*|erklär\w*|tipps?|ideen|beispiele?|vorschl\w*|ratschl\w*|warum|wie (?:kann|soll|macht|funktioniert))\b|コツ|ヒント|説明|書いて|作って|建议|技巧|解释|写/i;

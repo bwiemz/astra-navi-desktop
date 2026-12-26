@@ -832,6 +832,8 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `I cannot confirm that completion (${claimed}) — no verified execution receipt matched it (executed: ${executed}).`,
     noReceipt: "I cannot confirm that action was completed — no matching tool was executed.",
     unverifiedFact: "I cannot verify that detail against the evidence available in this turn.",
+    notLookedUp: (foundNothing, isFromMemory) =>
+      `${foundNothing ? "I found nothing on it just now" : "I couldn't look it up just now"}${isFromMemory ? ", so this is from memory" : ""}.`,
   },
   ja: {
     failed: (failures) =>
@@ -842,6 +844,8 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `その操作（${claimed}）が完了したとは確認できません。一致する確認済みの実行記録がありません（実行済み: ${executed}）。`,
     noReceipt: "その操作が完了したとは確認できません。対応するツールは実行されていません。",
     unverifiedFact: "このターンで確認できる根拠と一致しないため、その詳細を断定できません。",
+    notLookedUp: (foundNothing, isFromMemory) =>
+      `${foundNothing ? "今調べても何も見つかりませんでした" : "今は調べられませんでした"}${isFromMemory ? "。これは記憶からの答えです" : ""}。`,
   },
   zh: {
     failed: (failures) => `操作没有成功——工具检查报告了失败（${failures}）。`,
@@ -850,5 +854,7 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `我无法确认这项操作（${claimed}）已完成——没有与之匹配的已验证执行记录（已执行：${executed}）。`,
     noReceipt: "我无法确认该操作已完成——没有执行相应的工具。",
     unverifiedFact: "我无法根据本轮可用的核实信息确认这一细节。",
+    notLookedUp: (foundNothing, isFromMemory) =>
+      `${foundNothing ? "我刚才没有查到相关内容" : "我刚才没能查到资料"}${isFromMemory ? "，以上是凭记忆回答的" : ""}。`,
   },
 };

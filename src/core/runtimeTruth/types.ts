@@ -317,6 +317,8 @@ export interface GuardLines {
   noReceipt: string;
   /** A factual/hardware specification contradicted or lacked grounding in turn evidence. */
   unverifiedFact: string;
+  /** Every look-up of the turn failed, or found nothing, and what she says is from memory or nothing much. */
+  notLookedUp: (foundNothing: boolean, isFromMemory: boolean) => string;
 }
 
 // ─── 4b. Structural Receipt-to-Completion Synthesizer Types ─────────────────────

@@ -18,6 +18,8 @@ import { offMachineConsentKey, stripThinkingBlocks } from "../openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { APPROVAL_BUDGET_PAUSE_MESSAGE } from "../riskRules.ts";
 import { saveOfferLine, shouldOfferSave } from "../savedTasks.ts";
+import { noteOfFailedLookUp } from "../runtimeTruth/failedLookUps.ts";
+import { withNote } from "../runtimeTruth/replyCut.ts";
 import { classifyError } from "../selfRepair/signature.ts";
 import {
   FOLDED_BRANCH_ECHO_SAFE_FALLBACK,
@@ -243,13 +245,21 @@ export async function runFollowThroughAndRecoveriesPhase(
     });
   }
 
-  if (
-    ctx.honestNote !== null &&
-    !signal.aborted &&
-    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
-  ) {
-    brain.moodStream.push(`\n\n${ctx.honestNote}`);
-    brain.moodStream.flush();
+  // A second go is told of the calls before it, and says it then.
+  const isSaidLater = followUps.some((f) => f.notice !== undefined || f.correction !== undefined);
+  const honestNote =
+    ctx.honestNote ??
+    (signal.aborted || isSaidLater || wrapUp || isNonCorrectionEvent || ctx.conformalAbstained
+      ? null
+      : noteOfFailedLookUp(
+          [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
+          brain.replyText,
+          brain.requestOwnWords || ctx.effectiveMessageText,
+          deps.config.value.language,
+        ));
+  if (honestNote !== null && !signal.aborted && !isSaidLater) {
+    // Through her own stream, so that he hears what he sees.
+    brain.moodStream.addToEnded(withNote(brain.replyText, honestNote).slice(brain.replyText.length));
     ctx.verifiedMutated = true;
   }
 

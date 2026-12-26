@@ -14,12 +14,16 @@ const FAILED_IN_DATA_RE = /^\{[^{}]*"(?:ok|success)"\s*:\s*false\b/;
 /** What stands above a connector's own answer (`mcpTools.ts`). */
 const CONNECTOR_HEADER_RE = /^\[MCP [^\]\n]*\]\n/;
 
+export function withoutConnectorHeader(resultText: string): string {
+  return resultText.trim().replace(CONNECTOR_HEADER_RE, "").trimStart();
+}
+
 /**
  * True when a tool's answer says that what it was called for did not happen. Whoever asks whether
  * a call failed asks here: whether it may be tried again, and what may be said of it.
  */
 export function isFailedToolResult(resultText: string): boolean {
-  const answer = resultText.trim().replace(CONNECTOR_HEADER_RE, "").trimStart();
+  const answer = withoutConnectorHeader(resultText);
   return FAILED_RE.test(answer) || FAILED_IN_DATA_RE.test(answer);
 }
 
