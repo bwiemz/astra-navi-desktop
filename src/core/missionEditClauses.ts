@@ -220,7 +220,7 @@ const FIRST = { edit: firstOf(EDIT_VERBS, REPLACE_VERBS), add: firstOf(ADD_VERBS
 
 const EXAMPLE = 'For example: Replace "old text" with "new text" on line 2 of notes.txt.';
 const SEVERAL_TEXTS = 'This names more than one text or file. Write one sentence for each. For example: Write "text" to a.txt. Write "other text" to b.txt.';
-const SEVERAL_CHANGES = "This reads like more than one change. Write one step for each, or put the new text in quotes.";
+export const SEVERAL_CHANGES = "This reads like more than one change. Write one step for each, or put the new text in quotes.";
 
 type Refuse = (reason: string, targetPath?: string) => ClauseEditResult;
 
@@ -273,7 +273,7 @@ export function parseSurgicalEditFromClause(
   const read =
     firsts.extract === first
       ? readReport(step, mentions, workspaceRoot, pronounFile, refused)
-      : firsts.add === first || (firsts.write === first && WRITES_A_LINE_RE.test(masked))
+      : firsts.add === first || (firsts.write === first && (WRITES_A_LINE_RE.test(masked) || (masked.includes(QUOTED) && AT_THE_END_RE.test(masked))))
         ? readAddition(step, mentions, pronounFile, refused)
         : firsts.write === first && !makes
           ? readWrite(step, mentions, workspaceRoot, pronounFile, refused)
@@ -337,6 +337,9 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
     return refused(`${SEVERAL_CHANGES} For example: Replace "old text" with "new text" on line 2 of ${files[0] ?? "notes.txt"}. Set port to 9000 in ${files[1] ?? files[0] ?? "config.ini"}.`, files[0]);
   }
   const everywhere = step.takeMatch(EVERYWHERE_RE);
+  // "With Free delivery everywhere": the last word of the text, or the place.
+  const [, longText] = (everywhere && NEW_TEXT_OF_WORDS_RE.exec(step.rest.slice(0, everywhere.index).trimEnd())) ?? [];
+  if (everywhere && longText) return refused(askForQuotes(`${longText} ${everywhere[0]}`, everywhere[0]).reason, files[0]);
   const once = step.takeMatch(FIRST_ONLY_RE);
   const wholeWords = step.takeMatch(WHOLE_WORDS_RE);
   const section = step.takeMatch(SECTION_RE);
@@ -412,7 +415,8 @@ const DESCRIBES_RE = /^(?:(?:the|an?|some|any|more|my|our|its|their|this|that|to
 const SECOND_CHANGE_RE = /(?:[,;]|&(?=\s)|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into|with|by)\s|\s*(?:->|=>|\u2192|\u21D2|:?=)\s*)\s*\S|\s[\w.]+=\S/i;
 
 const unescaped = (text: string): string => text.replace(/\\(["'`])/g, "$1");
-const askForQuotes = (text: string, words: string): Words => ({
+const NEW_TEXT_OF_WORDS_RE = new RegExp(`\\s(?:with|by|to|into)\\s+([^${TAKEN}${QUOTED}]*[^\\s${TAKEN}${QUOTED}]\\s+[^\\s${TAKEN}${QUOTED}][^${TAKEN}${QUOTED}]*)$`, "i");
+const askForQuotes = (text: string, words: string): { readonly reason: string } => ({
   reason: `I can't tell whether "${words}" belongs to the new text. If it does, put the new text in quotes: "${text}". If not, put only "${text.slice(0, -words.length).trim()}" in quotes, and name a place by its line number, such as "on line 2".`,
 });
 
@@ -450,7 +454,8 @@ function takeNewText(step: StepText, start: number, end: number, isLine = false,
   if (SECOND_CHANGE_RE.test(text)) return { reason: SEVERAL_CHANGES };
   const known = wordsIn(old);
   const words = wordsIn(text);
-  isLine ||= words.length === known.length && words.some((word, i) => word === known[i]);
+  // "Kind regards" and "Best wishes" have as many words.
+  isLine ||= words.length === known.length;
   const behind = withoutBehind(text).length;
   const rest = isLine ? text : text.replace(/\s(\S+)/g, (all, word: string) => (known.includes(word) ? all.toUpperCase() : all));
   const else_ = (isLine ? LIMITS_STEP_RE : MAY_BE_ELSE_RE).exec(rest)?.index ?? (isLine && behind < text.length ? behind : extractMentionedFiles(text).some((name) => name !== text) ? 0 : -1);

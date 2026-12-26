@@ -25,7 +25,7 @@ describe("setting a value", () => {
     ["a setting on another line", "Set port to 9000 on line 1 of config.ini", "config.ini", "host = a\nport = 8080\n"],
     ["a setting in two sections", "Set port to 9000 in config.ini", "config.ini", "[a]\nport=1\n[b]\nport=2\n"],
     ["a value that is only part of a longer one", "Change timeout from 30 to 60 in config.ini", "config.ini", "timeout=300\n"],
-    ["two settings in one step", "Set port to 9000 and host to example.com in config.ini", "config.ini", "port=1\nhost=a\n"],
+    ["two settings of which one is not there", "Set port to 9000 and host to example.com in config.ini", "config.ini", "port=1\n"],
   ])("refuses %s", (_what, goal, file, before) => {
     expect(result(goal, file, before)).toMatch(/^REFUSED \S/);
   });

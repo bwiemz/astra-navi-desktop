@@ -123,7 +123,7 @@ export function openMissionFiles(options: {
 
 /** "Chrome Passwords.csv", "api_keys.txt", "my-secret.txt": files whose name says what must not get into a report. */
 const NAMES_SECRETS_RE =
-  /(?:^|[^a-z])(?:(?:passwords|passwd|passphrases|passw\u00f6rter|secrets|credentials|creds|(?:api|access|private|ssh)[ _-]?keys|(?:recovery|backup|security|2fa|otp|login)[ _-]?codes?|(?:wallet|recovery|backup|crypto)[ _-]?(?:seeds?|phrases?|words|keys?|mnemonics?)|seed[ _-]?(?:phrases?|words)|logins)(?:[^a-z]|$)|(?:password|passwort|passphrase|secret|credential|keys|(?:api|access|private|ssh|secret)[ _-]?key)\.(?:txt|md|csv|tsv|json|ya?ml|toml|ini|cfg|conf|log|env|xml)$)/i;
+  /(?:^|[^a-z])(?:(?:passwords|passwd|passphrases|passw\u00f6rter|secrets|credentials|creds|(?:api|access|private|ssh)[ _-]?keys|(?:recovery|backup|security|2fa|otp|login)[ _-]?codes?|(?:wallet|recovery|backup|crypto)[ _-]?(?:seeds?|phrases?|words|keys?|mnemonics?)|seed[ _-]?(?:phrases?|words)|logins)(?:[^a-z]|$)|(?:password|passwort|passphrase|pw|pins?|secret|credential|keys|(?:api|access|private|ssh|secret)[ _-]?key)\.(?:txt|md|csv|tsv|json|ya?ml|toml|ini|cfg|conf|log|env|xml)$)/i;
 
 /** Works out the text every file of a step would have afterwards, or why the step can't be done. */
 export function planEdits(
@@ -267,6 +267,7 @@ export function readEditSpecs(raw: unknown): EditSpecs {
         ...(rec["whole"] === true ? { whole: true } : {}),
         ...(rec["orSetting"] === true ? { orSetting: true } : {}),
         ...(rec["quoted"] === true ? { quoted: true } : {}),
+        ...(text("asksWhich") ? { asksWhich: text("asksWhich") } : {}),
         ...lines,
       });
     } else if (op === "set_value") {

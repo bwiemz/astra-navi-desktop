@@ -42,18 +42,26 @@ export function isSupportingStep(inputs: ScopedInputs): boolean {
   return inputs["supporting"] === true;
 }
 
+/** What a goal says about its steps that nothing here can check. */
+export const limitsOf = (inputs: ScopedInputs): string[] => strings(inputs["limits"]);
+
 /** The parts of a goal that became no step, in words for the person. */
 export function partsNotDone(inputs: readonly ScopedInputs[]): string[] {
   const all = (key: string): string => [...new Set(inputs.flatMap((i) => strings(i[key])))].map((t) => `"${t}"`).join(", ");
   const remarks = all("remarks");
   const elsewhere = all("elsewhere");
   const forbidden = all("forbidden");
+  const unanswered = all("unanswered");
   return [
+    ...(unanswered ? [`I did not do this part: ${unanswered}. A mission has no place for an answer, so ask me in the chat.`] : []),
     ...(remarks ? [`I read this as a remark, not as a step: ${remarks}.`] : []),
     ...(elsewhere ? [`Not done, because a mission can't work inside another program: ${elsewhere}.`] : []),
     ...(forbidden ? [`Not done, because your goal forbids it: ${forbidden}.`] : []),
   ];
 }
+
+/** Whether something the goal asked for stays undone when all its steps are done. */
+export const leavesPartsUndone = (inputs: readonly ScopedInputs[]): boolean => inputs.some((i) => ["unanswered", "elsewhere", "forbidden"].some((key) => strings(i[key]).length > 0));
 
 export type PreparedApproval =
   | { readonly kind: "ask"; readonly preview: DurableHtnApprovalPreview }
@@ -177,7 +185,7 @@ export function prepareStepApproval(
 
   if (said.length === 0) said.push(describeOther(step, inputs, missionStep));
   if (text.hidden) notes.push("Values that look like passwords or keys are hidden here. The step itself uses the real ones.");
-  notes.push(...partsNotDone([inputs]).map((n) => n.replace(/^Not done/, "This part of your goal will not be done")));
+  notes.push(...partsNotDone([inputs]).map((n) => n.replace(/^Not done/, "This part of your goal will not be done").replace(/^I did not do/, "I will not do")));
 
   const hasFiles = changes.length > 0;
   const sources = [...new Set(changes.flatMap((c) => c.sourcePaths))];
