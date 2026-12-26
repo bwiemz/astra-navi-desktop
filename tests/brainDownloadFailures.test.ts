@@ -1,3 +1,4 @@
+import { readdirSync, statSync } from "node:fs";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -83,6 +84,10 @@ const files = (): Promise<string[]> => readdir(modelsDir);
 describe("a download of her brain that comes to nothing", () => {
   it("goes on where it stopped when the connection was lost", async () => {
     await download();
+    await page.until(
+      () => readdirSync(modelsDir).some((name) => statSync(join(modelsDir, name)).size > 0),
+      "its first bytes on the disk",
+    );
     server.cut();
     expect(await whatHeReads()).toEqual({
       line: "The internet or the other computer did not answer.",
