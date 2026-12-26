@@ -39,7 +39,7 @@ describe("the app closed while an undo is at work", () => {
     const undone = undo
       .undo(snapshotId, { onProgress: () => (closed ??= daemon.stop()) })
       .then((said) => (result = said));
-    await expect.poll(() => closed, { timeout: 30_000 }).toBeDefined();
+    await expect.poll(() => closed !== undefined, { timeout: 30_000 }).toBe(true);
     await closed;
     // It has said how far it came by the time the app is closed, and does nothing after that.
     expect(result).toMatchObject({ ok: false, stopped: "cutOff" });
