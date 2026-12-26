@@ -4,6 +4,7 @@ import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { sha256Text } from "./missionDiff.ts";
 import type { MissionFiles, PlannedChange } from "./missionEditPlan.ts";
 import type { BuildFixCowProposal, ConfinedBuildFixWorkerResult, MissionSubWorkerPool } from "./missionSubWorkers.ts";
+import { noHooksFolder } from "./worktreeGit.ts";
 
 /**
  * Mission edits in a git project (`src/core/missionStaging.ts`).
@@ -21,7 +22,7 @@ function committedText(root: string, relativePath: string): Promise<string | nul
   return new Promise((done) => {
     execFile(
       "git",
-      ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", `HEAD:./${relativePath}`],
+      ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${noHooksFolder(process.platform, process.execPath)}`, "cat-file", "blob", `HEAD:./${relativePath}`],
       { cwd: root, env: withGitSafetySettings(process.env), timeout: 15_000, maxBuffer: 64 * 1024 * 1024, encoding: "utf8", windowsHide: true },
       (err, stdout) => done(err ? null : stdout),
     );
