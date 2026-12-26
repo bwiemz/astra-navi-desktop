@@ -114,7 +114,8 @@ export async function undoTree(
 
   const at = (path: string): Place => {
     let place = places.get(path);
-    if (!place) places.set(path, (place = { path, before: undefined, after: undefined, now: null }));
+    if (!place)
+      places.set(path, (place = { path, before: undefined, after: undefined, now: null }));
     return place;
   };
   // Named by several targets, a place keeps the first that knows of it, and any copy there is.
@@ -132,7 +133,8 @@ export async function undoTree(
     const note: Note<After> = (path, after) => {
       left(path, after);
       const place = at(path);
-      if (after && place.before === undefined && tellsOfNew(target, after.kind)) place.before = null;
+      if (after && place.before === undefined && tellsOfNew(target, after.kind))
+        place.before = null;
     };
     const notTold = (rel: string): void => {
       if (at(join(target.path, rel)).before?.kind === "file") untold = true;
@@ -160,11 +162,16 @@ export async function undoTree(
       continue;
     }
     if (place.now?.look.kind !== "folder") continue;
-    const inventory = await collectDirectoryInventory(target.path, snapshotRootCanonical, defaults, {
-      copyLimit: 0,
-      byteLimit: 0,
-      maxInventory: MAX_INVENTORY_ENTRIES,
-    });
+    const inventory = await collectDirectoryInventory(
+      target.path,
+      snapshotRootCanonical,
+      defaults,
+      {
+        copyLimit: 0,
+        byteLimit: 0,
+        maxInventory: MAX_INVENTORY_ENTRIES,
+      },
+    );
     for (const { path, reason } of inventory.captureErrors) closed.set(path, reason);
     const cutShort = isCutShort(target);
     if (cutShort) unknownIn.set(target.path, UNKNOWN_BEFORE);
@@ -282,7 +289,9 @@ export const isBeneath = (folder: string, path: string): boolean =>
   path.length > folder.length && path.startsWith(folder) && isParting(path, folder);
 
 const isParting = (path: string, folder: string): boolean =>
-  /[/\\]$/.test(folder) || path[folder.length] === "/" || (sep === "\\" && path[folder.length] === "\\");
+  /[/\\]$/.test(folder) ||
+  path[folder.length] === "/" ||
+  (sep === "\\" && path[folder.length] === "\\");
 
 /**
  * Marks what goes as one with the new thing it is in, all of it or none: a folder she made, or

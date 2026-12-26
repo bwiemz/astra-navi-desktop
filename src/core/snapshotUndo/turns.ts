@@ -63,7 +63,9 @@ export async function textInTurns(
   if (depth === 0 || entries.length > TEXT_AT_ONCE) {
     for (let from = 0; from < entries.length; from += TEXT_AT_ONCE) {
       const some = entries.slice(from, from + TEXT_AT_ONCE);
-      const text = JSON.stringify(list ? some.map(([, item]) => item as unknown) : Object.fromEntries(some));
+      const text = JSON.stringify(
+        list ? some.map(([, item]) => item as unknown) : Object.fromEntries(some),
+      );
       if (text.length > 2) parts.push(text.slice(1, -1));
       await breathe();
     }

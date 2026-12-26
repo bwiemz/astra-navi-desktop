@@ -126,10 +126,13 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
   describe("takes away only what nothing is lost with", () => {
     it("moves an album of any size back, of which no copy could be kept", async () => {
       restart({ maxFilesPerDir: 2, maxTotalBytesPerDir: 10 });
-      for (let n = 0; n < 9; n += 1) await put(`Holiday/${n}.jpg`, `picture ${n}, larger than all copies`);
+      for (let n = 0; n < 9; n += 1)
+        await put(`Holiday/${n}.jpg`, `picture ${n}, larger than all copies`);
       await put("Pictures/old.jpg", "old");
       const before = everything();
-      const id = await hers(["Holiday", "Pictures"], () => rename(at("Holiday"), at("Pictures/Holiday")));
+      const id = await hers(["Holiday", "Pictures"], () =>
+        rename(at("Holiday"), at("Pictures/Holiday")),
+      );
       const result = await undo.undo(id);
       exact(result);
       expect(undoWords([result])).toBe("Undone. 9 files are as before.");
@@ -204,28 +207,29 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       ["is gone", () => rm(at("photos/1.jpg")), "stays"],
       ["was only moved", () => rename(at("photos"), at("2024")), "goes"],
       ["stands", () => Promise.resolve(), "goes"],
-    ])("asks of a copy whether the file it was made of still stands: it %s", async (_how, his, ends) => {
-      await put("photos/1.jpg", "one");
-      const id = await hers(
-        ["copy"],
-        () => cp(at("photos"), at("copy"), { recursive: true }),
-        ["photos"],
-      );
-      await his();
-      const now = everything();
-      const result = await undo.undo(id);
-      if (ends === "stays") {
-        expect(everything()).toEqual(now);
-        expect(result.skippedPaths).toMatchObject([
-          { path: at("copy/1.jpg"), why: "kept", because: "source" },
+    ])(
+      "asks of a copy whether the file it was made of still stands: it %s",
+      async (_how, his, ends) => {
+        await put("photos/1.jpg", "one");
+        const id = await hers(["copy"], () => cp(at("photos"), at("copy"), { recursive: true }), [
+          "photos",
         ]);
-        return;
-      }
-      exact(result);
-      delete now["copy/"];
-      delete now["copy/1.jpg"];
-      expect(everything()).toEqual(now);
-    });
+        await his();
+        const now = everything();
+        const result = await undo.undo(id);
+        if (ends === "stays") {
+          expect(everything()).toEqual(now);
+          expect(result.skippedPaths).toMatchObject([
+            { path: at("copy/1.jpg"), why: "kept", because: "source" },
+          ]);
+          return;
+        }
+        exact(result);
+        delete now["copy/"];
+        delete now["copy/1.jpg"];
+        expect(everything()).toEqual(now);
+      },
+    );
 
     it("follows a file to where a later change of hers brought it", async () => {
       await put("photos/1.jpg", "one");
@@ -344,7 +348,9 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       const id = await hers(["fresh"], () => put("fresh/hers.txt", "HERS"));
       const result = await meanwhile(id, () => writeFileSync(at("fresh/his.txt"), "HIS"));
       expect(everything()["fresh/his.txt"]).toBe("HIS");
-      expect(undoWords([result])).toContain('"fresh" is still there, because something else is in it now.');
+      expect(undoWords([result])).toContain(
+        '"fresh" is still there, because something else is in it now.',
+      );
     });
 
     it("also where the new text has the length and the date of the old one", async () => {
@@ -363,9 +369,11 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
     it("does not bring back an empty folder that he took away", async () => {
       await mkdir(at("docs/2025"), { recursive: true });
       await put("film.txt", "film");
-      const id = await hers(["docs/2025"], () => copyFile(at("film.txt"), at("docs/2025/film.txt")), [
-        "film.txt",
-      ]);
+      const id = await hers(
+        ["docs/2025"],
+        () => copyFile(at("film.txt"), at("docs/2025/film.txt")),
+        ["film.txt"],
+      );
       await rm(at("docs/2025"), { recursive: true });
       const now = everything();
       const result = await undo.undo(id);

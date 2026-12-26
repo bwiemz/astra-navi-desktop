@@ -9,7 +9,11 @@ const outcome = (more: Partial<UndoOutcome>): UndoOutcome => ({
   folders: ["/home/me/work", "/home/me"],
   ...more,
 });
-const kept = (path: string, because: "taken" | "source" | "noCopy" | "changed", wasAt?: string) => ({
+const kept = (
+  path: string,
+  because: "taken" | "source" | "noCopy" | "changed",
+  wasAt?: string,
+) => ({
   path,
   why: "kept" as const,
   because,
@@ -24,7 +28,9 @@ describe("what an undo says", () => {
     expect(undoWords([outcome({ skippedPaths: photos })])).toBe(
       'Nothing was undone. 7 files are still in "Pictures/Holiday" ("1.jpg", "2.jpg", "3.jpg" and 4 more), because something else is at their old places now.',
     );
-    expect(undoWords([outcome({ skippedPaths: photos.slice(0, 2), restoredPaths: ["/home/me/a"] })])).toBe(
+    expect(
+      undoWords([outcome({ skippedPaths: photos.slice(0, 2), restoredPaths: ["/home/me/a"] })]),
+    ).toBe(
       'Only partly undone: 1 put back. "1.jpg" and "2.jpg" are still in "Pictures/Holiday", because something else is at their old places now.',
     );
   });
@@ -34,7 +40,9 @@ describe("what an undo says", () => {
       'Nothing was undone. "a.bak" is still there, because what was there before was changed again since then.',
     );
     // Not every name that begins alike is in the folder.
-    expect(undoWords([outcome({ skippedPaths: [kept("/home/me2/deep/er/a.txt", "source")] })])).toBe(
+    expect(
+      undoWords([outcome({ skippedPaths: [kept("/home/me2/deep/er/a.txt", "source")] })]),
+    ).toBe(
       'Nothing was undone. "a.txt" is still in "deep/er", because the file it was copied from is gone or was changed.',
     );
     const windows = outcome({

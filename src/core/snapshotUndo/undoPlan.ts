@@ -278,8 +278,10 @@ export async function planUndo(
     else if (after === null) {
       if (unit === undefined) hisSince.push(path);
       // In place of an old thing, it is what stands in the way of that; else the folder just stays.
-      else if (places.get(unit)?.before) say("It was put there after the action; preserved.", "changed");
-      else say("Something was put in the new folder after the action; preserved.", "holdsHis", unit);
+      else if (places.get(unit)?.before)
+        say("It was put there after the action; preserved.", "changed");
+      else
+        say("Something was put in the new folder after the action; preserved.", "holdsHis", unit);
     } else if (after.kind === "other") say("It was never looked into; preserved.", "unsafe");
     else if (after.print === null) say("What the action wrote could not be read.", "unsafe");
     else say(AGAIN, "changed");
@@ -412,7 +414,9 @@ function isSame(before: Before, after: After): boolean {
     case "link":
       return before.text === after.text;
     case "other":
-      return before.id === undefined || idAfter === undefined || inoOf(before.id) === inoOf(idAfter);
+      return (
+        before.id === undefined || idAfter === undefined || inoOf(before.id) === inoOf(idAfter)
+      );
     case "file":
   }
   if (untouched(before.id, idAfter)) return true;
@@ -425,7 +429,11 @@ function isSame(before: Before, after: After): boolean {
 const marksStay = (before: Before, { marks: { modeAfter, ownerAfter } }: After): boolean => {
   const { mode, owner } = before.marks;
   const [uid, gid] = ownerAfter ?? owner ?? [0, 0];
-  return mode === null || modeAfter === undefined || sameMarks({ mode: modeAfter, uid, gid }, { mode, owner });
+  return (
+    mode === null ||
+    modeAfter === undefined ||
+    sameMarks({ mode: modeAfter, uid, gid }, { mode, owner })
+  );
 };
 
 /** The marks a thing that stands as before still has to get back; "his" where he set them since. */

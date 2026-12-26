@@ -162,7 +162,9 @@ export function windowsPromises(actual: Promises): Promises {
       Object.assign(handle, { stat: async (...args: unknown[]) => seen(await stat(...args)) });
       if (folder) {
         for (const call of ["chmod", "utimes"] as const) {
-          Object.assign(handle, { [call]: async () => Promise.reject(refusal("EPERM", call, path)) });
+          Object.assign(handle, {
+            [call]: async () => Promise.reject(refusal("EPERM", call, path)),
+          });
         }
       }
       return handle;

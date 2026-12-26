@@ -128,7 +128,10 @@ export function undoUnderWay(
     token,
     startedAt,
     puts: [
-      ...new Set([...(before?.puts ?? []), ...plan.puts.flatMap(({ path, files }) => [path, ...files])]),
+      ...new Set([
+        ...(before?.puts ?? []),
+        ...plan.puts.flatMap(({ path, files }) => [path, ...files]),
+      ]),
     ],
     goes: [
       ...new Set([
@@ -247,7 +250,8 @@ class UndoRun {
       if (before?.kind === "file" && !before.copy) this.lostSizes.add(before.sizeBytes);
     }
     this.lostSizes.delete(0);
-    this.total = plan.puts.reduce((sum, put) => sum + Math.max(1, put.files.length), 0) + plan.goes.length;
+    this.total =
+      plan.puts.reduce((sum, put) => sum + Math.max(1, put.files.length), 0) + plan.goes.length;
     for (const place of plan.places.values()) {
       const { before, now } = place;
       if (before?.kind !== "file") continue;
@@ -279,7 +283,12 @@ class UndoRun {
     const looks = await looksAt(back.map(([place]) => place.path));
     for (const [index, [{ path }, look]] of back.entries()) {
       const now = looks[index];
-      if (now && !(now instanceof Error) && now.mtimeNs === look.mtimeNs && now.size === look.size) {
+      if (
+        now &&
+        !(now instanceof Error) &&
+        now.mtimeNs === look.mtimeNs &&
+        now.size === look.size
+      ) {
         continue;
       }
       this.restored.delete(path);
@@ -375,7 +384,11 @@ class UndoRun {
         // A folder in the way goes later, and what stands where one was is set aside for it.
         const replaces = (over === "file" || over === "link") && put.kind !== "folder";
         // Another thing's way back may begin there, and comes first.
-        const verdict = !replaces ? "go" : sources.has(put.was) ? "wait" : await this.mayGo(put.was);
+        const verdict = !replaces
+          ? "go"
+          : sources.has(put.was)
+            ? "wait"
+            : await this.mayGo(put.was);
         if (verdict === "wait") {
           waiting ??= put;
           continue;
@@ -396,7 +409,10 @@ class UndoRun {
       if (now.length === 0) break;
       const folders = now.filter(({ kind }) => kind === "folder");
       for (const put of folders) await this.tryPut(put);
-      await inTurns(now.filter(({ kind }) => kind !== "folder"), (put) => this.tryPut(put));
+      await inTurns(
+        now.filter(({ kind }) => kind !== "folder"),
+        (put) => this.tryPut(put),
+      );
     }
   }
 
@@ -433,8 +449,14 @@ class UndoRun {
       await this.deps.restoreCopy(copy, tmp);
       await this.deps.keepAttributes(path, tmp, was.before?.id);
       const { mode, owner } = rights ?? marks;
-      const given = await setMarks(tmp, { mode, owner, mtimeMs: marks.mtimeMs }, true, this.deps.platform);
-      if (!given) this.leave(path, "It could not be given back to the one it belonged to.", "owner");
+      const given = await setMarks(
+        tmp,
+        { mode, owner, mtimeMs: marks.mtimeMs },
+        true,
+        this.deps.platform,
+      );
+      if (!given)
+        this.leave(path, "It could not be given back to the one it belonged to.", "owner");
     } catch (error) {
       // Where the name was taken nothing was made here, and what stands there is not hers.
       if (errorCode(error) !== "EEXIST") await rm(tmp, { force: true }).catch(() => undefined);
@@ -556,7 +578,8 @@ class UndoRun {
     const older = olderThan(look, this.deps.record.createdAt);
     // What is new may have been made from something that is gone, and be all that is left of it.
     for (const size of this.lostSizes) {
-      const maybe = size === undefined ? older : place.before === null || size === Number(look.size);
+      const maybe =
+        size === undefined ? older : place.before === null || size === Number(look.size);
       if (maybe) return { because: "noCopy" };
     }
     if (this.deps.record.onlyFolder === true && older) return { because: "elsewhere" };
@@ -583,7 +606,7 @@ class UndoRun {
       if (sha256 === undefined || now.size !== going.size) return false;
       return (await sha256File(path).catch(() => null)) === sha256;
     };
-    for (const seen = new Set<string>(); from && !seen.has(from.path); ) {
+    for (const seen = new Set<string>(); from && !seen.has(from.path);) {
       const path: string = from.path;
       seen.add(path);
       if (this.pending.has(path)) return "wait";
@@ -629,7 +652,9 @@ class UndoRun {
   /** What came back reaches the disk before anything that may be the only other one goes. */
   private async settle(): Promise<void> {
     const folders = new Set([...this.done].map((path) => dirname(path)));
-    await inTurns([...folders], (folder) => syncFolder(folder, this.deps.platform).catch(() => undefined));
+    await inTurns([...folders], (folder) =>
+      syncFolder(folder, this.deps.platform).catch(() => undefined),
+    );
   }
 
   private async takeAway(): Promise<void> {
@@ -756,9 +781,7 @@ class UndoRun {
       ...this.plan.puts
         .filter(({ path, kind }) => kind === "folder" && this.done.has(path))
         .map(({ path, marks: { mode, owner } }) => ({ path, marks: { mode, owner } })),
-      ...this.plan.marks
-        .filter(({ folder }) => folder)
-        .map(({ path, marks }) => ({ path, marks })),
+      ...this.plan.marks.filter(({ folder }) => folder).map(({ path, marks }) => ({ path, marks })),
     ];
     for (const { path, marks } of folders.sort((a, b) => b.path.length - a.path.length)) {
       const counts = !filled.has(path);
