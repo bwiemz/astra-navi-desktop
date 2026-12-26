@@ -194,13 +194,14 @@ function dot(a: Float32Array, b: Float32Array): number {
 
 /**
  * What a cached vector is checked against to tell whether its note has changed. With an
- * `EncryptedStore` it is a keyed digest: a plain SHA-1 of the note, kept beside it on disk,
- * would let anyone holding the file confirm a guess at what the note says.
+ * `EncryptedStore` (which her daemon always has) it is a keyed digest: a plain one of the note,
+ * kept beside it on disk, would let anyone holding the file confirm a guess at what the note says.
+ * A database that is sealed later drops the vectors with plain digests (`sealedColumns.ts`).
  */
 function hashOf(text: string, enc: EncryptedStore | null): string {
   return enc
     ? keyedDigest(enc, "memory-vector", text)
-    : createHash("sha1").update(text).digest("hex");
+    : createHash("sha256").update(text).digest("hex");
 }
 
 function extractTrigramTerms(query: string): string[] {
