@@ -163,6 +163,7 @@ describe("a reply after look-ups that all came to nothing", () => {
 
   it.each([
     ["she says it herself", ASKED, twice, "I couldn't reach the web, Captain. From memory, it's Hyperion."],
+    ["she says that the internet does not answer", ASKED, twice.slice(1), "Astra tried to check online, but the internet won't connect right now. What else can Astra do for you on the ship?"],
     ["she says it after the answer", ASKED, twice, `${HYPERION} My searches both failed, so don't quote me.`],
     ["she asks which one he means", "How tall is that tree?", twice, "Which tree do you mean, Captain?"],
     ["she makes something up as asked", "Tell me a story about the tallest tree.", twice, "Once there was a tree that touched the clouds."],
