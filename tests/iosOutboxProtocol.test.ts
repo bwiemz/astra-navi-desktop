@@ -71,6 +71,8 @@ interface Exchange {
 
 interface QueuedItem {
   kind: "say" | "command" | "note";
+  /** Made once, when the words were written, and sent with them every time. */
+  id?: string;
   text: string;
   commandName?: string;
   commandArgs?: Record<string, string>;
@@ -312,7 +314,7 @@ async function signOut(rig: Rig, phone: Phone, session: string): Promise<void> {
 
 /** What one queued item is sent as: the mapping `StationRequests` makes in the Swift. */
 function requestFor(item: QueuedItem): { path: string; body: Record<string, unknown> } {
-  if (item.kind !== "command") return { path: "/say", body: { text: item.text } };
+  if (item.kind !== "command") return { path: "/say", body: { text: item.text, id: item.id } };
   return {
     path: "/api/command",
     body: { command: item.commandName ?? item.text, args: item.commandArgs ?? { text: item.text } },
@@ -553,6 +555,9 @@ describe("the iOS outbox's protocol, played against the Station the daemon build
   it("has a rule for every answer a scenario writes, and names its scenarios once", () => {
     const names = fixture.scenarios.map((s) => s.name);
     expect(new Set(names).size).toBe(names.length);
+    const words = fixture.scenarios.flatMap((s) => s.queue.filter((i) => i.kind !== "command"));
+    for (const { id } of words) expect(id).toMatch(/^[\w-]{8,64}$/);
+    expect(new Set(words.map(({ id }) => id)).size).toBe(words.length);
     const keys = fixture.answers.rows.map((r) => `${r.status} ${r.need}`);
     expect(new Set(keys).size).toBe(keys.length);
     // The rules decided earlier, as the table must have them.
@@ -601,6 +606,12 @@ describe("the iOS outbox's protocol, played against the Station the daemon build
         // What the file calls sent is what reached her, and nothing else did.
         expect(rig.heard).toEqual(delivered);
         expect(delivered.length).toBe(scenario.outcome.sent);
+        // Had such an answer been lost, the phone would send the same again: she hears it once.
+        for (const exchange of scenario.name === "delivered" ? scenario.exchanges : []) {
+          const again = await send(rig, filled(exchange.request, values));
+          expect({ status: again.status, body: again.json }).toEqual(exchange.response);
+        }
+        expect(rig.heard).toEqual(delivered);
       } finally {
         await rig.station.forget(phone.deviceId);
       }

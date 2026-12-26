@@ -14,6 +14,11 @@ import type {
   AttachedPresenceSnapshot,
 } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import {
+  describeDamagedNotes,
+  FORGET_CONVERSATIONS_DETAIL,
+} from "../../shared/erasureSurfaceSummary.ts";
+import { questionFactRows, type QuestionFacts } from "../../shared/questionFacts.ts";
 import type { PluginSandboxPlatformSummary } from "../../shared/wasmPluginSandbox.ts";
 import {
   createCleanTaintLineageSnapshot,
@@ -155,12 +160,24 @@ export async function askAboutMissionStepHelper(deps: {
     where: string;
     command: string;
     reason: string;
+    facts?: QuestionFacts;
   };
   sensitive: boolean;
   signal: AbortSignal;
   mainWindow: BaseWindow | null;
 }): Promise<boolean | null> {
   const { card, sensitive, signal, mainWindow } = deps;
+  // Where several places are touched, the first line says that they are listed below it.
+  const places = card.facts?.touches.places ?? [];
+  const facts = card.facts
+    ? `${questionFactRows(card.facts)
+        .map((row) => `${row.label.replace(/[^?]$/, "$&:")} ${row.text}`)
+        .concat(places.length > 1 ? `Places: ${places.join("; ")}` : [])
+        .concat(card.facts.warnings)
+        .join("\n")}\n\n`
+    : "";
+  // The command is hers: set in from the edge and after the facts, no line of it reads as one.
+  const command = card.command.replace(/^/gm, "    ");
   const options: Electron.MessageBoxOptions = {
     type: sensitive ? "warning" : "question",
     buttons: ["Allow this step", "Do not allow"],
@@ -168,7 +185,7 @@ export async function askAboutMissionStepHelper(deps: {
     cancelId: 1,
     title: "Astra Navi: a mission is waiting for you",
     message: `Mission "${card.mission}", step ${card.step} of ${card.steps}: ${card.title}`,
-    detail: `On ${card.where}:\n${card.command}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
+    detail: `${facts}On ${card.where}:\n${command}\n\n${card.reason}${sensitive ? "\n\nThis can only be answered here." : ""}`,
     noLink: true,
     signal,
   };
@@ -190,19 +207,31 @@ export async function confirmAndForgetConversations(deps: {
   daemon: AstraDaemon | null;
   sendToWindow: (channel: string, payload?: unknown) => void;
 }): Promise<void> {
-  if (deps.attachedMode && deps.attachedClient) {
+  const agreed = async (message: string): Promise<boolean> => {
     const { response } = await dialog.showMessageBox({
       type: "question",
       buttons: ["Forget them", "Cancel"],
       defaultId: 1,
       cancelId: 1,
-      message: "Forget all past exchanges?",
-      detail:
-        "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
+      message,
+      detail: FORGET_CONVERSATIONS_DETAIL,
     });
-    if (response !== 0) return;
-    await deps.attachedClient.forgetConversations();
+    return response === 0;
+  };
+  const tellOfDamagedNotes = async (copies = 0): Promise<void> => {
+    if (copies === 0) return;
+    await dialog.showMessageBox({
+      type: "info",
+      message: "Your past exchanges are forgotten",
+      detail: describeDamagedNotes(copies),
+    });
+  };
+  if (deps.attachedMode && deps.attachedClient) {
+    if (!(await agreed("Forget all past exchanges?"))) return;
+    // When it cannot finish, the daemon itself says what the window should let go of.
+    const { damagedNotes } = await deps.attachedClient.forgetConversations();
     deps.sendToWindow("chat:forgotten");
+    await tellOfDamagedNotes(damagedNotes);
     return;
   }
   const archive = deps.daemon?.getArchive();
@@ -210,18 +239,15 @@ export async function confirmAndForgetConversations(deps: {
     await deps.daemon?.forgetPastExchanges();
     return;
   }
-  const { response } = await dialog.showMessageBox({
-    type: "question",
-    buttons: ["Forget them", "Cancel"],
-    defaultId: 1,
-    cancelId: 1,
-    message: `Forget all ${archive.count} past exchanges?`,
-    detail:
-      "The word-for-word record of what you two have said is erased from this computer. What she has learned (her notes) is kept. This cannot be undone.",
-  });
-  if (response !== 0) return;
-  await deps.daemon?.forgetPastExchanges();
-  deps.sendToWindow("chat:forgotten");
+  if (!(await agreed(`Forget all ${archive.count} past exchanges?`))) return;
+  let damagedNotes: number | undefined;
+  try {
+    damagedNotes = (await deps.daemon?.forgetPastExchanges())?.damagedNotes;
+  } finally {
+    // Also when a file still in use is named: what the window shows is forgotten either way.
+    deps.sendToWindow("chat:forgotten");
+  }
+  await tellOfDamagedNotes(damagedNotes);
 }
 
 export async function setQuietForOneHourHelper(deps: {

@@ -225,7 +225,8 @@ export class ResourceGovernor {
     this.onStageRestoreCb = callbacks.onStageRestore;
   }
 
-  private currentHardware(): HardwareProfile | null {
+  /** What this PC was last measured to have, or null before it has been measured. */
+  currentHardware(): HardwareProfile | null {
     return typeof this.hardwareProfileSource === "function"
       ? this.hardwareProfileSource()
       : this.hardwareProfileSource;

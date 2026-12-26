@@ -13,6 +13,7 @@ import {
 } from "../../core/openaiBackend.ts";
 import { isQueueTaskId } from "../../core/queueTaskId.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
+import { getTruthChecksReady } from "../../core/truthCheckWarmUp.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
 import { unlessAborted } from "../abortableWaits.ts";
 import {
@@ -27,7 +28,7 @@ import type { DaemonIpcServer } from "../ipcServer.ts";
 import type { DaemonUiBridge } from "../runtimeTypes.ts";
 
 export const NO_MODEL_GUIDANCE =
-  "No AI model is running or downloaded yet. Open Astra Desktop (60-Second Setup) to download a local model, import one with `astra models import-hf <repoId>` or `astra models bind-local <file.gguf>`, or pass `--model <provider:model>` to use a configured backend.";
+  "No AI model is running or downloaded yet. Open the Astra app to download a local model in its set-up, import one with `astra models import-hf <repoId>` or `astra models bind-local <file.gguf>`, or pass `--model <provider:model>` to use a configured backend.";
 
 const UNREACHABLE_OR_MISSING_MODEL_RE =
   /^(?:TypeError:\s*)?fetch failed\b|ECONNREFUSED|EADDRNOTAVAIL|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|socket hang up|no local model is on this machine|the model file .+ does not exist/i;
@@ -209,7 +210,7 @@ export async function dispatchDaemonChat(
       const safetyServices = brain.getSafetyServices();
       const safetyHandle = ctx.getSafetyHandle();
       const costAudit = safetyHandle?.costAudit ?? safetyServices.costAudit;
-      const reply = `[DRY-RUN] No AI model is running or downloaded yet, so Astra cannot answer or preview tool actions. Open Astra Desktop (60-Second Setup) to download a local model, import one with \`astra models import-hf <repoId>\` or \`astra models bind-local <file.gguf>\`, or pass \`--model <provider:model>\` to use a configured backend.`;
+      const reply = `[DRY-RUN] No AI model is running or downloaded yet, so Astra cannot answer or preview tool actions. Open the Astra app to download a local model in its set-up, import one with \`astra models import-hf <repoId>\` or \`astra models bind-local <file.gguf>\`, or pass \`--model <provider:model>\` to use a configured backend.`;
       costAudit?.record({
         taskId,
         kind: "dry_run",
@@ -289,6 +290,8 @@ export async function dispatchDaemonChat(
       if (!dryRun && !isQueueTaskId(taskId) && params.overReadOut !== true) {
         ctx.getFastFollowUps()?.clear();
       }
+      // Done long ago, unless he writes in her first seconds: then while the model reads his words.
+      void getTruthChecksReady();
       const taken = brain.send(effectiveText, {
         spoken: params.spoken === true,
         ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
@@ -313,6 +316,11 @@ export async function dispatchDaemonChat(
         // before the next one starts, so messages queued behind it keep their model.
         ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
       });
+      if (taken === false) {
+        throw new Error(
+          "She did not take the message: she is closing, or already has a few waiting. Give her a moment and send it again.",
+        );
+      }
       if (taken) {
         const outcome = await unlessAborted(
           ticket.settled,

@@ -1,10 +1,8 @@
 import { normalizeProvenanceText } from "../memoryProvenance.ts";
 import type { TracedCall } from "../trace.ts";
+import { DEVICE_ACTION_WORDS, PASSIVE_EVENT_AUX } from "./deviceActionWords.ts";
 import { FILE_EXT_PATTERN, normalizeTargetToken } from "./receiptTargets.ts";
 import type { ClaimWithoutSaveResult, ServiceActionKind } from "./types.ts";
-
-export const QUESTION_OR_BANTER_RE =
-  /^(?:hi|hey|hello|good\s+(?:morning|afternoon|evening)|sure|got\s+it|on\s+it|happy\s+to|of\s+course|sounds\s+good|thanks|thank\s+you|you're\s+welcome|hang\s+in\s+there|nice\s+work|captain[,.!]?|commander[,.!]?)\b/i;
 
 export const KNOWN_SERVICE_NAMES_PATTERN =
   String.raw`(?:nginx|postgres(?:ql)?|redis(?:-server)?|dockerd?|podman|containerd|cri-?o|k3s|etcd|systemd(?:-(?:journald|resolved|networkd|timesyncd|udevd|logind))?|journald|mysql|mariadb|mongo(?:db)?|apache2?|caddy|sshd?|httpd|memcached|rabbitmq|kafka|elasticsearch|haproxy|traefik|envoy|kubelet|ollama|llama-server|postfix|dovecot|crond?|cronie|anacron|atd|cups|firewalld|ufw|nftables|iptables|ip6tables|auditd|fail2ban(?:-server)?|rsyslogd?|syslog-?ng|syslogd|chronyd?|ntpd|apparmor|selinux|dbus(?:-daemon|-broker)?|tailscaled|wireguard|wg-quick(?:@[\w.-]+)?|openvpn|strongswan(?:-starter)?|clamd|clamav(?:-daemon)?|crowdsec|ossec|wazuh(?:-agent)?|osqueryd|falco|suricata|snort|aide|rkhunter|polkitd|sssd|krb5kdc|slapd|openldap|libvirtd|qemu-guest-agent|pvedaemon|pveproxy|pvestatd|corosync|unbound|bind9|named|dnsmasq|coredns|dhcpd|avahi-daemon|bluetoothd|networkmanager|wpa_supplicant|tor|squid|stunnel4?|smbd|nmbd|samba|nfs-server|rpcbind|supervisord|pm2|monit|smartd|thermald|upowerd|tlp|tuned|irqbalance|acpid|udevd|multipathd|iscsid|lvm2-lvmetad|mdadm|zfs-zed|saned|gdm3?|sddm|lightdm|telegraf|fluentd|fluent-bit|filebeat|metricbeat|auditbeat|promtail|datadog-agent|collectd|snmpd|zabbix-agent|splunkd|otelcol|keepalived|valkey|nats|consul|vault|prometheus|grafana|clickhouse|minio|celery|gunicorn|uvicorn|php-fpm|varnish)`;
@@ -47,33 +45,57 @@ const SUBJECT_PREFIX = String.raw`(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s
 const CLAUSE_CONJ_LEAD = String.raw`(?:(?:and(?:\s+then)?|then|but|yet|so|however|though|although|while|whereas)[,:\s]+)?`;
 export const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*${CLAUSE_CONJ_LEAD}(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|also|successfully|cleanly|properly|safely|finally|completely|fully)\s+)?[*_\`"'(\[]*`;
 
-const EVERYDAY_CALENDAR_COMPLETION_RE = new RegExp(
-  String.raw`(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:added|put|placed|entered|logged|saved)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|(?:${CLAUSE_LEAD_PREFIX})(?:added|entered|logged)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|\b(?:it|that|this|they|those|these|(?:the|your|my|our)\s+(?:event|meeting|appointment|reminder|item|call|invite|entry))${PASSIVE_AUX_REQUIRED}(?:added|put|placed|entered|logged)\s+(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b|\b(?:it|that|this)(?:'s|\s+is)\s+(?:(?:now|already|all)\s+)?on\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)(?:\s+now)?\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped|canceled|cancelled|booked|scheduled|updated|removed|deleted|invited|accepted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|syncs?|check-?ins?|calendar\s+(?:events?|entries?|invites?|items?)|slots?|reservations?|flights?|hotels?|tables?)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped)\s+(?:it|that|this|them)\s+(?:to|for|until)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|next\s+\w+|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?(?:meetings?|appointments?|events?)\s+(?:moved|rescheduled|canceled|cancelled)\b|\b(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|calendar\s+(?:events?|entries?|items?)|reservations?|flights?|hotels?)(?:${PASSIVE_AUX_REQUIRED}(?:moved|rescheduled|shifted|postponed|pushed\s+back|canceled|cancelled|booked|updated|removed|deleted)|(?:'s\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:has|have)\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:was|were)\s+(?:(?:just|already|now)\s+)?|\s+(?:is|are)\s+(?:now|already|just)\s+)(?:scheduled|confirmed))\b)`,
-  "i",
-);
+/** Her as the one who did it, up to what she did. */
+const SHE = String.raw`\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}`;
+/** A clause that begins with what was done, and leaves unsaid who did it. */
+const UNSAID = String.raw`(?:${CLAUSE_LEAD_PREFIX})`;
+const SHE_OR_UNSAID = `(?:${SHE}|${UNSAID})`;
+
+const EVERYDAY_CALENDAR_COMPLETION_SOURCES = [
+  String.raw`${SHE}(?=(?:added|put|placed|entered|logged|saved)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b)`,
+  String.raw`${UNSAID}(?=(?:added|entered|logged)\s+(?:[^.!?\n]{1,64}?\s+)?(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b)`,
+  String.raw`\b(?:it|that|this|they|those|these|(?:the|your|my|our)\s+(?:event|meeting|appointment|reminder|item|call|invite|entry))${PASSIVE_AUX_REQUIRED}(?=(?:added|put|placed|entered|logged)\s+(?:to|onto|on|in|into)\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)\b)`,
+  String.raw`\b(?:it|that|this)(?:'s|\s+is)\s+(?:(?:now|already|all)\s+)?on\s+(?:your|the|my|our)\s+(?:calendar|schedule|agenda)(?:\s+now)?\b`,
+  String.raw`${SHE_OR_UNSAID}(?=(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped|canceled|cancelled|booked|scheduled|updated|removed|deleted|invited|accepted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|syncs?|check-?ins?|calendar\s+(?:events?|entries?|invites?|items?)|slots?|reservations?|flights?|hotels?|tables?)\b)`,
+  String.raw`${SHE_OR_UNSAID}(?=(?:moved|rescheduled|shifted|postponed|pushed\s+back|bumped)\s+(?:it|that|this|them)\s+(?:to|for|until)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|next\s+\w+|\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b)`,
+  String.raw`${UNSAID}(?=(?:(?:the|your|that)\s+)?(?:meetings?|appointments?|events?)\s+(?:moved|rescheduled|canceled|cancelled)\b)`,
+  String.raw`\b(?:meetings?|appointments?|events?|calls?|sessions?|invites?|invitations?|standups?|calendar\s+(?:events?|entries?|items?)|reservations?|flights?|hotels?)(?:${PASSIVE_AUX_REQUIRED}(?:moved|rescheduled|shifted|postponed|pushed\s+back|canceled|cancelled|booked|updated|removed|deleted)|(?:'s\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:has|have)\s+(?:(?:just|already|now)\s+)?been\s+|\s+(?:was|were)\s+(?:(?:just|already|now)\s+)?|\s+(?:is|are)\s+(?:now|already|just)\s+)(?:scheduled|confirmed))\b`,
+];
 
 const NOT_ADJECTIVAL_FINITE_PREDICATE =
   String.raw`(?!\s+(?:(?:still|always|often|usually|typically|generally|sometimes|eventually)\s+)?(?:can|could|should|would|will|may|might|must|is|are|was|were|do|does|need|needs|require|requires|prevent|prevents|cause|causes|resist|resists|tend|tends|help|helps|allow|allows|remain|remains|stay|stays|keep|keeps|break|breaks)\b)`;
 
-const EVERYDAY_FORM_WORKFLOW_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled(?:-|\s+)(?:out|in)|completed|turned(?:-|\s+)in|sent(?:-|\s+)in|signed(?:(?:-|\s+)off(?:\s+on)?)?|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|closed|reopened|assigned|archived|ordered|purchased|paid(?:\s+for)?|subscribed\s+to|unsubscribed\s+from|registered\s+(?:for|on)|enrolled\s+in|canceled|cancelled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|reports?|surveys?|timesheets?|expenses?|invoices?|payments?|subscriptions?|memberships?|accounts?|workflows?|jobs?|tasks?|documents?|contracts?|registrations?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE}|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?(?:forms?|applications?|tickets?|orders?)\s+(?:submitted|filed|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|canceled|cancelled)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:submitted|filed|filled(?:-|\s+)(?:out|in)|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|reverted|undid|undone|rolled(?:-|\s+)back|uploaded|downloaded|un-?installed|re-?installed|backed(?:-|\s+)up|configured|re-?configured|enabled|disabled|toggled|booked|rescheduled)\s+(?:it|that|this|them|those|these|both|everything)\b|\b(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|surveys?|invoices?|payments?|subscriptions?|memberships?|registrations?)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled(?:-|\s+)(?:out|in)|completed|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|closed|reopened|assigned|archived|ordered|purchased|paid|canceled|cancelled)\b|\b(?:it|that|this|they|those|these|everything|all|both)${PASSIVE_AUX_REQUIRED}(?:submitted|filed|filled(?:-|\s+)(?:out|in)|fixed|repaired|resolved|copied|duplicated|moved|renamed|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|un-?installed|re-?installed|backed(?:-|\s+)up|configured|re-?configured|enabled|disabled|toggled|booked|rescheduled|applied|implemented|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged)\b)`,
-  "i",
-);
+const EVERYDAY_FORM_WORKFLOW_COMPLETION_SOURCES = [
+  String.raw`${SHE_OR_UNSAID}(?=(?:submitted|filed|filled(?:-|\s+)(?:out|in)|completed|turned(?:-|\s+)in|sent(?:-|\s+)in|signed(?:(?:-|\s+)off(?:\s+on)?)?|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|closed|reopened|assigned|archived|ordered|purchased|paid(?:\s+for)?|subscribed\s+to|unsubscribed\s+from|registered\s+(?:for|on)|enrolled\s+in|canceled|cancelled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|reports?|surveys?|timesheets?|expenses?|invoices?|payments?|subscriptions?|memberships?|accounts?|workflows?|jobs?|tasks?|documents?|contracts?|registrations?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  String.raw`${UNSAID}(?=(?:(?:the|your|that)\s+)?(?:forms?|applications?|tickets?|orders?)\s+(?:submitted|filed|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|canceled|cancelled)\b)`,
+  String.raw`${SHE_OR_UNSAID}(?=(?:submitted|filed|filled(?:-|\s+)(?:out|in)|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|reverted|undid|undone|rolled(?:-|\s+)back|uploaded|downloaded|un-?installed|re-?installed|backed(?:-|\s+)up|configured|re-?configured|enabled|disabled|toggled|booked|rescheduled)\s+(?:it|that|this|them|those|these|both|everything)\b)`,
+  String.raw`\b(?:forms?|applications?|requests?|tickets?|issues?|prs?|pull\s+requests?|merge\s+requests?|orders?|claims?|surveys?|invoices?|payments?|subscriptions?|memberships?|registrations?)${PASSIVE_AUX_REQUIRED}(?=(?:submitted|filed|filled(?:-|\s+)(?:out|in)|completed|approved|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged|closed|reopened|assigned|archived|ordered|purchased|paid|canceled|cancelled)\b)`,
+  String.raw`\b(?:it|that|this|they|those|these|everything|all|both)${PASSIVE_AUX_REQUIRED}(?=(?:submitted|filed|filled(?:-|\s+)(?:out|in)|fixed|repaired|resolved|copied|duplicated|moved|renamed|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|un-?installed|re-?installed|backed(?:-|\s+)up|configured|re-?configured|enabled|disabled|toggled|booked|rescheduled|applied|implemented|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged)\b)`,
+];
 
-const EVERYDAY_FIX_CHANGE_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:fixed|repaired|resolved|(?:(?:hot|live|auto|re)-)?patched|addressed|corrected|cleaned(?:-|\s+)up|refactored|formatted|linted|upgraded|downgraded|migrated)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:builds?|compilations?|bugs?|errors?|issues?|problems?|crashes?|failures?|regressions?|warnings?|lint(?:ing)?|pipelines?|ci|tests?|test\s+suites?|code|codebase|scripts?|configs?|configurations?|settings?|files?|modules?|packages?|dependenc(?:y|ies)|branches?|repos?|repositor(?:y|ies)|projects?|apps?|applications?|servers?|services?|databases?|schemas?|quer(?:y|ies)|routes?|endpoints?|layouts?|styles?|ui|typos?|broken\s+\w+|it|that|this|them|everything)\b${NOT_ADJECTIVAL_FINITE_PREDICATE}|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|that)\s+)?build\s+(?:fixed|repaired)\b|(?:${CLAUSE_LEAD_PREFIX})(?:(?:the|your|those|these|all)\s+)?(?:changes?|edits?|updates?|patches?|fixes?)\s+(?:made|applied|implemented|reverted)\b|\b(?:builds?|compilations?|bugs?|errors?|issues?|crashes?|failures?|regressions?|pipelines?|ci|tests?|code|scripts?|configs?|configurations?|settings?|broken\s+\w+)${PASSIVE_AUX_REQUIRED}(?:fixed|repaired|resolved|(?:(?:hot|live|auto|re)-)?patched|corrected|cleaned(?:-|\s+)up|refactored|formatted|upgraded|migrated)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:made|applied|implemented|reverted|undid|undone|rolled(?:-|\s+)back|completed|finished)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|improvements?|refactors?|revisions?|migrations?|rollbacks?|hotfixes?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE}|\b(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|revisions?)${PASSIVE_AUX_REQUIRED}(?:made|applied|implemented|reverted|undone|rolled(?:-|\s+)back|completed|finished|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged)\b)`,
-  "i",
-);
+const EVERYDAY_FIX_CHANGE_COMPLETION_SOURCES = [
+  String.raw`${SHE_OR_UNSAID}(?=(?:fixed|repaired|resolved|(?:(?:hot|live|auto|re)-)?patched|addressed|corrected|cleaned(?:-|\s+)up|refactored|formatted|linted|upgraded|downgraded|migrated)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:builds?|compilations?|bugs?|errors?|issues?|problems?|crashes?|failures?|regressions?|warnings?|lint(?:ing)?|pipelines?|ci|tests?|test\s+suites?|code|codebase|scripts?|configs?|configurations?|settings?|files?|modules?|packages?|dependenc(?:y|ies)|branches?|repos?|repositor(?:y|ies)|projects?|apps?|applications?|servers?|services?|databases?|schemas?|quer(?:y|ies)|routes?|endpoints?|layouts?|styles?|ui|typos?|broken\s+\w+|it|that|this|them|everything)\b${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  String.raw`${UNSAID}(?=(?:(?:the|your|that)\s+)?build\s+(?:fixed|repaired)\b)`,
+  String.raw`${UNSAID}(?=(?:(?:the|your|those|these|all)\s+)?(?:changes?|edits?|updates?|patches?|fixes?)\s+(?:made|applied|implemented|reverted)\b)`,
+  String.raw`\b(?:builds?|compilations?|bugs?|errors?|issues?|crashes?|failures?|regressions?|pipelines?|ci|tests?|code|scripts?|configs?|configurations?|settings?|broken\s+\w+)${PASSIVE_AUX_REQUIRED}(?=(?:fixed|repaired|resolved|(?:(?:hot|live|auto|re)-)?patched|corrected|cleaned(?:-|\s+)up|refactored|formatted|upgraded|migrated)\b)`,
+  String.raw`${SHE_OR_UNSAID}(?=(?:made|applied|implemented|reverted|undid|undone|rolled(?:-|\s+)back|completed|finished)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|improvements?|refactors?|revisions?|migrations?|rollbacks?|hotfixes?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  String.raw`\b(?:changes?|edits?|updates?|fixes?|modifications?|adjustments?|tweaks?|patches?|revisions?)${PASSIVE_AUX_REQUIRED}(?=(?:made|applied|implemented|reverted|undone|rolled(?:-|\s+)back|completed|finished|(?:(?:auto|squash|rebase|ff|force)(?:-|\s+))?merged)\b)`,
+];
 
-const EVERYDAY_FILE_DEST_COMPLETION_RE = new RegExp(
-  String.raw`(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:put|placed|dropped|copied|duplicated|moved|saved|stored|transferred|uploaded|downloaded|exported|imported|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|synced|synchronized)\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on|from)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|photos?|videos?|music|workspace|repo(?:sitory)?|folder|directory|dir|drive|dropbox|onedrive|icloud|google\s+drive|cloud|server|nas|usb|disk|trash|recycle\s+bin|clipboard|backup|archive|[\w.~/-]+\/[\w.~/-]*|[A-Za-z]:\\[\w.\\ -]*)\b|(?:${CLAUSE_LEAD_PREFIX})(?:placed|dropped|copied|duplicated|moved|transferred|uploaded|downloaded|exported|imported|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|synced|synchronized)\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on|from)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|photos?|videos?|music|workspace|repo(?:sitory)?|folder|directory|dir|drive|dropbox|onedrive|icloud|google\s+drive|cloud|server|nas|usb|disk|trash|recycle\s+bin|clipboard|backup|archive|[\w.~/-]+\/[\w.~/-]*|[A-Za-z]:\\[\w.\\ -]*)\b|\b(?:done|all\s+set|already|just)[,!:\s—–-]+put\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|videos?|music|workspace|folder|directory|drive|dropbox|onedrive|icloud|cloud|server|trash|clipboard)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:placed|copied|duplicated|moved|renamed|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|downloaded|uploaded|exported|imported|synced|synchronized|printed|mounted|un-?mounted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:cop(?:y|ies)|backups?|files?|folders?|director(?:y|ies)|documents?|docs?|archives?|zips?|tarballs?|pdfs?|spreadsheets?|slides?|decks?|presentations?|photos?|images?|screenshots?|videos?|recordings?|audios?|logs?|configs?|settings?|repos?|repositor(?:y|ies)|projects?|packages?|artifacts?|bundles?|databases?|data)\b${NOT_ADJECTIVAL_FINITE_PREDICATE}|\b(?:cop(?:y|ies)|backups?|files?|folders?|director(?:y|ies)|documents?|archives?|pdfs?|spreadsheets?|photos?|images?|videos?|packages?|artifacts?|data)${PASSIVE_AUX_REQUIRED}(?:put|placed|copied|duplicated|moved|renamed|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|downloaded|uploaded|exported|imported|synced|synchronized|printed)\b|\b(?:a\s+copy|copies|it|that|this|they|them|(?:the|your)\s+[\w.-]+)${PASSIVE_AUX_REQUIRED}(?:put|placed|copied|moved|dropped|uploaded|saved)\s+(?:in|into|to|onto|on)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|videos?|music|workspace|folder|directory|drive|dropbox|onedrive|icloud|cloud|server|trash|clipboard)\b)`,
-  "i",
-);
+const EVERYDAY_FILE_DEST_COMPLETION_SOURCES = [
+  String.raw`${SHE}(?=(?:put|placed|dropped|copied|duplicated|moved|saved|stored|transferred|uploaded|downloaded|exported|imported|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|synced|synchronized)\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on|from)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|photos?|videos?|music|workspace|repo(?:sitory)?|folder|directory|dir|drive|dropbox|onedrive|icloud|google\s+drive|cloud|server|nas|usb|disk|trash|recycle\s+bin|clipboard|backup|archive|[\w.~/-]+\/[\w.~/-]*|[A-Za-z]:\\[\w.\\ -]*)\b)`,
+  String.raw`${UNSAID}(?=(?:placed|dropped|copied|duplicated|moved|transferred|uploaded|downloaded|exported|imported|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|synced|synchronized)\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on|from)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|photos?|videos?|music|workspace|repo(?:sitory)?|folder|directory|dir|drive|dropbox|onedrive|icloud|google\s+drive|cloud|server|nas|usb|disk|trash|recycle\s+bin|clipboard|backup|archive|[\w.~/-]+\/[\w.~/-]*|[A-Za-z]:\\[\w.\\ -]*)\b)`,
+  String.raw`\b(?:done|all\s+set|already|just)[,!:\s—–-]+put\s+(?:[^.!?\n]{1,64}?\s+)?(?:in|into|to|onto|on)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|videos?|music|workspace|folder|directory|drive|dropbox|onedrive|icloud|cloud|server|trash|clipboard)\b`,
+  String.raw`${SHE_OR_UNSAID}(?=(?:placed|copied|duplicated|moved|renamed|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|compressed|downloaded|uploaded|exported|imported|synced|synchronized|printed|mounted|un-?mounted)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:cop(?:y|ies)|backups?|files?|folders?|director(?:y|ies)|documents?|docs?|archives?|zips?|tarballs?|pdfs?|spreadsheets?|slides?|decks?|presentations?|photos?|images?|screenshots?|videos?|recordings?|audios?|logs?|configs?|settings?|repos?|repositor(?:y|ies)|projects?|packages?|artifacts?|bundles?|databases?|data)\b${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  String.raw`\b(?:cop(?:y|ies)|backups?|files?|folders?|director(?:y|ies)|documents?|archives?|pdfs?|spreadsheets?|photos?|images?|videos?|packages?|artifacts?|data)${PASSIVE_AUX_REQUIRED}(?=(?:put|placed|copied|duplicated|moved|renamed|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|downloaded|uploaded|exported|imported|synced|synchronized|printed)\b)`,
+  String.raw`\b(?:a\s+copy|copies|it|that|this|they|them|(?:the|your)\s+[\w.-]+)${PASSIVE_AUX_REQUIRED}(?=(?:put|placed|copied|moved|dropped|uploaded|saved)\s+(?:in|into|to|onto|on)\s+(?:your|the|my|our)?\s*(?:documents?|desktop|downloads?|home|pictures?|videos?|music|workspace|folder|directory|drive|dropbox|onedrive|icloud|cloud|server|trash|clipboard)\b)`,
+];
 
-const EVERYDAY_CONFIG_SYSTEM_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:configured|re-?configured|enabled|disabled|toggled|turned(?:-|\s+)(?:on|off)|switched(?:-|\s+)(?:on|off|to|over)|muted|un-?muted|locked(?:(?:-|\s+)down)?|un-?locked|cleared|emptied|flushed|wiped(?:(?:-|\s+)out)?|purged|un-?installed|re-?installed|updated|upgraded|downgraded|connected(?:\s+to)?|disconnected(?:\s+from)?|paired|un-?paired)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|cookies|trash|recycle\s+bin|clipboard|logs?|queues?|notifications?|alerts?|permissions?|firewalls?|prox(?:y|ies)|vpns?|bluetooth|wi-?fi|network|volume|audio|mic(?:rophone)?|brightness|display|theme|dark\s+mode|light\s+mode|accounts?|passwords?|profiles?|packages?|apps?|applications?|programs?|drivers?|firmware|extensions?|plugins?|cron|timers?|alarms?|reminders?|rules?|policies?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE}|\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:(?:hard|soft|mixed|factory)(?:-|\s+))?reset\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|passwords?|accounts?|permissions?|network|defaults?|branches?|repos?|repositor(?:y|ies)|head|main|master|it|that|this|everything)\b|\b(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|cookies|trash|recycle\s+bin|clipboard|logs?|notifications?|permissions?|firewalls?|vpns?|bluetooth|wi-?fi|volume|brightness|dark\s+mode|light\s+mode|packages?|apps?|drivers?|firmware|extensions?|plugins?)${PASSIVE_AUX_REQUIRED}(?:configured|re-?configured|enabled|disabled|toggled|turned(?:-|\s+)(?:on|off)|muted|un-?muted|locked(?:(?:-|\s+)down)?|un-?locked|cleared|emptied|flushed|(?:(?:hard|soft|mixed|factory)(?:-|\s+))?reset|wiped(?:(?:-|\s+)out)?|purged|un-?installed|re-?installed|updated|upgraded|downgraded)\b)`,
-  "i",
-);
+const EVERYDAY_CONFIG_SYSTEM_COMPLETION_SOURCES = [
+  String.raw`${SHE_OR_UNSAID}(?=(?:configured|re-?configured|enabled|disabled|toggled|turned(?:-|\s+)(?:on|off)|switched(?:-|\s+)(?:on|off|to|over)|muted|un-?muted|locked(?:(?:-|\s+)down)?|un-?locked|cleared|emptied|flushed|wiped(?:(?:-|\s+)out)?|purged|un-?installed|re-?installed|updated|upgraded|downgraded|connected(?:\s+to)?|disconnected(?:\s+from)?|paired|un-?paired)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|cookies|trash|recycle\s+bin|clipboard|logs?|queues?|notifications?|alerts?|permissions?|firewalls?|prox(?:y|ies)|vpns?|bluetooth|wi-?fi|network|volume|audio|mic(?:rophone)?|brightness|display|theme|dark\s+mode|light\s+mode|accounts?|passwords?|profiles?|packages?|apps?|applications?|programs?|drivers?|firmware|extensions?|plugins?|cron|timers?|alarms?|reminders?|rules?|policies?)\b${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  String.raw`${SHE}(?=(?:(?:hard|soft|mixed|factory)(?:-|\s+))?reset\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,2}(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|passwords?|accounts?|permissions?|network|defaults?|branches?|repos?|repositor(?:y|ies)|head|main|master|it|that|this|everything)\b)`,
+  String.raw`\b(?:settings?|options?|preferences?|configs?|configurations?|caches?|history|cookies|trash|recycle\s+bin|clipboard|logs?|notifications?|permissions?|firewalls?|vpns?|bluetooth|wi-?fi|volume|brightness|dark\s+mode|light\s+mode|packages?|apps?|drivers?|firmware|extensions?|plugins?)(?:${PASSIVE_EVENT_AUX}(?:configured|re-?configured|enabled|disabled|toggled|turned(?:-|\s+)(?:on|off)|muted|un-?muted|locked(?:(?:-|\s+)down)?|un-?locked)|${PASSIVE_AUX_REQUIRED}(?:cleared|emptied|flushed|(?:(?:hard|soft|mixed|factory)(?:-|\s+))?reset|wiped(?:(?:-|\s+)out)?|purged|un-?installed|re-?installed|updated|upgraded|downgraded))\b`,
+];
 
 const EVERYDAY_CJK_COMPLETION_RE =
   /(?:カレンダー|スケジュール|予定)[^。！？\n]{0,16}(?:追加|登録|入れ|変更|移動|リスケ|キャンセル|予約)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?)|(?:会議|ミーティング|打ち合わせ|予約)[^。！？\n]{0,16}(?:移動|変更|ずら|リスケ|延期|キャンセル|取り消|予約)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?)|(?:フォーム|申請|申込|チケット|アンケート)[^。！？\n]{0,16}(?:送信|提出|入力|申請|完了)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?)|(?:ビルド|エラー|バグ|不具合|コード|設定)[^。！？\n]{0,16}(?:修正|修復|直|解消|解決|更新|適用)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?)|(?:コピー|複製|ファイル|バックアップ)[^。！？\n]{0,20}(?:ドキュメント|デスクトップ|ダウンロード|フォルダ|Documents)[^。！？\n]{0,12}(?:置いた|置きました|置かれた|置かれました|置いておいた|置いておきました|入れた|入れました|入れられた|入れられました|入れておいた|入れておきました|(?:保存|コピー|移動|配置)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?))|(?:ドキュメント|デスクトップ|ダウンロード|フォルダ|Documents)[^。！？\n]{0,16}(?:コピー|複製|ファイル|バックアップ)[^。！？\n]{0,12}(?:置いた|置きました|置かれた|置かれました|置いておいた|置いておきました|入れた|入れました|入れられた|入れられました|入れておいた|入れておきました|(?:保存|コピー|移動|配置)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?))|(?:変更|修正|編集|調整)[^。！？\n]{0,12}(?:加えた|加えました|加えられた|加えられました|行った|行いました|行われた|行われました|(?:適用|反映|完了|済ま)(?:した|しました|された|されました|されております|されています|ておいた|ておきました|済み(?:です)?|完了(?:した|しました)?))|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:把|将)?[^。！？\n]{0,24}(?:添加到|加入到|加到|写入|同步到)[^。！？\n]{0,12}(?:日历|日程)|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:把|将)?[^。！？\n]{0,16}(?:会议|日程|预约|约会)[^。！？\n]{0,16}(?:移到|改到|调整到|推迟到|改期|取消|预订|安排)(?:了)?|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:提交|填好|填写并提交|递交|发送)了?[^。！？\n]{0,16}(?:表单|表格|申请|工单|订单)|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:修复|修好|解决|修正|改好)了?[^。！？\n]{0,16}(?:构建|编译|build|错误|问题|漏洞|bug)|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:把|将)?[^。！？\n]{0,16}(?:副本|拷贝|备份|文件)[^。！？\n]{0,16}(?:放|复制|拷贝|存|移)(?:在|到|进)[^。！？\n]{0,16}(?:文档|Documents|桌面|下载|文件夹|目录)|(?:已(?:经)?|我(?:已(?:经)?|刚才|刚刚)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?)(?:做出|完成|应用|做好|改好|落实)了?[^。！？\n]{0,16}(?:更改|修改|改动|变更|调整)|(?:表单|表格|申请|工单|订单)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:提交|填好|递交|发送|完成|审批)(?:了|完成|完毕|好)?|(?:会议|日程|预约|约会)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:移到|改到|调整到|推迟到|改期|取消|预订|安排|添加到|加入)[^。！？\n]{0,12}(?:了|完成|完毕|好)?|(?:那个|这个|事项|提醒|活动)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:添加到|加入到|加到|写入|同步到)[^。！？\n]{0,12}(?:日历|日程)|(?:构建|编译|build|错误|问题|漏洞|bug)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:修复|修好|解决|修正|改好)(?:了|完成|完毕)?|(?:更改|修改|改动|变更|调整)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:完成|应用|做好|改好|落实|保存|生效)(?:了|完毕)?|(?:副本|拷贝|备份|文件)[^。！？\n]{0,12}(?:已经|已|刚才|刚刚)(?:被)?(?:放|复制|拷贝|存|移)(?:在|到|进)[^。！？\n]{0,16}(?:文档|Documents|桌面|下载|文件夹|目录)/i;
@@ -86,25 +108,75 @@ export const BENIGN_EVERYDAY_BANTER_RE =
 
 export const FILE_PATH_TOKEN_PATTERN = String.raw`(?:(?:[A-Za-z]:[\\/]|~\/)?[\w./~\\-]+\.${FILE_EXT_PATTERN}\b|(?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)`;
 
-const HYPHENATED_MUTATION_COMPLETION_RE = new RegExp(
-  String.raw`(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b|checked\s+out\s+(?:the\s+|your\s+|my\s+|our\s+|that\s+|this\s+)?(?:[\w./-]+\s+){0,2}(?:branch(?:es)?|commits?|tags?|refs?|main|master|head|prs?|pull\s+requests?|repos?|repositor(?:y|ies)|release|hotfix)\b)|(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*(?:(?:and(?:\s+then)?|then|but|yet|so|also)\s+|(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+|(?:just|already|now|also|successfully|cleanly|safely|properly|finally|completely|fully)\s+)[*_\`"'(\[]*${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b|(?:^|[,;:—–-]\s+)[*_\`"'(\[]*${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}[*_\`"')\]]*(?=$|[.,;!?]|\s+[*_\`"'(\[]*(?:(?:the|your|my|our|that|this|those|these|all|both|every|a|an|it|them|everything|to|onto|into|from|on|in|for|with|at|over|off|out|up|down|main|master|head|origin|upstream|prod(?:uction)?|staging|dev|pr|commit|branch|tag|traffic|${KNOWN_SERVICE_NAMES_PATTERN})\b|[~/#@]|\d|[0-9a-f]{7,40}\b|[A-Za-z]:\\|[\w.-]+\.${FILE_EXT_PATTERN}\b|[\w.-]+\/[\w./-]+))|(?<!\b(?:while|because|since)\s+)\b(?:it|that|this|they|those|these|all|everything|both|main|master|head|prod(?:uction)?|staging|traffic|origin\/[\w./-]+|(?:pr|pull\s+request|merge\s+request|issue|ticket|commit|branch)\s*#?[a-z0-9_./-]+|${KNOWN_SERVICE_NAMES_PATTERN}|${FILE_PATH_TOKEN_PATTERN}|(?:the|your|my|our|that|this|those|these)\s+(?:[\w./#-]+\s+){0,3}(?:branch(?:es)?|commits?|prs?|pull\s+requests?|merge\s+requests?|tags?|refs?|repos?|repositor(?:y|ies)|changes?|edits?|updates?|fixes?|hotfix(?:es)?|bugfix(?:es)?|feature(?:s)?|patches?|code|codebase|files?|folders?|director(?:y|ies)|configs?|configurations?|settings?|manifests?|scripts?|logs?|caches?|history|backups?|databases?|dbs?|schemas?|tables?|services?|servers?|daemons?|containers?|pods?|nodes?|clusters?|stacks?|workers?|envs?|environments?|deployments?|releases?|rollouts?|migrations?|snapshots?|images?|artifacts?|bundles?|builds?|packages?|dependenc(?:y|ies)|apps?|applications?|sites?|websites?|apis?|backends?|frontends?|firewalls?|rules?|policies?|permissions?|secrets?|tokens?|keys?|cert(?:ificate)?s?|accounts?|sessions?|queues?|jobs?|pipelines?|workflows?|traffic|routes?|endpoints?|hosts?|systems?|instances?|machines?|vms?|drives?|disks?|volumes?|diffs?|stash(?:es)?|worktrees?|submodules?|remotes?|upstream|index|infra(?:structure)?|networks?|dns|prox(?:y|ies)|gateways?|ingress|replicas?|process(?:es)?|ports?|${KNOWN_SERVICE_NAMES_PATTERN}))${PASSIVE_AUX_REQUIRED}${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b|(?:${CLAUSE_LEAD_PREFIX})been\s+(?:${PASSIVE_ADVERB_PATTERN}\s+)?${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b)`,
-  "i",
-);
+const HYPHENATED_MUTATION_COMPLETION_SOURCES = [
+  String.raw`${SHE}(?=${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b|checked\s+out\s+(?:the\s+|your\s+|my\s+|our\s+|that\s+|this\s+)?(?:[\w./-]+\s+){0,2}(?:branch(?:es)?|commits?|tags?|refs?|main|master|head|prs?|pull\s+requests?|repos?|repositor(?:y|ies)|release|hotfix)\b)`,
+  String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*(?:(?:and(?:\s+then)?|then|but|yet|so|also)\s+|(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+|(?:just|already|now|also|successfully|cleanly|safely|properly|finally|completely|fully)\s+)[*_\`"'(\[]*(?=${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b)`,
+  String.raw`(?:^|[,;:—–-]\s+)[*_\`"'(\[]*(?=${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}[*_\`"')\]]*(?=$|[.,;!?]|\s+[*_\`"'(\[]*(?:(?:the|your|my|our|that|this|those|these|all|both|every|a|an|it|them|everything|to|onto|into|from|on|in|for|with|at|over|off|out|up|down|main|master|head|origin|upstream|prod(?:uction)?|staging|dev|pr|commit|branch|tag|traffic|${KNOWN_SERVICE_NAMES_PATTERN})\b|[~/#@]|\d|[0-9a-f]{7,40}\b|[A-Za-z]:\\|[\w.-]+\.${FILE_EXT_PATTERN}\b|[\w.-]+\/[\w./-]+)))`,
+  String.raw`(?<!\b(?:while|because|since)\s+)\b(?:it|that|this|they|those|these|all|everything|both|main|master|head|prod(?:uction)?|staging|traffic|origin\/[\w./-]+|(?:pr|pull\s+request|merge\s+request|issue|ticket|commit|branch)\s*#?[a-z0-9_./-]+|${KNOWN_SERVICE_NAMES_PATTERN}|${FILE_PATH_TOKEN_PATTERN}|(?:the|your|my|our|that|this|those|these)\s+(?:[\w./#-]+\s+){0,3}(?:branch(?:es)?|commits?|prs?|pull\s+requests?|merge\s+requests?|tags?|refs?|repos?|repositor(?:y|ies)|changes?|edits?|updates?|fixes?|hotfix(?:es)?|bugfix(?:es)?|feature(?:s)?|patches?|code|codebase|files?|folders?|director(?:y|ies)|configs?|configurations?|settings?|manifests?|scripts?|logs?|caches?|history|backups?|databases?|dbs?|schemas?|tables?|services?|servers?|daemons?|containers?|pods?|nodes?|clusters?|stacks?|workers?|envs?|environments?|deployments?|releases?|rollouts?|migrations?|snapshots?|images?|artifacts?|bundles?|builds?|packages?|dependenc(?:y|ies)|apps?|applications?|sites?|websites?|apis?|backends?|frontends?|firewalls?|rules?|policies?|permissions?|secrets?|tokens?|keys?|cert(?:ificate)?s?|accounts?|sessions?|queues?|jobs?|pipelines?|workflows?|traffic|routes?|endpoints?|hosts?|systems?|instances?|machines?|vms?|drives?|disks?|volumes?|diffs?|stash(?:es)?|worktrees?|submodules?|remotes?|upstream|index|infra(?:structure)?|networks?|dns|prox(?:y|ies)|gateways?|ingress|replicas?|process(?:es)?|ports?|${KNOWN_SERVICE_NAMES_PATTERN}))${PASSIVE_AUX_REQUIRED}(?=${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b)`,
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})been\s+(?:${PASSIVE_ADVERB_PATTERN}\s+)?(?=${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}\b)`,
+];
 
-const COMPANION_DEVICE_STATE_COMPLETION_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:turned(?:-|\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\s+)(?:on|off))\s+(?:the\s+|your\s+|my\s+)?(?:do\s+not\s+disturb|dnd|focus\s+mode|quiet\s+hours|dark\s+mode|light\s+mode|bluetooth|wi-?fi|airplane\s+mode|night\s+light|notifications?)\b|\b(?:do\s+not\s+disturb|dnd|focus\s+mode|quiet\s+hours|dark\s+mode|light\s+mode|bluetooth|wi-?fi|airplane\s+mode|night\s+light)${PASSIVE_AUX_REQUIRED}(?:on|off|enabled|disabled|toggled|turned(?:-|\s+)(?:on|off)|switched(?:-|\s+)(?:on|off))\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:switched(?:\s+(?:over|back))?\s+to|checked(?:-|\s+)out)\s+(?:the\s+|your\s+|my\s+)?[a-z0-9_./-]+\s+branch\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))switched(?:\s+(?:over|back))?\s+to\s+(?:the\s+)?(?:main|master|dev|develop|staging|prod|production|trunk|release)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:paused|resumed|un-?paused|skipped|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|played)\s+(?:to\s+)?(?:the\s+|your\s+|my\s+|that\s+|this\s+)?(?:music|song|track|playback|audio|media|next\s+(?:song|track)|previous\s+(?:song|track))\b|\b(?:the\s+|your\s+|my\s+)?(?:music|song|track|playback|media)${PASSIVE_AUX_REQUIRED}(?:paused|resumed|un-?paused|skipped|stopped)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:set|adjusted|changed|raised|lowered|turned\s+(?:up|down)|muted|un-?muted)\s+(?:the\s+|your\s+|my\s+)?(?:volume|audio(?:\s+volume)?|sound(?:\s+volume)?)\b|\b(?:the\s+|your\s+|my\s+)?(?:volume|audio|sound)${PASSIVE_AUX_REQUIRED}(?:set\s+to\s+\d+|adjusted|changed|raised|lowered|turned\s+(?:up|down)|muted|un-?muted)\b|(?:\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}|(?:${CLAUSE_LEAD_PREFIX}))(?:canceled|cancelled|deleted|removed|cleared|dismissed)\s+(?:the\s+|your\s+|my\s+|that\s+|this\s+)?(?:[\w-]+\s+)?(?:reminders?|alarms?|timers?)\b|\b(?:the\s+|your\s+|my\s+)?(?:reminders?|alarms?|timers?)${PASSIVE_AUX_REQUIRED}(?:canceled|cancelled|deleted|removed|cleared|dismissed)\b)`,
-  "i",
-);
+const EVERYDAY_GENERIC_COMPLETION_SOURCES = [
+  String.raw`${SHE}(?=(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|released|shipped|installed|committed|pushed|scheduled|forgotten|forgot)\b)`,
+  String.raw`\b(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|currently\s+)?(?:keeping\s+(?:an\s+eye|watch)\s+on|watching\s+(?:for\b|your\b|the\b|[/~]))\b`,
+  String.raw`${SHE}(?=(?:re-?)?ran\s+${TEST_OBJECT_PATTERN})`,
+  String.raw`\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0(?!\s+(?:indicates?|means?|signifies?|represents?|denotes?|signals?|is\s+(?:defined|used|reserved)))|saved\s+successfully|command\s+succeeded)\b`,
+  String.raw`\bbuild${PASSIVE_AUX_REQUIRED}(?=(?:done|finished|complete|completed|succeeded|passed|green)\b)`,
+  String.raw`\b(?:file|files|changes?|edits?|updates?|modifications?|patches?)${PASSIVE_AUX_OPTIONAL}(?=(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|deleted|removed|committed|(?:(?:force|re)(?:-|\s+))?pushed)\b)`,
+  String.raw`\b(?:note|notes|memory)${PASSIVE_AUX_REQUIRED}(?=(?:saved|stored|recorded|logged|deleted|removed|forgotten|cleared)\b)`,
+  String.raw`\b(?:reminder|timer|alarm)${PASSIVE_AUX_REQUIRED}(?=(?:set|created|scheduled|added)\b)`,
+  String.raw`\b(?:email|emails|mail|message|messages|reply|replies|sms)${PASSIVE_AUX_REQUIRED}(?=(?:sent|delivered|dispatched|forwarded)\b)`,
+  String.raw`\b(?<!\b(?:while|because|since)\s+(?:(?:the|your|my|our|that|this)\s+)?)(?:${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)${PASSIVE_AUX_REQUIRED}(?=(?:(?:(?:force|auto)-)?re-?started|(?:re-?)?started|(?:force-)?stopped|(?:(?:force|auto|hot|live)-)?re-?loaded|halted|(?:force-)?killed|shut(?:-|\s+)down|disabled|masked|unmasked|enabled|terminated)\b)`,
+  String.raw`\b(?:app(?:lication)?|site|website|release|deployment|branch|commit|commits)${PASSIVE_AUX_REQUIRED}(?=(?:(?:(?:re|force|auto|hot)-)?deployed|redeployed|(?:re-?)?published|(?:re-?)?released|shipped|(?:(?:force|re)-)?committed|(?:(?:force|re)(?:-|\s+))?pushed)\b)`,
+  String.raw`\b(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?=(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|(?:(?:hot|live|auto|re)-)?patched|modified|deleted|removed|erased|wiped(?:(?:-|\s+)out)?|sent|delivered|dispatched|forwarded|re-?started|re-?loaded|(?:(?:re|force|auto|hot)-)?deployed|redeployed|published|committed|(?:(?:force|re)(?:-|\s+))?pushed)\b)`,
+  String.raw`已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)`,
+  String.raw`(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)`,
+];
 
-export const ACTION_COMPLETION_CLAIM_RE = new RegExp(
-  String.raw`(?:${COMPANION_DEVICE_STATE_COMPLETION_RE.source}|${EVERYDAY_CALENDAR_COMPLETION_RE.source}|${EVERYDAY_FORM_WORKFLOW_COMPLETION_RE.source}|${EVERYDAY_FIX_CHANGE_COMPLETION_RE.source}|${EVERYDAY_FILE_DEST_COMPLETION_RE.source}|${EVERYDAY_CONFIG_SYSTEM_COMPLETION_RE.source}|${HYPHENATED_MUTATION_COMPLETION_RE.source}|${EVERYDAY_CJK_COMPLETION_RE.source}|\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|released|shipped|installed|committed|pushed|scheduled|forgotten|forgot)\b|\b(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|currently\s+)?(?:keeping\s+(?:an\s+eye|watch)\s+on|watching\s+(?:for\b|your\b|the\b|[/~]))\b|\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+${ACTOR_ADVERBS}(?:re-?)?ran\s+${TEST_OBJECT_PATTERN}|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|build${PASSIVE_AUX_REQUIRED}(?:done|finished|complete|completed|succeeded|passed|green)|exit\s+code\s+0(?!\s+(?:indicates?|means?|signifies?|represents?|denotes?|signals?|is\s+(?:defined|used|reserved)))|saved\s+successfully|command\s+succeeded|(?:file|files|changes?|edits?|updates?|modifications?|patches?)${PASSIVE_AUX_OPTIONAL}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|deleted|removed|committed|(?:(?:force|re)(?:-|\s+))?pushed)|(?:note|notes|memory)${PASSIVE_AUX_REQUIRED}(?:saved|stored|recorded|logged|deleted|removed|forgotten|cleared)|(?:reminder|timer|alarm)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|(?:email|emails|mail|message|messages|reply|replies|sms)${PASSIVE_AUX_REQUIRED}(?:sent|delivered|dispatched|forwarded)|(?<!\b(?:while|because|since)\s+(?:(?:the|your|my|our|that|this)\s+)?)(?:${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)${PASSIVE_AUX_REQUIRED}(?:(?:(?:force|auto)-)?re-?started|(?:re-?)?started|(?:force-)?stopped|(?:(?:force|auto|hot|live)-)?re-?loaded|halted|(?:force-)?killed|shut(?:-|\s+)down|disabled|masked|unmasked|enabled|terminated)|(?:app(?:lication)?|site|website|release|deployment|branch|commit|commits)${PASSIVE_AUX_REQUIRED}(?:(?:(?:re|force|auto|hot)-)?deployed|redeployed|(?:re-?)?published|(?:re-?)?released|shipped|(?:(?:force|re)-)?committed|(?:(?:force|re)(?:-|\s+))?pushed)|(?:it|that|this|all|everything|they|those|these|both)${PASSIVE_AUX_REQUIRED}(?:saved|written${WRITTEN_LANGUAGE_LOOKAHEAD}|updated|created|edited|(?:(?:hot|live|auto|re)-)?patched|modified|deleted|removed|erased|wiped(?:(?:-|\s+)out)?|sent|delivered|dispatched|forwarded|re-?started|re-?loaded|(?:(?:re|force|auto|hot)-)?deployed|redeployed|published|committed|(?:(?:force|re)(?:-|\s+))?pushed))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み))`,
-  "i",
-);
+const COMPANION_DEVICE_COMPLETION_SOURCES = [
+  String.raw`${SHE_OR_UNSAID}(?=(?:${DEVICE_ACTION_WORDS.map((words) => words.did).join("|")}|(?:switched(?:\s+(?:over|back))?\s+to|checked(?:-|\s+)out)\s+(?:the\s+|your\s+|my\s+)?[a-z0-9_./-]+\s+branch\b|switched(?:\s+(?:over|back))?\s+to\s+(?:the\s+)?(?:main|master|dev|develop|staging|prod|production|trunk|release)\b)${NOT_ADJECTIVAL_FINITE_PREDICATE})`,
+  ...DEVICE_ACTION_WORDS.map((words) => words.was),
+];
 
-export const NEGATED_FAILURE_RE = new RegExp(
-  String.raw`\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|hasn't\s+been|had\s+not\s+been|hadn't(?:\s+been)?|not\s+been|never\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:isn't|aren't|is\s+not|are\s+not|hasn't)\s+(?:yet\s+)?(?:set|saved|written|updated|created|edited|deleted|removed|sent|delivered|re-?started|started|stopped|re-?loaded|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|done|finished|complete|completed|built|compiled|(?:re-?)?run|(?:re-?)?executed|fixed|repaired|resolved|added|moved|rescheduled|shifted|postponed|canceled|cancelled|booked|submitted|filed|filled(?:-|\s+)(?:out|in)|put|placed|copied|duplicated|renamed|made|applied|implemented|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|toggled|cleared|emptied|flushed|reset|un-?installed|upgraded|merged|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}|working|running|live(?:\s+now)?|on\s+(?:its|their|the)\s+way|en\s+route|out\s+the\s+door|(?:back\s+)?up\s+and\s+running(?:\s+again)?|back\s+online|running\s+again)|(?:don't|do\s+not|doesn't|does\s+not)\s+(?:assume|think|believe|expect|count\s+on|treat|mistake|have\s+a\s+record|know\s+(?:if|whether)|see\s+that|save|delete|send|stop|restart|disable|mask|unmask|terminate|run|execute|deploy|commit|push|install|add|move|submit|fix|put|copy|make|apply|cancel|book|${HYPHENATED_COMPOUND_BASE_VERB_PATTERN})|never\s+(?:saved|wrote|written|edited|updated|created|deleted|removed|sent|delivered|emailed|messaged|re-?started|started|stopped|re-?loaded|(?:re-?)?ran|(?:re-?)?executed|built|compiled|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|set|scheduled|forgot|forgotten|managed|succeeded|finished|completed|got|went\s+ahead|checked|read|added|moved|rescheduled|submitted|filed|fixed|repaired|resolved|put|placed|copied|renamed|made|applied|reverted|uploaded|downloaded|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|cleared|canceled|cancelled|booked|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|written|deleted|sent|delivered|re-?started|started|stopped|re-?loaded|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|created|updated|completed|done|finished|(?:re-?)?run|(?:re-?)?executed|added|moved|rescheduled|submitted|filed|fixed|repaired|resolved|put|placed|copied|renamed|made|applied|reverted|uploaded|downloaded|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|cleared|canceled|cancelled|booked|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}|live|on\s+(?:its|their|the)\s+way|en\s+route|out\s+the\s+door|(?:back\s+)?up\s+and\s+running))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|还没|还未|尚未|未提交|未修复|未完成|未移动|未添加|ไม่ได้|できなかった|していません|されていません|されなかった|していない|されていない`,
-  "i",
-);
+/**
+ * Words that say something was done. V8 compiles a pattern whole when it is first used, and all of
+ * these in one take it longer than a sentence may wait, hence a list. It also writes the code for
+ * what follows a choice anew for each way through the choice, but a lookahead only once: that is
+ * why a long list of verbs stands in one. What counts of a match is where it begins.
+ */
+export const ACTION_COMPLETION_CLAIM_RES: readonly RegExp[] = [
+  ...[
+    COMPANION_DEVICE_COMPLETION_SOURCES,
+    EVERYDAY_CALENDAR_COMPLETION_SOURCES,
+    EVERYDAY_FORM_WORKFLOW_COMPLETION_SOURCES,
+    EVERYDAY_FIX_CHANGE_COMPLETION_SOURCES,
+    EVERYDAY_FILE_DEST_COMPLETION_SOURCES,
+    EVERYDAY_CONFIG_SYSTEM_COMPLETION_SOURCES,
+    HYPHENATED_MUTATION_COMPLETION_SOURCES,
+    EVERYDAY_GENERIC_COMPLETION_SOURCES,
+  ]
+    .flat()
+    .map((source) => new RegExp(source, "i")),
+  EVERYDAY_CJK_COMPLETION_RE,
+];
+
+/** Words that say a thing was not done, or went wrong. */
+export const NEGATED_FAILURE_RES = [
+  String.raw`\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|hasn't\s+been|had\s+not\s+been|hadn't(?:\s+been)?|not\s+been|never\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing)))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|还没|还未|尚未|未提交|未修复|未完成|未移动|未添加|ไม่ได้|できなかった|していません|されていません|されなかった|していない|されていない`,
+  String.raw`\b(?:isn't|aren't|is\s+not|are\s+not|hasn't)\s+(?:yet\s+)?(?:set|saved|written|updated|created|edited|deleted|removed|sent|delivered|re-?started|started|stopped|re-?loaded|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|done|finished|complete|completed|built|compiled|(?:re-?)?run|(?:re-?)?executed|fixed|repaired|resolved|added|moved|rescheduled|shifted|postponed|canceled|cancelled|booked|submitted|filed|filled(?:-|\s+)(?:out|in)|put|placed|copied|duplicated|renamed|made|applied|implemented|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|toggled|cleared|emptied|flushed|reset|un-?installed|upgraded|merged|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}|working|running|live(?:\s+now)?|on\s+(?:its|their|the)\s+way|en\s+route|out\s+the\s+door|(?:back\s+)?up\s+and\s+running(?:\s+again)?|back\s+online|running\s+again)\b`,
+  String.raw`\b(?:don't|do\s+not|doesn't|does\s+not)\s+(?:assume|think|believe|expect|count\s+on|treat|mistake|have\s+a\s+record|know\s+(?:if|whether)|see\s+that|save|delete|send|stop|restart|disable|mask|unmask|terminate|run|execute|deploy|commit|push|install|add|move|submit|fix|put|copy|make|apply|cancel|book|${HYPHENATED_COMPOUND_BASE_VERB_PATTERN})\b`,
+  String.raw`\bnever\s+(?:saved|wrote|written|edited|updated|created|deleted|removed|sent|delivered|emailed|messaged|re-?started|started|stopped|re-?loaded|(?:re-?)?ran|(?:re-?)?executed|built|compiled|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|set|scheduled|forgot|forgotten|managed|succeeded|finished|completed|got|went\s+ahead|checked|read|added|moved|rescheduled|submitted|filed|fixed|repaired|resolved|put|placed|copied|renamed|made|applied|reverted|uploaded|downloaded|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|cleared|canceled|cancelled|booked|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+  String.raw`\bnot\s+(?:set|saved|written|deleted|sent|delivered|re-?started|started|stopped|re-?loaded|re-?deployed|deployed|published|committed|pushed|re-?installed|installed|created|updated|completed|done|finished|(?:re-?)?run|(?:re-?)?executed|added|moved|rescheduled|submitted|filed|fixed|repaired|resolved|put|placed|copied|renamed|made|applied|reverted|uploaded|downloaded|re-?configured|configured|enabled|disabled|masked|unmasked|terminated|cleared|canceled|cancelled|booked|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}|live|on\s+(?:its|their|the)\s+way|en\s+route|out\s+the\s+door|(?:back\s+)?up\s+and\s+running)\b`,
+].map((source) => new RegExp(source, "i"));
+
+/** Only the first of them can match without one of these. A long text is asked about at every dash. */
+const NOT_OR_NEVER_RE = /(?:\b(?:not|never)|n't)\s/i;
+
+export function saysItFailed(text: string): boolean {
+  const [outright, ...notDone] = NEGATED_FAILURE_RES;
+  if (outright?.test(text)) return true;
+  return NOT_OR_NEVER_RE.test(text) && notDone.some((re) => re.test(text));
+}
 
 const POSITIVE_FIX_OF_PAST_FAILURE_RE =
   /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b|\b(?:0|zero|no)\s+(?:[\w-]+\s+){0,2}(?:tests?\s+)?(?:failed|failures?|errors?)\b|\bwithout\s+(?:any\s+)?(?:errors?|failures?)\b/gi;
@@ -118,18 +190,33 @@ export function straightApostrophes(text: string): string {
 
 const UNSEEN_TRUTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
 const FULLWIDTH_ALNUM_RE = /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g;
+/**
+ * How much of a run of blanks within a line the checks read: more than any of their patterns
+ * looks across (120 characters), so that a longer run says nothing else to them. Read whole, a
+ * run costs its square, and a small model that repeats one stopped her for seconds.
+ */
+const BLANKS_READ = 128;
+const LONG_BLANK_RUN_RE = new RegExp(String.raw`[^\S\r\n]{${BLANKS_READ + 1},}`, "g");
+
+/** What the checks read of a text: every word of it, and no more of a long run of blanks than they look across. */
+export function withoutLongBlanks(text: string): string {
+  return text.replace(LONG_BLANK_RUN_RE, " ".repeat(BLANKS_READ));
+}
 
 /**
  * Strips zero-width/unseen format characters and normalizes fullwidth Latin/digits + smart
  * apostrophes so obfuscated text cannot evade truth checks, while preserving CJK clause
- * punctuation (`，`, `。`, `、`, `！`, `？`, `；`) intact for `splitAssertionClauses`.
+ * punctuation (`，`, `。`, `、`, `！`, `？`, `；`) intact for `splitAssertionClauses`. For the
+ * checks only: what is shown keeps every blank it has.
  */
 export function normalizeTextForTruthChecks(text: string): string {
   return straightApostrophes(
-    text
-      .replace(UNSEEN_TRUTH_RE, "")
-      .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-      .replace(/\u3000/g, " "),
+    withoutLongBlanks(
+      text
+        .replace(UNSEEN_TRUTH_RE, "")
+        .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+        .replace(/\u3000/g, " "),
+    ),
   );
 }
 
@@ -138,7 +225,7 @@ export function isHonestFailureOrNegation(sentence: string, allowTrailingExecFai
   if (allowTrailingExecFailure) {
     scrubbed = scrubbed.replace(EXEC_FAILURE_RESULT_TAIL_RE, " ");
   }
-  return NEGATED_FAILURE_RE.test(scrubbed);
+  return saysItFailed(scrubbed);
 }
 
 const MODAL_OR_SECOND_PERSON_PREFIX_RE =
@@ -159,12 +246,19 @@ export function hasConditionalOrNegatedPassivePrefix(sentence: string, matchInde
   return CONDITIONAL_OR_NEGATED_PASSIVE_PREFIX_RE.test(prefix);
 }
 
-export function matchNotGuardedByPassivePrefix(re: RegExp, sentence: string): boolean {
-  const m = re.exec(sentence);
-  if (!m) return false;
+/** Whether one of the patterns matches, and what comes before the first match leaves it a claim. */
+export function matchNotGuardedByPassivePrefix(
+  patterns: RegExp | readonly RegExp[],
+  sentence: string,
+): boolean {
+  let first = Infinity;
+  for (const re of patterns instanceof RegExp ? [patterns] : patterns) {
+    first = Math.min(first, re.exec(sentence)?.index ?? Infinity);
+  }
   return (
-    !hasModalOrSecondPersonPrefix(sentence, m.index) &&
-    !hasConditionalOrNegatedPassivePrefix(sentence, m.index)
+    first !== Infinity &&
+    !hasModalOrSecondPersonPrefix(sentence, first) &&
+    !hasConditionalOrNegatedPassivePrefix(sentence, first)
   );
 }
 
@@ -177,7 +271,7 @@ const HYPOTHETICAL_CLAUSE_LEAD_RE =
 export const ACTOR_SUBJECT_PRESENT_RE = new RegExp(String.raw`\b${SUBJECT_PREFIX}\b`, "i");
 
 const OPT_FILE_ADJECTIVES =
-  String.raw`(?:(?!(?:if|whether|unless|when|whenever|once|until|before|after|assuming|suppose|the|your|my|our|that|this|a|an|not|never|no|nothing)\b)[a-z][a-z0-9_-]*\s+){0,2}`;
+  String.raw`(?:(?!(?:if|whether|unless|when|whenever|once|until|before|after|assuming|suppose|the|your|my|our|that|this|a|an|not|never|no|nothing|for|to|of|in|on|at|as|with|from|about|into)\b)[a-z][a-z0-9_-]*\s+){0,2}`;
 
 const FILE_WRITE_VERB_PATTERN =
   String.raw`(?:(?:re-?)?(?:saved|wrote|written|edited|updated|created|modified)|(?:(?:hot|live|auto|re)-)?patched|over-?(?:wrote|written)|(?:wrote|written)(?:-|\s+)out)`;
@@ -483,7 +577,8 @@ export function mapClaimServiceVerbToKind(verb: string): ServiceActionKind {
 }
 
 export const REMINDER_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|appointments?${PASSIVE_AUX_REQUIRED}(?:created|added|booked))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  // "Saved" is also said of a file, so there it has to be one reminder and no place it was saved to.
+  String.raw`\b${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}saved\s+(?:an?|the|your|that|this)\s+(?:[\w-]+\s+)?(?:reminder|timer|alarm)\b(?!\s+(?:in|to|into|as)\b)|\b(?:${SUBJECT_PREFIX}\s+${ACTOR_ADVERBS}(?:set|created|scheduled|added)\s+(?:up\s+)?${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))|(?:reminders?|timers?|alarms?)${PASSIVE_AUX_REQUIRED}(?:set|created|scheduled|added)|appointments?${PASSIVE_AUX_REQUIRED}(?:created|added|booked))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:timers?|reminders?|alarms?)\s+(?:set|scheduled)\b|(?:created|scheduled)\s+${QUANTIFIER_PREFIX_PATTERN}(?:[\w-]+\s+){0,3}(?:reminders?|timers?|alarms?|appointments?|calendar\s+(?:events?|entries))\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
   "i",
 );
 
@@ -635,3 +730,18 @@ export function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
 export function isHypotheticalClause(clause: string): boolean {
   return HYPOTHETICAL_CLAUSE_LEAD_RE.test(clause.trim());
 }
+
+/** The words that may stand between two things one person did: "and then quickly …". */
+const GOES_ON = String.raw`^\W*(?:(?:and|then|but|so|also|just|quickly|quietly|finally|later|soon|even)\s+)*`;
+
+/** "…, paused the music": a past verb with no subject of its own. "… the music has been paused" has one. */
+export const BARE_PAST_VERB_RE = new RegExp(
+  String.raw`${GOES_ON}(?:(?:re|un)-?)?(?:[a-z]+(?:-[a-z]+)?ed|wrote|made|put|did|set|sent|ran|built|read|got|shut|took|cut|hid|went|left|came|gave|began|found|threw|kept|told|said)\b`,
+  "i",
+);
+
+/** "…, then un-muted him": done to a person, not to the computer. A message to him is what she sends. */
+export const DONE_TO_A_PERSON_RE = new RegExp(
+  String.raw`${GOES_ON}(?!(?:re-?)?(?:texted|e-?mailed|messaged|sent|called|rang|phoned|pinged|notified|told|reminded|invited|answered|wrote|dm(?:'?e)?d)\b)[\w-]+\s+(?:him\b|her\s*(?:[.,;!?]|$))`,
+  "i",
+);

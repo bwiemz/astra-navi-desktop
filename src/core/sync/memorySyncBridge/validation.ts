@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { lazySchema } from "../../../shared/lazySchema.ts";
 import {
   COMPANION_ENERGIES,
   COMPANION_MOODS,
@@ -122,15 +123,15 @@ export const MAX_DATE_MS = 8.64e15;
 /** Node ids travel in config (`wave2.lanPeers[].id`), so they follow the same shape. */
 export const SYNC_NODE_ID_RE = /^[a-zA-Z0-9._-]{2,64}$/;
 
-export const PinnedPeerSchema = z.object({
+export const PinnedPeerSchema = lazySchema(() => z.object({
   nodeId: z.string().regex(SYNC_NODE_ID_RE),
   label: z.string().min(1).max(80),
   ed25519PublicKeyPem: z.string().min(1).max(2048),
   x25519PublicKeyPem: z.string().min(1).max(2048),
   pairedAt: z.string().min(1),
-});
+}));
 
-export const IdentitySchema = z.object({
+export const IdentitySchema = lazySchema(() => z.object({
   nodeId: z.string().min(1),
   rootKeyHex: z.string().regex(/^[0-9a-f]{64}$/i),
   ed25519PublicKeyPem: z.string().min(1),
@@ -140,9 +141,9 @@ export const IdentitySchema = z.object({
   createdAt: z.string().min(1),
   pairedPeers: z.array(PinnedPeerSchema).max(24).default([]),
   nodeIdAliases: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
-});
+}));
 
-export const OfflineTurnMemoryInputSchema = z.object({
+export const OfflineTurnMemoryInputSchema = lazySchema(() => z.object({
   id: z
     .string()
     .trim()
@@ -151,9 +152,9 @@ export const OfflineTurnMemoryInputSchema = z.object({
   kind: z.enum(MEMORY_KINDS).default("fact"),
   text: z.string().trim().min(1).max(600),
   tags: z.array(z.string().trim().min(1).max(40)).max(12).default([]),
-});
+}));
 
-export const OfflinePhoneTurnInputSchema = z.object({
+export const OfflinePhoneTurnInputSchema = lazySchema(() => z.object({
   id: z
     .string()
     .trim()
@@ -164,7 +165,7 @@ export const OfflinePhoneTurnInputSchema = z.object({
   mood: z.string().trim().max(24).optional(),
   model: z.string().trim().max(120).optional(),
   memories: z.array(OfflineTurnMemoryInputSchema).max(MAX_OFFLINE_MEMORIES_PER_TURN).optional(),
-});
+}));
 
 /**
  * Digest of a pushed memory body, leaving out the recall counter: a memory only counts as

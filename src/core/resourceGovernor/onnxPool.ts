@@ -29,6 +29,7 @@ interface InternalOnnxSession {
   activeUsers: number;
   registeredAt: number;
   lastUsedAt: number;
+  inUse?: () => boolean;
   dispose: () => Promise<void> | void;
   evicting: boolean;
 }
@@ -159,6 +160,7 @@ export class OnnxRuntimePool {
       activeUsers: existing?.activeUsers ?? 0,
       registeredAt: existing?.registeredAt ?? ts,
       lastUsedAt: ts,
+      ...(entry.inUse ? { inUse: entry.inUse } : {}),
       dispose: entry.dispose,
       evicting: false,
     });
@@ -249,9 +251,8 @@ export class OnnxRuntimePool {
     const candidates = [...this.sessions.values()]
       .filter(
         (s) =>
-          !s.evicting &&
-          s.activeUsers === 0 &&
           s.idleEvictMs > 0 &&
+          this.isFree(s) &&
           nowMs - s.lastUsedAt >= s.idleEvictMs,
       )
       .sort((a, b) => a.lastUsedAt - b.lastUsedAt || a.priority - b.priority);
@@ -275,7 +276,7 @@ export class OnnxRuntimePool {
     const exclude = new Set(excludeIds);
     const candidates = [...this.sessions.values()]
       .filter(
-        (s) => !s.evicting && s.activeUsers === 0 && !exclude.has(s.id) && s.estimatedRamBytes > 0,
+        (s) => !exclude.has(s.id) && s.estimatedRamBytes > 0 && this.isFree(s),
       )
       .sort((a, b) =>
         strategy === "lru"
@@ -303,7 +304,7 @@ export class OnnxRuntimePool {
     const exclude = new Set(excludeIds);
     const candidates = [...this.sessions.values()]
       .filter(
-        (s) => !s.evicting && s.activeUsers === 0 && !exclude.has(s.id) && s.estimatedVramBytes > 0,
+        (s) => !exclude.has(s.id) && s.estimatedVramBytes > 0 && this.isFree(s),
       )
       .sort((a, b) => a.priority - b.priority || a.lastUsedAt - b.lastUsedAt);
 
@@ -326,6 +327,14 @@ export class OnnxRuntimePool {
     for (const entry of all) {
       await this.evictEntry(entry, "dispose");
     }
+  }
+
+  /** Whether nothing needs the session now; one still needed is used as of now. */
+  private isFree(session: InternalOnnxSession): boolean {
+    if (session.evicting || session.activeUsers > 0) return false;
+    if (!session.inUse?.()) return true;
+    session.lastUsedAt = this.now();
+    return false;
   }
 
   private async evictEntry(

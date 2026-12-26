@@ -81,6 +81,7 @@ import type {
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../../core/ideBridge.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
+import type { PlaceEraser } from "../../core/erasurePlaces.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { PluginActionTraits, ToolSequenceGuard } from "../../core/riskRules.ts";
@@ -93,6 +94,7 @@ import type { Recall } from "../../core/recall.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
 import type { ResearchDesk } from "../../core/research.ts";
 import type { RoutineWatch } from "../../core/routines.ts";
+import type { SemanticCommandCache } from "../../core/semanticCache.ts";
 import type { StartupGuard, BootStartStatus } from "../../core/safeMode.ts";
 import type { SearchBudget } from "../../core/searchBudget.ts";
 import type {
@@ -135,9 +137,11 @@ import type { AmbientContinuityController } from "../handlers/ambientContinuityH
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
 import type { BuildWatchHandlers } from "../handlers/buildWatchHandlers.ts";
 import type { lessonOutcomeDeps } from "../handlers/lessonsHandlers.ts";
-import type { CloudCascadeController, RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
+import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
+import type { RecallModelStatus } from "../handlers/helperModelDownloads.ts";
 import type { TheseTwoWiring } from "../theseTwoWiring.ts";
 import type { WatchSupervisorHandlers } from "../handlers/watchSupervisorHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { ChatHoldController } from "../handlers/chatHoldHandlers.ts";
 import type { CompanionController } from "../handlers/companionHandlers.ts";
 import type { ConfigRecoveryController } from "../handlers/configRecoveryHandlers.ts";
@@ -224,6 +228,7 @@ export interface DaemonRuntimeHost {
   openLoops: OpenLoopTracker | null;
   dailyRituals: DailyRitualsManager | null;
   stories: Stories | null;
+  semanticCache: SemanticCommandCache | null;
   ritualsTimer: NodeJS.Timeout | null;
   ideBridgeServer: IdeBridgeServer | null;
   ideBridgeRedaction: IdeBridgeRedactionConfig | null;
@@ -340,8 +345,10 @@ export interface DaemonRuntimeHost {
   readonly agencyMission: AgencyMissionController;
   readonly cloudCascade: CloudCascadeController;
   readonly syncConnectors: SyncConnectorsController;
+  readonly wordPlaces: PlaceEraser;
   readonly companion: CompanionController;
   readonly chatHold: ChatHoldController;
+  readonly brainWarmUp: BrainWarmUp;
   readonly watchSupervisor: WatchSupervisorHandlers;
   readonly voiceAudio: VoiceAudioController;
   readonly v5Handlers: V5RuntimeHandlers;

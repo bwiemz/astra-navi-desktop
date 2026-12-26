@@ -65,6 +65,7 @@ import {
   type WorkspaceAvailability,
   type WorkspaceHostProbe,
 } from "./workspaceBackendSelect.ts";
+import type { StopAnswer, WorkerState } from "./worktreeWorkers.ts";
 
 export {
   MissionWorktreeManager,
@@ -244,6 +245,7 @@ export class IsolatedWorkspaceManager {
       homeDir: this.homeDir,
       now: this.now,
       ...(options.gitExec ? { gitExec: options.gitExec } : {}),
+      ...(options.worktreeNotes ? { notes: options.worktreeNotes } : {}),
       ...(options.worktreeApprovalSecret ? { approvalSecret: options.worktreeApprovalSecret } : {}),
       ...(options.platform ? { platform: options.platform } : {}),
     });
@@ -662,13 +664,48 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.cleanupWorktree(missionId, options);
   }
 
-  /** Removes all active mission worktrees (e.g. on `handsOff` kill switch or shutdown). */
-  async cleanupAllWorktrees(reason = "handsOff"): Promise<WorktreeCleanupResult[]> {
+  /** Notes the owner's word that the programs he was shown, which his project's git names, are his. */
+  async acceptProjectPrograms(
+    missionId: string,
+    shown: Parameters<MissionWorktreeManager["acceptProjectPrograms"]>[1],
+  ): Promise<boolean> {
+    return !this.disposed && this.gitWorktrees.acceptProjectPrograms(missionId, shown);
+  }
+
+  /** The programs that he may be asked about, also when the copy itself can't be looked at. */
+  async programsInQuestion(
+    missionId: string,
+  ): ReturnType<MissionWorktreeManager["programsInQuestion"]> {
+    return this.gitWorktrees.programsInQuestion(missionId);
+  }
+
+  /** Notes which process writes in a mission's worktree, for `leftoverWorkerState` after a crash. */
+  async noteWorker(missionId: string, pid: number): Promise<void> {
+    return this.gitWorktrees.noteWorker(missionId, pid);
+  }
+
+  async workerCommandEnded(missionId: string): Promise<void> {
+    return this.gitWorktrees.workerCommandEnded(missionId);
+  }
+
+  /** Whether anything of a worker whose command no longer runs here is still at it. */
+  async leftoverWorkerState(missionId: string): Promise<WorkerState> {
+    return this.gitWorktrees.leftoverWorkerState(missionId);
+  }
+
+  /** Leaves the worker of another run of the app that is still open, unless it is `always`. */
+  async stopLeftoverWorker(missionId: string, always = false): Promise<StopAnswer> {
+    return this.gitWorktrees.stopLeftoverWorker(missionId, always);
+  }
+
+  /** Deletes all mission worktrees with the work in them. Not for "Hands off", which keeps them. */
+  async cleanupAllWorktrees(reason = "discard-all"): Promise<WorktreeCleanupResult[]> {
     return this.gitWorktrees.cleanupAllWorktrees(reason);
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    const mergesEnded = this.gitWorktrees.close();
     if (this.pendingCreates.size > 0) {
       await Promise.allSettled([...this.pendingCreates.values()]);
     }
@@ -677,6 +714,7 @@ export class IsolatedWorkspaceManager {
       await this.stop(id).catch(() => undefined);
     }
     this.workspaces.clear();
+    await mergesEnded;
     if (!this.preservePendingWorktreesOnDispose) {
       await this.gitWorktrees.cleanupAllWorktrees("dispose").catch(() => undefined);
     }

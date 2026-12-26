@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   DurableDagNodeState,
@@ -10,13 +10,18 @@ import type {
   DurableHtnStorageView,
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
-import { scrubCredentialTokens } from "./credentialScrub.ts";
 import {
-  applySurgicalEditToText,
-  computeSurgicalDiffSummary,
-  type SurgicalFileEdit,
-} from "./missionSurgicalEdits.ts";
+  cannotDoReason,
+  isSupportingStep,
+  nothingToDoReason,
+  partsNotDone,
+  planStepEdits,
+  prepareStepApproval,
+} from "./durableHtnApproval.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { isAlreadyApplied, isApprovedPlan, openMissionFiles, type ApprovedChange, type MissionFiles } from "./missionEditPlan.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
   checkCommandAgainstConstraints,
@@ -25,6 +30,9 @@ import {
   checkNetworkAgainstConstraints,
   decomposeNaturalLanguageGoal,
   extractMissionConstraints,
+  fileRulesOpenForStep,
+  lineRulesKeptByStep,
+  rulesOpenForCommand,
   type GoalDecompositionPlan,
   type MissionNegativeConstraints,
 } from "./goalMissionDecomposer.ts";
@@ -170,9 +178,10 @@ export interface LeafWorkerContext {
   readonly allowedWriteRoots: readonly string[];
   readonly scopedInputs: Readonly<Record<string, unknown>>;
   readonly groundTruthWorkspaceFingerprint: string;
-  readonly priorNodeSummaries: Readonly<Record<string, string>>;
   /** Full Ed25519-signed mission goal used for execution-time negative-constraint enforcement. */
   readonly missionGoal?: string;
+  /** The exact file changes the person approved. A step with these may write nothing else. */
+  readonly approvedChanges?: readonly ApprovedChange[];
   /** Checks envelope path containment for read-only inspection (e.g. `ui_verify` `stat()`). */
   assertPathWithinEnvelope(targetPath: string): string;
   assertWriteWithinEnvelope(targetPath: string, opKind?: "write" | "edit" | "append" | "delete"): string;
@@ -185,8 +194,22 @@ export interface LeafWorkerContext {
   getMutationExpectations(filter?: { nodeId?: string; relativePath?: string }): MutationExpectationRecord[];
 }
 
+/**
+ * What a step needs instead of a plain success or another try:
+ * - `not_possible`: trying again can't help; the mission ends and says why.
+ * - `ask_again`: what was approved no longer fits the files.
+ * - `wait_for_apply`: a staged change waits for the person; the step is looked at again later.
+ * - `discarded`: the person threw the staged change away.
+ * - `redo`: an earlier step has to be done again, with a new approval.
+ */
+export type LeafWorkerFollowUp =
+  | { readonly kind: "not_possible" | "ask_again" | "wait_for_apply" | "discarded" }
+  | { readonly kind: "redo"; readonly nodeId: string };
+
 export interface LeafWorkerOutcome {
   readonly ok: boolean;
+  /** Takes precedence over `ok`; `summary` then says why, in words for the person. */
+  readonly followUp?: LeafWorkerFollowUp;
   /** True when the step was intentionally not executed (e.g. no concrete action supplied); recorded as `"skipped"`, never `"completed"`/`"done"`. */
   readonly skipped?: boolean;
   readonly summary: string;
@@ -200,7 +223,11 @@ export interface LeafWorkerOutcome {
   readonly verifiedReceipts?: readonly VerifiedToolReceipt[];
 }
 
-export type LeafWorkerExecutor = (ctx: LeafWorkerContext) => Promise<LeafWorkerOutcome> | LeafWorkerOutcome;
+export interface LeafWorkerExecutor {
+  (ctx: LeafWorkerContext): Promise<LeafWorkerOutcome> | LeafWorkerOutcome;
+  /** The exclusions the worker honours, so that a card never shows a file the worker would not open. */
+  readonly getExclusionPolicy?: () => ExclusionPolicy | undefined;
+}
 
 export interface StepMissionResult {
   readonly missionId: string;
@@ -217,6 +244,10 @@ export interface StepMissionResult {
     | "halted_envelope_budget"
     | "envelope_violation_suspended"
     | "mission_completed"
+    | "nothing_done"
+    | "needs_clearer_goal"
+    | "waiting_for_apply"
+    | "aborted_user_rejected"
     | "no_ready_node";
   readonly message: string;
   readonly mission: DurableHtnMissionView;
@@ -262,6 +293,9 @@ export { decomposeNaturalLanguageGoal, type GoalDecompositionPlan };
 
 /** Follows up to 16 symlink hops (even dangling chains) and resolves canonical ancestors. */
 function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: string; readonly loopDetected: boolean } {
+  // A link that leads away to another machine is told by its name, and never followed there.
+  const away = nameOnAnotherMachineSync(dirname(fullPath)) === null ? nameOnAnotherMachineSync(fullPath) : null;
+  if (away !== null) return { resolved: away, loopDetected: false };
   let cursor = fullPath;
   const seen = new Set<string>();
   for (let hop = 0; hop < 16; hop += 1) {
@@ -380,144 +414,6 @@ function ensureDagNodesPreviewColumn(db: DatabaseSync): void {
   }
 }
 
-function buildNodeApprovalPreview(
-  envelope: SignedMissionEnvelope,
-  scopedInputs: Readonly<Record<string, unknown>>,
-): DurableHtnApprovalPreview {
-  const allowedRoot = envelope.payload.allowedWriteRoots[0];
-  const targetPaths: string[] = [];
-  const diffSections: string[] = [];
-  const summaryParts: string[] = [];
-  const warnings: string[] = [];
-
-  let command: string | undefined;
-  let args: string[] | undefined;
-  let cwd: string | undefined;
-  let exactCommandLine: string | undefined;
-
-  const cmdSpec =
-    scopedInputs["commandSpec"] && typeof scopedInputs["commandSpec"] === "object" && !Array.isArray(scopedInputs["commandSpec"])
-      ? (scopedInputs["commandSpec"] as Record<string, unknown>)
-      : scopedInputs["testCommand"] && typeof scopedInputs["testCommand"] === "object" && !Array.isArray(scopedInputs["testCommand"])
-        ? (scopedInputs["testCommand"] as Record<string, unknown>)
-        : null;
-  if (cmdSpec && typeof cmdSpec["command"] === "string" && cmdSpec["command"].trim()) {
-    command = scrubCredentialTokens(cmdSpec["command"].trim());
-    const rawArgs = Array.isArray(cmdSpec["args"])
-      ? cmdSpec["args"].filter((a): a is string => typeof a === "string")
-      : [];
-    args = rawArgs.map((a) => scrubCredentialTokens(a));
-    if (typeof cmdSpec["cwd"] === "string" && cmdSpec["cwd"].trim()) {
-      cwd = scrubCredentialTokens(cmdSpec["cwd"].trim());
-    }
-    exactCommandLine = args.length > 0 ? `${command} ${args.join(" ")}` : command;
-  } else if (typeof scopedInputs["command"] === "string" && scopedInputs["command"].trim()) {
-    const rawCmd = scopedInputs["command"].trim();
-    command = scrubCredentialTokens(rawCmd);
-    if (typeof scopedInputs["cwd"] === "string" && scopedInputs["cwd"].trim()) {
-      cwd = scrubCredentialTokens(scopedInputs["cwd"].trim());
-    }
-    exactCommandLine = command;
-  } else if (typeof scopedInputs["script"] === "string" && scopedInputs["script"].trim()) {
-    command = "script";
-    exactCommandLine = scrubCredentialTokens(scopedInputs["script"].trim().slice(0, 600));
-  }
-
-  const readExistingIfAllowed = (candidatePath: string): { resolved: string; text: string | null } | null => {
-    const resolved = allowedRoot ? resolve(allowedRoot, candidatePath) : resolve(candidatePath);
-    const bounds = checkPathWithinMissionEnvelope(envelope, resolved);
-    if (!bounds.allowed) {
-      warnings.push(`Preview skipped out-of-envelope path: ${candidatePath}`);
-      return null;
-    }
-    if (!existsSync(resolved)) return { resolved, text: null };
-    try {
-      return { resolved, text: readFileSync(resolved, "utf8") };
-    } catch {
-      return { resolved, text: null };
-    }
-  };
-
-  const edits = scopedInputs["edits"];
-  if (Array.isArray(edits)) {
-    for (const rawEdit of edits) {
-      if (!rawEdit || typeof rawEdit !== "object" || Array.isArray(rawEdit)) continue;
-      const rec = rawEdit as Record<string, unknown>;
-      const rel =
-        typeof rec["relativePath"] === "string"
-          ? rec["relativePath"].trim()
-          : typeof rec["path"] === "string"
-            ? rec["path"].trim()
-            : "";
-      if (!rel) continue;
-      targetPaths.push(rel);
-      const existing = readExistingIfAllowed(rel);
-      if (!existing) continue;
-      const op = typeof rec["op"] === "string" ? rec["op"] : "write";
-      if (op === "delete") {
-        const diff = computeSurgicalDiffSummary(existing.text ?? "", "", rel);
-        diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
-        summaryParts.push(`${rel}: delete file`);
-        continue;
-      }
-      if (op === "write" && typeof rec["content"] === "string") {
-        const diff = computeSurgicalDiffSummary(existing.text, rec["content"], rel);
-        diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
-        summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
-        continue;
-      }
-      if (op === "replace_text" || op === "append") {
-        const editObj = rawEdit as unknown as SurgicalFileEdit;
-        const dry = applySurgicalEditToText(existing.text, { ...editObj, relativePath: rel });
-        if (dry.ok) {
-          const diff = computeSurgicalDiffSummary(existing.text, dry.nextContent, rel);
-          diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
-          summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
-        } else {
-          warnings.push(dry.error);
-        }
-        continue;
-      }
-      if (op === "extract_report") {
-        summaryParts.push(`${rel}: extract report from prior step/source`);
-      }
-    }
-  }
-
-  if (
-    diffSections.length === 0 &&
-    typeof scopedInputs["targetPath"] === "string" &&
-    scopedInputs["targetPath"].trim() &&
-    typeof scopedInputs["content"] === "string"
-  ) {
-    const rel = scopedInputs["targetPath"].trim();
-    targetPaths.push(rel);
-    const existing = readExistingIfAllowed(rel);
-    if (existing) {
-      const diff = computeSurgicalDiffSummary(existing.text, scopedInputs["content"], rel);
-      diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
-      summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
-    }
-  }
-
-  const hasCmd = Boolean(exactCommandLine);
-  const hasFiles = targetPaths.length > 0 || diffSections.length > 0;
-  const kind: DurableHtnApprovalPreview["kind"] =
-    hasCmd && hasFiles ? "mixed" : hasCmd ? "command" : "file_edit";
-
-  return {
-    kind,
-    targetPaths: [...new Set(targetPaths)],
-    ...(command !== undefined ? { command } : {}),
-    ...(args !== undefined ? { args } : {}),
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(exactCommandLine !== undefined ? { exactCommandLine } : {}),
-    ...(diffSections.length > 0 ? { unifiedDiff: diffSections.join("\n\n").slice(0, 8_000) } : {}),
-    ...(summaryParts.length > 0 ? { diffSummary: summaryParts.join("; ") } : {}),
-    ...(warnings.length > 0 ? { warning: warnings.join(" | ").slice(0, 400) } : {}),
-  };
-}
-
 function parseApprovalPreviewJson(raw: string | null | undefined): DurableHtnApprovalPreview | null {
   if (!raw) return null;
   try {
@@ -533,11 +429,15 @@ function parseApprovalPreviewJson(raw: string | null | undefined): DurableHtnApp
 
 const TERMINAL_STATES = new Set<DurableMissionState>([
   "COMPLETED",
+  "NOTHING_DONE",
+  "NEEDS_CLEARER_GOAL",
   "ENVELOPE_VIOLATION_SUSPENDED",
   "HALTED_ENVELOPE_BUDGET",
   "HALTED_LOOP_BREAKER",
   "ABORTED_USER_REJECTED",
 ]);
+
+const CHANGED_SINCE_APPROVAL = "A file changed after you approved this step, so I ask again with the change as it would be now.";
 
 const WRITE_EFFECT_KINDS = new Set([
   "file_write",
@@ -560,6 +460,19 @@ const COMMAND_EFFECT_KINDS = new Set([
   "hybrid_command",
 ]);
 
+const specOf = (n: DagNodeRow): HtnLeafNodeSpec => ({
+  nodeId: n.node_id,
+  title: n.title,
+  capability: n.capability,
+  estimatedDurationMs: n.estimated_duration_ms,
+  irreversibleGate: n.irreversible_gate === 1,
+  scopedInputs: inputsOf(n),
+});
+/** How a look through the workspace says that nothing matched. */
+const FOUND_NOTHING_RE = /\(0 match\(es\)/;
+const isSettled = (n: DagNodeRow): boolean => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced";
+const inputsOf = (n: DagNodeRow): Record<string, unknown> => JSON.parse(n.scoped_inputs_json) as Record<string, unknown>;
+
 function reconstructSpecCommand(raw: unknown): string | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -572,6 +485,8 @@ function reconstructSpecCommand(raw: unknown): string | null {
 }
 
 function isMutatingHtnNode(node: HtnLeafNodeSpec): boolean {
+  // A step that can't be done changes nothing, so there is nothing to approve either.
+  if (cannotDoReason(node.scopedInputs ?? {}) !== null) return false;
   if (node.irreversibleGate === true) return true;
   if (node.capability === "read_only_research" || node.capability === "ui_verify") return false;
   const inputs = node.scopedInputs ?? {};
@@ -581,7 +496,6 @@ function isMutatingHtnNode(node: HtnLeafNodeSpec): boolean {
   if (reconstructSpecCommand(inputs["testCommand"])) return true;
   if (typeof inputs["script"] === "string" && inputs["script"].trim()) return true;
   if (typeof inputs["artifactPath"] === "string" && inputs["artifactPath"].trim()) return true;
-  if (inputs["editIntent"] && typeof inputs["editIntent"] === "object") return true;
   if (inputs["missionStep"] && typeof inputs["missionStep"] === "object") return true;
   return false;
 }
@@ -913,7 +827,7 @@ export class DurableHtnEngine {
     );
     dagNodes.forEach((node, idx) => {
       const gate =
-        node.irreversibleGate === true ||
+        (node.irreversibleGate === true && cannotDoReason(node.scopedInputs ?? {}) === null) ||
         (this.requireApprovalForMutations && isMutatingHtnNode(node));
       insertNode.run(missionId, node.nodeId, idx, node.title, node.capability, JSON.stringify(node.dependsOn ?? []), Math.trunc(node.estimatedDurationMs), signed.payload.maxRetriesPerNode, gate ? 1 : 0, JSON.stringify(node.scopedInputs ?? {}));
     });
@@ -948,7 +862,15 @@ export class DurableHtnEngine {
     const envelope = this.parseAndVerifyMissionEnvelope(row);
 
     if (TERMINAL_STATES.has(row.state)) {
-      return { missionId, state: row.state, executedNodeId: null, outcome: row.state === "COMPLETED" ? "mission_completed" : "no_ready_node", message: `Mission is already in terminal/suspended state ${row.state}.`, mission: this.buildMissionView(missionId) };
+      const outcome =
+        row.state === "COMPLETED"
+          ? "mission_completed"
+          : row.state === "NOTHING_DONE"
+            ? "nothing_done"
+            : row.state === "NEEDS_CLEARER_GOAL"
+              ? "needs_clearer_goal"
+              : "no_ready_node";
+      return { missionId, state: row.state, executedNodeId: null, outcome, message: `This mission has ended (${row.state}).${row.halt_reason ? ` ${row.halt_reason}` : ""}`, mission: this.buildMissionView(missionId) };
     }
 
     if (envelope.payload.thermalGameModeAutoPause && this.isGameModeOrThermalActive()) {
@@ -965,13 +887,7 @@ export class DurableHtnEngine {
     }
 
     const nodes = this.loadNodes(missionId);
-    const settledIds = new Set(
-      nodes
-        .filter(
-          (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
-        )
-        .map((n) => n.node_id),
-    );
+    const settledIds = new Set(nodes.filter(isSettled).map((n) => n.node_id));
     const nextNode = nodes.find((n) => {
       if (n.state !== "pending" && n.state !== "running" && n.state !== "awaiting_approval") return false;
       const deps = JSON.parse(n.depends_on_json) as string[];
@@ -979,13 +895,10 @@ export class DurableHtnEngine {
     });
 
     if (!nextNode) {
-      const allDone = nodes.every(
-        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
-      );
-      if (allDone) {
-        db.prepare("UPDATE missions SET state = 'COMPLETED', updated_at_ms = ? WHERE mission_id = ?").run(this.now(), missionId);
+      const finished = this.finishIfSettled(missionId, null);
+      if (finished) {
         await this.persist();
-        return { missionId, state: "COMPLETED", executedNodeId: null, outcome: "mission_completed", message: "All verifiable HTN leaf nodes settled cleanly.", mission: this.buildMissionView(missionId) };
+        return finished;
       }
       return { missionId, state: row.state, executedNodeId: null, outcome: "no_ready_node", message: "No ready HTN leaf node available.", mission: this.buildMissionView(missionId) };
     }
@@ -1003,49 +916,53 @@ export class DurableHtnEngine {
       missionConstraints,
       envelope.payload.allowedWriteRoots[0],
     );
+    const cannotDo = cannotDoReason(parsedNodeScopedInputs);
+    const mayChange =
+      cannotDo === null &&
+      nothingToDoReason(parsedNodeScopedInputs) === null &&
+      (nextNode.capability === "build_fix" || nextNode.capability === "CodeAct" || isMutatingHtnNode(specOf(nextNode)));
+    if (mayChange || preExecViolation) {
+      // Half a goal is not started: the part that can't be done is said before anything changes.
+      for (const later of nodes) {
+        const reason = isSettled(later) ? null : cannotDoReason(inputsOf(later));
+        if (reason !== null) return this.endWithoutChange(missionId, later.node_id, "NEEDS_CLEARER_GOAL", reason);
+      }
+    }
     if (preExecViolation) {
       return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
     }
 
-    if (
-      missionConstraints.unparsedNegativeClauses.length > 0 &&
-      nextNode.approval_status !== "approved" &&
-      (isMutatingHtnNode({
-        nodeId: nextNode.node_id,
-        title: nextNode.title,
-        capability: nextNode.capability,
-        estimatedDurationMs: nextNode.estimated_duration_ms,
-        irreversibleGate: nextNode.irreversible_gate === 1,
-        scopedInputs: parsedNodeScopedInputs,
-      }) ||
-        nextNode.capability === "build_fix" ||
-        nextNode.capability === "CodeAct")
-    ) {
-      const at = this.now();
-      const preview = buildNodeApprovalPreview(envelope, parsedNodeScopedInputs);
-      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ?, approval_preview_json = ? WHERE mission_id = ? AND node_id = ?").run(
-        `Mission goal includes restriction(s) that could not be enforced automatically (${missionConstraints.unparsedNegativeClauses.join("; ")}). Confirm "${nextNode.title}" before executing.`,
-        JSON.stringify(preview),
-        missionId,
-        nextNode.node_id,
-      );
-      db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
-      await this.persist();
-      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (unparsed goal constraint requires owner confirmation).`, mission: this.buildMissionView(missionId) };
+    const files = this.openFiles(envelope, workerExecutor.getExclusionPolicy?.());
+    const askForApproval = (extraNotes: readonly string[] = []): Promise<StepMissionResult> =>
+      this.askForApproval(missionId, nextNode, { envelope, files, rules: missionConstraints.rawClauses, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
+
+    if (cannotDo !== null && nextNode.irreversible_gate === 1) {
+      return this.endWithoutChange(missionId, nextNode.node_id, "NEEDS_CLEARER_GOAL", cannotDo);
+    }
+    if (mayChange) {
+      const command = parsedNodeScopedInputs["command"] ?? reconstructSpecCommand(parsedNodeScopedInputs["commandSpec"]);
+      const mustAsk =
+        missionConstraints.unparsedNegativeClauses.length > 0 ||
+        (typeof command === "string" && rulesOpenForCommand(command, missionConstraints).length > 0) ||
+        (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1);
+      if (mustAsk && nextNode.approval_status !== "approved") return askForApproval();
     }
 
-    if (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1 && nextNode.approval_status !== "approved") {
-      const at = this.now();
-      const preview = buildNodeApprovalPreview(envelope, parsedNodeScopedInputs);
-      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ?, approval_preview_json = ? WHERE mission_id = ? AND node_id = ?").run(
-        `Action "${nextNode.title}" parked in AWAITING_USER_APPROVAL strictly before execution.`,
-        JSON.stringify(preview),
-        missionId,
-        nextNode.node_id,
-      );
-      db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
-      await this.persist();
-      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (pre-execution approval gate).`, mission: this.buildMissionView(missionId) };
+    let approvedChanges: readonly ApprovedChange[] | undefined;
+    if (nextNode.approval_status === "approved") {
+      try {
+        const plan = planStepEdits(parsedNodeScopedInputs, files);
+        if (plan) {
+          approvedChanges = parseApprovalPreviewJson(nextNode.approval_preview_json)?.changes;
+          if (!approvedChanges) return askForApproval(["You approved this step before, but not this exact change, so I ask once more."]);
+          if (!isAlreadyApplied(approvedChanges, files) && (!plan.ok || !isApprovedPlan(plan.changes, approvedChanges))) {
+            return askForApproval([CHANGED_SINCE_APPROVAL]);
+          }
+        }
+      } catch (err) {
+        if (err instanceof MissionEnvelopeError) return this.suspendForEnvelopeViolation(missionId, nextNode.node_id, err.message);
+        throw err;
+      }
     }
 
     try {
@@ -1105,11 +1022,6 @@ export class DurableHtnEngine {
     db.prepare("UPDATE missions SET state = 'RUNNING', updated_at_ms = ? WHERE mission_id = ?").run(startAt, missionId);
     await this.persist();
 
-    const priorNodeSummaries: Record<string, string> = {};
-    for (const n of nodes) {
-      if (n.state === "completed" && n.last_output_summary) priorNodeSummaries[n.node_id] = n.last_output_summary.slice(0, 240);
-    }
-
     let envelopeViolationMessage: string | null = null;
     let constraintViolationMessage: string | null = null;
     const primaryRoot = envelope.payload.allowedWriteRoots[0];
@@ -1122,8 +1034,8 @@ export class DurableHtnEngine {
       allowedWriteRoots: envelope.payload.allowedWriteRoots,
       scopedInputs: parsedNodeScopedInputs,
       groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
-      priorNodeSummaries,
       missionGoal: envelope.payload.goal,
+      ...(approvedChanges ? { approvedChanges } : {}),
       assertPathWithinEnvelope: (targetPath: string): string => {
         try {
           return assertPathWithinMissionEnvelope(envelope, targetPath);
@@ -1357,7 +1269,7 @@ export class DurableHtnEngine {
 
     // Unified Action Verification (`surface: "mission"`): verify leaf completion claims against
     // real execution receipts whenever receipts are supplied or leaf execution failed.
-    if (outcome.verifiedReceipts !== undefined || !outcome.ok) {
+    if (!outcome.followUp && (outcome.verifiedReceipts !== undefined || !outcome.ok)) {
       const leafReceipts =
         outcome.verifiedReceipts && outcome.verifiedReceipts.length > 0
           ? outcome.verifiedReceipts
@@ -1396,26 +1308,47 @@ export class DurableHtnEngine {
       missionId,
     );
 
+    if (outcome.followUp) {
+      const reason = outcome.summary.slice(0, 600);
+      const setNode = (nodeId: string, fields: string): void => {
+        db.prepare(`UPDATE dag_nodes SET ${fields} WHERE mission_id = ? AND node_id = ?`).run(missionId, nodeId);
+      };
+      switch (outcome.followUp.kind) {
+        case "not_possible":
+          return this.endWithoutChange(missionId, nextNode.node_id, "NEEDS_CLEARER_GOAL", reason);
+        case "discarded":
+          return this.endWithoutChange(missionId, nextNode.node_id, "ABORTED_USER_REJECTED", reason);
+        case "ask_again":
+          return askForApproval([CHANGED_SINCE_APPROVAL]);
+        case "wait_for_apply":
+          db.prepare("UPDATE dag_nodes SET state = 'pending', last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(reason.slice(0, 400), missionId, nextNode.node_id);
+          db.prepare("UPDATE missions SET state = 'WAITING_FOR_APPLY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
+          await this.persist();
+          return { missionId, state: "WAITING_FOR_APPLY", executedNodeId: nextNode.node_id, outcome: "waiting_for_apply", message: reason, mission: this.buildMissionView(missionId) };
+        case "redo":
+          setNode(nextNode.node_id, "state = 'pending'");
+          setNode(outcome.followUp.nodeId, "state = 'pending', approval_status = 'none', approval_preview_json = NULL, finished_at_ms = NULL");
+          db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
+          await this.persist();
+          return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: reason, mission: this.buildMissionView(missionId) };
+      }
+    }
+
     if (outcome.ok && outcome.skipped === true) {
       const actionHash = sha256Hex(`${nextNode.node_id}:skipped:${outcome.actionSignature ?? outcome.summary}`).slice(0, 20);
       db.prepare("UPDATE dag_nodes SET state = 'skipped', last_output_summary = ?, finished_at_ms = ? WHERE mission_id = ? AND node_id = ?").run(outcome.summary.slice(0, 400), doneAt, missionId, nextNode.node_id);
       db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'skipped', ?, NULL, ?, ?, ?)").run(
         `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, actionHash, wsInspect.fingerprint, outcome.summary.slice(0, 300), doneAt,
       );
-      const allDone = this.loadNodes(missionId).every(
-        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
-      );
-      const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
-      db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
+      const finished = this.finishIfSettled(missionId, nextNode.node_id);
+      if (!finished) db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
       await this.persist();
-      return {
+      return finished ?? {
         missionId,
-        state: nextState,
+        state: "READY",
         executedNodeId: nextNode.node_id,
-        outcome: allDone ? "mission_completed" : "node_skipped",
-        message: allDone
-          ? `Node "${nextNode.node_id}" skipped (no concrete action executed); mission COMPLETED.`
-          : `Node "${nextNode.node_id}" skipped (${outcome.summary.slice(0, 120)}).`,
+        outcome: "node_skipped",
+        message: `Step "${nextNode.title}" was not needed: ${outcome.summary.slice(0, 120)}`,
         mission: this.buildMissionView(missionId),
       };
     }
@@ -1426,11 +1359,8 @@ export class DurableHtnEngine {
       db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'completed', ?, NULL, ?, ?, ?)").run(
         `cp-${randomUUID().slice(0, 12)}`, missionId, nextNode.node_id, attempt, actionHash, wsInspect.fingerprint, outcome.summary.slice(0, 300), doneAt,
       );
-      const allDone = this.loadNodes(missionId).every(
-        (n) => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced",
-      );
-      const nextState: DurableMissionState = allDone ? "COMPLETED" : "READY";
-      db.prepare("UPDATE missions SET state = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextState, doneAt, missionId);
+      const finished = this.finishIfSettled(missionId, nextNode.node_id);
+      if (!finished) db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
       await this.persist();
       const cgDone = this.resolveCausalGround();
       if (cgDone) {
@@ -1455,12 +1385,12 @@ export class DurableHtnEngine {
           observedAtMs: doneAt,
         });
       }
-      return {
+      return finished ?? {
         missionId,
-        state: nextState,
+        state: "READY",
         executedNodeId: nextNode.node_id,
-        outcome: allDone ? "mission_completed" : "node_completed",
-        message: allDone ? `Node "${nextNode.node_id}" finished; mission COMPLETED cleanly.` : `Node "${nextNode.node_id}" completed (${outcome.summary.slice(0, 120)}).`,
+        outcome: "node_completed",
+        message: `Step "${nextNode.title}" is done: ${outcome.summary.slice(0, 120)}`,
         mission: this.buildMissionView(missionId),
       };
     }
@@ -1474,12 +1404,14 @@ export class DurableHtnEngine {
     const repeatedCount = Number((db.prepare("SELECT COUNT(*) AS n FROM node_checkpoints WHERE mission_id = ? AND node_id = ? AND error_hash = ?").get(missionId, nextNode.node_id, errorHash) as { n: number })?.n ?? 0);
 
     if (repeatedCount >= LOOP_BREAKER_THRESHOLD || nextRetries > nextNode.max_retries) {
+      const title = nextNode.title.replace(/ \(fresh start \d+\)$/, "");
+      const attempts = nextRetries === 1 ? "once" : `${nextRetries} times`;
       const refreshed = this.loadMissionRow(missionId);
       if (refreshed.replan_count < MAX_BOUNDED_REPLANS) {
         const nextReplan = refreshed.replan_count + 1;
         const recoveryNodeId = `${nextNode.node_id}-replan-${nextReplan}`;
         db.prepare("UPDATE dag_nodes SET state = 'replan_replaced', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
-          nextRetries, errorHash, `Loop breaker triggered (${repeatedCount}x hash ${errorHash.slice(0, 8)}); replaced by ${recoveryNodeId}: ${failDetail}`.slice(0, 400), missionId, nextNode.node_id,
+          nextRetries, errorHash, `Failed ${attempts} and starts over: ${failDetail}`.slice(0, 400), missionId, nextNode.node_id,
         );
         for (const candidate of nodes) {
           const deps = JSON.parse(candidate.depends_on_json) as string[];
@@ -1490,20 +1422,20 @@ export class DurableHtnEngine {
           }
         }
         db.prepare(
-          `INSERT INTO dag_nodes (mission_id, node_id, seq, title, capability, depends_on_json, estimated_duration_ms, state, retries, max_retries, irreversible_gate, approval_status, scoped_inputs_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+          `INSERT INTO dag_nodes (mission_id, node_id, seq, title, capability, depends_on_json, estimated_duration_ms, state, retries, max_retries, irreversible_gate, approval_status, approval_preview_json, scoped_inputs_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`,
         ).run(
-          missionId, recoveryNodeId, nextNode.seq, `Bounded replan #${nextReplan}: ${nextNode.title}`, nextNode.capability,
+          missionId, recoveryNodeId, nextNode.seq, `${title} (fresh start ${nextReplan})`, nextNode.capability,
           nextNode.depends_on_json, Math.min(nextNode.estimated_duration_ms, MAX_LEAF_NODE_DURATION_MS), nextNode.max_retries,
-          nextNode.irreversible_gate, nextNode.approval_status,
+          nextNode.irreversible_gate, nextNode.approval_status, nextNode.approval_preview_json ?? null,
           JSON.stringify({ ...(JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>), replannedFrom: nextNode.node_id, avoidErrorHash: errorHash }),
         );
         db.prepare("UPDATE missions SET state = 'READY', replan_count = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextReplan, doneAt, missionId);
         await this.persist();
-        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Loop breaker halted "${nextNode.node_id}" after ${repeatedCount}x hash and scheduled bounded replan "${recoveryNodeId}" (${failDetail}).`, mission: this.buildMissionView(missionId) };
+        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Step "${title}" failed ${attempts}. I start it over: ${failDetail}`, mission: this.buildMissionView(missionId) };
       }
 
-      const haltMsg = `Loop breaker halted mission cleanly after ${repeatedCount}x hash on "${nextNode.node_id}" (bounded replan cap ${MAX_BOUNDED_REPLANS} reached): ${failDetail}`.slice(0, 400);
+      const haltMsg = `Step "${title}" failed again after ${MAX_BOUNDED_REPLANS} fresh starts, so I stopped: ${failDetail}`.slice(0, 400);
       db.prepare("UPDATE dag_nodes SET state = 'loop_halted', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(nextRetries, errorHash, haltMsg, missionId, nextNode.node_id);
       db.prepare("UPDATE missions SET state = 'HALTED_LOOP_BREAKER', halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(haltMsg, doneAt, missionId);
       await this.persist();
@@ -1515,7 +1447,181 @@ export class DurableHtnEngine {
     );
     db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(doneAt, missionId);
     await this.persist();
-    return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Node "${nextNode.node_id}" scheduled retry ${nextRetries}/${nextNode.max_retries}.`, mission: this.buildMissionView(missionId) };
+    return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "node_retry_scheduled", message: `Step "${nextNode.title}" did not work; I try it again (${nextRetries} of ${nextNode.max_retries}).`, mission: this.buildMissionView(missionId) };
+  }
+
+  /** The files a mission's steps may look at, resolved inside its signed folders. */
+  private openFiles(envelope: SignedMissionEnvelope, exclusionPolicy: ExclusionPolicy | undefined): MissionFiles {
+    return openMissionFiles({
+      root: envelope.payload.allowedWriteRoots[0] ?? ".",
+      resolvePath: (path) => assertPathWithinMissionEnvelope(envelope, path),
+      ...(exclusionPolicy ? { exclusionPolicy } : {}),
+    });
+  }
+
+  /** Parks a step with a card that shows what it would do, unless it can't be done or already is. */
+  private async askForApproval(
+    missionId: string,
+    node: DagNodeRow,
+    context: {
+      readonly envelope: SignedMissionEnvelope;
+      readonly files: MissionFiles;
+      /** Every restriction in the goal, in its own words. */
+      readonly rules: readonly string[];
+      /** The ones no rule could be made of. */
+      readonly unchecked: readonly string[];
+      readonly extraNotes: readonly string[];
+    },
+  ): Promise<StepMissionResult> {
+    const db = this.requireDb();
+    const kept = lineRulesKeptByStep(context.envelope.payload.goal, inputsOf(node));
+    const unchecked = context.unchecked.filter((rule) => !kept.includes(rule));
+    const open = [...new Set([...unchecked, ...fileRulesOpenForStep(context.rules, inputsOf(node))])];
+    const notes = [
+      ...context.extraNotes,
+      ...(kept.length > 0 ? [`This step keeps to what your goal says: ${kept.map((c) => `"${c}"`).join(" and ")}.`] : []),
+      ...(open.length > 0
+        ? [`Your goal also says ${open.map((c) => `"${c}"`).join(" and ")}. I can't be sure to check that, so please compare it with this step.`]
+        : []),
+    ];
+    let prepared;
+    try {
+      prepared = prepareStepApproval(
+        { title: node.title, scopedInputs: inputsOf(node) },
+        { files: context.files, root: context.envelope.payload.allowedWriteRoots[0] ?? "", extraNotes: notes },
+      );
+    } catch (err) {
+      if (err instanceof MissionEnvelopeError) return this.suspendForEnvelopeViolation(missionId, node.node_id, err.message);
+      throw err;
+    }
+    if (prepared.kind === "not_possible") {
+      return this.endWithoutChange(missionId, node.node_id, "NEEDS_CLEARER_GOAL", prepared.reason);
+    }
+    const at = this.now();
+    if (prepared.kind === "already_done") {
+      this.skipStep(missionId, node, prepared.reason, at);
+      const finished = this.finishIfSettled(missionId, node.node_id);
+      if (!finished) db.prepare("UPDATE missions SET state = 'READY', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+      await this.persist();
+      return finished ?? { missionId, state: "READY", executedNodeId: node.node_id, outcome: "node_skipped", message: prepared.reason, mission: this.buildMissionView(missionId) };
+    }
+    const reason =
+      unchecked.length > 0
+        ? `Mission goal includes restriction(s) that could not be enforced automatically (${unchecked.join("; ")}). Confirm "${node.title}" before executing.`
+        : `Action "${node.title}" parked in AWAITING_USER_APPROVAL strictly before execution.`;
+    db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ?, approval_preview_json = ? WHERE mission_id = ? AND node_id = ?").run(
+      reason, JSON.stringify(prepared.preview), missionId, node.node_id,
+    );
+    db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+    await this.persist();
+    return {
+      missionId,
+      state: "AWAITING_USER_APPROVAL",
+      executedNodeId: node.node_id,
+      outcome: "awaiting_user_approval",
+      message: `"${node.title}" waits for your approval. Look at what it will do, then approve or reject it.`,
+      mission: this.buildMissionView(missionId),
+    };
+  }
+
+  /** Marks a step as not needed, along with the check that would have followed it. */
+  private skipStep(missionId: string, node: DagNodeRow, summary: string, at: number): void {
+    const db = this.requireDb();
+    const skip = db.prepare("UPDATE dag_nodes SET state = 'skipped', last_output_summary = ?, finished_at_ms = ? WHERE mission_id = ? AND node_id = ?");
+    skip.run(summary.slice(0, 400), at, missionId, node.node_id);
+    for (const other of this.loadNodes(missionId)) {
+      if (other.state === "pending" && inputsOf(other)["sourceEditNodeId"] === node.node_id) {
+        skip.run("Nothing was changed, so there is nothing to check.", at, missionId, other.node_id);
+      }
+    }
+  }
+
+  /**
+   * Ends a mission whose steps are all settled. It counts as completed only when at least one step
+   * did something. Preparing and checking steps do not count, and neither does looking when there
+   * was something else to do.
+   */
+  private finishIfSettled(missionId: string, nodeId: string | null): StepMissionResult | null {
+    const nodes = this.loadNodes(missionId);
+    if (!nodes.every(isSettled)) return null;
+    const own = nodes.filter((n) => !isSupportingStep(inputsOf(n)));
+    const isLooking = (n: DagNodeRow): boolean => {
+      const inputs = inputsOf(n);
+      return n.capability === "read_only_research" ? inputs["phase"] !== "web_search" : n.capability === "ui_verify" && !inputs["stagingOrigin"] && !inputs["artifactPath"];
+    };
+    const done = own.filter((n) => n.state === "completed");
+    const onlyLooked = done.length > 0 && done.every(isLooking);
+    const didSomething = done.length > 0 && !(onlyLooked && own.some((n) => n.state === "skipped" && !isLooking(n)));
+    const skipped = nodes
+      .filter((n) => n.state === "skipped" && !isSupportingStep(inputsOf(n)))
+      .map((n) => n.last_output_summary?.trim() ?? "")
+      .filter(Boolean);
+    const notes = [
+      ...new Set([
+        ...skipped,
+        ...partsNotDone(nodes.map(inputsOf)),
+        ...done.flatMap((n) => {
+          const query = inputsOf(n)["query"];
+          return typeof query === "string" && FOUND_NOTHING_RE.test(n.last_output_summary ?? "") ? [`I found nothing for "${query}".`] : [];
+        }),
+        ...(onlyLooked && didSomething ? ["I only looked, so nothing was changed. To have what is in a file written down, write for example: Write a summary of notes.txt to report.md."] : []),
+      ]),
+    ].join(" ");
+    const state: DurableMissionState = didSomething ? "COMPLETED" : "NOTHING_DONE";
+    const reason = didSomething ? notes || null : `Nothing was done. ${notes || "No step had anything to do."}`;
+    this.requireDb()
+      .prepare("UPDATE missions SET state = ?, halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?")
+      .run(state, reason?.slice(0, 1_000) ?? null, this.now(), missionId);
+    return {
+      missionId,
+      state,
+      executedNodeId: nodeId,
+      outcome: didSomething ? "mission_completed" : "nothing_done",
+      message: didSomething ? `All steps are done.${notes ? ` ${notes}` : ""}` : (reason ?? ""),
+      mission: this.buildMissionView(missionId),
+    };
+  }
+
+  /** Ends a mission at a step that is not carried out, saying what was changed before it, if anything. */
+  private async endWithoutChange(
+    missionId: string,
+    nodeId: string,
+    state: "NEEDS_CLEARER_GOAL" | "ABORTED_USER_REJECTED",
+    reason: string,
+  ): Promise<StepMissionResult> {
+    const db = this.requireDb();
+    const at = this.now();
+    const nodes = this.loadNodes(missionId);
+    const here = nodes.find((n) => n.node_id === nodeId);
+    // The edit this step checks was only staged.
+    const staged = here ? inputsOf(here)["sourceEditNodeId"] : undefined;
+    const earlier = nodes.filter((n) => n.state === "completed" && n.node_id !== staged && isMutatingHtnNode(specOf(n)));
+    const message = `${reason} ${earlier.length > 0 ? `Already done before this: ${earlier.map((n) => n.title).join("; ")}.` : "Nothing was changed."}`;
+    db.prepare("UPDATE dag_nodes SET state = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
+      state === "NEEDS_CLEARER_GOAL" ? "failed" : "rejected", reason.slice(0, 400), missionId, nodeId,
+    );
+    db.prepare("UPDATE missions SET state = ?, halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(state, message.slice(0, 1_000), at, missionId);
+    await this.persist();
+    return { missionId, state, executedNodeId: nodeId, outcome: state === "NEEDS_CLEARER_GOAL" ? "needs_clearer_goal" : "aborted_user_rejected", message, mission: this.buildMissionView(missionId) };
+  }
+
+  /**
+   * Ends a new mission right away when one of its steps can't be done or when none is left, so that
+   * nobody has to step through it to find out. Returns null for a mission that can start.
+   */
+  async closeIfNothingCanRun(missionId: string): Promise<StepMissionResult | null> {
+    await this.load();
+    const nodes = this.loadNodes(missionId);
+    for (const node of nodes) {
+      const reason = isSettled(node) ? null : cannotDoReason(inputsOf(node));
+      if (reason !== null) return this.endWithoutChange(missionId, node.node_id, "NEEDS_CLEARER_GOAL", reason);
+    }
+    if (!nodes.every((n) => nothingToDoReason(inputsOf(n)) !== null)) return null;
+    const at = this.now();
+    for (const node of nodes) this.skipStep(missionId, node, nothingToDoReason(inputsOf(node)) ?? "", at);
+    const finished = this.finishIfSettled(missionId, null);
+    await this.persist();
+    return finished;
   }
 
   private async suspendForConstraintViolation(missionId: string, nodeId: string, detail: string): Promise<StepMissionResult> {
@@ -1558,10 +1664,10 @@ export class DurableHtnEngine {
     }
     const node = db.prepare("SELECT * FROM dag_nodes WHERE mission_id = ? AND node_id = ?").get(missionId, nodeId) as DagNodeRow | undefined;
     if (!node) throw new DurableHtnError("NODE_NOT_FOUND", `Node "${nodeId}" not found in mission "${missionId}".`);
-    if (node.irreversible_gate !== 1 || node.state !== "awaiting_approval") {
+    if (node.state !== "awaiting_approval") {
       throw new DurableHtnError(
         "INVALID_MISSION_STATE",
-        `Node "${nodeId}" is not parked at an irreversible approval gate (state="${node.state}", gate=${node.irreversible_gate}).`,
+        `Node "${nodeId}" is not waiting for approval (state="${node.state}").`,
       );
     }
     if (decision === "approve") {

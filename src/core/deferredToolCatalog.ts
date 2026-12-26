@@ -14,6 +14,7 @@ import { normalizeMcpParamsSchema } from "./mcpTools.ts";
 import { TOOLS } from "./permissions.ts";
 import type { ToolSequenceGuard } from "./riskRules.ts";
 import type { ShadowIfcContextSnapshot, ShadowIfcTracker } from "./shadowIfc.ts";
+import { isFailedToolResult } from "./toolFailureWords.ts";
 
 /**
  * Phase v7.0 — 2-Tier Immutable Deferred Tool Scaling (`45 -> 200+` Tools in `< 2,200` Prefix Tokens).
@@ -1254,8 +1255,7 @@ export class DeferredToolCatalog {
         seqGuard.record(name, parsedArgs);
       }
       result = await guardedRunner(parsedArgs);
-      const failed = result.startsWith("That failed:") || result.startsWith("Not done");
-      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !failed });
+      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !isFailedToolResult(result), result });
       return result;
     } catch (error) {
       sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: false });

@@ -1,16 +1,25 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { splitStaticSystemPrefix } from "../contextFolding.ts";
+import { splitStaticSystemPrefix } from "../kvPrefix.ts";
+import { buildOpenAiToolNameMap } from "../openaiBackend.ts";
+import { chatSlotOf } from "./chatSlot.ts";
+import { newStepMetrics } from "./chatStep.ts";
 import {
-  CHAT_SLOT_ID,
+  fitRequest,
+  mostOfRequest,
+  spareForHisWords,
+  type RequestLimits,
+} from "./fitRequest.ts";
+import { promptTokensOf } from "./promptTokens.ts";
+import {
   DEFAULT_ACTIVE_TURN_DRAIN_MS,
   DEFAULT_MID_CHAT_YIELD_GRACE_MS,
   DEFAULT_STARTUP_TIMEOUT_MS,
   DEFAULT_YIELD_COOLDOWN_MS,
   FIRST_PERSON_WORDS,
+  type ManagedLlamaChatStepInput,
   type ManagedLlamaYieldOptions,
   type ManagedLlamaYieldResult,
-  type PostChatCompletionOptions,
   type RunningConnection,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
@@ -18,21 +27,14 @@ import {
 } from "./types.ts";
 import { redactToken } from "./wireAndThinking.ts";
 
-export const DEFAULT_SLOT0_PREWARM_TIMEOUT_MS = 15_000;
-
 export interface Slot0PrewarmHost {
   isEffectiveHandsOff(): boolean;
   isGpuBusy(): boolean;
   getActiveTurns(): number;
   getLastPrewarmedPrefixFingerprint(): string | null;
   setLastPrewarmedPrefixFingerprint(fingerprint: string | null): void;
-  postChatCompletion(
-    conn: RunningConnection,
-    baseBody: Record<string, unknown>,
-    signal?: AbortSignal,
-    acceptHeader?: string,
-    requestOpts?: PostChatCompletionOptions,
-  ): Promise<Response>;
+  readonly fetchImpl: typeof fetch;
+  runChatStep(conn: RunningConnection, step: ManagedLlamaChatStepInput): Promise<unknown>;
   resolveWordLogitBias(
     conn: RunningConnection,
     words: readonly WordLogitBias[],
@@ -42,8 +44,8 @@ export interface Slot0PrewarmHost {
 
 /**
  * Computes a deterministic 16-hex SHA-256 fingerprint over the loaded model identity,
- * static system prefix, and canonical core tool schemas so identical prefixes are never
- * re-prewarmed unnecessarily.
+ * static system prefix, and tool schemas so identical prefixes are never re-prewarmed
+ * unnecessarily.
  */
 export function computeSlot0PrewarmFingerprint(input: {
   readonly modelPath: string;
@@ -51,51 +53,140 @@ export function computeSlot0PrewarmFingerprint(input: {
   readonly systemPrompt: string;
   readonly tools?: readonly unknown[];
 }): string {
-  const staticSystem = splitStaticSystemPrefix(input.systemPrompt, {
-    includeDailyLines: false,
-  }).staticPrefix;
   const payload = JSON.stringify({
     model: input.modelPath || input.modelId,
-    systemPrompt: staticSystem,
+    systemPrompt: staticSystemOf(input.systemPrompt),
     tools: input.tools ?? [],
   });
   return createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 16);
 }
 
-/**
- * Builds the 1-token RAM-only `/v1/chat/completions` payload that warms slot 0's KV cache
- * with the immutable static system prompt + canonical core tool schemas (strictly excluding
- * volatile sub-day lines so Turn 1 hits warm KV cache immediately).
- */
-export function buildSlot0PrewarmPayload(input: {
-  readonly modelId: string;
-  readonly systemPrompt: string;
-  readonly tools?: readonly unknown[];
-}): { readonly payload: Record<string, unknown>; readonly staticSystemPrompt: string } {
-  const staticSystemPrompt = splitStaticSystemPrefix(input.systemPrompt, {
-    includeDailyLines: false,
-  }).staticPrefix;
-  const tools = input.tools ?? [];
-  const payload: Record<string, unknown> = {
-    model: input.modelId,
-    messages: [
-      { role: "system", content: staticSystemPrompt },
-      { role: "user", content: "." },
-    ],
-    ...(tools.length > 0 ? { tools } : {}),
-    max_tokens: 1,
-    temperature: 0,
-    stream: false,
-  };
-  return { payload, staticSystemPrompt };
+/** Without the lines that change within the day: those go with his message. */
+function staticSystemOf(systemPrompt: string): string {
+  return splitStaticSystemPrefix(systemPrompt, { includeDailyLines: false }).staticPrefix;
 }
 
 /**
- * Warms slot 0's KV prefix AND pre-populates the per-model `FIRST_PERSON_WORDS` `/tokenize`
- * cache concurrently in RAM only (zero disk writes, zero plaintext leaks).
+ * A step that has the server read what his next message goes on from. It asks for one token, and
+ * no tool can be called. What he writes takes the place of the last message; all before it is
+ * what the server will find read.
+ */
+function stepBeforeHisMessage(
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal?: AbortSignal,
+): ManagedLlamaChatStepInput {
+  const { tools = [], history = [], options } = start;
+  return {
+    model: start.modelId?.trim() || conn.modelId,
+    messages: [
+      { role: "system", content: staticSystemOf(start.systemPrompt) },
+      ...history,
+      { role: "user", content: "." },
+    ],
+    tools,
+    toolChoice: tools.length > 0 ? "none" : undefined,
+    options: { ...options, maxTokens: 1, temperature: 0, signal },
+    nameMap: buildOpenAiToolNameMap([]),
+    beforeFirstMessage: history.length === 0,
+  };
+}
+
+/** That step, with the conversation made to fit as it will be for his message. */
+async function stepThatFits(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal?: AbortSignal,
+): Promise<ManagedLlamaChatStepInput | null> {
+  const step = stepBeforeHisMessage(conn, start, signal);
+  const promptTokens = promptTokensOf(conn, host.fetchImpl);
+  const limits = limitsOf(conn, start);
+  const fixed = promptTokens.fixed(step.messages, step.tools);
+  const instructions = step.messages.slice(0, 1);
+  const room =
+    mostOfRequest(limits, fixed !== null) -
+    (fixed ?? promptTokens.count(instructions, step.tools));
+  const spare = spareForHisWords(start.history ?? [], room);
+  const { messages, estimatedTokens } = await fitRequest(
+    promptTokens,
+    step.messages,
+    step.tools,
+    { ...limits, spare },
+    signal,
+  );
+  // Her instructions and tools alone can be too much for a small context.
+  return fixed !== null && estimatedTokens >= limits.contextTokens ? null : { ...step, messages };
+}
+
+function limitsOf(conn: RunningConnection, start: Slot0PrewarmSpec): RequestLimits {
+  return {
+    contextTokens: start.contextTokens ?? Math.max(2_048, conn.contextSize),
+    replyTokens: start.options?.maxTokens,
+    preRotCeilingTokens: start.options?.preRotCeilingTokens,
+  };
+}
+
+async function runReading(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  step: ManagedLlamaChatStepInput,
+): Promise<void> {
+  const metrics = newStepMetrics(conn);
+  await host.runChatStep(conn, { ...step, captureStepMetrics: metrics });
+  const { cacheN, promptN } = metrics.timings ?? { cacheN: null, promptN: null };
+  if (cacheN !== null && promptN !== null) {
+    promptTokensOf(conn, host.fetchImpl).note(step.messages, step.tools, cacheN + promptN);
+  }
+}
+
+/** Has it read what his message goes on from. Where a conversation is cut takes the server's count. */
+async function readStart(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { messages, tools } = stepBeforeHisMessage(conn, start);
+  const promptTokens = promptTokensOf(conn, host.fetchImpl);
+  const mayBeCut =
+    promptTokens.count(messages, tools) > mostOfRequest(limitsOf(conn, start), false);
+  if (mayBeCut && start.history?.length && promptTokens.fixed(messages, tools) === null) {
+    await runReading(host, conn, stepBeforeHisMessage(conn, { ...start, history: [] }, signal));
+  }
+  const step = await stepThatFits(host, conn, start, signal);
+  if (step) await runReading(host, conn, step);
+}
+
+/**
+ * Has the server read ahead what his next message goes on from, if that is not what it has read
+ * already. Never in hands-off, beside a game or during a turn; false when it was not done, or when
+ * he wrote before the end.
+ */
+export async function readAheadIfIdle(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted || host.isEffectiveHandsOff() || host.isGpuBusy()) return false;
+  try {
+    const step = await stepThatFits(host, conn, start, signal);
+    if (!step || signal.aborted) return false;
+    if (!chatSlotOf(conn).hasRead(step.messages, step.tools)) await runReading(host, conn, step);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Has the server read the start of his next message, in RAM only (zero disk writes, zero
+ * plaintext leaks), and pre-populates the per-model `FIRST_PERSON_WORDS` `/tokenize` cache.
  *
- * Strictly skipped when Hands-Off / privacy lock is active, when a game holds the GPU, or
- * when a real chat turn is already active, and aborts cleanly if preempted by an incoming turn.
+ * Skipped when Hands-Off / privacy lock is active, when a game holds the GPU, when a real chat
+ * turn is already active, and when the conversation is in the server already; given up when his
+ * message comes, which goes on from what was read until then.
  */
 export async function executeSlot0PrefixPrewarm(
   host: Slot0PrewarmHost,
@@ -105,7 +196,6 @@ export async function executeSlot0PrefixPrewarm(
     readonly signal?: AbortSignal;
     readonly force?: boolean;
     readonly warmTokenize?: boolean;
-    readonly timeoutMs?: number;
   } = {},
 ): Promise<Slot0PrewarmResult> {
   const startedAt = performance.now();
@@ -123,65 +213,49 @@ export async function executeSlot0PrefixPrewarm(
   if (options.signal?.aborted) {
     return { warmed: false, skippedReason: "aborted", elapsedMs: elapsed() };
   }
-  if (!spec || !spec.systemPrompt.trim()) {
+  if (!spec || !staticSystemOf(spec.systemPrompt).trim()) {
     return { warmed: false, skippedReason: "empty-prompt", elapsedMs: elapsed() };
   }
 
   const tools = spec.tools ?? [];
-  const { payload, staticSystemPrompt } = buildSlot0PrewarmPayload({
-    modelId: spec.modelId?.trim() || conn.modelId,
-    systemPrompt: spec.systemPrompt,
-    tools,
-  });
-  if (!staticSystemPrompt.trim()) {
-    return { warmed: false, skippedReason: "empty-prompt", elapsedMs: elapsed() };
-  }
-
+  const chat = chatSlotOf(conn);
   const fingerprint = computeSlot0PrewarmFingerprint({
     modelPath: conn.modelPath,
     modelId: conn.modelId,
-    systemPrompt: staticSystemPrompt,
+    systemPrompt: spec.systemPrompt,
     tools,
   });
-  if (options.force !== true && host.getLastPrewarmedPrefixFingerprint() === fingerprint) {
-    return {
-      warmed: true,
-      skippedReason: "already-warm",
-      prefixFingerprint: fingerprint,
-      tokenizeWarmed: false,
-      elapsedMs: elapsed(),
-    };
+  if (options.force !== true) {
+    const skippedReason = chat.holdsConversation()
+      ? "holds-conversation"
+      : chat.holdsAnything() && host.getLastPrewarmedPrefixFingerprint() === fingerprint
+        ? "already-warm"
+        : null;
+    if (skippedReason) {
+      return {
+        warmed: true,
+        skippedReason,
+        prefixFingerprint: fingerprint,
+        tokenizeWarmed: false,
+        elapsedMs: elapsed(),
+      };
+    }
   }
 
-  const timeoutSignal = AbortSignal.timeout(
-    Math.max(500, Math.trunc(options.timeoutMs ?? DEFAULT_SLOT0_PREWARM_TIMEOUT_MS)),
-  );
-  const combinedSignal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
-
-  const shouldWarmTokenize = options.warmTokenize !== false;
   let tokenizeWarmed = false;
-  const tokenizeTask = shouldWarmTokenize
-    ? host
-        .resolveWordLogitBias(conn, FIRST_PERSON_WORDS, combinedSignal)
-        .then((biasMap) => {
-          tokenizeWarmed = Object.keys(biasMap).length > 0;
-        })
-        .catch(() => undefined)
-    : Promise.resolve();
+  const tokenizeTask =
+    options.warmTokenize !== false
+      ? host
+          .resolveWordLogitBias(conn, FIRST_PERSON_WORDS, options.signal)
+          .then((biasMap) => {
+            tokenizeWarmed = Object.keys(biasMap).length > 0;
+          })
+          .catch(() => undefined)
+      : Promise.resolve();
 
   try {
-    const [res] = await Promise.all([
-      host.postChatCompletion(conn, payload, combinedSignal, "application/json", {
-        enableThinking: false,
-        slotId: CHAT_SLOT_ID,
-        cachePrompt: true,
-      }),
-      tokenizeTask,
-    ]);
-    await res.text().catch(() => "");
-    if (combinedSignal.aborted || host.isEffectiveHandsOff()) {
+    await Promise.all([readStart(host, conn, spec, options.signal), tokenizeTask]);
+    if (options.signal?.aborted || host.isEffectiveHandsOff()) {
       return { warmed: false, skippedReason: "aborted", elapsedMs: elapsed() };
     }
     host.setLastPrewarmedPrefixFingerprint(fingerprint);
@@ -191,10 +265,11 @@ export async function executeSlot0PrefixPrewarm(
       tokenizeWarmed,
       elapsedMs: elapsed(),
     };
-  } catch {
-    if (combinedSignal.aborted) {
+  } catch (error) {
+    if (options.signal?.aborted) {
       return { warmed: false, skippedReason: "aborted", elapsedMs: elapsed() };
     }
+    console.warn("[llama-server] the start of his message was not read ahead:", error);
     return { warmed: false, skippedReason: "error", elapsedMs: elapsed() };
   }
 }

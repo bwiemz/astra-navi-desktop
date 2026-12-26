@@ -799,7 +799,19 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
   it(
     "§2.5 exposes fleet approvals on Station web/phone/watch surfaces, queues approvals taken while locked, and verifies Watch/XR wiring",
     async () => {
-      // (a) Verify Watch 401 -> phone relay fallback helper and callers exist.
+      // (a) What the watch cannot bring to the PC itself goes over the phone, on each of these ways.
+      /** The part of `source` from `start` up to `end`, in which these stand one after the other. */
+      const goes = (source: string, start: string, end: string, ...steps: string[]): void => {
+        const from = source.indexOf(start);
+        const to = source.indexOf(end, from + start.length);
+        expect(from, start).toBeGreaterThan(-1);
+        expect(to, `${start} ... ${end}`).toBeGreaterThan(from);
+        let rest = source.slice(from, to);
+        for (const step of steps) {
+          expect(rest, `${start}: ${step}`).toContain(step);
+          rest = rest.slice(rest.indexOf(step) + step.length);
+        }
+      };
       const watchClientSrc = await readFile(
         join(process.cwd(), "wear-app/java/app/astranavi/watch/WatchStationClient.java"),
         "utf8",
@@ -809,12 +821,24 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
         join(process.cwd(), "wear-app/java/app/astranavi/watch/WatchMainActivity.java"),
         "utf8",
       );
-      expect(watchMainSrc.match(/shouldFallbackToPhoneRelay/g)?.length).toBeGreaterThanOrEqual(3);
+      const answer = "if (direct.ok || !WatchStationClient.shouldFallbackToPhoneRelay(direct.httpStatus))";
+      const end = "\n    }\n";
+      goes(watchMainSrc, "ApprovalResult submitApproval(", end, "respondApproval(", answer, "WearPhoneRelayClient.relayApproval(");
+      goes(watchMainSrc, "ApprovalResult submitRecoveryDecision(", end, "respondRecovery(", answer, "WearPhoneRelayClient.relayRecoveryDecision(");
+      // Words only when the PC was not reached: a no of the PC is not got around over the phone.
+      expect(watchClientSrc).toMatch(/mayGoOverPhone\(PttResult direct\)\s*\{\s*return !direct\.ok && direct\.httpStatus == 0;/);
+      goes(watchMainSrc, "void sendTextPttAsync(", end, "sendPushToTalkText(", "mayGoOverPhone(direct)", "WearPhoneRelayClient.relayPttText(");
       const watchReceiverSrc = await readFile(
         join(process.cwd(), "wear-app/java/app/astranavi/watch/WatchActionReceiver.java"),
         "utf8",
       );
-      expect(watchReceiverSrc.match(/shouldFallbackToPhoneRelay/g)?.length).toBeGreaterThanOrEqual(3);
+      const onAction = (name: string, ...steps: string[]): void =>
+        goes(watchReceiverSrc, `${name}.equals(action)`, ".equals(action)", ...steps);
+      onAction("ACTION_DECIDE_RECOVERY", "respondRecovery(", "shouldFallbackToPhoneRelay(", "!(allow && pcOnly)", "relayRecoveryDecision(");
+      onAction("ACTION_APPROVE", "respondApproval(", "shouldFallbackToPhoneRelay(", "!(allow && pcOnly)", "relayApproval(");
+      onAction("ACTION_DISMISS", "sendContinuityDismiss(", "if (!synced)", "relayDismiss(");
+      onAction("ACTION_PRESENCE_HEARTBEAT", "sendWatchPresenceHeartbeat(", "if (!ok)", "relayPresence(");
+      onAction("ACTION_PTT", "sendPushToTalkText(", "mayGoOverPhone(res)", "relayPttText(");
 
       // (b) Verify XR accepts both astranavi:// and astranavi-xr:// links, provides manual code entry, and docs match.
       const xrManifest = await readFile(join(process.cwd(), "xr-app/AndroidManifest.xml"), "utf8");

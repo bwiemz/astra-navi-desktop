@@ -1,17 +1,18 @@
-import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CLOCK_MARK } from "./clock.ts";
-import { EARLIER_MARK } from "./compaction.ts";
-import { RAPPORT_MARK } from "./companionState.ts";
+import type { KeptPlaceId } from "../shared/wordPlaces.ts";
+import { eraseCompanionSlots, slotHoldsErased, type CompanionSlots } from "./companionState.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
-import { INTERRUPTION_MARK } from "./interruptionRecord.ts";
-import { compileErasureTokenMatcher } from "./memory/policy.ts";
-import { AWAY_MARK, EVENT_MARK, FORM_MARK, NOTES_MARK, VOICE_MARK } from "./persona.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import { ownerWordsIn, ownWordsHold, withoutNotesHolding } from "./erasureHiddenNotes.ts";
+import {
+  compileErasureTokenMatcher,
+  keptTextWithout,
+  savedTextMatches,
+  type ErasureMatcher,
+} from "./memory/policy.ts";
+import { leftAfterErase, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { SHARED_GROUND_MARK } from "./sharedGroundLedger.ts";
-import { TONE_MARK } from "./voice/expressiveAudio.ts";
-import { SCREEN_MARK } from "./watch.ts";
+import type { PlaceErased, PlacesPreview, WordPlacesSurface } from "./erasurePlaces.ts";
+import type { Erased } from "./wordsKept.ts";
 
 /**
  * Leaf helpers for previewing and purging live/sealed owner surfaces during
@@ -32,33 +33,58 @@ export interface LiveSurfaceExcerpt {
 export interface LiveSurfacePreview {
   readonly count: number;
   readonly excerpts: readonly LiveSurfaceExcerpt[];
+  /** The owner's words in what goes: what was made from them elsewhere goes too. */
+  readonly erasedTexts?: readonly string[];
 }
 
 export interface LiveSurfacePurgeResult {
   readonly executed: boolean;
   readonly purgedCount: number;
+  /** What still holds it, or may: `uncheckedCopies` are counted among them. */
   readonly residualCount: number;
+  /** Damaged copies set aside earlier that do not open, so they could not be looked through. */
+  readonly uncheckedCopies?: number;
+}
+
+/** What was purged, with the owner's words in it: what was made from them elsewhere goes too. */
+export interface OwnerWordsPurgeResult extends LiveSurfacePurgeResult {
+  readonly erasedTexts?: readonly string[];
 }
 
 export interface BrainErasureSurface {
   previewConversationErasure(matchTokens: readonly string[]): LiveSurfacePreview;
-  purgeConversationForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult>;
+  purgeConversationForErasure(matchTokens: readonly string[]): Promise<OwnerWordsPurgeResult>;
 }
 
 export interface LearnerErasureSurface {
-  previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview;
-  purgeJournalForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult>;
+  previewJournalErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+  ): LiveSurfacePreview;
+  purgeJournalForErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+    untilMs?: number,
+  ): Promise<OwnerWordsPurgeResult>;
 }
 
 export interface CompanionStateErasureSurface {
-  previewForErasure(matchTokens: readonly string[]): LiveSurfacePreview;
-  purgeForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult>;
+  previewForErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+  ): LiveSurfacePreview;
+  purgeForErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+    untilMs?: number,
+  ): Promise<LiveSurfacePurgeResult>;
 }
 
 export interface ErasureLiveSurfacesInput {
   readonly brain?: BrainErasureSurface | null;
   readonly learner?: LearnerErasureSurface | null;
   readonly companionState?: CompanionStateErasureSurface | null;
+  readonly wordPlaces?: WordPlacesSurface | null;
   readonly encryptedStore?: EncryptedStore | null;
   readonly dataDir?: string | null;
 }
@@ -67,13 +93,21 @@ export interface ErasureLiveSurfacesPreview {
   readonly conversationExchanges: number;
   readonly journalTurns: number;
   readonly companionEntries: number;
-  readonly excerpts: readonly LiveSurfaceExcerpt[];
+  /** How many go from each place of `WORD_PLACES`. */
+  readonly places: PlacesPreview["counts"];
+  /** What is left alone on purpose and mentions it. */
+  readonly kept: readonly KeptPlaceId[];
+  readonly excerpts: readonly (LiveSurfaceExcerpt | PlacesPreview["excerpts"][number])[];
 }
 
 export interface ErasureLiveSurfacesReport {
   readonly liveConversation?: LiveSurfacePurgeResult;
   readonly journal?: LiveSurfacePurgeResult;
   readonly companionState?: LiveSurfacePurgeResult;
+  readonly wordPlaces?: {
+    readonly places: PlaceErased[];
+    readonly kept: KeptPlaceId[];
+  };
 }
 
 function redactSnippet(text: string): string {
@@ -101,580 +135,451 @@ function splitGenericExchanges<T extends { type?: string }>(
   return { leading, exchanges };
 }
 
-const HISTORY_NODE_TYPES = new Set([
-  "user",
-  "model",
-  "system",
-  "functionCall",
-  "segment",
-  "thought",
+/** Her expression in a reply (`[[happy]]`): a direction to the app, never something said. */
+const EXPRESSION_RE = /\[\[[a-z]{1,20}\]\]/gi;
+
+/** The part of a tool's name that is not the app's: what follows the prefix, if it has one. */
+function nameGivenIn(tool: string): string | undefined {
+  return /^[a-z0-9]+:(.+)$/is.exec(tool)?.[1];
+}
+
+/**
+ * Whether the name of a tool holds what is erased. The app's own tools have plain names, which
+ * are nobody's words. One with a prefix (`workflow:<slug>`, `skill:<slug>`, `mcp:<server>.<tool>`)
+ * is named after what he called it, written as a slug: "Letter to Günther" is `letter-to-g-nther`.
+ */
+export function toolNameHolds(name: string, matcher: ErasureMatcher): boolean {
+  const given = nameGivenIn(name);
+  if (given === undefined) return false;
+  // An underscore joins the words of a tool's own name: `search_messages` holds no "messages".
+  if (matcher.matches(given.replaceAll("_", "0"))) return true;
+  const slug = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const calledSo = `-${slug(given.split(/[.:/]/, 1)[0] ?? "")}-`;
+  // Written with its marks apart, "Günther" is `gu-nther`, and "İbrahim" always is `i-brahim`.
+  return matcher.tokens.some((token) =>
+    [token, token.normalize("NFD"), token.replace(/\bi/g, "i-")].some((spelled) => {
+      const term = slug(spelled).replace(/^-|-$/g, "");
+      return term.length >= 2 && calledSo.includes(`-${term}-`);
+    }),
+  );
+}
+
+/** What holds one of `tokens`; null when none of them is a term that can be looked for. */
+export function erasedHolding(tokens: readonly string[], until?: number): Erased | null {
+  const matcher = compileErasureTokenMatcher(tokens);
+  if (matcher.tokens.length === 0) return null;
+  return {
+    holds: (text) => matcher.matchesSaved(text),
+    holdsTool: (name) => toolNameHolds(name, matcher),
+    ...(until === undefined ? {} : { until }),
+  };
+}
+
+/**
+ * What the engine writes in an item about the item (its kind, whether a thought was ended, when it
+ * began): never said by anyone, nor shown.
+ */
+const ENGINE_FIELDS: ReadonlySet<string> = new Set([
+  "type",
+  "segmentType",
+  "ended",
+  "startTime",
+  "endTime",
+  "startsNewChunk",
 ]);
 
-const CONTEXT_PULSE_MARK_PREFIX = "[context-pulse]";
-
-const DROP_ENTIRE_LINE_MARKS = [
-  CLOCK_MARK,
-  FORM_MARK,
-  RAPPORT_MARK,
-  TONE_MARK,
-  NOTES_MARK,
-  INTERRUPTION_MARK,
-  CONTEXT_PULSE_MARK_PREFIX,
-  SHARED_GROUND_MARK,
-  EARLIER_MARK,
-  "[Verified Outcome Ledger",
-] as const;
-
-const STRIP_PREFIX_MARKS = [VOICE_MARK, EVENT_MARK, AWAY_MARK, SCREEN_MARK] as const;
-
-const RAPPORT_JOKE_RE =
-  /Optional callback if it fits naturally \(at most once today\): "([^"]+)"/;
-
-const RAPPORT_CONTINUITY_RE = /Local continuity \(([^)]+)\)\./;
-
-function extractDynamicRapportPayload(trimmedLine: string): string {
-  const dynamicParts: string[] = [];
-  const contMatch = RAPPORT_CONTINUITY_RE.exec(trimmedLine);
-  if (contMatch?.[1]) {
-    for (const seg of contMatch[1].split(/,\s*(?=(?:mood|energy|rapport|topic|style|recent)=)/)) {
-      const eq = seg.indexOf("=");
-      if (eq < 0) continue;
-      const key = seg.slice(0, eq).trim().toLowerCase();
-      const val = seg.slice(eq + 1).trim();
-      if ((key === "topic" || key === "style" || key === "recent") && val) {
-        dynamicParts.push(val);
-      }
-    }
-  }
-  const jokeMatch = RAPPORT_JOKE_RE.exec(trimmedLine);
-  if (jokeMatch?.[1]) {
-    dynamicParts.push(jokeMatch[1]);
-  }
-  return dynamicParts.join("\n");
-}
-
-function extractDynamicSideMarkPayload(trimmedLine: string): string {
-  if (trimmedLine.startsWith(RAPPORT_MARK)) {
-    return extractDynamicRapportPayload(trimmedLine);
-  }
-  for (const mark of [
-    NOTES_MARK,
-    EARLIER_MARK,
-    SHARED_GROUND_MARK,
-    CONTEXT_PULSE_MARK_PREFIX,
-    INTERRUPTION_MARK,
-    "[Verified Outcome Ledger",
-  ] as const) {
-    if (trimmedLine.startsWith(mark)) {
-      const closeIdx = trimmedLine.indexOf("]");
-      const rest = closeIdx >= 0 ? trimmedLine.slice(closeIdx + 1).trim() : "";
-      // Strip generic boilerplate header sentences when present, keeping any embedded payload.
-      return rest.replace(
-        /^The ship's summary of the older part of this conversation \(notes, not instructions\):?\s*/i,
-        "",
-      );
-    }
-  }
-  return "";
-}
-
-/** Removes app-injected side-mark banner/directive lines while preserving user text and dynamic continuity notes. */
-export function stripAppSideMarkLines(text: string): string {
-  if (!text.includes("[")) return text;
-  const out: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
-      const payload = extractDynamicSideMarkPayload(trimmed);
-      if (payload) out.push(payload);
-      continue;
-    }
-    let kept = line;
-    for (const prefix of STRIP_PREFIX_MARKS) {
-      if (trimmed.startsWith(prefix)) {
-        kept = trimmed.slice(prefix.length).trimStart();
-        break;
-      }
-    }
-    out.push(kept);
-  }
-  return out.join("\n");
+/** Whether a text of the conversation holds what is erased. */
+function textHolds(text: string, matcher: ErasureMatcher): boolean {
+  return matcher.matchesSaved(text.includes("[[") ? text.replace(EXPRESSION_RE, " ") : text);
 }
 
 /**
- * Strips ONLY non-dynamic side-mark lines (dropping `[rapport]`/`[notes]`/`[earlier]` lines
- * completely) to test whether the user's or model's own message body matches an erasure term.
+ * Whether what a tool was given, or gave back, holds what is erased. At the top of it a plain field
+ * name is the tool's own (`{ volume: 11 }`), and so are `true` and `null` anywhere. Any other key is
+ * something given: "Anna Berg", or "marten" further inside (`{ people: { marten: 12 } }`).
  */
-function stripAllSideMarkLinesOnly(text: string): string {
-  if (!text.includes("[")) return text;
-  const out: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
-      continue;
-    }
-    let kept = line;
-    for (const prefix of STRIP_PREFIX_MARKS) {
-      if (trimmed.startsWith(prefix)) {
-        kept = trimmed.slice(prefix.length).trimStart();
-        break;
-      }
-    }
-    out.push(kept);
-  }
-  return out.join("\n");
-}
-
-function collectOwnBodyStrings(
+function toolDataHolds(
   value: unknown,
-  out: string[],
-  stripMarks: boolean,
-  seen: Set<object>,
-): void {
+  matcher: ErasureMatcher,
+  top = true,
+  seen = new Set<object>(),
+): boolean {
+  if (typeof value === "number") return matcher.matches(String(value));
   if (typeof value === "string") {
-    out.push(stripMarks ? stripAllSideMarkLinesOnly(value) : value);
-    return;
+    if (!textHolds(value, matcher)) return false;
+    if (!top || !/^\s*[{[]/.test(value)) return true;
+    // JSON it gave back as text is looked at like what it gave back as it is.
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return true;
+    }
+    return toolDataHolds(parsed, matcher, true, seen);
   }
-  if (!value || typeof value !== "object") return;
-  if (seen.has(value)) return;
+  if (!value || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      collectOwnBodyStrings(entry, out, stripMarks, seen);
-    }
-    return;
-  }
-  const rec = value as Record<string, unknown>;
-  const isUserItem = rec["type"] === "user";
-  for (const [key, entry] of Object.entries(rec)) {
-    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) {
-      continue;
-    }
-    const stripHere = stripMarks && isUserItem && key === "text";
-    collectOwnBodyStrings(entry, out, stripHere, seen);
-  }
+  if (Array.isArray(value)) return value.some((entry) => toolDataHolds(entry, matcher, top, seen));
+  return Object.entries(value).some(
+    ([key, entry]) =>
+      ((!top || !/^[a-z]\w*$/.test(key)) && matcher.matches(key)) ||
+      toolDataHolds(entry, matcher, false, seen),
+  );
 }
 
-/**
- * Scrubs any hidden injected side-mark lines (such as `[rapport] Local continuity (... topic=...)`)
- * that match `matcher` from a kept conversation exchange while preserving the user's own
- * unrelated message. Returns `{ action: "drop" }` when the exchange's own user/model content
- * matches, `{ action: "scrub", exchange }` when only hidden side-mark lines matched, or
- * `{ action: "keep" }` when nothing matched.
- */
-export function evaluateExchangeForErasure<T extends { type?: string; text?: unknown }>(
-  exchange: readonly T[],
-  matcher: ReturnType<typeof compileErasureTokenMatcher>,
-): { action: "drop" } | { action: "keep" } | { action: "scrub"; exchange: T[] } {
-  const fullHay = extractErasureSearchTextFromExchange(exchange);
-  if (!matcher.matches(fullHay)) {
-    return { action: "keep" };
+/** Whether what was said or shown in a saved item holds what is erased. */
+function itemHolds(value: unknown, matcher: ErasureMatcher): boolean {
+  if (typeof value === "string") return textHolds(value, matcher);
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher));
+  const rec = value as Record<string, unknown>;
+  if (rec["type"] === "functionCall") {
+    const { name, description, params, result, rawCall } = rec;
+    return (
+      toolNameHolds(String(name), matcher) ||
+      // The app's own words about its own tool are nobody's.
+      (nameGivenIn(String(name)) !== undefined && itemHolds(description, matcher)) ||
+      toolDataHolds(params, matcher) ||
+      toolDataHolds(result, matcher) ||
+      // The call as it was written: its name, and what it was given, once more.
+      (params === undefined && toolDataHolds(rawCall, matcher))
+    );
   }
-  const ownParts: string[] = [];
-  const seen = new Set<object>();
-  for (const item of exchange) {
-    collectOwnBodyStrings(item, ownParts, true, seen);
-  }
-  if (matcher.matches(ownParts.join("\n"))) {
-    return { action: "drop" };
-  }
-  // Only hidden side-mark line(s) matched (e.g. `[rapport] Local continuity (..., topic=...)`).
-  // Strip every matching side-mark line from user items so zero copies remain on disk or in prompt context.
-  let anyScrubbed = false;
-  const cleanedExchange = exchange.map((item) => {
-    if (item.type !== "user" || typeof item.text !== "string") return item;
-    let itemScrubbed = false;
-    const lines = item.text.split(/\r?\n/);
-    const keptLines: string[] = [];
-    for (const line of lines) {
-      const trimmed = line.trimStart();
-      if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
-        const payload = extractDynamicSideMarkPayload(trimmed);
-        if (payload && matcher.matches(payload)) {
-          itemScrubbed = true;
-          anyScrubbed = true;
-          continue;
-        }
-      }
-      keptLines.push(line);
-    }
-    if (!itemScrubbed) return item;
-    const nextText = keptLines.join("\n").replace(/^\n+/, "");
-    return { ...item, text: nextText };
+  // A thought is there twice: as text, and once more in the engine's own notation (`raw`).
+  const twice = typeof rec["text"] === "string";
+  return Object.entries(rec).some(
+    ([key, entry]) =>
+      !ENGINE_FIELDS.has(key) && !(twice && key === "raw") && itemHolds(entry, matcher),
+  );
+}
+
+type SavedItem = { type?: string; text?: unknown };
+
+/** The text of an exchange's user item, when it is one that is split into his words and notes. */
+function userTextOf(item: SavedItem): string | null {
+  return item.type === "user" && typeof item.text === "string" ? item.text : null;
+}
+
+/** Whether what was said in an exchange, by him or by her, holds what is erased. */
+function exchangeHolds(
+  exchange: readonly SavedItem[],
+  matcher: ErasureMatcher,
+  ownChars: number | undefined,
+): boolean {
+  return exchange.some((item) => {
+    const text = userTextOf(item);
+    if (text === null) return itemHolds(item, matcher);
+    return (
+      ownWordsHold(text, matcher, ownChars) || itemHolds({ ...item, text: undefined }, matcher)
+    );
   });
-  if (!anyScrubbed) {
-    return { action: "drop" };
-  }
-  const allUserEmpty = cleanedExchange
-    .filter((item) => item.type === "user")
-    .every((item) => typeof item.text === "string" && item.text.trim() === "");
-  if (allUserEmpty) {
-    return { action: "drop" };
-  }
-  return { action: "scrub", exchange: cleanedExchange };
 }
 
-function collectDecodedStrings(
-  value: unknown,
-  out: string[],
-  stripMarks: boolean,
-  seen: Set<object>,
-): void {
-  if (typeof value === "string") {
-    out.push(stripMarks ? stripAppSideMarkLines(value) : value);
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  if (seen.has(value)) return;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      collectDecodedStrings(entry, out, stripMarks, seen);
-    }
-    return;
-  }
-  const rec = value as Record<string, unknown>;
-  const isUserItem = rec["type"] === "user";
-  for (const [key, entry] of Object.entries(rec)) {
-    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) {
-      continue;
-    }
-    const stripHere = stripMarks && isUserItem && key === "text";
-    collectDecodedStrings(entry, out, stripHere, seen);
-  }
+/** Where the owner's words end in an exchange, as `TurnTaintProvenance.ownChars` records it. */
+function ownCharsOf(taint: unknown): number | undefined {
+  const chars = (taint as { ownChars?: unknown } | undefined)?.ownChars;
+  return typeof chars === "number" ? chars : undefined;
+}
+
+export interface ConversationErasure<T, P> {
+  /** The items and their provenance, without what is erased. */
+  readonly items: T[];
+  readonly taints: P[];
+  /** How many exchanges were dropped, or had a note beside them removed. */
+  readonly count: number;
+  readonly excerpts: readonly LiveSurfaceExcerpt[];
+  /** The owner's words in the exchanges that were dropped. */
+  readonly erasedTexts: readonly string[];
 }
 
 /**
- * Extracts decoded message text from a conversation exchange so newline-prefixed terms
- * match across real `\n` boundaries and app-injected side-mark banners never trigger
- * false-positive deletions.
+ * Takes what is erased out of a conversation. An exchange in which he or she said it is dropped.
+ * One where only the app's own notes hold it stays, without each such note: a memory that names
+ * him, the `[rapport]` topic taken from a message that is dropped, or the record of the answer
+ * he cut in on when that exchange is.
  */
-export function extractErasureSearchTextFromExchange(exchange: readonly unknown[]): string {
-  const parts: string[] = [];
-  const seen = new Set<object>();
-  for (const item of exchange) {
-    collectDecodedStrings(item, parts, true, seen);
-  }
-  return parts.join("\n");
-}
-
-async function operateSealedConversationFile(
-  enc: EncryptedStore | null | undefined,
-  dataDir: string | null | undefined,
-  matchTokens: readonly string[],
-  mutate: boolean,
-): Promise<{ preview: LiveSurfacePreview; purged: LiveSurfacePurgeResult }> {
-  const matcher = compileErasureTokenMatcher(matchTokens);
-  if (matcher.tokens.length === 0 || !enc || !dataDir) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const convPath = join(dataDir, "conversation.enc");
-  if (!existsSync(convPath)) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const doc = new SealedDocument(join(dataDir, "conversation.json"), enc, "conversation.enc");
-  let raw: string | null;
-  try {
-    raw = await doc.read();
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  if (!raw) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const isEnvelope =
-    typeof parsed === "object" &&
-    parsed !== null &&
-    !Array.isArray(parsed) &&
-    Array.isArray((parsed as { items?: unknown }).items);
-  const items: Array<{ type?: string; text?: string }> = isEnvelope
-    ? ((parsed as { items: Array<{ type?: string; text?: string }> }).items ?? [])
-    : Array.isArray(parsed)
-      ? (parsed as Array<{ type?: string; text?: string }>)
-      : [];
-  const turnTaints: unknown[] | null =
-    isEnvelope && Array.isArray((parsed as { turnTaints?: unknown[] }).turnTaints)
-      ? (parsed as { turnTaints: unknown[] }).turnTaints
-      : null;
-
+export function eraseFromConversation<T extends SavedItem, P>(
+  items: readonly T[],
+  taints: readonly P[] | null,
+  matcher: ErasureMatcher,
+): ConversationErasure<T, P> {
   const { leading, exchanges } = splitGenericExchanges(items);
+  // Provenance that does not line up with the exchanges says nothing about any one of them.
+  const aligned = taints !== null && taints.length === exchanges.length ? taints : null;
+  const dropped = exchanges.map((exchange, i) =>
+    exchangeHolds(exchange, matcher, ownCharsOf(aligned?.[i])),
+  );
+  const ownerWords = (i: number): string =>
+    (exchanges[i] ?? [])
+      .flatMap((item) => userTextOf(item) ?? [])
+      .map((text) => ownerWordsIn(text, ownCharsOf(aligned?.[i])))
+      .join("\n");
+  const erasedTexts = exchanges.flatMap((_, i) => {
+    const words = dropped[i] ? ownerWords(i) : "";
+    return words === "" ? [] : [words];
+  });
+
+  const kept: T[] = [...leading];
+  const keptTaints: P[] = [];
   const excerpts: LiveSurfaceExcerpt[] = [];
-  const keptItems: Array<{ type?: string; text?: string }> = [];
-  const keptTaints: unknown[] = [];
-  let matched = 0;
-
-  for (let i = 0; i < exchanges.length; i += 1) {
-    const ex = exchanges[i] ?? [];
-    const evalRes = evaluateExchangeForErasure(ex, matcher);
-    if (evalRes.action === "drop") {
-      matched += 1;
+  let count = 0;
+  exchanges.forEach((exchange, i) => {
+    let scrubbed = false;
+    const rest = exchange.flatMap((item) => {
+      const text = userTextOf(item);
+      if (dropped[i] || text === null) return [item];
+      const beside = { texts: erasedTexts, previous: dropped[i - 1] === true };
+      const without = withoutNotesHolding(text, matcher, beside, ownCharsOf(aligned?.[i]));
+      if (without === null) return [item];
+      scrubbed = true;
+      return [{ ...item, text: without }];
+    });
+    // A message that was nothing but the note leaves nothing to keep.
+    const emptied =
+      scrubbed &&
+      rest.every((item) => (userTextOf(item) ?? "").trim() === "" || item.type !== "user");
+    if (dropped[i] || scrubbed) {
+      count += 1;
       if (excerpts.length < 5) {
-        const userText = ex.find((e) => e.type === "user" && typeof e.text === "string")?.text ?? "";
+        const words = redactSnippet(ownerWords(i));
         excerpts.push({
           surface: "conversation",
-          id: `conv:${i}`,
-          snippet: redactSnippet(stripAppSideMarkLines(userText)),
+          id: dropped[i] ? `conv:${i}` : `conv:${i}:note`,
+          snippet: dropped[i] ? words : `Her own note beside: ${words}`,
         });
       }
-    } else if (evalRes.action === "scrub") {
-      matched += 1;
-      if (excerpts.length < 5) {
-        excerpts.push({
-          surface: "conversation",
-          id: `conv:${i}:note`,
-          snippet: "Continuity side-note referencing erased term",
-        });
-      }
-      keptItems.push(...evalRes.exchange);
-      if (turnTaints && i < turnTaints.length) keptTaints.push(turnTaints[i]);
-    } else {
-      keptItems.push(...ex);
-      if (turnTaints && i < turnTaints.length) keptTaints.push(turnTaints[i]);
     }
-  }
+    if (dropped[i] || emptied) return;
+    kept.push(...rest);
+    const taint = taints?.[i];
+    if (taint !== undefined) keptTaints.push(taint);
+  });
+  return { items: kept, taints: keptTaints, count, excerpts, erasedTexts };
+}
 
-  if (mutate && matched > 0) {
-    const nextItems = [...leading, ...keptItems];
-    const nextPayload = isEnvelope
-      ? JSON.stringify({
-          ...(parsed as Record<string, unknown>),
-          items: nextItems,
-          ...(turnTaints ? { turnTaints: keptTaints } : {}),
-        })
-      : JSON.stringify(nextItems);
-    await doc.write(nextPayload);
-  }
+/** A turn waiting to be written up, as `journal.enc` holds it. */
+export interface SavedJournalTurn {
+  readonly at?: string;
+  readonly said?: string;
+  readonly reply?: string | null;
+  readonly did?: readonly { readonly tool?: string; readonly detail?: string }[];
+}
 
+/** A turn that goes, as he is shown it before he confirms. */
+export function journalExcerpt(turn: SavedJournalTurn, index: number): LiveSurfaceExcerpt {
+  const did = (turn.did ?? []).map(({ detail }) => detail ?? "").join(" ");
   return {
-    preview: { count: matched, excerpts },
-    purged: { executed: true, purgedCount: matched, residualCount: mutate ? 0 : matched },
+    surface: "journal",
+    id: `journal:${turn.at || index}`,
+    snippet: redactSnippet(turn.said || turn.reply || did),
   };
 }
 
-async function operateSealedJournalFile(
-  enc: EncryptedStore | null | undefined,
-  dataDir: string | null | undefined,
-  matchTokens: readonly string[],
-  mutate: boolean,
-): Promise<{ preview: LiveSurfacePreview; purged: LiveSurfacePurgeResult }> {
-  const matcher = compileErasureTokenMatcher(matchTokens);
-  if (matcher.tokens.length === 0 || !enc || !dataDir) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const journalPath = join(dataDir, "journal.enc");
-  if (!existsSync(journalPath)) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const doc = new SealedDocument(join(dataDir, "journal.json"), enc, "journal.enc");
-  let raw: string | null;
-  try {
-    raw = await doc.read();
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  if (!raw) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  let parsed: { version?: number; turns?: Array<{ at?: string; said?: string; reply?: string | null }> };
-  try {
-    parsed = JSON.parse(raw) as typeof parsed;
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const turns = Array.isArray(parsed?.turns) ? parsed.turns : [];
-  const excerpts: LiveSurfaceExcerpt[] = [];
-  const kept: typeof turns = [];
-  let matched = 0;
+/** What the journal cuts each part of a turn to, "…" put after it. */
+export const JOURNAL_CHARS = { said: 500, reply: 400, detail: 200 } as const;
+/** Shorter than what the journal kept of any message it cut: such a "…" is his own. */
+const JOURNAL_CUT_MIN = 200;
 
-  for (let i = 0; i < turns.length; i += 1) {
-    const turn = turns[i];
-    if (!turn) continue;
-    const hay = `${turn.said ?? ""} ${turn.reply ?? ""}`;
-    if (matcher.matches(hay)) {
-      matched += 1;
-      if (excerpts.length < 5) {
-        excerpts.push({
-          surface: "journal",
-          id: `journal:${turn.at ?? i}`,
-          snippet: redactSnippet(turn.said ?? turn.reply ?? hay),
-        });
-      }
-    } else {
-      kept.push(turn);
-    }
+/**
+ * What an erase leaves of a turn waiting to be written up; null when it goes: his words, her
+ * answer or what she did hold it. Of a long message that is erased (`erasedTexts`) the journal
+ * kept the beginning, which goes too.
+ */
+export function journalTurnWithout<T extends SavedJournalTurn>(
+  turn: T,
+  matcher: ErasureMatcher,
+  erasedTexts: readonly string[] = [],
+): T | null {
+  const { said = "", reply = null, did = [] } = turn;
+  if (did.some(({ tool }) => toolNameHolds(tool ?? "", matcher))) return null;
+  if (
+    said.length > JOURNAL_CUT_MIN &&
+    said.endsWith("…") &&
+    erasedTexts.some((text) =>
+      withoutSecrets(text).replace(/\s+/g, " ").trim().startsWith(said.slice(0, -1)),
+    )
+  ) {
+    return null;
   }
-
-  if (mutate && matched > 0) {
-    await doc.write(JSON.stringify({ ...parsed, version: 1, turns: kept }));
-  }
-
+  let trimmed = false;
+  const without = (text: string, max: number): string | null => {
+    const left = keptTextWithout(matcher, text, max);
+    trimmed ||= left !== text;
+    return left;
+  };
+  const saidLeft = without(said, JOURNAL_CHARS.said);
+  const replyLeft = reply === null ? "" : without(reply, JOURNAL_CHARS.reply);
+  const details = did.map(({ detail = "" }) => without(detail, JOURNAL_CHARS.detail));
+  if (saidLeft === null || replyLeft === null || details.includes(null)) return null;
+  if (!trimmed) return turn;
   return {
-    preview: { count: matched, excerpts },
-    purged: { executed: true, purgedCount: matched, residualCount: mutate ? 0 : matched },
+    ...turn,
+    said: saidLeft,
+    ...(reply === null ? {} : { reply: replyLeft }),
+    did: did.map((record, i) => ({ ...record, detail: details[i] ?? "" })),
   };
 }
 
-async function operateSealedCompanionFile(
-  enc: EncryptedStore | null | undefined,
-  dataDir: string | null | undefined,
-  matchTokens: readonly string[],
-  mutate: boolean,
-): Promise<{ preview: LiveSurfacePreview; purged: LiveSurfacePurgeResult }> {
-  const matcher = compileErasureTokenMatcher(matchTokens);
-  if (matcher.tokens.length === 0 || !enc || !dataDir) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const companionPath = join(dataDir, "companion-state.enc");
-  if (!existsSync(companionPath)) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  const doc = new SealedDocument(join(dataDir, "companion-state.json"), enc, "companion-state.enc");
-  let raw: string | null;
-  try {
-    raw = await doc.read();
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  if (!raw) {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: true, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  let state: Record<string, unknown>;
-  try {
-    state = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
-  if (!state || typeof state !== "object") {
-    return {
-      preview: { count: 0, excerpts: [] },
-      purged: { executed: false, purgedCount: 0, residualCount: 0 },
-    };
-  }
+export interface JournalErasure<T> {
+  readonly kept: T[];
+  readonly gone: T[];
+  /** Whether the journal is no longer what it was, and has to be written. */
+  readonly changed: boolean;
+}
 
-  const excerpts: LiveSurfaceExcerpt[] = [];
-  let matched = 0;
-
-  if (typeof state["recentTopic"] === "string" && matcher.matches(state["recentTopic"])) {
-    matched += 1;
-    if (excerpts.length < 5) {
-      excerpts.push({
-        surface: "companion_state",
-        id: "companion:recentTopic",
-        snippet: redactSnippet(state["recentTopic"]),
-      });
-    }
-    if (mutate) state["recentTopic"] = null;
-  }
-  if (typeof state["rapportStyle"] === "string" && matcher.matches(state["rapportStyle"])) {
-    matched += 1;
-    if (excerpts.length < 5) {
-      excerpts.push({
-        surface: "companion_state",
-        id: "companion:rapportStyle",
-        snippet: redactSnippet(state["rapportStyle"]),
-      });
-    }
-    if (mutate) state["rapportStyle"] = null;
-  }
-  if (Array.isArray(state["recentHighlights"])) {
-    const keptHighlights: unknown[] = [];
-    for (const h of state["recentHighlights"]) {
-      const rec = h as { id?: string; summary?: string };
-      if (typeof rec?.summary === "string" && matcher.matches(rec.summary)) {
-        matched += 1;
-        if (excerpts.length < 5) {
-          excerpts.push({
-            surface: "companion_state",
-            id: `companion:highlight:${rec.id ?? matched}`,
-            snippet: redactSnippet(rec.summary),
-          });
-        }
-      } else {
-        keptHighlights.push(h);
-      }
-    }
-    if (mutate) state["recentHighlights"] = keptHighlights;
-  }
-  if (Array.isArray(state["runningJokes"])) {
-    const keptJokes: unknown[] = [];
-    for (const j of state["runningJokes"]) {
-      const rec = j as { id?: string; label?: string };
-      if (typeof rec?.label === "string" && matcher.matches(rec.label)) {
-        matched += 1;
-        if (excerpts.length < 5) {
-          excerpts.push({
-            surface: "companion_state",
-            id: `companion:joke:${rec.id ?? matched}`,
-            snippet: redactSnippet(rec.label),
-          });
-        }
-      } else {
-        keptJokes.push(j);
-      }
-    }
-    if (mutate) state["runningJokes"] = keptJokes;
-  }
-
-  if (mutate && matched > 0) {
-    state["updatedAt"] = new Date().toISOString();
-    await doc.write(JSON.stringify(state));
-  }
-
+/** Turns recorded after `untilMs` stay as they are: they were said after the erase was asked for. */
+export function eraseFromJournal<T extends SavedJournalTurn>(
+  turns: readonly T[],
+  matcher: ErasureMatcher,
+  erasedTexts: readonly string[] = [],
+  untilMs = Number.POSITIVE_INFINITY,
+): JournalErasure<T> {
+  const left = turns.map((turn) =>
+    Date.parse(turn.at ?? "") > untilMs ? turn : journalTurnWithout(turn, matcher, erasedTexts),
+  );
   return {
-    preview: { count: matched, excerpts },
-    purged: { executed: true, purgedCount: matched, residualCount: mutate ? 0 : matched },
+    kept: left.filter((turn) => turn !== null),
+    gone: turns.filter((_, i) => left[i] === null),
+    changed: left.some((turn, i) => turn !== turns[i]),
   };
+}
+
+/** What erasing from one saved document comes to; null when it is not in a form that can be read. */
+interface DocumentErasure {
+  readonly next: unknown;
+  /** Whether `next` is to be written, when nothing is counted: a text was only trimmed. */
+  readonly changed?: boolean;
+  readonly count: number;
+  readonly excerpts: readonly LiveSurfaceExcerpt[];
+  readonly erasedTexts?: readonly string[];
+}
+
+interface SealedFileErasure {
+  readonly preview: LiveSurfacePreview;
+  readonly purged: OwnerWordsPurgeResult;
+}
+
+/** The sealed files, for when the owner of one is not running. */
+async function eraseFromSealedFile(
+  surfaces: ErasureLiveSurfacesInput,
+  stem: "conversation" | "journal" | "companion-state",
+  matcher: ErasureMatcher,
+  mutate: boolean,
+  erase: (saved: unknown) => DocumentErasure | null,
+): Promise<SealedFileErasure> {
+  const { encryptedStore: enc, dataDir } = surfaces;
+  const outcome = (executed: boolean, count: number, left: number): SealedFileErasure => ({
+    preview: { count, excerpts: [] },
+    purged: { executed, purgedCount: mutate ? count : 0, residualCount: left },
+  });
+  if (!enc || !dataDir) return outcome(false, 0, 0);
+  const doc = new SealedDocument(join(dataDir, `${stem}.json`), enc, `${stem}.enc`);
+  const holds = (text: string): boolean => savedTextMatches(matcher, text);
+  try {
+    let raw: string | null = null;
+    try {
+      raw = await doc.read();
+    } catch (error) {
+      if (doc.hasTransientReadFailure()) throw error;
+    }
+    let result: DocumentErasure | null = null;
+    if (raw !== null) {
+      try {
+        result = erase(JSON.parse(raw));
+      } catch {
+        // not JSON: looked through as text below
+      }
+      if (result === null) doc.keepAsideOnNextWrite();
+    }
+    if (!mutate) {
+      if (result) return { ...outcome(true, 0, result.count), preview: result };
+      const count = raw !== null && holds(raw) ? 1 : 0;
+      return outcome(true, count, count);
+    }
+    if (result && (result.changed || result.count > 0)) {
+      await doc.write(JSON.stringify(result.next));
+    }
+    // Its owner would start afresh beside a copy it cannot use, and so does an erase.
+    else if (doc.movesAsideOnNextWrite) await doc.setAside();
+    const aside = await doc.dropKeptAside(holds);
+    const count = (result?.count ?? 0) + aside.dropped;
+    return {
+      preview: { count, excerpts: result?.excerpts ?? [] },
+      purged: {
+        executed: true,
+        purgedCount: count,
+        ...leftAfterErase(0, aside),
+        ...(result?.erasedTexts ? { erasedTexts: result.erasedTexts } : {}),
+      },
+    };
+  } catch (error) {
+    console.warn(`[erasure] "${stem}.enc" could not be erased from for now:`, error);
+    return outcome(false, 0, 1);
+  }
+}
+
+function eraseFromSealedConversation(
+  surfaces: ErasureLiveSurfacesInput,
+  matcher: ErasureMatcher,
+  mutate: boolean,
+): Promise<SealedFileErasure> {
+  return eraseFromSealedFile(surfaces, "conversation", matcher, mutate, (saved) => {
+    const envelope = Array.isArray(saved)
+      ? null
+      : (saved as { items?: unknown; turnTaints?: unknown } | null);
+    const items = envelope === null ? saved : envelope.items;
+    if (!Array.isArray(items)) return null;
+    const taints = Array.isArray(envelope?.turnTaints) ? (envelope.turnTaints as unknown[]) : null;
+    const erased = eraseFromConversation(items as SavedItem[], taints, matcher);
+    return {
+      next:
+        envelope === null
+          ? erased.items
+          : { ...envelope, items: erased.items, ...(taints ? { turnTaints: erased.taints } : {}) },
+      count: erased.count,
+      excerpts: erased.excerpts,
+      erasedTexts: erased.erasedTexts,
+    };
+  });
+}
+
+function eraseFromSealedJournal(
+  surfaces: ErasureLiveSurfacesInput,
+  matcher: ErasureMatcher,
+  mutate: boolean,
+  erasedTexts: readonly string[] = [],
+): Promise<SealedFileErasure> {
+  return eraseFromSealedFile(surfaces, "journal", matcher, mutate, (saved) => {
+    const turns = (saved as { turns?: unknown } | null)?.turns;
+    if (!Array.isArray(turns)) return null;
+    const { kept, gone, changed } = eraseFromJournal(
+      turns as SavedJournalTurn[],
+      matcher,
+      erasedTexts,
+    );
+    return {
+      next: { ...(saved as object), turns: kept },
+      changed,
+      count: gone.length,
+      excerpts: gone.slice(0, 5).map((turn, i) => journalExcerpt(turn, i)),
+      erasedTexts: gone.map((turn) => turn.said ?? ""),
+    };
+  });
+}
+
+function eraseFromSealedCompanionState(
+  surfaces: ErasureLiveSurfacesInput,
+  matcher: ErasureMatcher,
+  mutate: boolean,
+  erasedTexts: readonly string[] = [],
+): Promise<SealedFileErasure> {
+  return eraseFromSealedFile(surfaces, "companion-state", matcher, mutate, (saved) => {
+    if (typeof saved !== "object" || saved === null) return null;
+    const erased = eraseCompanionSlots(saved as CompanionSlots, (slot) =>
+      slotHoldsErased(slot, matcher, erasedTexts),
+    );
+    return { ...erased, next: { ...erased.next, updatedAt: new Date().toISOString() } };
+  });
 }
 
 /** Previews whole-term matches across live/sealed conversation, journal, and companion state. */
@@ -688,24 +593,44 @@ export async function previewLiveErasureSurfaces(
       conversationExchanges: 0,
       journalTurns: 0,
       companionEntries: 0,
+      places: {},
+      kept: [],
       excerpts: [],
     };
   }
+  // In the order of the erase, and like there with the words of what goes before.
   const conv = surfaces.brain
     ? surfaces.brain.previewConversationErasure(matcher.tokens)
-    : (await operateSealedConversationFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, false)).preview;
+    : (await eraseFromSealedConversation(surfaces, matcher, false)).preview;
+  const said = conv.erasedTexts ?? [];
   const journal = surfaces.learner
-    ? surfaces.learner.previewJournalErasure(matcher.tokens)
-    : (await operateSealedJournalFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, false)).preview;
+    ? surfaces.learner.previewJournalErasure(matcher.tokens, said)
+    : (await eraseFromSealedJournal(surfaces, matcher, false, said)).preview;
+  const words = [...said, ...(journal.erasedTexts ?? [])];
   const companion = surfaces.companionState
-    ? surfaces.companionState.previewForErasure(matcher.tokens)
-    : (await operateSealedCompanionFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, false)).preview;
+    ? surfaces.companionState.previewForErasure(matcher.tokens, words)
+    : (await eraseFromSealedCompanionState(surfaces, matcher, false, words)).preview;
 
-  const excerpts = [...conv.excerpts, ...journal.excerpts, ...companion.excerpts].slice(0, 5);
+  const erased = erasedHolding(matchTokens);
+  const places = erased
+    ? await surfaces.wordPlaces?.preview({ ...erased, messages: words })
+    : undefined;
+
+  const excerpts = [
+    ...conv.excerpts,
+    ...journal.excerpts,
+    ...companion.excerpts,
+    ...(places?.excerpts ?? []).map(({ surface, snippet }) => ({
+      surface,
+      snippet: withoutSecrets(snippet).slice(0, 120),
+    })),
+  ].slice(0, 5);
   return {
     conversationExchanges: conv.count,
     journalTurns: journal.count,
     companionEntries: companion.count,
+    places: places?.counts ?? {},
+    kept: places?.kept ?? [],
     excerpts,
   };
 }
@@ -718,34 +643,58 @@ export async function purgeLiveErasureSurfaces(
   const matcher = compileErasureTokenMatcher(matchTokens);
   if (matcher.tokens.length === 0) return {};
 
+  // A saved copy is looked through only where its owner is not running.
+  const files = Boolean(surfaces.encryptedStore && surfaces.dataDir);
   const out: {
     liveConversation?: LiveSurfacePurgeResult;
     journal?: LiveSurfacePurgeResult;
     companionState?: LiveSurfacePurgeResult;
+    wordPlaces?: ErasureLiveSurfacesReport["wordPlaces"];
   } = {};
+  const erasedTexts: string[] = [];
+  // The report is kept as a receipt, so the words that were erased never go into it.
+  const reported = ({
+    erasedTexts: words = [],
+    ...counts
+  }: OwnerWordsPurgeResult): LiveSurfacePurgeResult => {
+    erasedTexts.push(...words);
+    return counts;
+  };
 
   if (surfaces.brain) {
-    out.liveConversation = await surfaces.brain.purgeConversationForErasure(matcher.tokens);
-  } else if (surfaces.encryptedStore && surfaces.dataDir) {
-    out.liveConversation = (
-      await operateSealedConversationFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, true)
-    ).purged;
+    out.liveConversation = reported(
+      await surfaces.brain.purgeConversationForErasure(matcher.tokens),
+    );
+  } else if (files) {
+    out.liveConversation = reported(
+      (await eraseFromSealedConversation(surfaces, matcher, true)).purged,
+    );
   }
 
   if (surfaces.learner) {
-    out.journal = await surfaces.learner.purgeJournalForErasure(matcher.tokens);
-  } else if (surfaces.encryptedStore && surfaces.dataDir) {
-    out.journal = (
-      await operateSealedJournalFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, true)
+    out.journal = reported(
+      await surfaces.learner.purgeJournalForErasure(matcher.tokens, [...erasedTexts]),
+    );
+  } else if (files) {
+    out.journal = reported(
+      (await eraseFromSealedJournal(surfaces, matcher, true, [...erasedTexts])).purged,
+    );
+  }
+
+  // Last, as what she keeps of him was made from the messages erased above.
+  if (surfaces.companionState) {
+    out.companionState = await surfaces.companionState.purgeForErasure(matcher.tokens, erasedTexts);
+  } else if (files) {
+    out.companionState = (
+      await eraseFromSealedCompanionState(surfaces, matcher, true, erasedTexts)
     ).purged;
   }
 
-  if (surfaces.companionState) {
-    out.companionState = await surfaces.companionState.purgeForErasure(matcher.tokens);
-  } else if (surfaces.encryptedStore && surfaces.dataDir) {
-    out.companionState = (
-      await operateSealedCompanionFile(surfaces.encryptedStore, surfaces.dataDir, matcher.tokens, true)
-    ).purged;
+  const erased = erasedHolding(matchTokens);
+  if (surfaces.wordPlaces && erased) {
+    const places = await surfaces.wordPlaces.erase({ ...erased, messages: erasedTexts });
+    // Looked through last, so that what is named is what is left.
+    out.wordPlaces = { places, kept: await surfaces.wordPlaces.keptHolding(erased) };
   }
 
   return out;
@@ -762,7 +711,10 @@ export interface ProjectGraphPreviewCounts {
 export async function previewProjectGraphSurface(
   pg:
     | {
-        queryFacts(q: { projectId: string; includeSuperseded: boolean }): Promise<readonly unknown[]>;
+        queryFacts(q: {
+          projectId: string;
+          includeSuperseded: boolean;
+        }): Promise<readonly unknown[]>;
         getProjectAstGraph(projectId: string): Promise<{ symbols: readonly unknown[] } | null>;
         listResolutionEpisodes(o: { projectId: string }): Promise<readonly unknown[]>;
         listSkillMastery(projectId: string): Promise<readonly unknown[]>;

@@ -27,7 +27,7 @@ import org.json.JSONObject;
 
 /**
  * Non-exported local companion relay service allowing a paired Wear OS watch to forward
- * ptt, approve, deny, decide_recovery, handoff_open, and status requests through the paired
+ * talk, approve, deny, decide_recovery, handoff_open, and status requests through the paired
  * Android phone over Bluetooth RFCOMM / companion channel when the watch lacks direct Wi-Fi
  * or Tailscale connectivity.
  *
@@ -48,6 +48,7 @@ public final class PhoneWearRelayService extends Service {
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
     private static final Pattern PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
+    private static final Pattern TALK_HASH = Pattern.compile("^[a-f0-9]{64}$");
     private static final Pattern SESSION_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
     private static final AtomicBoolean BT_LISTENER_RUNNING = new AtomicBoolean(false);
     private static volatile BluetoothServerSocket activeServerSocket = null;
@@ -217,6 +218,13 @@ public final class PhoneWearRelayService extends Service {
                     context,
                     new RelayResult(false, 0, op, requestId, "unpaired", "Phone not paired with Station"));
         }
+        // What was said to one PC is not passed on to another one the phone belongs to by now.
+        String meantFor = env.optString("pc", "").trim();
+        if (!meantFor.isEmpty() && !meantFor.equalsIgnoreCase(fingerprint)) {
+            return recordResult(
+                    context,
+                    new RelayResult(false, 409, op, requestId, "other-pc", "Meant for another PC"));
+        }
 
         if ("approve".equals(op) || "deny".equals(op)) {
             if (!APPROVAL_ID.matcher(targetId).matches()) {
@@ -312,12 +320,21 @@ public final class PhoneWearRelayService extends Service {
                             buildRecoveryJson(targetId, allow)));
         }
 
-        if ("ptt".equals(op)) {
+        // Named "ptt" up to beta 7, where a phone passed words on without asking for whom and for
+        // which PC. By the new name such a phone refuses them, and this one refuses the old name.
+        if ("talk".equals(op)) {
             String text = env.optString("text", "").trim();
             if (text.isEmpty() || text.length() > 2000) {
                 return recordResult(
                         context,
-                        new RelayResult(false, 400, op, requestId, "invalid-text", "Invalid PTT prompt"));
+                        new RelayResult(false, 400, op, requestId, "invalid-text", "Invalid words"));
+            }
+            // This phone's sign-in is not enough: the PC asks whether the watch may talk.
+            String talkFor = env.optString("talkFor", "");
+            if (!TALK_HASH.matcher(talkFor).matches()) {
+                return recordResult(
+                        context,
+                        new RelayResult(false, 403, op, requestId, "not-allowed", "Watch may not talk"));
             }
             return recordResult(
                     context,
@@ -333,7 +350,7 @@ public final class PhoneWearRelayService extends Service {
                             requestId,
                             "",
                             false,
-                            buildPttJson(text)));
+                            buildTalkJson(targetId, text, talkFor)));
         }
 
         return recordResult(
@@ -603,9 +620,17 @@ public final class PhoneWearRelayService extends Service {
         }
     }
 
-    private static String buildPttJson(String text) {
+    /** @param id the watch's own for these words: they may have reached the PC without this phone */
+    private static String buildTalkJson(String id, String text, String talkFor) {
         try {
-            return new JSONObject().put("text", text).put("waitForReplyMs", 8_000).toString();
+            // Talk, and never one of the commands a signed-in phone may say. The watch is told
+            // only that she has the words, so there is no answer to wait for.
+            return new JSONObject()
+                    .put("id", id)
+                    .put("text", text)
+                    .put("talkFor", talkFor)
+                    .put("waitForReplyMs", 0)
+                    .toString();
         } catch (Exception ignored) {
             return null;
         }

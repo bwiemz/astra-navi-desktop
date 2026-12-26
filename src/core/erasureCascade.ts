@@ -4,11 +4,15 @@ import { lstat, readdir, readFile, realpath, unlink, writeFile } from "node:fs/p
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
+import type { KeptPlaceId, WordPlaceId } from "../shared/wordPlaces.ts";
+import { applyArchivedErasures, findArchivedErasures } from "./archivedTurns.ts";
 import type { CrashHealthStore } from "./crashReport.ts";
 import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
+  erasedHolding,
   previewLiveErasureSurfaces,
   previewProjectGraphSurface,
   purgeLiveErasureSurfaces,
@@ -20,12 +24,14 @@ import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { LessonsStore } from "./lessons.ts";
 import type { MemoryStore } from "./memory.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
+import { countVectorRowsOfNotes, deleteRowsOfNotes } from "./memory/storage.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
 import type { ProjectKnowledgeGraphStore } from "./projectKnowledgeGraph.ts";
 import type { ProjectLoraAdapterManager } from "./projectLoraAdapters.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { deleteRowsHolding, EPISODE_ROWS, rowsHolding } from "./wordsInRows.ts";
 import {
   MAX_VCR_UNCOMPRESSED_BYTES,
   purgeSessionVcrCassettes,
@@ -171,7 +177,7 @@ export interface CowSnapshotAudit {
   readonly advisory: string;
 }
 
-export const CowSnapshotAuditSchema = z.object({
+export const CowSnapshotAuditSchema = lazySchema(() => z.object({
   status: z.enum(["none_detected", "cow_without_snapshots", "cow_snapshots_present", "unknown"]),
   filesystemType: z.string().min(1).max(64),
   mountPoint: z.string().max(1024).nullable(),
@@ -179,9 +185,34 @@ export const CowSnapshotAuditSchema = z.object({
   detectedSnapshots: z.array(z.string().max(512)).max(256),
   invalidationCommands: z.array(z.string().max(512)).max(256),
   advisory: z.string().max(1000),
-});
+}));
 
-export const ErasureCascadeReceiptSchema = z.object({
+const LiveSurfaceReportSchema = lazySchema(() => z.object({
+  executed: z.boolean(),
+  purgedCount: z.number().int().min(0),
+  residualCount: z.number().int().min(0),
+  uncheckedCopies: z.number().int().min(1).optional(),
+}));
+
+/** Ids of the lists in `shared/wordPlaces.ts`: a receipt never holds what was erased. */
+const PlaceIdSchema = lazySchema(() => z.string().regex(/^[a-z][A-Za-z]{1,40}$/));
+const WordPlacesReportSchema = lazySchema(() =>
+  z.object({
+    places: z
+      .array(
+        z.object({
+          place: PlaceIdSchema,
+          purgedCount: z.number().int().min(0),
+          busy: z.boolean().optional(),
+          uncheckedCopies: z.number().int().min(1).optional(),
+        }),
+      )
+      .max(64),
+    kept: z.array(PlaceIdSchema).max(64),
+  }),
+);
+
+export const ErasureCascadeReceiptSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   receiptId: z.string().min(1).max(64),
   executedAt: z.string().min(1).max(64),
@@ -326,27 +357,22 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
-    liveConversation: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    journal: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    companionState: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
+    liveConversation: LiveSurfaceReportSchema.optional(),
+    journal: LiveSurfaceReportSchema.optional(),
+    companionState: LiveSurfaceReportSchema.optional(),
+    wordPlaces: WordPlacesReportSchema.optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
   signatureB64: z.string().max(256).nullable(),
-});
+}));
 export type ErasureCascadeReceipt = z.infer<typeof ErasureCascadeReceiptSchema>;
 
-const ErasureReceiptLedgerSchema = z.object({
+const ErasureReceiptLedgerSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   receipts: z.array(ErasureCascadeReceiptSchema).max(2_000),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 type ErasureReceiptLedger = z.infer<typeof ErasureReceiptLedgerSchema>;
 
 export interface CowFilesystemProbeInput {
@@ -444,8 +470,9 @@ export interface ErasurePreviewExcerpt {
     | "eval_log"
     | "conversation"
     | "journal"
-    | "companion_state";
-  readonly id: string;
+    | "companion_state"
+    | WordPlaceId;
+  readonly id?: string;
   readonly snippet: string;
 }
 
@@ -464,12 +491,16 @@ export interface ErasureCascadePreviewResult {
     readonly conversationExchanges?: number;
     readonly journalTurns?: number;
     readonly companionEntries?: number;
+    /** From each place of `WORD_PLACES`. */
+    readonly places?: Partial<Record<WordPlaceId, number>>;
     readonly projectGraphFacts?: number;
     readonly projectGraphSymbols?: number;
     readonly projectGraphEpisodes?: number;
     readonly projectGraphMastery?: number;
     readonly totalMatches: number;
   };
+  /** What is left alone on purpose and mentions it. */
+  readonly kept?: readonly KeptPlaceId[];
   readonly excerpts: readonly ErasurePreviewExcerpt[];
 }
 
@@ -931,6 +962,7 @@ export async function previewCryptographicErasure(input: {
     | "brain"
     | "learner"
     | "companionState"
+    | "wordPlaces"
     | "encryptedStore"
     | "dataDir"
   >;
@@ -996,59 +1028,25 @@ export async function previewCryptographicErasure(input: {
   let episodes = 0;
   if (input.surfaces.herStore && input.surfaces.herStore.isOpen) {
     const db = input.surfaces.herStore;
-    const enc = db.getEncryptedStore();
-    if (db.hasTable("episodes") && matcher.tokens.length > 0) {
-      const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
-      for (const row of rows) {
-        let plainSummary = "";
-        if (typeof row.summary === "string" && row.summary.startsWith("enc:v1:")) {
-          if (!enc) continue;
-          try {
-            plainSummary = enc.openSealedField(row.summary, `ep:${row.id}:summary`);
-          } catch {
-            continue;
-          }
-        } else if (typeof row.summary === "string") {
-          plainSummary = row.summary;
-        }
-        if (plainSummary && matcher.matches(plainSummary)) {
-          episodes += 1;
-          pushExcerpt({
-            surface: "episode",
-            id: `episode:${row.id}`,
-            snippet: withoutSecrets(plainSummary.replace(/\s+/g, " ").trim()).slice(0, 120),
-          });
-        }
-      }
+    const erased = erasedHolding(rawMatchTokens);
+    for (const { id, words } of erased ? rowsHolding(db, EPISODE_ROWS, erased) : []) {
+      episodes += 1;
+      const told = words.find((text) => matcher.matchesSaved(text)) ?? "";
+      pushExcerpt({
+        surface: "episode",
+        id: `episode:${String(id)}`,
+        snippet: withoutSecrets(told.replace(/\s+/g, " ").trim()).slice(0, 120),
+      });
     }
-    if (!input.surfaces.memoryStore && db.hasTable("turns") && matcher.tokens.length > 0) {
-      const turnRows = db.all<{ id: number; said: string; reply: string }>(
-        "SELECT id, said, reply FROM turns",
-      );
-      const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-        if (typeof raw !== "string" || !raw) return "";
-        if (raw.startsWith("enc:v1:")) {
-          if (!enc) return "";
-          try {
-            return enc.openTurnField(raw, id, col);
-          } catch {
-            return "";
-          }
-        }
-        return raw;
-      };
-      for (const row of turnRows) {
-        const said = openTurnCol(row.said, row.id, "said");
-        const reply = openTurnCol(row.reply, row.id, "reply");
-        const hay = `${said} ${reply}`;
-        if (hay.trim() && matcher.matches(hay)) {
-          turns += 1;
-          pushExcerpt({
-            surface: "turn",
-            id: `turn:${row.id}`,
-            snippet: withoutSecrets((said || reply).replace(/\s+/g, " ").trim()).slice(0, 120),
-          });
-        }
+    if (!input.surfaces.memoryStore) {
+      const { gone } = findArchivedErasures(db, matcher);
+      turns += gone.length;
+      for (const { id, said, reply } of gone.slice(0, 5)) {
+        pushExcerpt({
+          surface: "turn",
+          id: `turn:${id}`,
+          snippet: withoutSecrets((said || reply).replace(/\s+/g, " ").trim()).slice(0, 120),
+        });
       }
     }
   }
@@ -1126,6 +1124,7 @@ export async function previewCryptographicErasure(input: {
     livePreview.conversationExchanges +
     livePreview.journalTurns +
     livePreview.companionEntries +
+    Object.values(livePreview.places).reduce((sum, count) => sum + count, 0) +
     projectGraphFacts +
     projectGraphSymbols +
     projectGraphEpisodes +
@@ -1145,12 +1144,14 @@ export async function previewCryptographicErasure(input: {
       conversationExchanges: livePreview.conversationExchanges,
       journalTurns: livePreview.journalTurns,
       companionEntries: livePreview.companionEntries,
+      places: livePreview.places,
       projectGraphFacts,
       projectGraphSymbols,
       projectGraphEpisodes,
       projectGraphMastery,
       totalMatches,
     },
+    kept: livePreview.kept,
     excerpts,
   };
 }
@@ -1177,6 +1178,10 @@ export async function executeCryptographicErasure(
   const matchTokens = [
     ...new Set((request.matchTokens ?? []).map((t) => t.trim()).filter(Boolean)),
   ];
+  // Kept in the receipt and sent to his other devices: it never says what was erased.
+  const reason = compileErasureTokenMatcher(matchTokens).matches(request.reason)
+    ? "Erased at his request"
+    : request.reason;
 
   // Expand cascade IDs across Surfaces 2 & 3 first so downstream surfaces purge descendants too.
   // IMPORTANT: Compute provenance-hypergraph BFS closure BEFORE `shredCompartment()` prunes
@@ -1306,92 +1311,14 @@ export async function executeCryptographicErasure(
   if (surfaces.herStore && surfaces.herStore.isOpen) {
     sqliteExecuted = true;
     const db = surfaces.herStore;
-    const hasFacts = db.hasTable("memory_facts");
-    const hasEdges = db.hasTable("memory_edges");
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
-    const hasVectors = db.hasTable("memory_vectors");
-    const hasEpisodes = db.hasTable("episodes");
-
     db.together(() => {
-      for (const id of expandedCascadeIds) {
-        if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
-        if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ? OR id = ?", id, id);
-        if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-        if (hasVectors) {
-          const row = db.one<{ c: number }>(
-            "SELECT COUNT(*) AS c FROM memory_vectors WHERE id = ?",
-            id,
-          );
-          purgedVectorRows += Number(row?.c ?? 0);
-          db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        }
-      }
-      if (hasEpisodes && matchTokens.length > 0) {
-        const enc = db.getEncryptedStore();
-        const hasEpisodeFeedback = db.hasTable("episode_feedback");
-        const hasEpisodeContexts = db.hasTable("episode_contexts");
-        const hasEpisodeWords = db.hasTable("episode_words");
-        const episodeMatcher = compileErasureTokenMatcher(matchTokens);
-        if (episodeMatcher.tokens.length > 0) {
-          const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
-          for (const row of rows) {
-            let plainSummary = "";
-            if (typeof row.summary === "string" && row.summary.startsWith("enc:v1:")) {
-              if (!enc) continue;
-              try {
-                plainSummary = enc.openSealedField(row.summary, `ep:${row.id}:summary`);
-              } catch {
-                continue;
-              }
-            } else if (typeof row.summary === "string") {
-              plainSummary = row.summary;
-            }
-            if (plainSummary && episodeMatcher.matches(plainSummary)) {
-              db.run("DELETE FROM episodes WHERE id = ?", row.id);
-              if (hasEpisodeFeedback) {
-                db.run("DELETE FROM episode_feedback WHERE episode_id = ?", row.id);
-              }
-              if (hasEpisodeContexts) {
-                db.run("DELETE FROM episode_contexts WHERE episode_id = ?", row.id);
-              }
-              if (hasEpisodeWords) {
-                db.run("DELETE FROM episode_words WHERE episode_id = ?", row.id);
-              }
-            }
-          }
-        }
-      }
-      if (db.hasTable("turns") && matchTokens.length > 0) {
-        const enc = db.getEncryptedStore();
-        const hasTurnWords = db.hasTable("turn_words");
-        const turnMatcher = compileErasureTokenMatcher(matchTokens);
-        if (turnMatcher.tokens.length > 0) {
-          const turnRows = db.all<{ id: number; said: string; reply: string }>(
-            "SELECT id, said, reply FROM turns",
-          );
-          const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-            if (typeof raw !== "string" || !raw) return "";
-            if (raw.startsWith("enc:v1:")) {
-              if (!enc) return "";
-              try {
-                return enc.openTurnField(raw, id, col);
-              } catch {
-                return "";
-              }
-            }
-            return raw;
-          };
-          for (const row of turnRows) {
-            const hay = `${openTurnCol(row.said, row.id, "said")} ${openTurnCol(row.reply, row.id, "reply")}`;
-            if (hay.trim() && turnMatcher.matches(hay)) {
-              db.run("DELETE FROM turns WHERE id = ?", row.id);
-              if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
-            }
-          }
-        }
-      }
+      const cascadeIds = [...expandedCascadeIds];
+      purgedVectorRows += countVectorRowsOfNotes(db, cascadeIds);
+      deleteRowsOfNotes(db, cascadeIds);
+      if (db.hasTable("memory_edges")) db.deleteRowsOf("memory_edges", "id", cascadeIds);
+      const erased = erasedHolding(matchTokens);
+      if (erased) deleteRowsHolding(db, EPISODE_ROWS, erased);
+      applyArchivedErasures(db, findArchivedErasures(db, compileErasureTokenMatcher(matchTokens)));
     });
     secureDeleteEnabled = true;
     vacuumed = db.vacuum() || vacuumed;
@@ -1461,7 +1388,7 @@ export async function executeCryptographicErasure(
     const peerRes = surfaces.peerSync.emitErasureTombstone({
       targetKeys: [...expandedCascadeIds],
       ...(compartmentId ? { compartmentId } : {}),
-      reason: request.reason,
+      reason,
       erasedAtMs: nowMs,
     });
     emittedPeerTombstone = peerRes.tombstone;
@@ -1487,7 +1414,7 @@ export async function executeCryptographicErasure(
     | undefined;
   if (surfaces.hostRamKvTier) {
     if (compartmentId) {
-      const kvRes = surfaces.hostRamKvTier.evictCompartment(compartmentId, request.reason);
+      const kvRes = surfaces.hostRamKvTier.evictCompartment(compartmentId, reason);
       hostRamKvTierSurface = {
         executed: true,
         evictedPages: kvRes.evictedPages,
@@ -1496,7 +1423,7 @@ export async function executeCryptographicErasure(
         bumpedEpoch: kvRes.newPolicyEpoch,
       };
     } else {
-      const kvRes = surfaces.hostRamKvTier.evictAll(request.reason);
+      const kvRes = surfaces.hostRamKvTier.evictAll(reason);
       hostRamKvTierSurface = {
         executed: true,
         evictedPages: kvRes.evictedPages,
@@ -1599,7 +1526,7 @@ export async function executeCryptographicErasure(
       ...(compartmentId ? { compartmentId } : {}),
       targetIds: [...expandedCascadeIds],
       matchTokens: allMatchNeedles,
-      reason: request.reason,
+      reason,
     });
   }
 
@@ -1619,9 +1546,7 @@ export async function executeCryptographicErasure(
 
   let fastWeightShadowSurface: FastWeightShadowErasureReport | undefined;
   if (surfaces.fastWeightShadow) {
-    fastWeightShadowSurface = await surfaces.fastWeightShadow.zeroizeForErasureCascade(
-      request.reason,
-    );
+    fastWeightShadowSurface = await surfaces.fastWeightShadow.zeroizeForErasureCascade(reason);
   }
 
   let roomDigitalTwinSurface: RoomDigitalTwinSurfaceReport | undefined;
@@ -1660,7 +1585,7 @@ export async function executeCryptographicErasure(
     receiptId: `erase-${randomUUID().slice(0, 12)}`,
     executedAt,
     requestedBy: request.requestedBy ?? "owner",
-    reason: withoutSecrets(request.reason).slice(0, 240) || "Cryptographic erasure cascade",
+    reason: withoutSecrets(reason).slice(0, 240) || "Cryptographic erasure cascade",
     targetIdDigests: [...expandedCascadeIds].map((id) => digestErasureIdentifier(id)).sort(),
     compartmentDigest: compartmentId ? digestErasureIdentifier(compartmentId) : null,
     surfaces: {

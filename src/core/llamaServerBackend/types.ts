@@ -335,9 +335,9 @@ export interface ManagedLlamaServerConfig {
   preferExpectedAttention?: boolean;
   /** Optional speculative decoding mode (`"auto" | "none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-dflash" | "draft-dflash2" | "draft-mtp,ngram-mod"`). */
   speculativeMode?: SpeculativeDecodingMode;
-  /** Optional `--ctx-checkpoints <N>` override (defaults to `32` on DeltaNet/hybrid-linear models when supported; pass `null` to omit). */
+  /** Optional `--ctx-checkpoints <N>` override (DeltaNet/hybrid-linear models default to 16, less on machines with little RAM; pass `null` to omit). */
   ctxCheckpoints?: number | null;
-  /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported. */
+  /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported (the default goes by the context; pass `null` to omit). */
   checkpointMinStep?: number | null;
   /** Slot isolation policy for thinking turns (`"auto"` monitors slot-0 KV flushes; `"isolate-thinking"` pins slot-0 strictly to `enable_thinking: false`). */
   thinkingSlotPolicy?: ThinkingSlotPolicy;
@@ -381,6 +381,9 @@ export interface ResolvedManagedLoraSpec {
   scale?: number | null;
 }
 
+/** Slots of the managed server when nothing else is configured, saved or not. */
+export const DEFAULT_PARALLEL_SLOTS = 2;
+
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
   enabled: false,
   modelPath: "",
@@ -391,7 +394,7 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   enableMtp: false,
   speculativeMode: "auto",
   cpuMoeLayers: null,
-  parallelSlots: 2,
+  parallelSlots: DEFAULT_PARALLEL_SLOTS,
   enableJinja: true,
   enableStaticBasePrefixCache: false,
   controlVectorPath: null,
@@ -437,6 +440,8 @@ export interface ManagedLlamaServerStatus {
   eagle3Enabled?: boolean;
   activeSpecType?: string;
   activeDraftModelPath?: string | null;
+  /** The draft that lay ready and is not in use since the last start, with the reason. */
+  unusedDraft?: UnusedDraft | null;
   batchSize?: number | null;
   ubatchSize?: number | null;
   cacheReuseTokens?: number | null;
@@ -455,6 +460,19 @@ export interface ManagedLlamaServerStatus {
   lastError: string | null;
 }
 
+export interface UnusedDraft {
+  readonly draftPath: string;
+  /**
+   * - `no-help`: too few of its words were right. It stays off while the settings are the same.
+   * - `damaged`: it does not have the SHA-256 it should have.
+   * - `no-room`: too little of the card's memory was free.
+   * - `processor`: the model runs without the card.
+   */
+  readonly why: "no-help" | "damaged" | "no-room" | "processor";
+  /** When the file was last written, to tell it from one fetched since; null when it is gone. */
+  readonly writtenAtMs: number | null;
+}
+
 export type ManagedLlamaSpawnFn = (
   command: string,
   args: readonly string[],
@@ -469,6 +487,8 @@ export type ManagedLlamaSpawnFn = (
 export interface ManagedLlamaServerBackendOptions {
   config: ManagedLlamaServerConfig | (() => ManagedLlamaServerConfig);
   extraBinDirs?: readonly string[];
+  /** Asked before each start, with the model's file: the server is not started when it throws. */
+  checkModelFile?: (modelPath: string) => Promise<void>;
   resourceGovernor?: ResourceGovernor;
   /** Returns true while a fullscreen game holds the local GPU (forces CPU `-ngl 0` or yield). */
   gpuBusy?: () => boolean;
@@ -509,6 +529,8 @@ export interface ManagedLlamaServerBackendOptions {
   rpcTunnelManager?: LlamaRpcTunnelManager;
   /** Optional Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Cache Tier Manager with compartment isolation. */
   hostRamKvTierManager?: HostRamKvTierManager;
+  /** Whether any adapter is active at all; false spares hashing the model file for one. */
+  hasActiveLora?: () => Promise<boolean>;
   /** Optional async/sync resolver supplying the active Ed25519-verified SDFT LoRA GGUF adapter path. */
   resolveActiveLora?: (context?: {
     modelPath: string;
@@ -586,6 +608,8 @@ export interface LlamaServerCapabilities {
   supportsSpecDraftNMin?: boolean;
   /** Probed `--spec-draft-p-min` / `--draft-p-min` greedy draft probability threshold support. */
   supportsSpecDraftPMin?: boolean;
+  /** Probed `--spec-draft-n-ubatch` support (a micro-batch of the draft's own). */
+  supportsSpecDraftNUbatch?: boolean;
   /** Probed `--spec-draft-ngl` / `-ngld` draft GPU layer offload support. */
   supportsSpecDraftNgl?: boolean;
   /** Probed `--spec-draft-sampling {greedy,probabilistic}` lossless rejection sampling support. */
@@ -655,6 +679,10 @@ export interface ManagedLlamaResourceFootprintInput {
   draftModelBytesOverride?: number;
   /** Draft model GPU layers (`"0"` keeps draft off GPU VRAM). */
   draftGpuLayers?: number | "all" | "auto" | "0" | null;
+  /** `--spec-draft-n-ubatch` of the launch; null or absent when the draft inherits the main `-ub`. */
+  draftUbatchSize?: number | null;
+  /** `--ctx-checkpoints` of the launch: recurrent states kept in host RAM, per slot. */
+  ctxCheckpoints?: number | null;
   /** Active speculative type (e.g. `"draft-mtp"`, `"draft-dflash"`, `"draft-simple"`, `"ngram-mod"`). */
   specType?: string | null;
 }
@@ -673,6 +701,8 @@ export interface ManagedLlamaResourceFootprint {
     /** Working VRAM scratch for audio encoders (e.g. `640 MiB` 12.5 Hz AuT encoder on Qwen3-Omni Thinker). */
     audioEncoderScratchBytes: number;
     cacheRamBytes: number;
+    /** Ceiling of the recurrent-state checkpoints: slots * checkpoints * state size. */
+    ctxCheckpointRamBytes: number;
     runtimeOverheadVramBytes: number;
     runtimeOverheadRamBytes: number;
   };
@@ -814,6 +844,8 @@ export interface RunningConnection {
   supportsAudioInput: boolean;
   parallelSlots: number;
   kvUnified: boolean;
+  /** The size of the server's prompt cache in RAM; 0 or absent when it was started without one. */
+  cacheRamMb?: number;
   jinjaEnabled: boolean;
   reasoningBudget: number | null;
   modelSupportsThinking: boolean;
@@ -921,10 +953,24 @@ export interface ManagedLlamaMultimodalRequest {
   dataClassification?: DataClassification;
 }
 
+/** What decides the slot of a step and the first lines of its prompt. */
+export type StepThinking = Pick<
+  ManagedLlamaSessionPromptOptions,
+  "budgets" | "ttcTier" | "preferredSlotId"
+>;
+
+/** What his next message goes on from; the server can read it before he has sent one. */
 export interface Slot0PrewarmSpec {
   readonly systemPrompt: string;
   readonly tools?: readonly unknown[];
   readonly modelId?: string;
+  /** The conversation so far; none when his message will be the first. */
+  readonly history?: readonly WireMessage[];
+  /** As a message of his is sent. */
+  readonly options?: StepThinking &
+    Pick<ManagedLlamaSessionPromptOptions, "maxTokens" | "preRotCeilingTokens">;
+  /** The size of the context, where the server has said it is another than it was started with. */
+  readonly contextTokens?: number;
 }
 
 export type Slot0PrewarmProvider = () =>
@@ -941,6 +987,7 @@ export interface Slot0PrewarmResult {
     | "active-turn"
     | "empty-prompt"
     | "already-warm"
+    | "holds-conversation"
     | "aborted"
     | "error";
   readonly prefixFingerprint?: string;
@@ -984,4 +1031,6 @@ export interface ManagedLlamaChatStepInput {
   prefixFingerprint?: string;
   captureLogprobs?: TokenLogprobEntry[];
   captureStepMetrics?: StepMetricsCapture;
+  /** Read ahead of his first message: the slot then holds nothing he said. */
+  beforeFirstMessage?: boolean;
 }

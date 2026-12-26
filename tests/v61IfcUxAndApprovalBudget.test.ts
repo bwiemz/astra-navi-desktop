@@ -184,7 +184,6 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       const permissionPreviewSummary = makeEl<HTMLElement>("summary", "permission-preview-summary");
       const permissionPreviewBody = makeEl<HTMLElement>("div", "permission-preview-body");
       const permissionNote = makeEl<HTMLElement>("p", "permission-note");
-      const permissionNoteMore = makeEl<HTMLElement>("p", "permission-note-more");
       const permissionGuardHint = makeEl<HTMLElement>("p", "permission-guard-hint");
       const permissionAsk = makeEl<HTMLElement>("p", "permission-ask");
       const permissionAllow = makeEl<HTMLButtonElement>("button", "permission-allow");
@@ -272,7 +271,6 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
         permissionPreviewSummary,
         permissionPreviewBody,
         permissionNote,
-        permissionNoteMore,
         permissionGuardHint,
         permissionAsk,
         permissionAllow,
@@ -297,11 +295,13 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       ctrl.showNextPermission();
       expect(permissionImpactCard.hidden).toBe(false);
       expect(permissionImpactActionTarget.textContent).toContain("/tmp/demo/report.md");
-      expect(permissionImpactReversibility.textContent).toBe(SNAPSHOT_READY_BADGE);
+      // Whether it can be undone is said once: as the facts say it, and never better.
+      expect(permissionImpactReversibility.textContent).toBe("I can't tell. Treat it as a no.");
+      expect(permissionImpactReversibility.dataset["tone"]).toBe("warning");
       expect(permissionImpactBlastRadius.textContent).toContain("1 target");
       expect(permissionPreview.hidden).toBe(false);
       expect(permissionTrustOnce.hidden).toBe(false);
-      expect(permissionTrustOnce.textContent).toContain("2m / 1 use");
+      expect(permissionTrustOnce.textContent).toBe("Trust exactly this for 2 minutes, once");
 
       // Advance past click-guard window and attempt Enter key on high-impact action — MUST NOT CONFIRM!
       fakeNow += 1_000;
@@ -325,7 +325,7 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       expect(answerSpy).not.toHaveBeenCalled();
       expect(permissionGuardHint.hidden).toBe(false);
 
-      // Explicit pointer click on "Trust this exact target once (expires in 2m / 1 use)"
+      // Explicit pointer click on "Trust exactly this for 2 minutes, once"
       permissionTrustOnce.dispatchEvent(new win.Event("pointerdown", { bubbles: true }));
       permissionTrustOnce.dispatchEvent(new win.MouseEvent("click", { detail: 1, bubbles: true }));
       await Promise.resolve();
@@ -420,8 +420,11 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       toggleBtn.click();
       expect(drawer.hidden).toBe(false);
       expect(summaryEl.textContent).toContain("github.com 2 turns ago");
-      expect(listEl.textContent).toContain("read_web_page");
-      expect(listEl.textContent).toContain("2 turns ago");
+      expect(listEl.textContent).toContain("Web");
+      // The tool's own name is there for who looks for it, and not in the sentence.
+      expect(listEl.textContent).not.toContain("read_web_page");
+      expect(listEl.querySelector('[title="read_web_page"]')).not.toBeNull();
+      expect(listEl.textContent).toContain("2 messages ago");
 
       // Clearing taint hides both pill and drawer
       startFreshBtn.click();
@@ -623,8 +626,8 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
 
     // Format calm pause card copy
     const pauseCard = formatApprovalBudgetPauseCard(seventh.snapshot);
-    expect(pauseCard.title).toBe(APPROVAL_BUDGET_PAUSE_MESSAGE);
-    expect(pauseCard.detail).toContain("Untrusted tool output cannot reset");
+    expect(pauseCard.title).toBe("I stopped asking");
+    expect(pauseCard.detail).toContain("Nothing from outside can undo this");
 
     // Verify IPC controller handsOff/locked refusal on declassification
     const ipcCtrl = createApprovalPreviewController({

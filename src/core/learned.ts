@@ -8,6 +8,7 @@ import {
   type ReviewCode,
   type SetAsideReason,
 } from "./memory.ts";
+import type { MemoryInspectorItem } from "../shared/missionControl.ts";
 
 const HEADINGS: readonly [MemoryKind, string][] = [
   ["profile", "About you"],
@@ -95,6 +96,24 @@ export function inferMemorySource(memory: Memory): MemorySource {
     return "learned";
   }
   return "explicit";
+}
+
+/** A note as the Workbench shows it. */
+export function memoryInspectorItem(memory: Memory): MemoryInspectorItem {
+  return {
+    id: memory.id,
+    kind: memory.kind,
+    text: memory.text,
+    points: [...memory.points],
+    tags: [...memory.tags],
+    createdAt: memory.createdAt,
+    updatedAt: memory.updatedAt,
+    hits: memory.hits,
+    pinned: Boolean(memory.pinned),
+    source: inferMemorySource(memory),
+    whyRemembered: explainWhyRemembered(memory),
+    ...(memory.namespace ? { namespace: memory.namespace } : {}),
+  };
 }
 
 /**

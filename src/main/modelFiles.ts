@@ -21,7 +21,9 @@ import type { EncryptedStore } from "../core/encryptedStore.ts";
 import { ModelKeyMissingError, sealedModelKeyMaterial } from "../core/modelKey.ts";
 import { modelBundleFile, modelKeyFile } from "../core/paths.ts";
 import { UNOFFICIAL_NOTICE, type AppState } from "../shared/ipc.ts";
+import { DEFAULT_PAGE_LOOK, type PageLook } from "../shared/appearance.ts";
 import { oneAtATime } from "./once.ts";
+import { withPageLook } from "./pageLook.ts";
 import { buildAppPageCspHeader, type AppPageName } from "./windowSecurity.ts";
 
 /**
@@ -77,6 +79,8 @@ export interface ModelFilesDeps {
   bundledRoot?: string;
   sendToWindow(channel: string, payload?: unknown): void;
   appState(showNotice: boolean): AppState;
+  /** The appearance and text size each page is served with; left out, the built page's own. */
+  pageLook?(): PageLook;
   /** Optional distributable loose .pmx fallback when no user-imported model bundle exists yet. */
   defaultModelPath?: string;
   /** Her unlocked store, which keeps the model's key sealed; null while her data is not open. */
@@ -178,6 +182,12 @@ export function createModelFiles(deps: ModelFilesDeps): ModelFiles {
     headers.set("referrer-policy", "no-referrer");
     if (pageName) {
       headers.set("content-security-policy", buildAppPageCspHeader(pageName));
+      // The page is written anew each time, so its length on disk no longer holds.
+      headers.delete("content-length");
+      if (res.ok) {
+        const page = withPageLook(await res.text(), deps.pageLook?.() ?? DEFAULT_PAGE_LOOK);
+        return new Response(page, { status: res.status, statusText: res.statusText, headers });
+      }
     }
     return new Response(res.body, {
       status: res.status,

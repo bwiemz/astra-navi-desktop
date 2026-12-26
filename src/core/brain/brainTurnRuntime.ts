@@ -5,12 +5,14 @@ import type {
   InferenceLocalityView,
   PermissionDecision,
 } from "../../shared/ipc.ts";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import type { WorkPresencePort } from "../../shared/workPresence.ts";
 import type { WhiteBoxTurnProbeEventView } from "../../shared/v90WhiteBoxProbesIpc.ts";
 import type { ToolHost } from "../agentTools.ts";
 import type { AgentSpecMonitor } from "../agentSpecMonitor.ts";
 import type { CapabilityGrantStore } from "../capabilityGrants.ts";
 import type { ClockTeller } from "../clock.ts";
+import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import type { CoActTierSelection, PostActionHealthReport } from "../coactRouter.ts";
 import type { ConformalAbstentionDecision } from "../conformalCalibration.ts";
 import type { SemanticContextPulseAside } from "../contextPulse.ts";
@@ -40,7 +42,7 @@ import type { ModelCallPurpose } from "../modelCallGate.ts";
 import type { MoodStream } from "../moodStream.ts";
 import type { OfflineCoordinator } from "../offlineCoordinator.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
-import type { InferenceScope } from "../openaiBackend.ts";
+import type { InferenceScope, RepeatedCallRules } from "../openaiBackend.ts";
 import type { Abilities, PromptProfileTier } from "../persona.ts";
 import type {
   ActionPreview,
@@ -71,6 +73,7 @@ import type { SnapshotUndoManager } from "../snapshotUndo.ts";
 import type { StillThinking } from "../stillThinking.ts";
 import type { InterruptionHold } from "../talkOverHold.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 import type { ToolRouter } from "../toolRouter.ts";
 import type { TracedCall, TracedCheck } from "../trace.ts";
 import type { TtcRouteDecision, TurnInferenceTelemetry } from "../ttcRouter.ts";
@@ -80,6 +83,7 @@ import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { VHarnessTurnHandle } from "../vharnessKernel.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { characterOverrideFromConfig } from "../characterLayer.ts";
+import type { FittingToolsState } from "./brainPromptAssembly.ts";
 import type { createBeforeModelStepHelper } from "./brainToolLoopHelpers.ts";
 import type {
   BrainDeps,
@@ -104,6 +108,8 @@ export interface BrainTurnAsk {
   readUnsaved: boolean;
   readLocalOnly: boolean;
   readOutside: boolean;
+  /** What was done for it: it goes along into every follow-up of hers and every edit of his. */
+  ledger: ClusterTurnLedger;
 }
 
 export interface BrainPendingOffer {
@@ -118,7 +124,8 @@ export interface BrainLastTurnRecord {
   turnId: string;
   startedAtIso: string;
   userText: string;
-  archived: boolean;
+  /** He stopped her reply: only the conversation can hold it, and only if she had begun. */
+  stopped?: boolean;
 }
 
 export interface BrainPermissionQuestionRequest extends RequestSummary {
@@ -127,6 +134,7 @@ export interface BrainPermissionQuestionRequest extends RequestSummary {
   risk?: PermissionRiskLevel;
   toolName?: string;
   actionPreview?: ActionPreview;
+  facts?: QuestionFacts;
   notRememberedForChat?: boolean;
 }
 
@@ -195,6 +203,7 @@ export interface BrainTurnRuntime {
   readonly usedMcpOfLate: string[][];
   pickedMcpLastTurn: string[];
   exchangeTaints: TurnTaintProvenance[];
+  toldAsleep: ToldInWords[];
   saidBefore: string | undefined;
   offeredFewer: boolean;
   pickedOut: string[];
@@ -217,6 +226,8 @@ export interface BrainTurnRuntime {
   repairHints: RepairHintSink | null;
   repairAsideTaken: string | null;
   repairAsideAgain: string | null;
+  /** What the user is told about the call being made now, when it already ran in this reply. */
+  callAlreadyRan: string | null;
   turnsSinceTool: number;
   turnRefused: boolean;
   toolsDone: number;
@@ -243,7 +254,9 @@ export interface BrainTurnRuntime {
   instructedFor: string | null;
   instructionsDirty: boolean;
   disposed: boolean;
-  held: boolean;
+  readonly held: boolean;
+  holds: number;
+  closing: boolean;
   saveChain: Promise<void>;
   historyDocument: SealedDocument | null;
   lastTurnRecord: BrainLastTurnRecord | null;
@@ -275,6 +288,8 @@ export interface BrainTurnRuntime {
   readonly agentSpecMonitor: AgentSpecMonitor;
   readonly approvalBudget: ApprovalBudgetCircuitBreaker;
   readonly deferredCatalog: DeferredToolCatalog;
+  /** Tools of the last turn which the catalogue has not taken up: it does when it is read. */
+  uncataloguedTools: ChatSessionModelFunctions | null;
   lastEmittedBudgetTripGen: number;
   activeTurnApprovalBudgetPaused: boolean;
   readonly evidenceStancePolicy: EvidenceAnchoredStanceController;
@@ -363,7 +378,11 @@ export interface BrainTurnRuntime {
     host: ToolHost,
     builtInTools: ChatSessionModelFunctions,
   ): Promise<ChatSessionModelFunctions>;
-  fitting(all: ChatSessionModelFunctions, message: QueuedMessage): Promise<ChatSessionModelFunctions>;
+  fitting(
+    all: ChatSessionModelFunctions,
+    message: QueuedMessage,
+    ahead?: FittingToolsState,
+  ): Promise<ChatSessionModelFunctions>;
   isBeingWritten(turn: AbortSignal | undefined): boolean;
   noteCutCall(
     tool: string,
@@ -514,6 +533,10 @@ export interface TurnRunContext {
   hookPipeline: TurnHookPipeline | null;
   hookCtx: TurnHookContext | null;
   routedOfferedOverride: string[] | undefined;
+  /** Hold back what this turn did before it was cut off. */
+  repeatedCalls: RepeatedCallRules & { readonly ledger: ClusterTurnLedger };
+  /** The calls held back in this segment that were made in one before: she may say they are done. */
+  readonly heldCalls: TracedCall[];
 
   // Populated in authorizeRouteAndOpenSessionPhase:
   activeLocality: InferenceLocalityView | null;
@@ -574,10 +597,14 @@ export interface TurnRunContext {
   probeEscalated: boolean;
   whiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null;
   turnReceipts: VerifiedToolReceipt[];
+  /** Receipts of `message.earlierCalls`, for a second go at the same request. */
+  earlierReceipts: VerifiedToolReceipt[];
 
   // Populated in verifyAndCommitReplyPhase:
-  preFlushCaution: string | null;
-  zeroToolSpanCaution: string | null;
+  /** Why a check changed her words, or would have: for the log. */
+  guardReason: string | null;
+  /** What she has to add to words that are out already. */
+  honestNote: string | null;
   preFlushGuarded: boolean;
   verifiedMutated: boolean;
   spokenSanitized: boolean;
@@ -587,7 +614,6 @@ export interface TurnRunContext {
 
   // Populated in runFollowThroughAndRecoveriesPhase:
   followUps: BrainFollowUpEntry[];
-  emittedPreFlushCaution: boolean;
   falseClaim: boolean;
   wrapUp: boolean;
 }

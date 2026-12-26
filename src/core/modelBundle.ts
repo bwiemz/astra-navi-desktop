@@ -788,17 +788,12 @@ function parseContentRangeTotal(header: string | null): number {
 const downloadQueues = new Map<string, Promise<void>>();
 
 /**
- * Downloads large GGUF model files into `<destPath>.part` with HTTP `Range` resume,
- * free-space pre-checks, `AbortSignal` support, SHA-256 verification, and corrupt-file cleanup.
- *
- * The finished file, whether downloaded in one go or resumed, is moved to `destPath` only
- * when its SHA-256 matches `expectedSha256`; otherwise the download is deleted and this throws.
- * Concurrent calls targeting the same `destPath` are serialized so they never corrupt `.part`.
+ * One download at a time for each file, whoever asks for it: two that write the same `.part`
+ * spoil it, and both then fail their checksum. Who comes second waits, and finds the finished
+ * file or goes on where the first one stopped.
  */
-export async function downloadModelResumable(
-  options: ResumableDownloadOptions,
-): Promise<{ path: string; bytes: number; resumed: boolean }> {
-  const queueKey = resolve(options.destPath);
+export async function withDownloadTurn<T>(destPath: string, work: () => Promise<T>): Promise<T> {
+  const queueKey = resolve(destPath);
   const previous = downloadQueues.get(queueKey) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((res) => {
@@ -808,13 +803,27 @@ export async function downloadModelResumable(
   downloadQueues.set(queueKey, chained);
   await previous;
   try {
-    return await downloadModelResumableLocked(options);
+    return await work();
   } finally {
     release();
     if (downloadQueues.get(queueKey) === chained) {
       downloadQueues.delete(queueKey);
     }
   }
+}
+
+/**
+ * Downloads large GGUF model files into `<destPath>.part` with HTTP `Range` resume,
+ * free-space pre-checks, `AbortSignal` support, SHA-256 verification, and corrupt-file cleanup.
+ *
+ * The finished file, whether downloaded in one go or resumed, is moved to `destPath` only
+ * when its SHA-256 matches `expectedSha256`; otherwise the download is deleted and this throws.
+ * Concurrent calls targeting the same `destPath` are serialized so they never corrupt `.part`.
+ */
+export function downloadModelResumable(
+  options: ResumableDownloadOptions,
+): Promise<{ path: string; bytes: number; resumed: boolean }> {
+  return withDownloadTurn(options.destPath, () => downloadModelResumableLocked(options));
 }
 
 async function downloadModelResumableLocked(

@@ -1,0 +1,145 @@
+import type { LanguageCode } from "../languages.ts";
+import { asksBack } from "../claims.ts";
+import { TOOLS_DEF } from "../permissions/toolsAndSets.ts";
+import { isDeclinedOrFailedToolResult, withoutConnectorHeader } from "../toolFailureWords.ts";
+import type { TracedCall } from "../trace.ts";
+import { straightApostrophes } from "./claimPatterns.ts";
+import { GUARD_LINES } from "./receiptMatching.ts";
+import { classifyVerifiableSentences } from "./sentenceClassifier.ts";
+import { asksForAStory, contentWords } from "./turnEvidence.ts";
+
+/**
+ * A search or a page that was asked for and brought nothing: what she says then is from memory, and
+ * he takes it for what the search found unless she says so.
+ */
+
+const LOOKS_UP: ReadonlySet<string> = new Set([TOOLS_DEF.webSearch, TOOLS_DEF.readWebPage, TOOLS_DEF.weather]);
+/**
+ * A connector that reads the web, by its name: `mcp:brave.brave_web_search`, `mcp:fetch.fetch`. One
+ * that searches his own mail or issues is none: that nothing is there is then the answer itself.
+ */
+const ON_THE_WEB: ReadonlySet<string> = new Set([
+  "web", "internet", "wikipedia", "duckduckgo", "tavily", "exa", "crawl", "firecrawl", "scrape", "browse", "navigate", "fetch",
+]); // prettier-ignore
+
+function isLookUp({ tool }: TracedCall): boolean {
+  if (LOOKS_UP.has(tool)) return true;
+  if (!tool.startsWith("mcp:")) return false;
+  const words = tool.slice("mcp:".length).split(/[^A-Za-z]+|(?<=[a-z])(?=[A-Z])/);
+  return words.some((word) => ON_THE_WEB.has(word.toLowerCase()));
+}
+
+const WITHHELD_RE = /^(?:\[QUARANTINED_DATA [^\]]*\] Quarantined extraction failed|Not searched\b)/;
+const FOUND_NOTHING_RE =
+  /^(?:no (?:[\w-]+ ){0,3}(?:results?|matches|pages?|hits|articles?|entries)\b|(?:0|zero) (?:results?|matches|hits)\b|nothing (?:was )?found\b|found (?:0|no|nothing)\b|\[\s*\]\s*$|\{[^{}[\]]{0,200}"(?:results|items|hits|data|organic)"\s*:\s*\[\s*\])/i;
+
+/** What came of a call. An answer that may not be kept is empty, and was one. */
+function broughtBy({ outcome, result }: TracedCall): "something" | "nothing" | "failed" {
+  const answer = withoutConnectorHeader(result);
+  if (outcome !== "done" || isDeclinedOrFailedToolResult(answer) || WITHHELD_RE.test(answer)) return "failed";
+  return FOUND_NOTHING_RE.test(answer) ? "nothing" : "something";
+}
+
+const CANNOT = String.raw`(?:can't|cannot|can not|couldn't|could not|unable|not able|wasn't able|didn't|did not|haven't|have not|failed|no way|had (?:no luck|trouble|problems))`;
+const LOOKING = String.raw`(?:look|search|check|verif|confirm|find|found|reach|access|connect|open|load|fetch|browse|google|pull|read|retrieve|get (?:to|through|online|any|the|a|hold))`;
+const NOT_THERE = String.raw`(?:\b(?:down|offline|dropped|out of reach|unavailable|unreachable|blocked)|(?:\bnot|n't) (?:\w+ )?(?:available|possible|reachable|responding|answering|connected|loading|there|work\w*))\b`;
+const WENT_WRONG = String.raw`(?:${NOT_THERE}|\b(?:fail\w*|error\w*|didn't|did not|wasn't|weren't|won't|tim(?:ed|ing) out|time-?outs?|empty|nothing|zero|broken|refus\w*|turn\w* (?:me|us|astra) away))`;
+/** Each looks at one sentence. */
+const SAID_RES: readonly RegExp[] = [
+  // From memory, not checked
+  String.raw`(?<!\b(?:he|she|they)\b[^.!?\n]{0,60})\b(?:from|off|out of|by|on) (?:my |the top of my |her )?(?:own )?(?:general |training )?(?:memory|head|knowledge|recollection|training)\b|\b(?:my (?:\w+ )?|a (?:best |good )?)guess\b|\b(?:as far as|from what|if) (?:i|astra) (?:\w+ )?(?:know|recall|remember|learned)|\bif memory serves\b|\b(?:to|of) my knowledge\b|\bwithout (?:having )?(?:check|look|search|verif)\w*|\b(?:unverified|unchecked)\b|(?:\bnot|n't) (?:been |yet )?(?:checked|verified|confirmed|looked up)\b`,
+  // She could not
+  String.raw`(?:\b(?:i|i'm|we|astra)\b[^.!?\n]{0,40}|^\W*(?:(?:sorry|captain|unfortunately)\W+){0,2})\b(?:${CANNOT}|didn't manage to)\b[^.!?\n]{0,60}\b${LOOKING}`,
+  String.raw`\b(?:i|we|astra)\b[^.!?\n]{0,20}\b(?:found|got|get) (?:nothing|no (?:results?|sources?|pages?|answers?))\b|\bno luck\b|\btried (?:to (?:look|search|check|find)|searching|looking|checking)\b|\b(?:i'm|i am|we're|astra is|astra's|currently|being) (?:\w+ )?offline\b`,
+  // It did not work
+  String.raw`\b(?:search(?:es|ing)?|look-?ups?|requests?|looking (?:it|that|this|them) up)\b[^.!?\n]{0,40}${WENT_WRONG}|\b(?:neither|none of|went wrong)\b[^.!?\n]{0,20}\b(?:search|look-?up)`,
+  String.raw`\b(?:my|the) (?:\w+ )?(?:web|internet|network|connection|wi-?fi|search tools?|sources?)\b[^.!?\n]{0,25}${NOT_THERE}|(?:^\W*|\b(?:my|the) )(?:web|internet|net)(?:'s)?\b(?! (?:of|browser|page|site|server)s?\b)[^.!?\n]{0,15}(?:\bnot\b|n't\b|\b(?:refus|fail|stubborn))`,
+  String.raw`\b(?:page|site|website|article|link)\b[^.!?\n]{0,30}\b(?:fail\w*|(?:didn|wouldn|won)'t (?:load|open|answer|respond)|(?:is|was|seems) down\b|unreachable|timed out)`,
+  String.raw`\b(?:no|zero|without(?: an?| any| the)?|(?:don't|doesn't) have(?: an?| any)?) (?:\w+ )?(?:internet|web\b(?! (?:page|site|browser))|network|online|connection|search results?|results(?! (?:were|are|have|had) (?!found|returned|available)))|\bnothing (?:\w+ )?(?:came|turned) (?:up|back)\b|\blost (?:my |the )?(?:internet|web|network|connection)\b(?! (?:to|with|between|of)\b)|\bcame (?:up|back) (?:empty|with nothing|blank)\b|\bthere(?:'s| is| are| was| were) (?:nothing|no \w+) (?:\w+ )?(?:online|on the (?:web|internet)|about (?:it|that|this))\b`,
+  // German
+  String.raw`\baus dem (?:gedächtnis|kopf)\b|\b(?:soweit|soviel|so weit) (?:ich|astra) (?:\w+ )?(?:weiß|weiss)|\bmeines wissens\b|\bohne (?:(?:nachzu|es zu |das zu )?\w*(?:schauen|sehen|schlagen|prüfen|suchen)|internet|netz|verbindung)|\bungeprüft\b|\bnicht (?:geprüft|überprüft|nachgeschlagen|nachgeschaut|nachgesehen)\b`,
+  String.raw`(?:\b(?:suchen?|suchanfragen?|websuchen?|nachschlagen|nachschauen|internet|netz|online|verbindung|seite|webseite)\b[^.!?\n]{0,60}(?:\bnicht\b|\bkein|fehlgeschlagen|gescheitert|erfolglos|fehler|\boffline\b|\bnichts\b)|(?:\bnicht\b|\bkeine?n?\b|\bnichts\b)[^.!?\n]{0,60}\b(?:suchen?|nach(?:schlagen|schauen|sehen|prüfen)|internet\w*|netz|online|verbindung|gefunden|finden|erreich\w*|(?:über)?prüfen))`,
+  // Japanese and Chinese
+  String.raw`記憶|覚えている(?:範囲|限り)|知っている(?:範囲|限り)|知識(?:で|から|だけ|に)|調べ(?:られ|きれ|がつか|が付か|ることが(?:でき|出来))|(?:検索|ネット|接続|通信|調べもの)[^。！？\n]{0,20}(?:失敗|でき|出来|ない|ません|なかった|エラー|つながら|繋がら|オフライン|うまくいか)|見つ(?:から|かり|けられ)(?:な|ま)|確認(?:でき|が取れ|できて)(?:な|ま|て)|未確認|オフライン`,
+  String.raw`(?:凭|憑|根据|根據|靠)(?:着|著)?(?:我的|自己的)?(?:记忆|記憶|印象|已有知识|知识|知識)|[记記][忆憶](?:中|里|裡)|据我所知|據我所知|(?:搜索|搜寻|搜尋|查询|查詢|查找|联网|聯網|网络|網路|網絡|检索|檢索|连接|連線)[^。！？\n]{0,14}(?:失败|失敗|出错|出錯|不了|不通|不上|没有|沒有|没能|沒能|无法|無法|未能|不可用|超时|超時|断)|(?<![他她它][^。！？\n]{0,10})(?:没|沒|未|无法|無法|没有|沒有|没能|沒能|未能|不能|没法|沒法)[^。！？\n]{0,8}(?:查|搜|找到|联网|聯網|上网|上網|核实|核實|确认|確認|验证|驗證)|(?:查|搜|找|连|連|联|聯)不[到上]|上不了|[查搜][^。！？\n]{0,8}(?:失败|失敗)|离线|離線`,
+].map((source) => new RegExp(source, "iu"));
+
+/** True when she says herself that nothing was looked up, that it failed, or that she tells it from memory. */
+export function saysItWasNotLookedUp(reply: string): boolean {
+  return straightApostrophes(reply)
+    .split(/(?<=[.!?。！？])\s*|\n+/)
+    .some((sentence) => SAID_RES.some((said) => said.test(sentence)));
+}
+
+const SMALL_TALK_RE =
+  /^(?:\W*(?:ok(?:ay)?|sure(?: thing)?|al(?:l )?right|got it|understood|no (?:worries|problem)|of course|certainly|you're welcome|sorry|thanks|thank you|hm+|well|captain|klar|gern(?:e)?|alles klar|verstanden|了解(?:です|しました)?|わかりました|はい|キャプテン|好的?|明白|没问题|船长)(?![\p{L}\p{N}]))+\W*/iu;
+const OFFERS_RE =
+  /^(?:let me know|just (?:say|ask|tell|let)|tell me|feel free|if you(?:'d| would| want| need| like)|anything else|i(?:'ll| will| can)\b|let me\b|shall|want me|sag (?:mir )?|melde dich)/i;
+
+/** What she tells him, sentence by sentence: no question, no offer and no small talk. */
+function whatItStates(reply: string): string[] {
+  return classifyVerifiableSentences(reply).flatMap(({ sentence, place }) => {
+    if (place === "program") return [];
+    const told = straightApostrophes(sentence).trim().replace(SMALL_TALK_RE, "");
+    return !/[\p{L}\p{N}]/u.test(told) || /[?？]\W*$/.test(told) || OFFERS_RE.test(told) ? [] : [told];
+  });
+}
+
+/** What a call was made with, without the names of its fields. */
+function askedFor(calls: readonly TracedCall[]): Set<string> {
+  return contentWords(calls.map(({ input }) => input.replace(/"\w+":/g, " ")).join("\n"));
+}
+
+function shared(words: ReadonlySet<string>, others: ReadonlySet<string>): number {
+  return [...words].filter((word) => others.has(word)).length;
+}
+
+/** True when she passes on what the look-up answered: "That address gives a 404." */
+function passesItOn(reply: string, lookUps: readonly TracedCall[], lookedFor: ReadonlySet<string>): boolean {
+  const answers = contentWords(lookUps.map(({ result }) => result).join("\n"));
+  for (const word of lookedFor) answers.delete(word);
+  return classifyVerifiableSentences(reply).some(({ sentence }) => shared(contentWords(sentence), answers) >= 2);
+}
+
+/**
+ * The sentence for a reply that is silent about look-ups that all came to nothing, and null where
+ * she says it herself, where one of them worked, or where the reply is about something else.
+ */
+export function noteOfFailedLookUp(
+  calls: readonly TracedCall[],
+  reply: string,
+  request: string,
+  language: LanguageCode,
+): string | null {
+  const lookUps = calls.filter(isLookUp);
+  const brought = lookUps.map(broughtBy);
+  if (brought.length === 0 || brought.includes("something")) return null;
+  // It was his no, so he knows.
+  if (lookUps.every(({ outcome }) => outcome === "declined")) return null;
+  if (reply.trim() === "" || asksForAStory(request) || saysItWasNotLookedUp(reply)) return null;
+
+  const lookedFor = askedFor(lookUps);
+  if (passesItOn(reply, lookUps, lookedFor)) return null;
+  let stated = whatItStates(reply);
+  if (stated.length === 0 && asksBack(reply)) return null;
+  const others = calls.filter((call) => !isLookUp(call) && broughtBy(call) === "something");
+  if (others.some(({ result }) => result === "")) return null;
+  if (others.length > 0) {
+    // The reply may be about those. It is about the look-up where it speaks more of that.
+    const known = askedFor(others);
+    for (const { result } of others) for (const word of contentWords(result)) known.add(word);
+    stated = stated.filter((sentence) => {
+      const words = contentWords(sentence);
+      return shared(words, lookedFor) > shared(words, known);
+    });
+    if (stated.length === 0) return null;
+  } else {
+    // Words of two languages have nothing in common either, and may be about the same.
+    const said = `${request}\n${reply}`;
+    const isOneScript = !/[^\p{Script=Latin}\p{P}\p{N}\p{S}\p{Z}\p{Cc}]/u.test(`${said}${[...lookedFor].join("")}`);
+    if (isOneScript && lookedFor.size > 0 && shared(contentWords(said), lookedFor) === 0) return null;
+  }
+  // Nobody has today's weather in memory.
+  const isFromMemory = stated.length > 0 && lookUps.some(({ tool }) => tool !== TOOLS_DEF.weather);
+  return GUARD_LINES[language].notLookedUp(brought.every((what) => what === "nothing"), isFromMemory);
+}

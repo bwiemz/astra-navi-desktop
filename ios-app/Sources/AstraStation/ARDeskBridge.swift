@@ -105,23 +105,24 @@ final class ARDeskMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-/// Native iOS AR Desk Mode sheet placing Astra onto a horizontal desk surface via ARKit / RealityKit,
-/// with tap-to-place, pinch-to-scale, mood-synced visual accent, and clean exit.
-public struct ARDeskView: View {
-    @Binding public var mood: AstraMood
+/// "See her on your desk": her card stands on a flat surface seen through the camera. A tap
+/// puts it there, two fingers change its size.
+struct ARDeskView: View {
+    @Binding var mood: AstraMood
+    let onClose: () -> Void
+
     @State private var placed = false
     @State private var scale: Float = 1.0
-    public let onClose: () -> Void
 
-    public init(mood: Binding<AstraMood>, onClose: @escaping () -> Void) {
+    init(mood: Binding<AstraMood>, onClose: @escaping () -> Void) {
         _mood = mood
         self.onClose = onClose
     }
 
-    public var body: some View {
-        ZStack {
-            #if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
-            if ARWorldTrackingConfiguration.isSupported {
+    var body: some View {
+        #if canImport(ARKit) && canImport(RealityKit) && !targetEnvironment(simulator)
+        if ARWorldTrackingConfiguration.isSupported {
+            ZStack {
                 ARDeskRealityView(mood: mood, scale: scale, placed: $placed)
                     .ignoresSafeArea()
                     .gesture(
@@ -130,60 +131,55 @@ public struct ARDeskView: View {
                                 scale = max(0.45, min(2.2, Float(factor)))
                             }
                     )
-            } else {
-                unsupportedFallback
-            }
-            #else
-            unsupportedFallback
-            #endif
-
-            VStack {
-                HStack {
-                    HStack(spacing: 8) {
-                        AstraMoodFaceView(mood: mood, status: .ready, size: 32)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("AR Desk Mode")
-                                .font(.subheadline.bold())
-                            Text(placed ? "Anchored on desk · Pinch to scale" : "Point at desk & tap to place Astra")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-
+                    .accessibilityLabel("Camera picture")
+                VStack {
+                    bar
                     Spacer()
-
-                    Button(action: onClose) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .padding(6)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .accessibilityLabel("Exit AR Desk Mode")
                 }
-                .padding()
-
-                Spacer()
+                .padding(16)
             }
+        } else {
+            withoutCamera
+        }
+        #else
+        withoutCamera
+        #endif
+    }
+
+    private var bar: some View {
+        HStack(spacing: 12) {
+            Text(placed ? "Two fingers change her size." : "Point at your desk and tap where she should stand.")
+                .font(AstraType.small)
+                .foregroundStyle(Color.astraText)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.astraCard, in: AstraShape.rounded)
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(AstraType.bodyStrong)
+                    .foregroundStyle(Color.astraText)
+                    .frame(width: AstraShape.target, height: AstraShape.target)
+                    .background(Color.astraCard, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
         }
     }
 
-    private var unsupportedFallback: some View {
-        VStack(spacing: 16) {
-            AstraMoodFaceView(mood: mood, status: .ready, size: 96)
-            Text("Native ARKit Unavailable")
-                .font(.title3.bold())
-            Text("This device or simulator does not support ARKit world tracking. Use the Station page's built-in camera passthrough AR Desk Mode instead.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            Button("Back to Station", action: onClose)
-                .buttonStyle(.borderedProminent)
+    private var withoutCamera: some View {
+        AstraSheet(title: "See her on your desk", onClose: onClose) {
+            VStack(spacing: 16) {
+                AstraMoodFaceView(mood: mood, status: .ready, size: 112)
+                Text("This device can't do that. It needs a camera that can tell where a desk is.")
+                    .font(AstraType.body)
+                    .foregroundStyle(Color.astraSoft)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
         }
-        .padding()
     }
 }
 
@@ -250,22 +246,14 @@ private struct ARDeskRealityView: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
         context.coordinator.arView = view
-        context.coordinator.onPlaced = {
-            DispatchQueue.main.async { placed = true }
-        }
+        context.coordinator.onPlaced = { placed = true }
         return view
     }
 
     func updateUIView(_ uiView: ARView, context: Context) {
         if let card = context.coordinator.cardEntity {
             card.scale = SIMD3<Float>(repeating: scale)
-            let hex = mood.accentHex
-            let color = UIColor(
-                red: CGFloat((hex >> 16) & 0xFF) / 255.0,
-                green: CGFloat((hex >> 8) & 0xFF) / 255.0,
-                blue: CGFloat(hex & 0xFF) / 255.0,
-                alpha: 1.0
-            )
+            let color = UIColor(mood.ringColor)
             card.model?.materials = [SimpleMaterial(color: color, isMetallic: false)]
         }
     }

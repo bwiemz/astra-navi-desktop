@@ -17,6 +17,7 @@ import type {
   WebcamPresenceStatus,
 } from "../../shared/ipc.ts";
 import { NATIVE_VOICE_IPC_CHANNELS, type MicHotplugState } from "../../shared/nativeVoiceIpc.ts";
+import { undoWords } from "../../shared/undoWords.ts";
 import type { StageReachGeometry, StageUiOpenState } from "../../shared/workPresence.ts";
 import type { DesktopIpcDeps } from "../desktopIpc.ts";
 import { TAINT_LINEAGE_EVENT_CHANNEL } from "../approvalPreviewIpc.ts";
@@ -196,6 +197,8 @@ export function handleAttachedAuxEvent(
     getLiveSubtitlesController: () => LiveSubtitlesController | null;
     voice: VoiceController;
     repairChanged: (change: unknown) => void;
+    /** A task or a question about one changed: the Workbench reads them again. */
+    workChanged: () => void;
     refreshAttachedSnapshots: () => Promise<void>;
   },
 ): void {
@@ -255,6 +258,8 @@ export function handleAttachedAuxEvent(
     deps.voice.setMuted(next);
   } else if (ev.event === "chat:forgotten") {
     deps.sendToWindow("chat:forgotten");
+  } else if (ev.event === "work:changed") {
+    deps.workChanged();
   } else if (ev.event === "repair:changed") {
     deps.repairChanged(ev.params);
   } else if (
@@ -468,8 +473,8 @@ export function buildDesktopIpcExtraHandlers(deps: {
       const res = await undoMgr.undo(snapshotId);
       return {
         ok: res.ok,
-        restoredCount: res.restoredPaths.length,
-        ...(res.error ? { message: res.error } : {}),
+        restoredCount: res.restoredPaths.length + res.removedPaths.length,
+        message: undoWords([res]),
       };
     },
     revokeAllGrants: async () => {

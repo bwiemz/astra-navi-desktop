@@ -146,6 +146,8 @@ export interface VoiceControllerDeps {
   isDryRunMode?: () => boolean;
   sendToWindow(channel: string, payload?: unknown): void;
   interruptBrain(): void;
+  /** Words for her are being said now, before they are made out: her brain may be got ready. */
+  onSpeechForHer?(): void;
   /**
    * He talked over her (8B-1): asks the brain to hold its work until his words are known, and
    * answers whether it did. Absent, a barge-in interrupts the brain (`interruptBrain`).

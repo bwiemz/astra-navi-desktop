@@ -16,14 +16,20 @@ const LOAD_TIMEOUT_MS = 20_000;
 const SCRIPT_TIMEOUT_MS = 8_000;
 const HUMAN_CHECK_TIMEOUT_MS = 120_000;
 const MAX_PAGE_CHARS = 6000;
+/** Chromium's code for a request that a filter stopped; the only one here is her own. */
+const BLOCKED_BY_CLIENT = -20;
 /** A host found to be public is trusted for this long before being looked up again. */
 const HOST_TRUST_MS = 60_000;
+/** Her browser closes after this long without a page to open; hidden, it keeps a process of its own. */
+const IDLE_TEARDOWN_MS = 180_000;
 
 export interface BrowserDeckOptions {
   /** Tells the user why a browser window has just appeared. */
   onNeedsHuman(message: string): void;
   /** True once the app is closing, when the window must really close rather than hide. */
   isQuitting(): boolean;
+  /** How long her browser stays open, hidden, for the next page (tests shorten it). */
+  idleTeardownMs?: number;
 }
 
 interface RawResult {
@@ -49,8 +55,13 @@ export class BrowserDeck {
   private session: Session | null = null;
   /** Hosts recently confirmed public, with when that confirmation runs out. */
   private readonly publicUntil = new Map<string, number>();
+  /** The page the request filter stopped last, and why: the browser's own error does not say. */
+  private refused: { host: string; where: "private" | "unknown" } | null = null;
   /** One page at a time: the next request waits for the one before it. */
   private chain: Promise<unknown> = Promise.resolve();
+  /** Pages asked for and not yet left again. */
+  private pagesInUse = 0;
+  private closeTimer: NodeJS.Timeout | null = null;
 
   constructor(options: BrowserDeckOptions) {
     this.options = options;
@@ -68,15 +79,22 @@ export class BrowserDeck {
   }
 
   dispose(): void {
+    this.keepOpen();
     this.discardWindow();
   }
 
   /** Runs one operation at a time, and leaves no page running afterwards. */
   private inTurn<T>(task: () => Promise<T>): Promise<T> {
+    this.keepOpen();
+    this.pagesInUse += 1;
     const next = this.chain
       .catch(() => undefined)
       .then(task)
-      .finally(() => this.leavePage());
+      .finally(() => this.leavePage())
+      .finally(() => {
+        this.pagesInUse -= 1;
+        if (this.pagesInUse === 0) this.closeLater();
+      });
     this.chain = next.catch(() => undefined);
     return next;
   }
@@ -92,28 +110,43 @@ export class BrowserDeck {
     await window.webContents.loadURL("about:blank").catch(() => undefined);
   }
 
+  /** Closes her browser for good unless another page is wanted first. Its session stays. */
+  private closeLater(): void {
+    if (!this.window) return;
+    this.closeTimer = setTimeout(
+      () => this.discardWindow(),
+      this.options.idleTeardownMs ?? IDLE_TEARDOWN_MS,
+    );
+    this.closeTimer.unref();
+  }
+
+  private keepOpen(): void {
+    if (this.closeTimer) clearTimeout(this.closeTimer);
+    this.closeTimer = null;
+  }
+
   private discardWindow(): void {
     const window = this.window;
     this.window = null;
     if (window && !window.isDestroyed()) window.destroy();
   }
 
-  /** True when a host is on the public internet right now. */
-  private async isPublicHost(host: string): Promise<boolean> {
+  /** Whether a host is on the public internet right now; not knowing is no pass either. */
+  private async whereIs(host: string): Promise<"public" | "private" | "unknown"> {
     const trustedUntil = this.publicUntil.get(host);
-    if (trustedUntil !== undefined && trustedUntil > Date.now()) return true;
+    if (trustedUntil !== undefined && trustedUntil > Date.now()) return "public";
     this.publicUntil.delete(host);
-    if (!isPlainWebAddress(`https://${host}/`)) return false;
+    if (!isPlainWebAddress(`https://${host}/`)) return "private";
     try {
       const resolved = await this.browsingSession().resolveHost(host);
-      const isPublic =
-        resolved.endpoints.length > 0 && resolved.endpoints.every((end) => isPublicIp(end.address));
+      if (resolved.endpoints.length === 0) return "unknown";
+      const isPublic = resolved.endpoints.every((end) => isPublicIp(end.address));
       // Only a "yes" is remembered, and only briefly: a failed lookup must not lock the
       // host out for good, and a name must not keep its pass after it starts pointing elsewhere.
       if (isPublic) this.publicUntil.set(host, Date.now() + HOST_TRUST_MS);
-      return isPublic;
+      return isPublic ? "public" : "private";
     } catch {
-      return false;
+      return "unknown";
     }
   }
 
@@ -140,9 +173,14 @@ export class BrowserDeck {
         callback({ cancel: true });
         return;
       }
-      void this.isPublicHost(url.hostname).then((isPublic) => callback({ cancel: !isPublic }));
+      void this.whereIs(url.hostname).then((where) => {
+        if (details.resourceType === "mainFrame") {
+          this.refused = where === "public" ? null : { host: url.hostname, where };
+        }
+        callback({ cancel: where !== "public" });
+      });
     });
-    // The lookup in isPublicHost goes through this same session's resolver, so it sees
+    // The lookup in whereIs goes through this same session's resolver, so it sees
     // the answer the connection itself will use. A name cannot be switched to a private
     // address between the check and the connection without that cache entry expiring,
     // and no page is left open long enough for that: see leavePage.
@@ -176,9 +214,21 @@ export class BrowserDeck {
     return window;
   }
 
+  /** Says why in words of her own: "blocked by client" sends him looking for a blocker he has not. */
+  private whyNotOpened(code: number, description: string): Error {
+    const refused = code === BLOCKED_BY_CLIENT ? this.refused : null;
+    if (!refused) return new Error(`The page could not be opened (${description}).`);
+    return new Error(
+      refused.where === "unknown"
+        ? `The address of ${refused.host} could not be looked up. The internet cannot be reached right now, or there is no such site.`
+        : `${refused.host} is on this computer or the local network, and her browser opens only pages on the internet.`,
+    );
+  }
+
   private async load(url: string, signal?: AbortSignal): Promise<BrowserWindow> {
     const window = this.browser();
     const contents = window.webContents;
+    this.refused = null;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(
         () => finish(new Error("The page took too long to load.")),
@@ -195,8 +245,7 @@ export class BrowserDeck {
         isMainFrame: boolean,
       ): void => {
         // -3 is "aborted", which a redirect also produces; the next load event settles it.
-        if (isMainFrame && code !== -3)
-          finish(new Error(`The page could not be opened (${description}).`));
+        if (isMainFrame && code !== -3) finish(this.whyNotOpened(code, description));
       };
       const finish = (error: Error | null): void => {
         clearTimeout(timer);

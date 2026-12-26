@@ -543,6 +543,8 @@ describe("Fourth look Wave 2: exclusions, workers, hands-off, reminders, phone &
     await waitFor(() => {
       expect(fired1).toEqual(["Take medication"]);
     });
+    // Its save of the list without that one must not land on the next one's file.
+    await store1.flush();
     store1.dispose();
 
     // Hole 2: retries continue indefinitely at bounded cap past the length of loadRetryDelaysMs (not stopping at ~49s).

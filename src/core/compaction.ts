@@ -257,14 +257,41 @@ export interface CompactionPlan {
   contextTokens: number;
   /** What her instructions and tool descriptions take of it. */
   fixedTokens: number;
+  /** The most a request may take of it beside the reply; what is over that is cut off when sent. */
+  requestTokens?: number;
   /** Optional custom user form of address so summaries don't use "Captain" when customized. */
   userAddress?: string;
 }
 
-/** The conversation is made smaller once it and the fixed part pass this share of her working memory. */
-export const FULL_AT = 0.7;
-/** Folding goes on until the conversation and the fixed part are under this share. */
-const AIM_FOR = 0.5;
+/**
+ * How much of her working memory the conversation may take before it is made smaller, and how
+ * much it is brought down to. Both are shares of the whole with the fixed part counted in, but
+ * where her instructions and tools take most of it, the conversation has its share of the rest:
+ * otherwise it would be made smaller after every reply, and read again after each.
+ */
+const FULL_AT = { ofAll: 0.7, ofTheRest: 0.42 } as const;
+const AIM_FOR = { ofAll: 0.5, ofTheRest: 0.22 } as const;
+
+/**
+ * A summary, and at least something said since. With room for less the conversation is only cut
+ * to fit when it is sent: a summary would be cut off with the rest, after costing a call.
+ */
+const LEAST_WITH_SUMMARY = 600;
+
+/** From when on the talk is made smaller, and what to, in tokens. */
+export function talkLimits(
+  plan: Pick<CompactionPlan, "contextTokens" | "fixedTokens" | "requestTokens">,
+): { readonly full: number; readonly aim: number } {
+  const { contextTokens, fixedTokens, requestTokens = Infinity } = plan;
+  const share = ({ ofAll, ofTheRest }: { ofAll: number; ofTheRest: number }): number =>
+    Math.max(contextTokens * ofAll - fixedTokens, (contextTokens - fixedTokens) * ofTheRest);
+  const sent = requestTokens - fixedTokens;
+  const full = Math.min(share(FULL_AT), sent * 0.9);
+  const aim = Math.min(share(AIM_FOR), sent * 0.5);
+  return aim < LEAST_WITH_SUMMARY && requestTokens !== Infinity
+    ? { full: contextTokens, aim: contextTokens / 2 }
+    : { full, aim };
+}
 
 export interface Compacted {
   items: ChatHistoryItem[];
@@ -295,20 +322,19 @@ export async function compact(
     tokensBefore: before,
     tokensAfter: before,
   };
-  const room = plan.contextTokens - plan.fixedTokens;
-  if (room <= 0 || plan.fixedTokens + before < plan.contextTokens * FULL_AT) return unchanged;
+  const { full, aim } = talkLimits(plan);
+  if (plan.contextTokens <= plan.fixedTokens || before < full) return unchanged;
 
   const trimmed = trimOldResults(items, RECENT_EXCHANGES, plan.notesMark);
   const afterTrim = trimmed === items ? before : sizeOf(trimmed);
-  const aim = plan.contextTokens * AIM_FOR - plan.fixedTokens;
-  if (afterTrim <= Math.max(aim, room * 0.25)) {
+  if (afterTrim <= aim) {
     return trimmed === items
       ? unchanged
       : { items: trimmed, did: "trimmed", tokensBefore: before, tokensAfter: afterTrim };
   }
 
   // Fold enough of the oldest exchanges to get under the aim, with a little to spare.
-  const excessChars = Math.max(2000, Math.ceil((afterTrim - Math.max(aim, 0)) * 4 * 1.2));
+  const excessChars = Math.max(2000, Math.ceil((afterTrim - aim) * 4 * 1.2));
   const split = splitForSummary(trimmed, excessChars);
   const trimmedOnly: Compacted =
     trimmed === items

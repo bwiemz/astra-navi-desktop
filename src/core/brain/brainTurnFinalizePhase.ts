@@ -5,6 +5,7 @@ import { stripFoldedBranchMarkup } from "../contextFolding.ts";
 import { computeCostUsd, disclosedKindsForTool } from "../costAudit.ts";
 import { CLAIM_CHECK, checkReply } from "../followThrough.ts";
 import { doneLine } from "../interruptionRecord.ts";
+import { failureWords } from "../failureWords.ts";
 import { withoutSecrets } from "../learner.ts";
 import {
   isLoopbackProbeUrl,
@@ -17,6 +18,8 @@ import { offMachineConsentKey, stripThinkingBlocks } from "../openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { APPROVAL_BUDGET_PAUSE_MESSAGE } from "../riskRules.ts";
 import { saveOfferLine, shouldOfferSave } from "../savedTasks.ts";
+import { noteOfFailedLookUp } from "../runtimeTruth/failedLookUps.ts";
+import { withNote } from "../runtimeTruth/replyCut.ts";
 import { classifyError } from "../selfRepair/signature.ts";
 import {
   FOLDED_BRANCH_ECHO_SAFE_FALLBACK,
@@ -41,6 +44,11 @@ import type {
   BrainTurnRuntime,
   TurnRunContext,
 } from "./brainTurnRuntime.ts";
+
+/** Why a check stepped in, without the brackets that name his files and quote what tools answered. */
+function reasonForTheLog(reason: string): string {
+  return reason.replace(/^(Runtime truth guard: [^(]*)\([^]*$/, "$1").trim();
+}
 
 /**
  * Phase 8: Executes follow-through checks, outcome-honesty hooks, wrap-up / empty-reply /
@@ -124,13 +132,8 @@ export async function runFollowThroughAndRecoveriesPhase(
       });
   ctx.followUps = followUps;
 
-  if (
-    ctx.preFlushCaution &&
-    !signal.aborted &&
-    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
-  ) {
-    deps.emit({ type: "caution", message: ctx.preFlushCaution });
-    ctx.emittedPreFlushCaution = true;
+  if (ctx.guardReason !== null && !signal.aborted) {
+    console.warn(`[brain] her reply did not hold up against the turn: ${reasonForTheLog(ctx.guardReason)}`);
   }
 
   let falseClaim = checkFalseClaim || ctx.preFlushGuarded;
@@ -150,7 +153,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         brain.replyText = afterPlan.guardedReplyText;
         falseClaim = true;
       }
-      if (afterPlan.cautionNotice && !ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
+      if (afterPlan.cautionNotice && ctx.guardReason === null) {
         deps.emit({ type: "caution", message: afterPlan.cautionNotice });
       }
     }
@@ -184,7 +187,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       brain.replyText = decision.guardedReplyText;
       falseClaim = true;
     }
-    if (decision.cautionNotice && !ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
+    if (decision.cautionNotice && ctx.guardReason === null) {
       deps.emit({ type: "caution", message: decision.cautionNotice });
     }
   }
@@ -226,7 +229,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         ...(followUp.correction.lookup ? { lookup: true } : {}),
         ...(followUp.correction.keep ? { keep: true } : {}),
         ...(followUp.correction.hintTool ? { hintTool: followUp.correction.hintTool } : {}),
-        ...keptForFollowUp(message),
+        ...keptForFollowUp(message, brain.tracedCalls),
       });
     }
   }
@@ -238,8 +241,26 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       wrapUp: true,
       ...(followUps.some((followUp) => followUp.correction?.keep === true) ? { keep: true } : {}),
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
+  }
+
+  // A second go is told of the calls before it, and says it then.
+  const isSaidLater = followUps.some((f) => f.notice !== undefined || f.correction !== undefined);
+  const honestNote =
+    ctx.honestNote ??
+    (signal.aborted || isSaidLater || wrapUp || isNonCorrectionEvent || ctx.conformalAbstained
+      ? null
+      : noteOfFailedLookUp(
+          [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
+          brain.replyText,
+          brain.requestOwnWords || ctx.effectiveMessageText,
+          deps.config.value.language,
+        ));
+  if (honestNote !== null && !signal.aborted && !isSaidLater) {
+    // Through her own stream, so that he hears what he sees.
+    brain.moodStream.addToEnded(withNote(brain.replyText, honestNote).slice(brain.replyText.length));
+    ctx.verifiedMutated = true;
   }
 
   if (
@@ -260,15 +281,6 @@ export async function runFollowThroughAndRecoveriesPhase(
       };
       deps.engine.setHistory(updated);
     }
-  }
-  if (
-    ctx.zeroToolSpanCaution &&
-    !ctx.preFlushCaution &&
-    !signal.aborted &&
-    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
-  ) {
-    deps.emit({ type: "caution", message: ctx.zeroToolSpanCaution });
-    ctx.preFlushCaution = ctx.zeroToolSpanCaution;
   }
   if (!signal.aborted && message.event && !message.correction) {
     brain.moodStream.flush();
@@ -354,10 +366,11 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       emptyRetry: true,
       emptyRetryHadTools: brain.toolsDone > 0,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
+  const loopStats = ctx.loopGuard?.stats();
   const maxAutoContinuations = resolveMaxAutoContinuations(deps.maxAutoContinuations);
   const currentContinuationIndex = message.continuationIndex ?? 0;
   const hasQueuedContinuationOrFollowUp =
@@ -381,7 +394,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       stepsExecuted: brain.steps,
       stepLimit: effectiveMaxToolSteps,
       successfulToolCalls: brain.toolsDone,
-      loopGuardBreaks: ctx.loopGuard?.stats().loopBreaks ?? 0,
+      loopGuardBreaks: loopStats ? loopStats.loopBreaks + Number(loopStats.goingInCircles) : 0,
       userDeclined: brain.turnRefused,
       hasPendingFollowUp: hasQueuedContinuationOrFollowUp,
       hasWaitingUserMessage: brain.backlog.some((waiting) => !waiting.event),
@@ -401,7 +414,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       continuation: true,
       continuationIndex: nextIndex,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
@@ -509,6 +522,13 @@ export async function runFollowThroughAndRecoveriesPhase(
       activeExclusion: ctx.activeExclusion,
       journal: (msg, fc) => brain.journal(msg, fc),
     });
+  } else if (!message.event && !message.correction && !turnDryRun) {
+    brain.lastTurnRecord = {
+      turnId: ctx.turnRecordId,
+      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      userText: message.text,
+      stopped: true,
+    };
   }
 
   if (hookCtx && hookPipeline && !signal.aborted) {
@@ -566,9 +586,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         if (conformalDecision.action === "abstain" || conformalDecision.action === "hedge") {
           brain.replyText = hookCtx.replyText;
           falseClaim = hookCtx.falseClaim;
-          if (!ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
-            deps.emit({ type: "caution", message: conformalDecision.reason });
-          }
+          console.warn(`[brain] her reply was not sure enough: ${conformalDecision.reason}`);
         }
       }
       if (probeEval) {
@@ -868,7 +886,11 @@ export function handleTurnErrorPhase(
       (error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message))
         ? new Error(ctx.paramGuardTrippedReason)
         : error;
-    deps.emit({ type: "error", message: plainTurnError(surfacedError) });
+    deps.emit({
+      type: "error",
+      message: plainTurnError(surfacedError),
+      failure: failureWords(surfacedError),
+    });
     if (offMachine.first === null && offMachine.call === null && mayBeHerBrain(error)) {
       brain.repairHint({ kind: "turn-error", errorClass: classifyError(error) });
     }

@@ -21,6 +21,7 @@ import {
   openSessionBus,
   type SessionBus,
 } from "./sessionBus.ts";
+import { isSurelyAbove, tilingLayer } from "./windowStacking.ts";
 
 /**
  * Working the desktop directly: its windows, what is playing, the volume, the
@@ -138,7 +139,10 @@ export interface DesktopWindow {
   /** The program it belongs to, as the desktop names it ("firefox", "org.kde.dolphin"). */
   app: string;
   active: boolean;
+  /** Not on the screen: minimized, or, with `otherWorkspace`, on a workspace that is not showing. */
   minimized: boolean;
+  /** Open on a workspace (virtual desktop) that is not showing now. Always `minimized` as well. */
+  otherWorkspace?: true;
 }
 
 export type WindowAction = "focus" | "minimize" | "maximize" | "close";
@@ -375,7 +379,15 @@ async function askKwin(scriptDir: string, body: string, env: NodeJS.ProcessEnv):
   }
 }
 
-const LIST_WINDOWS = `
+/** For a KWin script: whether a window is on a virtual desktop that is not showing. */
+const KWIN_ELSEWHERE = `
+  function elsewhere(w) {
+    var on = w.desktops;
+    return !w.onAllDesktops && !!on && on.length > 0 && on.indexOf(workspace.currentDesktop) === -1;
+  }
+`;
+
+const LIST_WINDOWS = `${KWIN_ELSEWHERE}
   var out = [];
   var all = workspace.windowList();
   for (var i = 0; i < all.length; i++) {
@@ -386,7 +398,8 @@ const LIST_WINDOWS = `
       title: shownTitle(w, 160),
       app: String(w.resourceClass),
       active: w === workspace.activeWindow,
-      minimized: !!w.minimized
+      minimized: !!w.minimized || elsewhere(w),
+      otherWorkspace: elsewhere(w) || undefined
     });
   }
   answer(out);
@@ -684,6 +697,26 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "import json, gi",
   "gi.require_version('Atspi', '2.0')",
   "from gi.repository import Atspi",
+  // GNOME's own word on its monitors: the size of the only one, in the units windows are told in.
+  "def only_monitor():",
+  "    try:",
+  "        from gi.repository import Gio",
+  "        name = 'org.gnome.Mutter.DisplayConfig'",
+  "        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)",
+  "        _, monitors, logical, props = bus.call_sync(name, '/org/gnome/Mutter/DisplayConfig', name,",
+  "            'GetCurrentState', None, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()",
+  "        if len(logical) != 1:",
+  "            return None",
+  "        _, _, scale, transform, _, shown, _ = logical[0]",
+  "        modes = [m for spec, modes, _ in monitors if spec == shown[0] for m in modes]",
+  "        w, h = next((m[1], m[2]) for m in modes if m[6].get('is-current'))",
+  "        if transform % 2:",
+  "            w, h = h, w",
+  "        if props.get('layout-mode', 1) == 1:",
+  "            w, h = w / scale, h / scale",
+  "        return {'width': round(w), 'height': round(h)}",
+  "    except Exception:",
+  "        return None",
   "desktop = Atspi.get_desktop(0)",
   "windows = []",
   "for i in range(desktop.get_child_count()):",
@@ -703,7 +736,10 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "        if role not in ('frame', 'dialog', 'window'):",
   "            continue",
   "        st = win.get_state_set()",
-  "        if not st.contains(Atspi.StateType.SHOWING):",
+  "        iconified = bool(st.contains(Atspi.StateType.ICONIFIED))",
+  "        showing = bool(st.contains(Atspi.StateType.SHOWING))",
+  // One that is neither iconified nor visible was never opened: programs keep such windows ready.
+  "        if not (showing or iconified or st.contains(Atspi.StateType.VISIBLE)):",
   "            continue",
   "        x, y, w, h = 0, 0, 800, 600",
   "        try:",
@@ -719,14 +755,31 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "            'title': (win.get_name() or '')[:160],",
   "            'app': app_name,",
   "            'active': bool(st.contains(Atspi.StateType.ACTIVE)),",
-  "            'minimized': bool(st.contains(Atspi.StateType.ICONIFIED)),",
+  "            'minimized': iconified or not showing,",
   "            'pid': pid,",
   "            'fullScreen': False,",
   "            'dialog': role == 'dialog',",
   "            'x': x, 'y': y, 'width': w, 'height': h,",
   "        })",
-  "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080}))",
+  "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080, 'onlyMonitor': only_monitor()}))",
 ].join("\n");
+
+/** The desktop that monitors make up together. One left of or above the first starts below 0. */
+function desktopOf(
+  monitors: readonly { x: number; y: number; width: number; height: number }[],
+): Pick<DesktopLayout, "width" | "height" | "originX" | "originY" | "edgesKnown"> {
+  const shown = monitors.filter((m) => m.width > 0 && m.height > 0);
+  if (shown.length === 0) return { width: 1920, height: 1080 };
+  const originX = Math.min(0, ...shown.map((m) => m.x));
+  const originY = Math.min(0, ...shown.map((m) => m.y));
+  return {
+    width: Math.max(...shown.map((m) => m.x + m.width)) - originX,
+    height: Math.max(...shown.map((m) => m.y + m.height)) - originY,
+    ...(originX < 0 ? { originX } : {}),
+    ...(originY < 0 ? { originY } : {}),
+    edgesKnown: true,
+  };
+}
 
 /** Parses `hyprctl -j clients` + optional `hyprctl -j monitors` into `DesktopLayout`. */
 export function parseHyprlandClientsJson(
@@ -734,26 +787,27 @@ export function parseHyprlandClientsJson(
   monitorsJson?: string,
   activeAddress?: string,
 ): DesktopLayout {
-  let width = 1920;
-  let height = 1080;
+  let desktop = desktopOf([]);
   const visibleWorkspaceIds = new Set<number>();
   if (monitorsJson) {
     try {
       const monitors = JSON.parse(monitorsJson) as unknown;
       if (Array.isArray(monitors)) {
-        let maxX = 0;
-        let maxY = 0;
+        const boxes: { x: number; y: number; width: number; height: number }[] = [];
         for (const m of monitors) {
           if (typeof m !== "object" || m === null) continue;
           const rec = m as Record<string, unknown>;
-          const mx = typeof rec["x"] === "number" ? rec["x"] : 0;
-          const my = typeof rec["y"] === "number" ? rec["y"] : 0;
-          const mw = typeof rec["width"] === "number" ? rec["width"] : 0;
-          const mh = typeof rec["height"] === "number" ? rec["height"] : 0;
-          if (mw > 0 && mh > 0) {
-            maxX = Math.max(maxX, mx + mw);
-            maxY = Math.max(maxY, my + mh);
-          }
+          const told = (key: string): number => (typeof rec[key] === "number" ? rec[key] : 0);
+          // Its size is told in the panel's own pixels, all else (places, windows) scaled and turned.
+          const scale = told("scale") > 0 ? told("scale") : 1;
+          const [w, h] = [told("width") / scale, told("height") / scale];
+          const turned = told("transform") % 2 === 1;
+          boxes.push({
+            x: told("x"),
+            y: told("y"),
+            width: Math.round(turned ? h : w),
+            height: Math.round(turned ? w : h),
+          });
           const activeWs = rec["activeWorkspace"];
           if (activeWs && typeof activeWs === "object") {
             const wsId = (activeWs as Record<string, unknown>)["id"];
@@ -769,10 +823,7 @@ export function parseHyprlandClientsJson(
             }
           }
         }
-        if (maxX > 0 && maxY > 0) {
-          width = maxX;
-          height = maxY;
-        }
+        desktop = desktopOf(boxes);
       }
     } catch {
       // Keep default dimensions.
@@ -783,9 +834,9 @@ export function parseHyprlandClientsJson(
   try {
     parsed = JSON.parse(clientsJson);
   } catch {
-    return { windows: [], width, height };
+    return { windows: [], ...desktop };
   }
-  if (!Array.isArray(parsed)) return { windows: [], width, height };
+  if (!Array.isArray(parsed)) return { windows: [], ...desktop };
 
   const clientWorkspaceId = (c: Record<string, unknown>): number | null => {
     const ws = c["workspace"];
@@ -794,6 +845,11 @@ export function parseHyprlandClientsJson(
       if (typeof id === "number" && Number.isFinite(id)) return id;
     }
     return null;
+  };
+
+  const clientWorkspaceName = (c: Record<string, unknown>): string => {
+    const name = (c["workspace"] as Record<string, unknown> | null | undefined)?.["name"];
+    return typeof name === "string" ? name : "";
   };
 
   // Fallback when monitorsJson omitted activeWorkspace: infer the active workspace from the focused client.
@@ -812,6 +868,18 @@ export function parseHyprlandClientsJson(
     }
   }
 
+  const isFullScreen = (c: Record<string, unknown>): boolean =>
+    c["fullscreen"] === true || c["fullscreen"] === 1 || c["fullscreen"] === 2;
+  // Older versions tell it by a mode of its own.
+  const isMaximized = (c: Record<string, unknown>): boolean =>
+    c["fullscreen"] === 1 || (c["fullscreen"] === true && c["fullscreenMode"] === 1);
+  const fullScreenWorkspaceIds = new Set(
+    parsed
+      .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null)
+      .filter(isFullScreen)
+      .map(clientWorkspaceId),
+  );
+
   const windows: WindowDetail[] = [];
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
@@ -821,10 +889,9 @@ export function parseHyprlandClientsJson(
     if (!addr) continue;
     const wsId = clientWorkspaceId(c);
     const isPinned = c["pinned"] === true;
-    // Ignore windows sitting on workspaces that are not currently showing on any monitor.
-    if (!isPinned && wsId !== null && visibleWorkspaceIds.size > 0 && !visibleWorkspaceIds.has(wsId)) {
-      continue;
-    }
+    const elsewhere =
+      !isPinned && wsId !== null && visibleWorkspaceIds.size > 0 && !visibleWorkspaceIds.has(wsId);
+    const fullScreen = isFullScreen(c);
     const at = Array.isArray(c["at"]) ? (c["at"] as unknown[]) : [0, 0];
     const size = Array.isArray(c["size"]) ? (c["size"] as unknown[]) : [0, 0];
     const w = typeof size[0] === "number" ? size[0] : 0;
@@ -839,47 +906,57 @@ export function parseHyprlandClientsJson(
         (typeof c["initialClass"] === "string" && c["initialClass"]) ||
         "unknown",
       active: activeAddress ? addr === activeAddress : focusId === 0,
-      minimized: c["mapped"] === false || c["hidden"] === true,
+      minimized: c["mapped"] === false || c["hidden"] === true || elsewhere,
+      ...(elsewhere ? { otherWorkspace: true as const } : {}),
       pid: typeof c["pid"] === "number" ? c["pid"] : -1,
-      fullScreen: c["fullscreen"] === true || c["fullscreen"] === 1 || c["fullscreen"] === 2,
+      fullScreen,
+      ...(isMaximized(c) ? { maximized: true } : {}),
       dialog: c["floating"] === true && Boolean(c["transient"]),
+      layer: tilingLayer({
+        floating: c["floating"] === true,
+        fullScreen,
+        besideFullScreen: fullScreenWorkspaceIds.has(wsId),
+        pinned: isPinned,
+        // A special workspace (the scratchpad) opens over the ordinary one.
+        overlayWorkspace: /^special(?::|$)/.test(clientWorkspaceName(c)),
+        place: i / parsed.length,
+      }),
+      ...(fullScreen ? {} : { mayBeSeeThrough: true as const }),
       x: typeof at[0] === "number" ? at[0] : 0,
       y: typeof at[1] === "number" ? at[1] : 0,
       width: w,
       height: h,
     });
   }
-  // Hyprland exposes focusHistoryID, not visual z-order (floating windows sit above focused tiled windows).
-  return { windows, width, height, stackingOrderReliable: false };
+  // Hyprland exposes focusHistoryID, not visual z-order (floating windows sit above focused tiled
+  // windows): `layer` says what is known.
+  return { windows, ...desktop, stackingOrderReliable: false };
 }
 
 /** Parses `swaymsg -t get_tree` + optional `swaymsg -t get_outputs` into `DesktopLayout`. */
 export function parseSwayTreeJson(treeJson: string, outputsJson?: string): DesktopLayout {
-  let width = 1920;
-  let height = 1080;
+  let desktop = desktopOf([]);
+  const visibleWorkspaces = new Set<string>();
   if (outputsJson) {
     try {
       const outputs = JSON.parse(outputsJson) as unknown;
       if (Array.isArray(outputs)) {
-        let maxX = 0;
-        let maxY = 0;
+        const boxes: { x: number; y: number; width: number; height: number }[] = [];
         for (const o of outputs) {
           if (typeof o !== "object" || o === null) continue;
+          const shown = (o as Record<string, unknown>)["current_workspace"];
+          if (typeof shown === "string") visibleWorkspaces.add(shown);
           const rect = (o as Record<string, unknown>)["rect"] as Record<string, unknown> | undefined;
           if (!rect) continue;
-          const ox = typeof rect["x"] === "number" ? rect["x"] : 0;
-          const oy = typeof rect["y"] === "number" ? rect["y"] : 0;
-          const ow = typeof rect["width"] === "number" ? rect["width"] : 0;
-          const oh = typeof rect["height"] === "number" ? rect["height"] : 0;
-          if (ow > 0 && oh > 0) {
-            maxX = Math.max(maxX, ox + ow);
-            maxY = Math.max(maxY, oy + oh);
-          }
+          const told = (key: string): number => (typeof rect[key] === "number" ? rect[key] : 0);
+          boxes.push({
+            x: told("x"),
+            y: told("y"),
+            width: told("width"),
+            height: told("height"),
+          });
         }
-        if (maxX > 0 && maxY > 0) {
-          width = maxX;
-          height = maxY;
-        }
+        desktop = desktopOf(boxes);
       }
     } catch {
       // Keep default dimensions.
@@ -890,17 +967,36 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
   try {
     root = JSON.parse(treeJson);
   } catch {
-    return { windows: [], width, height };
+    return { windows: [], ...desktop };
   }
 
   const windows: WindowDetail[] = [];
   let order = 0;
-  const visit = (node: unknown, inScratchpad = false): void => {
+  interface Place {
+    scratchpad: boolean;
+    elsewhere: boolean;
+    besideFullScreen: boolean;
+    /** Where a floating window stands among the others, bottom first (0 to 1); null when tiled. */
+    floating: number | null;
+  }
+  const holdsFullScreen = (node: unknown): boolean => {
+    if (typeof node !== "object" || node === null) return false;
+    const n = node as Record<string, unknown>;
+    return (
+      n["fullscreen_mode"] === 1 ||
+      [n["nodes"], n["floating_nodes"]].some((list) => Array.isArray(list) && list.some(holdsFullScreen))
+    );
+  };
+  const visit = (node: unknown, at: Place): void => {
     if (typeof node !== "object" || node === null) return;
     const n = node as Record<string, unknown>;
     const name = typeof n["name"] === "string" ? n["name"] : "";
-    const nextScratchpad = inScratchpad || name === "__i3_scratch";
     const type = typeof n["type"] === "string" ? n["type"] : "";
+    const here: Place = { ...at, scratchpad: at.scratchpad || name === "__i3_scratch" };
+    if (type === "workspace" && !here.scratchpad) {
+      here.elsewhere = visibleWorkspaces.size > 0 && !visibleWorkspaces.has(name);
+      here.besideFullScreen = holdsFullScreen(n);
+    }
     const pid = typeof n["pid"] === "number" ? n["pid"] : -1;
     const rect = n["rect"] as Record<string, unknown> | undefined;
     if ((type === "con" || type === "floating_con") && pid > 0 && rect) {
@@ -908,6 +1004,7 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
       const h = typeof rect["height"] === "number" ? rect["height"] : 0;
       if (w > 0 && h > 0) {
         order += 1;
+        const fullScreen = n["fullscreen_mode"] === 1;
         const winProps = n["window_properties"] as Record<string, unknown> | undefined;
         const app =
           (typeof n["app_id"] === "string" && n["app_id"]) ||
@@ -918,10 +1015,18 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
           title: name.slice(0, 160),
           app,
           active: n["focused"] === true,
-          minimized: nextScratchpad || n["visible"] === false,
+          minimized: here.scratchpad || here.elsewhere || n["visible"] === false,
+          ...(here.elsewhere ? { otherWorkspace: true as const } : {}),
           pid,
-          fullScreen: n["fullscreen_mode"] === 1,
+          fullScreen,
           dialog: n["window_role"] === "dialog" || type === "floating_con",
+          layer: tilingLayer({
+            floating: here.floating !== null,
+            fullScreen,
+            besideFullScreen: here.besideFullScreen,
+            place: here.floating ?? 0,
+          }),
+          ...(fullScreen ? {} : { mayBeSeeThrough: true as const }),
           x: typeof rect["x"] === "number" ? rect["x"] : 0,
           y: typeof rect["y"] === "number" ? rect["y"] : 0,
           width: w,
@@ -930,14 +1035,15 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
       }
     }
     if (Array.isArray(n["nodes"])) {
-      for (const child of n["nodes"]) visit(child, nextScratchpad);
+      for (const child of n["nodes"]) visit(child, here);
     }
     if (Array.isArray(n["floating_nodes"])) {
-      for (const child of n["floating_nodes"]) visit(child, nextScratchpad);
+      const floats = n["floating_nodes"];
+      floats.forEach((child, i) => visit(child, { ...here, floating: i / floats.length }));
     }
   };
-  visit(root);
-  return { windows, width, height, stackingOrderReliable: false };
+  visit(root, { scratchpad: false, elsewhere: false, besideFullScreen: false, floating: null });
+  return { windows, ...desktop, stackingOrderReliable: false };
 }
 
 /** Parses AT-SPI2 JSON layout output produced by `PYTHON_ATSPI_LAYOUT_SCRIPT`. */
@@ -948,10 +1054,14 @@ export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
   } catch {
     return { windows: [], width: 1920, height: 1080 };
   }
-  const width =
-    typeof parsed["width"] === "number" && parsed["width"] > 0 ? parsed["width"] : 1920;
-  const height =
-    typeof parsed["height"] === "number" && parsed["height"] > 0 ? parsed["height"] : 1080;
+  const sizeOf = (told: unknown): { width: number; height: number } | null => {
+    const { width, height } = (told ?? {}) as Record<string, unknown>;
+    return typeof width === "number" && width > 0 && typeof height === "number" && height > 0
+      ? { width, height }
+      : null;
+  };
+  const monitor = sizeOf(parsed["onlyMonitor"]);
+  const { width, height } = monitor ?? sizeOf(parsed) ?? { width: 1920, height: 1080 };
   const rawList = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
   // AT-SPI2 reports application/window registration order, not compositor stacking order.
   const windows = rawList.filter(isDetail).map((win) => {
@@ -959,7 +1069,14 @@ export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
     void _unreliableOrder;
     return rest;
   });
-  return { windows, width, height, stackingOrderReliable: false };
+  return {
+    windows,
+    width,
+    height,
+    stackingOrderReliable: false,
+    placesReliable: false,
+    ...(monitor ? { oneMonitor: true } : {}),
+  };
 }
 
 async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
@@ -1165,23 +1282,21 @@ export function hitTestFromLayout(
     return top ? { id: top.id, app: top.app, title: top.title } : null;
   }
 
-  // On compositors without reliable z-order (GNOME AT-SPI2, Hyprland), fail closed when a
-  // visible private/password-manager window covers the click point, and otherwise prefer the
-  // active/focused window rather than depending on arbitrary list order.
-  const privateHit = covering.find(isPrivateLayoutWindow);
-  if (privateHit) {
-    return { id: privateHit.id, app: privateHit.app, title: privateHit.title };
-  }
-  const activeHit = covering.find((w) => w.active);
-  if (activeHit) {
-    return { id: activeHit.id, app: activeHit.app, title: activeHit.title };
-  }
-  const dialogHit = covering.find((w) => w.dialog);
-  if (dialogHit) {
-    return { id: dialogHit.id, app: dialogHit.app, title: dialogHit.title };
-  }
-  const first = covering[0];
-  return first ? { id: first.id, app: first.app, title: first.title } : null;
+  // Without a full order (GNOME AT-SPI2, Hyprland, Sway): whatever is beneath another window at
+  // this point for certain cannot take the click. Among the rest, fail closed on a private
+  // program, then prefer the window in use to the order of the list. A title alone does not
+  // outweigh the window in use: "How to open a bank account" is the name of a video as well.
+  const onTop = covering.filter(
+    (w) => !covering.some((other) => other.id !== w.id && isSurelyAbove(other, w, layout)),
+  );
+  const candidates = onTop.length > 0 ? onTop : covering;
+  const hit =
+    candidates.find((w) => isPrivateAppName(w.app)) ??
+    candidates.find((w) => w.active) ??
+    candidates.find(isPrivateLayoutWindow) ??
+    candidates.find((w) => w.dialog) ??
+    candidates[0];
+  return hit ? { id: hit.id, app: hit.app, title: hit.title } : null;
 }
 
 async function dispatchBackendLayout(
@@ -1192,6 +1307,11 @@ async function dispatchBackendLayout(
   if (backend === "sway") return swayDesktopLayout(runner);
   if (backend === "x11") return x11DesktopLayout(runner);
   return waylandAtspiDesktopLayout(runner);
+}
+
+function listedWindow(w: WindowDetail): DesktopWindow {
+  const { id, title, app, active, minimized } = w;
+  return { id, title, app, active, minimized, ...(w.otherWorkspace ? { otherWorkspace: true } : {}) };
 }
 
 /** The windows open on the desktop. Her own companion window is not among them. */
@@ -1212,13 +1332,7 @@ export async function listWindows(
       const fb = fallbackAfterKwin(env);
       try {
         const layout = await dispatchBackendLayout(fb, runner);
-        return layout.windows.map(({ id, title, app, active, minimized }) => ({
-          id,
-          title,
-          app,
-          active,
-          minimized,
-        }));
+        return layout.windows.map(listedWindow);
       } catch (fbErr) {
         throw new Error(
           `KWin unavailable and fallback backend "${fb}" failed: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`,
@@ -1229,13 +1343,7 @@ export async function listWindows(
   }
 
   const layout = await dispatchBackendLayout(backend, runner);
-  return layout.windows.map(({ id, title, app, active, minimized }) => ({
-    id,
-    title,
-    app,
-    active,
-    minimized,
-  }));
+  return layout.windows.map(listedWindow);
 }
 
 /**
@@ -1343,10 +1451,22 @@ export interface WindowDetail extends DesktopWindow {
   /** The process that owns it. */
   pid: number;
   fullScreen: boolean;
+  /** Told as full-screen, it fills but the work area: panels and its own toolbars stay on show. */
+  maximized?: boolean;
   /** A dialog or another window that belongs to a bigger one. */
   dialog: boolean;
   /** Its place in the pile of windows; the highest is on top. */
   order?: number;
+  /**
+   * Where the desktop tells no full pile: a window of a higher layer is drawn above one of a
+   * lower layer. Windows of the same layer may be either way round.
+   */
+  layer?: number;
+  /**
+   * Listed as open, yet what lies beneath it may be on show: a see-through or undrawn overlay on
+   * Windows, a translucent window on a tiling desktop.
+   */
+  mayBeSeeThrough?: true;
   /** Where it is, in the desktop's own units. */
   x: number;
   y: number;
@@ -1367,6 +1487,8 @@ export interface DesktopLayout {
   /** Optional virtual-desktop origin (may be negative on multi-monitor setups; defaults to 0). */
   originX?: number;
   originY?: number;
+  /** The size and origin were told by the monitors, not taken for granted. */
+  edgesKnown?: boolean;
   /**
    * True when `WindowDetail.order` reflects true compositor visual stacking order (e.g. KWin
    * `stackingOrder`, X11 `_NET_CLIENT_LIST_STACKING`, Win32 Z-order, macOS CGWindowList).
@@ -1374,6 +1496,14 @@ export interface DesktopLayout {
    * GNOME/AT-SPI2, Sway, X11 `_NET_CLIENT_LIST` fallback).
    */
   stackingOrderReliable?: boolean;
+  /**
+   * False where windows may be told at a place they are not: a Wayland program knows its size but
+   * not where it stands, and gives AT-SPI2 a position of its own, so two windows side by side can
+   * both be listed at 0,0.
+   */
+  placesReliable?: boolean;
+  /** Known to be a single monitor, `width` by `height`. Only told where places are not reliable. */
+  oneMonitor?: boolean;
 }
 
 /** Converts desktop pixel coordinates to normalized `[0..1]` virtual-desktop coordinates, honoring multi-monitor origins. */
@@ -1404,7 +1534,7 @@ export function normalizedToScreenPoint(
   };
 }
 
-const LIST_DETAIL = `
+const LIST_DETAIL = `${KWIN_ELSEWHERE}
   var out = [];
   var all = workspace.windowList();
   var pile = workspace.stackingOrder;
@@ -1418,7 +1548,8 @@ const LIST_DETAIL = `
       title: shownTitle(w, 160),
       app: String(w.resourceClass),
       active: w === workspace.activeWindow,
-      minimized: !!w.minimized,
+      minimized: !!w.minimized || elsewhere(w),
+      otherWorkspace: elsewhere(w) || undefined,
       pid: w.pid,
       fullScreen: !!w.fullScreen,
       dialog: !!w.dialog || !!w.transient,
@@ -1496,14 +1627,13 @@ export async function windowAt(
     try {
       const answer = await askKwin(
         scriptDir,
-        `
+        `${KWIN_ELSEWHERE}
   var X = ${Math.round(x)}, Y = ${Math.round(y)};
   var order = workspace.stackingOrder;
   var hit = null;
   for (var i = order.length - 1; i >= 0; i--) {
     var w = order[i];
-    if (w.minimized || w.deleted) continue;
-    if (!w.onAllDesktops && w.desktops.length > 0 && w.desktops.indexOf(workspace.currentDesktop) === -1) continue;
+    if (w.minimized || w.deleted || elsewhere(w)) continue;
     var g = w.frameGeometry;
     if (X >= g.x && X < g.x + g.width && Y >= g.y && Y < g.y + g.height) { hit = w; break; }
   }

@@ -4,7 +4,7 @@ import {
   type CmiCandidateInput,
 } from "./causalMemoryIntervention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import { deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
+import { contentWords, deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
@@ -17,12 +17,14 @@ import {
   type SynonymyEdge,
 } from "./hippoRagPpr.ts";
 import { runMemR3Controller } from "./memR3Controller.ts";
+import { withPathCheckMemo } from "./pathCheckMemo.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   ACT_R_DECAY_LAMBDA,
   computeActrActivation,
   inferProvenanceClass,
   isActiveMemory,
+  isCleanAutoSurfaceMemory,
   isHeldForReview,
   isProactiveCooldownActive,
   isUntrustedOrLocalOnlyMemory,
@@ -36,9 +38,19 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
+import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteSubject.ts";
+import {
+  describeNoteAge,
+  namesOfUser,
+  noteSuccession,
+  type NoteAge,
+} from "./memory/noteSuccession.ts";
+import { asksOnAboutPast, isHistoricalMemoryQuery } from "./memory/pastQuestion.ts";
 import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
+
+export { isHistoricalMemoryQuery };
 
 export interface RecallChannelScores {
   semantic: number;
@@ -56,6 +68,8 @@ export interface Recalled {
   channels?: RecallChannelScores;
   /** Graph hop distance (0 = direct hit, 1 = 1-hop neighbor, 2 = 2-hop neighbor). */
   graphHops?: number;
+  /** Set when a newer note bears on this one (see `filterSupersededMemories`). */
+  age?: NoteAge;
 }
 
 export interface RelevantOptions {
@@ -309,6 +323,16 @@ interface Stored {
   vector: Float32Array;
 }
 
+interface TextDigest {
+  text: string;
+  /** The digest of an empty text: another one means that the key of the digests has changed. */
+  keyMark: string;
+  hash: string;
+}
+
+/** On a large store, how many notes that share a word with the question are looked at. */
+const MAX_WORD_HITS = 96;
+
 /** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
 function isRecallModelNotDownloaded(error: unknown): boolean {
   return error instanceof Error && error.name === "RecallModelNotDownloadedError";
@@ -334,6 +358,11 @@ export class Recall {
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
   private readonly statements = new Map<string, Stored>();
+  /** The digest last worked out for each note. Weak: the text in it goes when the note does. */
+  private readonly digests = {
+    passage: new WeakMap<Memory, TextDigest>(),
+    statement: new WeakMap<Memory, TextDigest>(),
+  };
   /** Phase v7.1 contiguous 8x-unrolled Float32 ANN index mirroring `passages` (< 2 ms at 5,000 notes). */
   private readonly passageVectorIndex = new FlatVectorIndex();
   /** Phase v7.1 sealed SQLite HippoRAG-2 index (`memory_os_notes`, `entity_edges`, `synonymy_edges`). */
@@ -401,11 +430,9 @@ export class Recall {
     if (!db) return;
     const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      for (const id of ids) {
-        db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-      }
+      db.deleteRowsOf("memory_vectors", "id", ids);
+      db.deleteRowsOf("memory_words", "id", ids);
+      if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", ids);
     });
     db.settle();
   }
@@ -455,9 +482,14 @@ export class Recall {
     }
 
     const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
+    const keyMark = hashOf("", vectorKey);
+    const digests = this.digests[cacheKind];
     for (const memory of memories) {
       const text = textOf(memory);
-      const hash = hashOf(text, vectorKey);
+      const known = digests.get(memory);
+      const hash =
+        known?.text === text && known.keyMark === keyMark ? known.hash : hashOf(text, vectorKey);
+      if (hash !== known?.hash) digests.set(memory, { text, keyMark, hash });
       if (cache.get(memory.id)?.hash !== hash) {
         stale.push({ id: memory.id, text, hash, active: isActiveMemory(memory) });
       }
@@ -498,13 +530,9 @@ export class Recall {
             db.run("DELETE FROM memory_vectors WHERE id = ? AND kind = ?", id, cacheKind);
           }
           if (cacheKind === "passage") {
-            for (const id of new Set([...vectorOrphans, ...ftsWordOrphans])) {
-              db.run("DELETE FROM memory_words WHERE id = ?", id);
-            }
+            db.deleteRowsOf("memory_words", "id", [...vectorOrphans, ...ftsWordOrphans]);
             if (hasTrigrams) {
-              for (const id of new Set([...vectorOrphans, ...ftsTriOrphans])) {
-                db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-              }
+              db.deleteRowsOf("memory_trigrams", "id", [...vectorOrphans, ...ftsTriOrphans]);
             }
           }
         });
@@ -513,9 +541,10 @@ export class Recall {
       if (stale.length > 0 && cacheKind === "passage") {
         const enc = this.store.getEncryptedStore() ?? db.getEncryptedStore();
         db.together(() => {
+          const staleIds = stale.map((entry) => entry.id);
+          db.deleteRowsOf("memory_words", "id", staleIds);
+          if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", staleIds);
           for (const entry of stale) {
-            db.run("DELETE FROM memory_words WHERE id = ?", entry.id);
-            if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", entry.id);
             if (!entry.active) continue;
             const ftsWords = enc
               ? tokenize(entry.text)
@@ -649,33 +678,35 @@ export class Recall {
     const skip = new Set<MemoryKind>(options.skipKinds ?? []);
     const activeExclusion =
       options.exclusionPolicy ?? this.exclusionPolicy ?? this.store.getExclusionPolicy();
-    const historyPool = this.store.allHistory(options.namespace);
-    const rawPool: readonly Memory[] = options.asOf
-      ? this.store.queryAtTime(options.asOf, {
-          namespace: options.namespace,
-          includeQuarantined: options.includeQuarantined,
-          includeOutsideTainted: options.includeOutsideTainted,
-        })
-      : this.store.all(options.namespace, {
-          includeInvalidated: options.includeInvalidated,
-          includeQuarantined: options.includeQuarantined,
-          includeOutsideTainted: options.includeOutsideTainted,
-          includeUntrusted: options.includeOutsideTainted,
-          includeLocalOnly: options.includeOutsideTainted,
-        });
     const refNowMs = options.nowMs ?? Date.now();
     const cooldownDays = options.proactiveCooldownDays ?? PROACTIVE_SURFACE_COOLDOWN_DAYS;
-    const pool = rawPool.filter(
-      (m) =>
-        !skip.has(m.kind) &&
-        m.heldForReview !== true &&
-        (options.includeQuarantined === true || m.quarantined !== true) &&
-        (options.includeOutsideTainted === true ||
-          !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
-        (options.respectProactiveCooldown !== true ||
-          !isProactiveCooldownActive(m, refNowMs, cooldownDays)) &&
-        !activeExclusion?.isMemoryExcluded(m),
-    );
+    const historyPool = this.store.allHistory(options.namespace);
+    const pool = withPathCheckMemo(() => {
+      const rawPool: readonly Memory[] = options.asOf
+        ? this.store.queryAtTime(options.asOf, {
+            namespace: options.namespace,
+            includeQuarantined: options.includeQuarantined,
+            includeOutsideTainted: options.includeOutsideTainted,
+          })
+        : this.store.all(options.namespace, {
+            includeInvalidated: options.includeInvalidated,
+            includeQuarantined: options.includeQuarantined,
+            includeOutsideTainted: options.includeOutsideTainted,
+            includeUntrusted: options.includeOutsideTainted,
+            includeLocalOnly: options.includeOutsideTainted,
+          });
+      return rawPool.filter(
+        (m) =>
+          !skip.has(m.kind) &&
+          m.heldForReview !== true &&
+          (options.includeQuarantined === true || m.quarantined !== true) &&
+          (options.includeOutsideTainted === true ||
+            !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
+          (options.respectProactiveCooldown !== true ||
+            !isProactiveCooldownActive(m, refNowMs, cooldownDays)) &&
+          !activeExclusion?.isMemoryExcluded(m),
+      );
+    });
     const filteredOutCount = Math.max(0, historyPool.length - pool.length);
     const poolIds = new Set(pool.map((m) => m.id));
     const channelsUsed: string[] = ["temporal"];
@@ -701,6 +732,51 @@ export class Recall {
 
     // Channel 1: dense semantic embeddings (`multilingual-e5-small`).
     const queryVector = await this.questionVector(query, pool, options.patienceMs);
+    // Nothing in it waits or writes a file: a path the exclusion rules look up on disk is looked
+    // up once for all of it.
+    return withPathCheckMemo(() =>
+      this.rankPool(query, options, {
+        pool,
+        poolIds,
+        filteredOutCount,
+        channelsUsed,
+        queryVector,
+        limit,
+        refNowMs,
+      }),
+    );
+  }
+
+  /**
+   * The first `limit` of `ids` in the order of the notes. The index gives them in the order its
+   * rows were last written: cut off there, one question would find other notes after a note was
+   * used again, or after the index was made anew.
+   */
+  private inNoteOrder(ids: readonly string[], limit: number): string[] {
+    const wanted = new Set(ids);
+    const first: string[] = [];
+    for (const { id } of this.store.allHistory()) {
+      if (first.length >= limit) break;
+      if (wanted.has(id)) first.push(id);
+    }
+    return first;
+  }
+
+  /** The part of `hybridSearch` after the question's own vector: scores `pool` and picks from it. */
+  private rankPool(
+    query: string,
+    options: RelevantOptions,
+    question: {
+      pool: readonly Memory[];
+      poolIds: ReadonlySet<string>;
+      filteredOutCount: number;
+      channelsUsed: string[];
+      queryVector: Float32Array | undefined;
+      limit: number;
+      refNowMs: number;
+    },
+  ): HybridRecallResult {
+    const { pool, poolIds, filteredOutCount, channelsUsed, queryVector, limit, refNowMs } = question;
     const semanticAvailable = queryVector !== undefined;
     if (semanticAvailable) channelsUsed.push("embeddings");
 
@@ -744,31 +820,28 @@ export class Recall {
           : queryTokens;
         const matchExpr = ftsQuery(ftsTokens);
         if (matchExpr && this.db.hasTable("memory_words")) {
-          const rows = this.db.all<{ id: string }>(
-            largeCorpus
-              ? "SELECT id FROM memory_words WHERE memory_words MATCH ? LIMIT 96"
-              : "SELECT id FROM memory_words WHERE memory_words MATCH ?",
-            matchExpr,
-          );
+          const found = this.db
+            .all<{ id: string }>("SELECT id FROM memory_words WHERE memory_words MATCH ?", matchExpr)
+            .map((row) => row.id);
           usedFtsFastPath = largeCorpus;
-          for (const row of rows) {
-            if (!poolIds.has(row.id)) continue;
-            lexicalScores.set(row.id, Math.max(lexicalScores.get(row.id) ?? 0, 0.7));
+          for (const id of this.inNoteOrder(found, largeCorpus ? MAX_WORD_HITS : Infinity)) {
+            if (!poolIds.has(id)) continue;
+            lexicalScores.set(id, Math.max(lexicalScores.get(id) ?? 0, 0.7));
           }
         }
         const triExpr = enc ? null : ftsTrigramQuery(trigramTerms);
         if (triExpr && this.db.hasTable("memory_trigrams")) {
-          const rows = this.db.all<{ id: string }>(
-            largeCorpus
-              ? "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ? LIMIT 96"
-              : "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
-            triExpr,
-          );
-          for (const row of rows) {
-            if (!poolIds.has(row.id)) continue;
-            const mem = poolById.get(row.id);
+          const found = this.db
+            .all<{ id: string }>(
+              "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
+              triExpr,
+            )
+            .map((row) => row.id);
+          for (const id of this.inNoteOrder(found, largeCorpus ? MAX_WORD_HITS : Infinity)) {
+            if (!poolIds.has(id)) continue;
+            const mem = poolById.get(id);
             const overlap = mem ? trigramOverlapScore(trigramTerms, searchableText(mem)) : 0.6;
-            trigramScores.set(row.id, Math.max(0.5, overlap));
+            trigramScores.set(id, Math.max(0.5, overlap));
           }
         }
       }
@@ -1343,181 +1416,105 @@ export async function onlyNew(
   return fresh;
 }
 
-const HISTORICAL_MEMORY_QUERY_RE =
-  /\b(?:before\b|previously|formerly|used?\s+to|earlier\b|prior\b|old\b|former\b|past\b|previous\b|original(?:ly)?\b|histor(?:y|ical)|timeline|what\s+was\b|where\s+was\b|when\s+i\s+lived|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d|in\s+20\d\d)\b|以前|前に|之前/i;
-
-/** Returns true when a user query asks about historical/past state rather than current state. */
-export function isHistoricalMemoryQuery(query: string): boolean {
-  return HISTORICAL_MEMORY_QUERY_RE.test(query);
-}
-
-const SUPERSEDE_TRANSITION_PATTERNS: readonly RegExp[] = [
-  /\b(?:switched|moved|relocated|upgraded|migrated|changed)\b[^.!?\n]{0,60}\bfrom\s+([a-z0-9][a-z0-9 ._-]{1,30}?)\s+to\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
-  /\breplaced\s+(?:the\s+|my\s+|old\s+)?([a-z0-9][a-z0-9 ._-]{1,30}?)\s+with\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
-];
-
-const RELOCATION_TO_RE =
-  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const LIVED_IN_CITY_RE =
-  /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SUPERSEDE_STOPWORDS = new Set([
-  "captain",
-  "owner",
-  "user",
-  "from",
-  "with",
-  "into",
-  "that",
-  "this",
-  "main",
-  "switched",
-  "moved",
-  "relocated",
-  "upgraded",
-  "migrated",
-  "changed",
-  "replaced",
-  "runs",
-  "uses",
-  "lives",
-  "lived",
-]);
-
-function escapeRegExpTerm(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function extractSupersedeTransition(text: string): { from: string; to: string } | null {
-  for (const re of SUPERSEDE_TRANSITION_PATTERNS) {
-    const m = re.exec(text);
-    const from = m?.[1]?.trim().toLowerCase() ?? "";
-    const to = m?.[2]?.trim().toLowerCase() ?? "";
-    if (from.length >= 2 && to.length >= 2 && from !== to) {
-      return { from, to };
-    }
-  }
-  return null;
-}
-
 /**
- * Filters out older facts explicitly superseded by a newer active clean transition fact
- * (e.g. `"switched the main workstation from Ubuntu to Arch Linux"` superseding
- * `"main workstation runs Ubuntu 22.04"`, or `"moved to Dubai"` superseding `"lives/lived in Mexico City"`)
- * for current-state queries while preserving full historical notes whenever the user asks about the past.
+ * Leaves out notes a newer note has overtaken (see `memory/noteSuccession.ts`) from an answer
+ * about how things are now. A question about someone's past keeps them. Notes that stay although
+ * a newer one bears on them carry their age, so an old home never reads as the present one.
  */
 export function filterSupersededMemories<T extends { memory: Memory }>(
   hits: readonly T[],
   allMemories: readonly Memory[],
   query: string,
-): T[] {
-  if (hits.length === 0 || isHistoricalMemoryQuery(query)) return [...hits];
-
-  const orderById = new Map<string, number>();
-  allMemories.forEach((m, idx) => orderById.set(m.id, idx));
-
-  const transitions: {
-    memory: Memory;
-    updatedMs: number;
-    order: number;
-    fromRe: RegExp;
-    toRe: RegExp;
-    domainTokens: Set<string>;
-  }[] = [];
-
-  const relocations: {
-    memory: Memory;
-    updatedMs: number;
-    order: number;
-    newCityLower: string;
-  }[] = [];
-
-  for (const mem of allMemories) {
-    if (
-      !isActiveMemory(mem) ||
-      mem.quarantined === true ||
-      isUntrustedOrLocalOnlyMemory({ ...mem, quarantined: false })
-    ) {
-      continue;
-    }
-    const updatedMs = Date.parse(mem.updatedAt);
-    const safeUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : 0;
-    const order = orderById.get(mem.id) ?? -1;
-
-    const reloc = RELOCATION_TO_RE.exec(mem.text);
-    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
-    if (newCity.length >= 2) {
-      relocations.push({
-        memory: mem,
-        updatedMs: safeUpdatedMs,
-        order,
-        newCityLower: newCity,
-      });
-    }
-
-    const tr = extractSupersedeTransition(mem.text);
-    if (!tr) continue;
-    const domainTokens = new Set(
-      meaningfulTokens(mem.text)
-        .map((t) => t.toLowerCase())
-        .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t)),
-    );
-    transitions.push({
-      memory: mem,
-      updatedMs: safeUpdatedMs,
-      order,
-      fromRe: new RegExp(`\\b${escapeRegExpTerm(tr.from)}\\b`, "i"),
-      toRe: new RegExp(`\\b${escapeRegExpTerm(tr.to)}\\b`, "i"),
-      domainTokens,
+  userAddress?: string,
+  /** Whether the past is asked about, when `query` itself does not tell. */
+  past: boolean = isHistoricalMemoryQuery(query),
+): (T & { age?: NoteAge })[] {
+  if (hits.length === 0) return [];
+  const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
+  const { replacedBy, ages } = noteSuccession(
+    hits.map((hit) => hit.memory),
+    allMemories,
+    order,
+    userAddress,
+  );
+  return hits
+    .filter((hit) => past || !replacedBy.has(hit.memory.id))
+    .map((hit) => {
+      const age = ages.get(hit.memory.id);
+      return age ? { ...hit, age } : hit;
     });
-  }
+}
 
-  if (transitions.length === 0 && relocations.length === 0) return [...hits];
+const ASKS_FOR_A_HOME =
+  /\b(?:liv(?:e[ds]?|ing)|based|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
+const OVERTAKEN_NOTES_SHOWN = 3;
+const WHOSE_FIRST: readonly WhoseNote[] = ["asked for", "his own", "someone else's"];
 
-  return hits.filter((entry) => {
-    const cand = entry.memory;
-    if ((cand.kind as string) === "owner_rule") return true;
-    const candMs = Date.parse(cand.updatedAt);
-    const candTime = Number.isFinite(candMs) ? candMs : 0;
-    const candOrder = orderById.get(cand.id) ?? -1;
-
-    const livedMatch = LIVED_IN_CITY_RE.exec(cand.text);
-    const oldCity = livedMatch?.[1]?.trim().toLowerCase() ?? "";
-    if (oldCity.length >= 2) {
-      for (const rel of relocations) {
-        if (rel.memory.id === cand.id) continue;
-        const newer =
-          rel.updatedMs > candTime || (rel.updatedMs === candTime && rel.order > candOrder);
-        if (!newer) continue;
-        if (rel.newCityLower !== oldCity && !cand.text.toLowerCase().includes(rel.newCityLower)) {
-          return false;
-        }
-      }
-    }
-
-    const candTokens = meaningfulTokens(cand.text)
-      .map((t) => t.toLowerCase())
-      .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t));
-
-    for (const tr of transitions) {
-      if (tr.memory.id === cand.id) continue;
-      const newer =
-        tr.updatedMs > candTime || (tr.updatedMs === candTime && tr.order > candOrder);
-      if (!newer) continue;
-      if (!tr.fromRe.test(cand.text) || tr.toRe.test(cand.text)) continue;
-      const sharesDomain = candTokens.some((tok) => tr.domainTokens.has(tok));
-      if (sharesDomain) return false;
-    }
-    return true;
+/**
+ * The notes a newer one has overtaken that a question about someone's past asks for. Her
+ * standing notes leave them out and a search may miss them, since "my old address" has no word
+ * of "Captain lives in Oslo". Old homes answer a question about a home; any other note has to
+ * share a word with the question, itself or in the note that overtook it. When the question
+ * tells whose past it means, notes about others are left out: "my old address" is his own.
+ */
+export function overtakenNotesFor(
+  query: string,
+  allMemories: readonly Memory[],
+  options: {
+    userAddress?: string;
+    exclusionPolicy?: ExclusionPolicy | null;
+    skip?: (memory: Memory) => boolean;
+    /** What he said before this, which "And before that?" asks on about. */
+    saidBefore?: string | undefined;
+    /** Whether the past is asked about, when `query` itself does not tell. */
+    past?: boolean;
+  } = {},
+): Recalled[] {
+  if (!(options.past ?? isHistoricalMemoryQuery(query))) return [];
+  const { userAddress, exclusionPolicy, skip, saidBefore } = options;
+  const inFull = saidBefore && asksOnAboutPast(query) ? `${saidBefore}\n${query}` : query;
+  // "Where did Jo use to live?" asks about no "use" of anything.
+  const question = inFull.replace(/\bused?\s+to\b/gi, " ");
+  const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
+  const { replacedBy, ages } = noteSuccession(allMemories, allMemories, order, userAddress, true);
+  if (replacedBy.size === 0) return [];
+  const textOf = (id: string): string => allMemories[order.get(id) ?? -1]?.text ?? "";
+  const addressTerms = ["Captain", ...(userAddress ? [userAddress] : [])];
+  // "My" and "I" are written as marks ("_poss"), which name no subject.
+  const asked = [...contentWords(question, addressTerms)].filter((word) => !word.startsWith("_"));
+  const asksForHome = ASKS_FOR_A_HOME.test(question);
+  const userNames = namesOfUser(allMemories, userAddress);
+  const found = allMemories.flatMap((memory) => {
+    const newerId = replacedBy.get(memory.id);
+    const age = ages.get(memory.id);
+    if (newerId === undefined || !age || skip?.(memory)) return [];
+    if (!isCleanAutoSurfaceMemory(memory) || exclusionPolicy?.isMemoryExcluded(memory)) return [];
+    const told = contentWords(`${memory.text}\n${textOf(newerId)}`, addressTerms);
+    const shared = asked.filter((word) => told.has(word)).length;
+    if (shared === 0 && !(asksForHome && age.outdated === "home")) return [];
+    const whose = whoseNote(memory.text, question, userNames);
+    return [{ whose, hit: { memory, score: shared / Math.max(1, asked.length), age } }];
   });
+  const isTold =
+    asksAboutUser(question, userNames) || found.some(({ whose }) => whose === "asked for");
+  // "Where did Anna live before Dublin?": the note that holds most of it comes first.
+  return found
+    .filter(({ whose }) => !isTold || whose !== "someone else's")
+    .sort(
+      (a, b) =>
+        WHOSE_FIRST.indexOf(a.whose) - WHOSE_FIRST.indexOf(b.whose) ||
+        b.hit.score - a.hit.score ||
+        b.hit.memory.updatedAt.localeCompare(a.hit.memory.updatedAt),
+    )
+    .slice(0, OVERTAKEN_NOTES_SHOWN)
+    .map(({ hit }) => hit);
 }
 
 /** Writes recalled memories as the short block put after the user's message with out-of-band 6-class badges. */
 export function describeRecalled(recalled: readonly Recalled[], userAddress?: string): string {
   const forUser = replaceInternalCaptain("for Captain", userAddress);
   return recalled
-    .map(({ memory }) => {
+    .map(({ memory, age }) => {
       const points = memory.points.slice(-POINTS_SHOWN).join("; ");
       const badge = deriveProvenanceEnvelope(memory).badge;
       switch (memory.kind) {
@@ -1526,7 +1523,7 @@ export function describeRecalled(recalled: readonly Recalled[], userAddress?: st
         case "skill":
           return `- You have done "${memory.text}" ${forUser} ${memory.hits} time${memory.hits === 1 ? "" : "s"}. What worked: ${points || "(no steps noted)"} ${badge}`;
         default:
-          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text} ${badge}`;
+          return `- [${memory.id}] (${memory.kind}, ${provenanceMark(inferProvenanceClass(memory))}) ${memory.text}${age ? ` ${describeNoteAge(age)}` : ""} ${badge}`;
       }
     })
     .join("\n");
@@ -1547,7 +1544,10 @@ export function describeRecalledForTurn(
     PURE_FACT_QUESTION_RE.test(userQuery) &&
     !ACTION_VERB_IN_QUESTION_RE.test(userQuery) &&
     recalled.length > 0 &&
-    recalled.every((h) => h.memory.kind === "fact" || h.memory.kind === "project");
+    recalled.every(
+      (h) =>
+        (h.memory.kind === "fact" || h.memory.kind === "project") && h.age?.outdated === undefined,
+    );
   return isPureFactQuestion
     ? `${described}\n(Saved note already answers this — reply directly from the note without running commands.)`
     : described;

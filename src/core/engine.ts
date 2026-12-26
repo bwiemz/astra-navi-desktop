@@ -81,12 +81,14 @@ import {
 } from "./engine/helpers.ts";
 import {
   brainForRepair,
+  brainToLoad,
   loadLocalModel,
   repairReload,
   repairVerify,
   smallerOnDisk,
   unloadNow,
   watchForGame,
+  type CardMemory,
   type ModelLoaderHost,
 } from "./engine/modelLoader.ts";
 import {
@@ -99,6 +101,7 @@ import {
   instructStaleSession,
   openChatSession,
   prepareHistoryForNextUserTurn,
+  appendLocalHistory,
   prependRecoveredLocalHistory,
   reasoningHistoryRule,
   setHistory,
@@ -127,7 +130,10 @@ import {
   assertOffMachinePayloadAllowed,
   localModelSideQuestion,
   openEngineWorker,
+  openLocalWorker,
+  sessionOfWorker,
   sideQuestionRoute,
+  sideQuestionServer,
   type SideWorkHost,
 } from "./engine/sideQuestionAndWorker.ts";
 
@@ -220,6 +226,8 @@ export class LocalEngine {
   private bgDownloadPromise: Promise<ModelDownloadState> | null = null;
   private bgDownloadAbort: AbortController | null = null;
   private downloadPausedByUser = false;
+  /** Counts the starts and pauses of her brain's download: only the last one holds. */
+  private downloadAsked = 0;
   private lastDownloadChoice: BrainChoice | undefined;
   private dlState: ModelDownloadState = {
     state: "idle",
@@ -299,6 +307,10 @@ export class LocalEngine {
       getDownloadPausedByUser: () => this.downloadPausedByUser,
       setDownloadPausedByUser: (paused) => {
         this.downloadPausedByUser = paused;
+      },
+      noteDownloadAsked: () => {
+        const asked = ++this.downloadAsked;
+        return () => asked === this.downloadAsked;
       },
       getLastDownloadChoice: () => this.lastDownloadChoice,
       setLastDownloadChoice: (choice) => {
@@ -671,6 +683,19 @@ export class LocalEngine {
     this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
+  /** Takes the paths, addresses and titles `holds` says yes to out of the last task's context. */
+  eraseFromTaskContext(holds: (text: string) => boolean): void {
+    const { paths, urls, titles, ...rest } = this.activeTaskBaseContext;
+    const without = (texts: readonly string[]): string[] => texts.filter((text) => !holds(text));
+    this.activeTaskBaseContext = {
+      ...rest,
+      ...(paths ? { paths: without(paths) } : {}),
+      ...(urls ? { urls: without(urls) } : {}),
+      ...(titles ? { titles: without(titles) } : {}),
+    };
+    this.refreshActiveTaskContext();
+  }
+
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
     this.activeTaskBaseContext = context;
@@ -742,16 +767,29 @@ export class LocalEngine {
 
   createLocalLlamaBridge(): LocalLlamaBridge {
     return {
-      createNativeSession: (systemPrompt: string, sessionOptions?: { taskId?: string }) =>
-        this.nativeLocalSession(systemPrompt, {
-          download: this.boundToLocalModel(sessionOptions?.taskId),
-        }) as unknown as Promise<ChatSessionLike>,
+      createNativeSession: (systemPrompt, sessionOptions) => {
+        const download = this.boundToLocalModel(sessionOptions?.taskId);
+        return sessionOptions?.apart
+          ? this.apartLocalSession(systemPrompt, { ...sessionOptions.apart, download })
+          : (this.nativeLocalSession(systemPrompt, {
+              download,
+            }) as unknown as Promise<ChatSessionLike>);
+      },
       // This adapter is "on this machine": what it is given (local-only work included) goes to
       // her own model, or to an inference server on this computer, never to one elsewhere.
-      sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
-        this.activeRemoteConfig() && !this.inferenceServerIsHere()
-          ? localModelSideQuestion(this.sideWorkHost(), instructions, text, signal)
-          : this.sideQuestion(instructions, text, signal, { recordedByCaller: true }),
+      sideQuestion: async (instructions, text, signal, taskId) => {
+        const host = this.sideWorkHost();
+        const serverElsewhere = this.activeRemoteConfig() !== null && !this.inferenceServerIsHere();
+        const ask = (): Promise<string | null> =>
+          serverElsewhere
+            ? localModelSideQuestion(host, instructions, text, signal)
+            : this.sideQuestion(instructions, text, signal, { recordedByCaller: true });
+        const answer = await ask();
+        const asleep = !this.loaded && (serverElsewhere || sideQuestionServer(host) === null);
+        if (answer !== null || !asleep || signal?.aborted) return answer;
+        await this.inMemory(null, this.boundToLocalModel(taskId));
+        return ask();
+      },
       isAvailable: () => {
         const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
         return Promise.resolve(
@@ -860,12 +898,12 @@ export class LocalEngine {
     const checked = classifyInferenceEndpoint(inf.baseUrl);
     if (!checked.ok) {
       throw new Error(
-        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Update Settings → Mind or switch back to Built-in local model.`,
+        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Correct it in Settings → Models & engines or switch back to Built-in local model.`,
       );
     }
     if (!inf.model.trim()) {
       throw new Error(
-        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Mind or switch back to Built-in local model.",
+        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Models & engines or switch back to Built-in local model.",
       );
     }
     return inf;
@@ -1053,6 +1091,8 @@ export class LocalEngine {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
     this.options = { ...this.options, choice };
+    // One brain is downloaded at a time: another one makes way for the one he chose, and waits.
+    if (this.dlState.tier !== String(choice)) this.bgDownloadAbort?.abort();
     // Another brain may fit where this one could not.
     this.refusedForCard = false;
     // A brain he picks now replaces a repair's work-around too.
@@ -1098,6 +1138,40 @@ export class LocalEngine {
       return this.explicitBindingFor(id)?.provider === "local-llama";
     }
     return this.conversationBinding(id)?.provider === "local-llama";
+  }
+
+  /** Whether his next message is answered by her own model on this PC, and none from elsewhere. */
+  answersWithOwnModel(): boolean {
+    return this.boundToLocalModel() && !this.effectiveLocality().leavesMachine;
+  }
+
+  /**
+   * The file `warm` would load, or null when none is on disk. `card` is the graphics card's memory
+   * as read just now, or null when it cannot be asked: under "auto" it decides between two.
+   */
+  async localModelFile(card: CardMemory | null): Promise<string | null> {
+    if (!this.hasLocalModelSync()) return null;
+    const { brain } = await brainToLoad(this.modelLoaderHost(), {
+      options: this.options,
+      override: this.repairOverride,
+      card,
+      backend: "cpu",
+      mayDownload: false,
+    });
+    return brain.path;
+  }
+
+  /**
+   * Loads her model in this process ahead of a message that seems to be coming, and lets it rest
+   * at once, so it is put away again if none comes. Never downloads. False: it was not loaded;
+   * one at rest already begins its rest anew.
+   */
+  async warm(): Promise<boolean> {
+    if (this.loaded && this.resting) this.restingNow();
+    if (this.loaded || this.loading || this.unloading) return false;
+    if (this.disposed || this.refusedForCard || !this.hasLocalModelSync()) return false;
+    await this.inMemory(null, false);
+    return true;
   }
 
   /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
@@ -1243,6 +1317,14 @@ export class LocalEngine {
   }
 
   /**
+   * Adds to the end of the conversation kept on this PC, never to an isolated off-machine session.
+   * Returns how many items of `getHistory()` come before what was added.
+   */
+  appendLocalHistory(items: readonly ChatHistoryItem[]): number {
+    return appendLocalHistory(this.sessionHost(), items);
+  }
+
+  /**
    * Returns the active model's per-family reasoning-history rule (e.g. preserve thinking across
    * tool turns for Qwen3.8 / GLM-4.7-Flash; strip prior thoughts before next user turn for Gemma 4
    * except during active tool-call turns).
@@ -1317,13 +1399,41 @@ export class LocalEngine {
     systemPrompt: string,
     sessionOptions: { download?: boolean } = {},
   ): Promise<LlamaChatSession> {
+    const loaded = await this.inMemory(systemPrompt, sessionOptions.download !== false);
+    // Begun over, or loaded for something else than a turn: this turn gives the instructions.
+    if (loaded.stale && this.loaded === loaded) {
+      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
+    }
+    return loaded.session;
+  }
+
+  /**
+   * A session with her own model for a call that brings all it is to know: it neither sees her
+   * conversation nor leaves anything in it. Disposing of it frees its memory.
+   */
+  private async apartLocalSession(
+    instructions: string,
+    { download, contextMax }: { download: boolean; contextMax?: number },
+  ): Promise<ChatSessionLike> {
+    const loaded = await this.inMemory(null, download);
+    const worker = await openLocalWorker(this.sideWorkHost(), loaded, instructions, { contextMax });
+    return sessionOfWorker(worker);
+  }
+
+  /**
+   * Her own model in memory, loaded first if it is not. Without `instructions` it is not for a
+   * turn of hers: a model loaded so has no conversation open yet, and rests at once.
+   */
+  private async inMemory(instructions: string | null, mayDownload: boolean): Promise<Loaded> {
     if (this.disposed) throw new Error("The engine has been shut down.");
-    const mayDownload = sessionOptions.download !== false;
     if (!mayDownload && !this.loaded && !this.loading && !this.hasLocalModelSync()) {
       throw new Error(LOCAL_MODEL_NOT_HERE);
     }
-    this.cancelIdleUnload();
-    this.resting = false;
+    const forTurn = instructions !== null;
+    if (forTurn) {
+      this.cancelIdleUnload();
+      this.resting = false;
+    }
     // Being put away right now: wait, then load afresh, instead of taking a session
     // that is about to be thrown out.
     while (this.unloading) await this.unloading.catch(() => undefined);
@@ -1332,21 +1442,17 @@ export class LocalEngine {
       await this.loading.catch(() => undefined);
     }
     if (this.disposed) throw new Error("The engine has been shut down.");
-    if (this.loaded) {
-      if (this.loaded.stale) instructStaleSession(this.sessionHost(), this.loaded, systemPrompt);
-      return this.loaded.session;
-    }
+    if (this.loaded) return this.loaded;
     // A reply waiting on a repair's load makes it a load the reply needs: it is never stopped.
     if (this.loading) this.loadingForRepairOnly = false;
-    this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
+    else if (!forTurn) this.resting = true;
+    this.loading ??= this.loadNoting(instructions, mayDownload).finally(() => {
       this.loading = null;
     });
     const loaded = await this.loading;
-    // A load begun by a repair brings no instructions of its own: this turn gives them.
-    if (loaded.stale && this.loaded === loaded) {
-      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
-    }
-    return loaded.session;
+    // A message that came meanwhile has taken it over, and its own end starts the countdown.
+    if (!forTurn && this.resting) this.restingNow();
+    return loaded;
   }
 
   /**
@@ -1407,7 +1513,7 @@ export class LocalEngine {
    * it holds in mind now and how much it can hold, in tokens. Null while the model is
    * not in memory.
    */
-  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+  meter(): ReturnType<NonNullable<ChatSessionLike["meter"]>> {
     if (this.routedSession && !this.routedStale) {
       const routedMeter = this.routedSession.session.meter?.() ?? null;
       if (routedMeter) return routedMeter;
@@ -1423,6 +1529,26 @@ export class LocalEngine {
       // Ordinary memory taken by the copies of the model's state kept to come back to.
       kept: checkpointsMemoryUsage,
     };
+  }
+
+  /** The conversation open with a model served beside the app, unless it is to be opened anew. */
+  private servedSession(): ChatSessionLike | null {
+    if (this.routedSession) return this.routedStale ? null : this.routedSession.session;
+    return this.remoteStale ? null : this.remoteSession;
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(
+    ...asked: Parameters<NonNullable<ChatSessionLike["readAhead"]>>
+  ): Promise<boolean> {
+    return (await this.servedSession()?.readAhead?.(...asked)) ?? false;
+  }
+
+  /** See `ChatSessionLike.startOfNext`. */
+  startOfNext(
+    toolsOfNext?: ChatSessionModelFunctions,
+  ): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.servedSession()?.startOfNext?.(toolsOfNext) ?? null;
   }
 
   /** How many tokens a text comes to for the model in memory, or null when there is none. */
@@ -1544,7 +1670,8 @@ export class LocalEngine {
   }
 
   /**
-   * Frees the model. A load or download in progress is stopped and whatever it produced is freed too.
+   * Frees the model. A load in progress, with the download it began or waits for, is stopped and
+   * whatever it produced is freed too.
    * @param forGame The game the memory is being given back to, when that is why.
    */
   async unload(forGame?: string): Promise<void> {
@@ -1664,6 +1791,8 @@ export class LocalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // A download that was asked for and has not begun yet must not begin any more.
+    this.downloadAsked += 1;
     await this.unload();
     await this.llama?.dispose();
     this.llama = null;

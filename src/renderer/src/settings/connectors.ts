@@ -4,11 +4,6 @@ import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 let pendingScopeKind: ConnectorKind | null = null;
 let pendingScopePrompt: ConnectorScopePrompt | null = null;
 
-function stripIpcError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback;
-}
-
 function hideScopePrompt(): void {
   pendingScopeKind = null;
   pendingScopePrompt = null;
@@ -102,7 +97,7 @@ export function showConnectors(view: SettingsView, onView: (fresh: SettingsView)
                 }
               })
               .catch((err: unknown) => {
-                statusEl.textContent = stripIpcError(err, "Ingest failed.");
+                statusEl.textContent = ipcErrorText(err, "Ingest failed.");
               })
               .finally(() => {
                 ingestBtn.disabled = false;
@@ -147,7 +142,7 @@ export function showConnectors(view: SettingsView, onView: (fresh: SettingsView)
               }
             })
             .catch((err: unknown) => {
-              statusEl.textContent = stripIpcError(err, "Could not disable connector.");
+              statusEl.textContent = ipcErrorText(err, "Could not disable connector.");
             })
             .finally(() => {
               disableBtn.disabled = false;
@@ -165,7 +160,7 @@ export function showConnectors(view: SettingsView, onView: (fresh: SettingsView)
               openScopePrompt(prompt, conn.sources);
             })
             .catch((err: unknown) => {
-              statusEl.textContent = stripIpcError(err, "Could not load connector scope.");
+              statusEl.textContent = ipcErrorText(err, "Could not load connector scope.");
             });
         });
         actions.append(enableBtn);
@@ -235,7 +230,7 @@ export function wireConnectors(onView: (fresh: SettingsView) => void): void {
         }
       })
       .catch((err: unknown) => {
-        statusEl.textContent = stripIpcError(err, "Failed to enable connector.");
+        statusEl.textContent = ipcErrorText(err, "Failed to enable connector.");
       })
       .finally(() => {
         confirmBtn.disabled = false;

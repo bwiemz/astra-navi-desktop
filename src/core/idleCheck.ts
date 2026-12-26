@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { isWaylandSession } from "./a11yScreenRects.ts";
+import { unlessAbsent } from "./absentPrograms.ts";
+import { openSessionBus, sessionBusAddress, unixSocketOf, type SessionBus } from "./sessionBus.ts";
 
 /**
  * Checks whether someone is actively at the desktop before starting an unattended background
@@ -40,14 +43,24 @@ export type IdleCommandRunner = (
   options?: { timeoutMs?: number },
 ) => Promise<string>;
 
+const DEFAULT_QUERY_TIMEOUT_MS = 3000;
+
 /**
  * Linux's desktop tools (gdbus, xprintidle), started by bare name: never on Windows, where a
  * program started by its bare name may be one planted in the current folder, and where these
  * are not found anyway. There the idle time is unknown here.
  */
-const defaultIdleRunner: IdleCommandRunner = async (command, args, options) => {
+const runDesktopTool: IdleCommandRunner = async (command, args, options) => {
   if (process.platform === "win32") throw new Error(`${command} is not asked on Windows.`);
-  return (await run(command, [...args], { timeout: options?.timeoutMs ?? 3000 })).stdout;
+  // On Wayland it only knows of the input that X11 programs got: somebody at work in any other
+  // would read as away.
+  if (command === "xprintidle" && isWaylandSession(process.env)) {
+    throw new Error("xprintidle does not know the idle time of a Wayland desktop.");
+  }
+  const { stdout } = await unlessAbsent(command, () =>
+    run(command, [...args], { timeout: options?.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS }),
+  );
+  return stdout;
 };
 
 /**
@@ -56,29 +69,94 @@ const defaultIdleRunner: IdleCommandRunner = async (command, args, options) => {
  */
 const LOCK_QUERY_TIMEOUT_MS = 1000;
 
-function screenSaverArgs(method: string): string[] {
+const SCREEN_SAVER = "org.freedesktop.ScreenSaver";
+const SCREEN_SAVER_PATH = "/org/freedesktop/ScreenSaver";
+
+type ScreenSaverMethod = "GetSessionIdleTime" | "GetActive" | "GetActiveTime";
+
+function screenSaverArgs(method: ScreenSaverMethod): string[] {
   return [
     "call",
     "--session",
     "--dest",
-    "org.freedesktop.ScreenSaver",
+    SCREEN_SAVER,
     "--object-path",
-    "/org/freedesktop/ScreenSaver",
+    SCREEN_SAVER_PATH,
     "--method",
-    `org.freedesktop.ScreenSaver.${method}`,
+    `${SCREEN_SAVER}.${method}`,
   ];
+}
+
+/** Her connection for these questions, kept open: they are asked every few seconds. */
+let line: { address: string; bus: SessionBus | null; opened: Promise<SessionBus> } | null = null;
+
+/** Her connection to the bus at `address`, opened anew when it has closed. */
+function screenSaverLine(address: string): Promise<SessionBus> {
+  if (line?.address === address && (line.bus === null || line.bus.isOpen)) return line.opened;
+  line?.bus?.close();
+  const opened = openSessionBus();
+  const next: NonNullable<typeof line> = { address, bus: null, opened };
+  line = next;
+  opened.then(
+    (bus) => {
+      bus.unref();
+      next.bus = bus;
+    },
+    () => {
+      if (line === next) line = null;
+    },
+  );
+  return opened;
+}
+
+/**
+ * Where these questions go: over her own connection, or to `gdbus`, which can reach a bus that
+ * she cannot (one that is not on a Unix socket, or that X11 starts when it is first asked).
+ * Null where there is no bus for either.
+ */
+async function screenSaverBus(): Promise<SessionBus | "gdbus" | null> {
+  const address = sessionBusAddress();
+  if (address !== null && unixSocketOf(address) !== null) {
+    try {
+      return await screenSaverLine(address);
+    } catch {
+      return process.env["DISPLAY"] ? "gdbus" : null;
+    }
+  }
+  return address !== null || process.env["DISPLAY"] ? "gdbus" : null;
+}
+
+/** What the screen saver service answers, or null: not there, too slow, or not knowing the question. */
+async function askScreenSaver(
+  runner: IdleCommandRunner,
+  method: ScreenSaverMethod,
+  options?: { timeoutMs: number },
+): Promise<number | boolean | null> {
+  if (runner === runDesktopTool && process.platform === "win32") return null;
+  try {
+    const bus = runner === runDesktopTool ? await screenSaverBus() : "gdbus";
+    if (bus === null) return null;
+    if (bus === "gdbus") {
+      const stdout = await runner("gdbus", screenSaverArgs(method), options);
+      return method === "GetActive" ? parseGdbusBool(stdout) : parseGdbusIdleMs(stdout);
+    }
+    const [answer] = await bus.call(SCREEN_SAVER, SCREEN_SAVER_PATH, SCREEN_SAVER, method, "", [], {
+      timeoutMs: options?.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS,
+      // As `gdbus call` does: a desktop may start its screen saver service when it is asked.
+      mayStartService: true,
+    });
+    return typeof answer === "number" || typeof answer === "boolean" ? answer : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Best-effort desktop idle time in milliseconds, or null when unsupported/headless. */
 export async function sessionIdleMs(
-  runner: IdleCommandRunner = defaultIdleRunner,
+  runner: IdleCommandRunner = runDesktopTool,
 ): Promise<number | null> {
-  try {
-    const parsed = parseGdbusIdleMs(await runner("gdbus", screenSaverArgs("GetSessionIdleTime")));
-    if (parsed !== null) return parsed;
-  } catch {
-    // try other helpers below
-  }
+  const idle = await askScreenSaver(runner, "GetSessionIdleTime");
+  if (typeof idle === "number" && idle >= 0) return idle;
   try {
     const parsed = parseIdleNumber(await runner("xprintidle", []));
     if (parsed !== null) return parsed;
@@ -113,16 +191,12 @@ async function screenSaverActive(
   runner: IdleCommandRunner,
   options?: { timeoutMs: number },
 ): Promise<boolean | null> {
-  try {
-    return parseGdbusBool(await runner("gdbus", screenSaverArgs("GetActive"), options));
-  } catch {
-    // no screen saver service on the session bus, or it did not answer in time
-    return null;
-  }
+  const active = await askScreenSaver(runner, "GetActive", options);
+  return typeof active === "boolean" ? active : null;
 }
 
 export async function desktopIdle(
-  runner: IdleCommandRunner = defaultIdleRunner,
+  runner: IdleCommandRunner = runDesktopTool,
 ): Promise<DesktopIdle> {
   const idleMs = await sessionIdleMs(runner);
   if (idleMs !== null) {
@@ -133,10 +207,12 @@ export async function desktopIdle(
   if (locked === false) return { idleMs: 0, signal: "screen-lock", locked };
   if (locked === true) {
     // Seconds the lock has been on; the same `(uint32 N,)` shape as the idle time.
-    const seconds = await runner("gdbus", screenSaverArgs("GetActiveTime"))
-      .then(parseGdbusIdleMs)
-      .catch(() => null);
-    return { idleMs: (seconds ?? 0) * 1000, signal: "screen-lock", locked };
+    const seconds = await askScreenSaver(runner, "GetActiveTime");
+    return {
+      idleMs: (typeof seconds === "number" ? seconds : 0) * 1000,
+      signal: "screen-lock",
+      locked,
+    };
   }
   return { idleMs: null, signal: "none" };
 }

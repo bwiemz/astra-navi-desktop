@@ -84,7 +84,10 @@ export type ReceiptActionKind =
   | "note_delete"
   | "message_send"
   | "read_only"
-  | "other";
+  /** The effect is known and none of the kinds above names it (a window moved, an app opened, a draft). */
+  | "other"
+  /** The call may have changed something the check cannot read off it (a click, a script, a plugin). */
+  | "unknown";
 
 export interface ReceiptCounts {
   testsRun?: number;
@@ -95,6 +98,18 @@ export interface ReceiptCounts {
   filesCreated?: number;
   filesWritten?: number;
   filesRead?: number;
+}
+
+/** The words of a call that changed something, all of them small. See `callWords.ts`. */
+export interface CallWords {
+  /** What it does: from its name, a subcommand, a script's name, a button. */
+  readonly does: readonly string[];
+  /** What it does it to, by the same: "reminder", "container". */
+  readonly of: readonly string[];
+  /** What it was called with and answered. */
+  readonly names: readonly string[];
+  /** Where it went: the service, the recipients. */
+  readonly at: readonly string[];
 }
 
 export interface VerifiedToolReceipt {
@@ -119,6 +134,23 @@ export interface VerifiedToolReceipt {
   recipients?: string[];
   /** Structured quantities/counts extracted from verified tool arguments/stdout (`P0-1`). */
   counts?: ReceiptCounts;
+  /**
+   * The kinds that the words of a command, or of a call whose effect is `unknown`, name
+   * ("sync-notes.sh", a button "Send"). They prove nothing: they only say what it may have been about.
+   */
+  namedKinds?: ReceiptActionKind[];
+  /** The words of a call that worked and changed something. A sentence about it has to fit them. */
+  words?: CallWords;
+  /** The states this call was to bring about, as `statesMeantBy` writes them ("wi-fi off", "sound 40"). */
+  meantStates?: string[];
+  /**
+   * Set where a call only looked and got its answer: whether it found anything, what the answer
+   * says has happened to the things in it ("cancelled", "merged"), and the words of those lines.
+   * `states` is what it showed of the things in `deviceStates.ts`.
+   */
+  looked?: { found: boolean; told: string[]; about: string[]; states?: string[] };
+  /** True when the call failed because there was nothing (left) to act on: "No player is open". */
+  nothingThere?: boolean;
   /** True when the tool ran in zero-side-effect dry-run simulation mode (`P0-2`). */
   dryRun?: boolean;
 }
@@ -130,11 +162,16 @@ export type ToolExecutionReceipt = VerifiedToolReceipt;
 export type ToolReceiptsBrainEvent = {
   type: "tool-receipts";
   receipts: VerifiedToolReceipt[];
+  /** What ran before this second go at the same request: what she says is held to these too. */
+  earlier?: VerifiedToolReceipt[];
 };
 
 export type ServiceActionKind = "service_start" | "service_stop" | "service_restart" | "service_reload";
 
 // ─── 4. VeriScore Claim Filter & CPU Span Verifier Types ────────────────────────
+
+/** Inside a block between ```: a line of a program, or a command, words or what something printed. */
+export type CodePlace = "program" | "printed";
 
 export interface ClassifiedSentence {
   sentence: string;
@@ -142,6 +179,8 @@ export interface ClassifiedSentence {
   end: number;
   verifiable: boolean;
   kind: "action_claim" | "factual_claim" | "banter_or_question";
+  /** Set for a line in a block of code. A line of a program says nothing she claims. */
+  place?: CodePlace;
 }
 
 export interface ClaimWithoutSaveResult {
@@ -151,7 +190,7 @@ export interface ClaimWithoutSaveResult {
   readonly reason: string;
 }
 
-export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other">;
+export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other" | "unknown">;
 
 export type ClaimCountMetric = keyof ReceiptCounts;
 
@@ -168,6 +207,8 @@ export interface ExtractedCompletionClaim {
   expectedCounts?: ClaimCountExpectation[];
   /** Minimum distinct verified receipt/entity cardinality required by plural/cardinal quantifiers (`both`, `all three`, `multiple`, etc.). */
   minReceiptCount?: number;
+  /** The states it says were brought about ("wi-fi off"); each needs a call that was made for it. */
+  states?: string[];
   /** Alternative receipt action kinds that also satisfy this claim (e.g. `"back up and running"` accepts restart/start/reload). */
   acceptableKinds?: ReceiptActionKind[];
   allowNoteSaveFallback?: boolean;
@@ -178,6 +219,8 @@ export interface ExtractedCompletionClaim {
    * non-dry-run receipt (and exact count match when failure/pass counts are cited).
    */
   allowFailedExecution?: boolean;
+  /** True when a call that failed as a whole counts too: nothing beside the claim tells of success. */
+  allowFailedCall?: boolean;
 }
 
 export interface AssertionClause {
@@ -212,6 +255,9 @@ export interface SpanVerificationResult {
   verifiedClaimCount: number;
   banterSentenceCount: number;
   guardedReply?: string;
+  /** The sentence of `guardedReply` that says what is not so, in her words. */
+  honestNote?: string;
+  /** Why the check stepped in, with names of tools and models and with scores: for the log and the tests. */
   cautionNotice?: string;
   /** Structured unverified/mismatched completion claims extracted during verification (`Part C`). */
   unmatchedClaims?: ExtractedCompletionClaim[];
@@ -271,6 +317,8 @@ export interface GuardLines {
   noReceipt: string;
   /** A factual/hardware specification contradicted or lacked grounding in turn evidence. */
   unverifiedFact: string;
+  /** Every look-up of the turn failed, or found nothing, and what she says is from memory or nothing much. */
+  notLookedUp: (foundNothing: boolean, isFromMemory: boolean) => string;
 }
 
 // ─── 4b. Structural Receipt-to-Completion Synthesizer Types ─────────────────────
@@ -283,6 +331,8 @@ export interface SynthesizedCompletionOptions {
   unverifiedLabels?: readonly string[];
   /** Optional honest non-claim sentences preserved before the synthesized completion. */
   preservedPrefix?: string;
+  /** What he sees of the reply already, before `preservedPrefix`. */
+  shownBefore?: string;
 }
 
 export interface SynthesizedCompletionResult {

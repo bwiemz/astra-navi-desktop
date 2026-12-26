@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.1 Track 1 Dual-Mode Live Electron 45 CDP & Headless Daemon E2E Proof
@@ -545,6 +546,7 @@ describe("Phase v7.1 Track 1 Dual-Mode E2E: 6-Class Provenance Inspector & STALE
         if (!settingsWs) throw new Error("Missing Settings CDP websocket URL");
         settingsCdp = await LoopbackCdpClient.connect(settingsWs);
 
+        await openSettingsPages(settingsCdp, "stores");
         // Wait for ESM hydration before interacting with any control!
         await settingsCdp.waitFor<boolean>(
           `Boolean(
@@ -563,8 +565,6 @@ describe("Phase v7.1 Track 1 Dual-Mode E2E: 6-Class Provenance Inspector & STALE
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const tab = document.getElementById('cc-tab-memory');
-          if (tab) tab.click();
         })()`);
 
         const initialView = await settingsCdp.eval<{

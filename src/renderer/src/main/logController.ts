@@ -14,10 +14,17 @@ import { detailCard } from "../detailCard.ts";
 import { herItem } from "../logEntry.ts";
 import { renderMarkdown } from "../markdown.ts";
 import { marksAskedWithElement, type MarksAskedWith } from "../marksPanel.ts";
+import { icon } from "./icons.ts";
 
 const MAX_LOG_ENTRIES = 160;
+/** What the list starts with; the rest comes when he asks for it. */
+const FIRST_HISTORY = 40;
+/** How many more each press on "Show older messages" brings. */
+const OLDER_PAGE = 100;
 const MAX_UNSPOKEN_REPLIES = 50;
 const MAX_KEPT_CARDS = 50;
+/** Keys that move a list up (the space bar does with Shift). */
+const KEYS_UP = new Set(["ArrowUp", "PageUp", "Home", " "]);
 
 export interface Detail {
   items: DetailItem[];
@@ -80,40 +87,19 @@ export interface LogController {
   getEntriesShown(): number;
 }
 
-/** Adds one-click Copy buttons to fenced code blocks without altering renderMarkdown(). */
-export function enhanceCodeBlocks(container: HTMLElement, onCopy: (code: string) => void): void {
-  for (const pre of container.querySelectorAll("pre")) {
-    const code = pre.querySelector("code");
-    if (!code || pre.parentElement?.classList.contains("code-block-wrap")) continue;
-    const wrap = document.createElement("div");
-    wrap.className = "code-block-wrap";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "code-copy-btn";
-    btn.textContent = "Copy";
-    btn.setAttribute("aria-label", "Copy code block");
-    btn.addEventListener("click", () => {
-      onCopy(code.textContent ?? "");
-      btn.textContent = "Copied";
-      window.setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1400);
-    });
-    pre.parentNode?.insertBefore(wrap, pre);
-    wrap.append(pre, btn);
-  }
-}
-
 export function createLogController(deps: LogControllerDeps): LogController {
   const { bridge, logList, reply, caution } = deps;
   const unspokenReplies = new Set<string>();
   const detailsByReply = new Map<string, Detail>();
   const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
   const historyAsked = new Latest();
-  const sessionStartedAt = Date.now();
+  /** Earlier exchanges come from her archive, the ones since are on the page as they happen. */
+  let shownSince = Date.now();
 
   let lastDayKey = "";
   let entriesShown = 0;
+  /** What he asked to see stays in the list, on top of what it holds by itself. */
+  let olderAskedFor = 0;
   let historyLoaded = false;
   let liveCard: HTMLElement | null = null;
   let latestTurnNodes: HTMLLIElement[] = [];
@@ -128,6 +114,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
   let logPinned = true;
   let logLastTop = 0;
+  /** The frame in which the end of the list is looked for again (`stayAtEnd`), or null. */
+  let settling: number | null = null;
 
   function logItem(className: string): HTMLLIElement {
     const item = document.createElement("li");
@@ -194,9 +182,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
 
   function herElement(entry: LogEntry): HTMLLIElement {
     const words = document.createElement("div");
-    words.className = entry.isError ? "reply is-error" : "reply";
+    words.className = entry.isError ? "reply rich is-error" : "reply rich";
     words.innerHTML = renderMarkdown(entry.reply);
-    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
     const meta = document.createElement("div");
     meta.className = "log-meta";
     const time = document.createElement("time");
@@ -247,6 +234,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     said.append(caption.text);
     if (entry.raw !== undefined) said.append(deps.heardAsNote(entry.raw));
     said.dataset["day"] = day;
+    said.dataset["at"] = new Date(entry.at).toISOString();
     said.title = new Date(entry.at).toLocaleString();
     items.push(said);
     const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
@@ -284,11 +272,12 @@ export function createLogController(deps: LogControllerDeps): LogController {
     wrap.className = "reply-overflow-wrap";
     const toggle = document.createElement("button");
     toggle.type = "button";
-    toggle.className = "copy reply-overflow-btn";
-    toggle.textContent = "⋯";
+    toggle.className = "icon-button";
+    toggle.append(icon("dots"));
     toggle.setAttribute("aria-haspopup", "menu");
     toggle.setAttribute("aria-expanded", "false");
-    toggle.setAttribute("aria-label", "Turn actions");
+    toggle.setAttribute("aria-label", "More for the last message");
+    toggle.title = "More for the last message";
     const menu = document.createElement("div");
     menu.className = "reply-overflow-menu";
     menu.setAttribute("role", "menu");
@@ -324,18 +313,18 @@ export function createLogController(deps: LogControllerDeps): LogController {
     });
     const editResend = document.createElement("button");
     editResend.type = "button";
-    editResend.className = "copy";
+    editResend.className = "menu-item";
     editResend.setAttribute("role", "menuitem");
-    editResend.textContent = "Edit & Resend";
+    editResend.textContent = "Edit and send again";
     editResend.addEventListener("click", () => {
       closeMenu();
       void deps.onForgetLastTurn(true);
     });
     const forgetBtn = document.createElement("button");
     forgetBtn.type = "button";
-    forgetBtn.className = "copy";
+    forgetBtn.className = "menu-item";
     forgetBtn.setAttribute("role", "menuitem");
-    forgetBtn.textContent = "Forget Last Turn";
+    forgetBtn.textContent = "Forget the last message";
     forgetBtn.addEventListener("click", () => {
       closeMenu();
       void deps.onForgetLastTurn(false);
@@ -362,7 +351,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       drawn.nodes.push(added);
       if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }
 
   function showDetail(replyId: string, detail: Detail): void {
@@ -386,20 +375,72 @@ export function createLogController(deps: LogControllerDeps): LogController {
       const top = logList.scrollTop;
       if (logList.clientHeight > 0) {
         if (top + logList.clientHeight >= logList.scrollHeight - 40) logPinned = true;
-        else if (top < logLastTop) logPinned = false;
+        else if (top < logLastTop && settling === null) logPinned = false;
       }
       logLastTop = top;
     },
     { passive: true },
   );
   new ResizeObserver(() => {
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }).observe(logList);
+
+  /**
+   * Rows out of sight are not laid out and only have an estimated height (style.css); one coming
+   * into view gets its own a frame later. So the end is looked for again until it stays put.
+   */
+  function stayAtEnd(): void {
+    if (settling !== null) cancelAnimationFrame(settling);
+    let height = 0;
+    let unchanged = 0;
+    const look = (): void => {
+      settling = null;
+      if (!logPinned) return;
+      unchanged = logList.scrollHeight === height ? unchanged + 1 : 0;
+      height = logList.scrollHeight;
+      logList.scrollTop = height;
+      if (logList.clientHeight > 0 && unchanged < 3) settling = requestAnimationFrame(look);
+    };
+    look();
+  }
 
   function logToEnd(): void {
     logPinned = true;
-    logList.scrollTop = logList.scrollHeight;
+    stayAtEnd();
   }
+
+  /** He is about to move the list up: nothing may pull it back to the end under his hand. */
+  function letGo(): void {
+    if (settling !== null) cancelAnimationFrame(settling);
+    settling = null;
+  }
+
+  // Where the end is changes on the way there, as rows come into view, so the key stops short.
+  let wantsEnd = false;
+  logList.addEventListener(
+    "wheel",
+    (event) => {
+      wantsEnd = false;
+      if (event.deltaY < 0) letGo();
+    },
+    { passive: true },
+  );
+  logList.addEventListener("pointerdown", (event) => {
+    wantsEnd = false;
+    const isScrollbar = event.target === logList && event.offsetX >= logList.clientWidth;
+    if (isScrollbar) letGo();
+  });
+  document.addEventListener("keydown", (event) => {
+    // The keys move the list when the focus is in it, and also when he only clicked in it.
+    const at = event.target;
+    const isForList = at === document.body || (at instanceof HTMLElement && logList.contains(at));
+    wantsEnd = isForList && event.key === "End";
+    if (isForList && KEYS_UP.has(event.key)) letGo();
+  });
+  logList.addEventListener("scrollend", () => {
+    if (wantsEnd) logToEnd();
+    wantsEnd = false;
+  });
 
   function logItemKind(item: Element): LogItemKind {
     if (item.classList.contains("log-day")) return { kind: "day" };
@@ -414,37 +455,42 @@ export function createLogController(deps: LogControllerDeps): LogController {
     logList.append(...nodes);
     attachLatestTurnActions(nodes);
     entriesShown += 1;
-    while (entriesShown > MAX_LOG_ENTRIES) {
+    const tooMany = entriesShown > MAX_LOG_ENTRIES + olderAskedFor;
+    if (tooMany) logList.querySelector(":scope > .log-older")?.remove();
+    while (entriesShown > MAX_LOG_ENTRIES + olderAskedFor) {
       const { remove, dayLineFor } = trimOldest([...logList.children].map(logItemKind));
       if (remove === 0) break;
       for (let gone = 0; gone < remove; gone++) logList.firstElementChild?.remove();
       if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
       entriesShown -= 1;
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (tooMany) offerOlder();
+    if (logPinned) stayAtEnd();
   }
 
   async function loadHistory(): Promise<void> {
     if (historyLoaded) return;
     historyLoaded = true;
+    // A long session let go of its own beginning: what came before is reached from there.
+    if (logList.querySelector(":scope > .log-older") !== null) return;
     const ticket = historyAsked.begin();
     logList.querySelector(".log-history-error")?.remove();
     let past: PastExchange[];
     try {
-      past = await bridge.history();
+      past = await bridge.history(FIRST_HISTORY);
     } catch (error) {
       console.error(error);
       if (historyAsked.isLatest(ticket)) {
         historyLoaded = false;
         const errItem = logItem("log-history-error");
         errItem.setAttribute("role", "alert");
-        errItem.textContent = "Couldn't load earlier conversation.";
+        errItem.textContent = "What you said earlier could not be loaded.";
         logList.prepend(errItem);
       }
       return;
     }
     if (!historyAsked.isLatest(ticket)) return;
-    const earlier = past.filter((exchange) => Date.parse(exchange.at) < sessionStartedAt);
+    const earlier = past.filter((exchange) => Date.parse(exchange.at) < shownSince);
     if (earlier.length === 0) return;
     const sessionItems = [...logList.children];
     const sessionLastDay = lastDayKey;
@@ -453,15 +499,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     entriesShown = 0;
     let lastPastNodes: HTMLLIElement[] = [];
     for (const exchange of earlier) {
-      lastPastNodes = entryElements({
-        at: Date.parse(exchange.at),
-        said: exchange.said,
-        origin: { kind: "here" },
-        reply: exchange.reply,
-        steps: [],
-        caution: null,
-        isError: false,
-      });
+      lastPastNodes = pastElements(exchange);
       logList.append(...lastPastNodes);
       entriesShown += 1;
     }
@@ -475,8 +513,71 @@ export function createLogController(deps: LogControllerDeps): LogController {
     }
     entriesShown += sessionEntries.length;
     lastDayKey = sessionEntries.length > 0 ? sessionLastDay : dayKey(Date.now());
+    if (past.length >= FIRST_HISTORY) offerOlder();
     relabelDays();
     logToEnd();
+  }
+
+  /** The time of the oldest exchange on show. */
+  function oldestShown(): string | undefined {
+    return logList.querySelector<HTMLElement>(".log-said[data-at]")?.dataset["at"];
+  }
+
+  function pastElements(exchange: PastExchange): HTMLLIElement[] {
+    return entryElements({
+      at: Date.parse(exchange.at),
+      said: exchange.said,
+      origin: { kind: "here" },
+      reply: exchange.reply,
+      steps: [],
+      caution: null,
+      isError: false,
+    });
+  }
+
+  /** Puts the button above the oldest exchange on show, while there may be older ones. */
+  function offerOlder(): void {
+    logList.prepend(olderRow());
+  }
+
+  function olderRow(): HTMLLIElement {
+    const row = logItem("log-older");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button button-plain";
+    button.textContent = "Show older messages";
+    button.addEventListener("click", () => {
+      button.disabled = true;
+      void showOlder(row).catch((error: unknown) => {
+        console.error(error);
+        button.disabled = false;
+        button.textContent = "That did not work. Try again";
+      });
+    });
+    row.append(button);
+    return row;
+  }
+
+  async function showOlder(row: HTMLLIElement): Promise<void> {
+    const before = oldestShown() ?? new Date().toISOString();
+    const past = await bridge.history(OLDER_PAGE, before);
+    if (!row.isConnected) return; // the list was drawn afresh, or forgotten, meanwhile
+    const older = past.filter((exchange) => Date.parse(exchange.at) < Date.parse(before));
+    const newestDay = lastDayKey;
+    lastDayKey = "";
+    const nodes = older.flatMap(pastElements);
+    // Its day goes on in the rows that were there already: their own line would say it twice.
+    const next = row.nextElementSibling;
+    const sameDay = next instanceof HTMLElement && next.dataset["day"] === lastDayKey;
+    if (nodes.length > 0 && sameDay && next.classList.contains("log-day")) next.remove();
+    entriesShown += older.length;
+    olderAskedFor += older.length;
+    lastDayKey = newestDay;
+    const fromEnd = logList.scrollHeight - logList.scrollTop;
+    row.replaceWith(...nodes);
+    if (past.length >= OLDER_PAGE) offerOlder();
+    relabelDays();
+    logList.scrollTop = logList.scrollHeight - fromEnd; // what he was reading stays where it is
   }
 
   function resetLogState(): void {
@@ -487,8 +588,10 @@ export function createLogController(deps: LogControllerDeps): LogController {
     detailsByReply.clear();
     wordlessEntries.clear();
     entriesShown = 0;
+    olderAskedFor = 0;
     lastDayKey = "";
     historyLoaded = false;
+    shownSince = deps.getEntryInProgress()?.at ?? Date.now();
   }
 
   function finishEntry(): void {
@@ -523,10 +626,15 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
 
   function removeLatestTurnNodes(): void {
-    if (latestTurnNodes.length > 0) {
-      for (const node of latestTurnNodes) node.remove();
+    // From his last message on: what she told him herself since then went with it.
+    const said = [...logList.querySelectorAll(".log-said:not(.is-event)")].at(-1);
+    const nodes = [...logList.children];
+    const gone = said ? nodes.slice(nodes.indexOf(said)) : latestTurnNodes;
+    if (gone.length > 0) {
+      for (const node of gone) node.remove();
       latestTurnNodes = [];
-      entriesShown = Math.max(0, entriesShown - 1);
+      const entries = gone.filter((node) => node.classList.contains("log-said")).length;
+      entriesShown = Math.max(0, entriesShown - entries);
       if (logList.lastElementChild?.classList.contains("log-day")) {
         logList.lastElementChild.remove();
       }
@@ -540,6 +648,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     while (cursor) {
       if (
         cursor.classList.contains("log-day") ||
+        cursor.classList.contains("log-older") ||
         cursor.classList.contains("log-history-error")
       ) {
         cursor = cursor.previousElementSibling;

@@ -469,8 +469,12 @@ describe("pre-launch release hardening, mobile QR/mDNS, profile backup, variants
       "utf8",
     );
     expect(mainJava).toContain("WindowInsets");
-    expect(mainJava).toContain("NsdManager");
-    expect(mainJava).toContain("_astranavi._tcp.");
+    const setupJava = await readFile(
+      join(ROOT, "phone-app/java/app/astranavi/station/SetupScreen.java"),
+      "utf8",
+    );
+    expect(setupJava).toContain("NsdManager");
+    expect(setupJava).toContain("_astranavi._tcp.");
   });
 
   it("ships valid default Astra Navi asset under All-Rights-Reserved bundled license and packs cleanly", async () => {

@@ -25,10 +25,12 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.2"
+    sources:
+      - path: AppEntries/AstraStationAppEntry.swift
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: "Astra Station"
+        CFBundleDisplayName: "Astra Navi"
         CFBundleShortVersionString: "1.0.0"
         CFBundleVersion: "1"
         CFBundleURLTypes:
@@ -39,16 +41,25 @@ targets:
         LSRequiresIPhoneOS: true
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        NSLocalNetworkUsageDescription: "Discover and connect to your Astra Navi Desktop companion on your home Wi-Fi network."
+        NSLocalNetworkUsageDescription: "Astra lives on your PC. This lets the app find and reach it in your home network."
         NSBonjourServices:
           - _astranavi._tcp
-        NSFaceIDUsageDescription: "Unlock your paired Astra Station session using Face ID or Touch ID."
-        NSCameraUsageDescription: "Scan pairing QR codes, capture documents on request, and place Pocket Astra on your desk in AR Desk Mode."
-        NSMicrophoneUsageDescription: "Talk to Astra Navi using Push-to-Talk voice input from your iPhone or Apple Watch."
-        NSBluetoothAlwaysUsageDescription: "Detect your paired Astra Navi PC for Home/Away presence and guide Apple Notification Center Service (ANCS) pairing."
-        NSLocationWhenInUseUsageDescription: "Locally hash your home Wi-Fi router BSSID to report Home/Away presence to your paired PC without sharing your location or Wi-Fi name."
+        NSFaceIDUsageDescription: "Astra opens only for you, and asks again before a decision that matters."
+        NSCameraUsageDescription: "To scan the pairing code on your PC, to send her a picture when you choose to, and to show her on your desk."
+        NSMicrophoneUsageDescription: "So you can talk to Astra. She listens only while you ask her to."
+        NSBluetoothAlwaysUsageDescription: "To see whether your PC is near, if you switch on home and away or notifications on the PC."
+        NSLocationWhenInUseUsageDescription: "iOS asks for this to let the app recognise your home Wi-Fi. No location is stored or sent."
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UILaunchScreen: {}
     entitlements:
       path: Entitlements/AstraStationApp.entitlements
@@ -56,6 +67,8 @@ targets:
         com.apple.security.application-groups:
           - group.app.astranavi.station
         com.apple.developer.kernel.increased-memory-limit: true
+        # Without it iOS names no router, and "This Wi-Fi is my home" can't be chosen.
+        com.apple.developer.networking.wifi-info: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.astranavi.station
@@ -86,7 +99,7 @@ targets:
     info:
       path: build/AstraStatusWidgetExtension-Info.plist
       properties:
-        CFBundleDisplayName: "Astra Station Widgets"
+        CFBundleDisplayName: "Astra Navi"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
@@ -116,12 +129,12 @@ targets:
     info:
       path: build/AstraWatchApp-Info.plist
       properties:
-        CFBundleDisplayName: "Astra Watch"
+        CFBundleDisplayName: "Astra Navi"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         WKCompanionAppBundleIdentifier: app.astranavi.station
         WKApplication: true
-        NSMicrophoneUsageDescription: "Talk to Astra Navi using Push-to-Talk voice input from your Apple Watch."
+        NSMicrophoneUsageDescription: "So you can talk to Astra. She listens only while you ask her to."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.astranavi.station.watchkitapp
@@ -149,7 +162,7 @@ targets:
     info:
       path: build/AstraWatchWidgetExtension-Info.plist
       properties:
-        CFBundleDisplayName: "Astra Watch Complications"
+        CFBundleDisplayName: "Astra Navi"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:

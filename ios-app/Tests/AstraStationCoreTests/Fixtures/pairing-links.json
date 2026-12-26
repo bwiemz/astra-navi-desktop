@@ -1,0 +1,50 @@
+{
+  "about": "Pairing codes as the desktop makes them (src/core/qrCode.ts) and as the iPhone reads them (StationPairing.swift). tests/iosCompanionShell.test.ts plays the desktop's side, StationPairingTests.swift the phone's.",
+  "fingerprint": "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90",
+  "accepted": [
+    {
+      "address": "192.168.1.20:47821",
+      "code": "048213",
+      "uri": "astranavi://station?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "address": "10.0.0.7:8443",
+      "code": "Ab_9-zXy01",
+      "uri": "astranavi://station?at=10.0.0.7%3A8443&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=Ab_9-zXy01"
+    }
+  ],
+  "refused": [
+    {
+      "why": "a public address",
+      "uri": "astranavi://station?at=8.8.8.8%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "why": "a name instead of an address",
+      "uri": "astranavi://station?at=pc.example.com%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "why": "a scheme in the address",
+      "uri": "astranavi://station?at=http%3A%2F%2F192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "why": "half a fingerprint",
+      "uri": "astranavi://station?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "why": "no code",
+      "uri": "astranavi://station?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"
+    },
+    {
+      "why": "a code with a space in it",
+      "uri": "astranavi://station?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=04%208213"
+    },
+    {
+      "why": "another scheme",
+      "uri": "https://station?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    },
+    {
+      "why": "another host",
+      "uri": "astranavi://elsewhere?at=192.168.1.20%3A47821&fp=A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90&code=048213"
+    }
+  ]
+}

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import {
   AgentQueueManager,
   setDefaultWorkspaceWorkflowRuntime,
@@ -20,6 +21,7 @@ import {
   WorkspaceMountSpecSchema,
 } from "../isolatedWorkspace.ts";
 import type { ModelCallGate } from "../modelCallGate.ts";
+import { SealedDocument } from "../sealedFile.ts";
 import { carryOnRunAfterRestart } from "../turnBudget.ts";
 import {
   detectUiSelectorDrift,
@@ -32,6 +34,7 @@ import {
   type StartRecordingOptions,
 } from "../workflowRecorder.ts";
 import type { WorkflowRunner } from "../workflowRunner.ts";
+import { WORKER_COPIES_SEALED_FILE } from "../worktreeNotes.ts";
 import {
   buildDaemonInteractiveApproveRepair,
   buildDaemonInteractiveApproveStep,
@@ -73,7 +76,7 @@ export interface WorkflowSubsystemFactories {
   readonly createStepExecutor: (daemon: AstraDaemon) => WorkflowStepExecutor;
 }
 
-const ObservedUiElementParamSchema = z.object({
+const ObservedUiElementParamSchema = lazySchema(() => z.object({
   role: z.string().min(1).max(64),
   name: z.string().min(1).max(256),
   text: z.string().max(512).optional(),
@@ -83,25 +86,25 @@ const ObservedUiElementParamSchema = z.object({
   window: z.string().max(256).optional(),
   app: z.string().max(128).optional(),
   nearbyLandmarks: z.array(z.string().min(1).max(128)).max(16).optional(),
-});
+}));
 
-const MemoryRepairProbeParamSchema = z.object({
+const MemoryRepairProbeParamSchema = lazySchema(() => z.object({
   workflowId: z.string().min(1).max(128).optional(),
   id: z.string().min(1).max(128).optional(),
   stepId: z.string().min(1).max(128).optional(),
   stepIndex: z.number().int().min(0).max(256).optional(),
   observedElements: z.array(ObservedUiElementParamSchema).max(128),
   minConfidence: z.number().min(0.3).max(0.99).optional(),
-});
+}));
 
-const IdParamSchema = z.object({ id: z.string().min(1) });
+const IdParamSchema = lazySchema(() => z.object({ id: z.string().min(1) }));
 /** A run id a caller may choose for `workflow.run`, to cancel it by. */
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const WorkflowIdParamSchema = z.object({
+const WorkflowIdParamSchema = lazySchema(() => z.object({
   workflowId: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
-});
-const WorkspaceCreateParamsSchema = z.object({
+}));
+const WorkspaceCreateParamsSchema = lazySchema(() => z.object({
   id: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   backend: z.string().min(1).optional(),
@@ -110,7 +113,7 @@ const WorkspaceCreateParamsSchema = z.object({
   mounts: z.array(z.union([z.string().min(1), WorkspaceMountSpecSchema])).optional(),
   appCommand: z.string().min(1).optional(),
   appArgs: z.array(z.string()).optional(),
-});
+}));
 
 function requireStringId(params: Record<string, unknown>): string {
   const raw = params["id"] ?? params["workflowId"];
@@ -184,6 +187,8 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
     return { cancelled };
   };
 
+  let worktreeNotes: SealedDocument | null = null;
+
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
     const dataDir = ctx?.dataDir ?? daemon.getDataDir();
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
@@ -199,6 +204,16 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
         workspaceDir,
         dataDir,
         preservePendingWorktreesOnDispose: true,
+        worktreeNotes: () => {
+          const store = daemon.getEncryptedStore();
+          if (store === null) return null;
+          worktreeNotes ??= new SealedDocument(
+            join(dataDir, "worker-copies.json"),
+            store,
+            WORKER_COPIES_SEALED_FILE,
+          );
+          return worktreeNotes;
+        },
       });
     }
     if (!durableStore && encryptedStore) {

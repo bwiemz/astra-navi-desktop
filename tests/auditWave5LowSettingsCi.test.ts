@@ -124,14 +124,6 @@ describe("Wave D: Low items, no-op settings, tests/CI, structure, claims, bundle
       "enc-quarantine-confirm",
       "wiz-brain-select",
       "wiz-voice",
-      "listener-localapi-host",
-      "listener-localapi-port",
-      "listener-mcp-host",
-      "listener-mcp-port",
-      "listener-a2a-host",
-      "listener-a2a-port",
-      "listener-wyoming-host",
-      "listener-wyoming-port",
     ]) {
       const m = html.match(new RegExp(`<[^>]*id="${id}"[^>]*>`));
       expect(m?.[0], `missing aria-label on #${id}`).toContain("aria-label=");

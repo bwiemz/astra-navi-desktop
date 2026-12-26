@@ -18,7 +18,6 @@ import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
-  canonicalJson,
   type ClusterFailoverController,
   type ClusterToolCallRequest,
   type ConfiguredClusterPeer,
@@ -29,10 +28,14 @@ import {
   streamOpenAiChatViaPinnedPqcTls,
   type OpenAiPinnedPqcChatMessage,
 } from "./clusterOpenAiStream.ts";
+import {
+  clusterToolDedupeKey,
+  ClusterTurnLedger,
+  isReadOnlyClusterToolCall,
+} from "./clusterTurnLedger.ts";
 import { HomeClusterFabricError, type HomeClusterMtlsCredentials } from "./homeClusterFabric.ts";
 import { ClusterAdapterError } from "./primaClusterAdapter.ts";
 import type { Tb5RdmaBridge } from "./tb5RdmaBridge.ts";
-import { ONLY_LOOKS, TOOLS_DEF } from "./permissions/toolsAndSets.ts";
 import {
   normalizeMessagesToSimple,
   type DataClassification,
@@ -41,79 +44,7 @@ import {
   type SimpleProviderMessage,
 } from "./providers/types.ts";
 
-const READ_ONLY_ACTIONS = new Set(["list", "status", "get", "read", "show"]);
-
-function hasNonEmptyStringField(args: Record<string, unknown>, key: string): boolean {
-  const val = args[key];
-  return typeof val === "string" && val.trim().length > 0;
-}
-
-/**
- * Returns true when a tool call is strictly read-only / observational (never mutates external
- * or filesystem state), so repeating it after a Home Cluster failover drop is always safe.
- */
-export function isReadOnlyClusterToolCall(
-  toolName: string,
-  args: Record<string, unknown>,
-): boolean {
-  if (ONLY_LOOKS.has(toolName)) return true;
-  if (toolName === TOOLS_DEF.deckLog) return false;
-  const action = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
-  if (toolName === TOOLS_DEF.agenda) {
-    return action === "list";
-  }
-  if (toolName === TOOLS_DEF.missions) {
-    if (
-      hasNonEmptyStringField(args, "stop") ||
-      hasNonEmptyStringField(args, "resume") ||
-      hasNonEmptyStringField(args, "pin") ||
-      hasNonEmptyStringField(args, "note") ||
-      args["unpin"] === true
-    ) {
-      return false;
-    }
-    return action === "" || READ_ONLY_ACTIONS.has(action);
-  }
-  if (toolName === TOOLS_DEF.reminders) {
-    if (hasNonEmptyStringField(args, "cancel") || hasNonEmptyStringField(args, "move")) {
-      return false;
-    }
-    return action === "" || READ_ONLY_ACTIONS.has(action);
-  }
-  if (toolName === TOOLS_DEF.windows) {
-    return action === "" || READ_ONLY_ACTIONS.has(action);
-  }
-  if (toolName === TOOLS_DEF.clipboard) {
-    return action === "read" || action === "get";
-  }
-  return false;
-}
-
-/**
- * Computes a stable deduplication key for side-effecting tool calls across Home Cluster failover.
- * For `run_command`, compares strictly by the command text so reworded `why`/`reason` commentary
- * from the fallback model never causes a side-effecting command to execute twice.
- */
-export function clusterToolDedupeKey(
-  toolName: string,
-  args: Record<string, unknown>,
-): string {
-  if (toolName === TOOLS_DEF.runCommand) {
-    const command = typeof args["command"] === "string" ? args["command"].trim() : "";
-    if (command) {
-      return `${toolName}:${canonicalJson({ command })}`;
-    }
-  }
-  if ("why" in args || "reason" in args) {
-    const stripped: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (k === "why" || k === "reason") continue;
-      stripped[k] = v;
-    }
-    return `${toolName}:${canonicalJson(stripped)}`;
-  }
-  return `${toolName}:${canonicalJson(args)}`;
-}
+export { clusterToolDedupeKey, isReadOnlyClusterToolCall };
 
 /**
  * Production Cluster Turn Failover Orchestrator (`src/core/clusterFailoverRouter.ts`).
@@ -180,12 +111,11 @@ export interface ClusterRoutedTurnRequest {
   readonly tools?: readonly Record<string, unknown>[];
   /** Native Astra `ChatSessionModelFunctions` forwarded to local fallback adapters so tool calling stays identical across cluster and local routes. */
   readonly providerTools?: ChatSessionModelFunctions;
-  /** Completed tool calls executed in earlier steps of the SAME multi-step turn (never re-run on failover). */
-  readonly priorCompletedToolCalls?: readonly {
-    readonly toolName: string;
-    readonly args: Record<string, unknown>;
-    readonly resultText: string;
-  }[];
+  /**
+   * What earlier steps of the same turn have done. Whoever passes it runs `providerTools`
+   * through it (`ClusterTurnLedger.guard`) and gets every tool call the model makes back.
+   */
+  readonly turnLedger?: ClusterTurnLedger;
   readonly dataClassification?: DataClassification;
   readonly sessionReadLocalOnly?: boolean;
   readonly credentials?: HomeClusterMtlsCredentials;
@@ -219,6 +149,7 @@ function isOpenAiCompatBackend(backend: ConfiguredClusterPeer["backend"]): boole
 function buildLocalContinuationMessages(
   baseMessages: readonly OpenAiPinnedPqcChatMessage[],
   ctx: LocalResumeContext,
+  handOverNote: string | null,
 ): SimpleProviderMessage[] {
   const out: SimpleProviderMessage[] = [];
   for (const m of baseMessages) {
@@ -235,35 +166,29 @@ function buildLocalContinuationMessages(
   if (ctx.partialOutput.length > 0) {
     out.push({ role: "assistant", content: ctx.partialOutput });
   }
-  if (
-    ctx.partialOutput.length > 0 ||
-    ctx.completedToolCalls.length > 0 ||
-    ctx.interruptedToolCalls.length > 0
-  ) {
+  if (ctx.partialOutput.length > 0 || handOverNote !== null) {
     const parts: string[] = [
       ctx.partialOutput.length > 0
         ? "Continue directly from your partial reply above without repeating it."
         : "The remote cluster peer dropped mid-turn before replying. Continue cleanly on this computer.",
     ];
-    if (ctx.completedToolCalls.length > 0) {
-      const summary = ctx.completedToolCalls
-        .map((t) => `${t.toolName}(${JSON.stringify(t.args)})`)
-        .join(", ");
-      parts.push(
-        `Completed verified tool calls ALREADY executed on this host (do NOT call them again): ${summary}.`,
-      );
-    }
-    if (ctx.interruptedToolCalls.length > 0) {
-      const summary = ctx.interruptedToolCalls
-        .map((t) => `${t.toolName}(${JSON.stringify(t.args)})`)
-        .join(", ");
-      parts.push(
-        `Do NOT re-execute interrupted tool calls (${summary}); they are held for user re-approval.`,
-      );
-    }
-    out.push({ role: "user", content: parts.join(" ") });
+    if (handOverNote !== null) parts.push(handOverNote);
+    out.push({ role: "user", content: parts.join("\n") });
   }
   return out;
+}
+
+/** Writes down each change the peer has made while it is still streaming. */
+function recordedExecuteTool(
+  executeTool: NonNullable<ClusterRoutedTurnRequest["executeTool"]>,
+  ledger: ClusterTurnLedger,
+): (call: ClusterToolCallRequest) => Promise<unknown> {
+  return async (call) => {
+    const beganAt = Date.now();
+    const result = await executeTool(call);
+    ledger.record(call.toolName, call.args, result, beganAt);
+    return result;
+  };
 }
 
 export interface ClusterRoutingPrivacyContext {
@@ -330,6 +255,8 @@ export async function runModelRouterClusterTurn(deps: {
       .join("\n")
       .slice(0, 4_000);
 
+  const ledger = request.turnLedger ?? new ClusterTurnLedger();
+
   const runDirectLocal = async (reasonCode: string): Promise<ClusterRoutedTurnResult> => {
     const local = pickLocalFallbackAdapter();
     if (!local) {
@@ -342,11 +269,17 @@ export async function runModelRouterClusterTurn(deps: {
         `NO_LOCAL_FALLBACK_MODEL: Cannot execute local inference (${reasonCode}) because no local model is downloaded on this computer.`,
       );
     }
+    // A step that has to stay on this computer takes the reply from the peer as a drop does.
+    ledger.answering("local");
+    const handOverNote = ledger.handOverNote();
     const res = await local.complete({
       taskId,
       modelId: request.localModelId ?? request.modelId ?? "auto",
       systemPrompt: normalized.system || undefined,
-      messages: normalized.turns,
+      messages:
+        handOverNote === null
+          ? normalized.turns
+          : [...normalized.turns, { role: "user", content: handOverNote }],
       dataClassification: "local-only",
       ...(request.providerTools ? { tools: request.providerTools } : {}),
       maxTokens: request.maxTokens,
@@ -467,11 +400,13 @@ export async function runModelRouterClusterTurn(deps: {
             idleTimeoutMs: request.idleTimeoutMs,
             firstTokenTimeoutMs: request.firstTokenTimeoutMs,
             onToken: (delta: string) => {
+              ledger.answering("cluster");
               emittedAnyToken = true;
               cb.onToken(delta);
               request.onTextChunk?.(delta);
             },
             onToolCall: (call: ClusterToolCallRequest) => {
+              ledger.answering("cluster");
               clusterEmittedToolCalls.push({
                 id: call.callId,
                 name: call.toolName,
@@ -547,118 +482,46 @@ export async function runModelRouterClusterTurn(deps: {
         );
       }
       usedLocalProvider = local.id;
-      const priorCalls = request.priorCompletedToolCalls ?? [];
-      const priorSideEffectResults = new Map<string, string>();
-      for (const t of priorCalls) {
-        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          priorSideEffectResults.set(clusterToolDedupeKey(t.toolName, t.args), t.resultText);
+      // Only calls made while the peer was streaming can be cut off by the drop itself. Where
+      // the caller runs the calls once the step is over, one from a dropped step never ran.
+      if (request.executeTool) {
+        for (const call of ctx.interruptedToolCalls) {
+          ledger.record(
+            call.toolName,
+            call.args,
+            "Already started when the other computer dropped out; how it ended is not known.",
+          );
         }
       }
-      for (const t of ctx.completedToolCalls) {
-        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          const key = clusterToolDedupeKey(t.toolName, t.args);
-          if (!priorSideEffectResults.has(key)) {
-            priorSideEffectResults.set(key, "completed before failover");
-          }
-        }
-      }
-      for (const t of ctx.interruptedToolCalls) {
-        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          const key = clusterToolDedupeKey(t.toolName, t.args);
-          if (!priorSideEffectResults.has(key)) {
-            priorSideEffectResults.set(key, "already dispatched before peer disconnect");
-          }
-        }
-      }
-      // Keep every tool available to the local fallback (so e.g. `read_file("b.txt")` works
-      // after `read_file("a.txt")`), skip exact post-drop replays of prior side-effecting calls,
-      // and clear superseded entries once a new mutating tool runs in between (so e.g.
-      // "run tests -> fix -> run tests again" executes the verification run cleanly).
-      const dedupedFallbackTools: ChatSessionModelFunctions | undefined = request.providerTools
-        ? (() => {
-            if (priorSideEffectResults.size === 0) return request.providerTools;
-            const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
-            for (const [name, fn] of Object.entries(request.providerTools)) {
-              if (!fn) continue;
-              wrapped[name] = {
-                ...fn,
-                handler: async (params: unknown) => {
-                  const argsObj =
-                    params && typeof params === "object" && !Array.isArray(params)
-                      ? (params as Record<string, unknown>)
-                      : {};
-                  const mutating = !isReadOnlyClusterToolCall(name, argsObj);
-                  const key = mutating ? clusterToolDedupeKey(name, argsObj) : "";
-                  if (mutating) {
-                    const prev = priorSideEffectResults.get(key);
-                    if (prev !== undefined) {
-                      return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
-                    }
-                  }
-                  const out = await fn.handler(params as never);
-                  if (mutating) {
-                    // Another change ran in between: supersede older pre-drop side effects.
-                    priorSideEffectResults.clear();
-                    priorSideEffectResults.set(
-                      key,
-                      typeof out === "string" ? out : JSON.stringify(out ?? ""),
-                    );
-                  }
-                  return out;
-                },
-              } as ChatSessionModelFunctions[string];
-            }
-            return wrapped as ChatSessionModelFunctions;
-          })()
-        : undefined;
-      const continuationMessages = buildLocalContinuationMessages(wireMessages, ctx);
-      if (priorCalls.length > 0) {
-        const summary = priorCalls
-          .map(
-            (t) =>
-              `${t.toolName}(${canonicalJson(t.args)}) -> ${t.resultText.slice(0, 400)}`,
-          )
-          .join("; ");
-        continuationMessages.push({
-          role: "user",
-          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT immediately repeat the same mutating call without an intervening change): ${summary}.`,
-        });
-      }
+      ledger.answering("local");
+      const fallbackTools =
+        request.providerTools && !request.turnLedger
+          ? ledger.guard(request.providerTools)
+          : request.providerTools;
+      const continuationMessages = buildLocalContinuationMessages(
+        wireMessages,
+        ctx,
+        ledger.handOverNote(),
+      );
       const localRes = await local.complete({
         taskId,
         modelId: request.localModelId ?? request.modelId ?? "auto",
         systemPrompt: normalized.system || undefined,
         messages: continuationMessages,
         dataClassification: "local-only",
-        ...(dedupedFallbackTools ? { tools: dedupedFallbackTools } : {}),
+        ...(fallbackTools ? { tools: fallbackTools } : {}),
         maxTokens: request.maxTokens,
         temperature: request.temperature,
         signal: request.signal,
         onTextChunk: request.onTextChunk,
       });
-      if (localRes.toolCalls && localRes.toolCalls.length > 0) {
-        const keptCalls: typeof localRes.toolCalls = [];
-        for (const tc of localRes.toolCalls) {
-          const tcArgs =
-            tc.params && typeof tc.params === "object" && !Array.isArray(tc.params)
-              ? tc.params
-              : {};
-          if (isReadOnlyClusterToolCall(tc.name, tcArgs)) {
-            keptCalls.push(tc);
-            continue;
-          }
-          const key = clusterToolDedupeKey(tc.name, tcArgs);
-          if (priorSideEffectResults.has(key)) {
-            continue;
-          }
-          // A new mutating tool call supersedes prior pre-drop side effects for later calls in the batch.
-          priorSideEffectResults.clear();
-          priorSideEffectResults.set(key, "scheduled in local fallback");
-          keptCalls.push(tc);
+      // A caller that keeps no ledger could not tell a call that already ran from a new one.
+      localEmittedToolCalls = [];
+      for (const call of localRes.toolCalls ?? []) {
+        const isKept = request.turnLedger !== undefined;
+        if (isKept || !(await ledger.isHeldRepeat(call.name, call.params))) {
+          localEmittedToolCalls.push(call);
         }
-        localEmittedToolCalls = keptCalls;
-      } else {
-        localEmittedToolCalls = [];
       }
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =
@@ -675,7 +538,9 @@ export async function runModelRouterClusterTurn(deps: {
       return localRes.text;
     },
     toolGate: request.toolGate,
-    executeTool: request.executeTool,
+    ...(request.executeTool
+      ? { executeTool: recordedExecuteTool(request.executeTool, ledger) }
+      : {}),
     classifyError: (err) => {
       if (isClusterContextLengthError(err)) return "CONTEXT_LENGTH_EXCEEDED";
       if (err instanceof ClusterAdapterError || err instanceof HomeClusterFabricError) return err.code;

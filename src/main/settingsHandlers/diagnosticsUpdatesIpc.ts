@@ -153,6 +153,7 @@ export function registerDiagnosticsUpdatesIpc(ctx: DiagnosticsUpdatesIpcDeps): v
       ...(res.latestVersion !== undefined ? { latestVersion: res.latestVersion } : {}),
       ...(res.releaseUrl !== undefined ? { releaseUrl: res.releaseUrl } : {}),
       ...(res.reason !== undefined ? { reason: res.reason } : {}),
+      ...(res.notices !== undefined ? { notices: res.notices } : {}),
     };
   });
   ipcMain.handle("settings:clear-safe-mode", async (event): Promise<SettingsView> => {

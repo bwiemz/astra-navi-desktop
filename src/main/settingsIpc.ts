@@ -39,6 +39,7 @@ import {
   type HardwareRecommendProfileResponse,
 } from "../shared/customBrainIpc.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
+import { DEFAULT_PAGE_LOOK, pageGroundColour } from "../shared/appearance.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type {
@@ -248,7 +249,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ? ""
       : `, paired ${paired.toLocaleDateString(undefined, { day: "numeric", month: "long" })}`;
     resetAsked = { device: `${name}${since}`, at: new Date().toISOString() };
-    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under Your other devices. If it was not, remove that device there.`;
+    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under "Phone & devices". If it was not, remove that device there.`;
   }
 
   function describeBraveUse(): string {
@@ -325,16 +326,31 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   const syncStatusViewNow = (): SyncSettingsSummaryView => buildSyncStatusView(deps);
 
-  async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+  let hardwareLook: Promise<HardwareRecommendationView> | null = null;
+
+  /** One look at the PC at a time: the settings page asks from several places as it opens. */
+  function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+    if (force) return lookAtHardware(true);
+    hardwareLook ??= lookAtHardware(false).finally(() => {
+      hardwareLook = null;
+    });
+    return hardwareLook;
+  }
+
+  async function lookAtHardware(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
-    const { profile, recommendation } = await benchmarkFirstLaunchHardware(
+    const { profile, recommendation, fromCache } = await benchmarkFirstLaunchHardware(
       // A cache, kept in the user's cache folder: never readable under the data folder.
       hardwareProfileFile(),
       { force },
     );
-    deps.resourceGovernor?.()?.setHardwareProfile(profile);
-    if (deps.getStageEmbodimentConfig) {
-      deps.sendToWindow("stage:embodiment-config", deps.getStageEmbodimentConfig());
+    const governor = deps.resourceGovernor?.();
+    const stageBefore = JSON.stringify(deps.getStageEmbodimentConfig?.());
+    // How much graphics memory was free on an earlier day says nothing about now.
+    if (!fromCache || !governor?.currentHardware()) governor?.setHardwareProfile(profile);
+    const stageNow = deps.getStageEmbodimentConfig?.();
+    if (stageNow && (force || JSON.stringify(stageNow) !== stageBefore)) {
+      deps.sendToWindow("stage:embodiment-config", stageNow);
     }
     return {
       gpuName: profile.gpuName,
@@ -549,6 +565,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.advancedSettings !== undefined
         ? { advancedSettings: patch.advancedSettings }
         : {}),
+      ...(patch.appearance !== undefined ? { appearance: patch.appearance } : {}),
+      ...(patch.textSize !== undefined ? { textSize: patch.textSize } : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
       ...(patch.stageFullFrameRate !== undefined
@@ -767,6 +785,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.brain !== undefined && patch.brain !== config.value.brain) {
       deps.chooseBrain(patch.brain);
     }
+    if (patch.appearance !== undefined || patch.textSize !== undefined) {
+      deps.pageLook?.apply();
+    }
     if (
       patch.windowMode !== undefined ||
       patch.lowPowerStage !== undefined ||
@@ -868,8 +889,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       minHeight: 420,
       show: false,
       autoHideMenuBar: true,
-      // The page's own deep-space colour (theme.css --void), so opening it does not flash.
-      backgroundColor: "#071225",
+      // The page's own ground, so opening it does not flash.
+      backgroundColor: deps.pageLook?.ground() ?? pageGroundColour(DEFAULT_PAGE_LOOK, true),
       title: "Astra Navi Desktop settings",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),

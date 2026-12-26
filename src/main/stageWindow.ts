@@ -47,6 +47,13 @@ export interface StageWindow {
   onceReadyToShow(listener: () => void): void;
 }
 
+/** Whether anything drawn in the window can be on the screen: neither hidden nor minimised. */
+export function canBeSeen(
+  window: Pick<BaseWindow, "isDestroyed" | "isVisible" | "isMinimized">,
+): boolean {
+  return !window.isDestroyed() && window.isVisible() && !window.isMinimized();
+}
+
 /** How long a size the OS chose must hold before the crop follows it. */
 export const STAGE_RESIZE_SETTLE_MS = 250;
 

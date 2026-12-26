@@ -30,6 +30,8 @@ jobs:
     environment: manifest-renewal
     permissions:
       contents: write
+    outputs:
+      root_age_warnings: ${{ steps.verify.outputs.root_age_warnings }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -138,10 +140,14 @@ jobs:
         env:
           TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: rm -f "${TIMESTAMP_KEY_FILE}"
+      # From day 150 the root signature nears the 180-day cap, which this job cannot extend. The
+      # manifests still verify, so the job stays green and only the warnings tell anyone.
       - name: Verify each renewed manifest against both pinned public keys and signed checksums
+        id: verify
         run: |
           set -euo pipefail
           : > renew-work/verified-tags.txt
+          : > renew-work/root-age-warnings.txt
           while IFS= read -r TAG; do
             [[ -z "${TAG}" ]] && continue
             TAG_DIR="renew-work/${TAG}"
@@ -149,13 +155,25 @@ jobs:
               node scripts/sign-release.ts verify-runtime-manifest \
                 --file "${TAG_DIR}/runtime-manifest.renewed.json" \
                 --manifest-only \
-                --checksums "${TAG_DIR}/SHA256SUMS.txt"; then
+                --checksums "${TAG_DIR}/SHA256SUMS.txt" \
+                --warnings-file renew-work/root-age-warnings.txt; then
               printf '%s\n' "${TAG}" >> renew-work/verified-tags.txt
             else
               echo "::error::Verification failed for renewed manifest on ${TAG}; continuing with remaining releases."
               printf '%s: verify failed\n' "${TAG}" >> renew-work/failed-tags.txt
             fi
           done < renew-work/countersigned-tags.txt
+          if [[ -s renew-work/root-age-warnings.txt ]]; then
+            {
+              echo "### Update signature close to its 180-day limit"
+              sed 's/^/- /' renew-work/root-age-warnings.txt
+            } >> "${GITHUB_STEP_SUMMARY}"
+            {
+              echo "root_age_warnings<<END_OF_WARNINGS"
+              cat renew-work/root-age-warnings.txt
+              echo "END_OF_WARNINGS"
+            } >> "${GITHUB_OUTPUT}"
+          fi
       - name: Upload renewed runtime-manifest.json with backup restoration on failure
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -199,7 +217,36 @@ jobs:
             exit 1
           fi
 
-  # Separate least-privilege alert job (no access to manifest-renewal environment or signing keys).
+  # Separate least-privilege alert jobs (no access to manifest-renewal environment or signing keys).
+  notify-root-signature-age:
+    runs-on: ubuntu-latest
+    needs: [renew-runtime-manifest]
+    if: ${{ !cancelled() && needs.renew-runtime-manifest.outputs.root_age_warnings != '' }}
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update an issue when the root signature nears its 180-day cap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WARNINGS: ${{ needs.renew-runtime-manifest.outputs.root_age_warnings }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[Release Ops] Update signature is close to its 180-day limit"
+          BODY="Weekly renewal still works, but it cannot extend a root signature past 180 days. After that day the app refuses the update information of these releases:
+
+          ${WARNINGS}
+
+          - Workflow run: ${RUN_URL}
+          - Action required: publish a new release, or re-sign the current one with the offline release key (docs/RELEASING.md, \"180-day root-manifest renewal cap\"). Close this issue afterwards."
+          EXISTING="$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty' || true)"
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body "${BODY}"
+          else
+            gh issue create --title "${TITLE}" --body "${BODY}"
+          fi
+
   notify-renewal-failure:
     runs-on: ubuntu-latest
     needs: [renew-runtime-manifest]

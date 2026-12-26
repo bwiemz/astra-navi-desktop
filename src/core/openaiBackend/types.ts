@@ -2,7 +2,8 @@ import type {
   ChatHistoryItem,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type { OmniAudioTransportEnvelope } from "../llamaServerBackend.ts";
+import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
+import type { OmniAudioTransportEnvelope, Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
 import type { InferenceProvider, OpenAiServerPreset } from "../../shared/openaiPresets.ts";
 
@@ -117,8 +118,54 @@ export type BeforeModelStepHook = (
   ctx: BeforeModelStepContext,
 ) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
 
+/** A call that was not made, because it had been made before in this turn. */
+export interface HeldCall {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  /** What came of it then, and when; null where that is not certain, or not all of it was done. */
+  readonly made: { readonly result: string; readonly endedAt: number } | null;
+}
+
+/**
+ * What the caller knows about its tools and its user, for holding back calls that already ran
+ * when a job is cut off and gone on with (see `ClusterTurnLedger`).
+ */
+export interface RepeatedCallRules {
+  /** True for a tool that changes nothing, going by what its own server declares about it. */
+  onlyLooks(toolName: string): boolean;
+  /**
+   * Runs a call that already ran once in this reply only if the user says yes to it now,
+   * whatever they allowed before. `reason` is what they are told.
+   */
+  askFirst(reason: string, run: () => Promise<unknown>): Promise<unknown>;
+  /**
+   * Called before a call is run. The function it returns tells, once the call is over, whether
+   * a rule, a safety check or the user stopped it before it did anything.
+   */
+  watchCall(): () => boolean;
+  /** Told of a call that was held back, which is a step of the reply like any other. */
+  onHeld?(call: HeldCall): void;
+  /** How often his own words ask for a deed that these words name: "pay it twice". 1 by default. */
+  timesAskedFor?(named: readonly string[]): number;
+  /** Told when the turn is cut off, and the model may start its job over from the top. */
+  onCut?(): void;
+  /** False where nobody is there to be asked (`askFirst`); told by default that somebody is. */
+  canAsk?(): boolean;
+  /**
+   * What was done in this turn so far, for a caller that keeps it over several prompts. Its
+   * functions already go through it (`ClusterTurnLedger.guard`); the session only tells it when
+   * another model takes over.
+   */
+  readonly ledger?: ClusterTurnLedger;
+}
+
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
+  /**
+   * The request in the person's own words. The prompt also carries notes, the time and what is
+   * on screen, and words such as "until" or "three times" in those are nobody's request.
+   */
+  requestWords?: string;
   maxParallelFunctionCalls?: number;
   /** Optional override for the shared tool-step ceiling (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
   maxToolSteps?: number;
@@ -159,6 +206,8 @@ export interface ChatSessionPromptOptions {
   onStepTextCommitted?: (text: string) => void;
   /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
   omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Without these, a call held back after the model changed stays blocked for the whole reply. */
+  repeatedCalls?: RepeatedCallRules;
   /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
   handsOff?: boolean;
   /** Callback invoked with the frozen WhisperInject `AudioTaintContext` when audio input runs. */
@@ -171,7 +220,32 @@ export interface ChatSessionLike {
   setChatHistory(items: ChatHistoryItem[]): void;
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   consumeDroppedExchanges?(): number;
-  meter?(): { input: number; output: number; held: number; size: number; kept: number } | null;
+  /**
+   * `fixed` is what of `held` her instructions and tools take, and `most` the most a request may
+   * take of `size` beside its reply, where that is known.
+   */
+  meter?(): {
+    input: number;
+    output: number;
+    held: number;
+    size: number;
+    kept: number;
+    fixed?: number;
+    most?: number;
+  } | null;
+  /**
+   * Has the model read the conversation as it now stands, so that his next message finds it
+   * read. Only while nothing else runs, and only on this machine. False when it was not done.
+   * `toolsOfNext` gives the tools that message will be offered; without it, those of the last.
+   */
+  readAhead?(
+    signal?: AbortSignal,
+    toolsOfNext?: () => Promise<ChatSessionModelFunctions>,
+  ): Promise<boolean>;
+  /** What his next message goes on from here; null before the first, which the brain knows. */
+  startOfNext?(toolsOfNext?: ChatSessionModelFunctions): Slot0PrewarmSpec | null;
+  /** Whether the prompt of this model begins with how much it is to think, so that a change of it changes all. */
+  thinkingLeadsPrompt?(): boolean;
   decide(
     options: unknown,
     extra?: {

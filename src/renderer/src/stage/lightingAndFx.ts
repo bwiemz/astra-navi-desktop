@@ -199,7 +199,7 @@ export class StageTransientPropsController {
       this.ensureTransientProps(params.disposed);
     }
 
-    const scale = Math.max(0.5, params.baseBounds.height / 20);
+    const scale = params.baseBounds.height / 20;
     if (this.datapad) {
       const { mesh, material } = this.datapad;
       mesh.setEnabled(showDatapad);

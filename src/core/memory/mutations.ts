@@ -7,6 +7,7 @@ import {
   RELATED_SHARE,
   sharedWordShare,
 } from "../memoryProvenance.ts";
+import { editedFrom, madeOfMessages } from "./madeOf.ts";
 import {
   activeSameMemory,
   assertMemoryWriteAllowed,
@@ -37,6 +38,7 @@ import {
   type MemoryKind,
   type MemorySource,
   type MemoryStoreContext,
+  type MessagesBehind,
   type PreferenceMutationResult,
   type ProvenanceClass,
   type ReviewDecision,
@@ -44,7 +46,7 @@ import {
   type SetAsideReason,
   type TypedPreferenceMutation,
 } from "./schemas.ts";
-import { syncSingleMemoryToDb, upsertEdgeRow, upsertFactRow } from "./storage.ts";
+import { syncSingleMemoryToDb, upsertEdgeRow, upsertFactRows } from "./storage.ts";
 
 export async function saveMemoryMutation(
   ctx: MemoryStoreContext,
@@ -100,6 +102,11 @@ export async function saveMemoryMutation(
       "Blocked saving memory matching ExclusionPolicy.",
     );
   }
+
+  // What he writes in by hand, and what comes from elsewhere, is of no message of his.
+  const isOfMessage = input.source !== "user-edited" && input.source !== "imported";
+  const behind: MessagesBehind =
+    input.behind ?? (() => (isOfMessage ? [input.createdAt ?? now] : []));
 
   const key = normalize(text);
   const existing =
@@ -159,6 +166,7 @@ export async function saveMemoryMutation(
         .map((p) => oneLine(p).slice(0, MAX_POINT_CHARS))
         .filter(Boolean)
         .slice(0, MAX_POINTS);
+      madeOfMessages(existing, existing.points, behind);
     }
     if (input.pinned !== undefined) existing.pinned = input.pinned;
     if (input.source && !existing.source) existing.source = input.source;
@@ -169,7 +177,10 @@ export async function saveMemoryMutation(
     if (input.reason && !existing.reason) existing.reason = oneLine(input.reason).slice(0, 240);
     if (input.sourceExcerpt && !existing.sourceExcerpt) {
       existing.sourceExcerpt = oneLine(input.sourceExcerpt).slice(0, 240);
+      madeOfMessages(existing, [existing.sourceExcerpt], behind);
     }
+    // He wrote the same in by hand: it stays, whatever message she had it from.
+    if (input.source === "user-edited") existing.madeOf = [];
     if (input.sourceTurnId && !existing.sourceTurnId) existing.sourceTurnId = input.sourceTurnId;
     if (input.visibility !== undefined) existing.visibility = input.visibility;
     if (input.sensitivity !== undefined) existing.sensitivity = input.sensitivity;
@@ -240,6 +251,7 @@ export async function saveMemoryMutation(
       ? { connectorItemIds: [...new Set(input.connectorItemIds)].slice(-MAX_CONNECTOR_ITEM_IDS) }
       : {}),
   };
+  if (isOfMessage) madeOfMessages(memory, [text, ...cleanPoints, cleanExcerpt], behind);
   ctx.memories.push(memory);
   syncSingleMemoryToDb(ctx, memory);
   await ctx.persist();
@@ -480,6 +492,8 @@ export async function applyPreferenceMutationOp(
     invalidatedByEpisodeId: null,
     sourceTurnId: mutation.source_event.turnId ?? null,
   };
+  const behind = mutation.behind ?? (() => [at]);
+  madeOfMessages(memory, [displayText], () => behind(`${displayText} ${value}`));
   for (const old of activeMatching) {
     old.supersededById = memory.id;
   }
@@ -527,18 +541,13 @@ export async function applyPreferenceMutationOp(
 
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      for (const old of activeMatching) {
-        upsertFactRow(db, ctx.encryptedStore, old, hasWords, hasTrigrams);
-      }
+      upsertFactRows(db, ctx.encryptedStore, [...activeMatching, memory]);
       for (const edge of ctx.edges) {
         if (invalidatedEdgeIds.includes(edge.id)) {
           upsertEdgeRow(db, ctx.encryptedStore, edge);
         }
       }
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
       for (const edge of newEdges) {
         upsertEdgeRow(db, ctx.encryptedStore, edge);
       }
@@ -641,6 +650,8 @@ export async function learnMemoryMutation(
     readOutsideText?: boolean;
     ownerConfirmed?: boolean;
     autonomous?: boolean;
+    /** See `SaveInput.behind`. */
+    behind?: MessagesBehind;
   } = {},
 ): Promise<{ memory: Memory; created: boolean }> {
   ctx.assertWritable();
@@ -664,6 +675,7 @@ export async function learnMemoryMutation(
   const now = new Date().toISOString();
   const cleanReason = options.reason ? oneLine(options.reason).slice(0, 240) : "";
   const cleanExcerpt = options.sourceExcerpt ? oneLine(options.sourceExcerpt).slice(0, 240) : "";
+  const behind = options.behind ?? (() => [now]);
 
   if (
     ctx.exclusionPolicy?.isMemoryExcluded({
@@ -723,11 +735,12 @@ export async function learnMemoryMutation(
       await ctx.persist();
       return { memory: existing, created: false };
     }
+    // A point she knew before is not of the message that says it again.
+    const known = new Set(existing.points.map(normalize));
+    const fresh = cleanPoints.filter((point) => !known.has(normalize(point)));
     if (options.replace && cleanPoints.length > 0 && !userProtected) {
       existing.points = cleanPoints.slice(0, MAX_POINTS);
     } else {
-      const known = new Set(existing.points.map(normalize));
-      const fresh = cleanPoints.filter((point) => !known.has(normalize(point)));
       // The newest points are kept when a topic outgrows its space.
       existing.points = [...existing.points, ...fresh].slice(-MAX_POINTS);
     }
@@ -737,7 +750,9 @@ export async function learnMemoryMutation(
         existingProv === "owner_direct" ? "owner_direct" : provenanceClass;
     }
     if (cleanReason && !existing.reason) existing.reason = cleanReason;
-    if (cleanExcerpt && !userProtected) existing.sourceExcerpt = cleanExcerpt;
+    const excerpt = userProtected ? "" : cleanExcerpt;
+    if (excerpt) existing.sourceExcerpt = excerpt;
+    madeOfMessages(existing, [...fresh, excerpt], behind);
     if (options.sourceTurnId && !existing.sourceTurnId)
       existing.sourceTurnId = options.sourceTurnId;
     existing.hits += 1;
@@ -766,6 +781,7 @@ export async function learnMemoryMutation(
     ...(cleanReason ? { reason: cleanReason } : {}),
     ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
   };
+  madeOfMessages(memory, [cleanTitle, ...memory.points, cleanExcerpt], behind);
   ctx.memories.push(memory);
   syncSingleMemoryToDb(ctx, memory);
   await ctx.persist();
@@ -863,11 +879,11 @@ export async function updateMemoryMutation(
     });
     releaseReviewState(ctx.memories, id);
   }
-  memory.text = trimmed;
+  editedFrom(memory, () => {
+    memory.text = trimmed;
+    if (options.points) memory.points = nextPoints;
+  });
   if (options.kind) memory.kind = options.kind;
-  if (options.points) {
-    memory.points = nextPoints;
-  }
   memory.source = "user-edited";
   memory.provenanceClass = "owner_direct";
   // He has decided what this note says; it is no longer held back.

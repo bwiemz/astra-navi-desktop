@@ -12,13 +12,17 @@ import { type MissionInboxSource } from "../../core/missionInbox.ts";
 import { persistPrivacyChoicesPatch, readPersistedPrivacyChoices } from "../../core/privacyLifecycle.ts";
 import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import { killActiveWorkflows } from "../../core/wasmWorkflowRunner.ts";
+import { olderCopies } from "../../core/erasurePlaces.ts";
+import { EVERYTHING } from "../../core/wordsKept.ts";
+import { WORD_PLACE_IDS, WORD_PLACES, type WordPlace } from "../../shared/wordPlaces.ts";
 import type { Reach } from "../../core/reach.ts";
 import { ensureLocalCopyKey } from "../../core/snapshotVault.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../../core/vaultRag.ts";
-import type { BrainEvent } from "../../shared/ipc.ts";
+import type { BrainEvent, ConversationsForgotten } from "../../shared/ipc.ts";
 import { type DaemonRpcContext, type DaemonRpcHandler } from "../ipcServer.ts";
 import { collectDaemonSubsystemHealth } from "../handlers/evolutionSdftHandlers.ts";
-import type { RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
+import { buildEverydayRpcHandlers } from "../handlers/everydayRpc.ts";
+import type { RecallModelStatus } from "../handlers/helperModelDownloads.ts";
 import type { ChatSendInput, ChatSendResult } from "../handlers/chatHoldHandlers.ts";
 
 import { settledWithin } from "../abortableWaits.ts";
@@ -318,9 +322,8 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
         return;
       }
       await self.missions?.stopAll();
+      // The workers' copies stay: they hold work that waits for the owner to merge or discard it.
       await finishHandsOffPause();
-      if (self.handsOffEpoch !== epoch) return;
-      await self.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
       if (self.handsOffEpoch !== epoch) return;
       await self.pauseActiveQueueJobs("hands-off enabled");
     };
@@ -331,49 +334,94 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
     return next;
   }
 
-export async function forgetDaemonPastExchanges(self: DaemonRuntimeHost): Promise<void> {
+const PLACES_FROM_TALK = WORD_PLACE_IDS.filter(
+  (id) => (WORD_PLACES[id] as WordPlace).fromTalk === true && id !== "heldForLater",
+);
+
+/**
+ * Forgets every past exchange, wherever it is kept. One file that another program has open never
+ * keeps the rest from being forgotten: each step is done, and what could not be is then named.
+ * Those with an owner running here are written over by it once the file is free.
+ */
+export async function forgetDaemonPastExchanges(
+  self: DaemonRuntimeHost,
+): Promise<ConversationsForgotten> {
     const brain = self.brain;
     if (brain?.isTurnActive()) {
       brain.interrupt();
       await brain.whenIdle();
     }
-    if (brain) {
-      await brain.newConversation({ keepLoaded: true });
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "conversation.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "conversation.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    if (self.learner) {
-      await self.learner.clear();
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "journal.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "journal.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    if (self.companionState) {
-      await self.companionState.forget();
-    } else if (self.dataPath) {
-      await Promise.all([
-        rm(join(self.dataPath, "companion-state.enc"), { force: true }).catch(() => undefined),
-        rm(join(self.dataPath, "companion-state.json"), { force: true }).catch(() => undefined),
-      ]);
-    }
-    await self.heldForLater?.forget();
-    await self.archive?.clear();
-    self.handoffContinuity?.clearThread();
+    const unfinished: { what: string; error: unknown; finishes: boolean }[] = [];
+    const step = async (
+      what: string,
+      work: () => unknown,
+      finishes = false,
+    ): Promise<void> => {
+      try {
+        await work();
+      } catch (error) {
+        console.warn(`[daemon] ${what} could not be forgotten yet:`, error);
+        unfinished.push({ what, error, finishes });
+      }
+    };
+    const removeFiles = async (stem: string): Promise<void> => {
+      if (!self.dataPath) return;
+      await rm(join(self.dataPath, `${stem}.enc`), { force: true });
+      await rm(join(self.dataPath, `${stem}.json`), { force: true });
+    };
+    const { learner, companionState } = self;
+    await step(
+      "the conversation",
+      () =>
+        brain
+          ? brain.newConversation({ keepLoaded: true, forgetSaved: true })
+          : removeFiles("conversation"),
+      Boolean(brain),
+    );
+    await step(
+      "her journal",
+      () => (learner ? learner.clear() : removeFiles("journal")),
+      Boolean(learner),
+    );
+    await step(
+      "her sense of how things stand between you",
+      () => (companionState ? companionState.forget() : removeFiles("companion-state")),
+      Boolean(companionState),
+    );
+    await step("what she held for later", () => self.heldForLater?.forget());
+    await step("the record of past exchanges", () => self.archive?.clear());
     self.traces.clear();
     self.awayTraces.clear();
-    await Promise.all([self.traceFile.clear(), self.trainingSink.clear()]);
+    await self.traceFile.clear();
+    await self.trainingSink.clear();
+    // Then every place talk with her fills, looked through: what those above could not clear,
+    // as a file was busy, is still there and is named.
+    for (const { place, busy } of await self.wordPlaces.erase(EVERYTHING, PLACES_FROM_TALK)) {
+      const { name } = WORD_PLACES[place];
+      if (busy) unfinished.push({ what: name, error: new Error(`${name}: busy`), finishes: true });
+    }
+    let damagedNotes = 0;
+    await step("older copies of all that", async () => {
+      const copies = olderCopies(self.dataPath, () => self.encryptedStore, true);
+      damagedNotes = (await copies.drop(EVERYTHING)).unopened ?? 0;
+    });
+    if (unfinished.length === 0) return { damagedNotes };
+    const names = unfinished.map(({ what }) => what);
+    const last = names.pop() ?? "";
+    const list = names.length > 0 ? `${names.join(", ")} and ${last}` : last;
+    throw new Error(
+      unfinished.every(({ finishes }) => finishes)
+        ? `Not everything is forgotten yet: ${list} could not be cleared, because the file cannot be opened right now (another program may be using it). The rest is gone, and this is finished as soon as the file is free. If you close Astra Navi before then, forget them again next time.`
+        : `Not everything is forgotten yet: ${list} could not be cleared. The rest is gone. Try again in a moment.`,
+      { cause: unfinished[0]?.error },
+    );
   }
 
 export async function quiesceDaemonForProfileReplace(self: DaemonRuntimeHost, options: { timeoutMs?: number } = {}): Promise<void> {
     const timeoutMs = options.timeoutMs ?? 15_000;
     const brain = self.brain;
     if (brain) {
-      const quiet = await settledWithin(brain.hold(), timeoutMs);
+      const quiet = await settledWithin(brain.hold({ closing: true }), timeoutMs);
       if (!quiet) {
         brain.release();
         throw new ProfileQuiesceError(
@@ -583,6 +631,7 @@ export function startDaemonShipServices(self: DaemonRuntimeHost, workspace: stri
       sequenceGuard: self.sequenceGuard,
       ambientContinuity: self.ambientContinuity,
       cloudCascade: self.cloudCascade,
+      brainWarmUp: self.brainWarmUp,
       evolutionSdft: self.evolutionSdft,
       syncConnectors: self.syncConnectors,
       v5Handlers: self.v5Handlers,
@@ -637,6 +686,9 @@ export function startDaemonShipServices(self: DaemonRuntimeHost, workspace: stri
   }
 
 export function emitDaemonBrainEvent(self: DaemonRuntimeHost, event: BrainEvent): void {
+    if (event.type === "status" && event.state === "thinking" && !event.initiated) {
+      self.brainWarmUp.noteTurn();
+    }
     self.uiBridge.onBrainEvent?.(event);
     for (const listener of self.brainEventListeners) {
       try {
@@ -907,6 +959,7 @@ export function buildDaemonCoreRpcHandlersFromSelf(self: DaemonRuntimeHost, extr
       getPracticeRuns: () => self.getPracticeRuns(),
       companion: self.companion,
       chatHold: self.chatHold,
+      brainWarmUp: self.brainWarmUp,
       watchSupervisor: self.watchSupervisor,
       cloudCascade: self.cloudCascade,
       agencyMission: self.agencyMission,
@@ -918,6 +971,24 @@ export function buildDaemonCoreRpcHandlersFromSelf(self: DaemonRuntimeHost, extr
       evolutionSdft: self.evolutionSdft,
       buildWatch: self.buildWatch,
       theseTwo: self.theseTwo,
-      extraHandlers,
+      extraHandlers: {
+        ...buildEverydayRpcHandlers({
+          getReminders: () => self.reminders,
+          getStandingOrders: () => self.orders,
+          getActionLog: () => self.actions,
+          getSnapshotUndo: () =>
+            self.brain?.getSafetyServices().snapshotUndo ?? self.safetyHandle?.snapshotUndo ?? null,
+          getApprovalDesk: () => self.approvalDesk,
+          getMemory: () => self.memoryStore,
+          notesChanged: () => {
+            void self.recall?.warm().catch(() => undefined);
+            self.brain?.markInstructionsDirty();
+          },
+          verifyHardwareApprovalGate: (cardId) =>
+            self.v5Handlers.hardwareAuthConcierge.hasActiveHardwareApprovalOrUnlockedPolicy(cardId),
+          broadcast: (event, params) => self.ipcServer?.broadcastEvent(event, params),
+        }),
+        ...extraHandlers,
+      },
     });
   }

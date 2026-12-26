@@ -169,6 +169,8 @@ export class MemoryOsStore {
   private runningBeforeRead = false;
 
   private state: MemoryOsState | null = null;
+  /** The last write failed: the file may still hold what `state` no longer does. */
+  private unsaved = false;
   private opQueue: Promise<void> = Promise.resolve();
 
   // Fast incremental in-memory indexes rebuilt on load/hydrate
@@ -292,12 +294,14 @@ export class MemoryOsStore {
   private async persistInternal(state: MemoryOsState): Promise<void> {
     state.updatedAt = new Date(this.nowMs()).toISOString();
     const serialized = `${JSON.stringify(state)}\n`;
+    this.unsaved = true;
     if (this.doc) {
       await this.doc.write(serialized);
     } else if (this.plainFilePath) {
       await mkdir(dirname(this.plainFilePath), { recursive: true, mode: 0o700 });
       await writeFileDurably(this.plainFilePath, serialized);
     }
+    this.unsaved = false;
   }
 
   load(): Promise<MemoryOsStats> {
@@ -1067,7 +1071,7 @@ export class MemoryOsStore {
         memoryStore,
         this.nowMs(),
       );
-      if (mutated) {
+      if (mutated || this.unsaved) {
         await this.persistInternal(state);
       }
       return counts;

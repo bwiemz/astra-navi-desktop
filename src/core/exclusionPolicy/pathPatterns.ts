@@ -206,6 +206,22 @@ export function canonicalSync(
   return { ...found };
 }
 
+/**
+ * What stands at `path`, a link not followed. The folders above many names are the same few, so
+ * in a batch of checks each is asked about once.
+ */
+function entryKindSync(path: string): "link" | "other" | "missing" | "unreadable" {
+  return memoInPathCheckScope("exclusion-entry", path, () => {
+    try {
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (st === undefined) return "missing";
+      return st.isSymbolicLink() ? "link" : "other";
+    } catch (err) {
+      return (err as NodeJS.ErrnoException | null)?.code === "ENOTDIR" ? "missing" : "unreadable";
+    }
+  });
+}
+
 export function walkCanonicalSync(
   rawPath: string,
   home: string,
@@ -268,21 +284,16 @@ export function walkCanonicalSync(
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = lstatSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        missingDepth = 1;
-        if (dotDotCount === 0 && queue.length > 0) {
-          resolvedSegs.push(...queue);
-          break;
-        }
+    const entry = entryKindSync(candidate);
+    if (entry === "missing") {
+      missingDepth = 1;
+      if (dotDotCount === 0 && queue.length > 0) {
+        resolvedSegs.push(...queue);
+        break;
       }
       continue;
     }
-    if (st.isSymbolicLink()) {
+    if (entry === "link") {
       hops += 1;
       if (hops > 64) {
         return { logical: abs, real: candidate };

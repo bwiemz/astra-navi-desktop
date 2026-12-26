@@ -20,6 +20,8 @@ struct ProtocolFixture {
 
     struct Item {
         let kind: OfflineOutboxQueue.EntryKind
+        /// The message's own. A command has none in the file.
+        let id: UUID
         let text: String
         let commandName: String?
         let commandArgs: [String: String]?
@@ -153,6 +155,11 @@ struct ProtocolFixture {
         }
     }
 
+    private static func uuid(_ raw: Any?, _ what: String) throws -> UUID {
+        guard let id = UUID(uuidString: try string(raw, what)) else { throw Problem.shape(what) }
+        return id
+    }
+
     private static func scenario(_ raw: [String: Any]) throws -> Scenario {
         let name = try string(raw["name"], "scenario name")
         let queue: [Item] = try list(raw["queue"], "\(name).queue").map { rawItem in
@@ -163,6 +170,7 @@ struct ProtocolFixture {
             }
             return Item(
                 kind: kind,
+                id: try kind == .command ? UUID() : uuid(item["id"], "\(name).queue[].id"),
                 text: try string(item["text"], "\(name).queue[].text"),
                 commandName: item["commandName"] as? String,
                 commandArgs: item["commandArgs"] as? [String: String]

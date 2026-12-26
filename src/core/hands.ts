@@ -675,10 +675,15 @@ export class Hands {
     };
   }
 
-  /** The controls of one window. With `words`, only those whose name holds every word, hidden ones included. */
+  /**
+   * The controls of one window. With `words`, only those whose name holds every word, hidden ones
+   * included. `withinMs` is how long the answer is of use: the helper takes one request at a time
+   * and drops one whose time has run out, so the next one does not wait behind it.
+   */
   async controls(
     target: { pid: number; title: string; app?: string },
     words = "",
+    withinMs?: number,
   ): Promise<ControlList> {
     if (
       this.antiCheatGuard?.isVirtualHidLocked() ||
@@ -690,10 +695,14 @@ export class Hands {
       });
     }
     if (this.options.adapter) {
-      return this.options.adapter.accessibilityTree.controls(target, words);
+      return this.options.adapter.accessibilityTree.controls(target, words, withinMs);
     }
     await this.holdSwitch();
-    const answer = await this.ask("controls", { ...target, name: words });
+    const answer = await this.ask("controls", {
+      ...target,
+      name: words,
+      ...(withinMs !== undefined ? { deadline: (Date.now() + withinMs) / 1000 } : {}),
+    });
     const frame = readFrameOrigin(answer["frame"]);
     const toolkit = readToolkit(answer["toolkit"]);
     return {

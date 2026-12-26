@@ -186,6 +186,12 @@ export const CMD_OWN_FOLDER_COMMANDS = new Set(["mkdir", "md", "rmdir", "rd"]);
 export function cmdOwnFolderTargets(name: string, args: readonly string[]): TargetsOrReason {
   const remove = name === "rmdir" || name === "rd";
   const targets: SnapshotTarget[] = [];
+  const folder = (path: string): SnapshotTarget => ({
+    path,
+    includeIfMissing: true,
+    way: "itself",
+    ...(remove ? {} : { onlyNew: true }),
+  });
   for (const arg of args) {
     if (/[,;=]/.test(arg)) {
       return { reason: `cmd.exe's own ${name} takes , ; and = between names` };
@@ -194,12 +200,12 @@ export function cmdOwnFolderTargets(name: string, args: readonly string[]): Targ
     if (remove && switches.some((part) => /^[sq]/i.test(part))) {
       return { reason: `cmd.exe's own ${name} may read /s in "${arg}" as removing a whole tree` };
     }
-    targets.push({ path: arg, includeIfMissing: true });
+    targets.push(folder(arg));
     for (let at = 1; at < arg.length; at += 1) {
       const above = arg.slice(0, at);
       // A drive alone (`C:`) names the folder cmd.exe is in there, not a folder in the name.
       if ((arg[at] === "/" || arg[at] === "\\") && !/^[A-Za-z]:$/.test(above)) {
-        targets.push({ path: above, includeIfMissing: true });
+        targets.push(folder(above));
       }
     }
   }

@@ -3,6 +3,7 @@ import type { AccessibilitySwitch } from "../../core/accessibilitySwitch.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { LocalEmbedder } from "../../core/embedder.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import { isGameOnOrStarting } from "../../core/gameWatch.ts";
 import type { IdeBridgeRedactionConfig } from "../../core/ideBridge.ts";
 import type { ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { McpServerConfig } from "../../core/mcpClient.ts";
@@ -21,6 +22,7 @@ import {
   createAmbientContinuityController,
   type AmbientContinuityController,
 } from "../handlers/ambientContinuityHandlers.ts";
+import { createBrainWarmUp, type BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import {
   createBuildWatchHandlers,
   type BuildWatchHandlers,
@@ -76,6 +78,7 @@ export interface DaemonRuntimeHandlers {
   syncConnectors: SyncConnectorsController;
   companion: CompanionController;
   chatHold: ChatHoldController;
+  brainWarmUp: BrainWarmUp;
   watchSupervisor: WatchSupervisorHandlers;
   voiceAudio: VoiceAudioController;
   v5Handlers: V5RuntimeHandlers;
@@ -213,6 +216,7 @@ export function createDaemonRuntimeHandlers(
     getCloudProfileCard: () => daemon.getCloudProfileCard(),
     getCustomBrainManager: () => daemon.getCustomBrainManager(),
     getResourceGovernor: () => daemon.getResourceGovernor(),
+    waitForHardwareProfile: () => daemon.waitForHardwareProfile(),
     getGameWatch: () => daemon.getGameWatch(),
     getRecall: () => daemon.getRecall(),
     getMcpHub: () => daemon.getMcpHub(),
@@ -241,7 +245,10 @@ export function createDaemonRuntimeHandlers(
     getEpisodicGraph: () => daemon.getEpisodicGraph(),
     getCompanionState: () => daemon.getCompanionState(),
     getLearner: () => daemon.getLearner(),
+    wordPlaces: daemon.wordPlaces,
+    getIpcServer: () => daemon.getIpcServer(),
     getBrain: () => daemon.getBrain(),
+    getArchive: () => daemon.getArchive(),
     getEngine: () => daemon.getEngine(),
     getRecall: () => daemon.getRecall(),
     getGameWatch: () => daemon.getGameWatch(),
@@ -317,6 +324,15 @@ export function createDaemonRuntimeHandlers(
     sendChat: (input, onEvent) => daemon.sendChat(input, onEvent),
     handleFastVoiceUtterance: (text, opts) => daemon.handleFastVoiceUtterance(text, opts),
     clearFastFollowUps: () => daemon.getFastFollowUps()?.clear(),
+  });
+
+  const brainWarmUp = createBrainWarmUp({
+    getEngine: () => daemon.getEngine(),
+    getServer: () => cloudCascade.getManagedLlamaServer(),
+    isTurnActive: () => daemon.getBrain()?.isTurnActive() !== false,
+    isBlocked: () => config.value.handsOff || daemon.isLocked() || ctx.isScreenLocked(),
+    isGameRunning: () => isGameOnOrStarting(daemon.getGameWatch()),
+    showNotice: ctx.showNotice,
   });
 
   const watchSupervisor = createWatchSupervisorHandlers({
@@ -539,6 +555,7 @@ export function createDaemonRuntimeHandlers(
     syncConnectors,
     companion,
     chatHold,
+    brainWarmUp,
     watchSupervisor,
     voiceAudio,
     v5Handlers,

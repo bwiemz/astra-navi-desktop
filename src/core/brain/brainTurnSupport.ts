@@ -2,6 +2,7 @@ import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { cardHoldsError } from "../../shared/ipc.ts";
 import { getDefaultWorkspaceWorkflowRuntime } from "../agentQueueCore.ts";
 import { createBridgeOfficerTools, createTools, type ToolHost } from "../agentTools.ts";
+import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import { createDesktopTools } from "../desktopTools.ts";
 import { capDetail } from "../detailItems.ts";
 import { createDirectHandTools } from "../directHands.ts";
@@ -18,17 +19,19 @@ import {
 import { createPhoneTools } from "../phoneTools.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { createRlmPythonReplTools } from "../rlmPythonRepl.ts";
+import { isFailedToolResult } from "../sharedToolLoop.ts";
 import { createShipTools } from "../shipTools.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
-import { clipForTrace } from "../trace.ts";
+import { clipForTrace, type TracedCall } from "../trace.ts";
 import { BUDGET_OFFER_LINE } from "../turnBudget.ts";
 import {
   callsInOrder,
   MARKS_WAIT_MS,
+  NEVER_SAVED,
   readFromOutside,
 } from "./brainHelpers.ts";
 import { dispatchClipboardQuickActionHelper } from "./brainSkillDispatchHelpers.ts";
-import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
+import type { BrainTurnRuntime, TurnRunContext } from "./brainTurnRuntime.ts";
 
 /** Assembles built-in tools excluding notice tools (which `brain.ts` wires directly). */
 export function buildCoreBuiltInToolsMap(
@@ -320,4 +323,54 @@ export function noteBrainSegmentForEdit(brain: BrainTurnRuntime): void {
   ask.readUnsaved ||= brain.turnReadUnsaved;
   ask.readLocalOnly ||= brain.turnReadLocalOnly;
   ask.readOutside ||= readFromOutside(brain.taintSnapshot());
+}
+
+/** How the brain has a call judged that `ledger` knows to have run already in this turn. */
+export function repeatedCallRules(
+  brain: BrainTurnRuntime,
+  ledger: ClusterTurnLedger,
+  heldCalls: TracedCall[],
+): TurnRunContext["repeatedCalls"] {
+  const began = Date.now();
+  return {
+    ledger,
+    onlyLooks: (toolName) => brain.deps.mcp?.isReadOnlyTool(toolName) === true,
+    // The rules that judge the call read this, so that no earlier yes covers it. One call
+    // runs at a time (`maxParallelFunctionCalls`).
+    askFirst: async (reason, run) => {
+      brain.callAlreadyRan = reason;
+      try {
+        return await run();
+      } finally {
+        brain.callAlreadyRan = null;
+      }
+    },
+    watchCall: () => {
+      const before = brain.tracedCalls.length;
+      return () => {
+        const calls = brain.tracedCalls.slice(before);
+        return (
+          calls.length > 0 &&
+          calls.every((call) => call.gate === "refused" || call.gate === "ask-declined")
+        );
+      };
+    },
+    onHeld: ({ toolName, args, made }) => {
+      brain.steps += 1;
+      // What was made in this segment is in its own trace.
+      if (made === null || made.endedAt >= began) return;
+      const input = clipForTrace(withoutSecrets(JSON.stringify(args)));
+      if (heldCalls.some((call) => call.tool === toolName && call.input === input)) return;
+      heldCalls.push({
+        tool: toolName,
+        input,
+        result: NEVER_SAVED.has(toolName) ? "" : clipForTrace(withoutSecrets(made.result)),
+        outcome: isFailedToolResult(made.result) ? "failed" : "done",
+        asked: false,
+        ms: 0,
+        endedAt: made.endedAt,
+      });
+    },
+    canAsk: () => !brain.turnAway,
+  };
 }

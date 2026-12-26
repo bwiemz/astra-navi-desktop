@@ -1,4 +1,4 @@
-import { app, Menu, nativeImage, Tray, type BaseWindow } from "electron";
+import { app, dialog, Menu, nativeImage, Tray, type BaseWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { Initiative } from "../core/initiative.ts";
@@ -460,7 +460,13 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
             {
               label: "Forget all past conversations…",
               click: () =>
-                void deps.forgetConversations().catch((error: unknown) => console.error(error)),
+                void deps.forgetConversations().catch((error: unknown) => {
+                  console.error(error);
+                  dialog.showErrorBox(
+                    "Not everything is forgotten",
+                    error instanceof Error ? error.message : String(error),
+                  );
+                }),
             },
           ],
         },

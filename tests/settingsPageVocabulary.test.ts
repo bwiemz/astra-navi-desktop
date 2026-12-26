@@ -41,11 +41,9 @@ const NSL = { term: "NSL", heardAs: ["en es el"], sayAs: "N S L" };
 describe("Settings: Words she knows", () => {
   it("shows the title, the intro and the add row, and nothing else, when no word is taught", async () => {
     const settings = await open();
-    expect(settings.document.getElementById("vocabulary-title")?.textContent).toBe(
-      "Words she knows",
-    );
+    expect(settings.text(settings.query("#sec-words > h2"))).toBe("Words she knows");
     expect(settings.document.getElementById("vocabulary-intro")?.textContent?.trim()).toBe(
-      "Teach her how a word is spelled and said. Only what you add here is used.",
+      "Teach her how a word is written and said. Only what you add here is used.",
     );
     expect(rows(settings)).toHaveLength(0);
     expect(settings.byId("vocabulary-add")).toBeTruthy();

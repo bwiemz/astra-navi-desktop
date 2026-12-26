@@ -670,7 +670,17 @@ export interface WyomingBridgeOptions {
   /** Handles satellite TTS request -> PCM16 audio + format. */
   onSynthesize?: (
     text: string,
-    options: { voice?: string; language?: string; remoteAddress: string },
+    options: {
+      voice?: string;
+      language?: string;
+      remoteAddress: string;
+      /**
+       * Given where the satellite can hear speech while the rest is still being made. A handler
+       * that can hands every part over in order and stops when it answers false; it returns the
+       * whole all the same.
+       */
+      onAudio?: (part: Buffer, format: WyomingAudioFormat) => boolean;
+    },
   ) => Promise<{ audioPcm: Buffer; format: WyomingAudioFormat }>;
   /** Optional wake/satellite event hook. */
   onSatelliteEvent?: (event: WyomingEvent, remoteAddress: string) => void;

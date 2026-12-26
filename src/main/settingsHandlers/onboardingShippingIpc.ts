@@ -6,6 +6,7 @@ import {
   saveUnifiedBetaReport,
   type UnifiedBetaReportPreview,
 } from "../../core/betaReport.ts";
+import { brainToCome } from "../../core/config.ts";
 import { assessHardwareFit, type HardwareFitAssessment } from "../../core/hardwareFit.ts";
 import {
   buildExplicitLocalServerBindPatch,
@@ -13,10 +14,13 @@ import {
   type LocalServerDiscoveryResult,
   type LocalServerKind,
 } from "../../core/localServerDiscovery.ts";
+import { BRAIN_MODELS, findCatalogEntry } from "../../core/models.ts";
 import { dataDir, modelsDir, supportBundlesDir } from "../../core/paths.ts";
 import { collectConfigRedactionLists } from "../../core/supportBundle.ts";
 import {
+  resolveStage2PrimaryArtifact,
   TwoStageOnboardingManager,
+  type StartTwoStageWarmupInput,
   type TwoStageOnboardingSnapshot,
 } from "../../core/twoStageOnboarding.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
@@ -86,7 +90,26 @@ const VALID_REPORT_CATEGORIES = new Set<AiReportCategory>([
 
 const GIB = 1024 ** 3;
 
-export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): void {
+/** What the rest of Settings asks of the two-part download. */
+export interface TwoPartDownload {
+  /**
+   * Before a brain is downloaded on its own: `true` when this download is fetching that brain
+   * already, and goes on with it. Any other brain takes its place, as only one is downloaded at
+   * a time; what is here of the old one is kept.
+   */
+  joinOrMakeWay(tier: string): Promise<boolean>;
+}
+
+/** Started, and neither finished nor given up. */
+const UNFINISHED: ReadonlySet<TwoStageOnboardingSnapshot["state"]> = new Set([
+  "stage1-downloading",
+  "stage1-ready-stage2-downloading",
+  "queued-hotswap",
+  "paused",
+  "error",
+]);
+
+export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): TwoPartDownload {
   const {
     deps,
     assertSettingsWindow,
@@ -107,12 +130,53 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
       onProgress: (snapshot) => {
         sendToSettingsWindow(ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageProgress, snapshot);
       },
-      onActivateModel: async (model) => {
-        if (model.stage === 2 && model.id) {
-          deps.chooseBrain(model.id);
+      onActivateModel: async ({ stage, id }) => {
+        // Choosing a brain cuts off what she is saying: the larger one waits for the end of it.
+        if (stage === 2) await deps.whenBrainIdle?.();
+        const asked = askedFor();
+        // He gave it up or chose another brain since: this one is on the disk, and that is all.
+        if (!asked) {
+          if (stage === 2) await forget();
+          return;
         }
+        const brain = stage === 2 ? asked.tier : id;
+        deps.chooseBrain(brain);
+        await deps.config.update({
+          brain,
+          brainOnItsWay: stage === 2 ? null : { tier: asked.tier, meanwhile: id },
+        });
       },
     });
+
+  const askedFor = (): ReturnType<typeof brainToCome> => brainToCome(deps.config.value);
+
+  const forget = async (): Promise<void> => {
+    if (deps.config.value.brainOnItsWay) await deps.config.update({ brainOnItsWay: null });
+  };
+
+  /** The first of the two is a brain she can work with, not only one that answers. */
+  const twoPartsFor = async (tier: string): Promise<StartTwoStageWarmupInput> => {
+    let totalVramBytes: number | null = null;
+    try {
+      totalVramBytes = Math.round((await probeHardware(false)).totalVramGb * GIB);
+    } catch {
+      // Without it, "auto" stands for the brain that runs everywhere.
+    }
+    return {
+      stage1Artifact: resolveStage2PrimaryArtifact("small", null),
+      stage2Artifact: resolveStage2PrimaryArtifact(tier, totalVramBytes),
+      primaryTier: tier,
+      totalVramBytes,
+    };
+  };
+
+  /** What was unfinished when the app was closed is offered again, and waits for his yes. */
+  const takeUpWhatWasLeft = async (): Promise<void> => {
+    const asked = askedFor();
+    if (!asked || twoStageManager.getSnapshot().state !== "idle") return;
+    const parts = await twoPartsFor(asked.tier);
+    await twoStageManager.restore(parts, asked.meanwhile === parts.stage1Artifact?.id);
+  };
 
   // 1. Visual Hardware-Fit Badge (strictly local math, zero network)
   ipcMain.handle(
@@ -181,6 +245,7 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
             baseUrl: patch.inference.baseUrl,
             model: patch.inference.model,
           },
+          brainOnItsWay: null,
         });
         await deps.onInferenceChanged?.();
         const twoStage = twoStageManager.markLocalServerBound({
@@ -211,8 +276,9 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
   // 4. Two-Stage Instant-Warmup Pipeline Controls (zero cold-boot network; explicit start ONLY)
   ipcMain.handle(
     ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageStatus,
-    (event): TwoStageOnboardingSnapshot => {
+    async (event): Promise<TwoStageOnboardingSnapshot> => {
       assertSettingsWindow(event);
+      await takeUpWhatWasLeft();
       return twoStageManager.getSnapshot();
     },
   );
@@ -225,20 +291,18 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
       const req = (rawReq && typeof rawReq === "object"
         ? rawReq
         : {}) as Partial<TwoStageWarmupStartRequest>;
-      let totalVramBytes: number | null = null;
-      try {
-        const hw = await probeHardware(false);
-        totalVramBytes = Math.round(hw.totalVramGb * GIB);
-      } catch {
-        // Fallback to auto tier when hardware probe fails.
+      const tier = typeof req.primaryTier === "string" ? req.primaryTier : "auto";
+      if (
+        tier !== "auto" &&
+        !Object.hasOwn(BRAIN_MODELS, tier) &&
+        findCatalogEntry(tier) === null
+      ) {
+        throw new Error("Choose a valid brain tier.");
       }
+      const parts = await twoPartsFor(tier);
+      await deps.config.update({ brainOnItsWay: { tier, meanwhile: deps.config.value.brain } });
       // Fire background pipeline without blocking IPC response forever; emit live snapshots.
-      void twoStageManager
-        .start({
-          primaryTier: typeof req.primaryTier === "string" ? req.primaryTier : "auto",
-          totalVramBytes,
-        })
-        .catch(() => undefined);
+      void twoStageManager.start(parts).catch(() => undefined);
       return twoStageManager.getSnapshot();
     },
   );
@@ -263,9 +327,11 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
 
   ipcMain.handle(
     ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageCancel,
-    (event): TwoStageOnboardingSnapshot => {
+    async (event): Promise<TwoStageOnboardingSnapshot> => {
       assertSettingsWindow(event);
-      return twoStageManager.cancel();
+      const given = twoStageManager.cancel();
+      await forget();
+      return given;
     },
   );
 
@@ -463,4 +529,30 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
       };
     },
   );
+
+  return {
+    async joinOrMakeWay(tier) {
+      const now = twoStageManager.getSnapshot();
+      if (!UNFINISHED.has(now.state)) return false;
+      const wanted = tier === "auto" ? (await twoPartsFor(tier)).stage2Artifact?.id : tier;
+      const isToCome = (part: typeof now.stage1): boolean =>
+        part !== null && part.phase !== "ready" && part.artifact.id === wanted;
+      const better = isToCome(now.stage2);
+      // The small one on its way to the better one is used as soon as it is here, but only while
+      // he still waits for the two. After another choice of his it is asked for alone.
+      if (better || (isToCome(now.stage1) && askedFor() !== null)) {
+        // Asked for again, so she changes over to it whatever he chose in the meantime.
+        if (better) {
+          await deps.config.update({
+            brainOnItsWay: { tier, meanwhile: deps.config.value.brain },
+          });
+        }
+        void twoStageManager.resume().catch(() => undefined);
+        return true;
+      }
+      twoStageManager.cancel();
+      await forget();
+      return false;
+    },
+  };
 }

@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createContext, runInContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationArchive } from "../src/core/archive.ts";
-import { issueBrainSingleTargetDeclassification } from "../src/core/brain/brainSessionAndHistory.ts";
+import { issueBrainSingleTargetDeclassification } from "../src/core/brain/brainTaintAndGrants.ts";
 import type { BrainTurnRuntime } from "../src/core/brain/brainTurnRuntime.ts";
 import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
 import { ConfigSchema } from "../src/core/config.ts";
@@ -46,6 +46,7 @@ import { hashOf } from "../src/core/station/httpShared.ts";
 import { isXrHighImpactCommand, StationContinuityHub } from "../src/core/stationContinuityWs.ts";
 import { HerStore } from "../src/core/store.ts";
 import { checkGithubReleaseUpdate, checkSignedRuntimeUpdate } from "../src/core/updateCheck.ts";
+import type { Erased } from "../src/core/wordsKept.ts";
 import { isXrSafeAmbientAllowlistedCommand } from "../src/core/xrAmbientGestureBus.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createApprovalPreviewController } from "../src/main/approvalPreviewIpc.ts";
@@ -170,6 +171,7 @@ describe("Wave A #2: lazy-loading prevents CLI/early-startup overwrites", () => 
       baseline: null,
       held: false,
       lastCheckedAt: null,
+      paused: false,
     });
 
     const b1 = new MissionBoard({
@@ -214,6 +216,7 @@ describe("Wave A #2: lazy-loading prevents CLI/early-startup overwrites", () => 
       baseline: null,
       held: false,
       lastCheckedAt: null,
+      paused: false,
     });
     await o2.start();
     o2.dispose();
@@ -753,7 +756,10 @@ describe("Wave A #11: forgetPastExchanges clears conversation, journal, and comp
     fields["dataPath"] = dir;
     fields["heldForLater"] = null;
     fields["archive"] = { clear: vi.fn(async () => undefined) };
-    fields["handoffContinuity"] = { clearThread: vi.fn() };
+    const eraseFromPlaces = vi.fn<(erased: Erased, among: readonly string[]) => Promise<[]>>(() =>
+      Promise.resolve([]),
+    );
+    fields["wordPlaces"] = { erase: eraseFromPlaces };
     fields["traces"] = { clear: vi.fn() };
     fields["awayTraces"] = { clear: vi.fn() };
     fields["traceFile"] = { clear: vi.fn(async () => undefined) };
@@ -763,6 +769,10 @@ describe("Wave A #11: forgetPastExchanges clears conversation, journal, and comp
     expect(existsSync(convEnc)).toBe(false);
     expect(existsSync(journalEnc)).toBe(false);
     expect(existsSync(compEnc)).toBe(false);
+    // The thread carried between devices, and the other places talk with her fills.
+    const [erased, places] = eraseFromPlaces.mock.calls[0] ?? [];
+    expect(erased?.everything).toBe(true);
+    expect(places).toEqual(expect.arrayContaining(["justNow", "unfinishedMatters"]));
   });
 });
 

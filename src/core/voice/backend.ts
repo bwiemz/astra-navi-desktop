@@ -1,6 +1,7 @@
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { HelperModelKey } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
+import type { SpeechHint } from "./settledReply.ts";
 
 export interface SpokenAudio {
   samples: Float32Array;
@@ -33,6 +34,21 @@ export interface ProsodyHints {
   companionEnergy?: "low" | "steady" | "bright";
 }
 
+/** What a voice may know about the speech a text is part of, to cut and pause it well. */
+export interface SpeechContext {
+  /** The same sentence goes on in the next text: no pause belongs between the two. */
+  continues?: boolean;
+  /** How much of her speech is made and not yet heard, in milliseconds, as of now. */
+  soundAheadMs?: () => number;
+  /** What tags in the text asked of its delivery, for a talker that decides which of them count. */
+  hints?: readonly SpeechHint[];
+  /** Ends when nobody waits for this speech any more: what is not begun by then is not made. */
+  signal?: AbortSignal;
+}
+
+/** For speech gathered whole before any of it is heard: cutting its start off gains nothing. */
+export const HEARD_WHOLE: SpeechContext = { soundAheadMs: () => Number.POSITIVE_INFINITY };
+
 export type VoiceBackendKind =
   | "onnx-cpu"
   | "expressive-gpu-local"
@@ -60,6 +76,7 @@ export interface VoiceBackend {
     sentence: string,
     language: LanguageCode,
     prosody?: ProsodyHints,
+    context?: SpeechContext,
   ): AsyncIterable<SpokenAudioStreamChunk>;
   /** Frees memory. The backend loads again by itself when next used. */
   rest(): Promise<void>;

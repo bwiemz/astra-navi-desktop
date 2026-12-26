@@ -20,6 +20,7 @@ import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import type { TruthfulnessStatusView } from "../../../src/shared/v73TruthfulnessIpc.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.3 Track 2 Dual-Mode Live Electron & Headless Daemon E2E Proof
@@ -400,6 +401,7 @@ describe("Phase v7.3 Track 2 Dual-Mode E2E: Settings Truthfulness & Calibration"
         if (!settingsWs) throw new Error("Missing Settings CDP websocket URL");
         settingsCdp = await LoopbackCdpClient.connect(settingsWs);
 
+        await openSettingsPages(settingsCdp, "rules");
         await settingsCdp.waitFor<boolean>(
           `Boolean(
             window.aichanSettings &&
@@ -417,8 +419,6 @@ describe("Phase v7.3 Track 2 Dual-Mode E2E: Settings Truthfulness & Calibration"
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const tab = document.getElementById('cc-tab-safety');
-          if (tab) tab.click();
         })()`);
 
         const hydrated = await settingsCdp.waitFor<string | false>(

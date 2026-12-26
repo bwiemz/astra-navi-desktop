@@ -661,7 +661,7 @@ describe("the setting for staying quiet in games", () => {
       read("src/main/settingsSchema.ts"),
       read("src/main/settingsIpc.ts"),
       read("src/renderer/settings.html"),
-      read("src/renderer/src/settings.ts"),
+      read("src/renderer/src/settings/pageBrain.ts"),
       read("src/shared/settings.ts"),
     ]);
     expect(schema).toContain("quietInGames: z.boolean(),");
@@ -670,8 +670,8 @@ describe("the setting for staying quiet in games", () => {
     expect(shared).toContain("quietInGames: boolean;");
     expect(shared).toContain("quietInGames?: boolean;");
     expect(page).toContain('<input id="quietInGames" type="checkbox" />');
-    expect(page).toContain("Stay quiet while a game is running");
-    expect(script).toContain('"quietInGames",');
+    expect(page).toContain("Stay quiet until I'm done");
+    expect(script).toMatch(/const toggles = \[[^\]]*"quietInGames"/);
     expect(script).toContain(
       'element<HTMLInputElement>("quietInGames").checked = view.quietInGames',
     );

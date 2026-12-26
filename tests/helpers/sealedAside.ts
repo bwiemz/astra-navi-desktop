@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,4 +28,13 @@ export function expectKeptAsideOnce(dir: string, sealedName: string, original: B
   expect(copies).toHaveLength(1);
   const [copy] = copies;
   expect(readFileSync(join(dir, copy as string)).equals(original)).toBe(true);
+}
+
+/** Changes one bit of what a sealed file holds: it no longer opens, though nearly all is there. */
+export function damageSealedFile(dir: string, sealedName: string): void {
+  const file = join(dir, sealedName);
+  const envelope = JSON.parse(readFileSync(file, "utf8")) as { ciphertext: string };
+  const bytes = Buffer.from(envelope.ciphertext, "base64");
+  bytes.writeUInt8(bytes.readUInt8(bytes.length - 3) ^ 1, bytes.length - 3);
+  writeFileSync(file, JSON.stringify({ ...envelope, ciphertext: bytes.toString("base64") }));
 }

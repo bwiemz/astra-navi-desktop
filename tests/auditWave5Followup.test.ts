@@ -296,6 +296,7 @@ describe("Audit Wave 5 Follow-up (PR #379 review items)", () => {
       getDistributedFabric: () => null,
       getManagedLlamaServer: () => null,
       getEffectiveInferenceLocality: () => ({ leavesMachine: false }),
+      fasterReplies: { buildRpcHandlers: () => ({}), removeWithoutBrain: async () => {} },
     } as never);
     await cascadeRpc["sentinel.attachSidecar"]?.(
       {

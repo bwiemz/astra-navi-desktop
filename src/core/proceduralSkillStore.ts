@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
@@ -56,32 +57,32 @@ export const DEFAULT_DRIFT_FAILURE_THRESHOLD = 2 as const;
 export const LOCAL_HASH_VECTOR_DIM = 64 as const;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
-export const ProceduralPreCheckSchema = z.object({
+export const ProceduralPreCheckSchema = lazySchema(() => z.object({
   kind: z.enum(["capability_granted", "path_in_workspace", "param_valid", "env_clean", "custom"]),
   expression: z.string().min(1).max(240),
   required: z.boolean().default(true),
-});
+}));
 export type ProceduralPreCheck = z.infer<typeof ProceduralPreCheckSchema>;
 
-export const ProceduralPostConditionSchema = z.object({
+export const ProceduralPostConditionSchema = lazySchema(() => z.object({
   kind: z.enum(["output_matches", "exit_ok", "artifact_exists", "state_verified", "custom"]),
   expression: z.string().min(1).max(240),
   stepIndex: z.number().int().min(0).optional(),
   required: z.boolean().default(true),
-});
+}));
 export type ProceduralPostCondition = z.infer<typeof ProceduralPostConditionSchema>;
 
-export const ProceduralWasi03IrSchema = z.object({
+export const ProceduralWasi03IrSchema = lazySchema(() => z.object({
   schema: z.literal("astra.memp.wasi03.ir.v1"),
   wasiTarget: z.literal("wasi-0.3"),
   componentSha256: z.string().regex(SHA256_HEX_RE),
   preChecks: z.array(ProceduralPreCheckSchema).max(32),
   steps: z.array(SkillStepSchema).min(1).max(30),
   postConditions: z.array(ProceduralPostConditionSchema).max(32),
-});
+}));
 export type ProceduralWasi03Ir = z.infer<typeof ProceduralWasi03IrSchema>;
 
-export const DigestExecutionCounterSchema = z.object({
+export const DigestExecutionCounterSchema = lazySchema(() => z.object({
   skillDigest: z.string().regex(SHA256_HEX_RE),
   componentSha256: z.string().regex(SHA256_HEX_RE).nullable(),
   successCount: z.number().int().min(0),
@@ -89,10 +90,10 @@ export const DigestExecutionCounterSchema = z.object({
   consecutivePostConditionFailures: z.number().int().min(0),
   lastOutcomeAt: z.string().max(64).nullable(),
   lastReason: z.string().max(300).nullable(),
-});
+}));
 export type DigestExecutionCounter = z.infer<typeof DigestExecutionCounterSchema>;
 
-export const ProceduralSkillRecordV2Schema = z.object({
+export const ProceduralSkillRecordV2Schema = lazySchema(() => z.object({
   schemaVersion: z.literal(2),
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
@@ -118,7 +119,7 @@ export const ProceduralSkillRecordV2Schema = z.object({
   createdAt: z.string().min(1).max(64),
   updatedAt: z.string().min(1).max(64),
   ratifiedAt: z.string().max(64).nullable(),
-});
+}));
 export type ProceduralSkillEntry = z.infer<typeof ProceduralSkillRecordV2Schema>;
 
 export interface ProceduralSkillTaintContext {

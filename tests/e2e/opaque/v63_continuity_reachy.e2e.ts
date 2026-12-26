@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v6.3 Track 2 Dual-Mode Live Electron E2E Proof
@@ -457,17 +458,16 @@ describe("Phase v6.3 Track 2 Dual-Mode E2E: Settings 4-Device Continuity & Embod
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "home");
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.continuityReachy && document.getElementById('continuity-4device-root') && document.getElementById('reachy-embodiment-root'))",
         );
 
-        // Dismiss onboarding wizard if visible and switch to Devices & Sync tab
+        // Dismiss onboarding wizard if visible
         await settingsCdp.eval(`(() => {
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const devTab = document.getElementById('cc-tab-devices');
-          if (devTab) devTab.click();
         })()`);
 
         // 1. Verify all 4 endpoints rendered + dormant zero-probe Reachy Mini badge

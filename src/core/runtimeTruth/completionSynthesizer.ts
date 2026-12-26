@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import { doingOfState } from "./deviceStates.ts";
 import {
   GUARD_LINES,
   countDistinctVerifiedEntities,
@@ -12,6 +13,7 @@ import {
   isServiceClaimKind,
   receiptMatchesClaimKindOnly,
 } from "./receiptMatching.ts";
+import { withNote } from "./replyCut.ts";
 import type {
   ExtractedCompletionClaim,
   ReceiptActionKind,
@@ -33,7 +35,7 @@ function joinNaturalList(items: readonly string[]): string {
 
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
-  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other");
+  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other" && k !== "unknown");
   if (specific.length > 0) return [...new Set(specific)];
   if (raw.includes("command")) return ["command"];
   if (raw.includes("read_only")) return ["read_only"];
@@ -192,14 +194,25 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     }
 
     if (kind === "reminder_create") {
-      const count = group.length;
-      clauses.push(`created ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      // What a calendar did is told by its own kind below.
+      const count = group.filter((r) => !inferReceiptActionKinds(r).includes("calendar_write")).length;
+      if (count > 0) clauses.push(`created ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      continue;
+    }
+
+    if (kind === "calendar_write") {
+      // Its tools add and change entries, and a receipt does not say which it was.
+      clauses.push("updated the calendar");
       continue;
     }
 
     if (kind === "reminder_cancel") {
-      const count = group.length;
-      clauses.push(`canceled ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      const onCalendar = group.filter((r) => /calend/i.test(r.tool)).length;
+      const count = group.length - onCalendar;
+      if (count > 0) clauses.push(`canceled ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      if (onCalendar > 0) {
+        clauses.push(`removed ${onCalendar} calendar ${onCalendar === 1 ? "entry" : "entries"}`);
+      }
       continue;
     }
 
@@ -286,8 +299,16 @@ function formatSingleUnverifiedClaimDenial(
     return `我无法确认未验证的操作（${label}）已完成。`;
   }
 
+  // A click or a script ran, and nobody can say that it was not that.
+  if (receipts.some((r) => r.postConditionStatus === "verified" && inferReceiptActionKinds(r).includes("unknown"))) {
+    return `I cannot confirm this yet: ${claim.states?.map(doingOfState).join(" or ") ?? label}.`;
+  }
+
   // English deterministic denial statements: every clause is explicitly negated so
   // synthesized replies self-verify cleanly under `CpuSpanVerifier.verifySync`.
+  if (claim.states && claim.states.length > 0) {
+    return `I did not ${claim.states.map(doingOfState).join(" or ")} (cannot confirm that change).`;
+  }
   if (isServiceClaimKind(claim.kind)) {
     const verb =
       claim.kind === "service_start"
@@ -384,7 +405,7 @@ function formatSingleUnverifiedClaimDenial(
     return "I did not create a reminder (cannot confirm unverified reminder create).";
   }
   if (claim.kind === "reminder_cancel") {
-    return "I did not cancel that reminder (cannot confirm unverified reminder cancel).";
+    return `I did not cancel that ${claim.targets[0] ?? "reminder"} (cannot confirm unverified ${claim.targets[0] ? "cancellation" : "reminder cancel"}).`;
   }
   if (claim.kind === "dnd_toggle") {
     return "I did not change Do Not Disturb (cannot confirm unverified Do Not Disturb toggle).";
@@ -442,12 +463,11 @@ export function synthesizeCompletionFromReceipts(
   const failedSummary = failedReceipts
     .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
     .join("; ");
-  const prefix = options.preservedPrefix?.trim() ?? "";
+  const after = (said: string): string => withNote(options.preservedPrefix ?? "", said, options.shownBefore);
 
   if (receipts.length === 0) {
-    const text = prefix ? `${prefix} ${lines.noReceipt}` : lines.noReceipt;
     return {
-      text,
+      text: after(lines.noReceipt),
       verifiedActions: [],
       unverifiedStatements: [lines.noReceipt],
       verifiedReceiptCount: 0,
@@ -474,9 +494,8 @@ export function synthesizeCompletionFromReceipts(
             : "claimed action";
       baseText = lines.unmatched(missingDesc, executedToolsSummary);
     }
-    const text = prefix ? `${prefix} ${baseText}` : baseText;
     return {
-      text,
+      text: after(baseText),
       verifiedActions: [],
       unverifiedStatements: [baseText],
       verifiedReceiptCount: 0,
@@ -522,9 +541,8 @@ export function synthesizeCompletionFromReceipts(
     unverifiedStatements.push(fallbackDenial);
   }
 
-  const parts = [prefix, verifiedSentence, ...unverifiedStatements].filter(Boolean);
   return {
-    text: parts.join(" "),
+    text: after([verifiedSentence, ...unverifiedStatements].join(" ")),
     verifiedActions,
     unverifiedStatements,
     verifiedReceiptCount: verifiedReceipts.length,

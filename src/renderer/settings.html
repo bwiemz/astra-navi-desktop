@@ -1,145 +1,1041 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-platform="desktop" data-theme="dark" data-text="100">
   <head>
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'"
     />
-    <title>Astra Navi Desktop settings</title>
+    <title>Astra Navi settings</title>
   </head>
   <body data-advanced="false" data-control-tab="all">
-    <header class="masthead">
-      <div class="masthead-top">
-        <div>
-          <h1>Ship's settings</h1>
+    <svg class="sprite" aria-hidden="true">
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3z"/></symbol>
+      <symbol id="i-voice" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+      <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4-4.5"/><circle cx="12" cy="14" r="1.3" fill="currentColor"/></symbol>
+      <symbol id="i-memory" viewBox="0 0 24 24"><path d="M6.5 4h11A1.5 1.5 0 0 1 19 5.5V20l-7-4-7 4V5.5A1.5 1.5 0 0 1 6.5 4z"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.5" y="3" width="11" height="18" rx="2.5"/><path d="M11 17.8h2"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5l7.5 2.8v5.2c0 4.5-3 7.7-7.5 9.5-4.5-1.8-7.5-5-7.5-9.5V6.3z"/><path d="M9 12l2.2 2.2L15.2 10"/></symbol>
+      <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 4v10.5M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8.5 5L4 9.5 8.5 14"/><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></symbol>
+      <symbol id="i-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17h.01"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="4"/><path d="M11 12.5L19.5 4M16 7.5l2.5 2.5"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></symbol>
+      <symbol id="i-pc" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="11.5" rx="2"/><path d="M9 20h6M12 16v4"/></symbol>
+      <symbol id="i-lab" viewBox="0 0 24 24"><path d="M9.5 3.5h5M10.5 3.5v6L5 18.5a1.5 1.5 0 0 0 1.3 2.2h11.4a1.5 1.5 0 0 0 1.3-2.2L13.5 9.5v-6M7.8 15h8.4"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/><path d="M8.5 10h7"/></symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5z"/><path d="M10 20v-5.5h4V20"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.4l2.2 2.5h7.4A2.5 2.5 0 0 1 21 10v6.5A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"/></symbol>
+      <symbol id="i-auto" viewBox="0 0 24 24"><path d="M13 3L5 13.5h6L10.5 21 19 10.5h-6z"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></symbol>
+    </svg>
+
+    <div class="frame">
+      <aside id="control-center-sidebar" class="side" aria-label="Settings pages">
+        <div class="side-top">
+          <h1>Settings</h1>
           <p id="days" class="days"></p>
         </div>
-        <div class="masthead-actions">
-          <button
-            id="cc-quick-jump-open"
-            type="button"
-            class="quiet"
-            title="Quick jump across all Control Center tabs and sections (Ctrl+K)"
-          >
-            Jump (Ctrl+K)
-          </button>
-          <button id="open-wizard" type="button" class="quiet">Guided Setup</button>
-          <label class="mode-toggle" for="advancedSettings">
-            <input id="advancedSettings" type="checkbox" />
-            <span>Advanced</span>
-          </label>
-        </div>
-      </div>
-    </header>
-
-    <div id="safe-mode-banner" class="banner" role="alert" hidden>
-      <p id="safe-mode-reason"></p>
-      <button id="clear-safe-mode" type="button">Clear Safe Mode &amp; Resume Hooks</button>
-    </div>
-
-    <div id="damaged-sealed-files-banner" class="banner" role="alert" hidden>
-      <p id="damaged-sealed-files-message"></p>
-    </div>
-
-    <div id="restore-mixed-state-banner" class="banner" role="alert" hidden>
-      <p id="restore-mixed-state-message"></p>
-      <button id="dismiss-restore-mixed-state" type="button">Dismiss</button>
-    </div>
-
-    <div
-      id="recovery-key-pending-banner"
-      class="banner encryption-recovery-banner"
-      role="alert"
-      hidden
-    >
-      <div class="enc-recovery-head">
-        <strong>Save your recovery key</strong>
-        <p class="why">
-          Your memories are encrypted with a key that only this computer's keyring (or your
-          passphrase) can open. If you reinstall, move to another computer, or lose the keyring,
-          this recovery key is the only way back in. It is shown here once and is never stored in
-          readable form, so write it down or keep it in a password manager.
-        </p>
-      </div>
-      <div class="enc-recovery-actions">
-        <button id="enc-pending-show" type="button">Show Recovery Key</button>
-      </div>
-      <div id="enc-pending-key-box" class="enc-key-box" hidden>
-        <code id="enc-pending-key-value" class="firewall-cmd"></code>
-        <button id="enc-pending-ack" type="button">I Have Saved It</button>
-      </div>
-      <p id="enc-pending-status" class="why" role="status" aria-live="polite"></p>
-    </div>
-
-    <div id="encryption-recovery-banner" class="banner encryption-recovery-banner" role="alert" hidden>
-      <div class="enc-recovery-head">
-        <strong>Encrypted storage is locked</strong>
-        <p id="enc-lock-reason" class="why"></p>
-        <p id="enc-lock-files" class="why mcp-target"></p>
-      </div>
-      <div class="enc-recovery-actions">
-        <button id="enc-retry-unlock" type="button">Retry OS Keyring Unlock</button>
-        <button id="enc-recovery-restore-backup" type="button" class="quiet">
-          Restore Encrypted .anprof Backup…
-        </button>
-      </div>
-      <form id="enc-recovery-form" class="enc-recovery-form" autocomplete="off">
-        <select id="enc-recovery-kind" aria-label="Recovery credential type">
-          <option value="passphrase">Recovery Passphrase</option>
-          <option value="key">Recovery Key (ANRK1-…)</option>
-        </select>
-        <input
-          id="enc-recovery-secret"
-          type="password"
-          maxlength="512"
-          placeholder="Enter recovery passphrase or ANRK1-… recovery key"
-          aria-label="Recovery passphrase or ANRK1 recovery key"
-          autocomplete="off"
-        />
-        <input
-          id="enc-recovery-new-passphrase"
-          type="password"
-          maxlength="512"
-          placeholder="New passphrase (needed when this computer has no usable keyring)"
-          aria-label="New passphrase for her data, needed when this computer has no usable keyring"
-          autocomplete="new-password"
-        />
-        <button id="enc-recovery-submit" type="submit">Unlock &amp; Re-bind Key</button>
-      </form>
-      <p id="enc-recovery-status" class="why" role="status" aria-live="polite"></p>
-      <details id="enc-quarantine-details" class="enc-quarantine-details">
-        <summary>Quarantine Locked Data &amp; Start Fresh</summary>
-        <p class="why">
-          Moves locked encrypted files into <code>quarantined-locked/</code> (nothing is deleted) so
-          you can start with a fresh keyring key. Type <code>RESET</code> to confirm.
-        </p>
-        <div class="enc-quarantine-row">
+        <div class="search">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search" /></svg>
           <input
-            id="enc-quarantine-confirm"
-            type="text"
-            maxlength="16"
-            placeholder="Type RESET to confirm"
-            aria-label="Type RESET to confirm quarantining locked data"
+            id="settings-search"
+            type="search"
+            placeholder="Find a setting"
+            aria-label="Find a setting"
+            aria-describedby="settings-search-count"
+            aria-keyshortcuts="Control+K"
             autocomplete="off"
+            spellcheck="false"
           />
-          <button id="enc-quarantine-submit" type="button" class="danger">
-            Quarantine Locked Data &amp; Restart
+          <button id="settings-search-clear" type="button" class="icon-btn" aria-label="Clear the search" hidden>
+            <svg class="i i-s" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-x" /></svg>
           </button>
         </div>
-      </details>
+        <div
+          id="control-center-tablist"
+          class="nav-list"
+          role="tablist"
+          aria-label="Settings pages"
+          aria-orientation="vertical"
+        >
+          <button id="cc-tab-companion" type="button" class="nav" role="tab" data-cc-tab="companion" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg>
+            <span>Astra</span>
+          </button>
+          <button id="cc-tab-voice" type="button" class="nav" role="tab" data-cc-tab="voice" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-voice" /></svg>
+            <span>Voice</span>
+          </button>
+          <button id="cc-tab-brain" type="button" class="nav" role="tab" data-cc-tab="brain" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gauge" /></svg>
+            <span>Brain &amp; speed</span>
+          </button>
+          <button id="cc-tab-memory" type="button" class="nav" role="tab" data-cc-tab="memory" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-memory" /></svg>
+            <span>Memory</span>
+          </button>
+          <button id="cc-tab-devices" type="button" class="nav" role="tab" data-cc-tab="devices" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-phone" /></svg>
+            <span>Phone &amp; devices</span>
+          </button>
+          <button id="cc-tab-safety" type="button" class="nav" role="tab" data-cc-tab="safety" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shield" /></svg>
+            <span>Privacy &amp; safety</span>
+          </button>
+          <button id="cc-tab-updates" type="button" class="nav" role="tab" data-cc-tab="updates" aria-controls="control-center-main" aria-selected="false">
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-update" /></svg>
+            <span>Updates &amp; backup</span>
+          </button>
+        </div>
+        <hr />
+        <label class="nav nav-fold">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders" /></svg>
+          <span>Advanced<span class="sub">For experts</span></span>
+          <input
+            id="advancedSettings"
+            type="checkbox"
+            class="visually-hidden"
+            aria-controls="advanced-tablist"
+          />
+          <svg class="i i-s fold-mark" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-down" /></svg>
+        </label>
+        <div
+          id="advanced-tablist"
+          class="nav-list advanced-only"
+          role="tablist"
+          aria-label="Advanced pages"
+          aria-orientation="vertical"
+        >
+          <button id="cc-tab-engine" type="button" class="nav nav-sub" role="tab" data-cc-tab="engine" aria-controls="control-center-main" aria-selected="false"><span>Models &amp; engines</span></button>
+          <button id="cc-tab-hearing" type="button" class="nav nav-sub" role="tab" data-cc-tab="hearing" aria-controls="control-center-main" aria-selected="false"><span>Hearing &amp; sight</span></button>
+          <button id="cc-tab-stores" type="button" class="nav nav-sub" role="tab" data-cc-tab="stores" aria-controls="control-center-main" aria-selected="false"><span>Memory &amp; sync</span></button>
+          <button id="cc-tab-tools" type="button" class="nav nav-sub" role="tab" data-cc-tab="tools" aria-controls="control-center-main" aria-selected="false"><span>Add-ons &amp; connections</span></button>
+          <button id="cc-tab-home" type="button" class="nav nav-sub" role="tab" data-cc-tab="home" aria-controls="control-center-main" aria-selected="false"><span>Home, games &amp; robots</span></button>
+          <button id="cc-tab-network" type="button" class="nav nav-sub" role="tab" data-cc-tab="network" aria-controls="control-center-main" aria-selected="false"><span>Other machines</span></button>
+          <button id="cc-tab-rules" type="button" class="nav nav-sub" role="tab" data-cc-tab="rules" aria-controls="control-center-main" aria-selected="false"><span>Rules &amp; checks</span></button>
+          <button id="cc-tab-developer" type="button" class="nav nav-sub" role="tab" data-cc-tab="developer" aria-controls="control-center-main" aria-selected="false"><span>Developer</span></button>
+          <button id="cc-tab-all" type="button" class="nav nav-sub" role="tab" data-cc-tab="all" aria-controls="control-center-main" aria-selected="false"><span>Everything on one page</span></button>
+        </div>
+        <button id="open-wizard" type="button" class="nav side-foot">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-undo" /></svg>
+          <span>Run set-up again</span>
+        </button>
+      </aside>
+
+      <main id="control-center-main" class="page" tabindex="-1">
+        <header class="page-head">
+          <h1 id="page-title">Settings</h1>
+          <p id="page-intro"></p>
+        </header>
+
+        <div id="notices" class="notices">
+          <div id="page-problem" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn" /></svg>
+            <div class="strip-words"><strong>This page could not be shown as it should</strong><p id="page-problem-why" class="why"></p></div>
+            <button id="page-problem-again" type="button">Try again</button>
+          </div>
+          <div id="encryption-recovery-banner" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-lock" /></svg>
+            <div class="strip-words">
+              <strong>Her memories are locked</strong>
+              <p id="enc-lock-reason" class="why"></p>
+            </div>
+            <button id="enc-retry-unlock" type="button">Try to unlock</button>
+            <details id="enc-more" class="strip-more">
+              <summary>Other ways in</summary>
+              <p id="enc-lock-files" class="why mcp-target"></p>
+              <form id="enc-recovery-form" class="enc-recovery-form" autocomplete="off">
+                <select id="enc-recovery-kind" aria-label="What you have">
+                  <option value="passphrase">My recovery password</option>
+                  <option value="key">My recovery key (ANRK1-…)</option>
+                </select>
+                <input
+                  id="enc-recovery-secret"
+                  type="password"
+                  maxlength="512"
+                  placeholder="Recovery password or key"
+                  aria-label="Recovery passphrase or ANRK1 recovery key"
+                  autocomplete="off"
+                />
+                <input
+                  id="enc-recovery-new-passphrase"
+                  type="password"
+                  maxlength="512"
+                  placeholder="A new password, if this PC has no keyring"
+                  aria-label="New passphrase for her data, needed when this computer has no usable keyring"
+                  autocomplete="new-password"
+                />
+                <button id="enc-recovery-submit" type="submit">Unlock</button>
+              </form>
+              <button id="enc-recovery-restore-backup" type="button" class="quiet">
+                Restore a backup…
+              </button>
+              <details id="enc-quarantine-details" class="enc-quarantine-details">
+                <summary>Set the locked data aside and start fresh</summary>
+                <p class="why">
+                  The locked files are moved into <code>quarantined-locked/</code>. Nothing is deleted. Type
+                  <code>RESET</code> to confirm.
+                </p>
+                <div class="enc-quarantine-row">
+                  <input
+                    id="enc-quarantine-confirm"
+                    type="text"
+                    maxlength="16"
+                    placeholder="Type RESET to confirm"
+                    aria-label="Type RESET to confirm quarantining locked data"
+                    autocomplete="off"
+                  />
+                  <button id="enc-quarantine-submit" type="button" class="danger">
+                    Set aside and restart
+                  </button>
+                </div>
+              </details>
+            </details>
+            <p id="enc-recovery-status" class="why" role="status" aria-live="polite"></p>
+          </div>
+          <div id="safe-mode-banner" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn" /></svg>
+            <div class="strip-words">
+              <strong>She started carefully</strong>
+              <p id="safe-mode-reason" class="why"></p>
+            </div>
+            <button id="clear-safe-mode" type="button">Back to normal</button>
+          </div>
+          <div id="restore-mixed-state-banner" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn" /></svg>
+            <div class="strip-words">
+              <strong>The backup was only partly restored</strong>
+              <p id="restore-mixed-state-message" class="why"></p>
+            </div>
+            <button id="dismiss-restore-mixed-state" type="button">Dismiss</button>
+          </div>
+          <div id="damaged-sealed-files-banner" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn" /></svg>
+            <div class="strip-words">
+              <strong>Some files were damaged</strong>
+              <p id="damaged-sealed-files-message" class="why"></p>
+            </div>
+          </div>
+          <div id="recovery-key-pending-banner" class="banner strip strip-care" role="alert" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-key" /></svg>
+            <div class="strip-words">
+              <strong>Save your recovery key</strong>
+              <p class="why">If this PC fails, only this key opens her memories again.</p>
+            </div>
+            <button id="enc-pending-show" type="button">Show key</button>
+            <div id="enc-pending-key-box" class="enc-key-box" hidden>
+              <code id="enc-pending-key-value" class="firewall-cmd"></code>
+              <p class="why">
+                Write it down or keep it in a password manager. It is shown here once and is never stored in
+                readable form.
+              </p>
+              <button id="enc-pending-ack" type="button">I have saved it</button>
+            </div>
+            <p id="enc-pending-status" class="why" role="status" aria-live="polite"></p>
+          </div>
+          <div id="download-banner" class="banner strip" role="status" aria-live="polite" hidden>
+            <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-update" /></svg>
+            <div class="strip-words">
+              <strong id="banner-dl-title">Downloading her brain</strong>
+              <progress id="banner-dl-bar" max="100" value="0" aria-label="Download"></progress>
+              <span id="banner-dl-stats" class="why"></span>
+            </div>
+            <button id="banner-dl-toggle" type="button">Pause</button>
+            <button id="banner-dl-stop" type="button" class="quiet" hidden>Cancel</button>
+            <button id="banner-dl-preview" type="button" class="quiet">See her meanwhile</button>
+          </div>
+          <button id="notices-more" type="button" class="link-btn" hidden></button>
+        </div>
+
+        <section id="search-results" class="search-results" aria-labelledby="search-results-title" hidden>
+          <h2 id="search-results-title" class="visually-hidden">Settings found</h2>
+          <p id="settings-search-count" class="why" role="status" aria-live="polite"></p>
+          <ul id="search-results-list" class="rows"></ul>
+          <button id="search-results-more" type="button" class="quiet" hidden>Show all</button>
+        </section>
+
+        <section id="sec-her" class="panel look">
+          <div class="look-her">
+            <img id="her-picture" class="look-picture" alt="" hidden />
+            <svg class="look-star" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg>
+          </div>
+          <div>
+            <h2 id="her-name">Astra Navi</h2>
+            <p id="her-since">Keep her as she is, or bring a character of your own.</p>
+            <div class="backup-actions">
+              <button id="her-look-open" type="button">Change her look</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-appearance" class="panel">
+          <h2>How everything looks</h2>
+          <div class="rows">
+            <div id="slot-appearance" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-character" class="panel">
+          <h2>You and her</h2>
+          <div class="rows">
+            <div id="slot-character-top" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-watch" class="panel">
+          <h2>Her day</h2>
+          <div class="rows">
+            <div id="slot-watch-switches" class="cc-panel-slot"></div>
+            <details id="rituals" class="fold">
+              <summary>Small rituals</summary>
+              <div class="fold-in">
+                <div id="daily-rituals-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-desktop" class="panel">
+          <h2>On your desktop</h2>
+          <div class="rows">
+            <div id="slot-desktop" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-look" class="panel">
+          <h2>Her look</h2>
+          <div class="rows">
+            <div id="slot-character-look" class="cc-panel-slot"></div>
+            <details id="avatar-studio" class="fold">
+              <summary>Avatar studio</summary>
+              <div class="fold-in">
+                <div id="avatar-studio-root" class="cc-mount-anchor" data-mount-owner="p6-avatar-studio"></div>
+                <div id="anpack-importer-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-voice" class="panel">
+          <h2>How she speaks and listens</h2>
+          <div class="rows">
+            <div id="slot-voice-core" class="cc-panel-slot"></div>
+            <details id="voice-check" class="fold">
+              <summary>Microphone and sound check</summary>
+              <div class="fold-in">
+                <div id="voice-live-root" class="cc-mount-anchor" data-mount-owner="p4-voice"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-words" class="panel">
+          <h2>Words she knows</h2>
+          <div class="rows">
+            <div id="slot-vocabulary" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-subtitles" class="panel">
+          <h2>Subtitles</h2>
+          <div class="rows">
+            <div id="slot-subtitles" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-mind" class="panel">
+          <h2>Her brain</h2>
+          <p id="desktop-session-notice" class="why" hidden></p>
+          <div id="brain-choices" class="choices" role="radiogroup" aria-label="Her brain"></div>
+          <div id="brain-offer" class="strip" hidden>
+            <p id="brain-choice-note" class="strip-words" role="status" aria-live="polite"></p>
+            <button id="brain-get" type="button">Download it</button>
+          </div>
+          <div class="rows">
+            <div class="row setting" id="faster-replies-row" hidden>
+              <span class="what">Faster replies</span>
+              <button id="faster-replies-change" type="button" class="quiet" hidden></button>
+              <span id="faster-replies-detail" class="why" role="status" aria-live="polite"></span>
+            </div>
+            <details id="brain-more" class="fold">
+              <summary>Technical details</summary>
+              <div class="fold-in">
+                <label class="row setting" id="local-brain-row">
+                  <span class="what">Brain, by name</span>
+                  <select id="brain"></select>
+                  <span class="why">Also Extra Large and models of your own.</span>
+                </label>
+                <label class="row">
+                  <span class="what">Inference backend</span>
+                  <select id="inf-provider">
+                    <option value="local">Built-in local model (default — stays on this PC)</option>
+                    <option value="openai-compatible">
+                      OpenAI-compatible server (Ollama, LM Studio, llama-server, LAN PC)
+                    </option>
+                  </select>
+                  <span id="inf-locality-badge" class="mcp-badge mcp-badge-ok">100% Local on this PC</span>
+                  <span id="inf-locality-note" class="why"></span>
+                </label>
+                <label class="row" id="local-engine-row">
+                  <span class="what">Local inference engine</span>
+                  <select id="inf-localEngine">
+                    <option value="auto">Auto (promotes managed llama-server when installed, else node-llama-cpp)</option>
+                    <option value="llama-server">Managed llama-server (loopback HTTP + MTP / KV compression)</option>
+                    <option value="node-llama-cpp">Built-in node-llama-cpp (in-process GGUF)</option>
+                  </select>
+                  <span class="why">Chooses how local GGUF models execute when Inference backend is set to local.</span>
+                </label>
+                <div id="inf-remote-group" class="mcp-group" hidden>
+                  <label class="row">
+                    <span class="what">Server preset</span>
+                    <select id="inf-preset">
+                      <option value="ollama">Ollama (http://127.0.0.1:11434/v1)</option>
+                      <option value="lm-studio">LM Studio (http://127.0.0.1:1234/v1)</option>
+                      <option value="llama-server">llama-server (http://127.0.0.1:8080/v1)</option>
+                      <option value="vllm">vLLM (https://127.0.0.1:8000/v1)</option>
+                      <option value="sglang">SGLang (https://127.0.0.1:30000/v1)</option>
+                      <option value="vllm-omni">vLLM-Omni (https://127.0.0.1:8091/v1)</option>
+                      <option value="custom">Custom OpenAI-compatible server</option>
+                    </select>
+                  </label>
+                  <div id="slot-mind-remote-fields" class="cc-panel-slot"></div>
+                </div>
+                <label class="row setting switch">
+                  <span class="what">Use less graphics memory (experimental)</span>
+                  <input id="leanMemory" type="checkbox" />
+                  <span class="why"
+                    >Holds the conversation more compactly. Only for her built-in brains.
+                    Changing it stops her reply and reloads her brain.</span
+                  >
+                </label>
+                <label class="row setting switch">
+                  <span class="what">Offer her only the tools a message needs (experimental)</span>
+                  <input id="fittingTools" type="checkbox" />
+                  <span class="why"
+                    >She holds about a third less in mind, which leaves more room for a
+                    long conversation and makes her first reply after waking quicker. If
+                    she says she cannot do something she is then given every tool and
+                    tries once more.</span
+                  >
+                </label>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-games" class="panel">
+          <h2>While you play</h2>
+          <div class="rows">
+            <label class="row setting switch">
+              <span class="what">Make room for the game</span>
+              <input id="yieldToGames" type="checkbox" />
+              <span class="why"
+                >She gives the graphics memory back while a game is running and wakes
+                up again after it. When she picks her brain herself, she takes the
+                small one if it fits beside the game.</span
+              >
+            </label>
+            <label class="row setting switch">
+              <span class="what">Stay quiet until I'm done</span>
+              <input id="quietInGames" type="checkbox" />
+              <span class="why"
+                >What she would bring up by herself waits until the game is over.
+                Reminders you set still reach you at once, as a plain notice.</span
+              >
+            </label>
+          </div>
+        </section>
+
+        <section id="sec-rest" class="panel">
+          <h2>The rest of the day</h2>
+          <div class="rows">
+            <div id="slot-mind-language" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-helper-models" class="panel">
+          <h2>Helper models</h2>
+          <p class="note">
+            Small models beside her brain: her voice, her ears, seeing the screen,
+            finding notes by meaning. Each is downloaded from Hugging Face only after
+            you allow that one here; switching a feature on does not download anything.
+          </p>
+          <div class="rows">
+            <div id="helper-models-list" class="wiz-services"></div>
+            <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
+          </div>
+        </section>
+
+        <section id="sec-memory" class="panel">
+          <h2>What she remembers</h2>
+          <p class="note">
+            Her notes are stored on this computer and withheld from online services by
+            default. Pin, correct or forget any of them. <strong>Why?</strong> shows
+            where one came from.
+          </p>
+          <div class="rows">
+            <div id="slot-memory-top" class="cc-panel-slot"></div>
+            <details id="projects" class="fold">
+              <summary>Projects she watches</summary>
+              <div class="fold-in">
+                <div id="project-watch-root" class="cc-mount-anchor"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-conversations" class="panel">
+          <h2>Past conversations</h2>
+          <div class="rows">
+            <div id="slot-conversations" class="cc-panel-slot"></div>
+            <div id="memory-forget-quick-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
+          </div>
+        </section>
+
+        <section id="sec-agenda" class="panel">
+          <h2>Calendars</h2>
+          <p class="note">
+            Calendars of yours that she may read: a calendar file on this PC, or the
+            private address your calendar service gives out for sharing (an iCal or ICS
+            link). She only reads them. An address is asked at most every 15 minutes,
+            and nothing is sent anywhere else.
+          </p>
+          <div class="rows">
+            <ul id="calendars" class="devices"></ul>
+            <form id="calendar-form" class="machine-form" autocomplete="off">
+              <label class="row setting">
+                <span class="what">Add a calendar</span>
+                <input id="calendar-name" type="text" maxlength="40" placeholder="Work" required />
+                <span class="why">What you call it. She names it when she tells you what is on.</span>
+              </label>
+              <label class="row setting">
+                <span class="what">Where it is</span>
+                <input
+                  id="calendar-source"
+                  type="text"
+                  maxlength="500"
+                  placeholder="/home/you/calendar.ics or https://…"
+                  spellcheck="false"
+                  required
+                />
+                <span class="why"
+                  >A file's full path, or an https address. The address is kept in her settings file on
+                  this PC and is not shown again.</span
+                >
+              </label>
+              <div class="row setting">
+                <span class="what"></span>
+                <button id="calendar-add" type="submit">Add it</button>
+                <span id="calendar-note" class="why" role="status" aria-live="polite"></span>
+              </div>
+            </form>
+            <label class="row setting">
+              <span class="what">Say so before something starts</span>
+              <select id="headsUpMinutes">
+                <option value="0">Never</option>
+                <option value="5">5 minutes before</option>
+                <option value="10">10 minutes before</option>
+                <option value="15">15 minutes before</option>
+                <option value="30">30 minutes before</option>
+                <option value="60">An hour before</option>
+              </select>
+              <span class="why">For things with a time, from your calendars and her own list.</span>
+            </label>
+          </div>
+        </section>
+
+        <section id="sec-lessons" class="panel">
+          <h2 id="lessons-title">Lessons</h2>
+          <div class="rows">
+            <div id="slot-lessons" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-scrapbook" class="panel">
+          <h2>Your time together</h2>
+          <div class="rows">
+            <details id="scrapbook" class="fold">
+              <summary>Pictures and stories you kept</summary>
+              <div class="fold-in">
+                <div id="scrapbook-timeline-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-devices" class="panel">
+          <h2>Use her on my phone</h2>
+          <div class="rows">
+            <label class="row setting switch">
+              <span class="what">Let my other devices talk to her</span>
+              <input id="station" type="checkbox" />
+              <span id="station-note" class="why"></span>
+            </label>
+            <div id="station-pairing" class="pairing" hidden>
+              <div id="pair-needs-signin" class="strip strip-care" hidden>
+                <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-key" /></svg>
+                <div class="strip-words">
+                  <strong>First, a name and a password</strong>
+                  <p class="why">Your phone asks for them, so that nobody else can use her.</p>
+                </div>
+                <button id="pair-open-signin" type="button">Choose them</button>
+              </div>
+              <span id="pair-kind" class="segments" role="radiogroup" aria-label="Which phone">
+                <label><input type="radio" name="pair-kind" value="android" checked />Android app</label>
+                <label><input type="radio" name="pair-kind" value="browser" />iPhone, or any browser</label>
+              </span>
+              <ol id="pair-steps" class="steps">
+                <li><span id="pair-step-1"></span></li>
+                <li><span id="pair-step-2"></span></li>
+                <li><span id="pair-step-3"></span></li>
+              </ol>
+              <button id="pair" type="button">Show a pairing code</button>
+              <div id="pair-qr" class="pair-qr" hidden>
+                <div id="pair-qr-svg" class="pair-qr-svg"></div>
+                <div class="pair-qr-words">
+                  <span id="pair-qr-caption" class="why"></span>
+                  <strong id="pair-code" class="pair-code" role="status" aria-live="polite"></strong>
+                  <span id="pair-code-until" class="why"></span>
+                </div>
+              </div>
+              <details id="pair-other" class="fold">
+                <summary>Type the address instead</summary>
+                <div class="fold-in">
+                  <p id="pair-address" class="why"></p>
+                  <p id="pair-fingerprint" class="why"></p>
+                </div>
+              </details>
+              <details id="pair-firewall-help" class="fold pair-firewall-help">
+                <summary>The phone can&apos;t connect?</summary>
+                <div class="fold-in">
+                  <p id="pair-firewall-text" class="why"></p>
+                  <div class="firewall-cmd-row">
+                    <code id="pair-firewall-cmd" class="firewall-cmd"></code>
+                    <button id="pair-firewall-copy" type="button" class="quiet">Copy command</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+            <div id="slot-paired-devices" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-signin" class="panel">
+          <h2>Signing in on your phone</h2>
+          <div class="rows">
+            <div id="signin" class="signin">
+              <div id="slot-sign-in" class="cc-panel-slot"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-more-devices" class="panel">
+          <h2>More devices</h2>
+          <div class="rows">
+            <div class="row setting">
+              <span class="what">Your other computers</span>
+              <button id="cc-jump-machines" type="button" class="quiet">Open</button>
+              <span class="why">Computers she may do work on for you.</span>
+            </div>
+            <div class="row setting">
+              <span class="what">The same memories on two PCs</span>
+              <button id="cc-jump-lan-sync" type="button" class="quiet">Open</button>
+              <span class="why">Through your own network, with nothing online in between.</span>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-safety-overview" class="panel">
+          <h2>What she may do</h2>
+          <p id="posture-active-label" class="why"></p>
+          <div id="posture-presets" class="choices posture-presets">
+            <button type="button" class="choice posture-btn" data-posture="companion" aria-pressed="false">
+              <strong class="posture-title">Just with you</strong>
+              <span class="posture-desc sub">Talk, voice and tools. She asks before she acts and watches nothing.</span>
+            </button>
+            <button type="button" class="choice posture-btn" data-posture="desktop-helper" aria-pressed="false">
+              <strong class="posture-title">Beside you</strong>
+              <span class="posture-desc sub">She also knows which window you are in and hears what this PC plays. She still asks before she acts.</span>
+            </button>
+            <button type="button" class="choice posture-btn" data-posture="full-ship-ai" aria-pressed="false">
+              <strong class="posture-title">At the controls</strong>
+              <span class="posture-desc sub">She also reads notifications and may work inside your programs. You are asked for each program.</span>
+            </button>
+          </div>
+          <div class="rows">
+            <div id="slot-safety-hands" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-senses" class="panel">
+          <h2>What she may see and hear</h2>
+          <div class="rows">
+            <div id="slot-senses-top" class="cc-panel-slot"></div>
+            <label class="row setting switch">
+              <span class="what">She may read desktop notifications</span>
+              <input id="readNotices" type="checkbox" />
+              <span class="why"
+                >She can then say what a notification was and what you missed. They are kept in memory
+                only and never saved. Password managers, wallets and sign-in prompts are not read.</span
+              >
+            </label>
+            <label class="row setting">
+              <span class="what">Never read notifications from</span>
+              <input
+                id="noticesSkip"
+                type="text"
+                placeholder="signal, thunderbird"
+                autocomplete="off"
+              />
+              <span class="why">With commas between them. They are added to the built-in list.</span>
+            </label>
+            <div id="slot-senses-bottom" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-online" class="panel">
+          <h2>What goes online</h2>
+          <div class="rows">
+            <div id="slot-offline" class="cc-panel-slot"></div>
+            <details id="sec-search" class="fold">
+              <summary>Looking things up</summary>
+              <div class="fold-in">
+                <p class="note">
+                She searches Wikipedia, Stack Overflow and other open sources without any
+                account. A search engine of your own makes her answers wider. Both are
+                optional.
+                </p>
+                <label class="row">
+                  <span class="what">Your own SearXNG</span>
+                  <input
+                    id="searxngUrl"
+                    type="url"
+                    placeholder="http://localhost:8888"
+                    autocomplete="off"
+                  />
+                </label>
+                <label class="row">
+                  <span class="what">Brave Search key</span>
+                  <input id="braveApiKey" type="password" autocomplete="off" />
+                  <span id="brave-note" class="why"></span>
+                </label>
+                <label class="row" id="brave-limit-row" hidden>
+                  <span class="what">Brave searches a month, at most</span>
+                  <input id="braveMonthlyLimit" type="number" min="0" max="1000000" step="100" />
+                  <span id="brave-used" class="why"></span>
+                </label>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section id="sec-record" class="panel">
+          <h2>What she did</h2>
+          <div class="rows">
+            <div id="slot-record" class="cc-panel-slot"></div>
+            <div id="safety-grants-undo-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
+          </div>
+        </section>
+
+        <section id="sec-presence" class="panel">
+          <h2>When you leave</h2>
+          <div class="rows">
+            <div id="slot-presence-lock" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-updates" class="panel">
+          <h2>This version</h2>
+          <div class="rows">
+            <div id="slot-updates" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-backup" class="panel">
+          <h2>Backup, and moving to another PC</h2>
+          <div class="rows">
+            <div id="slot-backup" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-recovery" class="panel">
+          <h2>If this PC fails</h2>
+          <div class="rows">
+            <div id="slot-recovery" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-support" class="panel">
+          <h2>When something is wrong</h2>
+          <div class="rows">
+            <div id="slot-support" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-engine" class="panel">
+          <h2>Her brain's engine</h2>
+          <div class="plain-rows">
+            <div id="slot-mind-vram" class="cc-panel-slot"></div>
+            <div id="slot-compute-sentinel" class="cc-panel-slot"></div>
+            <div id="roadmap-v3-runtime-root" class="cc-mount-anchor" data-mount-owner="roadmap-v3-runtime"></div>
+          </div>
+        </section>
+
+        <section id="sec-custom-models" class="panel">
+          <h2>Models of your own</h2>
+          <div class="plain-rows">
+            <div id="custom-brain-panel" class="mcp-group">
+              <h3>Custom &amp; HuggingFace Models (BYO)</h3>
+              <p class="note">
+                Import single or multi-part split GGUFs (<code>-00001-of-NNNNN.gguf</code>) from
+                <code>huggingface.co</code>, bind a local <code>.gguf</code> on disk, or connect an
+                enterprise OpenAI-compatible server. Zero background fetches: every Hugging Face import
+                requires explicit inspection and confirmation first.
+              </p>
+              <p id="custom-brain-status" class="why" role="status" aria-live="polite"></p>
+              <div id="slot-mind-custom-hf-form" class="cc-panel-slot"></div>
+              <div id="custom-hf-preview" class="banner banner-column" role="region" aria-label="HuggingFace preflight preview" hidden>
+                <div class="mcp-head">
+                  <strong id="custom-hf-preview-title"></strong>
+                  <span id="custom-hf-preview-fit-badge" class="mcp-badge mcp-badge-off"></span>
+                </div>
+                <p id="custom-hf-preview-meta" class="why"></p>
+                <ul
+                  id="custom-hf-preview-shards"
+                  class="machines"
+                  aria-label="Resolved GGUF shards"
+                ></ul>
+                <ul
+                  id="custom-hf-preview-warnings"
+                  class="machines"
+                  aria-label="HuggingFace preflight warnings"
+                  hidden
+                ></ul>
+                <p id="custom-hf-consent-summary" class="why"></p>
+              </div>
+              <div id="slot-mind-custom-after" class="cc-panel-slot"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-routing" class="panel">
+          <h2>Online models</h2>
+          <div class="plain-rows">
+            <div id="cloud-cascade-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
+          </div>
+        </section>
+
+        <section id="sec-vision" class="panel">
+          <h2>How she reads the screen</h2>
+          <div class="rows">
+            <div id="slot-vision" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-hearing" class="panel">
+          <h2>Turn taking and voice</h2>
+          <div class="plain-rows">
+            <div id="slot-smart-turn" class="cc-panel-slot"></div>
+            <div id="slot-realtime-reflex" class="cc-panel-slot"></div>
+            <div id="slot-proactivity-adaptation" class="cc-panel-slot"></div>
+            <div id="voice-technical-root" class="cc-mount-anchor" data-mount-owner="p4-voice"></div>
+          </div>
+        </section>
+
+        <section id="sec-stores" class="panel">
+          <h2>Connectors, dreaming and sync</h2>
+          <div class="plain-rows">
+            <div id="slot-memory-bottom" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-stores-more" class="panel">
+          <h2>Memory layers and recovery</h2>
+          <div class="plain-rows">
+            <div id="slot-memory-os-privacy" class="cc-panel-slot"></div>
+            <div id="slot-sovereign-recovery" class="cc-panel-slot"></div>
+            <div id="slot-memory-v7" class="cc-panel-slot"></div>
+            <div id="slot-dreaming3-compartments" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-mcp" class="panel">
+          <h2>External MCP tools</h2>
+          <p class="note">
+            Connect local or private-LAN Model Context Protocol (MCP) servers (such as Home
+            Assistant, Obsidian, or local developer tools). Every tool asks your permission by
+            default, and all MCP responses are treated as untrusted outside text.
+          </p>
+          <div class="plain-rows">
+            <p id="mcp-semantic-status" class="why" role="status" aria-live="polite"></p>
+            <div id="mcp-directory-root" class="cc-mount-anchor" data-mount-owner="p2-mcp-directory-mobile"></div>
+            <div id="slot-mcp-body" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-plugins" class="panel">
+          <h2>Plugin connections</h2>
+          <p class="note">
+            Some plugins connect to a service you run, such as Home Assistant or OBS. Set its
+            address here, and its token if it needs one. A plugin can reach only the addresses
+            shown under it, and only after you approve it with those addresses shown. Saving a
+            connection does not approve the plugin. WebAssembly plugins (<code>runtime: "wasm"</code>)
+            run cross-platform on Linux, Windows, and macOS inside Wasmtime 46+ (WASI 0.3) with
+            manifest-mirrored capabilities; native JS plugins are Linux-only (rootless bubblewrap
+            <code>bwrap</code>).
+          </p>
+          <div class="plain-rows">
+            <p id="plugins-sandbox-status" class="why" role="status"></p>
+            <p id="plugins-status" class="why" role="status" aria-live="polite"></p>
+            <ul id="plugins-list" class="machines"></ul>
+            <div id="wasm-community-keys-root" class="cc-mount-anchor" data-mount-owner="p2-wasm-community-plugins"></div>
+            <div id="slot-plugins-formal-badges" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-listeners" class="panel">
+          <h2>Local &amp; LAN Listeners (Off by default)</h2>
+          <p class="note">
+            All external network listeners are disabled by default. Local API (strictly read-only) and
+            MCP HTTP Server are restricted to loopback (<code>127.0.0.1</code> / <code>::1</code>).
+            A2A and Wyoming allow private LAN binding only with explicit LAN opt-in.
+          </p>
+          <div class="rows">
+            <div id="listener-token-once" class="banner" role="status" hidden>
+              <p id="listener-token-once-label"></p>
+              <code id="listener-token-once-value"></code>
+              <button id="listener-token-once-dismiss" type="button" class="quiet">Hide</button>
+            </div>
+
+            <div id="slot-listeners" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-import" class="panel">
+          <h2>Skills, and moving in from OpenClaw or Hermes</h2>
+          <div class="plain-rows">
+            <div id="slot-character-bottom" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-games-officer" class="panel">
+          <h2>Tactical officer</h2>
+          <div class="plain-rows">
+            <div id="slot-tactical" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-home" class="panel">
+          <h2>Smart home and rooms</h2>
+          <div class="plain-rows">
+            <div id="slot-smart-home-matter" class="cc-panel-slot"></div>
+            <div id="slot-household-rooms" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-robots" class="panel">
+          <h2>Robots, VR and moving between devices</h2>
+          <div class="plain-rows">
+            <div id="slot-continuity-reachy" class="cc-panel-slot"></div>
+            <div id="slot-vrm-xr-continuity" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-machines" class="panel">
+          <h2>Your other machines</h2>
+          <div class="plain-rows">
+            <div id="slot-machines" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-mesh" class="panel">
+          <h2>Away from home (Tailscale)</h2>
+          <div class="plain-rows">
+            <div id="tailscale-mesh-wizard-root" class="cc-mount-anchor" data-mount-owner="dd0b2e91"></div>
+          </div>
+        </section>
+
+        <section id="sec-self-repair" class="panel">
+          <h2>Self-repair</h2>
+          <div class="rows">
+            <div id="slot-self-repair" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-agency" class="panel">
+          <h2>Rules she follows</h2>
+          <div class="plain-rows">
+            <div id="agency-controls-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
+            <div id="slot-truthfulness-calibration" class="cc-panel-slot"></div>
+            <div id="slot-flourishing-boundaries" class="cc-panel-slot"></div>
+          </div>
+        </section>
+
+        <section id="sec-developer" class="panel">
+          <h2>Developer / X-Ray &amp; Diagnostics</h2>
+          <p class="note">
+            Turn X-Ray, audio calibration, <code>astra doctor</code>, reply traces and
+            update diagnostics.
+          </p>
+          <div class="plain-rows">
+            <div class="row">
+              <span class="what">Turn X-Ray &amp; traces</span>
+              <div class="backup-actions">
+                <button id="cc-jump-traces" type="button" class="quiet">Open Reply Traces</button>
+                <button id="cc-jump-support-bundle" type="button" class="quiet">
+                  Open Support Bundle
+                </button>
+              </div>
+              <span class="why"
+                >Run <code>astra doctor</code> (or <code>astra doctor --fix</code> for safe socket,
+                stale download, cache, and permission repairs) from any terminal.</span
+              >
+            </div>
+            <div id="turn-xray-root" class="cc-mount-anchor"></div>
+            <div id="audio-calibration-root" class="cc-mount-anchor"></div>
+            <div id="doctor-status-root" class="cc-mount-anchor"></div>
+            <label class="row setting switch">
+              <span class="what">Keep a record of each reply on this computer</span>
+              <input id="keepTraces" type="checkbox" />
+              <span class="why"
+                >Written to a file in her data folder, where only you can read it. It
+                holds what you asked and what she answered, so it is as private as
+                your conversations, and "Forget them all" erases it too. The text of
+                notifications is never in it. It is what <code>npm run
+                export-pairs</code> reads.</span
+              >
+            </label>
+            <details id="traces-block" class="traces">
+              <summary>Why did she do that?</summary>
+              <p class="note">
+                Her last replies since she was started, newest first: which tools she was offered, what
+                she called and how each call ended, and where the app's own checks sent her back.
+              </p>
+              <div class="traces-bar">
+                <button id="traces-refresh" type="button">Refresh</button>
+                <span id="traces-note" class="why" role="status" aria-live="polite"></span>
+              </div>
+              <ol id="traces" class="trace-list"></ol>
+            </details>
+            <div id="slot-updates-diagnostics" class="cc-panel-slot"></div>
+          </div>
+        </section>
+        <footer>
+          Astra Navi Desktop &mdash; Open-source, local-first AI companion. Inference stays on your computer unless you opt into a LAN or cloud provider.
+        </footer>
+      </main>
     </div>
 
-    <div id="download-banner" class="banner download-banner" role="status" aria-live="polite" hidden>
-      <div class="download-banner-info">
-        <strong id="banner-dl-title">Downloading local AI brain…</strong>
-        <progress id="banner-dl-bar" max="100" value="0"></progress>
-        <span id="banner-dl-stats" class="why"></span>
-      </div>
-      <div class="download-banner-actions">
-        <button id="banner-dl-toggle" type="button">Pause</button>
-        <button id="banner-dl-preview" type="button" class="quiet">Preview Avatar</button>
-      </div>
+    <div class="toast">
+      <p id="saved" class="saved" role="status" aria-live="polite"></p>
+      <button id="saved-again" type="button" class="quiet" hidden></button>
     </div>
 
     <section
@@ -152,795 +1048,149 @@
       hidden
     >
       <div class="wizard-card">
-        <header class="wizard-head">
-          <h2 id="wiz-dialog-title">Astra Navi Guided Setup</h2>
-          <p id="wiz-step-indicator" class="why">Step 1 of 4</p>
-        </header>
-
-        <div id="wiz-step-1" class="wiz-step">
-          <h3>1. Hardware &amp; Brain</h3>
-          <p id="wiz-hw-summary" class="note">Checking your graphics card, memory, and free disk space…</p>
-          <p id="wiz-hw-reason" class="why"></p>
-          <details id="wiz-hw-tech-details" class="why" hidden>
-            <summary>Technical details</summary>
-            <p id="wiz-hw-tech-reason" class="why"></p>
-          </details>
-          <p id="wiz-disk-status" class="why" role="status"></p>
-          <div class="row">
-            <span class="what">Brain tier</span>
-            <select id="wiz-brain-select" aria-label="Brain tier"></select>
-            <button id="wiz-use-recommended" type="button">Download &amp; Prepare Brain</button>
-            <button id="wiz-hw-refresh" type="button" class="quiet">Re-probe</button>
-          </div>
-          <div id="wiz-download-box" class="wiz-download-box" hidden>
-            <div class="wiz-dl-top">
-              <strong id="wiz-dl-label">Preparing download…</strong>
-              <button id="wiz-dl-toggle" type="button">Pause</button>
-            </div>
-            <progress id="wiz-dl-bar" max="100" value="0"></progress>
-            <p id="wiz-dl-stats" class="why"></p>
-          </div>
-          <div class="wiz-explore-row">
-            <span class="why">You can explore the app while weights download:</span>
-            <button id="wiz-preview-avatar" type="button" class="quiet">Preview 3D Avatar</button>
-          </div>
-          <div id="slot-onboarding-v61" class="cc-panel-slot"></div>
+        <div class="setup-her">
+          <img id="wiz-picture" class="setup-picture" alt="" hidden />
+          <svg class="look-star" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg>
         </div>
+        <div class="setup-words">
+          <header class="wizard-head">
+            <h2 id="wiz-dialog-title" class="visually-hidden">Set-up</h2>
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <p id="wiz-step-indicator" class="why">Step 1 of 4</p>
+          </header>
 
-        <div id="wiz-step-2" class="wiz-step" hidden>
-          <h3>2. Character &amp; Voice</h3>
-          <p class="note">
-            Ships with the built-in <strong>Astra Navi</strong> 3D navigator. You can also import your
-            own <code>.vrm</code> / <code>.pmx</code> / <code>.pmd</code> model at any time without
-            waiting for brain weights.
-          </p>
-          <div class="row">
-            <span class="what">Avatar model</span>
-            <button id="wiz-import-avatar" type="button">Import VRM / PMX Avatar…</button>
-            <span class="why">Supports VRoid Studio <code>.vrm</code> 1.0 and MMD <code>.pmx</code> models.</span>
-          </div>
-          <label class="row">
-            <span class="what">Language</span>
-            <select id="wiz-language"></select>
-          </label>
-          <div class="row">
-            <span class="what">Voice preset</span>
-            <select id="wiz-voice" aria-label="Voice preset"></select>
-            <button id="wiz-voice-preview" type="button">Play sample</button>
-            <span id="wiz-voice-status" class="why" role="status"></span>
-          </div>
-        </div>
-
-        <div id="wiz-step-3" class="wiz-step" hidden>
-          <h3>3. Wake Word &amp; Local Tools</h3>
-          <label class="row switch">
-            <input id="wiz-always-listening" type="checkbox" />
-            <span class="what">Hands-free wake word ("Astra")</span>
-            <span class="why"
-              >Checked on this computer. Her speech models are downloaded only when you allow them
-              below.</span
-            >
-          </label>
-          <p class="note">
-            Helper models: each is downloaded from Hugging Face only after you allow that one.
-            Switching a feature on does not download anything, and you can allow them later in
-            Settings.
-          </p>
-          <div id="wiz-helper-models" class="wiz-services"></div>
-          <p id="wiz-helper-models-note" class="why" role="status" aria-live="polite"></p>
-          <div id="wiz-bootstrap-list" class="wiz-services"></div>
-          <p id="wiz-bootstrap-note" class="why" role="status"></p>
-        </div>
-
-        <div id="wiz-step-4" class="wiz-step" hidden>
-          <h3>4. Safety &amp; Ready Check</h3>
-          <p class="note">
-            Local-first defaults: prompts stay on this computer unless you opt into an external/LAN
-            provider, mutating actions ask first, and experimental options stay off until enabled.
-          </p>
-          <div class="row">
-            <span class="what">Policy audit</span>
-            <span id="wiz-audit-badge" class="audit-badge">Checking…</span>
-            <button id="wiz-audit-rerun" type="button" class="quiet">Re-check</button>
-          </div>
-          <ul id="wiz-audit-findings" class="why"></ul>
-          <p id="wiz-finish-note" class="why" role="status" aria-live="polite"></p>
-        </div>
-
-        <footer class="wizard-foot">
-          <div class="wizard-left-actions">
-            <button id="wiz-minimize" type="button" class="quiet">Minimize to explore Settings</button>
-            <button id="wiz-skip" type="button" class="quiet">Close</button>
-          </div>
-          <div class="wizard-nav">
-            <button id="wiz-prev" type="button" class="quiet">Back</button>
-            <button id="wiz-next" type="button">Next</button>
-            <button id="wiz-finish" type="button" hidden>Finish &amp; Launch</button>
-          </div>
-        </footer>
-      </div>
-    </section>
-
-    <section id="quick-setup-bar" class="quick-setup-bar" aria-label="Search settings and posture presets">
-      <div class="search-bar-row">
-        <input
-          id="settings-search"
-          type="search"
-          placeholder="Search settings (voice, GPU, firewall, VRM, microphone, backup…)"
-          aria-label="Search settings"
-          autocomplete="off"
-        />
-        <button id="settings-search-clear" type="button" class="quiet" hidden>Clear</button>
-      </div>
-      <p id="settings-search-count" class="why" role="status" aria-live="polite"></p>
-      <div class="posture-wrap">
-        <div class="posture-head">
-          <strong>Quick Posture Presets</strong>
-          <span id="posture-active-label" class="why">Active: Custom</span>
-        </div>
-        <div id="posture-presets" class="posture-presets">
-          <button type="button" class="posture-btn" data-posture="companion" aria-pressed="false">
-            <span class="posture-title">Companion</span>
-            <span class="posture-desc">Chat, voice &amp; tools (on ask) · watchers off</span>
-          </button>
-          <button type="button" class="posture-btn" data-posture="desktop-helper" aria-pressed="false">
-            <span class="posture-title">Desktop Helper</span>
-            <span class="posture-desc">+ Screen, audio &amp; calendar</span>
-          </button>
-          <button type="button" class="posture-btn" data-posture="full-ship-ai" aria-pressed="false">
-            <span class="posture-title">Full Ship AI</span>
-            <span class="posture-desc">+ Hands, notices &amp; advanced controls</span>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <p id="saved" class="saved" role="status" aria-live="polite"></p>
-
-    <section
-      id="cc-quick-jump-overlay"
-      class="cc-quick-jump-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="cc-quick-jump-title"
-      hidden
-    >
-      <div class="cc-quick-jump-card">
-        <div class="cc-quick-jump-head">
-          <strong id="cc-quick-jump-title">Quick Jump — Control Center</strong>
-          <button
-            id="cc-quick-jump-close"
-            type="button"
-            class="quiet"
-            aria-label="Close quick jump palette"
-          >
-            Esc
-          </button>
-        </div>
-        <input
-          id="cc-quick-jump-input"
-          type="search"
-          placeholder="Search all 6 tabs, sections & settings (voice, VRAM, plugins, Tailscale, X-Ray…)"
-          aria-label="Quick jump across Control Center tabs and sections"
-          autocomplete="off"
-        />
-        <div
-          id="cc-quick-jump-list"
-          class="cc-quick-jump-list"
-          role="listbox"
-          aria-label="Quick jump results"
-        ></div>
-        <p id="cc-quick-jump-empty" class="why" role="status" aria-live="polite" hidden>
-          No matching tabs, sections, or settings.
-        </p>
-      </div>
-    </section>
-
-    <div class="control-center-shell">
-      <aside id="control-center-sidebar" class="cc-sidebar" aria-label="Control Center categories">
-        <div class="cc-sidebar-head">
-          <strong>Control Center</strong>
-          <p id="cc-active-tab-label" class="why">All Control Center sections</p>
-        </div>
-        <div
-          id="control-center-tablist"
-          class="cc-tablist"
-          role="tablist"
-          aria-label="Control Center tabs"
-          aria-orientation="vertical"
-        >
-          <button
-            id="cc-tab-all"
-            type="button"
-            class="cc-tab is-active"
-            role="tab"
-            data-cc-tab="all"
-            aria-controls="control-center-main"
-            aria-selected="true"
-          >
-            <span class="cc-tab-title">All Sections</span>
-            <span class="cc-tab-desc">Full overview across tabs</span>
-          </button>
-          <button
-            id="cc-tab-companion"
-            type="button"
-            class="cc-tab"
-            role="tab"
-            data-cc-tab="companion"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Companion</span>
-            <span class="cc-tab-desc">Avatar, voice, postures &amp; rituals</span>
-          </button>
-          <button
-            id="cc-tab-brain"
-            type="button"
-            class="cc-tab"
-            role="tab"
-            data-cc-tab="brain"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Brain &amp; Performance</span>
-            <span class="cc-tab-desc">VRAM budget, BYO HF &amp; routing</span>
-          </button>
-          <button
-            id="cc-tab-memory"
-            type="button"
-            class="cc-tab"
-            role="tab"
-            data-cc-tab="memory"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Memory &amp; Files</span>
-            <span class="cc-tab-desc">Memory manager, forget &amp; connectors</span>
-          </button>
-          <button
-            id="cc-tab-devices"
-            type="button"
-            class="cc-tab"
-            role="tab"
-            data-cc-tab="devices"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Devices &amp; Sync</span>
-            <span class="cc-tab-desc">Station, Tailscale mesh &amp; pairing</span>
-          </button>
-          <button
-            id="cc-tab-safety"
-            type="button"
-            class="cc-tab"
-            role="tab"
-            data-cc-tab="safety"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Safety &amp; Permissions</span>
-            <span class="cc-tab-desc">Trust postures, grants, MCP &amp; plugins</span>
-          </button>
-          <button
-            id="cc-tab-developer"
-            type="button"
-            class="cc-tab advanced-only"
-            role="tab"
-            data-cc-tab="developer"
-            aria-controls="control-center-main"
-            aria-selected="false"
-          >
-            <span class="cc-tab-title">Developer / X-Ray</span>
-            <span class="cc-tab-desc">Turn X-Ray, audio, doctor &amp; traces</span>
-          </button>
-        </div>
-      </aside>
-
-      <main id="control-center-main">
-      <section id="sec-character" class="panel">
-        <h2>Character &amp; persona</h2>
-        <div id="slot-character-top" class="cc-panel-slot"></div>
-        <div id="anpack-importer-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
-        <div id="avatar-studio-root" class="cc-mount-anchor" data-mount-owner="p6-avatar-studio"></div>
-        <div id="slot-character-bottom" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-voice" class="panel">
-        <h2>Her voice and ears</h2>
-        <div id="slot-voice-core" class="cc-panel-slot"></div>
-        <div id="slot-smart-turn" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-lessons" class="panel">
-        <h2 id="lessons-title">Lessons</h2>
-        <div id="slot-lessons" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-senses" class="panel">
-        <h2>Her eyes and hands</h2>
-        <div id="slot-senses-top" class="cc-panel-slot"></div>
-        <label class="row switch">
-          <input id="readNotices" type="checkbox" />
-          <span class="what">She may read desktop notifications</span>
-          <span class="why"
-            >She can then say what a notification was and what you missed. They are kept in memory
-            only and never saved: not the list, and not what she tells you about them. Password
-            managers, wallets and sign-in prompts are not read.</span
-          >
-        </label>
-        <label class="row">
-          <span class="what">Never read notifications from</span>
-          <input
-            id="noticesSkip"
-            type="text"
-            placeholder="signal, thunderbird"
-            autocomplete="off"
-          />
-          <span class="why">Program names, separated by commas, on top of the built-in list.</span>
-        </label>
-        <div id="slot-senses-bottom" class="cc-panel-slot"></div>
-        <div id="slot-realtime-reflex" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-helper-models" class="panel">
-        <h2>Helper models</h2>
-        <p class="note">
-          Small models beside her brain: her voice, her ears, describing the screen, finding notes
-          by meaning. Each is downloaded from Hugging Face only after you allow that one here;
-          switching a feature on does not download anything. A model already on this computer is
-          used without asking, and the size shown is what would be downloaded.
-        </p>
-        <div id="helper-models-list" class="wiz-services"></div>
-        <p id="helper-models-note" class="why" role="status" aria-live="polite"></p>
-      </section>
-
-      <section id="sec-self-repair" class="panel">
-        <h2>Self-repair</h2>
-        <div id="slot-self-repair" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-watch" class="panel">
-        <h2>Her watch</h2>
-        <div id="slot-watch-switches" class="cc-panel-slot"></div>
-        <div id="daily-rituals-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
-        <div id="slot-proactivity-adaptation" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-agenda" class="panel">
-        <h2>Her agenda</h2>
-        <p class="note">
-          Calendars of yours that she may read: a calendar file on this PC, or the private address
-          your calendar service gives out for sharing (often called an iCal or ICS link). She only
-          reads them. An address is asked at most every 15 minutes, and nothing is sent anywhere
-          else.
-        </p>
-        <ul id="calendars" class="devices"></ul>
-        <form id="calendar-form" class="machine-form" autocomplete="off">
-          <label class="row">
-            <span class="what">Add a calendar</span>
-            <input id="calendar-name" type="text" maxlength="40" placeholder="Work" required />
-            <span class="why">What you call it. She names it when she tells you what is on.</span>
-          </label>
-          <label class="row">
-            <span class="what">Where it is</span>
-            <input
-              id="calendar-source"
-              type="text"
-              maxlength="500"
-              placeholder="/home/you/calendar.ics or https://…"
-              spellcheck="false"
-              required
-            />
-            <span class="why"
-              >A file's full path, or an https address. The address is kept in her settings file on
-              this PC and is not shown again.</span
-            >
-          </label>
-          <div class="row">
-            <span class="what"></span>
-            <button id="calendar-add" type="submit">Add it</button>
-            <span id="calendar-note" class="why" role="status" aria-live="polite"></span>
-          </div>
-        </form>
-        <label class="row">
-          <span class="what">Say so before something starts</span>
-          <select id="headsUpMinutes">
-            <option value="0">Never</option>
-            <option value="5">5 minutes before</option>
-            <option value="10">10 minutes before</option>
-            <option value="15">15 minutes before</option>
-            <option value="30">30 minutes before</option>
-            <option value="60">An hour before</option>
-          </select>
-          <span class="why">For things with a time, from your calendars and her own list.</span>
-        </label>
-      </section>
-
-      <section id="sec-devices" class="panel">
-        <h2>Your other devices</h2>
-        <p class="note">
-          Your phone or laptop can talk to her through a page she serves on your home network. From
-          there she will not do anything that needs your approval, look at this screen or listen to
-          this PC; those have to be asked for here.
-        </p>
-        <label class="row switch">
-          <input id="station" type="checkbox" />
-          <span class="what">Let my other devices talk to her</span>
-          <span id="station-note" class="why"></span>
-        </label>
-        <div class="row" id="station-pairing" hidden>
-          <span class="what">Add a device</span>
-          <button id="pair" type="button">Show a pairing code</button>
-          <span id="pair-code" class="why" role="status" aria-live="polite"></span>
-          <div id="pair-qr" class="pair-qr" hidden>
-            <div id="pair-qr-svg" class="pair-qr-svg" aria-label="QR pairing code"></div>
-            <span id="pair-qr-caption" class="why">Scan with Astra Station on Android</span>
-            <details id="pair-firewall-help" class="traces pair-firewall-help">
-              <summary>Phone can&apos;t connect? Firewall help</summary>
-              <p id="pair-firewall-text" class="why"></p>
-              <div class="firewall-cmd-row">
-                <code id="pair-firewall-cmd" class="firewall-cmd"></code>
-                <button id="pair-firewall-copy" type="button" class="quiet">Copy command</button>
+          <div id="wiz-step-1" class="wiz-step">
+            <h3>Hi! First, I need a brain.</h3>
+            <p id="wiz-hw-summary" class="lead">Looking at this PC…</p>
+            <ul class="points">
+              <li><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-update" /></svg><span id="wiz-size-line">Downloaded once, from Hugging Face</span></li>
+              <li id="wiz-disk-line"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg><span id="wiz-disk-status" role="status"></span></li>
+              <li><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-star" /></svg><span>You can look around while it downloads</span></li>
+            </ul>
+            <label id="wiz-early-row" class="row setting switch" hidden>
+              <span class="what">Let me talk sooner</span>
+              <input id="wiz-early" type="checkbox" />
+              <span id="wiz-early-text" class="why"></span>
+            </label>
+            <button id="wiz-use-recommended" type="button" class="btn-main">Download her brain</button>
+            <p id="wiz-hw-reason" class="why" role="status" aria-live="polite"></p>
+            <details id="wiz-more" class="fold">
+              <summary>More options</summary>
+              <div class="fold-in">
+                <label class="row setting">
+                  <span class="what">Size</span>
+                  <select id="wiz-brain-select" aria-label="Size of her brain"></select>
+                  <span class="why">Bigger answers better and needs more of the graphics card.</span>
+                </label>
+                <div class="row setting">
+                  <span class="what">This PC</span>
+                  <button id="wiz-hw-refresh" type="button" class="quiet">Look again</button>
+                  <span id="wiz-hw-found" class="why"></span>
+                </div>
+                <div class="row setting">
+                  <span class="what">See her before the download is done</span>
+                  <button id="wiz-preview-avatar" type="button" class="quiet">Show her</button>
+                </div>
+                <div id="slot-onboarding-v61" class="cc-panel-slot"></div>
+                <details id="wiz-hw-tech-details" class="fold" hidden>
+                  <summary>Technical details</summary>
+                  <p id="wiz-hw-tech-reason" class="why"></p>
+                </details>
               </div>
             </details>
           </div>
-        </div>
-        <div id="slot-devices-bottom" class="cc-panel-slot"></div>
-        <div id="tailscale-mesh-wizard-root" class="cc-mount-anchor" data-mount-owner="dd0b2e91"></div>
-        <div id="slot-smart-home-matter" class="cc-panel-slot"></div>
-        <div id="slot-household-rooms" class="cc-panel-slot"></div>
-        <div id="slot-continuity-reachy" class="cc-panel-slot"></div>
-        <div id="slot-vrm-xr-continuity" class="cc-panel-slot"></div>
-      </section>
 
-      <section id="sec-safety-overview" class="panel">
-        <h2>Safety, postures &amp; grants</h2>
-        <p class="note">
-          Review active Trust Postures, inspect scoped capability grants and undo snapshots, and
-          manage external MCP tool lockfiles and sandboxed plugins.
-        </p>
-        <div class="row">
-          <span class="what">Trust postures</span>
-          <div class="backup-actions">
-            <button id="cc-jump-postures" type="button" class="quiet">
-              Review Quick Posture Presets
-            </button>
-          </div>
-          <span class="why"
-            >Switch between Companion, Desktop Helper, and Full Ship AI postures at any time.</span
-          >
-        </div>
-        <div id="safety-grants-undo-root" class="cc-mount-anchor" data-mount-owner="p1-agency-trust"></div>
-        <div id="agency-controls-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
-        <div id="slot-truthfulness-calibration" class="cc-panel-slot"></div>
-        <div id="slot-flourishing-boundaries" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-plugins" class="panel">
-        <h2>Plugin connections</h2>
-        <p class="note">
-          Some plugins connect to a service you run, such as Home Assistant or OBS. Set its
-          address here, and its token if it needs one. A plugin can reach only the addresses
-          shown under it, and only after you approve it with those addresses shown. Saving a
-          connection does not approve the plugin. WebAssembly plugins (<code>runtime: "wasm"</code>)
-          run cross-platform on Linux, Windows, and macOS inside Wasmtime 46+ (WASI 0.3) with
-          manifest-mirrored capabilities; native JS plugins are Linux-only (rootless bubblewrap
-          <code>bwrap</code>).
-        </p>
-        <p id="plugins-sandbox-status" class="why" role="status"></p>
-        <p id="plugins-status" class="why" role="status" aria-live="polite"></p>
-        <ul id="plugins-list" class="machines"></ul>
-        <div id="wasm-community-keys-root" class="cc-mount-anchor" data-mount-owner="p2-wasm-community-plugins"></div>
-        <div id="slot-plugins-formal-badges" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-mcp" class="panel">
-        <h2>External MCP tools</h2>
-        <p class="note">
-          Connect local or private-LAN Model Context Protocol (MCP) servers (such as Home
-          Assistant, Obsidian, or local developer tools). Every tool asks your permission by
-          default, and all MCP responses are treated as untrusted outside text.
-        </p>
-        <p id="mcp-semantic-status" class="why" role="status" aria-live="polite"></p>
-        <div id="mcp-directory-root" class="cc-mount-anchor" data-mount-owner="p2-mcp-directory-mobile"></div>
-        <div id="slot-mcp-body" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-listeners" class="panel advanced-only">
-        <h2>Local &amp; LAN Listeners (Off by default)</h2>
-        <p class="note">
-          All external network listeners are disabled by default. Local API (strictly read-only) and
-          MCP HTTP Server are restricted to loopback (<code>127.0.0.1</code> / <code>::1</code>).
-          A2A and Wyoming allow private LAN binding only with explicit LAN opt-in.
-        </p>
-        <div id="listener-token-once" class="banner" role="status" hidden>
-          <p id="listener-token-once-label"></p>
-          <code id="listener-token-once-value"></code>
-          <button id="listener-token-once-dismiss" type="button" class="quiet">Hide</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-localapi-enabled" type="checkbox" />
-          <span class="what">Local API (strictly read-only, loopback-only)</span>
-          <span id="listener-localapi-status" class="why">Off</span>
-        </label>
-        <div class="row">
-          <span class="what">Local API bind</span>
-          <input id="listener-localapi-host" type="text" maxlength="120" value="127.0.0.1" aria-label="Local API bind host" />
-          <input id="listener-localapi-port" type="number" min="0" max="65535" value="47822" aria-label="Local API bind port" />
-          <button id="listener-localapi-gen" type="button">Generate token</button>
-          <button id="listener-localapi-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-mcp-enabled" type="checkbox" />
-          <span class="what">MCP Server (read-only, loopback-only)</span>
-          <span id="listener-mcp-status" class="why">Off</span>
-        </label>
-        <div class="row">
-          <span class="what">MCP bind</span>
-          <input id="listener-mcp-host" type="text" maxlength="120" value="127.0.0.1" aria-label="MCP server bind host" />
-          <input id="listener-mcp-port" type="number" min="0" max="65535" value="47823" aria-label="MCP server bind port" />
-          <button id="listener-mcp-gen" type="button">Generate token</button>
-          <button id="listener-mcp-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-a2a-enabled" type="checkbox" />
-          <span class="what">A2A Agent Transport (HTTPS / mTLS)</span>
-          <span id="listener-a2a-status" class="why">Off</span>
-        </label>
-        <label class="row switch">
-          <input id="listener-a2a-lan" type="checkbox" />
-          <span class="what">Allow private LAN connections for A2A</span>
-          <span class="why">Required before binding A2A to a private LAN IP.</span>
-        </label>
-        <div class="row">
-          <span class="what">A2A bind</span>
-          <input id="listener-a2a-host" type="text" maxlength="120" value="127.0.0.1" aria-label="A2A transport bind host" />
-          <input id="listener-a2a-port" type="number" min="0" max="65535" value="47824" aria-label="A2A transport bind port" />
-          <button id="listener-a2a-gen" type="button">Generate token</button>
-          <button id="listener-a2a-clear" type="button" class="danger">Clear token</button>
-        </div>
-
-        <label class="row switch">
-          <input id="listener-wyoming-enabled" type="checkbox" />
-          <span class="what">Wyoming Voice Bridge (authenticated TCP)</span>
-          <span id="listener-wyoming-status" class="why">Off</span>
-        </label>
-        <label class="row switch">
-          <input id="listener-wyoming-lan" type="checkbox" />
-          <span class="what">Allow private LAN connections for Wyoming</span>
-          <span class="why">Required before binding Wyoming to a private LAN IP.</span>
-        </label>
-        <div class="row">
-          <span class="what">Wyoming bind</span>
-          <input id="listener-wyoming-host" type="text" maxlength="120" value="127.0.0.1" aria-label="Wyoming voice bridge bind host" />
-          <input id="listener-wyoming-port" type="number" min="0" max="65535" value="10700" aria-label="Wyoming voice bridge bind port" />
-          <button id="listener-wyoming-gen" type="button">Generate token</button>
-          <button id="listener-wyoming-clear" type="button" class="danger">Clear token</button>
-        </div>
-      </section>
-
-      <section id="sec-machines" class="panel advanced-only">
-        <h2>Your other machines</h2>
-        <div id="slot-machines" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-memory" class="panel">
-        <h2>Her memory (local &amp; editable)</h2>
-        <p class="note">
-          You own every note she remembers — stored locally on this computer and withheld from
-          cloud prompts by default. Pin key facts to keep them at the top of her prompt, correct any
-          mistake inline, forget anything, or click <strong>Why?</strong> to see where a memory came
-          from.
-        </p>
-        <div id="slot-memory-top" class="cc-panel-slot"></div>
-        <div id="memory-forget-quick-root" class="cc-mount-anchor" data-mount-owner="p1-soul-memory"></div>
-        <div id="scrapbook-timeline-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
-        <div id="slot-memory-bottom" class="cc-panel-slot"></div>
-        <div id="slot-memory-os-privacy" class="cc-panel-slot"></div>
-        <div id="slot-sovereign-recovery" class="cc-panel-slot"></div>
-        <div id="slot-memory-v7" class="cc-panel-slot"></div>
-        <div id="slot-dreaming3-compartments" class="cc-panel-slot"></div>
-      </section>
-
-      <section id="sec-search" class="panel advanced-only">
-        <h2>Looking things up</h2>
-        <p class="note">
-          She already searches Wikipedia, Stack Overflow and other open sources without any account.
-          A search engine of your own makes her answers wider. Both are optional.
-        </p>
-        <label class="row">
-          <span class="what">Your own SearXNG</span>
-          <input
-            id="searxngUrl"
-            type="url"
-            placeholder="http://localhost:8888"
-            autocomplete="off"
-          />
-        </label>
-        <label class="row">
-          <span class="what">Brave Search key</span>
-          <input id="braveApiKey" type="password" autocomplete="off" />
-          <span id="brave-note" class="why"></span>
-        </label>
-        <label class="row" id="brave-limit-row" hidden>
-          <span class="what">Brave searches a month, at most</span>
-          <input id="braveMonthlyLimit" type="number" min="0" max="1000000" step="100" />
-          <span id="brave-used" class="why"></span>
-        </label>
-      </section>
-
-      <section id="sec-mind" class="panel">
-        <h2>Her mind</h2>
-        <p id="desktop-session-notice" class="why" hidden></p>
-        <label class="row">
-          <span class="what">Inference backend</span>
-          <select id="inf-provider">
-            <option value="local">Built-in local model (default — stays on this PC)</option>
-            <option value="openai-compatible">
-              OpenAI-compatible server (Ollama, LM Studio, llama-server, LAN PC)
-            </option>
-          </select>
-          <span id="inf-locality-badge" class="mcp-badge mcp-badge-ok">100% Local on this PC</span>
-          <span id="inf-locality-note" class="why"></span>
-        </label>
-        <label class="row" id="local-engine-row">
-          <span class="what">Local inference engine</span>
-          <select id="inf-localEngine">
-            <option value="auto">Auto (promotes managed llama-server when installed, else node-llama-cpp)</option>
-            <option value="llama-server">Managed llama-server (loopback HTTP + MTP / KV compression)</option>
-            <option value="node-llama-cpp">Built-in node-llama-cpp (in-process GGUF)</option>
-          </select>
-          <span class="why">Chooses how local GGUF models execute when Inference backend is set to local.</span>
-        </label>
-        <div id="inf-remote-group" class="mcp-group" hidden>
-          <label class="row">
-            <span class="what">Server preset</span>
-            <select id="inf-preset">
-              <option value="ollama">Ollama (http://127.0.0.1:11434/v1)</option>
-              <option value="lm-studio">LM Studio (http://127.0.0.1:1234/v1)</option>
-              <option value="llama-server">llama-server (http://127.0.0.1:8080/v1)</option>
-              <option value="vllm">vLLM (https://127.0.0.1:8000/v1)</option>
-              <option value="sglang">SGLang (https://127.0.0.1:30000/v1)</option>
-              <option value="vllm-omni">vLLM-Omni (https://127.0.0.1:8091/v1)</option>
-              <option value="custom">Custom OpenAI-compatible server</option>
-            </select>
-          </label>
-          <div id="slot-mind-remote-fields" class="cc-panel-slot"></div>
-        </div>
-        <label class="row" id="local-brain-row">
-          <span class="what">Brain</span>
-          <select id="brain"></select>
-          <span class="why">Bigger answers better and takes more of the graphics card.</span>
-        </label>
-        <div id="roadmap-v3-runtime-root" class="cc-mount-anchor" data-mount-owner="roadmap-v3-runtime"></div>
-        <div id="slot-mind-vram" class="cc-panel-slot"></div>
-        <div id="slot-compute-sentinel" class="cc-panel-slot"></div>
-        <div id="custom-brain-panel" class="mcp-group">
-          <h3>Custom &amp; HuggingFace Models (BYO)</h3>
-          <p class="note">
-            Import single or multi-part split GGUFs (<code>-00001-of-NNNNN.gguf</code>) from
-            <code>huggingface.co</code>, bind a local <code>.gguf</code> on disk, or connect an
-            enterprise OpenAI-compatible server. Zero background fetches: every Hugging Face import
-            requires explicit inspection and confirmation first.
-          </p>
-          <p id="custom-brain-status" class="why" role="status" aria-live="polite"></p>
-          <div id="slot-mind-custom-hf-form" class="cc-panel-slot"></div>
-          <div id="custom-hf-preview" class="banner banner-column" role="region" aria-label="HuggingFace preflight preview" hidden>
-            <div class="mcp-head">
-              <strong id="custom-hf-preview-title"></strong>
-              <span id="custom-hf-preview-fit-badge" class="mcp-badge mcp-badge-off"></span>
+          <div id="wiz-step-2" class="wiz-step" hidden>
+            <h3>This is me. Do you like it?</h3>
+            <p class="lead">I am an original character, made for you. You can also bring one of your own, now or later.</p>
+            <label class="row setting">
+              <span class="what">What shall I call you?</span>
+              <input id="wiz-user-address" type="text" maxlength="40" placeholder="Captain" autocomplete="off" />
+            </label>
+            <div class="row setting">
+              <span class="what">My look</span>
+              <button id="wiz-import-avatar" type="button" class="quiet">Bring my own character…</button>
+              <span class="why">A <code>.vrm</code> or <code>.pmx</code> file.</span>
             </div>
-            <p id="custom-hf-preview-meta" class="why"></p>
-            <ul
-              id="custom-hf-preview-shards"
-              class="machines"
-              aria-label="Resolved GGUF shards"
-            ></ul>
-            <ul
-              id="custom-hf-preview-warnings"
-              class="machines"
-              aria-label="HuggingFace preflight warnings"
-              hidden
-            ></ul>
-            <p id="custom-hf-consent-summary" class="why"></p>
           </div>
-          <div id="slot-mind-custom-after" class="cc-panel-slot"></div>
-        </div>
-        <div id="slot-mind-language" class="cc-panel-slot"></div>
-        <label class="row switch">
-          <input id="yieldToGames" type="checkbox" />
-          <span class="what">Give the graphics card back while a game is running</span>
-          <span class="why"
-            >With a game open she falls asleep a minute after each reply, and her voice with her. On
-            "Choose for this computer" she takes the small brain when the standard one no longer
-            fits beside the game.</span
-          >
-        </label>
-        <label class="row switch">
-          <input id="quietInGames" type="checkbox" />
-          <span class="what">Stay quiet while a game is running</span>
-          <span class="why"
-            >What she would bring up by herself waits until the game is over, and she tells it as
-            one thing. A reminder you set still reaches you at once, as a plain notice, without
-            waking her.</span
-          >
-        </label>
-        <div id="slot-mind-tactical-system" class="cc-panel-slot"></div>
-        <div id="slot-updates-diagnostics" class="cc-panel-slot"></div>
-        <label class="row switch advanced-only">
-          <input id="leanMemory" type="checkbox" />
-          <span class="what">Use less graphics memory (experimental)</span>
-          <span class="why"
-            >Holds the conversation more compactly. Only for her built-in brains. Changing it stops
-            her reply and reloads her brain.</span
-          >
-        </label>
-        <label class="row switch advanced-only">
-          <input id="fittingTools" type="checkbox" />
-          <span class="what">Offer her only the tools a message needs (experimental)</span>
-          <span class="why"
-            >She holds about a third less in mind, which leaves more room for a long conversation
-            and makes her first reply after waking quicker. If she says she cannot do something she
-            is then given every tool and tries once more.</span
-          >
-        </label>
-        <label class="row switch advanced-only">
-          <input id="keepTraces" type="checkbox" />
-          <span class="what">Keep a record of each reply on this computer</span>
-          <span class="why"
-            >Written to a file in her data folder, where only you can read it. It holds what you
-            asked and what she answered, so it is as private as your conversations, and "Forget
-            conversations" erases it too. The text of notifications is never in it. It is what
-            <code>npm run export-pairs</code> reads.</span
-          >
-        </label>
-        <details id="traces-block" class="traces advanced-only">
-          <summary>Why did she do that?</summary>
-          <p class="note">
-            Her last replies since she was started, newest first: which tools she was offered, what
-            she called and how each call ended, and where the app's own checks sent her back.
-          </p>
-          <div class="traces-bar">
-            <button id="traces-refresh" type="button">Refresh</button>
-            <span id="traces-note" class="why" role="status" aria-live="polite"></span>
-          </div>
-          <ol id="traces" class="trace-list"></ol>
-        </details>
-        <div id="cloud-cascade-root" class="cc-mount-anchor" data-mount-owner="p3-control-center-phase2-ui"></div>
-      </section>
-      <section id="sec-developer" class="panel advanced-only">
-        <h2>Developer / X-Ray &amp; Diagnostics</h2>
-        <p class="note">
-          Advanced inspection controls (collapsed behind the Advanced toggle by default): Turn
-          X-Ray telemetry, audio calibration, fail-closed <code>astra doctor [--fix]</code> health
-          status, reply traces, and redacted support bundles.
-        </p>
-        <div class="row">
-          <span class="what">Turn X-Ray &amp; traces</span>
-          <div class="backup-actions">
-            <button id="cc-jump-traces" type="button" class="quiet">Open Reply Traces</button>
-            <button id="cc-jump-support-bundle" type="button" class="quiet">
-              Open Support Bundle
-            </button>
-          </div>
-          <span class="why"
-            >Run <code>astra doctor</code> (or <code>astra doctor --fix</code> for safe socket,
-            stale download, cache, and permission repairs) from any terminal.</span
-          >
-        </div>
-        <div id="turn-xray-root" class="cc-mount-anchor"></div>
-        <div id="audio-calibration-root" class="cc-mount-anchor"></div>
-        <div id="doctor-status-root" class="cc-mount-anchor"></div>
-      </section>
-      </main>
-    </div>
 
-    <footer>
-      Astra Navi Desktop &mdash; Open-source, local-first AI companion. Inference stays on your computer unless you opt into a LAN or cloud provider.
-    </footer>
+          <div id="wiz-step-3" class="wiz-step" hidden>
+            <h3>How shall I sound?</h3>
+            <label class="row setting">
+              <span class="what">Language</span>
+              <select id="wiz-language"></select>
+            </label>
+            <div class="row setting">
+              <span class="what">Voice</span>
+              <div class="backup-actions">
+                <select id="wiz-voice" aria-label="Voice"></select>
+                <button id="wiz-voice-preview" type="button" class="quiet">Listen</button>
+              </div>
+              <span id="wiz-voice-status" class="why" role="status"></span>
+            </div>
+            <label class="row setting switch">
+              <span class="what">Listen for my name</span>
+              <input id="wiz-always-listening" type="checkbox" />
+              <span class="why"
+                >Say "Astra" and I listen. It is checked on this computer. Her speech models are
+                downloaded only when you allow them below.</span
+              >
+            </label>
+            <details id="wiz-helpers" class="fold">
+              <summary>Helper models and extras</summary>
+              <div class="fold-in">
+                <p class="note">
+                  Each helper is downloaded from Hugging Face only after you allow that one. Switching a
+                  feature on does not download anything. You can also decide later, in Settings.
+                </p>
+                <div id="wiz-helper-models" class="wiz-services"></div>
+                <p id="wiz-helper-models-note" class="why" role="status" aria-live="polite"></p>
+                <div id="wiz-bootstrap-list" class="wiz-services"></div>
+                <p id="wiz-bootstrap-note" class="why" role="status"></p>
+              </div>
+            </details>
+          </div>
+
+          <div id="wiz-step-4" class="wiz-step" hidden>
+            <h3>Ready. What shall we do first?</h3>
+            <p id="wiz-ready-line" class="lead"></p>
+            <ul id="wiz-first-tasks" class="first-tasks"></ul>
+            <p class="safety-line">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shield" /></svg>
+              <span id="wiz-stays-here"></span>
+              <span id="wiz-audit-badge" class="audit-badge">Checking</span>
+            </p>
+            <details id="wiz-audit-more" class="fold">
+              <summary>Details</summary>
+              <div class="fold-in">
+                <ul id="wiz-audit-findings" class="why"></ul>
+                <button id="wiz-audit-rerun" type="button" class="quiet">Check again</button>
+              </div>
+            </details>
+            <p id="wiz-finish-note" class="why" role="status" aria-live="polite"></p>
+          </div>
+
+          <div id="wiz-download-box" class="wiz-download-box" hidden>
+            <div class="wiz-dl-top">
+              <strong id="wiz-dl-label">Getting ready</strong>
+              <button id="wiz-dl-toggle" type="button" class="quiet">Pause</button>
+              <button id="wiz-dl-stop" type="button" class="quiet" hidden>Cancel</button>
+            </div>
+            <progress id="wiz-dl-bar" max="100" value="0" aria-label="Download"></progress>
+            <p id="wiz-dl-stats" class="why"></p>
+          </div>
+
+          <footer class="wizard-foot">
+            <button id="wiz-skip" type="button" class="quiet">Do this later</button>
+            <span class="wizard-nav">
+              <button id="wiz-prev" type="button" class="quiet">Back</button>
+              <button id="wiz-next" type="button">Next</button>
+              <button id="wiz-finish" type="button" class="btn-main" hidden>Finish</button>
+            </span>
+          </footer>
+        </div>
+      </div>
+    </section>
     <script type="module" src="./src/settings.ts"></script>
   </body>
 </html>

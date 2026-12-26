@@ -557,9 +557,12 @@ export class EpisodicGraph {
     activeApp: string,
     summary: string,
     context?: EpisodeContext,
+    isNew = false,
   ): void {
     if (!this.store.hasTable("episode_words")) return;
-    this.store.run("DELETE FROM episode_words WHERE episode_id = ?", episodeId);
+    // The index finds words, not ids: this reads all of it, so not for an episode made just now,
+    // which has no words in it yet (those of a deleted one go with it).
+    if (!isNew) this.store.run("DELETE FROM episode_words WHERE episode_id = ?", episodeId);
     const rawText = [
       summary,
       activeApp,
@@ -709,7 +712,7 @@ export class EpisodicGraph {
       if (entry.context) {
         this.saveContextRow(id, entry.context);
       }
-      this.indexEpisodeWords(id, at, entry.activeApp, plainSummary, entry.context);
+      this.indexEpisodeWords(id, at, entry.activeApp, plainSummary, entry.context, true);
       return id;
     });
   }

@@ -10,6 +10,13 @@ export interface CliOutputStream {
   isTTY?: boolean;
 }
 
+/** A daemon started as a process of its own. */
+export interface SpawnedDaemon {
+  pid: number | undefined;
+  /** Settles only if it ends (or never started): how. */
+  ended: Promise<string>;
+}
+
 export interface CliDeps {
   stdout?: CliOutputStream;
   stderr?: CliOutputStream;
@@ -23,7 +30,9 @@ export interface CliDeps {
    */
   repairClock?: RepairClock;
   createDaemon?: () => AstraDaemon;
-  spawnDetachedDaemon?: (cliPath: string) => number | undefined;
+  spawnDetachedDaemon?: (cliPath: string) => SpawnedDaemon;
+  /** How long `astra daemon start` waits for the daemon it started to answer (tests shorten it). */
+  daemonStartWaitMs?: number;
   /** Her data folder, for commands that work on it without a daemon (`dataDir()` if not given). */
   dataDir?: string;
   /** The OS keyring, as `createOsKeyringBackend` finds it (for tests: never the real one). */

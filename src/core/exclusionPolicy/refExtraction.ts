@@ -21,6 +21,12 @@ import type { MemoryRefTarget } from "./types.ts";
 const crossSlashVariantsMemo = new PureStringMemo<readonly string[]>(2048, 4096);
 const memoryPathRefsMemo = new PureStringMemo<readonly MemoryRefTarget[]>(2048, 4096);
 
+/** Lets go of the texts they were asked for. */
+export function forgetTextsCheckedForRefs(): void {
+  crossSlashVariantsMemo.clear();
+  memoryPathRefsMemo.clear();
+}
+
 export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
   return [...crossSlashVariantsMemo.get(rawPath, () => computeCrossSlashAtPlusVariants(rawPath))];
 }
@@ -182,7 +188,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
       isUrl: true,
     },
     {
-      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
+      re: /(?:^|[\s"'`(=;,:[\]{}<>|@&!?#+$*^\\-]|%(?:25)*(?:20|09|0a|0d))(?:(?!file:|https?:)[A-Za-z0-9+._-]{1,64}:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/gi,
       isUrl: true,
     },
     {
@@ -400,7 +406,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
         },
         {
           kind: "proto",
-          re: /(?:(?!file:|https?:)[A-Za-z0-9+._-]+:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/iy,
+          re: /(?:(?!file:|https?:)[A-Za-z0-9+._-]{1,64}:)?(\/\/(?:[^\s/?#\\"'`()<>[\]{},;]*(?:@|%(?:25)*40))?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.?|localhost\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])(?::\d+)?(?:(?:[/\\?#]|%(?:25)*(?:2f|5c|3f|23))[^\s"'`()<>[\]{},;]*|(?=$|[\s"'`()<>[\]{},;!]|:(?!\d))))/iy,
           isUrl: true,
         },
         {
@@ -481,8 +487,7 @@ function isCppSegmentSplit(leftRaw: string, rightRaw: string): boolean {
             if (entry.kind === "proto" && !isDoubleSlash) {
               // Only run proto sticky check if there is a `://` nearby or label prefix.
               if (ch === ":" || !/[A-Za-z0-9+._-]/.test(nextCh)) continue;
-              const colonPos = token.indexOf("://", k);
-              if (colonPos === -1 || colonPos - k > 64) continue;
+              if (!token.slice(k, k + 67).includes("://")) continue;
             }
             entry.re.lastIndex = k;
             const sm = entry.re.exec(token);

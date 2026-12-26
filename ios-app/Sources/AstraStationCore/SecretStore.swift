@@ -5,6 +5,7 @@ import Security
 /// secret is never written to `UserDefaults` or to a file.
 public protocol SecretStore: Sendable {
     func read(_ name: String) -> String?
+    /// Replaces the value in one step. False: the one before is still there.
     @discardableResult func write(_ value: String, for name: String) -> Bool
     @discardableResult func remove(_ name: String) -> Bool
 }
@@ -31,12 +32,15 @@ public struct KeychainSecretStore: SecretStore {
         ]
     }
 
-    /// What an item is added with: readable only while unlocked, on this device only.
+    /// What an item holds, and its protection: readable only while unlocked, on this device only.
+    static func content(_ value: String) -> [String: Any] {
+        var content: [String: Any] = [kSecValueData as String: Data(value.utf8)]
+        content[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return content
+    }
+
     static func addQuery(service: String, name: String, value: String) -> [String: Any] {
-        var query = itemQuery(service: service, name: name)
-        query[kSecValueData as String] = Data(value.utf8)
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return query
+        itemQuery(service: service, name: name).merging(content(value)) { _, new in new }
     }
 
     public func read(_ name: String) -> String? {
@@ -54,8 +58,13 @@ public struct KeychainSecretStore: SecretStore {
 
     @discardableResult
     public func write(_ value: String, for name: String) -> Bool {
-        // Replaced whole, so the item always carries the protection it is added with here.
-        _ = SecItemDelete(Self.itemQuery(service: service, name: name) as CFDictionary)
+        // Changed in place: the value before stays when this fails. The protection is written
+        // with it, so an item always carries the one it is added with here.
+        let changed = SecItemUpdate(
+            Self.itemQuery(service: service, name: name) as CFDictionary,
+            Self.content(value) as CFDictionary
+        )
+        guard changed == errSecItemNotFound else { return changed == errSecSuccess }
         let added = SecItemAdd(
             Self.addQuery(service: service, name: name, value: value) as CFDictionary,
             nil
@@ -104,10 +113,27 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
 
 /// The device token an earlier build may have left in `UserDefaults`, which is not a place
 /// for a secret: moved into the secret store once, and the plain copy removed either way.
+///
+/// Earlier builds did not write down whose the token is. They knew one PC, whose fingerprint
+/// is still in `UserDefaults`. Where that is gone (the app was deleted in between), the token
+/// has no owner and is given to nobody.
 public enum LegacyStationToken {
     public static let defaultsKey = "astra_station_token"
+    static let pairedPinKey = "astra_station_cert_sha256"
 
     public static func moveOut(of defaults: UserDefaults, into secrets: any SecretStore) {
+        movePlainToken(of: defaults, into: secrets)
+        guard let kept = KeptDeviceToken(secrets.read(StationCredentialStore.deviceTokenName)),
+              kept.owner == nil,
+              let pin = StationPin(defaults.string(forKey: pairedPinKey) ?? "")
+        else {
+            return
+        }
+        let owned = KeptDeviceToken(token: kept.token, owner: pin)
+        secrets.write(owned.text, for: StationCredentialStore.deviceTokenName)
+    }
+
+    private static func movePlainToken(of defaults: UserDefaults, into secrets: any SecretStore) {
         guard let plain = defaults.string(forKey: defaultsKey) else { return }
         if StationSecretShape.isDeviceToken(plain),
            secrets.read(StationCredentialStore.deviceTokenName) == nil

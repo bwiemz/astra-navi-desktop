@@ -436,6 +436,11 @@ describe("the card's code fixes on the Workbench page", () => {
     const shown = row();
     if (!shown || !page) throw new Error("the card drew no code fix");
     expect(page.text(shown)).toContain("waiting for your OK");
+    // It counts as a question, and reading the page again leaves its buttons where they are.
+    expect(page.text("wb-questions")).toBe("1");
+    page.click("wb-refresh");
+    await page.settle();
+    expect(row() === shown, "the same row").toBe(true);
 
     // Her log moved on after the card was drawn: Apply still sends what he saw.
     state.jobs = [readyFix(NEWER)];

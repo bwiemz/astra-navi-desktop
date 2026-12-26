@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-platform="desktop" data-theme="dark" data-text="100">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -13,40 +13,85 @@
          shown is inside it, down to its closing tag above the script; left unindented so the
          lines inside keep their history. -->
     <div id="window-box" class="window-box">
+    <!-- The drawings of the buttons, used by name (`main/icons.ts`). -->
+    <svg class="sprite" aria-hidden="true">
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z" /><path d="M8.5 10h7" /></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" /></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9" /><circle cx="15" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2.5" /><path d="M15.5 8.5V6.5A2.5 2.5 0 0 0 13 4H6.5A2.5 2.5 0 0 0 4 6.5V13a2.5 2.5 0 0 0 2.5 2.5h2" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></symbol>
+      <symbol id="i-dots" viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="3" /></symbol>
+      <symbol id="i-touches" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.4l2.2 2.5h7.4A2.5 2.5 0 0 1 21 10v6.5A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z" /></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8.5 5L4 9.5 8.5 14" /><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3" /></symbol>
+      <symbol id="i-sent" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5z" /><path d="M10 20v-5.5h4V20" /></symbol>
+      <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18.5a4 4 0 0 1-.5-8 5.5 5.5 0 0 1 10.7 1.3 3.4 3.4 0 0 1-.2 6.7z" /></symbol>
+      <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15h-17z" /><path d="M12 10.5v4M12 17h.01" /></symbol>
+    </svg>
     <!-- His marks A and B ("these two", 8A): a panel of its own, pinned above the conversation
          and her balloon from the first mark until both are cleared, whatever they show. What it
          says is told to a screen reader by #marks-announce, not by the panel itself. -->
     <div id="marks-panel" class="marks-panel" hidden></div>
     <!-- The conversation so far, opened on purpose: a panel to the left of her. -->
-    <section id="log" class="log" hidden aria-label="Conversation">
+    <section id="log" class="log panel" hidden aria-label="Conversation">
       <header class="log-head">
         <h2 class="log-title">Conversation</h2>
         <button
+          id="log-find-toggle"
+          class="icon-button"
+          type="button"
+          aria-expanded="false"
+          aria-controls="log-find"
+          aria-label="Search the conversation"
+          title="Search the conversation"
+        >
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search" /></svg>
+        </button>
+        <button id="log-settings" class="icon-button" type="button" aria-label="Settings" title="Settings">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gear" /></svg>
+        </button>
+        <button
           id="log-close"
-          class="round-button"
+          class="icon-button"
           type="button"
           aria-label="Close the conversation"
+          title="Close the conversation"
         >
-          ×
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-x" /></svg>
         </button>
       </header>
+      <div id="log-find" class="log-find" role="search" hidden>
+        <input
+          id="log-find-input"
+          class="field"
+          type="search"
+          placeholder="Search what you two said"
+          aria-label="Search what you two said"
+          autocomplete="off"
+        />
+        <p id="log-find-result" class="log-find-result" role="status" aria-live="polite"></p>
+      </div>
       <ol id="log-list" class="log-list" aria-live="off"></ol>
       <p id="log-empty" class="log-empty">
-        Nothing has been said yet. What you two say will be kept here, newest at the bottom.
+        Nothing said yet. What you two say stays here, the newest at the bottom.
       </p>
       <!-- While the panel is open, what she is saying right now is shown here instead of in a balloon. -->
       <div id="log-live" class="log-live"></div>
       <div id="log-ask" class="log-ask"></div>
     </section>
 
-    <section id="balloon" class="balloon" hidden>
+    <section id="balloon" class="balloon panel" aria-label="Astra says" hidden>
       <button
         id="balloon-close"
-        class="round-button balloon-close"
+        class="icon-button balloon-close"
         type="button"
         aria-label="Close"
       >
-        ×
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-x" /></svg>
       </button>
       <div id="live" class="live">
         <div id="taint-context-pill" class="taint-context-pill" role="status" aria-live="polite" hidden>
@@ -66,7 +111,7 @@
           id="taint-provenance-drawer"
           class="taint-provenance-drawer"
           role="region"
-          aria-label="Taint provenance details"
+          aria-label="Why she asks more often"
           hidden
         >
           <p id="taint-provenance-summary" class="taint-provenance-summary"></p>
@@ -80,154 +125,189 @@
           aria-live="polite"
           hidden
         >
-          <p id="approval-budget-title" class="approval-budget-title">
-            Paused: untrusted external content triggered too many action requests
-          </p>
+          <p id="approval-budget-title" class="approval-budget-title"></p>
           <p id="approval-budget-detail" class="approval-budget-detail"></p>
           <div class="approval-budget-actions">
             <button id="approval-budget-fresh" type="button" class="button button-primary">
               Start fresh topic
             </button>
-            <button id="approval-budget-dismiss" type="button" class="button">Dismiss</button>
+            <button id="approval-budget-dismiss" type="button" class="button">Hide</button>
           </div>
         </div>
         <div id="wakeup-card" class="wakeup-card" role="status" aria-live="polite" hidden>
           <p id="wakeup-title" class="wakeup-title">Hi! I'm waking up…</p>
           <p id="wakeup-body" class="wakeup-body">
-            Getting my local brain ready on your PC. You can pat my head, try emotes, or explore voices while it finishes.
+            My brain is on its way to your PC. This happens once.
           </p>
           <progress id="wakeup-progress" class="wakeup-progress" max="100" value="0"></progress>
           <div class="wakeup-foot">
-            <span id="wakeup-status" class="wakeup-status">Downloading local brain…</span>
-            <button id="wakeup-dismiss" type="button" class="copy">Hide</button>
+            <span id="wakeup-status" class="wakeup-status"></span>
+            <button id="wakeup-dismiss" type="button" class="button button-plain">Hide</button>
           </div>
         </div>
         <div id="live-scroll" class="live-scroll">
+          <!-- Her first words, above the notice, on the very first start. -->
+          <div id="hello" class="hello" hidden>
+            <h2 class="hello-title">Hi, I'm Astra!</h2>
+            <p>I live on your PC. Click me to write to me, or press the microphone to talk.</p>
+            <button id="hello-ask" type="button" class="button button-primary">What can I ask?</button>
+            <p class="hello-about">About and privacy</p>
+          </div>
           <p id="heard" class="heard" hidden></p>
           <!-- Rewritten as each word lands, so it is not read out from here: the finished
                reply is put in #reply-aloud once. -->
-          <div id="reply" class="reply" aria-live="off"></div>
+          <div id="reply" class="reply rich" aria-live="off"></div>
           <p id="caution" class="caution" role="alert" hidden></p>
+          <!-- Under an error: the button that helps, and what the machine itself said. -->
+          <div id="failure" class="failure" hidden>
+            <button id="failure-button" type="button" class="button button-primary"></button>
+            <details id="failure-details" class="fold">
+              <summary>Technical details</summary>
+              <pre id="failure-text" class="fold-text" tabindex="0"></pre>
+            </details>
+          </div>
           <ol id="trail" class="trail" hidden aria-label="What she did"></ol>
-          <div id="live-footer" class="live-footer" hidden>
-            <div
-              id="live-undo-chips"
-              class="live-undo-chips"
-              role="group"
-              aria-label="Quick undo snapshots"
-              hidden
-            ></div>
+          <div id="ai-report-dialog" class="ai-report-dialog" hidden role="dialog" aria-label="Report a reply">
+            <p class="ai-report-title">Report a reply</p>
+            <p class="ai-report-note">
+              Saved on your PC, with passwords and keys taken out. Nothing is sent. After that you can choose to report it on GitHub.
+            </p>
+            <select id="ai-report-category" class="field" aria-label="What was wrong">
+              <option value="inaccurate">It was wrong or made up</option>
+              <option value="harmful-or-unsafe">It was harmful or offensive</option>
+              <option value="out-of-character">It did not sound like her</option>
+              <option value="prompt-injection">She did something I did not ask for</option>
+              <option value="other">Something else</option>
+            </select>
+            <textarea
+              id="ai-report-details"
+              class="field"
+              rows="2"
+              maxlength="1000"
+              placeholder="What went wrong? (optional)"
+              aria-label="What went wrong"
+            ></textarea>
+            <label class="check-row">
+              <input id="ai-report-include-excerpt" type="checkbox" />
+              <span>Include her last reply, with passwords and keys taken out</span>
+            </label>
+            <div class="button-row">
+              <button id="ai-report-save" type="button" class="button button-primary">Save report</button>
+              <button id="ai-report-github" type="button" class="button" hidden>Report it on GitHub</button>
+              <button id="ai-report-close" type="button" class="button button-plain">Close</button>
+            </div>
+            <p id="ai-report-status" class="quiet-status" role="status" aria-live="polite"></p>
+          </div>
+        </div>
+
+        <div id="live-footer" class="live-footer" hidden>
+          <div
+            id="live-undo-chips"
+            class="live-undo-chips"
+            role="group"
+            aria-label="Undo what she changed"
+            hidden
+          ></div>
+          <div id="live-actions" class="live-actions">
+            <button id="live-reply" type="button" class="button button-plain live-reply">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chat" /></svg>Reply
+            </button>
+            <button id="live-copy" type="button" class="icon-button" aria-label="Copy this reply" title="Copy this reply">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy" /></svg>
+            </button>
             <div class="reply-overflow-wrap">
               <button
                 id="live-overflow-toggle"
                 type="button"
-                class="copy reply-overflow-btn"
+                class="icon-button"
                 aria-haspopup="menu"
                 aria-expanded="false"
-                aria-label="More reply actions"
-                title="More actions"
+                aria-label="More for this reply"
+                title="More for this reply"
               >
-                ⋯
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dots" /></svg>
               </button>
               <div id="live-overflow-menu" class="reply-overflow-menu" role="menu" hidden>
-                <button id="live-report-output" type="button" class="copy" role="menuitem">Report AI Output</button>
-                <button id="live-forget-last" type="button" class="copy" role="menuitem">Forget Last Turn</button>
+                <button id="live-report-output" type="button" class="menu-item" role="menuitem">Report this reply</button>
+                <button id="live-forget-last" type="button" class="menu-item" role="menuitem">Forget the last message</button>
               </div>
             </div>
           </div>
-          <div id="ai-report-dialog" class="ai-report-dialog" hidden role="dialog" aria-label="Report AI Output">
-            <p class="ai-report-title">Report AI Output</p>
-            <p class="ai-report-note">
-              Saved strictly locally with secrets scrubbed. Nothing is sent anywhere unless you click Open GitHub Issue.
-            </p>
-            <select id="ai-report-category" aria-label="Report category">
-              <option value="inaccurate">Inaccurate or hallucinated</option>
-              <option value="harmful-or-unsafe">Harmful, offensive, or unsafe output</option>
-              <option value="out-of-character">Persona drift / out of character</option>
-              <option value="prompt-injection">Suspicious tool call / prompt injection</option>
-              <option value="other">Other AI output issue</option>
-            </select>
-            <textarea
-              id="ai-report-details"
-              rows="2"
-              maxlength="1000"
-              placeholder="Optional note describing what went wrong…"
-            ></textarea>
-            <label class="emote-loop-toggle">
-              <input id="ai-report-include-excerpt" type="checkbox" />
-              <span>Include scrubbed excerpt of the last reply</span>
-            </label>
-            <div class="emote-motion-row">
-              <button id="ai-report-save" type="button" class="copy">Save Local Report</button>
-              <button id="ai-report-github" type="button" class="copy" hidden>Open GitHub Issue</button>
-              <button id="ai-report-close" type="button" class="copy">Close</button>
-            </div>
-            <p id="ai-report-status" class="emote-status" role="status" aria-live="polite"></p>
-          </div>
         </div>
 
+        <!-- Her question: what it touches, whether it can be undone, whether anything is sent and
+             the whole command, in that order on every screen; the answers stay at the foot. -->
         <div
           id="permission"
           class="permission"
           role="group"
           aria-labelledby="permission-title"
+          data-read="no"
           hidden
         >
           <p class="permission-head">
-            <span id="permission-title" class="permission-title"></span>
-            <span id="permission-risk" class="permission-risk" data-risk="modify">Modify</span>
-            <span id="permission-flag" class="permission-flag" hidden>Private data</span>
+            <span>Astra needs your OK</span>
+            <span id="permission-count" class="permission-count" hidden></span>
           </p>
-          <dl id="permission-impact-card" class="permission-impact-card" aria-label="Action impact summary" hidden>
-            <div class="permission-impact-row">
-              <dt>Action &amp; target</dt>
-              <dd id="permission-impact-action-target" class="permission-impact-value"></dd>
+          <div id="permission-body" class="permission-body">
+            <h2 id="permission-title" class="permission-title"></h2>
+            <dl id="permission-facts" class="facts"></dl>
+            <ul id="permission-warnings" class="permission-warnings" hidden></ul>
+            <ul id="permission-reasons" class="permission-reasons" hidden></ul>
+            <div id="permission-exact" class="permission-exact">
+              <p id="permission-exact-label" class="permission-label">Exactly what will run</p>
+              <pre
+                id="permission-detail"
+                class="permission-detail"
+                tabindex="0"
+                aria-describedby="permission-detail-more"
+              ></pre>
             </div>
-            <div class="permission-impact-row">
-              <dt>Reversibility</dt>
-              <dd>
-                <span id="permission-impact-reversibility" class="permission-impact-badge" data-tone="warning"></span>
-              </dd>
+            <div id="permission-words" class="permission-words" hidden>
+              <p id="permission-note-label" class="permission-label">Why, in her own words</p>
+              <p id="permission-note" class="permission-note"></p>
             </div>
-            <div class="permission-impact-row">
-              <dt>Blast radius</dt>
-              <dd id="permission-impact-blast-radius" class="permission-impact-value"></dd>
+            <div id="permission-choices" class="permission-choices" hidden>
+              <button id="permission-session" type="button" class="button">Allow for this chat</button>
+              <button id="permission-trust-target-once" type="button" class="button" hidden></button>
+              <details id="permission-preview" class="fold" hidden>
+                <summary id="permission-preview-summary">What would change</summary>
+                <div id="permission-preview-body" class="permission-diff" tabindex="0"></div>
+              </details>
+              <details id="permission-technical" class="fold">
+                <summary>Technical details</summary>
+                <p class="permission-marks">
+                  <span id="permission-risk" class="permission-risk" data-risk="modify">Modify</span>
+                  <span id="permission-flag" class="permission-flag" hidden>Private data</span>
+                </p>
+                <dl id="permission-impact-card" class="permission-impact-card" hidden>
+                  <dt>Action and target</dt>
+                  <dd id="permission-impact-action-target"></dd>
+                  <dt>Undo</dt>
+                  <dd><span id="permission-impact-reversibility" data-tone="warning"></span></dd>
+                  <dt>Reach</dt>
+                  <dd id="permission-impact-blast-radius"></dd>
+                </dl>
+              </details>
             </div>
-          </dl>
-          <pre
-            id="permission-detail"
-            class="permission-detail"
-            tabindex="0"
-            aria-describedby="permission-detail-more"
-          ></pre>
-          <p id="permission-detail-more" class="permission-more" hidden></p>
-          <details id="permission-preview" class="permission-preview" hidden>
-            <summary id="permission-preview-summary">View counterfactual diff / raw command</summary>
-            <div id="permission-preview-body" class="permission-diff"></div>
-          </details>
-          <p
-            id="permission-note"
-            class="permission-note"
-            tabindex="0"
-            aria-describedby="permission-note-more"
-          ></p>
-          <p id="permission-note-more" class="permission-more" hidden></p>
-          <p id="permission-guard-hint" class="permission-guard-hint" hidden></p>
-          <div class="permission-actions">
-            <button id="permission-deny" type="button" class="button">Don't</button>
-            <button id="permission-session" type="button" class="button">
-              Allow for this chat
+          </div>
+          <div class="permission-foot">
+            <button id="permission-detail-more" type="button" class="permission-more" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-down" /></svg>Scroll to read everything
             </button>
+            <p id="permission-guard-hint" class="permission-guard-hint" role="status" hidden></p>
+            <div class="permission-actions">
+              <button id="permission-deny" type="button" class="button">Don't allow</button>
+              <button id="permission-allow" type="button" class="button button-primary">Allow once</button>
+            </div>
             <button
-              id="permission-trust-target-once"
+              id="permission-choices-toggle"
               type="button"
-              class="button permission-trust-once"
-              hidden
+              class="button button-plain permission-choices-toggle"
+              aria-expanded="false"
+              aria-controls="permission-choices"
             >
-              Trust this exact target once (expires in 2m / 1 use)
-            </button>
-            <button id="permission-allow" type="button" class="button button-primary">
-              Allow once
+              More choices<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-down" /></svg>
             </button>
           </div>
         </div>
@@ -235,7 +315,7 @@
         <div id="activity" class="activity" hidden>
           <span class="activity-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="activity-label">Thinking</span>
-          <button id="stop" type="button" class="activity-stop">Stop</button>
+          <button id="stop" type="button" class="button button-plain">Stop</button>
         </div>
       </div>
     </section>
@@ -250,10 +330,10 @@
 
     <div
       id="mcp-elicitation-modal"
-      class="mcp-elicitation-modal"
+      class="mcp-elicit"
       role="dialog"
       aria-modal="true"
-      aria-label="MCP Elicitation Request"
+      aria-labelledby="mcp-elicit-title"
       hidden
     ></div>
 
@@ -262,7 +342,6 @@
       class="coach-overlay"
       hidden
       role="region"
-      aria-label="Show Me How Guide"
       aria-labelledby="coach-step-title"
     >
       <div class="coach-overlay-head">
@@ -316,77 +395,58 @@
         aria-label="2D companion avatar"
       ></canvas>
 
-      <div id="controls-island" class="controls-island" aria-label="Stage controls island">
+      <!-- Shown while he points at her: a few things by name; the rest is one step further. -->
+      <div id="controls-island" class="controls-island" aria-label="Quick controls">
         <div id="mini-toolbar" class="mini-toolbar" role="toolbar" aria-label="Quick controls">
-          <button id="tb-ptt" type="button" class="mini-tb-btn" title="Push-to-Talk / Mute" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
-              <path d="M6 11a6 6 0 0 0 12 0M12 17v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            </svg>
-          </button>
-          <button id="tb-avatar-only" type="button" class="mini-tb-btn" title="Avatar-Only Mode (Collapse Chat)" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <path d="M4 7h16v9H9l-4 3.5V16H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-              <path d="M9 11.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            </svg>
-          </button>
-          <button id="tb-quiet-tuck" type="button" class="mini-tb-btn quiet-tuck-btn" title="Quiet 1h / Tuck" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <path d="M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-            </svg>
-          </button>
-          <button id="tb-click-through" type="button" class="mini-tb-btn" title="Click-Through Lock" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <path d="M5 3l6.5 16 2.3-5.2L19 11.5 5 3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
-            </svg>
-          </button>
-          <button id="tb-hands-off" type="button" class="mini-tb-btn" title="Hands-Off Kill Switch" aria-pressed="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <path d="M8 11V6.5a1.5 1.5 0 0 1 3 0V10m0-4.5a1.5 1.5 0 0 1 3 0V10m0-3a1.5 1.5 0 0 1 3 0v6c0 4-2.5 7-6 7-2.6 0-4.3-1.4-5.6-4L4 13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-              <path d="M4 4l16 16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
-            </svg>
-          </button>
+          <button id="tb-quiet-tuck" type="button" class="quick-button" title="She stays quiet and out of the way for an hour" aria-pressed="false">Quiet</button>
+          <button id="tb-hands-off" type="button" class="quick-button" title="She may talk and look things up, and change nothing" aria-pressed="false">Hands off</button>
+          <button id="tb-settings" type="button" class="quick-button" title="Open her settings">Settings</button>
+          <button id="tb-more" type="button" class="quick-button" title="How she looks and moves" aria-expanded="false" aria-controls="controls-more">More</button>
         </div>
-
-        <div id="framing-controls" class="framing-controls">
-          <button id="auto-frame" type="button" class="framing-btn" title="Auto-Frame / Reset Camera">Auto-Frame</button>
-          <button id="framing-tune-toggle" type="button" class="framing-btn" title="Tune Rim Light & Outline" aria-expanded="false">Tune</button>
-          <button id="emote-popover-toggle" type="button" class="framing-btn" title="Emotes, Idle Loops & VRMA/VMD Motion Clips" aria-expanded="false">Emotes</button>
+        <div id="controls-more" class="controls-more popover" role="group" aria-label="More controls" hidden>
+          <button id="tb-avatar-only" type="button" class="menu-item" title="Hide what she says until you click her" aria-pressed="false">Only show her</button>
+          <button id="tb-click-through" type="button" class="menu-item" title="Clicks reach what is behind her, until you turn this off in the tray menu" aria-pressed="false">Let clicks go through her</button>
+          <div data-quick-pills-slot></div>
+          <div id="framing-controls" class="framing-controls">
+            <button id="auto-frame" type="button" class="menu-item">Put her back in place</button>
+            <button id="framing-tune-toggle" type="button" class="menu-item" aria-expanded="false">Light and outline</button>
+            <button id="emote-popover-toggle" type="button" class="menu-item" aria-expanded="false">Moves and poses</button>
+          </div>
         </div>
       </div>
 
-      <div id="framing-popover" class="framing-popover" hidden>
+      <div id="framing-popover" class="popover framing-popover" role="group" aria-label="Light and outline" hidden>
         <label class="framing-slider">
-          <span>Rim Light</span>
+          <span>Light at her edge</span>
           <input id="framing-rim" type="range" min="0.4" max="1.8" step="0.05" value="1" />
         </label>
         <label class="framing-slider">
           <span>Outline</span>
           <input id="framing-outline" type="range" min="0" max="2.5" step="0.1" value="1" />
         </label>
-        <button id="framing-reset" type="button" class="framing-reset">Reset framing</button>
+        <button id="framing-reset" type="button" class="button">Reset</button>
       </div>
 
-      <div id="emote-popover" class="framing-popover emote-popover" hidden>
+      <div id="emote-popover" class="popover emote-popover" role="group" aria-label="Moves and poses" hidden>
         <label class="framing-slider">
-          <span>Idle loop</span>
-          <select id="emote-idle-preset">
-            <option value="calm-breathe">Calm breathe</option>
-            <option value="curious-glance">Curious glance</option>
-            <option value="playful-sway">Playful sway</option>
-            <option value="focused-stand">Focused stand</option>
+          <span>At rest</span>
+          <select id="emote-idle-preset" class="field">
+            <option value="calm-breathe">Calm</option>
+            <option value="curious-glance">Curious</option>
+            <option value="playful-sway">Playful</option>
+            <option value="focused-stand">Still</option>
           </select>
         </label>
         <div id="emote-grid" class="emote-grid"></div>
-        <div class="emote-motion-row">
-          <button id="emote-load-clip" type="button" class="framing-reset">Play .VRMA / .VMD…</button>
-          <button id="emote-stop-clip" type="button" class="framing-reset" hidden>Stop Clip</button>
+        <div class="button-row">
+          <button id="emote-load-clip" type="button" class="button">Play a motion file…</button>
+          <button id="emote-stop-clip" type="button" class="button" hidden>Stop</button>
         </div>
-        <label class="emote-loop-toggle">
+        <label class="check-row">
           <input id="emote-loop-clip" type="checkbox" />
-          <span>Loop motion clip</span>
+          <span>Repeat the motion</span>
         </label>
-        <p id="emote-status" class="emote-status" role="status" aria-live="polite"></p>
+        <p id="emote-status" class="quiet-status" role="status" aria-live="polite"></p>
       </div>
 
       <div
@@ -403,7 +463,7 @@
           type="button"
           class="mission-hud-toggle"
           aria-expanded="true"
-          title="Collapse mission controls"
+          title="Fewer controls"
         >
           ▾
         </button>
@@ -422,8 +482,8 @@
           type="button"
           class="status-grant-revoke"
           hidden
-          title="Active scoped permissions — click to revoke all"
-          aria-label="Revoke all active scoped permissions"
+          title="She has permissions you gave her. Press to take them all back"
+          aria-label="Take back the permissions you gave her"
         >
           <span class="status-grant-dot" aria-hidden="true"></span>
         </button>
@@ -440,70 +500,79 @@
 
       <div id="stand-in" class="stand-in" hidden>
         <div id="first-run" class="first-run">
-          <p class="first-run-title">No character yet</p>
+          <p class="first-run-title">I don't have a body yet</p>
           <p class="first-run-words">
-            Pick the .pmx file of a model you are allowed to use. She can already talk and work
-            without one.
+            Choose a character file from this PC (.vrm, .pmx or .glb) that you may use. I can
+            already talk and work without one.
           </p>
           <button id="import-model" type="button" class="button button-primary">
-            Import a model…
+            Choose a character…
           </button>
         </div>
-        <div class="stand-in-body" aria-hidden="true"><span></span><span></span></div>
+        <div id="stand-in-body" class="stand-in-body" aria-hidden="true"><span></span><span></span></div>
       </div>
     </div>
 
-    <!-- What she is taking in right now. Each badge is only there while it is true. -->
-    <div id="badges" class="badges" aria-label="What she is doing"></div>
+    <!-- What is on right now: each sign is only there while it is true. Any of them opens the
+         list that says in words what each one means. -->
+    <div id="badges" class="badges" role="group" aria-label="What is on"></div>
+    <div id="whats-on" class="popover whats-on" role="group" aria-labelledby="whats-on-title" hidden>
+      <p id="whats-on-title" class="popover-title">What is on</p>
+      <ul id="whats-on-list" class="whats-on-list"></ul>
+      <button id="whats-on-settings" type="button" class="button">Settings</button>
+    </div>
     <div
       id="reflex-hud-overlay"
       class="reflex-hud-overlay"
       role="status"
       aria-live="polite"
-      aria-label="Real-Time Reflex Latency HUD"
+      aria-label="Quick reactions"
       hidden
     ></div>
 
-    <div id="grip" class="grip" title="Drag to move"></div>
+    <div id="grip" class="grip" title="Drag to move her"></div>
 
-    <button id="mic" class="mic corner-button" type="button">
-      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-        <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
-        <path
-          d="M6 11a6 6 0 0 0 12 0M12 17v4M8.5 21h7"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-        />
-      </svg>
-    </button>
+    <button id="mic" class="mic corner-button" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mic" /></svg></button>
 
     <button id="log-toggle" class="log-toggle corner-button" type="button" aria-pressed="false">
-      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-        <path
-          d="M5 5h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7l-4 3.5V16H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linejoin="round"
-        />
-        <path d="M7.5 9h9M7.5 12h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-      </svg>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chat" /></svg>
     </button>
 
     <form id="ask" class="ask" hidden autocomplete="off">
-      <div id="chips" class="chips" aria-label="Things to ask"></div>
+      <div id="ask-ideas" class="ask-ideas">
+        <button
+          id="ask-ideas-title"
+          type="button"
+          class="ask-ideas-title"
+          aria-expanded="false"
+          aria-controls="chips"
+        >
+          What can I ask?<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-down" /></svg>
+        </button>
+        <div id="chips" class="chips" role="group" aria-labelledby="ask-ideas-title"></div>
+      </div>
       <div id="attachments" class="attachments" hidden aria-label="Attached files"></div>
       <div class="ask-row">
+        <button
+          id="ask-attach"
+          class="icon-button"
+          type="button"
+          aria-label="Add a file"
+          title="Add a file (or drop it on her)"
+        >
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
+        </button>
+        <input id="ask-files" type="file" multiple hidden aria-label="Files for your message" />
         <textarea
           id="ask-input"
           class="ask-input"
           rows="1"
-          placeholder="Ask Astra anything"
+          placeholder="Message Astra"
           aria-label="Message"
         ></textarea>
-        <button class="button button-primary ask-send" type="submit">Send</button>
+        <button class="ask-send" type="submit" aria-label="Send" title="Send (Enter)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-up" /></svg>
+        </button>
       </div>
     </form>
     </div>

@@ -888,7 +888,7 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-5, VO-6, VO-7)", () => {
       );
     });
 
-    it("mounts Live-Room Calibration & Consent-Gated Voice Studio inside #sec-voice with zero innerHTML", async () => {
+    it("mounts Live-Room Calibration & Consent-Gated Voice Studio inside #sec-hearing with zero innerHTML", async () => {
       const { window, cleanup } = createHappyDomSandbox(SETTINGS_HTML);
       try {
         const { mountPhase1ControlCenterPanels } = await importRenderer<{
@@ -934,13 +934,13 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-5, VO-6, VO-7)", () => {
 
         mountPhase1ControlCenterPanels(bridge);
 
-        const secVoice = window.document.getElementById("sec-voice");
-        if (!secVoice) throw new Error("Missing #sec-voice container");
+        const secVoice = window.document.getElementById("sec-hearing");
+        if (!secVoice) throw new Error("Missing #sec-hearing container");
         expect(secVoice.querySelector("#voice-aec3-calibrate-btn")).not.toBeNull();
         expect(secVoice.querySelector("#voice-pipewire-aec-toggle-btn")).not.toBeNull();
         expect(secVoice.querySelector("#voice-studio-anpack-root")).not.toBeNull();
 
-        // Click Live-Room AEC3 Calibration & PipeWire AEC toggle inside #sec-voice
+        // Click Live-Room AEC3 Calibration & PipeWire AEC toggle
         const clickEl = (sel: string): void => {
           (secVoice.querySelector(sel) as unknown as { click(): void }).click();
         };

@@ -220,6 +220,15 @@ export interface CarryOnSettled {
   readOutsideText: boolean;
 }
 
+/** What she is told of a background job that has ended. */
+export function carryOnReport(title: string, outcome: CarryOnSettled): string {
+  const report =
+    outcome.status === "done"
+      ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
+      : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
+  return cutWhole(report.replace(/\s+/g, " ").trim(), 300);
+}
+
 /** Where the background job "carry on" starts is queued. */
 export interface CarryOnQueue {
   /** True while there is a queue to take the job: without one she does not offer. */

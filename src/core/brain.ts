@@ -79,6 +79,7 @@ import type { InterruptionRecordInput } from "./interruptionRecord.ts";
 import type { ToolRecord } from "./learner.ts";
 import type {
   ManagedLlamaStepTelemetry,
+  Slot0PrewarmSpec,
   TokenLogprobEntry,
 } from "./llamaServerBackend.ts";
 import type { SecondThoughtCandidate, SpeculationSandbox } from "./lumineSecondThought.ts";
@@ -127,6 +128,7 @@ import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJ
 import { SealedDocument } from "./sealedFile.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { StillThinking } from "./stillThinking.ts";
+import type { ToldInWords } from "./toldInWords.ts";
 import type { ToolRouter } from "./toolRouter.ts";
 import { DeferredToolCatalog } from "./deferredToolCatalog.ts";
 import { isOfferableWorkflow, isSavedTask } from "./savedTasks.ts";
@@ -135,9 +137,9 @@ import type { WorkflowRecorder } from "./workflowRecorder.ts";
 import type { WorkflowRunner } from "./workflowRunner.ts";
 import {
   budgetKindOf,
+  carryOnReport,
   type CarryOnSettled,
   createTurnBudget,
-  cutWhole,
   type TurnBudget,
 } from "./turnBudget.ts";
 import type { TracedCall, TracedCheck } from "./trace.ts";
@@ -173,7 +175,6 @@ import {
   wordsForRawChecks,
 } from "./brain/brainHelpers.ts";
 import {
-  buildBrainSlot0PrewarmSpecHelper,
   buildStandingPolicyHelper,
   buildTurnNotesHelper,
   makeRoomInHistoryHelper,
@@ -182,31 +183,35 @@ import {
   type FittingToolsState,
 } from "./brain/brainPromptAssembly.ts";
 import {
-  authorizeBrainOffMachine,
   clearBrainContextTaintWithExcision,
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
-  getBrainTaintLineageSnapshot,
+  finishBrainForgetsLeft,
+  finishBrainSaves,
   holdBrainForWords,
-  issueBrainSingleTargetDeclassification,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
   previewBrainConversationErasure,
   purgeBrainConversationForErasure,
   resetBrainNewConversation,
   saveBrainHistory,
+  holdBrain,
   takeUpBrainCarryOnOffer,
   waitForBrainPendingSave,
 } from "./brain/brainSessionAndHistory.ts";
 import { createSkillAndWorkflowToolsHelper } from "./brain/brainSkillDispatchHelpers.ts";
 import {
   attachBrainSafetyServices,
+  authorizeBrainOffMachine,
   createBrainMoodStream,
   getBrainContextTaintState,
   getBrainGrantIssuanceContext,
   getBrainSessionPrivacyState,
+  getBrainTaintLineageSnapshot,
   getBrainTaintSnapshot,
   grantBrainCapability,
+  issueBrainSingleTargetDeclassification,
+  latchBrainComingIn,
   latchBrainScreenSeen,
   latchBrainTaint,
   noteBrainSubWorkerTaint,
@@ -254,6 +259,7 @@ import {
   sendBrainDetail,
 } from "./brain/brainTurnSupport.ts";
 import {
+  messageOf,
   TurnTicket,
   type BrainDeps,
   type BrainLab,
@@ -270,6 +276,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
+import { startOfNextMessage, toolsOfNextMessage } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -279,6 +286,7 @@ import {
   readStrictVerifiedConfigHelper,
   runAsyncAcseVerificationHelper,
 } from "./brain/brainVerificationHelpers.ts";
+import { tellWrittenWords } from "./brain/plainTelling.ts";
 
 export {
   ACTION_TOOLS,
@@ -354,6 +362,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly usedMcpOfLate: string[][] = [];
   /** @internal */ pickedMcpLastTurn: string[] = [];
   /** @internal */ exchangeTaints: TurnTaintProvenance[] = [];
+  /** Told while her brain slept, and not in her conversation yet. @internal */
+  toldAsleep: ToldInWords[] = [];
   /** @internal */ saidBefore: string | undefined;
   /** @internal */ offeredFewer = false;
   /** @internal */ pickedOut: string[] = [];
@@ -376,6 +386,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ repairHints: RepairHintSink | null = null;
   /** @internal */ repairAsideTaken: string | null = null;
   /** @internal */ repairAsideAgain: string | null = null;
+  /** @internal */ callAlreadyRan: string | null = null;
   /** @internal */ turnsSinceTool = 99;
   /** @internal */ turnRefused = false;
   /** @internal */ toolsDone = 0;
@@ -402,7 +413,8 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ instructedFor: string | null = null;
   /** @internal */ instructionsDirty = false;
   /** @internal */ disposed = false;
-  /** @internal */ held = false;
+  /** @internal */ holds = 0;
+  /** @internal */ closing = false;
   /** @internal */ saveChain: Promise<void> = Promise.resolve();
   /** @internal */ historyDocument: SealedDocument | null = null;
   /** @internal */ lastTurnRecord: BrainLastTurnRecord | null = null;
@@ -434,6 +446,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly agentSpecMonitor = new AgentSpecMonitor();
   /** @internal */ readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
   /** @internal */ readonly deferredCatalog = new DeferredToolCatalog();
+  /** @internal */ uncataloguedTools: ChatSessionModelFunctions | null = null;
   /** @internal */ lastEmittedBudgetTripGen = 0;
   /** @internal */ activeTurnApprovalBudgetPaused = false;
   /** @internal */ readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
@@ -501,8 +514,13 @@ export class Brain implements BrainTurnRuntime {
     this.moodStream = createBrainMoodStream(this);
   }
 
+  /** Kept from starting a turn (`hold`). Holds can overlap: the last one let go ends it. */
+  get held(): boolean {
+    return this.holds > 0;
+  }
+
   wouldTake(text: string, options: SendOptions = {}): boolean {
-    if (text.trim().length === 0 || this.disposed || this.held) return false;
+    if (text.trim().length === 0 || this.disposed || this.closing) return false;
     return !(
       options.away === true &&
       this.backlog.filter((message) => message.away).length >= MAX_AWAY_WAITING
@@ -913,34 +931,7 @@ export class Brain implements BrainTurnRuntime {
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
     if (!this.wouldTake(text, options)) return false;
-    const message: QueuedMessage = {
-      text: trimmed,
-      spoken: options.spoken === true,
-      ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
-      ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
-      ...(options.vocalToneConfidence === undefined
-        ? {}
-        : { vocalToneConfidence: options.vocalToneConfidence }),
-      event: false,
-      away: options.away === true,
-      ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
-      ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-      ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
-      ...(options.cloudConsentTarget !== undefined
-        ? { cloudConsentTarget: options.cloudConsentTarget }
-        : {}),
-      ...(options.allowHistoryTransfer !== undefined
-        ? { allowHistoryTransfer: options.allowHistoryTransfer }
-        : {}),
-      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
-      ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
-      ...(options.audioTaint === true ? { audioTaint: true } : {}),
-      ...(options.overReadOut === true ? { overReadOut: true } : {}),
-      ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
-      ...(options.showsCards === true ? { showsCards: true } : {}),
-      ...(options.ticket ? { ticket: options.ticket } : {}),
-      seq: (this.sent += 1),
-    };
+    const message = messageOf(trimmed, options, (this.sent += 1));
     const settle = this.holdSettleFor(trimmed, options);
     if (settle === "released") {
       this.wordsHold?.settle("words");
@@ -985,13 +976,7 @@ export class Brain implements BrainTurnRuntime {
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
-    if (options.outsideText) {
-      this.readOutsideText = true;
-      this.externalOutsideText = true;
-      this.nonPulseOutsideText = true;
-      this.nonPulseLanHandoffBlocked = true;
-    }
-    if (options.seenOnScreen) this.latchScreenSeen(options.seenOnScreen);
+    latchBrainComingIn(this, options);
     this.enqueue({
       text: trimmed,
       spoken: false,
@@ -1000,6 +985,16 @@ export class Brain implements BrainTurnRuntime {
       ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
       ...(options.detail && options.detail.length > 0 ? { detail: options.detail } : {}),
     });
+  }
+
+  /**
+   * Tells him `words` as they are, without waking her model. `told` is what she is to know of it:
+   * it takes its place in her conversation.
+   */
+  tellInWords(words: string, told: readonly ToldInWords[]): void {
+    if (this.disposed) return;
+    for (const one of told) latchBrainComingIn(this, one);
+    this.enqueue({ text: words, spoken: false, event: true, told });
   }
 
   /** @internal */
@@ -1046,7 +1041,11 @@ export class Brain implements BrainTurnRuntime {
     return this.shadowIfc;
   }
 
+  /** Up to date with her last turn, whether or not that turn held tools back. */
   getDeferredToolCatalog(): DeferredToolCatalog {
+    const tools = this.uncataloguedTools;
+    this.uncataloguedTools = null;
+    if (tools) this.deferredCatalog.syncFromFunctions(tools, { mcpHub: this.deps.mcp ?? null });
     return this.deferredCatalog;
   }
 
@@ -1153,23 +1152,16 @@ export class Brain implements BrainTurnRuntime {
     else void this.runTurn(message);
   }
 
-  async hold(): Promise<void> {
-    this.held = true;
-    this.makingRoom?.abort();
-    this.interrupt();
-    await this.whenIdle();
-    await this.costAudit?.flush().catch(() => undefined);
-    await this.saveChain.catch(() => undefined);
-    const causalGround =
-      typeof this.deps.causalGround === "function"
-        ? this.deps.causalGround()
-        : (this.deps.causalGround ?? null);
-    await causalGround?.flushPersistence?.().catch(() => undefined);
+  /** What is sent while she is held waits in line, unless she is `closing`: then it is refused. */
+  hold(options: { closing?: boolean } = {}): Promise<void> {
+    return holdBrain(this, options.closing === true);
   }
 
   release(): void {
     if (!this.held) return;
-    this.held = false;
+    this.holds -= 1;
+    if (this.held) return;
+    this.closing = false;
     if (this.disposed || this.turnActive) return;
     const next = this.backlog.shift();
     if (next) void this.runTurn(next);
@@ -1289,6 +1281,11 @@ export class Brain implements BrainTurnRuntime {
     return forgetBrainLastTurn(this);
   }
 
+  /** Goes on with a "forget that last message" that was not finished when she closed. */
+  async finishForgetsLeft(): Promise<void> {
+    await finishBrainForgetsLeft(this);
+  }
+
   async forgetCompanionState(options: { matchingText?: string } = {}): Promise<boolean> {
     if (!this.deps.companionState) return false;
     return this.deps.companionState.forget(options);
@@ -1306,7 +1303,7 @@ export class Brain implements BrainTurnRuntime {
     return clearBrainContextTaintWithExcision(this);
   }
 
-  async newConversation(options: { keepLoaded?: boolean } = {}): Promise<void> {
+  async newConversation(options: { keepLoaded?: boolean; forgetSaved?: boolean } = {}): Promise<void> {
     return resetBrainNewConversation(this, options);
   }
 
@@ -1372,7 +1369,7 @@ export class Brain implements BrainTurnRuntime {
     await this.whenIdle();
     this.revokeAllSessionGrants();
     await this.costAudit?.flush().catch(() => undefined);
-    await this.saveChain.catch(() => undefined);
+    await finishBrainSaves(this);
     await this.deps.learner?.dispose();
     await this.deps.engine.dispose();
   }
@@ -1428,28 +1425,9 @@ export class Brain implements BrainTurnRuntime {
     );
   }
 
-  /** Builds the immutable local static prefix + canonical core tool schemas for slot-0 KV prewarm. */
-  buildPrewarmPrefixSpec() {
-    const locality =
-      this.deps.engine.effectiveLocality?.(this.activeTaskId) ??
-      this.deps.engine.inferenceLocality?.();
-    if (this.deps.config.value.handsOff || locality?.leavesMachine) return null;
-    const prewarmAbort = new AbortController();
-    const builtInTools = this.buildBuiltInTools(
-      this.toolHost(),
-      { text: "", spoken: false, event: false },
-      "default",
-      prewarmAbort.signal,
-      new Set<string>(),
-      new Set<ProvenanceClass>(),
-      () => null,
-    );
-    return buildBrainSlot0PrewarmSpecHelper({
-      handsOff: this.deps.config.value.handsOff,
-      leavesMachine: locality?.leavesMachine === true,
-      instructions: this.instructions(locality),
-      builtInTools,
-    });
+  /** See `startOfNextMessage`. */
+  buildPrewarmPrefixSpec(): Promise<Slot0PrewarmSpec | null> {
+    return startOfNextMessage(this);
   }
 
   /** @internal */
@@ -1482,8 +1460,9 @@ export class Brain implements BrainTurnRuntime {
   async fitting(
     all: ChatSessionModelFunctions,
     message: QueuedMessage,
+    ahead?: FittingToolsState,
   ): Promise<ChatSessionModelFunctions> {
-    const state: FittingToolsState = {
+    const state: FittingToolsState = ahead ?? {
       offeredFewer: this.offeredFewer,
       pickedOut: this.pickedOut,
       pickedFor: this.pickedFor,
@@ -1494,8 +1473,8 @@ export class Brain implements BrainTurnRuntime {
       deps: this.deps,
       all,
       message,
-      pinnedBuiltinSet: this.pinnedBuiltinSet,
-      pinnedBuiltinOrder: this.pinnedBuiltinOrder,
+      pinnedBuiltinSet: ahead ? new Set(this.pinnedBuiltinSet) : this.pinnedBuiltinSet,
+      pinnedBuiltinOrder: ahead ? [...this.pinnedBuiltinOrder] : this.pinnedBuiltinOrder,
       toolsOfLate: this.toolsOfLate,
       usedMcpOfLate: this.usedMcpOfLate,
       pickedMcpLastTurn: this.pickedMcpLastTurn,
@@ -1503,6 +1482,7 @@ export class Brain implements BrainTurnRuntime {
       resolveWorkflowRecorder: () => this.resolveWorkflowRecorder(),
       state,
     });
+    if (ahead) return result;
     this.offeredFewer = state.offeredFewer;
     this.pickedOut = state.pickedOut;
     this.pickedFor = state.pickedFor;
@@ -1613,6 +1593,7 @@ export class Brain implements BrainTurnRuntime {
    * -> follow-through/recoveries -> telemetry/carry-on -> error/cleanup.
    */
   private async runTurn(message: QueuedMessage): Promise<void> {
+    if (message.told) return tellWrittenWords(this, message);
     const ctx = beginTurnPhase(this, message);
     try {
       if ((await prepareTurnIngressPhase(this, ctx)).earlyReturn) return;
@@ -1717,6 +1698,8 @@ export class Brain implements BrainTurnRuntime {
       this.deps.emit({ type: "reply-end" });
     }
     this.turnActive = false;
+    const askedModel = this.currentMessage?.told === undefined;
+    this.currentMessage = null;
     const ticket = this.currentTicket;
     this.currentTicket = null;
     if (ticket && !this.backlog.some((message) => message.ticket === ticket)) {
@@ -1729,7 +1712,8 @@ export class Brain implements BrainTurnRuntime {
       void this.runTurn(next);
     } else {
       this.deps.engine.restingNow();
-      this.deps.learner?.rest();
+      // Writing up what was learned takes her model: nothing told without it may bring that on.
+      if (askedModel) this.deps.learner?.rest();
       this.deps.emit({ type: "status", state: "idle" });
       if (!skipPersist) void this.makeRoom();
     }
@@ -1757,6 +1741,7 @@ export class Brain implements BrainTurnRuntime {
         this.getHistoryDocument().hasTransientReadFailure() ? waitForBrainPendingSave(this) : Promise.resolve(),
       getHistoryMutationVersion: () => getBrainHistoryMutationVersion(this),
       saveHistory: () => this.saveHistory(),
+      toolsOfNext: () => toolsOfNextMessage(this),
     });
   }
 
@@ -1905,11 +1890,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */
   reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void {
     if (outcome.status === "cancelled") return;
-    const report =
-      outcome.status === "done"
-        ? `The background job "${title}" is finished. What it found: ${outcome.output || "nothing was said"}`
-        : `The background job "${title}" failed: ${outcome.error || "no reason was given"}`;
-    this.announce(cutWhole(report.replace(/\s+/g, " ").trim(), 300), {
+    this.announce(carryOnReport(title, outcome), {
       outsideText: outcome.readOutsideText || readFromOutside(taint),
     });
   }

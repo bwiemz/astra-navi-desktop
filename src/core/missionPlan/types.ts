@@ -1,3 +1,4 @@
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
 
 /**
@@ -284,6 +285,8 @@ export interface StepQuestion {
   step: MissionStep;
   sensitive: boolean;
   reason: string;
+  /** Worked out before the question is put; without them the card says it cannot tell. */
+  facts?: QuestionFacts;
 }
 
 export interface MissionDeps {
@@ -321,6 +324,8 @@ export interface MissionDeps {
   gpuBusy?(): Promise<number | null>;
   /** Something the user should hear about: a mission finished, or stopped and why. */
   tell(mission: DurableMission, what: string): void;
+  /** Something about a task changed and is written down: a page that shows tasks reads again. */
+  onSaved?(): void;
   /** Called whenever the device-pinned mission changes (pin, unpin, progress, steer). */
   onChanged?(pinned: PinnedMissionView | null): void;
   /** Called whenever pending recovery proposals for a mission are cleared by cancel, resume, or rollback. */

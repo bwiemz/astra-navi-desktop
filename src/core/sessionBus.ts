@@ -51,7 +51,7 @@ const METHOD_RETURN = 2;
 const ERROR = 3;
 
 const NO_REPLY_EXPECTED = 0x1;
-/** Never start a program to take a call: she only talks to what is already running. */
+/** Not to start a program to take a call: unless asked, she only talks to what is running. */
 const NO_AUTO_START = 0x2;
 
 const FIELD_PATH = 1;
@@ -503,6 +503,15 @@ export class SessionBus {
     return this.name;
   }
 
+  get isOpen(): boolean {
+    return !this.closed;
+  }
+
+  /** From here on the connection does not keep the program running by itself. */
+  unref(): void {
+    this.socket.unref();
+  }
+
   private signIn(uid: number): Promise<void> {
     return new Promise((resolve, reject) => {
       let line = "";
@@ -656,7 +665,11 @@ export class SessionBus {
     member: string,
     signature = "",
     body: readonly BusValue[] = [],
-    options: { timeoutMs?: number } = {},
+    options: {
+      timeoutMs?: number;
+      /** Lets the bus start the service asked for when it is not running (see `NO_AUTO_START`). */
+      mayStartService?: boolean;
+    } = {},
   ): Promise<BusValue[]> {
     return new Promise((resolve, reject) => {
       if (this.closed) {
@@ -668,7 +681,7 @@ export class SessionBus {
       try {
         bytes = encodeMessage({
           type: METHOD_CALL,
-          flags: NO_AUTO_START,
+          flags: options.mayStartService === true ? 0 : NO_AUTO_START,
           serial,
           path,
           interface: iface,

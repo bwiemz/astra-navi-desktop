@@ -33,32 +33,32 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     ): InstanceType<typeof win.PointerEvent> =>
       new win.PointerEvent(type, { clientX: x, clientY: y, button: 0, bubbles: true });
 
-    // 1. Horizontal rub on head (y ~ 0.16 * 430 = 69px) -> triggers head-pat without panning or opening chat.
+    // 1. Horizontal rub on head (y ~ 0.41 * 430 = 176px) -> triggers head-pat without panning or opening chat.
     const framedBefore = stage.getFraming();
-    canvas.dispatchEvent(ptr("pointerdown", 110, 69));
-    win.dispatchEvent(ptr("pointermove", 155, 69));
-    win.dispatchEvent(ptr("pointermove", 118, 69));
-    win.dispatchEvent(ptr("pointerup", 118, 69));
+    canvas.dispatchEvent(ptr("pointerdown", 110, 176));
+    win.dispatchEvent(ptr("pointermove", 155, 176));
+    win.dispatchEvent(ptr("pointermove", 118, 176));
+    win.dispatchEvent(ptr("pointerup", 118, 176));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(stage.callsOf("handlePointerMove").length).toBeGreaterThanOrEqual(2);
     expect(stage.getFraming()).toEqual(framedBefore);
     expect(companion.isShown("ask")).toBe(false);
 
-    // 2. Cheek double-tap (y ~ 0.33 * 430 = 142px) -> triggers playful cheek reaction without opening chat.
-    canvas.dispatchEvent(ptr("pointerdown", 140, 142));
-    win.dispatchEvent(ptr("pointerup", 140, 142));
+    // 2. Cheek double-tap (y ~ 0.48 * 430 = 206px) -> triggers playful cheek reaction without opening chat.
+    canvas.dispatchEvent(ptr("pointerdown", 140, 206));
+    win.dispatchEvent(ptr("pointerup", 140, 206));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
-    canvas.dispatchEvent(ptr("pointerdown", 140, 142));
-    win.dispatchEvent(ptr("pointerup", 140, 142));
+    canvas.dispatchEvent(ptr("pointerdown", 140, 206));
+    win.dispatchEvent(ptr("pointerup", 140, 206));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(stage.callsOf("triggerPlayfulCheekReaction")).toHaveLength(1);
     expect(companion.isShown("ask")).toBe(false);
 
-    // 3. Torso single-click (y ~ 0.55 * 430 = 236px) -> opens chat cleanly!
-    canvas.dispatchEvent(ptr("pointerdown", 140, 236));
-    win.dispatchEvent(ptr("pointerup", 140, 236));
+    // 3. Torso single-click (y ~ 0.6 * 430 = 258px) -> opens chat cleanly!
+    canvas.dispatchEvent(ptr("pointerdown", 140, 258));
+    win.dispatchEvent(ptr("pointerup", 140, 258));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(companion.isShown("ask")).toBe(true);
@@ -79,7 +79,7 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
 
     // 1. Controls Island 1-click "Quiet 1h / Tuck" updates status pill to warm copy & collapses chat.
     companion.click("tb-quiet-tuck");
-    expect(companion.text("status-pill-label")).toBe("Quiet for 1h");
+    expect(companion.text("status-pill-label")).toBe("Quiet for 1 hour");
     expect(companion.byId("status-pill").dataset["kind"]).toBe("quiet");
     expect(companion.document.body.dataset["avatarOnly"]).toBe("true");
 
@@ -91,7 +91,9 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     // 2. Warm sleep copy ("Resting while you play") replaces "VRAM Yielded".
     companion.pushPresence({ asleep: true, asleepFor: "Hollow Knight" });
     await companion.settle();
-    expect(companion.text("status-pill-label")).toBe("Resting while you play (Hollow Knight)");
+    expect(companion.text("status-pill-label")).toBe("Resting while you play");
+    // The plate has no room for the game's name: it is there when he points at it.
+    expect(companion.byId("status-pill").title).toBe("Resting while you play (Hollow Knight)");
     companion.pushPresence({ asleep: false });
     await companion.settle();
 
@@ -104,11 +106,11 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     companion.click("taint-start-fresh");
     expect(companion.isShown("taint-context-pill")).toBe(false);
 
-    // 4. Subtle ⋯ overflow menu holds Report AI Output & Forget Last Turn hidden until opened.
+    // 4. Subtle ⋯ overflow menu holds "Report this reply" and "Forget the last message", hidden until opened.
     expect(companion.byId("live-overflow-menu").hidden).toBe(true);
-    companion.byId("balloon").hidden = false;
-    companion.byId("live").hidden = false;
-    companion.byId("live-footer").hidden = false;
+    companion.push("brain:event", { type: "text", delta: "Here it is." });
+    companion.push("brain:event", { type: "reply-end" });
+    await companion.settle();
     companion.click("live-overflow-toggle");
     expect(companion.byId("live-overflow-menu").hidden).toBe(false);
     expect(companion.byId("live-overflow-toggle").getAttribute("aria-expanded")).toBe("true");

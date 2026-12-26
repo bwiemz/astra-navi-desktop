@@ -730,6 +730,13 @@ export class MoodStream {
     this.drain(false);
   }
 
+  /** Adds to a reply that has ended already. The blank that sets `text` apart from it stays. */
+  addToEnded(text: string): void {
+    this.emittedAnything = true;
+    this.push(text);
+    this.flush();
+  }
+
   /**
    * Call at the end of a reply: releases anything held back and resets for the next one.
    * When `transformWatched` is supplied, transforms held post-tool text BEFORE releasing it

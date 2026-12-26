@@ -67,8 +67,8 @@ Outputs (automatically validated with `apksigner verify`, `jarsigner -verify`, `
 
 ## 3. Background Location Permission Declaration (`ACCESS_BACKGROUND_LOCATION`)
 
-Astra Navi retains `ACCESS_BACKGROUND_LOCATION` strictly for **opt-in Home/Away Wi-Fi SSID/BSSID presence detection**. Before requesting the Android system permission, `MainActivity.showBackgroundLocationProminentDisclosure()` displays a non-cancelable in-app **Prominent Disclosure** dialog (`presence_bg_disclosure_title` / `presence_bg_disclosure_body`) explaining:
-- What data is accessed (Wi-Fi network name / SHA-256 hashed BSSID via Android's location permission) and exactly what is transmitted to the user's own paired desktop PC over pinned TLS (`home`/`away` status, detection source, hashed Wi-Fi access point BSSID, phone manufacturer/model, and whether the phone is unlocked — never GPS coordinates or raw SSID),
+Astra Navi retains `ACCESS_BACKGROUND_LOCATION` strictly for **opt-in Home/Away presence detection by the name of the Wi-Fi (SSID)**. Before requesting the Android system permission, `MainActivity.showBackgroundLocationProminentDisclosure()` displays a non-cancelable in-app **Prominent Disclosure** dialog (`presence_bg_disclosure_title` / `presence_bg_disclosure_body`) explaining:
+- What data is accessed (the Wi-Fi network name, via Android's location permission) and exactly what is transmitted to the user's own paired desktop PC over pinned TLS (`home`/`away` status, detection source, phone manufacturer/model, and whether the phone is unlocked — never GPS coordinates, never anything about the Wi-Fi or router),
 - That access occurs **even when the app is closed or not in use**,
 - The exact user-facing purpose (notifying the user's paired local desktop PC of Home/Away transitions such as auto-lock on away),
 - That zero data is sent to third parties or used for advertising, and
@@ -76,7 +76,7 @@ Astra Navi retains `ACCESS_BACKGROUND_LOCATION` strictly for **opt-in Home/Away 
 
 In Play Console (**App content → Sensitive permissions → Location permissions**):
 - **Core purpose:** Opt-in local Home/Away presence detection so Astra Navi Desktop automatically locks or adapts when the user leaves/returns home, even while the companion app is closed.
-- **Why foreground-only is insufficient:** When the user locks their PC and walks away with their phone in their pocket, the companion app is not open in the foreground; `PresenceMonitorService` needs background Wi-Fi SSID/BSSID visibility to detect leaving/arriving on the home network.
+- **Why foreground-only is insufficient:** When the user locks their PC and walks away with their phone in their pocket, the companion app is not open in the foreground; `PresenceMonitorService` needs to read the Wi-Fi's name in the background to detect leaving/arriving on the home network.
 - **Demo Video (required by Google Play, ~30–60 s screen recording):**
   1. Open Astra Navi → tap **Companion Settings** → scroll to **Home / Away Presence (opt-in)**.
   2. Show the inline notice, check **Report home/away transitions to PC Station**, enter a sample SSID, and tap **Save settings**.

@@ -6,6 +6,7 @@ import {
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
 import type { PlatformAdapter, PlatformAudioStream } from "./platform/adapter.ts";
+import type { AudioChanges } from "./platform/audioChanges.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
   isBankingWindowTitle,
@@ -122,6 +123,13 @@ export interface OsContextEventBusOptions {
   focusBreakIdleSeconds?: number;
   /** Stale window for pushed `CallHushingSignal` before falling back to adapter/PipeWire probes (default 30_000 ms). */
   callHushingTtlMs?: number;
+  /**
+   * What the call monitor holds now. A call it reports lasts until it reports the end, however
+   * long ago it was pushed.
+   */
+  callHushingSignal?: () => CallHushingSignal;
+  /** Tells when sound starts, changes or ends: while it does, the streams are read only then. */
+  audioChanges?: AudioChanges;
   now?: () => number;
 }
 
@@ -135,6 +143,14 @@ const DEFAULT_CALL_HUSHING_TTL_MS = 30_000;
  * a service gone for good would otherwise leave her locked.
  */
 const UNANSWERED_LOCK_HOLD_MS = 15_000;
+/** Nobody is at the PC once nothing was touched for this long, or the screen is locked. */
+const NOBODY_THERE_IDLE_SECONDS = 60;
+/**
+ * How long her timer goes on with the windows and the sounds it read before, while nobody is
+ * there to change them (or, for sounds, while `audioChanges` says they are the same). The idle
+ * time and the lock are read at every poll, and the poll that sees somebody back reads the rest.
+ */
+const REUSE_READING_MS = 30_000;
 const MAX_APP_CHARS = 80;
 const MAX_TITLE_CHARS = 180;
 
@@ -299,6 +315,21 @@ function cloneSnapshot(snap: OsContextSnapshot): OsContextSnapshot {
   };
 }
 
+interface WindowReading {
+  atMs: number;
+  activeApp: string;
+  windowTitle: string;
+  windowFullScreen: boolean;
+  privacyRedacted: boolean;
+}
+
+interface SoundReading {
+  atMs: number;
+  streams: PlatformAudioStream[];
+  /** Whether a capturing stream among them comes from `listPipeWireNodes`. */
+  fromPipeWire: boolean;
+}
+
 export class OsContextEventBus {
   private readonly options: OsContextEventBusOptions;
   private exclusionPolicy: ExclusionPolicy | null;
@@ -309,6 +340,7 @@ export class OsContextEventBus {
 
   private timer: NodeJS.Timeout | null = null;
   private polling: Promise<OsContextSnapshot> | null = null;
+  private pollMayReuse = false;
   private disposed = false;
 
   // Pushed runtime signals (so Voice, Presence, GameWatch, CallHushingMonitor never duplicate polling).
@@ -326,6 +358,15 @@ export class OsContextEventBus {
   private pushedHeadsetActive: boolean | null = null;
   private pushedAudioActive: boolean | null = null;
   private pushedGameName: string | null | undefined = undefined;
+
+  // What the last look gave, already filtered: an excluded window's name is not kept.
+  private lastWindow: WindowReading | null = null;
+  private lastSound: SoundReading | null = null;
+  /** Counts what `audioChanges` told: a look during which it told something is not kept. */
+  private soundChanges = 0;
+  /** Looks in a row that heard nothing. The adapters answer so too when the look failed. */
+  private silentLooks = 0;
+  private readonly stopListening: (() => void) | null;
 
   // Continuous focus-stretch tracker.
   private focusStretchStartMs: number | null = null;
@@ -347,6 +388,12 @@ export class OsContextEventBus {
       1_000,
       Math.trunc(options.callHushingTtlMs ?? DEFAULT_CALL_HUSHING_TTL_MS),
     );
+    this.stopListening =
+      options.audioChanges?.onChange(() => {
+        this.soundChanges += 1;
+        this.silentLooks = 0;
+        this.lastSound = null;
+      }) ?? null;
     const nowMs = this.now();
     this.snapshot = {
       at: new Date(nowMs).toISOString(),
@@ -645,57 +692,38 @@ export class OsContextEventBus {
   /**
    * Executes one coalesced OS probe (window layout + fullscreen game + audio streams +
    * desktopIdle + optional PipeWire input streams), filters through ExclusionPolicy BEFORE
-   * emission, updates `focusMinutes`, and notifies subscribers on change.
+   * emission, updates `focusMinutes`, and notifies subscribers on change. Always reads afresh;
+   * only her own timer may go on with a reading it has (see `REUSE_READING_MS`).
    */
   async pollOnce(options: { forceEmit?: boolean } = {}): Promise<OsContextSnapshot> {
-    if (this.polling) return this.polling;
-    const work = this.runPoll(options.forceEmit === true).finally(() => {
+    if (this.polling) {
+      return this.pollMayReuse ? this.polling.then(() => this.pollOnce(options)) : this.polling;
+    }
+    return this.poll(options.forceEmit === true, false);
+  }
+
+  private poll(forceEmit: boolean, mayReuse: boolean): Promise<OsContextSnapshot> {
+    this.pollMayReuse = mayReuse;
+    const work = this.runPoll(forceEmit, mayReuse).finally(() => {
       this.polling = null;
     });
     this.polling = work;
     return work;
   }
 
-  private async runPoll(forceEmit: boolean): Promise<OsContextSnapshot> {
-    const nowMs = this.now();
-    const adapter = this.options.adapter;
-
-    let rawApp = "";
-    let rawTitle = "";
-    let windowFullScreen = false;
-    let detectedGame: string | null = null;
-    let rawAudioStreams: PlatformAudioStream[] = [];
-
+  /** The idle time, and the lock as the bus reads it itself (`polledScreenLocked`). */
+  private async readIdleAndLock(nowMs: number): Promise<{
+    idleSeconds: number;
+    idleSignal: DesktopIdle["signal"];
+    lockAnswered: boolean;
+  }> {
     const idleProbe = this.options.desktopIdleFn ?? desktopIdle;
-    const [layoutRes, gameRes, streamsRes, idleRes, lockRes, pwRes] = await Promise.allSettled([
-      adapter ? adapter.windowManager.layout() : Promise.resolve(null),
-      adapter ? adapter.gameDetector.activeFullscreenGame() : Promise.resolve(null),
-      adapter ? adapter.audioLoopback.listStreams() : Promise.resolve([] as PlatformAudioStream[]),
+    const [idleRes, lockRes] = await Promise.allSettled([
       idleProbe(),
       this.options.isScreenLocked
         ? Promise.resolve(this.options.isScreenLocked())
         : Promise.resolve(null),
-      this.options.listPipeWireNodes ? this.options.listPipeWireNodes() : Promise.resolve(null),
     ]);
-
-    if (layoutRes.status === "fulfilled" && layoutRes.value) {
-      const activeWin =
-        layoutRes.value.windows.find((w) => w.active && !w.minimized) ??
-        layoutRes.value.windows.find((w) => !w.minimized);
-      if (activeWin) {
-        rawApp = activeWin.app || "";
-        rawTitle = activeWin.title || "";
-        windowFullScreen = activeWin.fullScreen;
-      }
-    }
-
-    if (gameRes.status === "fulfilled" && gameRes.value) {
-      detectedGame = gameRes.value;
-    }
-    if (streamsRes.status === "fulfilled" && Array.isArray(streamsRes.value)) {
-      rawAudioStreams = [...streamsRes.value];
-    }
-
     let idleSeconds = 0;
     let idleSignal: DesktopIdle["signal"] = "none";
     let screenLockedFromIdle = false;
@@ -715,8 +743,6 @@ export class OsContextEventBus {
     const idleAnsweredLock =
       idleRes.status === "fulfilled" &&
       (idleRes.value?.locked !== undefined || idleRes.value?.signal === "screen-lock");
-    const lockKnown =
-      this.pushedScreenLocked !== null || lockProbeAnswered || idleAnsweredLock;
     if (lockProbeAnswered || idleAnsweredLock) {
       this.polledScreenLocked = lockProbeAnswered ? lockRes.value === true : screenLockedFromIdle;
       this.lockAnsweredAtMs = nowMs;
@@ -727,8 +753,46 @@ export class OsContextEventBus {
       // Unanswered: a lock read moments ago still holds; otherwise nothing says it is locked.
       this.polledScreenLocked = screenLockedFromIdle;
     }
-    const screenLocked = this.lockedWith(this.pushedScreenLocked);
+    return { idleSeconds, idleSignal, lockAnswered: lockProbeAnswered || idleAnsweredLock };
+  }
 
+  /** `reading`, held to the exclusion rules as they are now: they may have changed since. */
+  private filteredWindow(reading: WindowReading): WindowReading {
+    const filtered = sanitizeOsWindowContext(
+      reading.activeApp,
+      reading.windowTitle,
+      this.exclusionPolicy,
+    );
+    return {
+      ...reading,
+      ...filtered,
+      privacyRedacted: reading.privacyRedacted || filtered.privacyRedacted,
+    };
+  }
+
+  /** The window in front, not filtered yet. */
+  private async readWindow(nowMs: number): Promise<WindowReading> {
+    const layout = await (this.options.adapter?.windowManager.layout() ?? null);
+    const active =
+      layout?.windows.find((w) => w.active && !w.minimized) ??
+      layout?.windows.find((w) => !w.minimized);
+    return {
+      atMs: nowMs,
+      activeApp: active?.app || "",
+      windowTitle: active?.title || "",
+      windowFullScreen: active?.fullScreen ?? false,
+      privacyRedacted: false,
+    };
+  }
+
+  /** What plays and records, not filtered yet. */
+  private async readSound(nowMs: number): Promise<SoundReading> {
+    const [streamsRes, pwRes] = await Promise.allSettled([
+      this.options.adapter?.audioLoopback.listStreams() ?? [],
+      this.options.listPipeWireNodes?.() ?? null,
+    ]);
+    const rawAudioStreams =
+      streamsRes.status === "fulfilled" && Array.isArray(streamsRes.value) ? streamsRes.value : [];
     let pipeWireCaptureStreams: PlatformAudioStream[] = [];
     if (pwRes.status === "fulfilled" && typeof pwRes.value === "string" && pwRes.value.length > 0) {
       pipeWireCaptureStreams = parsePipeWireInputStreams(pwRes.value).map((s) => ({
@@ -737,18 +801,77 @@ export class OsContextEventBus {
         capturing: true,
       }));
     }
+    return {
+      atMs: nowMs,
+      streams: [...rawAudioStreams, ...pipeWireCaptureStreams],
+      fromPipeWire: pipeWireCaptureStreams.length > 0,
+    };
+  }
 
-    const sanitizedStreams = sanitizeAudioStreams(
-      [...rawAudioStreams, ...pipeWireCaptureStreams],
-      this.exclusionPolicy,
-    );
+  private async runPoll(forceEmit: boolean, mayReuse: boolean): Promise<OsContextSnapshot> {
+    const nowMs = this.now();
+    const adapter = this.options.adapter;
+    const nobodyThere = (idleSeconds: number): boolean =>
+      this.lockedWith(this.pushedScreenLocked) || idleSeconds >= NOBODY_THERE_IDLE_SECONDS;
+    const recent = <Reading extends { atMs: number }>(reading: Reading | null): Reading | null =>
+      reading !== null && Math.abs(nowMs - reading.atMs) < REUSE_READING_MS ? reading : null;
 
-    // Filter active window strictly BEFORE emission or caching.
-    const { activeApp, windowTitle, privacyRedacted } = sanitizeOsWindowContext(
-      rawApp,
-      rawTitle,
-      this.exclusionPolicy,
-    );
+    const asked = this.readIdleAndLock(nowMs);
+    let heldWindow: WindowReading | null = null;
+    let heldSound: SoundReading | null = null;
+    if (mayReuse) {
+      // With somebody there at the last poll, everything is read at once. Without, the answer
+      // tells first whether the rest is worth a look.
+      if (nobodyThere(this.snapshot.idleSeconds) && nobodyThere((await asked).idleSeconds)) {
+        heldWindow = recent(this.lastWindow);
+      }
+      const nothingChanged = this.options.audioChanges?.live === true;
+      const lockedAndQuiet = heldWindow !== null && !this.snapshot.micCaptureActive;
+      if (nothingChanged || (lockedAndQuiet && this.lockedWith(this.pushedScreenLocked))) {
+        heldSound = recent(this.lastSound);
+      }
+      // Silence is believed the second time: the first may be a look that failed.
+      if (heldSound?.streams.length === 0 && this.silentLooks < 2) heldSound = null;
+    }
+    const soundChanges = this.soundChanges;
+    const [idleRes, windowRes, gameRes, soundRes] = await Promise.allSettled([
+      asked,
+      heldWindow ?? this.readWindow(nowMs),
+      // With `inGame` the detector's answer is not used, and asking it starts nvidia-smi.
+      adapter && !this.options.inGame ? adapter.gameDetector.activeFullscreenGame() : null,
+      heldSound ?? this.readSound(nowMs),
+    ]);
+    // Filtered here, BEFORE anything is emitted or kept. A look that failed saw no window.
+    const window: WindowReading =
+      windowRes.status === "fulfilled"
+        ? this.filteredWindow(windowRes.value)
+        : {
+            atMs: nowMs,
+            activeApp: "",
+            windowTitle: "",
+            windowFullScreen: false,
+            privacyRedacted: false,
+          };
+    const sound =
+      soundRes.status === "fulfilled"
+        ? {
+            ...soundRes.value,
+            streams: sanitizeAudioStreams(soundRes.value.streams, this.exclusionPolicy),
+          }
+        : null;
+    this.lastWindow = window;
+    this.lastSound = soundChanges === this.soundChanges ? sound : null;
+    if (heldSound === null) this.silentLooks = sound?.streams.length ? 0 : this.silentLooks + 1;
+
+    const { idleSeconds, idleSignal, lockAnswered } =
+      idleRes.status === "fulfilled"
+        ? idleRes.value
+        : { idleSeconds: 0, idleSignal: "none" as const, lockAnswered: false };
+    const lockKnown = this.pushedScreenLocked !== null || lockAnswered;
+    const screenLocked = this.lockedWith(this.pushedScreenLocked);
+    const { activeApp, windowTitle, windowFullScreen, privacyRedacted } = window;
+    const sanitizedStreams = sound?.streams ?? [];
+    const detectedGame = gameRes.status === "fulfilled" ? gameRes.value : null;
 
     // Resolve game state: live callback or pushed override or adapter game detector.
     const liveInGame = this.options.inGame ? this.options.inGame() : undefined;
@@ -767,11 +890,14 @@ export class OsContextEventBus {
       : null;
 
     // Resolve mic-capture / call-hushing signal (fresh pushed CallHushingSignal takes precedence).
+    const watched = this.options.callHushingSignal?.();
     const freshPush =
-      this.pushedCallHushing !== null &&
-      nowMs - this.pushedCallHushing.detectedAtMs <= this.callHushingTtlMs
-        ? this.pushedCallHushing
-        : null;
+      watched?.active === true
+        ? watched
+        : this.pushedCallHushing !== null &&
+            nowMs - this.pushedCallHushing.detectedAtMs <= this.callHushingTtlMs
+          ? this.pushedCallHushing
+          : null;
     const capturingStream = sanitizedStreams.find((s) => s.capturing === true);
     let micCaptureActive = false;
     let callHushingSource: CallHushingSource = "none";
@@ -785,7 +911,7 @@ export class OsContextEventBus {
       }
     } else if (capturingStream) {
       micCaptureActive = true;
-      callHushingSource = pipeWireCaptureStreams.length > 0 ? "pipewire" : "app";
+      callHushingSource = sound?.fromPipeWire ? "pipewire" : "app";
       if (capturingStream.app !== "private-audio") {
         callAppName = sanitizeOptionalAppName(capturingStream.app, this.exclusionPolicy);
       }
@@ -887,8 +1013,8 @@ export class OsContextEventBus {
     if (this.disposed || this.timer) return;
     void this.pollOnce().catch(() => undefined);
     this.timer = setInterval(() => {
-      if (this.disposed) return;
-      void this.pollOnce().catch(() => undefined);
+      if (this.disposed || this.polling) return;
+      void this.poll(false, true).catch(() => undefined);
     }, this.pollIntervalMs);
     this.timer.unref();
   }
@@ -905,6 +1031,7 @@ export class OsContextEventBus {
   dispose(): void {
     this.disposed = true;
     this.stop();
+    this.stopListening?.();
     this.listeners.clear();
   }
 }
