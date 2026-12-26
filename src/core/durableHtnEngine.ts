@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   DurableDagNodeState,
@@ -21,6 +21,7 @@ import {
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { isAlreadyApplied, isApprovedPlan, openMissionFiles, type ApprovedChange, type MissionFiles } from "./missionEditPlan.ts";
+import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
   checkCommandAgainstConstraints,
@@ -292,6 +293,9 @@ export { decomposeNaturalLanguageGoal, type GoalDecompositionPlan };
 
 /** Follows up to 16 symlink hops (even dangling chains) and resolves canonical ancestors. */
 function resolveSymlinkChainFailClosed(fullPath: string): { readonly resolved: string; readonly loopDetected: boolean } {
+  // A link that leads away to another machine is told by its name, and never followed there.
+  const away = nameOnAnotherMachineSync(dirname(fullPath)) === null ? nameOnAnotherMachineSync(fullPath) : null;
+  if (away !== null) return { resolved: away, loopDetected: false };
   let cursor = fullPath;
   const seen = new Set<string>();
   for (let hop = 0; hop < 16; hop += 1) {

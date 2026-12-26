@@ -3,11 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { networkPathDoNotLook } from "../pathIdentity.ts";
 import type { PolicyContext } from "../permissions.ts";
 import {
   type ActionPreview,
   IRREVERSIBLE_BADGE,
+  resolvePath,
   SNAPSHOT_READY_BADGE,
   UNDO_UNAVAILABLE_BADGE,
 } from "../riskRules.ts";
@@ -96,7 +98,21 @@ export async function enrichActionPreviewWithCounterfactualImpl(
     const content = typeof rec["content"] === "string" ? rec["content"] : "";
     if (!rawPath) return basePreview;
     const workspace = context?.workspace ?? process.cwd();
-    const resolvedTarget = isAbsolute(rawPath) ? rawPath : resolve(workspace, rawPath);
+    const resolvedTarget = await resolvePath(rawPath, { ...context, workspace });
+    if (networkPathDoNotLook(resolvedTarget)) {
+      // The whole new text stands in the preview already, and nothing is said of what is there.
+      return {
+        ...basePreview,
+        previewPayload: { ...basePreview.previewPayload, snapshotBacked: false },
+        impactCard: {
+          ...existingCard,
+          snapshotAvailable: false,
+          snapshotBadge: UNDO_UNAVAILABLE_BADGE,
+          blastRadiusLabel: "1 file · on another computer or a shared folder, not looked at yet",
+          counterfactualSummary: "The new text. What is there now was not looked at.",
+        },
+      };
+    }
     const prevInfo = await stat(resolvedTarget).catch(() => null);
     const prevBytes = prevInfo?.isFile() ? prevInfo.size : 0;
     const newBytes = Buffer.byteLength(content, "utf8");

@@ -461,6 +461,25 @@ export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PA
 }
 
 /**
+ * "Network path: do not look", for everything that is worked out for a question while the user
+ * has not said yes: what is touched, the undo, whether anything is sent, the preview and its
+ * comparison, whether a step stays in its folder. Each entrance to such work asks this before
+ * the disk is asked about `path`, and then says that it can't tell. She may have been talked
+ * into the path, and looking it up offers the account's sign-in to whoever answers there.
+ * Once the user has said yes, the tool itself looks where it has to.
+ *
+ * `platform`: the system `path` is a name of. The drive the home share is mapped to counts as
+ * well (see `isNetworkPath`); any other mapped drive looks like a local one, and only asking
+ * for it would tell.
+ */
+export function networkPathDoNotLook(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isNetworkPath(path, platform) || leadsToAnotherMachineSync(path);
+}
+
+/**
  * The name `path` is compared under when looking it up would reach another machine
  * (`leadsToAnotherMachineSync`): made from its spelling alone, links up to the share followed
  * with `lstat` and `readlink` only, slash-separated. Null for a local path, which may be

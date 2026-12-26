@@ -83,7 +83,12 @@
     <string name="fact_sent_brain">会，她找到的内容会发送给她的大脑，而它不在这台电脑上</string>
     <string name="fact_sent_page">只发送到当前打开的网页</string>
     <string name="fact_sent_nothing">不会，所有内容都留在你的电脑上</string>
+    <string name="fact_sent_nothing_new">不会，没有新内容会离开你的电脑</string>
+    <string name="fact_sent_file_not_by_her">她不会发送。如果这个文件夹是同步的，文件也会一起同步出去。</string>
+    <string name="fact_sent_change_not_by_her">她不会发送。如果这里有文件夹是同步的，改动也会一起同步出去。</string>
     <string name="fact_sent_unknown">我无法确定。请当作会发送。</string>
+    <string name="fact_sent_file_along">会。她的文件会放进同步文件夹（%1$s），因此会复制到该服务。</string>
+    <string name="fact_sent_change_along">会。这会改动同步文件夹（%1$s），因此改动会复制到该服务。</string>
     <string name="fact_unseen">里面有看不见的字符，已写成编号，例如 &lt;U+200B&gt;。</string>
     <string name="fact_large_gap">中间有很大的空白。请一直读到最后。</string>
     <string name="fact_name_as_option">这里有文件的名称会被当作选项，因此命令可能会做更多事情。</string>

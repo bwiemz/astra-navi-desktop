@@ -16,6 +16,7 @@ import {
 } from "./missionPaths.ts";
 import { GENERATED_REPORT_NAME_RE, MAX_REPORT_KEYS, readReportWish, type ReportWish } from "./missionReports.ts";
 import type { SurgicalFileEdit } from "./missionSurgicalEdits.ts";
+import { networkPathDoNotLook } from "./pathIdentity.ts";
 
 /**
  * Reads one step of a goal as an edit (`src/core/missionEditClauses.ts`).
@@ -819,6 +820,13 @@ function takeWish(step: StepText, dest: FileMention | undefined, source: FileMen
 
 const TEXT_REPORT_RE = /\.(?:md|txt|log)$/i;
 
+/** What a link in the folder leads to on another machine is not looked at; the step is refused there. */
+function standsIn(folder: string, name: string): boolean {
+  const place = join(folder, name);
+  if (networkPathDoNotLook(place) && !networkPathDoNotLook(folder)) return false;
+  return existsSync(place);
+}
+
 function readReport(step: StepText, mentions: readonly FileMention[], workspaceRoot: string | undefined, pronounFile: string | undefined, refused: Refuse): ClauseEditResult | null {
   const { masked, text } = step;
   const extracts = new RegExp(`\\b(?:${EXTRACT_VERBS})\\b`, "i").test(masked) && !new RegExp(`\\b(?:${WRITE_VERBS})\\b`, "i").test(masked);
@@ -840,7 +848,7 @@ function readReport(step: StepText, mentions: readonly FileMention[], workspaceR
   const target = dest?.path ?? (aboutReport || source ? DEFAULT_REPORT : undefined);
   if (!target) return aboutReport ? null : mentions.length > 0 ? refused(`Say the text to write, in quotes. For example: Write "text" to ${mentions[0]?.path ?? "notes.txt"}.`, mentions[0]?.path) : null;
   if (BINARY_NON_TEXT_EXT_RE.test(target)) return refused(`"${target}" is not a text file, so I can't write it.`, target);
-  const exists = workspaceRoot !== undefined && existsSync(join(workspaceRoot, target));
+  const exists = workspaceRoot !== undefined && standsIn(workspaceRoot, target);
   if (!source) {
     if (dest) step.take(dest.start, dest.end);
     step.takeMatch(MAKES_RE);

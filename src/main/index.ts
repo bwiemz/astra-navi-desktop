@@ -216,8 +216,10 @@ process.on("unhandledRejection", (reason) => {
 });
 goOnAfterStrayErrors({
   listen: (heard) => process.on("uncaughtException", heard),
-  onFirstWindow: (made) => app.once("browser-window-created", made),
-  showBox: (title, text) => dialog.showErrorBox(title, text),
+  // Not "browser-window-created": her own window is none in the mode that crops a larger page.
+  onFirstPage: (made) => app.once("web-contents-created", made),
+  // Before Electron is ready, Linux gets no box but a line on the terminal nobody may be looking at.
+  showBox: (title, text) => void app.whenReady().then(() => dialog.showErrorBox(title, text)),
   record: recordRecentError,
 });
 
