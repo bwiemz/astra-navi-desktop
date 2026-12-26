@@ -742,13 +742,14 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
       undoCtrl.unmount();
 
       // One that did not put everything back never reads as done, and says what is missing.
-      for (const [restoredCount, reads] of [
-        [1, "Partly undone"],
-        [0, "Undo failed"],
+      for (const [restoredCount, reads, nothing] of [
+        [1, "Partly undone", false],
+        [0, "Undo failed", false],
+        [0, "Nothing to undo", true],
       ] as const) {
         const message = "Not as before.";
         const other = hudMod.createLiveUndoChipsController(undoWrap, {
-          onUndo: () => Promise.resolve({ ok: false, restoredCount, message }),
+          onUndo: () => Promise.resolve({ ok: false, restoredCount, nothing, message }),
         });
         other.pushSnapshot({ snapshotId: "snap-43", tool: "edit_file", paths: ["a.ts"] });
         const chip = undoWrap.querySelector('[data-snapshot-id="snap-43"]') as {
@@ -758,7 +759,7 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
         } | null;
         chip?.click();
         await vi.waitFor(() => expect(chip?.textContent).toBe(reads));
-        expect(chip?.title).toBe(message);
+        if (!nothing) expect(chip?.title).toBe(message);
         other.unmount();
       }
     } finally {
