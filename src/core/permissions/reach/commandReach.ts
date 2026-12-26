@@ -529,6 +529,9 @@ class LineReader extends LinePrograms {
         this.tookIgnored ||= !op.includes(">>") && files.some((file) => IGNORE_FILE.test(file));
         written.push(...files.filter((text) => !hasMark(text) && !PRINTS_ON.test(text)));
       }
+      if (op.includes(">") && !local.gitWrote && this.areGits(files, local)) {
+        local = { ...local, gitWrote: true };
+      }
       // Some file was written, and which one is not known.
       if (op.includes(">") && files.some(hasMark)) local = this.wrote(local);
       // Where output goes is looked at only when the line says it, if by a wildcard.

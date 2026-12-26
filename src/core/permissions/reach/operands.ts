@@ -67,6 +67,8 @@ export interface Operand {
   ignored?: boolean;
   /** The program itself leaves out what git is told to ignore. */
   notIgnored?: true;
+  /** Only what is in a repository inside of this one counts. */
+  inModules?: true;
   /** Names of folders that are left out with all that is in them, wherever below it they are. */
   skips?: readonly string[];
   /** The last name on the way to it, which a wildcard stands for, is left out like them. */
@@ -103,6 +105,20 @@ export interface GitNames extends GitQuestion {
   mayFail?: boolean;
 }
 
+/** What a line names in a repository (`v1`, `HEAD:app`), of which git has to say what it is. */
+export interface GitObjects {
+  /** The names, each without the path behind it. */
+  words: readonly string[];
+  /** Git commands that print the ids of what the line takes together (`--tags`). */
+  lists: readonly (readonly string[])[];
+  /** The folder git runs in, and where the repository is when the line says so. */
+  folder: string;
+  gitDir?: string;
+}
+
+/** Like `log`, but newer versions of git run it only with a flag that says so, or not at all. */
+export const WHATCHANGED = "whatchanged";
+
 /** A git command as it can be given by itself. */
 export interface GitLine {
   /** Where to go first, from the folder a command starts in; empty when it is that one. */
@@ -126,6 +142,11 @@ export interface GitShown {
    * what is not known, as the line may make one first.
    */
   elsewhere: "nothing" | "files" | "unknown";
+  /**
+   * It shows nothing beyond what is judged by its name when each of these is a commit of the
+   * history she is in: any other may be a private folder itself, whose files have other names.
+   */
+  unlessCommits?: GitObjects;
   /** To be given again with what it is to leave out; null when it takes no paths. */
   command: GitLine | null;
 }

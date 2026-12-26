@@ -5,7 +5,7 @@ import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFold
 import { withPathCheckMemo } from "../../pathCheckMemo.ts";
 import { commandReach } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
-import { findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
+import { areCommitsHere, findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
 import type { Lookup } from "./lineWords.ts";
 import { lookUp } from "./onDisk.ts";
 import {
@@ -270,7 +270,8 @@ async function placeOnDisk(
     followsLinks,
     ...(mayAppear ? { mayAppear } : {}),
     counts: (below, place) => {
-      const answer = ignored.has(place.written) ? "no" : taken(below, place);
+      const isOut = ignored.has(place.written) || (lookup.inModules && !isInModule(path, below));
+      const answer = isOut ? "no" : taken(below, place);
       if (answer !== "no") answers.set(place, answer);
       return answer !== "no";
     },
@@ -287,6 +288,11 @@ async function placeOnDisk(
     };
   }
   return { finding: complete ? { answer: "no" } : { answer: "unknown", folder }, at: null };
+}
+
+/** Whether a folder on the way to a place below `path` is a repository of its own. */
+function isInModule(path: string, below: readonly string[]): boolean {
+  return below.some((_, at) => lookUp(join(path, ...below.slice(0, at + 1), ".git")) !== "nothing");
 }
 
 /** Whether a private file is among those git shows, which git knows and the disk does not. */
@@ -321,6 +327,8 @@ async function shownByGit(
     if (!repository) return "no repository";
     return complete ? { answer: "no" } : null;
   };
+  const { unlessCommits: objects } = shown;
+  if (objects && (await areCommitsHere(objects, wait.until))) return { answer: "no" };
   let said = await ask(shown.now);
   if (said !== null && said !== "no repository") {
     if (said.answer === "private" || !shown.later) return said;

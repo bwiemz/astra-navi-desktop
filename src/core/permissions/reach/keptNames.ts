@@ -4,6 +4,7 @@ import {
   flagNames,
   hasMark,
   STAR,
+  WHATCHANGED,
   type GitNames,
   type GitQuestion,
   type ReadArgs,
@@ -40,7 +41,7 @@ export interface Names {
 
 const NAMES = ["--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff"];
 /** Git leaves out commits a path makes no difference to in the end; the patches show them. */
-const COMMITS = ["log", "--format=", "--full-history", ...NAMES];
+const COMMITS = ["--format=", "--full-history", ...NAMES];
 /** A tree without files: compared with it, a tree is all of its names. */
 const NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -87,6 +88,8 @@ interface Walking {
   how?: readonly string[];
   /** Where to begin when no revision says so. */
   from?: readonly string[];
+  /** The command that goes through them when it is not `log`. */
+  command?: string;
   /** True for the commits that are named alone: what is no commit then has no files to name. */
   only?: boolean;
 }
@@ -105,7 +108,7 @@ export class KeptNames {
 
   /** Every file git has: what it was told of, what any commit changed, and with `added` new ones. */
   all(added = false): readonly GitNames[] {
-    return [this.held(added), this.names([...COMMITS, "-m", "--all", "--reflog"])];
+    return [this.held(added), this.names(["log", ...COMMITS, "-m", "--all", "--reflog"])];
   }
 
   /** The files git was told of; with `added` those it could be told of as well. */
@@ -121,7 +124,7 @@ export class KeptNames {
   ofCommits(
     read: ReadArgs,
     { revisions, specs }: Words,
-    { how = [], from = [], only = false }: Walking = {},
+    { how = [], from = [], only = false, command = "log" }: Walking = {},
   ): Names | null {
     if (read.has(...ELSEWHERE) || !revisions.every(canBeAsked)) return null;
     const flags = read.items.flatMap((item) => ("flag" in item ? [item] : []));
@@ -159,15 +162,18 @@ export class KeptNames {
         chosen.push(
           flag.length === 1 ? `-${flag}` : `--${flag}${value === null ? "" : `=${value}`}`,
         );
+      } else if (command === WHATCHANGED && flag === "i-still-use-this") {
+        chosen.push(`--${flag}`);
       } else if (!SHOWING.has(flag)) sure = false;
     }
     if (byPaths && !sure) {
       // The first few by one flag are not the first few when another is left out.
-      return { names: [this.names([...COMMITS, "-m", ...this.without(chosen)])], sure };
+      return { names: [this.names([command, ...COMMITS, "-m", ...this.without(chosen)])], sure };
     }
     // What was worked out for the words (`HEAD~3..HEAD`) instead of what is written.
     const worked = [...named].map(asked);
     const words: (string | { revision: string })[] = [
+      command,
       ...COMMITS,
       ...(byPaths ? how.filter((flag) => flag !== "--no-walk") : how),
     ];

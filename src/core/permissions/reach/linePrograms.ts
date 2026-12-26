@@ -1,4 +1,4 @@
-import { basename, posix } from "node:path";
+import { basename, join, posix } from "node:path";
 import { SHELL_INTERPRETER_CMDS, WRAPPER_SPECS } from "../../riskRules/shared.ts";
 import {
   EACH,
@@ -8,9 +8,19 @@ import {
   SEARCHES,
   withoutLeftOut,
 } from "./fileCommands.ts";
-import { gitReading, isSubcommand, takesIgnored } from "./gitCommands.ts";
-import { IGNORE_FILE, LineWords, PER_LOOKUP } from "./lineWords.ts";
-import { ANY, hasMark, LISTED, type Operand } from "./operands.ts";
+import { isToldMore, toldToGit } from "./fromVariables.ts";
+import { gitReading, type GitSetting, isSubcommand, takesIgnored } from "./gitCommands.ts";
+import {
+  actsOnFound,
+  isGitsFolder,
+  mayBeGits,
+  mayFindGits,
+  namesGits,
+  onlyLooks,
+} from "./gitsOwn.ts";
+import { IGNORE_FILE, LineWords, PER_CHARACTER, PER_LOOKUP } from "./lineWords.ts";
+import { lookUp } from "./onDisk.ts";
+import { ANY, hasMark, LISTED, MAX_PATH_LENGTH, type Operand, SEEN } from "./operands.ts";
 import { isExcludingPathspec } from "./pathspecs.ts";
 import {
   commandLinesIn,
@@ -20,7 +30,15 @@ import {
   runsScripts,
   verbOf,
 } from "./scripts.ts";
-import { NO_INPUT, type Outcome, type Said, same, type ShellState, UNKNOWN } from "./shellState.ts";
+import {
+  NO_INPUT,
+  type Outcome,
+  type Said,
+  same,
+  type ShellState,
+  takesInFolder,
+  UNKNOWN,
+} from "./shellState.ts";
 
 /**
  * What the programs a line starts read and do, git among them, and which texts and files they may
@@ -57,10 +75,6 @@ const GIT_TOLD = /^(?:-c|-x|--extcmd|--exec|--config-env|--upload-pack|--receive
 const GIT_RUNNING: ReadonlySet<string> = new Set([
   "bisect", "config", "difftool", "filter-branch", "mergetool", "submodule",
 ]); // prettier-ignore
-
-/** Variables that say where git keeps what it knows, or how it is to be read. */
-const GIT_KEEPS =
-  /^GIT_(?:INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|SHALLOW_FILE|GRAFT_FILE|REPLACE_REF_BASE|DIFF_OPTS)$/;
 
 /** What git does with a text it is fed that is a message, and nothing else. */
 const GIT_MESSAGES: ReadonlySet<string> = new Set(["commit", "merge", "notes", "tag"]);
@@ -138,6 +152,11 @@ export abstract class LinePrograms extends LineWords {
   private isReading = false;
   /** Git ran in a shell of its own, or another program, and may have changed what it keeps. */
   private gitWroteApart = false;
+
+  /** Among the names that were found may be those of git's own files. */
+  private foundGits = false;
+  /** Her own variables, once they were asked for: each look at them goes to the system. */
+  private ownKnown: NodeJS.ProcessEnv | null = null;
 
   /** Runs a command line in a shell of its own; returns what it prints. */
   abstract script(line: string, state: ShellState): Said;
@@ -248,14 +267,58 @@ export abstract class LinePrograms extends LineWords {
     return same(now);
   }
 
+  /** Whether what is at one of the names may be a file git goes by. */
+  protected areGits(names: readonly string[], state: ShellState): boolean {
+    // One that is too long for a path is only gone through once, which the rest of it costs by far.
+    const paths = names.filter(({ length }) => length <= MAX_PATH_LENGTH);
+    const length = paths.reduce((sum, path) => sum + path.length, 0);
+    this.spend(length * PER_CHARACTER + names.length);
+    if (state.folders.some(({ path }) => isGitsFolder(path)) || names.some(namesGits)) return true;
+    const spend = (): void => this.spend(2 * PER_LOOKUP);
+    return paths.some((name) => {
+      if (name.startsWith("-") || name.includes("=")) return false;
+      if (name.includes(SEEN)) return this.foundGits;
+      return state.folders.some((folder) => mayBeGits(name, this.located(name, folder), spend));
+    });
+  }
+
+  /** Whether a program may change what git goes by. */
+  private changesGits(verb: string, args: readonly string[], state: ShellState): boolean {
+    if (verb === "git" || onlyLooks(verb)) return false;
+    if (verb === "find" || verb === "fd" || verb === "fdfind") {
+      const isFound = mayFindGits(verb, args) && this.hasGits(verb === "find" ? args : [], state);
+      this.foundGits ||= isFound;
+      return isFound && actsOnFound(args, verbOf);
+    }
+    if (INTERPRETERS.has(verb) && state.input.text && namesGits(state.input.text)) return true;
+    return this.areGits(withoutLeftOut(verb, args), state);
+  }
+
+  /** Whether git's folder is in one of those `find` starts from. */
+  private hasGits(args: readonly string[], state: ShellState): boolean {
+    const end = args.findIndex((arg) => /^[-(!]/.test(arg));
+    const roots = end === -1 ? args : args.slice(0, end);
+    return (roots.length > 0 ? roots : ["."]).some((root) => {
+      if (hasMark(root) || namesGits(root) || state.folders.some(({ loose }) => loose)) return true;
+      this.spend(state.folders.length * PER_LOOKUP);
+      return this.pathsOf(root, state).some(
+        (path) =>
+          takesInFolder({ path, loose: true }, { path: this.workspace, loose: false }) ||
+          lookUp(join(path, ".git")) !== "nothing",
+      );
+    });
+  }
+
   /** `written` has the names from lists of git's as such, and `args` what is known of them. */
   protected program(
     verb: string,
     args: readonly string[],
-    state: ShellState,
+    before: ShellState,
     written: readonly string[],
   ): Outcome {
     const rest = args.slice(1);
+    const isChange = !before.gitWrote && this.changesGits(verb, rest, before);
+    const state = isChange ? { ...before, gitWrote: true } : before;
     if (verb === "pwd") {
       this.prints(this.valueOf("PWD", { ...state, variables: new Map() }));
       return same(state);
@@ -268,30 +331,31 @@ export abstract class LinePrograms extends LineWords {
     }
     if (verb === "git") {
       this.spend(PER_GIT_COMMAND * state.folders.length);
-      const isElsewhere = [...state.variables.keys()].some((name) => GIT_KEEPS.test(name));
-      const isOther = state.gitWrote || this.gitWroteApart || isElsewhere;
-      const changed = isOther ? "everything" : state.wrote ? "files" : "nothing";
+      const { elsewhere, unknown: isToldMore } = toldToGit(state.variables, this.own);
+      const isOther = state.gitWrote || this.gitWroteApart || elsewhere;
+      const changed: GitSetting["changed"] = isOther
+        ? "everything"
+        : state.wrote
+          ? "files"
+          : "nothing";
       const variable = (name: string): string | undefined => {
-        const value = state.variables.get(name)?.[0];
+        const values = state.variables.get(name);
+        const value = values ? values[0] : this.own[name];
         return value && this.withoutLists(value);
       };
       const { home, workspace, spend, tookIgnored } = this;
-      const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, {
-          folder: path,
-          loose,
-          workspace,
-          home,
-          variable,
-          changed,
-          tookIgnored,
-          spend,
-        }),
-      );
-      const named = this.namedPaths(
-        rest.filter((word) => !isExcludingPathspec(word)),
-        false,
-      );
+      const { input } = state;
+      const kept = rest.filter((word) => !isExcludingPathspec(word));
+      // What it leaves out does not count when a variable may say otherwise.
+      const isGuess = isToldMore && kept.length < rest.length;
+      const readings = state.folders.map(({ path, loose }) => {
+        const where = { folder: path, loose, workspace, home, variable };
+        const setting = { ...where, changed, tookIgnored, input, spend };
+        const reading = gitReading(isGuess ? kept : rest, setting);
+        if (!isGuess) return reading;
+        return { ...reading, operands: reading.operands.map((one) => ({ ...one, unsure: true })) };
+      });
+      const named = this.namedPaths(kept, false);
       const isNew = readings.some((one) => one.isNew && one.operands.length > 0);
       if (isNew && this.acted) this.missed();
       this.addChoices(
@@ -330,11 +394,23 @@ export abstract class LinePrograms extends LineWords {
       const { prints, text = reading.text } = this.handedOn(verb, rest, state) ?? reading;
       this.prints(prints ?? [ANY], text, reading.some);
     }
-    const operands = reading?.operands ?? [];
+    const isTold = (): boolean => isToldMore(verb, state.variables, this.own);
+    const operands = (reading?.operands ?? []).map((one) => {
+      if (!(one.skips || one.notIgnored) || !isTold()) return one;
+      const all: Operand = { ...one, unsure: true };
+      delete all.skips;
+      delete all.notIgnored;
+      return all;
+    });
     if (!SEARCHES.has(verb) && !NAMES_ONLY.has(verb)) {
       // The program itself is a file of its own only where it is written as a path.
       operands.push(...this.namedPaths(args.slice(0, 1), false));
-      operands.push(...this.namedPaths(withoutLeftOut(verb, rest), readsFiles(verb)));
+      const read = withoutLeftOut(verb, rest);
+      operands.push(...this.namedPaths(read, readsFiles(verb)));
+      if (read.length < rest.length && isTold()) {
+        const named = this.namedPaths(rest, readsFiles(verb));
+        operands.push(...named.map((one) => ({ ...one, unsure: true })));
+      }
     }
     // What a link leads to is read by whatever goes through it.
     if (verb === "ln") operands.push(...linked(rest));
@@ -376,6 +452,11 @@ export abstract class LinePrograms extends LineWords {
     if (verb === "tee") {
       const names = rest.filter((arg) => !arg.startsWith("-"));
       files = this.withFiles(state, names, input.text ?? null);
+    }
+    const environment = environmentMade(verb, rest);
+    if (environment !== null && this.isPythons(state)) {
+      // What it puts there only says where its programs are.
+      files = this.withFiles(state, [`${environment}/bin/activate`], "");
     }
     if (verb === "mkdir" || verb === "md") {
       this.spend(made.size + rest.length * PER_LOOKUP);
@@ -444,6 +525,20 @@ export abstract class LinePrograms extends LineWords {
     return { ...state, wrote: true };
   }
 
+  private get own(): NodeJS.ProcessEnv {
+    this.ownKnown ??= { ...process.env };
+    return this.ownKnown;
+  }
+
+  /** Whether Python's own `venv` runs, and none that is in the folder the shell is in. */
+  private isPythons(state: ShellState): boolean {
+    this.spend(3 * PER_LOOKUP);
+    const names = ["venv.py", "virtualenv.py", "venv/__init__.py"].flatMap((name) =>
+      this.pathsOf(name, state),
+    );
+    return names.every((path) => !state.files.has(path) && lookUp(path) === "nothing");
+  }
+
   /** What a program hands on unchanged, when the line itself says what that is. */
   private handedOn(
     verb: string,
@@ -509,8 +604,15 @@ export abstract class LinePrograms extends LineWords {
     this.leaves(this.forEachName(run, EACH, printed.names, { ...there, input: NO_INPUT }));
     this.printed = printed;
   }
+}
 
-  // ---------- what is read ----------
+/** The folder that `python -m venv` or `virtualenv` makes an environment in, if a line does. */
+function environmentMade(verb: string, args: readonly string[]): string | null {
+  const isIt =
+    /^python[\d.]*$/.test(verb) && args[0] === "-m" && /^(?:venv|virtualenv)$/.test(args[1] ?? "");
+  if (!isIt && verb !== "virtualenv") return null;
+  const names = args.slice(isIt ? 2 : 0).filter((arg) => !arg.startsWith("-"));
+  return names.length === 1 && !hasMark(names[0] ?? "") ? (names[0] ?? null) : null;
 }
 
 /** Commands of which an argument is itself a command. */
