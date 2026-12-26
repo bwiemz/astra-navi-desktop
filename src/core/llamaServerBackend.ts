@@ -10,6 +10,7 @@ import {
   isExecutionEngineProfileId,
   type ExecutionEngineProfileId,
 } from "./executionEngineProfile.ts";
+import { endLeftHelpers, endsWithTheApp } from "./helperLifeline.ts";
 import {
   HostRamKvTierManager,
   resolveVramTierBudget,
@@ -390,7 +391,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.spawnImpl =
       options.spawnImpl ??
-      ((command, args, spawnOpts) => spawn(command, [...args], spawnOpts));
+      ((command, args, spawnOpts) => endsWithTheApp(spawn(command, [...args], spawnOpts)));
     this.portAllocator = options.allocatePort ?? allocateLoopbackPort;
     this.now = options.now ?? (() => Date.now());
     this.hostRamKvTierManager =
@@ -1088,6 +1089,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         throw new Error("Managed llama-server startup cancelled.");
       }
       await this.opts.checkModelFile?.(modelPath);
+      // One that a crash left would still hold the card's memory this one is measured against.
+      await endLeftHelpers();
 
       // Evict stale static base-prefix slot cache files immediately when switching models.
       if (this.lastStaticSlotModelPath && this.lastStaticSlotModelPath !== modelPath) {

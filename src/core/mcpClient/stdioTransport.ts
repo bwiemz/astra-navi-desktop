@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { endsWithTheApp } from "../helperLifeline.ts";
 import { MCP_ELICITATION_METHOD } from "../mcpElicitation.ts";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -88,13 +89,16 @@ export class StdioMcpTransportImpl implements McpTransport {
     this.closedByCaller = false;
     this.stdoutBuf = "";
     let stderrTail = "";
-    const child = spawn(resolved.command, resolved.args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-      ...(this.cfg.cwd ? { cwd: this.cfg.cwd } : {}),
-      env: spawnEnv,
-      windowsHide: true,
-    });
+    // Most of these end with their input, but not one that keeps a port or a timer of its own.
+    const child = endsWithTheApp(
+      spawn(resolved.command, resolved.args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        ...(this.cfg.cwd ? { cwd: this.cfg.cwd } : {}),
+        env: spawnEnv,
+        windowsHide: true,
+      }),
+    );
     this.child = child;
     child.stdin?.on("error", (err: Error) => {
       this.handleBrokenStdin(child, `MCP stdio stdin error: ${err.message}`);

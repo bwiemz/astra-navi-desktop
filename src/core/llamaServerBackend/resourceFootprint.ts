@@ -50,19 +50,16 @@ export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): num
 /**
  * How many recurrent-state checkpoints (`--ctx-checkpoints`) each slot of a hybrid model keeps
  * when no setting says so. Each is a whole state in host RAM (measured 50 MiB for the 9B brain,
- * 140 MiB with its draft). Replayed chats read no more with 16, spaced as below, than with the
- * server's own 32; on a card with little room (`-ub 512`) about 440 tokens more each time that a
- * long one was made smaller. With 12 a chat read up to 15 % more, with 8 up to 20 %, so those are
- * left to machines that have little memory to give:
- * - `<= 8 GiB` host RAM  -> 8
- * - `<= 16 GiB` host RAM -> 12
- * - `> 16 GiB` host RAM  -> 16
+ * 140 MiB with its draft), and a conversation makes two with every step, so a slot is full after a
+ * few turns. Twelve, spaced as below, read as much as 16 did (at most 0.3 % more) in replayed chats
+ * with long texts, with tools and with turns taken back; 10 read up to 12 % more. With 8 it is up
+ * to 45 % in a chat with tools, so that is left to machines that have little memory to give:
+ * - `<= 8 GiB` host RAM -> 8
+ * - `> 8 GiB` host RAM  -> 12
  */
 export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()): number {
   const safeBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 16 * GIB;
-  if (safeBytes <= 8 * GIB) return 8;
-  if (safeBytes <= 16 * GIB) return 12;
-  return 16;
+  return safeBytes <= 8 * GIB ? 8 : 12;
 }
 
 /**
@@ -70,12 +67,13 @@ export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()):
  * that lie closer to the one before are dropped first. With the server's own 8,192 that is all but
  * the first and the newest, so a conversation that is made smaller, and is read again from the end
  * of her instructions, starts up to a micro-batch (`-ub`) too early. This spreads them over what the
- * conversation may fill. It must not be less: a slot full of checkpoints that are far enough apart
- * drops its first one, and then all of her instructions are read again. Those take at least 5,500
- * tokens, or a third of a small context, and the newest request makes up to 3 at its end.
+ * conversation may fill beside her instructions and tools, which take about 11,000 tokens, or a
+ * third of a small context. It must not be less: a slot full of checkpoints that are far enough
+ * apart drops its first one, and then all of her instructions are read again. The newest request
+ * makes up to 3 at its end.
  */
 export function resolveDefaultCheckpointMinStep(contextSize: number, checkpoints: number): number {
-  const conversation = contextSize - Math.min(contextSize / 3, 5_500);
+  const conversation = contextSize - (contextSize < 16_384 ? contextSize / 3 : 11_000);
   return Math.ceil(conversation / Math.max(1, checkpoints - 3));
 }
 
@@ -190,6 +188,54 @@ function estimateKvBytesForPrecisions(input: {
     (KV_PRECISION_BYTE_FACTOR[input.keyPrecision] + KV_PRECISION_BYTE_FACTOR[input.valuePrecision]) /
     2;
   return Math.round(effectiveCtx * f16BytesPerToken * avgPrecisionFactor) * input.slotMultiplier;
+}
+
+/**
+ * What the prompt cache (`--cache-ram`) is needed for, in MiB. A one-off call too large to sit beside
+ * his conversation takes its slot, and the conversation then comes back from this cache instead of
+ * being read again. The server stores the other prompt before it brings the conversation back, so
+ * both must fit, each with its checkpoints: all of the conversation's, and the up to 3 that one
+ * request makes. Any room beyond that only fills with one-off prompts nobody asks for again.
+ * Null where the size of a prompt is not known; `ctxCheckpoints` null leaves the server its own 32.
+ */
+function promptCacheNeedMb(input: PromptCacheUse): number | null {
+  const { config, contextSize } = input;
+  const catalogModel = catalogModelForServer(config.modelId, config.modelPath);
+  const state = catalogModel?.attentionLayout?.recurrentStateBytes ?? 0;
+  if (catalogModel === null || state <= 0 || input.mtp) return null;
+  const draftState = input.draft ? DRAFT_CHECKPOINT_STATE_BYTES : 0;
+  const prompt = estimateKvBytesForPrecisions({
+    catalogModel,
+    modelBytes: catalogModel.sizeBytes,
+    contextSize,
+    keyPrecision: input.kvPrecisions[0],
+    valuePrecision: input.kvPrecisions[1],
+    slotMultiplier: 1,
+  });
+  const checkpoints = (input.ctxCheckpoints ?? 32) + 3;
+  return Math.ceil((2 * (prompt + draftState) + checkpoints * (state + draftState)) / MIB);
+}
+
+interface PromptCacheUse {
+  readonly config: Pick<ManagedLlamaServerConfig, "modelId" | "modelPath" | "cacheRamMb">;
+  readonly mtp: boolean;
+  readonly contextSize: number;
+  /** Of the keys and of the values. */
+  readonly kvPrecisions: readonly [LlamaCliKvPrecision, LlamaCliKvPrecision];
+  readonly ctxCheckpoints: number | null;
+  readonly draft: boolean;
+}
+
+/**
+ * The prompt cache's size for a launch, in MiB, written into its `args`: `limitMb`, or less where
+ * the cache is of use for less and no setting says how large it is to be.
+ */
+export function fitCacheRam(args: string[], limitMb: number, use: PromptCacheUse): number {
+  const at = args.indexOf("--cache-ram");
+  if (at < 0 || use.config.cacheRamMb !== undefined) return limitMb;
+  const size = Math.min(limitMb, promptCacheNeedMb(use) ?? limitMb);
+  args[at + 1] = String(size);
+  return size;
 }
 
 /**
