@@ -305,6 +305,16 @@ type Judge = (address: string) => boolean;
 const mayBeBankPage: Judge = (address) =>
   mayBeMisreadBankPage(address) || isBankPageWithoutDots(address);
 
+/** Judges an address once, however often it was read. */
+function judgeOnce(judge: Judge): Judge {
+  const judged = new Map<string, boolean>();
+  return (address) => {
+    const known = judged.get(address) ?? judge(address);
+    judged.set(address, known);
+    return known;
+  };
+}
+
 /** Part of a tab's or bookmark's title, or of a sentence, unlike the icons around an address. */
 const TITLE_WORD_RE = /\p{L}{3,}|\p{Lo}{2,}/u;
 
@@ -837,9 +847,10 @@ const PROSE_WORD_RE = /^[\p{Ll}]{5,}$/u;
 
 /**
  * The same for text without positions, as some readers give it: its first lines stand in for the
- * toolbar. A bare site name counts there only outside a sentence, or after a button.
+ * toolbar. A bare site name counts there only outside a sentence, or after a button. `areToolbar`
+ * is false when no browser is known to be there: then only text that stands by itself counts.
  */
-export function judgeTopLines(text: string, isExcluded: Judge): ToolbarVerdict {
+export function judgeTopLines(text: string, isExcluded: Judge, areToolbar = true): ToolbarVerdict {
   const lines = text
     .split(/\r?\n/)
     .map((line) => line.trim().split(/\s+/))
@@ -851,11 +862,11 @@ export function judgeTopLines(text: string, isExcluded: Judge): ToolbarVerdict {
     return inSentence ? onlyFull([part]) : [part];
   });
   const rows = toolbarRows(read);
-  if (rowsNameExcluded(rows, isExcluded, true)) return "excluded";
-  if (rowsNameExcluded(rows, mayBeBankPage, true)) return "unsure";
+  if (rowsNameExcluded(rows, judgeOnce(isExcluded), areToolbar)) return "excluded";
+  if (rowsNameExcluded(rows, judgeOnce(mayBeBankPage), areToolbar)) return "unsure";
   const undotted = lines.slice(0, TOOLBAR_ROWS).map((words) => words[behindButtons(words)] ?? "");
   if (undotted.some(isBankPageWithoutDots)) return "unsure";
-  return rowsNameExcluded(rows, () => true, true) ? "other" : "none";
+  return rowsNameExcluded(rows, () => true, areToolbar) ? "other" : "none";
 }
 
 /** Whether any line is an excluded address and nothing else, for when no window is known at all. */

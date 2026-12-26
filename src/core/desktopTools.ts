@@ -661,7 +661,7 @@ export function createDesktopTools(
                   if (!hasPlaces && browsers.length === 0 && layout.windows.length > 0) return null;
                   const verdicts = hasPlaces
                     ? browsers.map((win) => judgeInPicture(seen, win, layout, target))
-                    : [judgeTopLines(seen.text, isExcluded)];
+                    : [judgeTopLines(seen.text, isExcluded, layout.windows.length > 0)];
                   if (verdicts.includes("excluded")) return exclusionRefusal();
                   const unsure = verdicts.findIndex((verdict, i) => {
                     const win = browsers[i];

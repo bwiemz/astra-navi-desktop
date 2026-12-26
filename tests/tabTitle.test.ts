@@ -138,6 +138,10 @@ describe("the address bar of a browser among its tabs", () => {
     width?: number;
     /** The system's own title bar, above the tabs. */
     titleBar?: boolean;
+    /** The whole layout, when the desktop's own answer matters. */
+    layout?: DesktopLayout;
+    /** The text of the page as a reader without places gives it. */
+    text?: string;
   }
 
   /** What is said of a window with `title`, by what each reader made of it: the close look last. */
@@ -159,7 +163,7 @@ describe("the address bar of a browser among its tabs", () => {
       dialog: false,
       ...{ x, y, width, height: 1080 - y },
     };
-    const layout: DesktopLayout = gnome
+    const told: DesktopLayout = gnome
       ? parseAtspiWindowsJson(
           JSON.stringify({
             windows: [{ ...window, x: 0, y: 0 }],
@@ -172,6 +176,7 @@ describe("the address bar of a browser among its tabs", () => {
           height: 1080,
           stackingOrderReliable: true,
         };
+    const layout = desk.layout ?? told;
     const above = gnome ? clock : desk.titleBar ? `${title} - Google Chrome@880,16` : "";
     const [words = [], closer = []] = reads.map((read) => [
       ...(above ? placed(above, 0, 0) : []),
@@ -179,7 +184,7 @@ describe("the address bar of a browser among its tabs", () => {
     ]);
     /** The reader looks closer only where it is told to. */
     const take = async (options: { closeUps?: readonly CloseUp[] }): Promise<object> => ({
-      text: "ordinary text on the page",
+      text: desk.text ?? "ordinary text on the page",
       description: "",
       words,
       closeUpWords: closer.filter((word) =>
@@ -292,4 +297,19 @@ describe("the address bar of a browser among its tabs", () => {
       }
     },
   );
+
+  it("is looked for line by line where no window is known at all", async () => {
+    const layout: DesktopLayout = { windows: [], width: 1920, height: 1080 };
+    const said = (text: string): Promise<string> => judged("", ["", ""], { layout, text });
+    for (const text of [
+      "jan: heb je dkb.de geprobeerd?\nanna: ja, n26.com is beter",
+      "service@paypal.com\nReceipt for your payment",
+      "File Edit View\nDonate with paypal.com or a card",
+    ]) {
+      expect(await said(text), text).toBe("read");
+    }
+    for (const text of ["Overview\nwww.rabobank.nl", "Overview\n← → C paypal.com ☆"]) {
+      expect(await said(text), text).toBe("refused");
+    }
+  });
 });
