@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
@@ -245,7 +245,7 @@ describe("Wave A #2: lazy-loading prevents CLI/early-startup overwrites", () => 
 });
 
 describe("Wave A #4: snapshotUndo preserves empty dirs & fails ok:false on omitted .git/symlinks", () => {
-  it("restores empty directories and reports partial ok:false when .git or symlinks were omitted", async () => {
+  it("restores empty directories and reports partial ok:false when .git was omitted", async () => {
     const dir = await makeTemp("astra-wavea-undo-");
     const ws = join(dir, "ws");
     const snapRoot = join(dir, "snaps");
@@ -273,7 +273,9 @@ describe("Wave A #4: snapshotUndo preserves empty dirs & fails ok:false on omitt
     expect(existsSync(join(proj, "src", "a.txt"))).toBe(true);
     expect(existsSync(join(proj, "empty_dir", "nested_empty"))).toBe(true);
     expect(undone.skippedPaths.some((s) => s.path.includes(".git"))).toBe(true);
-    expect(undone.skippedPaths.some((s) => s.path.includes("link.txt"))).toBe(true);
+    // Where a link led is kept, so it comes back.
+    expect(undone.skippedPaths.map(({ path }) => path)).toEqual([join(proj, ".git")]);
+    expect(readlinkSync(join(proj, "link.txt"))).toBe(join(proj, "src", "a.txt"));
 
     // Clean directory without .git or symlinks restores with ok:true including empty folders
     const cleanProj = join(ws, "clean");

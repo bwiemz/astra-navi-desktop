@@ -23,6 +23,7 @@ import {
   type UndoResult,
 } from "../src/core/snapshotUndo.ts";
 import { defaultExec, fingerprint, sha256File } from "../src/core/snapshotUndo/helpers.ts";
+import { textInTurns } from "../src/core/snapshotUndo/turns.ts";
 import { undoWords } from "../src/shared/undoWords.ts";
 
 /**
@@ -217,5 +218,46 @@ describe.runIf(process.platform === "linux")("the tags of a file", () => {
     expect(python("print(os.getxattr(sys.argv[1], sys.argv[2]).decode())", at("a.txt"), TAG)).toBe(
       "red\n",
     );
+  });
+});
+
+describe("the record of a very large folder", () => {
+  it("is written as JSON.stringify writes it, with room for others in between", async () => {
+    const files = Array.from({ length: 40_000 }, (_, n) => ({
+      relPath: `a/"${n}"\n`,
+      mode: n % 7 === 0 ? null : 0o644,
+      owner: n % 5 === 0 ? undefined : [n, 0],
+    }));
+    const record = {
+      snapshotId: "snap",
+      left: undefined,
+      none: [],
+      empty: {},
+      targets: [
+        {
+          path: "a",
+          dirManifest: files,
+          dirAfterMarks: Object.fromEntries(files.map((file) => [file.relPath, file])),
+        },
+        { path: "b", dirManifest: files.slice(0, 1_001).map(({ relPath }) => relPath) },
+        null,
+        "text",
+      ],
+      some: [undefined, 1, [null, [undefined]]],
+      ["__proto__"]: { "10": 1, b: 2, "2": 3 },
+    };
+    let turns = 0;
+    let over = false;
+    const others = (): void => {
+      turns += 1;
+      if (!over) setImmediate(others);
+    };
+    setImmediate(others);
+    const text = await textInTurns(record);
+    over = true;
+    expect(text === JSON.stringify(record)).toBe(true);
+    expect(turns).toBeGreaterThan(1);
+    expect(await textInTurns(undefined)).toBeUndefined();
+    expect(await textInTurns([])).toBe("[]");
   });
 });

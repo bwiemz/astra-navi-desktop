@@ -21,7 +21,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { writeFileDurably } from "../durableFile.ts";
 import { processIsAlive, readFileNoFollow } from "../encryptedStore.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
@@ -37,6 +37,7 @@ import {
   safePercentDecode,
 } from "../riskRules.ts";
 import { CAPTURE_OWNER_FILE } from "../snapshotVault.ts";
+import { errorCode, idOf, lookOf, looksAt, msOf, printOnDisk, type Look } from "./look.ts";
 import type {
   DirectoryInventory,
   FileOwner,
@@ -262,15 +263,15 @@ export async function sha256File(filePath: string): Promise<string> {
 }
 
 /** Reading more than this of one file takes seconds, and one that is mostly empty may hold far more. */
-const READ_WHOLE = 2 * 1024 ** 3;
+const READ_WHOLE = 2n * 1024n ** 3n;
 
 /**
  * What tells whether a file is still what it was: the SHA-256 of what is in it, or, where that
  * is too much to read, what the disk notes of its last change.
  */
 export async function fingerprint(filePath: string): Promise<string> {
-  const { size, mtimeMs, ctimeMs } = await stat(filePath);
-  return size <= READ_WHOLE ? sha256File(filePath) : `disk ${size} ${mtimeMs} ${ctimeMs}`;
+  const look = lookOf(await stat(filePath, { bigint: true }));
+  return look.size <= READ_WHOLE ? sha256File(filePath) : printOnDisk(look);
 }
 
 /** The names a path is made of. Off Windows a `\` is a sign in a name, and parts nothing. */
@@ -345,33 +346,39 @@ export interface FileMarks {
 
 export const modeOf = (info: Stats): number => info.mode & 0o7777;
 
-/** `inode` only where the same file has another name as well; `ino` whether or not it has. */
-export function marksOf(info: Stats): {
+/** What a record keeps of a file; `inode` only where the same file has another name as well. */
+export function marksIn(look: Look): {
   mode: number;
   owner: FileOwner;
   mtimeMs: number;
-  ino: number;
+  id: string;
   inode?: number;
 } {
   return {
-    mode: modeOf(info),
-    owner: [info.uid, info.gid],
-    mtimeMs: info.mtimeMs,
-    ino: info.ino,
-    ...(info.isFile() && info.nlink > 1 ? { inode: info.ino } : {}),
+    mode: look.mode,
+    owner: [look.uid, look.gid],
+    mtimeMs: msOf(look.mtimeNs),
+    id: idOf(look),
+    ...(look.kind === "file" && look.nlink > 1 ? { inode: Number(look.ino) } : {}),
   };
 }
 
 /** Whether someone gave it another mode or owner after the action, as far as a record says. */
-export function marksSetSince(now: Stats, { modeAfter, ownerAfter }: MarksAfter): boolean {
+export function marksSetSince(
+  now: { mode: number; uid: number; gid: number },
+  { modeAfter, ownerAfter }: MarksAfter,
+): boolean {
   return (
-    (modeAfter !== undefined && modeOf(now) !== modeAfter) ||
+    (modeAfter !== undefined && (now.mode & 0o7777) !== modeAfter) ||
     (ownerAfter !== undefined && (now.uid !== ownerAfter[0] || now.gid !== ownerAfter[1]))
   );
 }
 
 /** Whether `info` still has the mode and the owner in `marks`, as far as a record holds them. */
-export function sameMarks(info: Stats, { mode, owner }: FileMarks): boolean {
+export function sameMarks(
+  info: { mode: number; uid: number; gid: number },
+  { mode, owner }: FileMarks,
+): boolean {
   // An older record holds the last three digits of the mode only.
   const kept = owner === undefined ? 0o777 : 0o7777;
   return (
@@ -420,7 +427,8 @@ export async function setMarks(
     if (mode !== null) {
       const wanted = given ? mode : mode & 0o777;
       // A change of the owner may have taken bits of it away.
-      if (moves || keptOf(info.mode, platform) !== keptOf(wanted, platform)) {
+      const same = keptOf(info.mode, platform) === keptOf(wanted, platform);
+      if (moves || !same || (written && (info.mode & 0o7777) !== wanted)) {
         const setting = handle.chmod(wanted);
         await (written ? setting.catch(() => undefined) : setting);
       }
@@ -675,14 +683,6 @@ export async function undoRefusal(
   return null;
 }
 
-/**
- * The name something is made under before it takes the place of `path`: in the same folder, and
- * short whatever the name of `path` is, which may be as long as a name can be.
- */
-export function undoTempPath(path: string): string {
-  return join(dirname(path), `.astra-undo-${randomUUID()}.tmp`);
-}
-
 /** Whether `path` is written as a place in `folder`, and is not that folder itself. */
 export function isBelow(folder: string, path: string): boolean {
   const steps = relative(folder, path);
@@ -732,6 +732,22 @@ export async function linkTextAt(path: string): Promise<string | null> {
   const bytes = await readlink(path, { encoding: "buffer" }).catch(() => null);
   const text = bytes?.toString("utf8") ?? null;
   return text !== null && bytes?.equals(Buffer.from(text)) === true ? text : null;
+}
+
+/**
+ * What stands at a place no copy is kept of, as one line, to see later whether the very same
+ * stands there again; undefined where that can't be told: a folder, or a link that leads to one.
+ */
+export async function standsAt(path: string): Promise<string | undefined> {
+  const [look] = await looksAt([path]);
+  if (look instanceof Error || look?.kind === "folder" || look?.kind === "other") return undefined;
+  if (!look) return "nothing";
+  if (look.kind === "file") return `file ${idOf(look)}`;
+  const behind = await stat(path, { bigint: true }).then(
+    (info) => (info.isFile() ? idOf(lookOf(info)) : undefined),
+    (error: unknown) => (errorCode(error) === "ENOENT" ? "nothing" : undefined),
+  );
+  return behind === undefined ? undefined : `link ${(await linkTextAt(path)) ?? ""} to ${behind}`;
 }
 
 /** Off Windows a name is any bytes. One that is not text is not found by the text it reads as. */
@@ -838,11 +854,21 @@ export async function changedSince(
   return false;
 }
 
+/**
+ * What a folder holds, all the way down, by name; each file and folder is looked at, and none is
+ * opened. `files` are those a copy may hold, within the limits.
+ */
 export async function collectDirectoryInventory(
   dirPath: string,
   snapshotRootCanonical: string,
   defaults: InventoryDefaults,
-  options: { copyLimit?: number; byteLimit?: number; maxInventory?: number } = {},
+  options: {
+    copyLimit?: number;
+    byteLimit?: number;
+    maxInventory?: number;
+    /** Files that are named, and are not among those to copy. */
+    without?: ReadonlySet<string>;
+  } = {},
 ): Promise<DirectoryInventory> {
   const copyLimit = options.copyLimit ?? defaults.maxFilesPerDir;
   const byteLimit = options.byteLimit ?? defaults.maxTotalBytesPerDir;
@@ -855,19 +881,24 @@ export async function collectDirectoryInventory(
   const files: DirectoryInventory["files"] = [];
   const links: SnapshotDirLink[] = [];
   const allRelPaths: string[] = [];
+  const allLooks: (Look | null)[] = [];
   const allDirRelPaths: string[] = [];
-  const allDirMarks: DirectoryInventory["allDirMarks"] = [];
+  const allDirLooks: (Look | null)[] = [];
   const captureErrors: { path: string; reason: string }[] = [];
   const omittedEntries: OmittedEntry[] = [];
   const queue: string[] = [""];
   let totalBytes = 0;
   let truncated = false;
   let inventoryTruncated = false;
+  const isHers = (folder: string): boolean => isInside(folder, snapshotRootCanonical);
+  if (isHers(rootCanon)) queue.length = 0;
+  // Her own copies are never looked into, and only on the way to them is each folder asked.
+  const holdsHers = queue.length > 0 && isInside(snapshotRootCanonical, rootCanon);
 
-  while (queue.length > 0) {
-    const relDir = queue.shift();
-    if (relDir === undefined) break;
-    const absDir = relDir === "" ? rootCanon : join(rootCanon, relDir);
+  for (let at = 0; at < queue.length && !inventoryTruncated; at += 1) {
+    const relDir = queue[at] ?? "";
+    // Named as the folder was: behind a link on the way (macOS has some) it is written otherwise.
+    const absDir = relDir === "" ? dirPath : join(dirPath, relDir);
     let entries;
     try {
       entries = await readdir(absDir, { withFileTypes: true });
@@ -884,25 +915,29 @@ export async function collectDirectoryInventory(
       });
       truncated = true;
       inventoryTruncated = true;
-      continue;
+      break;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const abs = join(absDir, entry.name);
-      const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
+    const paths = entries.map((entry) => absDir + (absDir.endsWith(sep) ? "" : sep) + entry.name);
+    const looks = await looksAt(paths);
+    for (const [index, entry] of entries.entries()) {
+      const abs = paths[index] ?? "";
+      const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
+      const found = looks[index] ?? null;
+      const look = found instanceof Error ? null : found;
       if (entry.isSymbolicLink()) {
         const text = await linkTextAt(abs);
         if (text !== null) links.push({ relPath: rel, text });
         else omittedEntries.push({ path: abs, reason: "Symbolic link could not be read." });
         continue;
       }
-      if (!isInside(abs, rootCanon)) continue;
-      if (isInside(abs, snapshotRootCanonical)) continue;
       if (entry.isDirectory()) {
+        if (holdsHers && isHers(join(rootCanon, rel))) continue;
         if (defaults.ignoreDirNames.has(entry.name)) {
           omittedEntries.push({
             path: abs,
             reason: `Ignored directory "${entry.name}" was omitted from directory snapshot.`,
+            ...(look ? { id: idOf(look) } : {}),
           });
           continue;
         }
@@ -912,8 +947,7 @@ export async function collectDirectoryInventory(
           break;
         }
         allDirRelPaths.push(rel);
-        const { stat: folder } = await lstatSafe(abs);
-        allDirMarks.push(folder && { mode: modeOf(folder), owner: [folder.uid, folder.gid] });
+        allDirLooks.push(look);
         queue.push(rel);
       } else if (entry.isFile()) {
         if (allRelPaths.length >= maxInventory) {
@@ -922,40 +956,36 @@ export async function collectDirectoryInventory(
           break;
         }
         allRelPaths.push(rel);
-        if (copyLimit <= 0) continue;
+        allLooks.push(look);
+        if (copyLimit <= 0 || options.without?.has(abs)) continue;
         if (files.length >= copyLimit) {
           truncated = true;
           continue;
         }
-        const { stat: st, error: stErr } = await lstatSafe(abs);
-        if (stErr) {
-          captureErrors.push({ path: abs, reason: stErr });
+        if (found instanceof Error) {
+          captureErrors.push({ path: abs, reason: found.message });
           truncated = true;
           continue;
         }
-        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
-        if (totalBytes + st.size > byteLimit) {
+        if (look?.kind !== "file") continue;
+        const sizeBytes = Number(look.size);
+        if (totalBytes + sizeBytes > byteLimit) {
           truncated = true;
           continue;
         }
-        totalBytes += st.size;
-        files.push({
-          relPath: rel,
-          absPath: abs,
-          sizeBytes: st.size,
-          ...marksOf(st),
-        });
+        totalBytes += sizeBytes;
+        files.push({ relPath: rel, absPath: abs, sizeBytes, ...marksIn(look) });
       } else {
         omittedEntries.push({ path: abs, reason: "Neither a file nor a folder; it was omitted." });
       }
     }
-    if (inventoryTruncated) break;
   }
   return {
     files,
     allRelPaths,
+    allLooks,
     allDirRelPaths,
-    allDirMarks,
+    allDirLooks,
     links,
     truncated,
     inventoryTruncated,

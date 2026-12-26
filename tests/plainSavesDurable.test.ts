@@ -41,6 +41,10 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   "src/core/sealedConfigFile.ts": { count: 1, why: "a refused settings file is set aside" },
   "src/core/sealedFile.ts": { count: 2, why: "a document that does not open is set aside" },
   "src/core/snapshotUndo.ts": { count: 1, why: "a finished working folder is put in place" },
+  "src/core/snapshotUndo/look.ts": {
+    count: 1,
+    why: "an undo moves a thing back, or puts in place what it wrote beside it, checked and flushed; both ends are compared in the same breath, and a refused rename is tried again",
+  },
   "src/core/transientDirs.ts": { count: 1, why: "a leftover is moved into the transient folder" },
 };
 

@@ -415,10 +415,10 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(join(bigDir, "new-created.txt"), "remove-me", "utf8");
     await cappedMgr.recordPostChange(bigSnap.snapshotId);
 
+    // Three of them were not copied. They stand as they did, so the undo is whole all the same.
     const bigUndo = await cappedMgr.undo(bigSnap.snapshotId);
-    expect(bigUndo.ok).toBe(false);
-    expect(bigUndo.partial).toBe(true);
-    expect(bigUndo.error).toMatch(/partial|truncated/i);
+    expect(bigUndo.ok, undoTold(bigUndo)).toBe(true);
+    expect(bigUndo.partial).toBeUndefined();
     expect(await readFile(join(bigDir, "f01.txt"), "utf8")).toBe("val-1");
     expect(existsSync(join(bigDir, "new-created.txt"))).toBe(false);
     for (let i = 6; i <= 8; i += 1) {
@@ -728,12 +728,13 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await manager.recordPostChange(dirSnap.snapshotId);
     await writeFile(newChapterPath, "Post-snapshot new-chapter.md\n", "utf8");
 
+    // The chapter is his own, and no part of what is undone.
     const dirUndo = await manager.undo(dirSnap.snapshotId);
-    expect(dirUndo.ok).toBe(false);
+    expect(dirUndo.ok, undoTold(dirUndo)).toBe(true);
     expect(await readFile(essayPath, "utf8")).toBe("Before explicit dir snap\n");
     expect(await readFile(newChapterPath, "utf8")).toBe("Post-snapshot new-chapter.md\n");
     expect(dirUndo.removedPaths).toEqual([]);
-    expect(dirUndo.conflicts?.some((c) => c.path.endsWith("new-chapter.md"))).toBe(true);
+    expect(dirUndo.hisSince).toEqual([join(dirUndo.folders?.[0] ?? "", "new-chapter.md")]);
     expect(dirUndo.preUndoSnapshotId).toMatch(/^snap-/);
 
     // Reverting via preUndoSnapshotId restores the pre-undo state of essay.md!

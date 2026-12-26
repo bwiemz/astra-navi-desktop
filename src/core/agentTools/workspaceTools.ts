@@ -83,6 +83,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
                     tool: TOOLS.runCommand,
                     paths: plan.paths,
                     leftOut: plan.leftOut,
+                    sources: plan.sources,
                     command: input.command,
                     workspace: policy.workspace,
                     reason: input.why || "run_command",

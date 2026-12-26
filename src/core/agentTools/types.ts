@@ -169,13 +169,15 @@ export interface ToolHost {
   /** Consumes one invocation from a matched CapabilityGrant immediately prior to live execution (F6.1). */
   consumeGrant?(grantId: string): boolean;
   /** Captures a pre-mutation filesystem snapshot before write_file / mutating run_command (F6.3). */
-  /** Throws the reason undo copies cannot be kept at all right now; resolves when they can. */
-  snapshotsAvailable?(): Promise<void>;
+  /** Throws the reason undo copies cannot be kept right now, or none of `bytes`; else resolves. */
+  snapshotsAvailable?(bytes?: number): Promise<void>;
   snapshotBeforeChange?(req: {
     tool: string;
     paths: readonly string[];
     /** What the change touches besides, which no copy is kept of: an undo says so. */
     leftOut?: readonly LeftOut[];
+    /** What the change may copy from. */
+    sources?: readonly string[];
     command?: string;
     workspace?: string;
     reason: string;
