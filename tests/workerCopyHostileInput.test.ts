@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeCowUnifiedDiff } from "../src/core/buildFixCowSandbox.ts";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
 import { noHooksFolder, runGit } from "../src/core/worktreeGit.ts";
+import { isOddEncoding } from "../src/core/worktreeLanding.ts";
 import { filtersForCopy } from "../src/core/worktreeSettings.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import {
@@ -676,8 +677,13 @@ describe("git settings that a worker changed in the project", () => {
     writeFileSync(at("tools/strip.sh"), `${trap.command("strip")}\n`);
     writeFileSync(at("a.nb"), "changed\n");
     const diff = await mgr.inspectWorktreeDiff("tool");
-    expect(diff).toMatchObject({ changedFiles: ["a.nb", "tools/strip.sh"], unreadableFiles: [] });
-    expect(diff.unifiedDiff).toContain("+changed");
+    expect(diff).toMatchObject({
+      changedFiles: ["a.nb", "tools/strip.sh"],
+      unreadableFiles: [],
+      cutFiles: [],
+    });
+    // Nothing turns it back on its way to the owner's disk, so this is what will be there.
+    expect(diff.unifiedDiff).toContain("+CHANGED");
     expect((await approveAndMerge(mgr, "tool")).merged).toBe(true);
     expect(git(repo, "show", "HEAD:a.nb")).toBe("CHANGED");
     expect(readFileSync(join(repo, "a.nb"), "utf8")).toBe("CHANGED\n");
@@ -1076,6 +1082,91 @@ describe("the copy a build is repaired in", () => {
     });
     expect(trap.ran()).toEqual([]);
   }, testLimit(30_000));
+});
+
+describe("a file that git writes to the disk in another form than it keeps", () => {
+  const command = 'touch "$1"';
+  it.each<[string, string, string | Buffer, RegExp]>([
+    [
+      "another encoding",
+      "*.sh working-tree-encoding=UTF-7\n",
+      `usage=+ACI-\n${command}\n+ACI-\n`,
+      /^usage\+AD0AIg\n/,
+    ],
+    ["other line ends", "*.sh eol=crlf\n", `echo a \\\n  ${command} #\n`, /\r\n/],
+    ["the number of the file in it", "*.sh ident\n", `# $Id$\n${command}\n`, /\$Id: [0-9a-f]{40}/],
+    ["a filter of the owner's", "*.sh filter=swap\n", `# ${command}\n`, /^! /],
+  ])("is named when a worker's .gitattributes asks for %s", async (_what, rule, content, lands) => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "filter.swap.clean", "tr '!' '#'");
+    git(repo, "config", "filter.swap.smudge", "tr '#' '!'");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "form", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, ".gitattributes"), rule);
+    writeFileSync(join(wt.worktreePath, "run.sh"), content);
+    writeFileSync(join(wt.worktreePath, "n.txt"), "n\n");
+    const diff = await mgr.inspectWorktreeDiff("form");
+    expect(diff).toMatchObject({ truncated: true, cutFiles: ["run.sh"], unreadableFiles: [] });
+    expect(diff.unifiedDiff).toMatch(/to your disk in another form than they are shown.*: run\.sh\]/);
+    expect(await approveAndMerge(mgr, "form")).toMatchObject({
+      merged: false,
+      blockedBy: "diff_truncated",
+      reason: expect.stringContaining("run.sh") as unknown,
+    });
+    expect(existsSync(join(repo, "run.sh"))).toBe(false);
+    expect((await approveAndMerge(mgr, "form", { mergeNotShownInFull: true })).merged).toBe(true);
+    // Only the word of the owner put something else there than the diff had.
+    expect(readFileSync(join(repo, "run.sh"), "utf8")).toMatch(lands);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  }, testLimit(40_000));
+
+  it("is named for an encoding that hides text, also when the project itself asks for it", async () => {
+    const { repo, manager } = await makeRig();
+    writeFileSync(join(repo, ".gitattributes"), "*.sh working-tree-encoding=UTF-7\n");
+    commitAll(repo, "attributes");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "odd", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "run.sh"), "usage=+ACI-\n");
+    expect((await mgr.inspectWorktreeDiff("odd")).cutFiles).toEqual(["run.sh"]);
+  }, testLimit(30_000));
+
+  it("is told from one whose encoding keeps plain letters as they are", () => {
+    for (const name of ["UTF-16", "utf-16le-bom", "UTF-32", "windows-1252", "SJIS", "CP437", "cp932"])
+      expect(isOddEncoding(name), name).toBe(false);
+    for (const name of ["UTF-7", "UTF-7-IMAP", "IBM037", "CP1026", "ISO-2022-JP", "HZ", "ISO646-DK"])
+      expect(isOddEncoding(name), name).toBe(true);
+  });
+
+  it("is merged as ever when the owner has his files that way, or it comes out as shown", async () => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "filter.caps.clean", "tr a-z A-Z");
+    git(repo, "config", "filter.caps.smudge", "tr A-Z a-z");
+    writeFileSync(
+      join(repo, ".gitattributes"),
+      "*.bat eol=crlf\n*.ini working-tree-encoding=UTF-16LE-BOM\n*.c ident\n",
+    );
+    commitAll(repo, "attributes");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "his", repoPath: repo });
+    const at = (name: string): string => join(wt.worktreePath, name);
+    writeFileSync(at("a.bat"), "echo a\r\n");
+    writeFileSync(at("b.ini"), Buffer.from("\ufeffb=1\n", "utf16le"));
+    writeFileSync(at("c.c"), "/* $Id$ */\n");
+    writeFileSync(at("d.caps"), "through the filter\n");
+    writeFileSync(at("sub.txt"), "text\n");
+    writeFileSync(
+      at(".gitattributes"),
+      `${readFileSync(at(".gitattributes"), "utf8")}*.caps filter=caps\n*.txt text eol=lf\n`,
+    );
+    const diff = await mgr.inspectWorktreeDiff("his");
+    expect(diff).toMatchObject({ truncated: false, cutFiles: [], unreadableFiles: [] });
+    for (const line of ["+echo a", "+b=1", "+through the filter"])
+      expect(diff.unifiedDiff).toContain(line);
+    expect((await approveAndMerge(mgr, "his")).merged).toBe(true);
+    expect(readFileSync(join(repo, "a.bat"), "utf8")).toBe("echo a\r\n");
+    expect(readFileSync(join(repo, "b.ini"), "utf16le")).toBe("\ufeffb=1\n");
+    expect(readFileSync(join(repo, "d.caps"), "utf8")).toBe("through the filter\n");
+  }, testLimit(40_000));
 });
 
 describe.skipIf(onWindows)("a pipe where git looks for its rules", () => {

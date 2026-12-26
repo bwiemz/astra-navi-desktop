@@ -9,6 +9,7 @@ import {
   gitPath,
   onDisk,
   parseIndexEntries,
+  shownPath,
   type GitPath,
   type IndexEntry,
 } from "./worktreeListing.ts";
@@ -192,6 +193,22 @@ function names(some: readonly { path: GitPath }[]): string {
   return some.map(({ path }) => `${path}\0`).join("");
 }
 
+/** Has the index say what these files hold, in the place of whatever it had there. */
+export async function addEntries(
+  git: WorktreeGit,
+  own: OwnRepository,
+  entries: ReadonlyArray<{ path: GitPath; mode: string; object: string }>,
+): Promise<void> {
+  const lines = entries.map(({ path, mode, object }) => `${mode} ${object}\t${path}\0`);
+  await update(git, own, ["-z", "--index-info"], lines.join(""));
+}
+
+/** What names every file for git but these. */
+export function allBut(paths: Iterable<GitPath>): string[] {
+  const leftOut = [...paths].map((path) => `:(top,exclude,literal)${shownPath(path)}`);
+  return leftOut.length > 0 ? ["--", ":/", ...leftOut] : [];
+}
+
 /** Changes entries of the index, without a look at the files that the others stand for. */
 async function update(
   git: WorktreeGit,
@@ -209,7 +226,8 @@ async function update(
  * Takes every file under the work tree into the index: the one place that runs `git add`. Git
  * starts itself in each nested repository that the index has, with the settings it finds there,
  * which may be a worker's. So all of them are taken out first, whoever put them in: the last
- * `git add` did as well. One that is not in the index git only takes note of.
+ * `git add` did as well. One that is not in the index git only takes note of. `before` may take
+ * files in by itself, and names those that git is to leave alone.
  *
  * Returns the nested repositories that were in the index, and why git left files out, if it did.
  */
@@ -218,13 +236,15 @@ export async function addAll(
   own: OwnRepository,
   isSparse: () => Promise<boolean>,
   timeoutMs = GIT_FILES_TIMEOUT_MS,
+  before: () => Promise<Iterable<GitPath>> = async () => [],
 ): Promise<{ nested: NestedRepository[]; error: unknown }> {
   const nested = await unhideFiles(git, own, isSparse);
   if (nested.length > 0) {
     const gone = nested.map(({ path }) => `0 ${NO_OBJECT}\t${path}\0`).join("");
     await update(git, own, ["-z", "--index-info"], gone);
   }
-  const error = await git.inOwn(own, ["add", "-A", "--ignore-errors"], { timeoutMs }).then(
+  const add = ["add", "-A", "--ignore-errors", ...allBut(await before())];
+  const error = await git.inOwn(own, add, { timeoutMs }).then(
     () => null,
     (reason: unknown) => reason,
   );

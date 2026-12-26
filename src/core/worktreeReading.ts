@@ -12,6 +12,7 @@ import {
 } from "./worktreeGit.ts";
 import {
   addAll,
+  allBut,
   lendHonestIndex,
   lendIndex,
   lendSharedIndex,
@@ -23,7 +24,7 @@ import {
   GITLINK_MODE,
   gitPath,
   onDisk,
-  parseFilterNames,
+  parseAttributes,
   parseRawDiff,
   quotedLine,
   readsAsText,
@@ -36,13 +37,20 @@ import {
   type ChangedEntry,
   type GitPath,
 } from "./worktreeListing.ts";
+import { convertedFiles } from "./worktreeLanding.ts";
+import { callBinary, takeLargeFiles, type LargeFile } from "./worktreeLargeFiles.ts";
 import { makeObjectStore, makeOwnRepository, withViewDir } from "./worktreeOwnRepository.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import { refuseOddRuleFiles } from "./worktreeRuleFiles.ts";
 import {
+  fillsFilesIn,
   filtersForCopy,
+  filtersForLanding,
+  isGitLfs,
   laterPrograms,
   laterSettings,
+  startsFilter,
+  type LaterSettings,
   type ProgramSetting,
   type StartSettings,
 } from "./worktreeSettings.ts";
@@ -123,6 +131,7 @@ interface LastLook {
   nested: NestedRepository[];
   history: History;
   changes: ShownChanges;
+  large: ReadonlyMap<GitPath, LargeFile>;
 }
 
 /** What one look works with: a folder of its own, and the git folders in it. */
@@ -140,6 +149,9 @@ interface View {
   files: OwnRepository;
   /** Compares and shows content as it is: no attribute or setting calls text binary there. */
   plain: OwnRepository;
+  /** The large files of which only the number was taken, now and in the last look. */
+  large: ReadonlyMap<GitPath, LargeFile>;
+  largeBefore: ReadonlyMap<GitPath, LargeFile>;
 }
 
 /** The commits a nested repository last saw on its remotes, read from its files as data. */
@@ -260,7 +272,7 @@ export class CopyReader {
       });
       await lendSharedIndex(state.indexFile, record.adminDir, files);
       await refuseOddRuleFiles(this.git, files, worktreePath);
-      const view = {
+      const view: View = {
         dir,
         worktreePath,
         opened,
@@ -269,6 +281,8 @@ export class CopyReader {
         store,
         files,
         plain,
+        large: new Map(),
+        largeBefore: this.lastLooks.get(entry.missionId)?.large ?? new Map(),
       };
       return look(view, state);
     });
@@ -335,11 +349,26 @@ export class CopyReader {
     // Twice at most: a file written between the two commands looks left behind the first time.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       unreadable.clear();
+      const timeoutMs = last || start ? GIT_FILES_TIMEOUT_MS : READ_ALL_TIMEOUT_MS;
+      const takeLarge = async (): Promise<Iterable<GitPath>> => {
+        if (forMerge) return [];
+        const { taken, changing } = await takeLargeFiles(this.git, view.files, {
+          copy,
+          store: view.store,
+          settings: view.settings,
+          known: new Map([...view.largeBefore, ...view.large]),
+          timeoutMs,
+        });
+        view.large = taken;
+        for (const path of changing) unreadable.add(shownPath(path));
+        return [...taken.keys(), ...changing];
+      };
       const added = await addAll(
         this.git,
         view.files,
         () => this.isSparse(view.opened),
-        last || start ? GIT_FILES_TIMEOUT_MS : READ_ALL_TIMEOUT_MS,
+        timeoutMs,
+        takeLarge,
       );
       addError = added.error;
       // Something in the copy holds git up, and would again.
@@ -359,6 +388,7 @@ export class CopyReader {
           "--no-renames",
           // Here, or a `.gitmodules` in the copy has git start in a submodule after all.
           "--ignore-submodules=dirty",
+          ...allBut(view.large.keys()),
         ],
         { timeoutMs: GIT_FILES_TIMEOUT_MS, bytes: true },
       );
@@ -401,6 +431,7 @@ export class CopyReader {
     return this.withView(entry, false, async (view, state) => {
       const last = this.lastLookFor(entry, state);
       const content = await this.captureContent(view, state, last);
+      if (last) this.lastLooks.set(entry.missionId, { ...last, large: view.large });
       const stranded = await this.strandedRepositories(
         entry,
         view,
@@ -528,6 +559,7 @@ export class CopyReader {
           nested: content.nested,
           history,
           changes,
+          large: forMerge ? view.largeBefore : view.large,
         });
       } else {
         this.lastLooks.delete(entry.missionId);
@@ -541,7 +573,7 @@ export class CopyReader {
       const unifiedDiff = [
         changes.text,
         cutFiles.length > 0
-          ? `[Not shown in full (too long, text that git takes for a binary file, or only a stand-in for what a filter such as Git LFS keeps elsewhere): ${shortList(cutFiles)}]`
+          ? `[Not shown in full (too long, text that git takes for a binary file, in need of a filter that is not used here, only a stand-in for what one such as Git LFS keeps elsewhere, or not in the form that git will write to your disk): ${shortList(cutFiles)}]`
           : "",
         unreadableFiles.length > 0
           ? `[Not part of a merge, because ${NOT_CARRIED_WHY}: ${shortList(unreadableFiles)}]`
@@ -648,6 +680,8 @@ export class CopyReader {
     from: string,
     tree: string,
   ): Promise<ShownChanges> {
+    // Their content is not here, and they would be called that for it.
+    await callBinary(view.plain, view.large.keys());
     const patchFile = join(view.dir, "diff");
     const diffTree = (to: string, ...args: string[]): Promise<string> =>
       this.git
@@ -680,7 +714,7 @@ export class CopyReader {
       laterSettings(this.git, entry.repoRoot, view.opened.record.commonDir, view.opened.settings),
     ]);
     const entries = parseRawDiff(raw);
-    const filtered = await this.filteredFiles(view, entries, tree, later.filters);
+    const filtered = await this.filteredFiles(view, entries, tree, entry.repoRoot, later);
     const [stat] = filtered.shownTree === tree ? asKept : await show(filtered.shownTree);
     const shown = (paths: readonly GitPath[]): string[] =>
       [...new Set(paths.map(shownPath))].sort();
@@ -697,6 +731,9 @@ export class CopyReader {
       if (hidden) leftOut.push(changed.path);
     }
     const notes = [
+      filtered.converted.length > 0
+        ? `[Git will write these files to your disk in another form than they are shown in, because of attributes that they have (another encoding, other line ends, or a filter): ${shortList(shown(filtered.converted))}]`
+        : "",
       filtered.shownAsInCopy.length > 0
         ? `[Shown as in the copy. Git keeps them in another form, through a filter such as Git LFS, and what was there before is shown in that form: ${shortList(shown(filtered.shownAsInCopy))}]`
         : "",
@@ -712,7 +749,12 @@ export class CopyReader {
       nested: entries.filter((changed) => changed.newMode === GITLINK_MODE),
       stat: shownPath(stat.trim() as GitPath),
       text: [text.trimEnd(), ...notes].filter(Boolean).join("\n"),
-      cutFiles: shown([...leftOut, ...filtered.standIns, ...filtered.filterMissing]),
+      cutFiles: shown([
+        ...leftOut,
+        ...filtered.standIns,
+        ...filtered.filterMissing,
+        ...filtered.converted,
+      ]),
       filterMissing: shown(filtered.filterMissing),
       programs: later.programs,
     };
@@ -729,76 +771,107 @@ export class CopyReader {
     view: View,
     entries: readonly ChangedEntry[],
     tree: string,
-    laterFilters: ReadonlySet<string>,
+    repoRoot: string,
+    { filters: laterFilters, programs: later }: LaterSettings,
   ): Promise<{
     shownTree: string;
     shownAsInCopy: GitPath[];
     standIns: GitPath[];
     filterMissing: GitPath[];
+    converted: GitPath[];
   }> {
     const { config } = view.opened.settings;
-    const program = (filter: string, part: string): string =>
-      config.findLast(({ key }) => key === `filter.${filter}.${part}`)?.value?.trim() ?? "";
     const out = {
       shownTree: tree,
       shownAsInCopy: [] as GitPath[],
       standIns: [] as GitPath[],
       filterMissing: [] as GitPath[],
+      converted: [] as GitPath[],
     };
     const files = entries.filter((changed) => changed.newMode.startsWith("100"));
     if (files.length === 0) return out;
-    const filtersBy = async (...where: string[]): Promise<string[]> => {
-      const args = ["check-attr", ...where, "-z", "--stdin", "filter"];
+    const attributesBy = async (...where: string[]): Promise<string[][]> => {
+      const args = ["check-attr", ...where, "-z", "--stdin", "filter", "working-tree-encoding"];
       const input = files.map(({ path }) => `${path}\0`).join("");
       const { stdout } = await this.git.inOwn(view.files, args, { input, bytes: true });
-      return parseFilterNames(stdout);
+      return parseAttributes(stdout, 2);
     };
-    const [filters, kept] = await Promise.all([filtersBy(), filtersBy("--cached")]);
-    const hasProgram = (filter: string): boolean =>
-      ["clean", "smudge", "process"].some((part) => program(filter, part) !== "");
-    const inCopy: Array<ChangedEntry & { filter: string; isEmpty: boolean }> = [];
+    const [inCopyNow, kept] = await Promise.all([attributesBy(), attributesBy("--cached")]);
+    const hasProgram = (filter: string): boolean => startsFilter(config, filter);
+    const inCopy: Array<ChangedEntry & { isEmpty: boolean }> = [];
     for (const [i, file] of files.entries()) {
-      const filter = filters[i] ?? "";
-      const later = kept[i] ?? "";
-      if (later !== filter && (hasProgram(later) || hasProgram(filter)))
+      const [filter = ""] = inCopyNow[i] ?? [];
+      const [keptFilter = ""] = kept[i] ?? [];
+      if (keptFilter !== filter && (hasProgram(keptFilter) || hasProgram(filter)))
         out.standIns.push(file.path);
       if (view.withoutFilters.has(filter) || laterFilters.has(filter)) {
         out.filterMissing.push(file.path);
       } else if (hasProgram(filter)) {
         const st = await lstat(onDisk(view.worktreePath, file.path)).catch(() => null);
-        if (st?.isFile()) inCopy.push({ ...file, filter, isEmpty: st.size === 0 });
-        else out.standIns.push(file.path);
+        if (!st?.isFile()) out.standIns.push(file.path);
+        // What git keeps of the others is what will be on the disk.
+        else if (fillsFilesIn(config, filter)) inCopy.push({ ...file, isEmpty: st.size === 0 });
       }
     }
-    if (inCopy.length === 0) return out;
+    const landing = async (shown: ReadonlyMap<GitPath, string>): Promise<GitPath[]> => {
+      const { dir, opened, store } = view;
+      const filters = filtersForLanding(config, repoRoot, later);
+      return convertedFiles(
+        this.git,
+        {
+          dir,
+          index: join(dir, "index"),
+          objects: view.files.env["GIT_OBJECT_DIRECTORY"] ?? store,
+          settings: { ...opened.settings, config: filters.config },
+          withoutFilters: new Set([...filters.unusable, ...view.withoutFilters]),
+        },
+        entries,
+        files.flatMap((file, i) => {
+          const { path, newObject } = file;
+          const [filter = "", encoding = ""] = kept[i] ?? [];
+          // Nothing turns a large file into anything else, except for Git LFS.
+          if (view.large.get(path)?.asItIs === null) return [];
+          const isLfs = isGitLfs(config, filter);
+          const isFilled = !isLfs && fillsFilesIn(config, filter);
+          const isKnown = !filters.unusable.has(filter) && !view.withoutFilters.has(filter);
+          return {
+            ...file,
+            encoding,
+            shown: isLfs ? newObject : (shown.get(path) ?? newObject),
+            filledIn: !isFilled ? "no" : isKnown ? "here" : "elsewhere",
+          };
+        }),
+      );
+    };
+    if (inCopy.length === 0) return { ...out, converted: await landing(new Map()) };
 
     const looking = { GIT_OBJECT_DIRECTORY: view.store };
+    const rest = inCopy.filter(({ path }) => !view.large.has(path));
     const hashes = await this.git.inOwn(
       view.files,
       ["hash-object", "-w", "--no-filters", "--stdin-paths"],
       {
-        input: inCopy
-          .map(({ path }) => quotedLine(`${gitPath(view.worktreePath)}/${path}`))
-          .join(""),
+        input: rest.map(({ path }) => quotedLine(`${gitPath(view.worktreePath)}/${path}`)).join(""),
         bytes: true,
         env: looking,
         timeoutMs: GIT_FILES_TIMEOUT_MS,
       },
     );
-    const asItIs = hashes.stdout.trim().split(/\r?\n/);
+    const numbers = hashes.stdout.trim().split(/\r?\n/);
+    const asItIs = new Map(rest.map(({ path }, i) => [path, numbers[i] ?? ""]));
     const replaced: string[] = [];
-    for (const [i, { path, newMode, newObject, filter, isEmpty }] of inCopy.entries()) {
-      const object = asItIs[i] ?? "";
+    const replacedBy = new Map<GitPath, string>();
+    for (const { path, newMode, newObject, isEmpty } of inCopy) {
+      const object = view.large.get(path)?.asItIs ?? asItIs.get(path) ?? "";
       if (object !== newObject) {
         out.shownAsInCopy.push(path);
         replaced.push(`${newMode} ${object}\t${path}\0`);
-      } else if (
-        !isEmpty &&
-        ["smudge", "process"].some((part) => !/^(?:cat)?$/.test(program(filter, part)))
-      ) {
+        replacedBy.set(path, object);
+      } else if (!isEmpty) {
         out.standIns.push(path);
       }
     }
+    out.converted = await landing(replacedBy);
     if (replaced.length === 0) return out;
     const index = join(view.dir, "shown-index");
     await copyFile(join(view.dir, "index"), index);

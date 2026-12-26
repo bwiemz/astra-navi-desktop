@@ -211,7 +211,10 @@ export interface CopyRecord {
 /** A git folder of our own that only borrows a repository's objects; see `makeOwnRepository`. */
 export interface OwnRepository {
   readonly dir: string;
-  /** Where commands start, if not in `dir`: only ever a folder of the owner's. */
+  /**
+   * Where commands start, if not in `dir`: a folder of the owner's, or a copy for the one command
+   * that finds a file's attributes only from there (`takeLargeFiles`).
+   */
   readonly cwd?: string;
   readonly env: Readonly<Record<string, string>>;
 }

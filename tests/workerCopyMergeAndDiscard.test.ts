@@ -515,6 +515,55 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(readFileSync(join(repo, "package-lock.json"), "utf8")).toBe(lock);
   }, testLimit(30_000));
 
+  it("looks at a large file without writing it to the disk once more, and merges it whole", async () => {
+    const { repo, copies, manager } = await makeRig();
+    const large = Buffer.alloc(6 * 1024 * 1024, "model\0");
+    writeFileSync(join(repo, "old.gguf"), large);
+    commitAll(repo, "a model");
+    const place = join(copies, "git-worktrees");
+    const sizeOf = (folder: string): number =>
+      readdirSync(folder, { withFileTypes: true, recursive: true })
+        .filter((entry) => entry.isFile())
+        .reduce((sum, { parentPath, name }) => sum + lstatSync(join(parentPath, name)).size, 0);
+    let written = 0;
+    const mgr = manager(
+      hookedGit((stage) => {
+        if (stage !== "after" || !existsSync(place)) return;
+        for (const name of readdirSync(place).filter((one) => one.startsWith(".view-")))
+          written = Math.max(written, sizeOf(join(place, name)));
+      }),
+    );
+    const wt = await mgr.createWorktree({ missionId: "large", repoPath: repo });
+    const at = (name: string): string => join(wt.worktreePath, name);
+    writeFileSync(at("new.gguf"), Buffer.concat([large, Buffer.from("new")]), { mode: 0o755 });
+    writeFileSync(at("old.gguf"), Buffer.concat([large, Buffer.from("old")]));
+    written = 0;
+    const diff = await mgr.inspectWorktreeDiff("large");
+    expect(diff).toMatchObject({ changedFiles: ["new.gguf", "old.gguf"], truncated: false });
+    expect(diff.unifiedDiff).toContain("Binary files /dev/null and b/new.gguf differ");
+    expect(diff.stat).toMatch(/old\.gguf +\| +Bin 6291456 -> 6291459 bytes/);
+    expect(await mgr.inspectWorktreeDiff("large")).toEqual(diff);
+    writeFileSync(at("n.txt"), "n\n");
+    expect((await mgr.inspectWorktreeDiff("large")).changedFiles).toHaveLength(3);
+    expect(written).toBeGreaterThan(0);
+    expect(written).toBeLessThan(1024 * 1024);
+
+    // One byte of it is a change that the owner has not seen.
+    const channel = "pc_local_console";
+    const approvalToken = await mgr.issuePcOnlyMergeApproval("large", { channel });
+    writeFileSync(at("old.gguf"), Buffer.concat([large, Buffer.from("odd")]));
+    expect(await mgr.mergeWorktreeIntoBase("large", { approvalToken, channel })).toMatchObject({
+      merged: false,
+      blockedBy: "diff_changed",
+    });
+    expect((await approveAndMerge(mgr, "large")).merged).toBe(true);
+    expect(readFileSync(join(repo, "new.gguf")).subarray(-3).toString()).toBe("new");
+    expect(readFileSync(join(repo, "old.gguf")).subarray(-3).toString()).toBe("odd");
+    expect(git(repo, "ls-files", "-s", "new.gguf")).toMatch(onWindows ? /^100644 / : /^100755 /);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(git(repo, "fsck", "--no-dangling")).toBe("");
+  }, testLimit(60_000));
+
   it.skipIf(onWindows)("leaves what it adds writable for a group that shares the project", async () => {
     const { repo, manager } = await makeRig();
     git(repo, "config", "core.sharedRepository", "group");
