@@ -1079,6 +1079,37 @@ describe("the copy a build is repaired in", () => {
   }, testLimit(30_000));
 });
 
+describe.skipIf(onWindows)("a pipe where git looks for its rules", () => {
+  it.each([".gitattributes", "sub/.gitignore"])("is named at once, and never opened: %s", async (name) => {
+    const { repo, manager } = await makeRig();
+    mkdirSync(join(repo, "sub"));
+    writeFileSync(join(repo, "sub", "a.txt"), "a\n");
+    commitAll(repo, "a folder");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "pipe", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "sub", "a.txt"), "b\n");
+    // Git ignores this folder, and what is in it holds nobody up.
+    mkdirSync(join(wt.worktreePath, "out"));
+    execFileSync("mkfifo", [join(wt.worktreePath, name), join(wt.worktreePath, "out", ".gitignore")]);
+    const says = `${name}: not a file, but something that git would wait at for good`;
+    await expect(mgr.inspectWorktreeDiff("pipe")).rejects.toThrow(says);
+    await expect(mgr.inspectWorktreeDiff("pipe")).rejects.toThrow(wt.worktreePath);
+    rmSync(join(wt.worktreePath, name));
+    expect((await mgr.inspectWorktreeDiff("pipe")).changedFiles).toEqual(["sub/a.txt"]);
+    expect((await approveAndMerge(mgr, "pipe")).merged).toBe(true);
+    expect(readFileSync(join(repo, "sub", "a.txt"), "utf8")).toBe("b\n");
+  }, testLimit(25_000));
+
+  it("does not keep the copy from being discarded", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "pipe", repoPath: repo });
+    execFileSync("mkfifo", [join(wt.worktreePath, ".gitattributes")]);
+    expect((await mgr.cleanupWorktree("pipe")).ok).toBe(true);
+    expect(existsSync(wt.worktreePath)).toBe(false);
+  }, testLimit(25_000));
+});
+
 describe("the copy a build is repaired in, of a project with a filter", () => {
   it.each([
     ["one that reads its input runs as the owner has it", "sh tools/strip.sh", []],

@@ -38,6 +38,7 @@ import {
 } from "./worktreeListing.ts";
 import { makeObjectStore, makeOwnRepository, withViewDir } from "./worktreeOwnRepository.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
+import { refuseOddRuleFiles } from "./worktreeRuleFiles.ts";
 import {
   filtersForCopy,
   laterPrograms,
@@ -258,6 +259,7 @@ export class CopyReader {
         throwaway: true,
       });
       await lendSharedIndex(state.indexFile, record.adminDir, files);
+      await refuseOddRuleFiles(this.git, files, worktreePath);
       const view = {
         dir,
         worktreePath,
