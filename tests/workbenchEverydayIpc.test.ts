@@ -58,6 +58,7 @@ describe("the everyday pages' channels", () => {
       ["everyday:reminder-delete", { id: "a" }],
       ["everyday:order-pause", { id: "a", paused: true }],
       ["everyday:activity-undo", { id: "a" }],
+      ["everyday:activity-undoing", { id: "a" }],
       ["everyday:activity", 60],
       ["everyday:reminders", undefined],
       ["everyday:orders", undefined],

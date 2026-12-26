@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { GameWatch } from "../../core/gameWatch.ts";
+import { endsWithTheApp } from "../../core/helperLifeline.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
 import { windowsSystemProgram } from "../../core/windowsPrograms.ts";
 
@@ -106,13 +107,17 @@ export function spawnTrainerWithAbort(
     return Promise.reject(new SdftRunAbortedError(reason));
   }
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, [...args], {
-      cwd: options.cwd,
-      env: options.env,
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    const detached = process.platform !== "win32";
+    const child = endsWithTheApp(
+      spawn(command, [...args], {
+        cwd: options.cwd,
+        env: options.env,
+        detached,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      }),
+      { group: detached },
+    );
     options.onChild?.(child);
     let settled = false;
     let stdoutBytes = 0;

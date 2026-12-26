@@ -91,7 +91,7 @@ import {
 import type { ProvenanceClass } from "./memory.ts";
 import { carriesFiles, ownerWordsOf } from "./memoryProvenance.ts";
 import type { MoodStream } from "./moodStream.ts";
-import { BRAIN_MODELS } from "./models.ts";
+import { namedBrainModel } from "./models.ts";
 import {
   AgentSpecMonitor,
   type AgentSpecAuditEntry,
@@ -1381,14 +1381,10 @@ export class Brain implements BrainTurnRuntime {
       this.deps.engine.inferenceLocality?.();
     if (locality?.leavesMachine) return "frontier";
     const choice = this.deps.config.value.brain;
-    const totalParamsB =
-      typeof choice === "string" && choice in BRAIN_MODELS
-        ? BRAIN_MODELS[choice as keyof typeof BRAIN_MODELS].totalParamsB
-        : undefined;
     return resolvePromptProfileTier({
-      choice: typeof choice === "string" ? choice : undefined,
+      choice,
       modelId: locality?.label,
-      totalParamsB,
+      totalParamsB: namedBrainModel(choice)?.totalParamsB,
       leavesMachine: false,
       provider: locality?.provider,
     });

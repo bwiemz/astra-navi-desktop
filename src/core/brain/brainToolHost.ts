@@ -164,8 +164,8 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       : {}),
     ...(brain.snapshotUndo
       ? {
-          snapshotsAvailable: async () => {
-            await brain.snapshotUndo?.assertCanKeepCopies();
+          snapshotsAvailable: async (bytes) => {
+            await brain.snapshotUndo?.assertCanKeepCopies(bytes);
           },
           snapshotBeforeChange: async (req) => {
             const undoMgr = brain.snapshotUndo;
@@ -174,6 +174,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
               tool: req.tool,
               paths: req.paths,
               ...(req.leftOut ? { leftOut: req.leftOut } : {}),
+              ...(req.sources ? { sources: req.sources } : {}),
               reason: req.reason,
               workspace: req.workspace ?? deps.environment.workspace,
             });

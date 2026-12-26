@@ -133,6 +133,7 @@ export function createEverydayIpc(deps: EverydayIpcDeps): { registerIpc(): void 
       onAct("everyday:order-pause", "orders.setPaused", z.object({ id, paused: z.boolean() }));
       onAct("everyday:order-delete", "orders.cancel", z.object({ id }));
       onAct("everyday:activity-undo", "activity.undo", z.object({ id }));
+      onAct("everyday:activity-undoing", "activity.undoing", z.object({ id }));
       onAct("everyday:question-answer", "question.answer", z.object({ id, allowed: z.boolean() }));
     },
   };

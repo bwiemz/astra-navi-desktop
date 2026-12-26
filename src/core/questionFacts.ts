@@ -731,8 +731,8 @@ export interface ToolQuestion {
 
 export interface ToolSurroundings {
   policy: PolicyContext;
-  /** Throws or is false when no undo copy would be kept. */
-  copiesKept?: () => Promise<boolean>;
+  /** Throws or is false when no undo copy, or none of so many bytes, would be kept. */
+  copiesKept?: (bytes: number) => Promise<boolean>;
   thinksHere?: boolean;
   boxed?: boolean;
   limits?: LookLimits;
@@ -893,10 +893,11 @@ async function toolUndo(
   if (!toolName.includes(":") && !changesSomething(toolName, input)) return undoFact(UNDO.nothing);
   if (toolName === TOOLS.setReminder) return undoFact(UNDO.cancel);
   if (toolName === TOOLS.writeFile && path !== null) {
-    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy, {
+    const plan = await planUndoCopies([{ path, includeIfMissing: true }], around.policy, {
       beforeYes: true,
     });
-    if (whole && (await around.copiesKept?.().catch(() => false)) === true) {
+    const bytes = plan.bytes + Buffer.byteLength(field(input, "content"));
+    if (plan.whole && (await around.copiesKept?.(bytes).catch(() => false)) === true) {
       return undoFact(UNDO.copy);
     }
   }
@@ -982,7 +983,7 @@ function lookAround({
 }
 
 export interface CommandSurroundings extends Omit<ToolSurroundings, "copiesKept"> {
-  copiesKept?: (() => Promise<boolean>) | undefined;
+  copiesKept?: ((bytes: number) => Promise<boolean>) | undefined;
   elsewhere?: string;
   preview?: ActionPreview;
   /** As in `CommandPlace`. */
@@ -1024,7 +1025,7 @@ export async function commandQuestionFacts(
     const plan = await planCommandCopies(command, policy, effect.unseenProgram, {
       beforeYes: true,
     });
-    copyKept = "whole" in plan && plan.whole && (await copiesKept().catch(() => false));
+    copyKept = "whole" in plan && plan.whole && (await copiesKept(plan.bytes).catch(() => false));
   }
   return commandFacts(command, place, about, {
     ...known,

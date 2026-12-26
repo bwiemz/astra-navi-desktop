@@ -289,6 +289,8 @@ export interface SnapshotUndoResult {
   ok: boolean;
   /** How many places are as before again, also when others are not. */
   restoredCount?: number;
+  /** Everything was as before already. */
+  nothing?: boolean;
   message?: string;
   restored?: readonly string[];
 }
@@ -367,11 +369,11 @@ export function createLiveUndoChipsController(
     entry.button.textContent = "Undoing…";
     try {
       const result = await options.onUndo(snapshotId);
-      if (result.ok) {
+      if (result.ok || result.nothing) {
         entry.busy = false;
         entry.undone = true;
         entry.button.dataset["state"] = "done";
-        entry.button.textContent = "Undone";
+        entry.button.textContent = result.ok ? "Undone" : "Nothing to undo";
         entry.dismissTimer = setTimeout(() => {
           removeChip(snapshotId);
         }, dismissDoneMs);

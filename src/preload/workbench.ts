@@ -204,6 +204,8 @@ const everyday: EverydayBridge = {
   listActivity: (limit) => ipcRenderer.invoke("everyday:activity", limit) as Promise<ActivityPage>,
   undoActivity: (id) =>
     ipcRenderer.invoke("everyday:activity-undo", { id }) as Promise<EverydayResult>,
+  undoingActivity: (id) =>
+    ipcRenderer.invoke("everyday:activity-undoing", { id }) as Promise<EverydayResult>,
   answerQuestion: (id, allowed) =>
     ipcRenderer.invoke("everyday:question-answer", { id, allowed }) as Promise<EverydayResult>,
 };
