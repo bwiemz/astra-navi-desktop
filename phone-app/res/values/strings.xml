@@ -280,7 +280,12 @@
     <string name="fact_sent_brain">Yes, what she finds goes to her brain, which is not on this PC</string>
     <string name="fact_sent_page">Only to the page that is open</string>
     <string name="fact_sent_nothing">No, everything stays on your PC</string>
+    <string name="fact_sent_nothing_new">No, nothing new leaves your PC</string>
+    <string name="fact_sent_file_not_by_her">Not by her. If this folder is synced, the file goes along.</string>
+    <string name="fact_sent_change_not_by_her">Not by her. If a folder here is synced, the change goes along.</string>
     <string name="fact_sent_unknown">I can’t tell. Treat it as a yes.</string>
+    <string name="fact_sent_file_along">Yes. Her file goes into a synced folder (%1$s), so it is copied to that service.</string>
+    <string name="fact_sent_change_along">Yes. This changes a synced folder (%1$s), so the change is copied to that service.</string>
     <string name="fact_unseen">It holds characters that can’t be seen. They are written as numbers, like &lt;U+200B&gt;.</string>
     <string name="fact_large_gap">There is a large gap in it. Read on to the very end.</string>
     <string name="fact_name_as_option">A file here has a name that works as an option, so the command may do more.</string>

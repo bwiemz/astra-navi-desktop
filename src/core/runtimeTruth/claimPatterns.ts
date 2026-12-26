@@ -4,9 +4,6 @@ import { DEVICE_ACTION_WORDS, PASSIVE_EVENT_AUX } from "./deviceActionWords.ts";
 import { FILE_EXT_PATTERN, normalizeTargetToken } from "./receiptTargets.ts";
 import type { ClaimWithoutSaveResult, ServiceActionKind } from "./types.ts";
 
-export const QUESTION_OR_BANTER_RE =
-  /^(?:hi|hey|hello|good\s+(?:morning|afternoon|evening)|sure|got\s+it|on\s+it|happy\s+to|of\s+course|sounds\s+good|thanks|thank\s+you|you're\s+welcome|hang\s+in\s+there|nice\s+work|captain[,.!]?|commander[,.!]?)\b/i;
-
 export const KNOWN_SERVICE_NAMES_PATTERN =
   String.raw`(?:nginx|postgres(?:ql)?|redis(?:-server)?|dockerd?|podman|containerd|cri-?o|k3s|etcd|systemd(?:-(?:journald|resolved|networkd|timesyncd|udevd|logind))?|journald|mysql|mariadb|mongo(?:db)?|apache2?|caddy|sshd?|httpd|memcached|rabbitmq|kafka|elasticsearch|haproxy|traefik|envoy|kubelet|ollama|llama-server|postfix|dovecot|crond?|cronie|anacron|atd|cups|firewalld|ufw|nftables|iptables|ip6tables|auditd|fail2ban(?:-server)?|rsyslogd?|syslog-?ng|syslogd|chronyd?|ntpd|apparmor|selinux|dbus(?:-daemon|-broker)?|tailscaled|wireguard|wg-quick(?:@[\w.-]+)?|openvpn|strongswan(?:-starter)?|clamd|clamav(?:-daemon)?|crowdsec|ossec|wazuh(?:-agent)?|osqueryd|falco|suricata|snort|aide|rkhunter|polkitd|sssd|krb5kdc|slapd|openldap|libvirtd|qemu-guest-agent|pvedaemon|pveproxy|pvestatd|corosync|unbound|bind9|named|dnsmasq|coredns|dhcpd|avahi-daemon|bluetoothd|networkmanager|wpa_supplicant|tor|squid|stunnel4?|smbd|nmbd|samba|nfs-server|rpcbind|supervisord|pm2|monit|smartd|thermald|upowerd|tlp|tuned|irqbalance|acpid|udevd|multipathd|iscsid|lvm2-lvmetad|mdadm|zfs-zed|saned|gdm3?|sddm|lightdm|telegraf|fluentd|fluent-bit|filebeat|metricbeat|auditbeat|promtail|datadog-agent|collectd|snmpd|zabbix-agent|splunkd|otelcol|keepalived|valkey|nats|consul|vault|prometheus|grafana|clickhouse|minio|celery|gunicorn|uvicorn|php-fpm|varnish)`;
 

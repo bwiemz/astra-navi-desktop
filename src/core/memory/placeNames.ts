@@ -1,7 +1,8 @@
 /**
  * Names of countries, regions and larger cities, so "moved to Berlin" can be told from "moved
- * to Slack". The list only has to be right, not complete: a name that is not here makes a move
- * uncertain, and an uncertain move hides nothing (see `noteSuccession.ts`).
+ * to Slack". The list only has to be right, not complete: "moved to" a name that is not here is
+ * read as a move all the same, but marks the older home as outdated instead of leaving it out
+ * (see `noteSuccession.ts`).
  *
  * Left out on purpose, because in a note they as often mean something else: Phoenix, Java,
  * Mobile, Orange, Derby, Victoria, and the macOS names (Monterey, Ventura, Sonoma, Sequoia,
@@ -125,7 +126,7 @@ export type PlaceKind = "city" | "region";
 
 /** What sort of place a name is; empty when it is not known to be one. */
 export function placeKinds(name: string): readonly PlaceKind[] {
-  const folded = foldPlace(name);
+  const folded = foldPlace(name).replace(/^the /, "");
   const kinds: PlaceKind[] = [];
   if (CITY_NAMES.has(folded)) kinds.push("city");
   if (REGION_NAMES.has(folded)) kinds.push("region");

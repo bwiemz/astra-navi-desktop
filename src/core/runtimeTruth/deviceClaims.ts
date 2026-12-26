@@ -3,9 +3,6 @@ import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RES, type DeviceActionWords } from ".
 import { kindOfState, statesSaidToBeMade } from "./deviceStates.ts";
 import type { ExtractedCompletionClaim } from "./types.ts";
 
-/** He may have had one reminder or five, so "all your reminders" says no number. */
-const ALL_OF_THEM_RE = /\b(?:all|every|each)\b/gi;
-
 /**
  * Adds what a clause claims was switched, set or cancelled on the computer. `addWhereSaid` adds the
  * claim of one row of the table where the clause makes it.
@@ -20,7 +17,8 @@ export function addDeviceClaims(
   for (const words of DEVICE_ACTION_WORDS) addWhereSaid(words);
   if (claims.length > before) addStatesSaidToBeMade(claims, clause);
   const cancelled = claims.find((claim) => claim.kind === "reminder_cancel");
-  const several = cancelled && extractClaimMinCardinality(clause.replace(ALL_OF_THEM_RE, " "), "reminder_cancel");
+  const several =
+    cancelled && (extractClaimMinCardinality(clause, "reminder_cancel") ?? (/\breminders\b/i.test(clause) ? 2 : undefined));
   if (several) cancelled.minReceiptCount ??= several;
 }
 

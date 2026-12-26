@@ -83,7 +83,12 @@
     <string name="fact_sent_brain">はい、見つけた内容は、この PC の外で動いている Astra の頭脳へ</string>
     <string name="fact_sent_page">開いているページにだけ</string>
     <string name="fact_sent_nothing">いいえ、すべて PC の中に残ります</string>
+    <string name="fact_sent_nothing_new">いいえ、新しく PC の外へ出るものはありません</string>
+    <string name="fact_sent_file_not_by_her">Astra は送りません。このフォルダーが同期されている場合は、ファイルも一緒に送られます。</string>
+    <string name="fact_sent_change_not_by_her">Astra は送りません。ここに同期されているフォルダーがある場合は、変更も一緒に送られます。</string>
     <string name="fact_sent_unknown">わかりません。送られると考えてください。</string>
+    <string name="fact_sent_file_along">はい。Astra のファイルは同期フォルダー（%1$s）に入るため、そのサービスにもコピーされます。</string>
+    <string name="fact_sent_change_along">はい。同期フォルダー（%1$s）の中が変わるため、変更はそのサービスにもコピーされます。</string>
     <string name="fact_unseen">目に見えない文字が入っています。&lt;U+200B&gt; のように番号で書いてあります。</string>
     <string name="fact_large_gap">途中に大きな空白があります。最後まで読んでください。</string>
     <string name="fact_name_as_option">名前がオプションとして働くファイルがあるため、書いてある以上のことをするかもしれません。</string>

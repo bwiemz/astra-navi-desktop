@@ -128,11 +128,19 @@ export function parseIndexEntries(listed: string): IndexEntry[] {
 }
 
 /**
- * Parses `git check-attr -z --stdin filter`: for each file its path, the attribute's name and its
- * value. Returns the values, in the order the files were asked for.
+ * Parses `git check-attr -z --stdin` with `count` attributes: for each file and attribute its path,
+ * the attribute's name and its value. Returns the values of each file, in the order asked for.
  */
+export function parseAttributes(raw: string, count: number): string[][] {
+  const values = raw.split("\0").filter((_, i) => i % 3 === 2);
+  return Array.from({ length: values.length / count }, (_, i) =>
+    values.slice(i * count, (i + 1) * count),
+  );
+}
+
+/** As that, for the attribute `filter` alone. */
 export function parseFilterNames(raw: string): string[] {
-  return raw.split("\0").filter((_, i) => i % 3 === 2);
+  return parseAttributes(raw, 1).flat();
 }
 
 /**
@@ -202,12 +210,21 @@ export async function openWorkersFile(file: string): Promise<FileHandle> {
  * and so takes text in UTF-16 for one as well.
  */
 export async function readsAsText(file: string): Promise<boolean> {
+  const read = await firstBytes(file);
+  return !read.includes(0) || isUtf16Text(read);
+}
+
+/** Whether git takes a file for a binary one, whatever its size. */
+export async function hasNulNearStart(file: string): Promise<boolean> {
+  return (await firstBytes(file)).includes(0);
+}
+
+async function firstBytes(file: string): Promise<Buffer> {
   const handle = await openWorkersFile(file);
   try {
     const bytes = Buffer.alloc(GIT_BINARY_CHECK_BYTES);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    const read = bytes.subarray(0, bytesRead);
-    return !read.includes(0) || isUtf16Text(read);
+    return bytes.subarray(0, bytesRead);
   } finally {
     await handle.close().catch(() => undefined);
   }

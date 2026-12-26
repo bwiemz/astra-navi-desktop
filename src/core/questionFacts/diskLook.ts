@@ -1,7 +1,7 @@
 import type { Stats } from "node:fs";
 import { opendir } from "node:fs/promises";
 import nodePath from "node:path";
-import { withLinkMemo } from "../pathIdentity.ts";
+import { networkPathDoNotLook, withLinkMemo } from "../pathIdentity.ts";
 import { WINDOWS_DEVICE_NAME } from "../shellSnapshotTargets/cmdParsing.ts";
 import { matchesPattern, type Deed, type Pick } from "./commandReading.ts";
 import { diskOf, NODE_DISK_HOST, NOT_KNOWN, type Disk, type DiskHost } from "./ownDisk.ts";
@@ -196,7 +196,10 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
 
   /** Whether a link is copied as a link: it then takes the place of what stands there. */
   const holdsLink = async (from: readonly string[] = []): Promise<boolean> => {
-    for (const source of from) if (mayLook(source) && isLink(await entryAt(source))) return true;
+    for (const source of from) {
+      if (!mayLook(source) || networkPathDoNotLook(source, host.platform)) continue;
+      if (isLink(await entryAt(source))) return true;
+    }
     return false;
   };
 

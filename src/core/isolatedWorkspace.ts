@@ -672,6 +672,13 @@ export class IsolatedWorkspaceManager {
     return !this.disposed && this.gitWorktrees.acceptProjectPrograms(missionId, shown);
   }
 
+  /** The programs that he may be asked about, also when the copy itself can't be looked at. */
+  async programsInQuestion(
+    missionId: string,
+  ): ReturnType<MissionWorktreeManager["programsInQuestion"]> {
+    return this.gitWorktrees.programsInQuestion(missionId);
+  }
+
   /** Notes which process writes in a mission's worktree, for `leftoverWorkerState` after a crash. */
   async noteWorker(missionId: string, pid: number): Promise<void> {
     return this.gitWorktrees.noteWorker(missionId, pid);
@@ -698,6 +705,7 @@ export class IsolatedWorkspaceManager {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    const mergesEnded = this.gitWorktrees.close();
     if (this.pendingCreates.size > 0) {
       await Promise.allSettled([...this.pendingCreates.values()]);
     }
@@ -706,6 +714,7 @@ export class IsolatedWorkspaceManager {
       await this.stop(id).catch(() => undefined);
     }
     this.workspaces.clear();
+    await mergesEnded;
     if (!this.preservePendingWorktreesOnDispose) {
       await this.gitWorktrees.cleanupAllWorktrees("dispose").catch(() => undefined);
     }

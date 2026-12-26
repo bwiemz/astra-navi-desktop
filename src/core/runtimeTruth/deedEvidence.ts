@@ -61,6 +61,9 @@ const TELLS_A_PERSON_RE = /^(?:e-?mailed|mailed|messaged|texted|notified|pinged|
 const MANY: ReadonlyMap<string, number> = new Map(
   ["both", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].map((word, at) => [word, at + 2] as const),
 );
+/** Her tools that take one thing at a time, so that "all your windows" needs more than one call. */
+const ONE_AT_A_TIME: ReadonlySet<string> = new Set(["windows", "reminders"]);
+const ALL_OF_HIS_RE = /^(?:all\s+(?:of\s+)?(?:the|your|my|our)|every|each|(?:the|your)\s+(?:windows|reminders))\b/i;
 const HOW_MANY_RE = new RegExp(String.raw`^(?:all\s+)?(${[...MANY.keys()].join("|")}|two|\d{1,3})\b`, "i");
 
 /** "I started the backup", "I ran the linter": the thing is what was done. */
@@ -71,6 +74,8 @@ const ONE_FOR_IT_RE = /^(?:notifications?|alerts?)\s+(?:for|about)\b/i;
 
 const DAYS_AND_SUCH_RE =
   /^(?:i|i'm|i've|ok|okay|captain|sir|astra|navi|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?$|^(?:january|february|march|april|may|june|july|august|september|october|november|december|am|pm|\d[\d:.,]*(?:am|pm|%|h|st|nd|rd|th)?)$/i;
+/** "I'll report back when it is done" tells of no deed. */
+const YET_TO_DO_RE = /\b(?:(?:and|so|then|but)\s+)?I(?:'ll|\s+will)\b(?:(?!\bI(?:'ve)?\s)[^.!?;])*/gi;
 /** A name: "Tom", "#general", "notes.md", "feature/login". A sentence starts with a capital too. */
 const NAME_RE = /(?<=^|[\s("'“])(?:[\w.+-]+@[\w.-]+\w|[#@][\w.-]+|~?[\w.-]*[/\\][\w./\\-]*\w|[\w-]+\.[a-z]\w{0,4}(?!\w)|\p{Lu}[\p{L}\w'-]*)/gu;
 const GOES_TO_RE = /\b(?:to|with|at|in|on|via|through)\s+(?:the\s+|your\s+|my\s+)?["'“(]?$/i;
@@ -278,8 +283,9 @@ function did(deed: SaidDeed, clause: string, call: Call): boolean {
  * True when each thing a clause says was done has a call that did it: `calls` are the words of the
  * calls that worked and changed something. "Both" needs two of them.
  */
-export function deedsBacked(clause: string, calls: readonly CallWords[]): boolean {
+export function deedsBacked(text: string, calls: readonly CallWords[]): boolean {
   if (calls.length === 0) return false;
+  const clause = text.replace(YET_TO_DO_RE, "");
   const deeds = deedsSaid(clause);
   if (deeds.length === 0) return false;
   const known = calls.map((call) => ({ does: new Set(call.does), of: new Set(call.of), names: new Set(call.names), at: new Set(call.at) }));
@@ -287,6 +293,9 @@ export function deedsBacked(clause: string, calls: readonly CallWords[]): boolea
     const behind = known.filter((call) => did(deed, clause, call));
     const said = HOW_MANY_RE.exec(deed.object)?.[1]?.toLowerCase();
     const many = said === undefined ? 1 : said === "two" ? 2 : (MANY.get(said) ?? Number(said));
+    if (ALL_OF_HIS_RE.test(deed.object) && behind.length < 2) {
+      return behind.some((call) => call.names.has("all") || !ONE_AT_A_TIME.has([...call.at][0] ?? ""));
+    }
     return behind.length > 0 && (behind.length >= many || behind.some((call) => call.names.has(String(many))));
   });
 }

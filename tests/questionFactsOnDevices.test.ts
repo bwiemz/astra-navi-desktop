@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { commandFacts } from "../src/core/questionFacts.ts";
 import { annotateApprovalCard } from "../src/core/station/types.ts";
 import { QUESTION_WORDS } from "../src/shared/plainWords.ts";
-import { type QuestionFacts, SENT, UNDO } from "../src/shared/questionFacts.ts";
+import { type QuestionFacts, SENT, SENT_ALONG, UNDO } from "../src/shared/questionFacts.ts";
 
 /**
  * The checked facts of a question on the native screens: the Android phone, the Wear OS watch, the
@@ -34,6 +34,7 @@ describe("the PC's fixed texts, in the languages of the Android apps", () => {
     expect(known.size).toBeGreaterThan(25);
     const texts = [...known.values()];
     for (const { text } of [...Object.values(UNDO), ...Object.values(SENT)]) expect(texts).toContain(text);
+    for (const along of Object.values(SENT_ALONG)) expect(texts).toContain(along("%1$s"));
     for (const why of ["privateAtPc", "chatAtPc", "onlyAtPc"] as const) expect(texts).toContain(QUESTION_WORDS[why]);
     const pc = ["src/shared/questionFacts.ts", "src/shared/plainWords.ts", "src/core/questionFacts.ts", "src/core/station/approvalsAndInbox.ts"]
       .map(read)
@@ -58,6 +59,13 @@ describe("the PC's fixed texts, in the languages of the Android apps", () => {
       for (const [name, text] of known) {
         const shown = english.get(names.get(name) ?? "")?.replaceAll("’", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">");
         expect(shown, name).toBe(text);
+      }
+      // Each language has all of them, with the same places to fill in.
+      const places = (text = ""): string[] => [...text.matchAll(/%\d\$s/g)].map((m) => m[0]).sort();
+      for (const language of LANGUAGES) {
+        const told = factTexts(app, language);
+        expect([...told.keys()].sort(), language).toEqual([...english.keys()].sort());
+        for (const [name, text] of told) expect(places(text), `${language} ${name}`).toEqual(places(english.get(name)));
       }
     }
   });
@@ -263,6 +271,33 @@ describe("the facts of a card on Android", () => {
       expect(halfAtPc).toMatchObject({ none: true, onlyAtPc: true });
       // One that nobody marked is drawn as the worse, not as a yes.
       expect(unmarked).toMatchObject({ none: false, undo: "Perhaps", undoTone: "CARE" });
+    },
+    60_000,
+  );
+
+  it.skipIf(!onPath("javac") || !onPath("java"))(
+    "have the answers about a synced folder in the language of the device, with the service's name",
+    () => {
+      const telling = (text: string, answer: keyof typeof SENT = "unknown"): object => card(facts("rm a", { sent: { ...SENT[answer], text, hosts: [] } }));
+      const known = ["OneDrive", "Google Drive", "pCloud"];
+      // What is no plain name is shown as it came, and so is a text that only begins like one of these.
+      const others = [...["", "Drop_box", "a (b", "x), so it is copied to that service. (y"].map(SENT_ALONG.file), `${SENT_ALONG.change("OneDrive")} No.`];
+      const said = onAndroid([
+        ...(["nothingNew", "fileNotByHer", "changeNotByHer"] as const).map((name) => telling(SENT[name].text, name)),
+        ...known.flatMap((service) => [telling(SENT_ALONG.file(service)), telling(SENT_ALONG.change(service))]),
+        ...others.map((text) => telling(text)),
+      ]).map(({ sent }) => sent);
+      expect(said).toEqual([
+        "[SENT_NOTHING_NEW]",
+        "[SENT_FILE_NOT_BY_HER]",
+        "[SENT_CHANGE_NOT_BY_HER]",
+        ...known.flatMap((service) => [`[SENT_FILE_ALONG|${service}]`, `[SENT_CHANGE_ALONG|${service}]`]),
+        ...others,
+      ]);
+      // Every name the PC has for a service is one that the apps take for one.
+      const names = [...read("src/core/questionFacts/syncedFolders.ts").matchAll(/^ {2}\[\/.*\/, "([^"]+)"\],$/gm)].map((m) => m[1] ?? "");
+      expect(names.length).toBeGreaterThan(10);
+      expect(onAndroid(names.map((name) => telling(SENT_ALONG.change(name)))).map(({ sent }) => sent)).toEqual(names.map((name) => `[SENT_CHANGE_ALONG|${name}]`));
     },
     60_000,
   );

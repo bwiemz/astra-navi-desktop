@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { readSmallFile, type GitSetting } from "./gitRepoSafety.ts";
 import type { OwnRepository } from "./worktreeGit.ts";
-import { filterOf, type StartSettings } from "./worktreeSettings.ts";
+import { filterOf, withoutVainFilters, type StartSettings } from "./worktreeSettings.ts";
 
 /**
  * Git folders of our own. Whoever may write in the project's repository decides what git does
@@ -107,7 +107,7 @@ export async function makeOwnRepository(
     ? await readSmallFile(join(options.shallowAs, "shallow"), 1 << 24).catch(() => null)
     : null;
   const config = [
-    ...(settings?.config ?? []).filter(({ key }) => !isLeftOut(key)),
+    ...withoutVainFilters((settings?.config ?? []).filter(({ key }) => !isLeftOut(key))),
     ...Object.entries(ours).map(([key, value]) => ({ key, value })),
   ];
   await Promise.all([

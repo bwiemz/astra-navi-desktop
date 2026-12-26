@@ -54,12 +54,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Work on another PC:** When a Home Cluster PC drops out in the middle of a turn, nothing that already ran there is done a second time without asking.
 - **Notes that changed:** A correction reaches the note it corrects, and an older note is set aside only where you plainly said that it is over. Asked about the past, she finds the older one again.
 - **What she says she did:** A sentence about something done or changed is kept only where a tool really did it; more true sentences about earlier work get through.
+- **Erasing a project in the Workbench:** The question what would go stands until it is answered. It closed by itself whenever the page was drawn anew.
 - **Searching without a connection:** When the internet could not be reached, a search could stop the whole app until it was closed by force. Now only that search fails, and she goes on.
 - **Looking at the screen:** The address of the page is read more reliably, so pages on the private list (banks, sign-in) are left out in more browsers, window sizes and languages, and fewer harmless pages are.
 - **Private folders:** A command that would reach a private folder in a roundabout way (a link, a wildcard, a setting of a program) is seen, and one that plainly leaves it out may run.
 - **Damaged or busy files:** A file of hers that cannot be read is set aside with a copy, and she goes on; a save that did not work says so.
 - **Undo with much in it:** A new folder with hundreds of files, or with large ones, is taken away again; before, it stopped the undo of everything else too. Where the disk has no room for the copy that an undo makes first, only that place stays as it is, and the undo names it. Undoing one change no longer uses up the copy that an earlier one needs. Very large files are compared without being read whole, and a file keeps its tags (extended attributes, on Linux) when its old text is put back.
 - **Other computers and programs that ask her:** When something goes wrong while she answers one (another assistant over A2A, an MCP client, the local API), it hears only that. Her answer could name your files and folders before; that now stands in her log alone.
+- **Questions about a network folder (Windows):** The preview of a file she wants to save in a network folder looked there before you had answered, which offers that computer your sign-in. Nothing that is worked out for a question looks there any more; it says that she can't tell, and only after your yes does she look. A mission's step and a helper that only reads no longer follow a link to such a place either.
+- **Preview of a file in your home folder:** For a path written with `~` or as a `file:` address, the preview compared with the wrong place and called an existing file a new one.
 
 ### Removed
 

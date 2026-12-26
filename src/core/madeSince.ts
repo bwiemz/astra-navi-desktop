@@ -21,12 +21,21 @@ export interface Span {
   readonly to: number;
 }
 
+/** A call that may have made files which it does not name. */
+export interface Maker extends Span {
+  /** Which call of the turn it is, counted from 1. While it runs, `to` is Infinity. */
+  readonly no: number;
+  readonly part: number;
+  /** It tested or built: what it made can be made again and is nobody's loss. */
+  readonly isAgain: boolean;
+}
+
 /** What came after a call, up to where the turn was cut off. */
 export interface Since {
   readonly call: Span;
+  /** The number of that call, and of the last one before the cut. */
+  readonly after: number;
   readonly until: number;
-  /** When something ran that can as well make again what it made: tests, builds, the same call. */
-  readonly remakers: readonly Span[];
   readonly written: Written;
   /** Something was among it that may have put files anywhere: what was not looked at may be new. */
   readonly isUnclear: boolean;
@@ -150,8 +159,11 @@ const EVERY = /(?:^|\/)\*$/;
 const MAX_PATH_CHARS = 4_096;
 /** Where the turn runs is not known: then paths are told apart as they are written. */
 const ANYWHERE: TurnPlace = { workspace: sep, home: join(sep, "~") };
-/** The disk may put a file down as made a little before the clock says: it is that much behind. */
-export const CLOCK_LAG_MS = 15;
+/**
+ * How far the date of a file may be from what the clock said then. Windows moves its clock in steps
+ * of up to 16 ms, and the clock of this program runs beside it.
+ */
+const CLOCK_STEP_MS = 25;
 
 /**
  * The file a path names, or null where that is not written in it ("$OUT/a", "*.log", "cd -") or
@@ -163,6 +175,30 @@ function located(path: string, place: TurnPlace): string | null {
     ? join(place.home, path.slice(1))
     : resolve(place.workspace, path);
   return isWindowsNetworkPath(full) ? null : full;
+}
+
+/** From when to when it may have been when a disk says it was then. */
+function around(time: number, step = CLOCK_STEP_MS): Span {
+  return { from: time - step, to: time + step };
+}
+
+/** A disk that keeps whole seconds, or every other one, gives no other dates. */
+function coarse(time: number): Span {
+  return around(time, time % 2_000 === 0 ? 2_000 : time % 1_000 === 0 ? 1_000 : undefined);
+}
+
+/**
+ * When a file was made, and when something was last done to it. When it was written can be set, and
+ * is when it is copied or unpacked; when it was changed cannot. FAT and exFAT do not keep that: they
+ * have when it was written to two seconds, and when it was made to ten milliseconds.
+ */
+function bornAt({ birthtimeMs, ctimeMs }: Stats): Span {
+  return ctimeMs > 0 ? coarse(birthtimeMs) : around(birthtimeMs);
+}
+function changedAt(info: Stats): Span {
+  const { birthtimeMs, ctimeMs, mtimeMs } = info;
+  if (ctimeMs > 0) return coarse(ctimeMs);
+  return mtimeMs > birthtimeMs ? coarse(mtimeMs) : bornAt(info);
 }
 
 function statOf(path: string): Promise<Stats | null> {
@@ -187,17 +223,19 @@ function named(file: string, { workspace }: TurnPlace): string {
  * was looked at to tell.
  */
 async function isFilledBy(folder: string, { from, to }: Span, look: Look): Promise<boolean> {
-  const isBefore = (time: number): boolean => time < from - CLOCK_LAG_MS;
+  const isBefore = (time: Span): boolean => time.to < from;
   const [info] = await look.infosOf([folder]);
   if (info === undefined) return true;
-  if (!info?.isDirectory() || isBefore(info.ctimeMs)) return false;
+  if (!info?.isDirectory() || isBefore(changedAt(info))) return false;
   let isMade = false;
   for (const most of [FEW_SAMPLED, MOST_SAMPLED]) {
     const inside = await look.entriesIn(folder, most);
     const born = await look.infosOf(inside.map(({ name }) => join(folder, name)));
-    const times = born.map((one) => one?.birthtimeMs ?? Infinity);
+    // Windows gives a file the date of birth of the one by its name that was removed just before.
+    const madeAt = process.platform === "win32" ? changedAt : bornAt;
+    const times = born.filter((one) => one !== null).map(madeAt);
     if (times.some(isBefore)) return false;
-    isMade = times.some((time) => Math.floor(time) <= to);
+    isMade = times.some((time) => time.from <= to);
     if (inside.length < most) break;
   }
   return isMade || look.isSpent;
@@ -205,21 +243,21 @@ async function isFilledBy(folder: string, { from, to }: Span, look: Look): Promi
 
 /**
  * The folders in `folder` that builds put things in: the ones called "dist" or the like, there and
- * up to two folders down, and of those that something is known to have been put in since the ones
- * that the build has filled.
+ * up to two folders down, and of those that something is known to have been put in since a build
+ * the ones that it has filled.
  */
 async function outputFolders(
   folder: string,
-  written: Written,
-  build: Span,
+  since: Pick<Since, "call" | "written"> | null,
   { filled, search }: LookLeft,
 ): Promise<string[]> {
   const found = new Set<string>();
-  for (const outer of written.foldersIn(folder)) {
+  for (const outer of since?.written.foldersIn(folder) ?? []) {
     const isInside = [...found].some((one) => pathIn(one, outer) !== null);
     if (
       !isInside &&
-      (BUILD_OUTPUT.has(basename(outer)) || (await isFilledBy(outer, build, filled)))
+      (BUILD_OUTPUT.has(basename(outer)) ||
+        (await isFilledBy(outer, (since as Since).call, filled)))
     )
       found.add(outer);
   }
@@ -243,54 +281,180 @@ async function outputFolders(
   return [...found];
 }
 
-/** What was changed, and where that was not looked for to the end. */
-interface Changed {
-  readonly found: readonly string[];
-  readonly unseen: readonly string[];
+/** A place as the turn starts from it: one that ends in "*" stands for the folders builds fill. */
+async function placesIn(
+  paths: readonly string[],
+  place: TurnPlace | null,
+  since: Pick<Since, "call" | "written"> | null,
+  look: LookLeft,
+): Promise<{ places: readonly string[]; searched: readonly string[] }> {
+  const places = new Set<string>();
+  const searched: string[] = [];
+  for (const path of new Set(paths)) {
+    const folder = located(path.replace(EVERY, "") || ".", place ?? ANYWHERE);
+    if (folder === null) continue;
+    if (!EVERY.test(path)) {
+      places.add(folder);
+      continue;
+    }
+    const inside = since?.written.foldersIn(folder) ?? [];
+    const outputs = place
+      ? await outputFolders(folder, since, look)
+      : inside.filter((one) => BUILD_OUTPUT.has(basename(one)));
+    for (const one of outputs) places.add(one);
+    searched.push(folder);
+  }
+  return { places: [...places], searched };
+}
+
+/** The files at a path or in it by name, and whether those are all of them. */
+async function filesIn(
+  start: string,
+  look: Look,
+): Promise<{ files: readonly string[]; isWhole: boolean }> {
+  const [info] = await look.infosOf([start]);
+  if (!info?.isDirectory()) return { files: info ? [start] : [], isWhole: info !== undefined };
+  const files: string[] = [];
+  let folders = [start];
+  while (folders.length > 0) {
+    const inner: string[] = [];
+    for (let at = 0; at < folders.length; at += FOLDERS_AT_ONCE) {
+      const some = folders.slice(at, at + FOLDERS_AT_ONCE);
+      const inside = await Promise.all(some.map((folder) => look.entriesIn(folder)));
+      for (const [which, entries] of inside.entries()) {
+        for (const entry of entries)
+          (entry.isDirectory() ? inner : files).push(join(some[which] ?? "", entry.name));
+      }
+    }
+    folders = inner;
+  }
+  return { files, isWhole: !look.isSpent };
+}
+
+/** The call that a date speaks for, and past its end half a number more; null for one before all. */
+function dated(time: Span, calls: readonly Maker[]): number | null {
+  const near = calls.filter(({ from, to }) => from <= time.to && time.from <= to);
+  // Where it may have been either, it is somebody's.
+  const who = near.findLast(({ isAgain }) => !isAgain) ?? near.at(-1);
+  if (who) return who.isAgain ? 0 : who.no;
+  const before = calls.findLast(({ from }) => from <= time.to);
+  return before ? before.no + 0.5 : null;
+}
+
+/** The turn so far, for who can have made a file. */
+export interface Turn {
+  readonly place: TurnPlace;
+  readonly picture: Picture;
+  /** How many calls there were, and those of them that may have made files. */
+  readonly count: number;
+  readonly calls: readonly Maker[];
+}
+
+/** A file as it was the last time, and the call that made it so; 0 where it is nobody's loss. */
+interface Seen {
+  readonly info: Stats | null;
+  readonly by: number;
+}
+
+/** What was seen of a place. */
+interface Sight {
+  /** The last call that was over by then, with all before it. */
+  readonly at: number;
+  readonly isWhole: boolean;
+  readonly files: ReadonlyMap<string, Seen>;
 }
 
 /**
- * Goes through files and folders, nearest first, for what was changed when. Where that was too much
- * and nothing was found, a folder that something came or went in stands for it. One with an older
- * date is `unseen` all the same: a file in it may have been changed, and not every disk keeps the
- * date of a folder. What was read of it is no sample: some systems list by name.
+ * Who made what is in the places that calls clear away or fill. Each is looked at right after such
+ * a call, and what is there later is compared with that: names, sizes and dates, all as the disk
+ * itself gives them. The clock of this program is asked only about what nobody saw in time.
  */
-async function changedIn(
-  start: readonly string[],
-  isWhen: (time: number) => boolean,
-  look: Look,
-): Promise<Changed> {
-  const found: string[] = [];
-  let paths = start;
-  let places = start;
-  let isTold = true;
-  let touched: string | null = null;
-  while (paths.length > 0 && found.length <= MOST_NAMED) {
-    const infos = await look.infosOf(paths);
-    const folders: string[] = [];
-    for (const [at, info] of infos.entries()) {
-      const path = paths[at] ?? "";
-      if (info?.isDirectory()) {
-        folders.push(path);
-        if (isWhen(info.ctimeMs)) touched ??= path;
-        // When a file was last written can be set, and is when one is copied or unpacked. What is
-        // named is judged by it all the same: made executable, it still says what was written.
-      } else if (info && isWhen(isTold ? info.mtimeMs : info.ctimeMs)) found.push(path);
+export class Picture {
+  /** The places that were cleared away or filled so far. */
+  readonly kept = new Set<string>();
+  private readonly sights = new Map<string, Sight>();
+
+  /**
+   * Looks at these places as they are now. With `isJustOver`, the last call has just ended:
+   * nothing can be newer than what it made.
+   */
+  async look(
+    some: Iterable<string>,
+    { calls, count }: Turn,
+    look: Look,
+    isJustOver = false,
+  ): Promise<void> {
+    const places = [...new Set(some)];
+    await look.infosOf(places);
+    const listed: { place: string; files: readonly string[]; isWhole: boolean }[] = [];
+    // The names of all come first: a new one tells for itself, whatever is still known of its date.
+    for (const place of places) listed.push({ place, ...(await filesIn(place, look)) });
+    const running = calls.find(({ to }) => to === Infinity);
+    const at = running ? running.no - 1 : count;
+    for (const { place, files, isWhole } of listed) {
+      const infos = await look.infosOf(files);
+      const before = this.sights.get(place);
+      const since = before ? calls.filter(({ no }) => no > before.at) : calls;
+      const sides = new Set(since.map(({ isAgain, part }) => (isAgain ? -1 : part)));
+      const last = since.at(-1);
+      // All that was done since comes to the same, so that no date has to tell who it was.
+      const sure = sides.size > 1 ? null : last ? (last.isAgain ? 0 : last.no) : count + 0.5;
+      const by = (path: string, info: Stats | null): number => {
+        const old = before?.files.get(path);
+        const isNamed = path === place;
+        if (old && (info === null || (old.info && !isChanged(old.info, info, isNamed))))
+          return old.by;
+        const isNew = old ? old.info !== null : before?.isWhole === true;
+        if (isNew && sure !== null) return sure;
+        const time = info && (isNamed ? coarse(info.mtimeMs) : changedAt(info));
+        const who = time === null ? null : dated(time, isNew ? since : calls);
+        return who ?? (isNew ? (since.findLast(({ isAgain }) => !isAgain)?.no ?? 0) : 0);
+      };
+      const seen = files.map((path, which): [string, Seen] => {
+        const info = infos[which] ?? null;
+        return [path, { info, by: Math.min(by(path, info), isJustOver ? count : Infinity) }];
+      });
+      this.sights.set(place, { at, isWhole, files: new Map(seen) });
     }
-    if (isTold) places = [...folders, ...paths.slice(infos.length)];
-    isTold = false;
-    const inside: string[] = [];
-    for (let at = 0; at < folders.length; at += FOLDERS_AT_ONCE) {
-      const some = folders.slice(at, at + FOLDERS_AT_ONCE);
-      const entries = await Promise.all(some.map((folder) => look.entriesIn(folder)));
-      inside.push(
-        ...entries.flatMap((all, which) => all.map(({ name }) => join(some[which] ?? "", name))),
-      );
-    }
-    paths = inside;
   }
-  if (found.length > 0 || !look.isSpent) return { found, unseen: [] };
-  return touched !== null ? { found: [touched], unseen: [] } : { found, unseen: places };
+
+  /** The files in a place that calls after one and up to another made, and whether that is all. */
+  madeIn(place: string, { after, until }: Since): { made: readonly string[]; isSure: boolean } {
+    const { files = new Map<string, Seen>(), isWhole = false } = this.sights.get(place) ?? {};
+    const made: string[] = [];
+    let isSure = isWhole;
+    for (const [path, { info, by }] of files) {
+      if (by > after && by <= until + 0.5) made.push(path);
+      isSure &&= info !== null;
+    }
+    return { made, isSure };
+  }
+}
+
+/** What is named is told by what was written: made executable, it still says the same. */
+function isChanged(one: Stats, other: Stats, isNamed: boolean): boolean {
+  return (
+    one.size !== other.size ||
+    one.mtimeMs !== other.mtimeMs ||
+    (!isNamed && one.ctimeMs !== other.ctimeMs)
+  );
+}
+
+/**
+ * Looks at what a call has cleared away or filled and at the files it wrote anew, before anything
+ * else can get in there. With `isAgain` it may have made some of what is in the other places, too.
+ */
+export async function seeMade(
+  turn: Turn,
+  { clears, writes, isAgain }: { clears: string[]; writes: string[]; isAgain: boolean },
+): Promise<void> {
+  const { place, picture } = turn;
+  const look = new LookLeft();
+  const filled = (await placesIn(clears, place, null, look)).places;
+  const files = (await placesIn(writes, place, null, look)).places;
+  for (const one of filled) picture.kept.add(one);
+  const places = [...filled, ...files, ...(isAgain ? picture.kept : [])];
+  await picture.look(places, turn, look.files, true);
 }
 
 /**
@@ -300,44 +464,33 @@ async function changedIn(
  */
 export async function madeSince(
   { paths, isWide, called }: Clearing,
-  { call, until, remakers, written, isUnclear }: Since,
-  place: TurnPlace | null,
+  since: Since,
+  turn: Turn | null,
   look: LookLeft,
 ): Promise<string[]> {
-  const start: string[] = [];
-  const searched: string[] = [];
-  for (const path of paths) {
-    const folder = located(path.replace(EVERY, "") || ".", place ?? ANYWHERE);
-    if (folder === null) continue;
-    if (!EVERY.test(path)) start.push(folder);
-    else if (place !== null) {
-      start.push(...(await outputFolders(folder, written, call, look)));
-      searched.push(folder);
-    } else
-      start.push(...written.foldersIn(folder).filter((one) => BUILD_OUTPUT.has(basename(one))));
-  }
-  const files = start
+  const { written, isUnclear } = since;
+  const { places, searched } = await placesIn(paths, turn?.place ?? null, since, look);
+  const files = places
     .flatMap((path) => written.in(path))
     .filter((file) => called?.test(basename(file)) ?? true);
   const known = [...new Set(files)].slice(0, MOST_NAMED + 1);
-  if (place === null) return known.map((file) => named(file, ANYWHERE));
-  const isWhen = (time: number): boolean => {
-    const at = Math.floor(time);
-    return (
-      at > call.to &&
-      at < until &&
-      !remakers.some(({ from, to }) => time >= from - CLOCK_LAG_MS && at <= to)
-    );
-  };
+  if (turn === null) return known.map((file) => named(file, ANYWHERE));
+  const { place, picture } = turn;
   const still = await Promise.all(known.map(statOf));
   const found = new Set(known.filter((_file, at) => still[at] !== null));
-  const changed = isWide ? null : await changedIn(start, isWhen, look.files);
-  for (const file of changed?.found ?? []) found.add(file);
+  const unseen: string[] = [];
+  if (!isWide) {
+    await picture.look(places, turn, look.files);
+    for (const one of places) {
+      const { made, isSure } = picture.madeIn(one, since);
+      for (const file of made.slice(0, MOST_NAMED + 1)) found.add(file);
+      if (!isSure) unseen.push(one);
+    }
+  }
   if (found.size > 0 || !isUnclear)
     return [...found].slice(0, MOST_NAMED + 1).map((file) => named(file, place));
   // There may be more folders that builds go to than were found.
-  const unseen = changed?.unseen.length ? changed.unseen : look.search.isSpent ? searched : [];
-  return unseen
+  return (unseen.length > 0 ? unseen : look.search.isSpent ? searched : [])
     .slice(0, MOST_NAMED + 1)
     .map((folder) => `${named(folder, place)} (too much to look through)`);
 }

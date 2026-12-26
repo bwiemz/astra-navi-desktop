@@ -2,8 +2,10 @@ import { contentWords } from "../memoryProvenance.ts";
 import { mayDisagree, negationCount } from "../polarity.ts";
 import {
   comparePeople,
+  groupsOf,
   type NoteSubject,
   type Person,
+  roleOf,
   rolesLike,
   roleWords,
   subjectOf,
@@ -85,6 +87,12 @@ const CLAUSE_END =
   /,(?!\s*(?:too|as\s+well)\b)|[;:!?\n()]+|\.(?=\s|$)|\s(?:and|but|because|while|-)\s|\s(?=(?:instead\s+of|rather\s+than)\s)/iu;
 const DENIAL =
   /(?:(?<![\p{L}\p{N}])(?:not|instead\s+of|rather\s+than)|n['’]t)\s+(?!(?:only|just|merely)\b)([^,;:!?\n()]+?)(?=[,;:!?\n()]|\.(?:\s|$)|\s(?:and|but|-)\s|$)/giu;
+/**
+ * "I switched from Vodafone to O2" denies the first as plainly: it is what ends. In "switched my
+ * home insurance from Allianz to HUK" that is not Allianz, but the home insurance of theirs.
+ */
+const ENDS =
+  /\b(?:(?:switch|chang|mov|migrat|upgrad|transferr|convert)ed|went|gone)\s(?:(?:my|our|his|her|their|the)\s([^,.;:!?\n()]{1,40}?)\s|[^,.;:!?\n()]{1,40}?\s)?from\s([^,;:!?\n()]{1,60}?)\sto\s|(?:\bmit\s(?:mein|unser|de)\p{Ll}*\s([^,.;:!?\n()]{1,40}?)\s)?\bvon\s([^,;:!?\n()]{1,60}?)\s(?:zu[mr]?|auf|nach)\s[^,;:!?\n()]{1,60}?\s(?:gewechselt|umgestiegen|umgestellt|(?:um)?gezogen)\b|\bwechselten?\svon\s([^,;:!?\n()]{1,60}?)\s(?:zu[mr]?|auf|nach)\s/giu;
 const NOT_ONLY = /(?:\bnot|n['’]t)\s+(?:only|just|merely)\b/iu;
 const BARE = /^(?:my\s+)?[\p{L}-]+$/iu;
 /** He tells that something is no longer, or was never, as it stands. */
@@ -96,7 +104,7 @@ const NAMES_WHO = /\bit\s*(?:['’]s|is|was)\s[^,.;]{1,40}\s(?:who|that)\b/iu;
 /** Whoever denies more in one message is not putting one note right; it may be a pasted text. */
 const DENIALS_READ = 20;
 
-/** One thing he denies. */
+/** One thing he denies, or says to have ended. */
 interface Denied {
   /** Its words: "tuesday" of "not on Tuesday". */
   what: ReadonlySet<string>;
@@ -109,6 +117,8 @@ interface Denied {
   sentence: ReadonlySet<string>;
   /** Nothing but a thing or person: "not my sister", but not "not with my sister". */
   isBare: boolean;
+  /** "From Vodafone to O2": he tells of a change, not of a mistake. */
+  isEnded: boolean;
 }
 
 /** The note she is about to save, with what matters in his message. */
@@ -132,7 +142,14 @@ function deniedIn(message: string, newWords: ReadonlySet<string>): Denied[] {
   let read = 0;
   for (const text of message.split(SENTENCE_END)) {
     let sentence: ReadonlySet<string> | undefined;
-    for (const [, thing = ""] of text.matchAll(DENIAL)) {
+    // "I never switched from ..." ends nothing.
+    const ended = new Set(
+      [...text.matchAll(ENDS)]
+        .slice(0, DENIALS_READ)
+        .filter(({ index }) => negationCount(text.slice(Math.max(0, index - 60), index)) === 0),
+    );
+    for (const found of [...ended, ...text.matchAll(DENIAL)]) {
+      const thing = found.slice(1).join(" ").trim();
       const what = tellingWords(thing);
       if (what.size > 0) {
         sentence ??= tellingWords(text);
@@ -141,6 +158,7 @@ function deniedIn(message: string, newWords: ReadonlySet<string>): Denied[] {
           openings: [...newWords].some(isIn(sentence)) ? [...what].map(openingOf) : null,
           sentence,
           isBare: BARE.test(thing),
+          isEnded: ended.has(found),
         });
       }
       read += 1;
@@ -188,6 +206,8 @@ const CHANGE = tellingWords(
     "instead rather",
 );
 const IS_OVER = /\b(?:any\s?more|any\s+longer|no\s+longer|now|quit|stopped|gave\s+up)\b/iu;
+/** "I also finished Zelda" adds nothing to a note that he plays it. */
+const ENDED = /\b(?:quit|stopped|gave\s+up|finished|sold|left|cancell?ed)\b/iu;
 
 /** "Not my sister", "my sister doesn't": he takes back that the older note is about her. */
 function takesBackWho(older: NoteSubject, oldWords: ReadonlySet<string>, note: NewNote): boolean {
@@ -281,6 +301,27 @@ function ofTwoDays(oldText: string, newText: string): "both" | "open" | null {
 /** "Lisbon is Captain's favourite city" names the one that "Berlin is ..." did. */
 const NAMES_THE_ONE = /^\S+\s(?:is|was)\s\S+['’]s\s/u;
 
+/** "Captain has no children" is over once a note tells of his daughter. */
+function hasOneNow(
+  oldText: string,
+  older: NoteSubject,
+  { subject, addressTerms }: NewNote,
+): boolean {
+  const { role, of } = whoIn(subject);
+  if (role === "" || of !== "" || !whoIn(older).him) return false;
+  if (!HAS.test(oldText) || negationCount(oldText) % 2 === 0) return false;
+  const like = tellingWords([...rolesLike(role), ...groupsOf(role)].join(" "));
+  const denied = deniedWords(oldText, addressTerms);
+  return denied.length > 0 && denied.every(isIn(like));
+}
+
+/** "My sister lives in Basel too": as another does, of whom this older note tells. */
+export function isSaidOfAnother(oldText: string, note: NewNote): boolean {
+  if (note.added.length === 0 || !isAboutAnother(oldText, note)) return false;
+  const who = wordsFor(whoIn(note.subject));
+  return without(note.words, tellingWords(oldText, note.addressTerms)).every(isIn(who));
+}
+
 export type Standing =
   /** The older note stays true beside the new one. */
   | "both"
@@ -296,6 +337,7 @@ export function standingOf(oldText: string, note: NewNote): Standing {
   const older = subjectOf(oldText, namesFrom(addressTerms));
   const oldWords = tellingWords(oldText, addressTerms);
   const newWords = new Set(note.words);
+  if (hasOneNow(oldText, older, note)) return "open";
   let isCorrectedWho = false;
   if (areTwo(older, newer, oldWords, newWords)) {
     const namesTheOne = NAMES_THE_ONE.test(oldText) && NAMES_THE_ONE.test(newText);
@@ -317,7 +359,10 @@ export function standingOf(oldText: string, note: NewNote): Standing {
   const onlyNew = without(newWords, oldWords);
   if (mayDisagree(newText, oldText)) {
     if (negationCount(newText) % 2 === 0) {
-      const newKin = new Set([...newWords].map(kinOf));
+      const groups = (newText.match(/\p{L}+/gu) ?? []).flatMap((word) =>
+        groupsOf(roleOf(word) ?? ""),
+      );
+      const newKin = new Set([...newWords, ...tellingWords(groups.join(" "))].map(kinOf));
       // He does not eat pork, and he eats fish. "I eat salmon now" may end "he does not eat fish".
       const isMore = deniedWords(oldText, addressTerms).some((word) => !newKin.has(kinOf(word)));
       const isOneDoing =
@@ -343,6 +388,7 @@ export function standingOf(oldText: string, note: NewNote): Standing {
   );
   if (isWrong && onlyNew.length <= onlyOld.length + 1) return "denied";
   if (
+    !ENDED.test(newText) &&
     without(onlyNew, CHANGE).some((word) => isTime(word) || !isNumber(word)) &&
     note.added.some((words) => onlyNew.every(isIn(words)))
   ) {
@@ -378,6 +424,29 @@ export function standingOf(oldText: string, note: NewNote): Standing {
 export function saysWhatHeDenies(oldText: string, { denied, addressTerms }: NewNote): boolean {
   const words = tellingWords(oldText, addressTerms);
   return denied.some(({ what }) => [...what].every(isIn(words)));
+}
+
+/** Whether he tells that something of the new note has taken the place of something else. */
+export const tellsWhatEnded = ({ denied }: NewNote): boolean =>
+  denied.some(({ isEnded, openings }) => isEnded && openings !== null);
+
+/**
+ * Whether what this note says is what has ended. "From Chrome to Firefox on my laptop" leaves
+ * open what he uses on his phone, so one of the two notes may say more than that, not both.
+ */
+export function hasEnded(oldText: string, { denied, addressTerms, words }: NewNote): boolean {
+  const lower = oldText.toLowerCase();
+  const ended = denied.filter(
+    ({ isEnded, openings }) => isEnded && openings?.every((opening) => lower.includes(opening)),
+  );
+  if (ended.length === 0) return false;
+  const oldWords = tellingWords(oldText, addressTerms);
+  return ended.some(
+    ({ what }) =>
+      [...what].every(isIn(oldWords)) &&
+      (without(words, oldWords).length <= 1 ||
+        without(oldWords, words).every((word) => what.has(word))),
+  );
 }
 
 /** Whether he says that what this note says is wrong. Quick for a note that has none of it. */

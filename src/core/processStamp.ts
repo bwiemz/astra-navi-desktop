@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { processIsAlive } from "./cryptoPrimitives.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
 import { processStartTime } from "./workspaceXDisplay.ts";
 
@@ -50,6 +51,35 @@ export async function processStartStamp(
   } catch {
     return null;
   }
+}
+
+/** A process, by its number and when it started: numbers are given out again. */
+export interface NotedProcess {
+  pid: number;
+  /** Null until the system has said it, or when it can't. */
+  started: string | null;
+}
+
+export function asNotedProcess(value: unknown): NotedProcess | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { pid, started } = value as { pid?: unknown; started?: unknown };
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return null;
+  return { pid, started: typeof started === "string" ? started : null };
+}
+
+let ownStart: Promise<string | null> | null = null;
+
+/** When this process started. Some systems take a second to say so the first time. */
+export function ownStartStamp(): Promise<string | null> {
+  ownStart ??= processStartStamp(process.pid);
+  return ownStart;
+}
+
+/** Whether a noted run of the app is another one than this, and still open; so it is in doubt. */
+export async function isOtherRunOpen(app: NotedProcess): Promise<boolean> {
+  if (app.pid === process.pid || !processIsAlive(app.pid)) return false;
+  const now = await processStartStamp(app.pid);
+  return now === null || app.started === null || now === app.started;
 }
 
 /**

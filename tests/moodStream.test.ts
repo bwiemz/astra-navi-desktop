@@ -24,6 +24,20 @@ describe("MoodStream", () => {
     });
   });
 
+  it("keeps what sets a sentence apart that is added to a reply which has ended", () => {
+    let text = "";
+    const stream = new MoodStream({ text: (delta) => (text += delta), mood: () => undefined });
+    stream.push("[[happy]] It is Hyperion.");
+    stream.flush();
+    stream.addToEnded(" That is from memory.");
+    // The next reply starts without a blank again.
+    stream.push("[[happy]]  Hello.");
+    stream.flush();
+    expect(text).toBe("It is Hyperion. That is from memory.Hello.");
+    stream.addToEnded("\n\nThat is all.");
+    expect(text).toBe("It is Hyperion. That is from memory.Hello.\n\nThat is all.");
+  });
+
   it("handles a tag split across every possible chunk boundary", () => {
     const full = "[[surprised]]\nReally?";
     for (let cut = 1; cut < full.length; cut++) {

@@ -1,7 +1,14 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { processIsAlive } from "./cryptoPrimitives.ts";
-import { processGroupFolders, processStartStamp } from "./processStamp.ts";
+import {
+  asNotedProcess,
+  isOtherRunOpen,
+  ownStartStamp,
+  processGroupFolders,
+  processStartStamp,
+  type NotedProcess,
+} from "./processStamp.ts";
 import { stopLeftCommand } from "./shell.ts";
 
 /**
@@ -20,22 +27,6 @@ export type StopAnswer = "stopped" | "another_app" | "nothing_left";
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
 export const WORKER_NOTE_SUFFIX = ".worker.json";
 
-/** A process, by its number and when it started: numbers are given out again. */
-interface NotedProcess {
-  pid: number;
-  /** Null until the system has said it, or when it can't. */
-  started: string | null;
-}
-
-function asNotedProcess(value: unknown): NotedProcess | null {
-  if (typeof value !== "object" || value === null) return null;
-  const { pid, started } = value as { pid?: unknown; started?: unknown };
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return null;
-  return { pid, started: typeof started === "string" ? started : null };
-}
-
-let ownStart: Promise<string | null> | null = null;
-
 /**
  * Notes which process writes in a mission's worktree, so that what is left of a worker is known
  * after its command has ended and after a crash of the app.
@@ -53,8 +44,7 @@ export class WorktreeWorkers {
     this.started.set(worktreePath, pid);
     await write(null, null);
     // Some systems take a second to answer, and the worker may have ended by then.
-    ownStart ??= processStartStamp(process.pid);
-    const [started, appStarted] = await Promise.all([processStartStamp(pid), ownStart]);
+    const [started, appStarted] = await Promise.all([processStartStamp(pid), ownStartStamp()]);
     if (this.started.get(worktreePath) === pid) await write(started, appStarted);
     if (!this.started.has(worktreePath)) await this.settle(worktreePath, pid);
   }
@@ -104,10 +94,8 @@ export class WorktreeWorkers {
   /** Whether the run of the app that started a copy's worker is another one, and still open. */
   private async isOfAnotherApp(worktreePath: string): Promise<boolean> {
     const { app } = await this.readNote(worktreePath);
-    if (app === null || app.pid === process.pid || !processIsAlive(app.pid)) return false;
-    const now = await processStartStamp(app.pid);
     // In doubt it is: a worker that runs on can still be stopped, a stopped one is lost.
-    return now === null || app.started === null || now === app.started;
+    return app !== null && (await isOtherRunOpen(app));
   }
 
   /** What an earlier command left at work in a copy. The note is not trusted. */
