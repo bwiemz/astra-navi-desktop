@@ -2,9 +2,10 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExclusionPolicy } from "../../exclusionPolicy.ts";
 import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFolders.ts";
-import { commandReach, type Lookup } from "./commandReach.ts";
+import { commandReach } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
 import { findKeptPrivate, isIgnoredBelow } from "./keptFiles.ts";
+import type { Lookup } from "./lineWords.ts";
 import { lookUp } from "./onDisk.ts";
 import {
   ANY,
