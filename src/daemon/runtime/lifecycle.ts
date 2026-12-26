@@ -60,6 +60,8 @@ import { bootOsEventBusAndRouter } from "../bootstrap/ipcAndPlatformBoot.ts";
 import type { DaemonRuntimeHost } from "./types.ts";
 
 const CONVERSATION_SAVE_WAIT_MS = 3_000;
+/** An undo at work comes to a stop between two files; a very large one may take longer. */
+const UNDO_STOP_WAIT_MS = 2_000;
 
 export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
     if (self.started) return;
@@ -790,6 +792,10 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       handsHeld = true;
       self.uiBridge.onError?.("daemon:stop:hands", error);
     }
+    // An undo goes no further than the file it has in hand; the next press goes on from there.
+    const copies =
+      self.brain?.getSafetyServices().snapshotUndo ?? self.safetyHandle?.snapshotUndo ?? null;
+    const undoStopped = settledWithin(copies?.stopUndoing() ?? Promise.resolve(), UNDO_STOP_WAIT_MS);
     self.theseTwo.stop(); // his marks go, and the kept switch hold before the switch stops
 
     for (const timer of self.timers) clearTimeout(timer);
@@ -875,6 +881,8 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
           );
         }
       }
+
+      await undoStopped;
 
       // Her background jobs from here on, beside the rest: a worker that an earlier run left
       // behind is only found while the workspaces, one of the subsystems, are still attached.

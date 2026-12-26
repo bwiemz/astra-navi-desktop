@@ -270,6 +270,7 @@ const bridge: AichanBridge = {
     ipcRenderer.invoke("stage:undo-snapshot", { snapshotId }) as Promise<{
       ok: boolean;
       restoredCount?: number;
+      nothing?: boolean;
       message?: string;
     }>,
   revokeAllGrants: () =>

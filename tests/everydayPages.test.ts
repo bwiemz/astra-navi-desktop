@@ -502,6 +502,55 @@ describe("the everyday pages' own RPCs", () => {
       expect(await row()).not.toHaveProperty("undo");
     });
 
+    it("says how far an undo is, that it was cut off, and finishes it at the next press", async () => {
+      const { log, undo, file } = await withOneChange();
+      const two = [file, join(dir, "home", "other.txt")];
+      for (const path of two) await writeFile(path, "before");
+      const { snapshotId } = await undo.capturePreChange({
+        tool: "run_command",
+        paths: two,
+        reason: "tidy",
+        workspace: join(dir, "home"),
+      });
+      for (const path of two) await writeFile(path, "after");
+      await undo.recordPostChange(snapshotId);
+      log.add(entry({ tool: "run_command", detail: "tidy", snapshotId }));
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      const row = async (from = call): Promise<unknown> =>
+        ((await from("activity.list")) as ActivityPage).entries.find((e) => e.detail === "tidy")?.undo;
+      expect(await call("activity.undoing", { id: snapshotId })).toEqual({ ok: false, message: "" });
+
+      let far: unknown;
+      let closed: Promise<void> | undefined;
+      const result = await undo.undo(snapshotId, {
+        onProgress: () => {
+          far ??= call("activity.undoing", { id: snapshotId });
+          closed ??= undo.stopUndoing();
+        },
+      });
+      await closed;
+      expect(result.stopped).toBe("cutOff");
+      expect(await far).toEqual({ ok: true, message: "Putting back 1 of 2" });
+      expect(await row()).toEqual({ id: snapshotId, state: "cutOff" });
+
+      const next = new SnapshotUndoManager({
+        unsealedForTestsOnly: true,
+        snapshotRoot: join(dir, "snapshots"),
+        home: join(dir, "home"),
+        enableNativeSnapshots: false,
+      });
+      const again = rpc({ getActionLog: () => log, getSnapshotUndo: () => next });
+      expect(await row(again)).toEqual({ id: snapshotId, state: "cutOff" });
+      const last = vi.spyOn(next, "undoing").mockReturnValue({ done: 1, total: 2 });
+      expect(await row(again)).toEqual({ id: snapshotId, state: "underWay" });
+      last.mockRestore();
+      expect(await again("activity.undo", { id: snapshotId })).toEqual({
+        ok: true,
+        message: "Undone. 2 files are as before.",
+      });
+      for (const path of two) expect(await readFile(path, "utf8")).toBe("before");
+    });
+
     it("undoes nothing that is not on her record", async () => {
       const { undo, file, snapshotId } = await withOneChange();
       const empty = new ActionLog(join(dir, "other.jsonl"));

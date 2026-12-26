@@ -13,6 +13,7 @@ export type EverydayMethod =
   | "orders.cancel"
   | "activity.list"
   | "activity.undo"
+  | "activity.undoing"
   | "memory.list"
   | "memory.add"
   | "memory.edit"
@@ -65,10 +66,18 @@ export const ACTIVITY_PAGE = 100;
 export const MAX_ACTIVITY = 3_000;
 
 /**
- * `partly`: some of it is back, and the rest can be tried again. `undoneInPart`: some of it is
- * back, and the rest never can be.
+ * `underWay`: it is being taken back right now. `cutOff`: that was broken off, and the next try
+ * goes on from there. `partly`: some of it is back, and the rest can be tried again.
+ * `undoneInPart`: some of it is back, and the rest never can be.
  */
-export const ACTIVITY_UNDO_STATES = ["possible", "partly", "undoneInPart", "undone"] as const;
+export const ACTIVITY_UNDO_STATES = [
+  "possible",
+  "underWay",
+  "cutOff",
+  "partly",
+  "undoneInPart",
+  "undone",
+] as const;
 export type ActivityUndoState = (typeof ACTIVITY_UNDO_STATES)[number];
 
 export interface ActivityEntry {
@@ -100,6 +109,8 @@ export interface EverydayBridge {
   deleteOrder(id: string): Promise<EverydayResult>;
   listActivity(limit: number): Promise<ActivityPage>;
   undoActivity(id: string): Promise<EverydayResult>;
+  /** How far the undo of this change is, in words; `ok` is false when none is at work. */
+  undoingActivity(id: string): Promise<EverydayResult>;
   /** His answer to the question he was shown, by its own id: never to another one. */
   answerQuestion(id: string, allowed: boolean): Promise<EverydayResult>;
 }

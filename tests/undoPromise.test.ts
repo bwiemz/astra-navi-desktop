@@ -26,8 +26,10 @@ import { SnapshotUndoManager, type UndoResult } from "../src/core/snapshotUndo.t
 import { LOOKED_AT_ONCE } from "../src/core/snapshotUndo/helpers.ts";
 import type { QuestionFacts } from "../src/shared/questionFacts.ts";
 import { PRIVATE_PLACE, undoWords, type UndoOutcome } from "../src/shared/undoWords.ts";
+import { undoTold } from "./helpers/undoTold.ts";
 
 const COPY = "Yes. She keeps a copy first.";
+const MB = 1024 * 1024;
 const CANT_TELL = "I can't tell. Treat it as a no.";
 
 const folders: string[] = [];
@@ -105,7 +107,7 @@ async function herTools(): Promise<{
     ran: () => undefined,
     audit: () => undefined,
     step: () => 1,
-    snapshotsAvailable: () => undo.assertCanKeepCopies(),
+    snapshotsAvailable: (bytes?: number) => undo.assertCanKeepCopies(bytes),
     snapshotBeforeChange: async (
       request: Parameters<NonNullable<ToolHost["snapshotBeforeChange"]>>[0],
     ) => {
@@ -178,6 +180,8 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
     ["a name that ends in a space", "echo new > 'end.txt '"],
     ["a name that starts with a space", "cp a.txt ' start.txt'"],
     ["the place itself, not one its name decodes to", "cp a.txt %61.txt && cp b.txt a.txt"],
+    ["a folder that is there", "cp a.txt sub"],
+    ["a folder that is there, over a file in it", "cp a.txt sub/in.txt && cp sub/in.txt ."],
     ["a new folder", "mkdir fresh"],
     ["new folders on the way", "mkdir -p fresh/one/two"],
     ["a new folder and what is put in it", "mkdir -p fresh/one && cp a.txt b.txt fresh/one"],
@@ -291,7 +295,8 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
       const after = await everything(her.workspace);
       const result = await her.takeBack();
       expect(await everything(her.workspace)).toEqual(before);
-      expect(await her.undo.undo(result.preUndoSnapshotId ?? "")).toMatchObject({ ok: true });
+      const again = await her.undo.undo(result.preUndoSnapshotId ?? "");
+      expect(again, `${command}: ${undoTold(again)}`).toMatchObject({ ok: true });
       expect(await everything(her.workspace)).toEqual(after);
       execFileSync("chmod", ["-R", "u+rwX", her.workspace]);
       execFileSync("chmod", ["-R", "u-w", join(her.workspace, "disc")]);
@@ -305,7 +310,7 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
 describe.runIf(process.platform === "linux")("no promise is made", () => {
   it.each([
     ["a file with a second name", "echo new > twin.txt"],
-    ["a folder that is there", "cp a.txt sub"],
+    ["a folder that is there and a second name", "cp a.txt sub && cp b.txt twin.txt"],
     ["what a link leads to", "echo new > to-a"],
     ["what a link the line makes leads to", "ln -sf ~/notes/far.txt b.txt && echo new > b.txt"],
     ["what lies behind such a link", "ln -s ~/notes fresh && echo new > fresh/far.txt"],
@@ -460,7 +465,7 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     const before = await everything(her.home);
 
     // Of the same length and with the same date, which cp gives it: it is still seen.
-    await her.run("cp -rp new/node_modules project");
+    await her.run("cp -rp new/. project");
     const nothing = await her.takeBack();
     expect(nothing).toMatchObject({ ok: false, restoredPaths: [], removedPaths: [] });
     expect(nothing.unchanged).toBeUndefined();
@@ -520,6 +525,21 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     const again = await her.takeBack();
     expect(again).toMatchObject({ ok: false, restoredPaths: [], skippedPaths: result.skippedPaths });
   });
+
+  it("says that a file which had another name comes back as one of its own", async () => {
+    const her = await herTools();
+    const far = join(her.home, "notes", "far.txt");
+    const twin = join(her.workspace, "twin.txt");
+    await link(far, twin);
+    await her.run("rm twin.txt");
+    const result = await her.takeBack();
+    expect(await readFile(twin, "utf8")).toBe("ORIGINAL far\n");
+    expect((await lstat(far)).nlink).toBe(1);
+    expect(result).toMatchObject({ ok: false, skippedPaths: [{ path: twin, why: "ownFile" }] });
+    expect(undoWords([result])).toContain(
+      '"twin.txt" (it is a file of its own now, no longer one with its other name)',
+    );
+  });
 });
 
 describe.runIf(process.platform === "linux")("what changed since is his", () => {
@@ -530,11 +550,11 @@ describe.runIf(process.platform === "linux")("what changed since is his", () => 
     const result = await her.takeBack();
     expect(result).toMatchObject({ ok: false, restoredPaths: [], removedPaths: [] });
     expect(result.skippedPaths).toMatchObject([
-      { path: join(her.workspace, "fresh", "deep", "his.txt"), why: "changed" },
+      { path: join(her.workspace, "fresh"), why: "holdsHis" },
     ]);
     expect(await readFile(join(her.workspace, "fresh", "in.txt"), "utf8")).toContain("ORIGINAL");
     expect(undoWords([result])).toBe(
-      "Nothing was undone: the files were changed again since then.",
+      'Nothing was undone. "fresh" is still there, because something else is in it now.',
     );
   });
 
@@ -711,7 +731,7 @@ describe.runIf(process.platform === "linux")("an undo that did only a part", () 
     const her = await herTools();
     const [a, b] = [join(her.workspace, "a.txt"), join(her.workspace, "b.txt")];
     const fresh = join(her.workspace, "fresh");
-    await her.run("cp b.txt a.txt && echo new > b.txt && mkdir fresh");
+    await her.run("cp sub/in.txt a.txt && echo new > b.txt && mkdir fresh");
     await writeFile(b, "MINE\n");
     const first = await her.takeBack();
     expect(first).toMatchObject({ ok: false, restoredPaths: [a], removedPaths: [fresh] });
@@ -755,7 +775,7 @@ describe.runIf(process.platform === "linux")("an undo that did only a part", () 
 });
 
 describe.runIf(process.platform === "linux")("what an undo has to copy first", () => {
-  const roomFor = (undo: SnapshotUndoManager, bytes: number): { mockRestore: () => void } =>
+  const roomFor = (undo: SnapshotUndoManager, bytes: number) =>
     vi
       .spyOn(undo as unknown as { roomForCopies: () => Promise<number> }, "roomForCopies")
       .mockResolvedValue(bytes);
@@ -776,7 +796,7 @@ describe.runIf(process.platform === "linux")("what an undo has to copy first", (
     const film = join(her.workspace, "film.mkv");
     await writeFile(film, "f".repeat(5_000));
     const before = await everything(her.home);
-    await her.run("mkdir fresh && cp film.mkv a.txt fresh && cp b.txt a.txt && cp film.mkv b.txt");
+    await her.run("mkdir fresh && cp film.mkv a.txt fresh && cp sub/in.txt a.txt && cp film.mkv b.txt");
     const full = roomFor(her.undo, 4_000);
     const [a, b] = [join(her.workspace, "a.txt"), join(her.workspace, "b.txt")];
     const fresh = join(her.workspace, "fresh");
@@ -813,6 +833,41 @@ describe.runIf(process.platform === "linux")("what an undo has to copy first", (
     );
     expect(await everything(her.home)).toEqual(after);
     expect((await her.undo.listSnapshots()).map((kept) => kept.snapshotId)).toEqual([her.copy()]);
+  });
+
+  it("says yes only where the disk has room for the copy, and some to spare", async () => {
+    const her = await herTools();
+    const film = join(her.workspace, "film.mp4");
+    await writeFile(film, "");
+    await truncate(film, 20 * MB);
+    const full = roomFor(her.undo, 25 * MB);
+    await her.run("echo new > a.txt");
+    expect(her.card()?.undo.text).toBe(COPY);
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    await her.run("echo new > film.mp4");
+    expect(her.card()?.undo.text).toBe(CANT_TELL);
+    await truncate(film, 20 * MB);
+    full.mockResolvedValue(200 * MB);
+    await her.run("echo new > film.mp4");
+    expect(her.card()?.undo.text).toBe(COPY);
+  });
+
+  it.each([
+    ["a file", "cp a.txt fresh", "a.txt"],
+    ["what a link leads to", "cp to-a fresh", "a.txt"],
+    ["a file another program reads", "cat a.txt > fresh", "a.txt"],
+    ["a file in a folder", "cp -r sub fresh", "sub/deep/d.txt"],
+  ])("leaves the last copy of %s that he took away himself", async (_what, command, his) => {
+    const her = await herTools();
+    await her.run(command);
+    await unlink(join(her.workspace, his));
+    const result = await her.takeBack();
+    const fresh = join(her.workspace, command.startsWith("cp -r") ? "fresh/deep/d.txt" : "fresh");
+    expect(await readFile(fresh, "utf8"), undoTold(result)).toBe(`ORIGINAL ${his}\n`);
+    expect(result.skippedPaths).toMatchObject([{ path: fresh, why: "kept", because: "source" }]);
+    expect(undoWords([result])).toMatch(
+      /"(fresh|d\.txt)" is still .*, because the file it was copied from is gone or was changed\.$/,
+    );
   });
 
   it.each([

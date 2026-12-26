@@ -112,8 +112,8 @@ async function factsOf(
       policy: host.exclusionPolicy ? { ...policy, exclusionPolicy: host.exclusionPolicy } : policy,
       ...(host.snapshotBeforeChange
         ? {
-            copiesKept: async () => {
-              await host.snapshotsAvailable?.();
+            copiesKept: async (bytes: number) => {
+              await host.snapshotsAvailable?.(bytes);
               return true;
             },
           }

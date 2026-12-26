@@ -474,6 +474,7 @@ export function buildDesktopIpcExtraHandlers(deps: {
       return {
         ok: res.ok,
         restoredCount: res.restoredPaths.length + res.removedPaths.length,
+        ...(res.unchanged ? { nothing: true } : {}),
         message: undoWords([res]),
       };
     },
