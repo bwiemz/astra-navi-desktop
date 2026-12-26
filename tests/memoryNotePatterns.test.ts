@@ -184,7 +184,14 @@ describe("what the note rules cost over a text that repeats itself", () => {
           ["Captain lives in Berlin", ["Captain"], text],
         ],
         ...Object.fromEntries(
-          ["isAboutAnother", "standingOf", "saysWhatHeDenies", "isDeniedNote"].map((standing) => [
+          [
+            "isAboutAnother",
+            "hasEnded",
+            "isSaidOfAnother",
+            "standingOf",
+            "saysWhatHeDenies",
+            "isDeniedNote",
+          ].map((standing) => [
             standing,
             (text: string) => [
               [text, his],
@@ -192,6 +199,8 @@ describe("what the note rules cost over a text that repeats itself", () => {
             ],
           ]),
         ),
+        tellsWhatEnded: (text) => [[newer(text)]],
+        groupsOf: (text) => [[text]],
         roleOf: (text) => [[text]],
         roleWords: () => [[]],
         rolesLike: (text) => [[text]],
@@ -212,7 +221,8 @@ describe("what the note rules cost over a text that repeats itself", () => {
             noteOf("c", text, 3),
             noteOf("d", "Captain moved from Rome to Berlin", 4),
           ];
-          return [[notes, notes, new Map(notes.map(({ id }, index) => [id, index])), "Captain"]];
+          const order = new Map(notes.map(({ id }, index) => [id, index]));
+          return [notes, notes.slice(0, 2)].map((shown) => [shown, notes, order, "Captain"]);
         },
         namesPast: (text) => [[text]],
         isHistoricalMemoryQuery: (text) => [[text]],

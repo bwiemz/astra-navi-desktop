@@ -349,6 +349,11 @@ const OVERTAKEN = rows(`
   Captain uses VS Code as his editor. | Captain switched his editor from VS Code to Zed.
   Captain uses VS Code. | Captain switched from VS Code to Zed because it is faster.
   Captain uses VS Code. | Captain got tired of it and switched from VS Code to Zed.
+  Captain nutzt Vodafone. | Captain ist von Vodafone zu O2 gewechselt.
+  Captain wohnt in Kiel. | Captain ist von Kiel nach Trier gezogen.
+  Captain drives a Golf. | Captain went from a Golf to a Zoe.
+  Captain drinks oat milk. | Captain switched from oat milk to soy milk.
+  Captain lives in Norway. | Captain moved to the Netherlands.
 `);
 
 /** The newer note is about someone else, another time, a story, a plan or another thing. */
@@ -454,6 +459,39 @@ const NOT_OVERTAKEN = rows(`
   Captain lives in Oslo. | Captain and Mia are both now living in Berlin and Paris.
   Captain lives in Oslo. | Captain now lives in Berlin on a scholarship.
   Captain lives in Oslo. | Captain now lives in Berlin during the week.
+`);
+
+/** What is written beside an older note that says more than what a newer one ends. */
+const MARKED = rows(`
+  change | Captain works for Deloitte in Frankfurt | Captain changed from Deloitte to KPMG
+  change | Captain uses Vodafone for mobile | Captain switched from Vodafone to O2
+  change | Captain's email provider is GMX | Captain switched his email from GMX to Proton
+  change | Captain works at Bosch as an engineer and has a company car | Captain went from Bosch to Siemens
+  change | Captain's sister works at Aldi in Bonn | Captain's sister changed from Aldi to Lidl
+  change | Captain arbeitet bei Bosch in Reutlingen | Captain wechselte von Bosch zu Siemens
+  home, it seems | Captain lives in Accra | Captain moved to Kumasi
+  home, it seems | Captain lives in Porto Alegre | Captain moved to Florianópolis
+  home, it seems | Captain lives in Chennai | Captain shifted to Coimbatore
+  home, it seems | Captain lives in Erfurt | Captain moved to Weimar
+  none | Captain likes coffee with oat milk | Captain switched from coffee to tea
+  none | Captain is allergic to coffee | Captain switched from coffee to tea
+  none | Captain owns a coffee shop | Captain switched from coffee to tea
+  none | Captain holds shares in Acme | Captain moved from Acme to Globex
+  none | Captain's cat is called Chrome | Captain switched from Chrome to Firefox
+  none | Captain's favourite team is Liverpool | Captain moved from Liverpool to Chelsea
+  none | Captain's sister works at Bosch | Captain moved from Bosch to Siemens
+  none | Captain works at Bosch | Captain's sister moved from Bosch to Siemens
+  none | Captain works at Bosch | Captain might change from Bosch to Siemens
+  none | Captain uses Vodafone at home | Captain switched his mobile from Vodafone to O2
+  none | Captain plays tennis on Monday | Captain moved from Monday to Tuesday
+  none | Captain takes the train from Berlin to Rome | Captain moved from Berlin to Hamburg
+  none | Captains Schwester arbeitet bei Bosch | Captain ist von Bosch zu Siemens gewechselt
+  none | Captain arbeitet bei Bosch | Captain ist nie von Bosch zu Siemens gewechselt
+  none | Captain works in Accra | Captain moved to Kumasi
+  none | Captain lives in Accra | Captain's brother moved to Kumasi
+  none | Captain lives in Accra | Captain wants to move to Kumasi
+  none | Captain lives in Oslo | Captain moved to O2
+  none | Captain lives in Oslo | The team moved to Slack
 `);
 
 /** Questions and requests that need what was. */
@@ -715,7 +753,7 @@ describe("remember, when he corrects something", () => {
   });
 });
 
-function successionOf(older: string, newer: string): NoteSuccession {
+function successionOf(older: string, newer: string, isOneShown = false): NoteSuccession {
   const note = (id: string, text: string, at: string): Memory => ({
     id,
     kind: "fact",
@@ -731,7 +769,7 @@ function successionOf(older: string, newer: string): NoteSuccession {
     note("newer", newer, "2026-03-05T00:00:00.000Z"),
   ];
   const order = new Map(notes.map(({ id }, index) => [id, index]));
-  return noteSuccession(notes, notes, order, "Captain");
+  return noteSuccession(isOneShown ? notes.slice(0, 1) : notes, notes, order, "Captain");
 }
 const isOvertaken = (older: string, newer: string): boolean =>
   successionOf(older, newer).replacedBy.has("older");
@@ -743,6 +781,23 @@ describe("a newer note beside an older one", () => {
 
   it.each(NOT_OVERTAKEN)("keeps: %s <- %s", (older = "", newer = "") => {
     expect(isOvertaken(older, newer)).toBe(false);
+  });
+
+  it.each(MARKED)("marks (%s): %s <- %s", (mark = "", older = "", newer = "") => {
+    const { replacedBy, ages } = successionOf(older, newer);
+    expect(replacedBy.has("older")).toBe(false);
+    expect(ages.get("older")?.outdated ?? "none").toBe(mark);
+  });
+
+  it("finds the same when the older note is the only one shown", () => {
+    const pairs = [...OVERTAKEN, ...NOT_OVERTAKEN, ...MARKED.map(([, ...pair]) => pair)];
+    for (const [older = "", newer = ""] of pairs) {
+      const [all, one] = [false, true].map((isOneShown) => successionOf(older, newer, isOneShown));
+      expect(one?.replacedBy.get("older"), `${older} <- ${newer}`).toBe(
+        all?.replacedBy.get("older"),
+      );
+      expect(one?.ages.get("older"), `${older} <- ${newer}`).toEqual(all?.ages.get("older"));
+    }
   });
 
   it("does not call the home of one outdated because another one moved", () => {

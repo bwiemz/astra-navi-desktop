@@ -2,6 +2,7 @@ import { contentWords } from "../memoryProvenance.ts";
 import {
   comparePeople,
   type NoteSubject,
+  type Person,
   roleOf,
   rolesAround,
   type Sameness,
@@ -25,8 +26,11 @@ import type { Memory } from "./schemas.ts";
 export interface NoteAge {
   /** The day the note was last saved (YYYY-MM-DD). */
   saved: string;
-  /** What no longer holds, when a newer note plainly says so. */
-  outdated?: "home" | "change";
+  /**
+   * What no longer holds, when a newer note plainly says so. "Home, it seems" when he "moved to"
+   * a name that is in no list of places: it is read as one, and she can tell Weimar from Slack.
+   */
+  outdated?: "home" | "home, it seems" | "change";
 }
 
 export interface NoteSuccession {
@@ -38,13 +42,12 @@ export interface NoteSuccession {
 
 /** The words written after a note for its age. */
 export function describeNoteAge(age: NoteAge): string {
-  const since =
-    age.outdated === "home"
-      ? ", the home in it has changed since"
-      : age.outdated === "change"
-        ? ", this has changed since"
-        : "";
-  return `(saved ${age.saved}${since})`;
+  const since = {
+    home: ", the home in it has changed since",
+    "home, it seems": ", it seems the home in it has changed since",
+    change: ", this has changed since",
+  };
+  return `(saved ${age.saved}${age.outdated ? since[age.outdated] : ""})`;
 }
 
 // Every pattern below is read against text with single spaces, and none of them may cost more than
@@ -76,11 +79,13 @@ const PLAIN_TAIL = new RegExp(
 );
 /** Words that take it back, or put it into another time or a story. */
 const DOUBT =
-  /\b(?:but|not|no|never|\w+n['’]t|back|again|return\w*|left(?!\s(?:his|her|their|my)\sjob)|cancel\w*|called\soff|mind|go\shome|unfortunately|father|mother|parents|gap|summer\sjob|war|army|school|stud(?:y|i)\w*|games?|novel|story|film|dream\w*|plan\w*|until|only|temporar\w*|moved|switched)\b/i;
+  /\b(?:but|not|no|never|\w+n['’]t|back|again|aber|nicht|wieder|zurück|return\w*|left(?!\s(?:his|her|their|my)\sjob)|cancel\w*|called\soff|mind|go\shome|unfortunately|father|mother|parents|gap|summer\sjob|war|army|school|stud(?:y|i)\w*|games?|novel|story|film|dream\w*|plan\w*|until|only|temporar\w*|moved|switched)\b/i;
 /** The long pattern costs more to build than all other work of a turn: most notes end here. */
 const isPlainTail = (tail: string): boolean =>
   /^[\s.!]*$/.test(tail) || (PLAIN_TAIL.test(tail) && !DOUBT.test(tail));
 const ONLY_FOR_NOW = /\b(?:because|while|for)\b/;
+/** "O2", "iPadOS" and "TickTick" are written as no place is. */
+const NO_PLACE = /\d|\p{Ll}\p{Lu}/u;
 /** "The standup moved to Friday." */
 const A_TIME = new RegExp(String.raw`^(?:${MONTH}|\p{Lu}\p{Ll}+day)\b`, "u");
 const TALKS_OF_THE_NEWS = /^(?:It|That|This|The\s(?:move|switch|change))\b/u;
@@ -89,7 +94,7 @@ const AUX = String.raw`(?:['’](?:s|ve)|\s(?:has|have)|\s(?:was|were)|\s(?:is|a
 /** "To a new flat in", which says no more than the place after it. */
 const A_FLAT_IN = String.raw`(?:(?:an?|the|${HIS})\s[\p{Ll}\s]{0,40}?(?:flat|apartment|house)\sin\s)?`;
 const MOVED = new RegExp(
-  String.raw`^(?<head>.*?)${AUX}\s(?:moved|relocated)(?:\s(?:back|house))?\s(?:from\s(?<start>${PLACE})(?:,\s?${PLACE})?\s)?(?:in)?to\s${A_FLAT_IN}(?<place>${PLACE})(?<said>.*)$`,
+  String.raw`^(?<head>.*?)${AUX}\s(?:moved|relocated|shifted)(?:\s(?:back|house))?\s(?:from\s(?<start>${PLACE})(?:,\s?${PLACE})?\s)?(?:in)?to\s${A_FLAT_IN}(?<place>${PLACE})(?<said>.*)$`,
   "u",
 );
 const LIVES = new RegExp(
@@ -103,11 +108,20 @@ const COUNTRY = new RegExp(
 );
 const FROM = new RegExp(String.raw`^\s?\(?from\s(${PLACE})\)?`, "u");
 const SINCE = new RegExp(String.raw`\bsince\s(?:${MONTH}\s)?${YEAR}`, "i");
-const ARTICLE = new RegExp(String.raw`^(?:an?|the|${HIS})\s`, "i");
+const ARTICLE = new RegExp(
+  String.raw`^(?:an?|the|${HIS}|ein(?:e[mnrs]?)?|de[mnr]|die|das|(?:sein|ihr)(?:e[mnrs]?)?)\s`,
+  "i",
+);
 const TOKEN = String.raw`[\p{L}\p{N}](?:[^\s,;:!?()"]*[^\s,;:!?()".'’])?`;
 const VALUE = String.raw`(?:(?:an?|the|${HIS})\s)?${TOKEN}(?:\s[\p{Lu}\p{N}](?:[^\s,;:!?()"]*[^\s,;:!?()".'’])?)*`;
 const CHANGED = new RegExp(
-  String.raw`^(.*?)${AUX}(?:\sbeen)?\s(?:switched|changed|moved|migrated|upgraded)(\s[^,.;:]{1,40}?)?\sfrom\s(.{1,60}?)\sto\s(${VALUE})(.*)$`,
+  String.raw`^(.*?)${AUX}(?:\sbeen)?\s(?:switched|changed|moved|went|gone|migrated|upgraded|transferred|converted)(\s[^,.;:]{1,40}?)?\sfrom\s(.{1,60}?)\sto\s(${VALUE})(.*)$`,
+  "u",
+);
+/** "Captain ist von Vodafone zu O2 gewechselt", "Captain wechselte von Vodafone zu O2". */
+const GEWECHSELT = new RegExp(
+  String.raw`^(.*?)(?:\s(?:ist|sind|bin|hat|haben|habe)|\swechselte[n]?)(\s(?:mit\s)?(?:de[mnr]|die|das|sein\p{Ll}*|ihr\p{Ll}*)\s[^,.;:]{1,40}?)?` +
+    String.raw`\svon\s(.{1,60}?)\s(?:zu[mr]?|auf|nach)\s((?:ein\p{Ll}*\s)?${TOKEN}(?:\s[\p{Lu}\p{N}][^\s,;:!?()".]*)*)(?:\s(?:gewechselt|umgestiegen|umgestellt|gezogen|umgezogen))?(.*)$`,
   "u",
 );
 const REPLACED = new RegExp(
@@ -116,8 +130,22 @@ const REPLACED = new RegExp(
 );
 /** Where or for what a change holds: "at work", "on his laptop". */
 const SCOPE = /^\s(?:at|on|for)\s(?:(?:his|her|their|my|the)\s)?\p{Ll}+(?!\s(?:at|with)\b)/u;
-const HAS_IT =
-  /\b(?:uses?|using|runs?|running|drives?|driving|owns?|plays?|drinks?|drinking|prefers?|works?\s+(?:at|for)|working\s+(?:at|for)|(?:is\s+)?(?:employed\s+)?(?:at|by|with|on)(?=\s*$))\b/i;
+/** What one does with something that another may take the place of; not "likes" or "knows". */
+const USES =
+  String.raw`uses?|using|runs?|running|drives?|driving|owns?|plays?|drinks?|drinking|takes?|prefers?|` +
+  String.raw`works?\s+(?:at|for)|working\s+(?:at|for)|goes\s+to|banks?\s+with|insured\s+(?:with|by)|` +
+  String.raw`(?:be)?nutzt|verwendet|fährt|trinkt|nimmt|arbeitet\s+(?:bei|für)|wohnt\s+in|lebt\s+in`;
+const HAS_IT = new RegExp(
+  String.raw`\b(?:${USES}|(?:is\s+)?(?:employed\s+)?(?:at|by|with|on)(?=\s*$))\b`,
+  "i",
+);
+/** The words before and after a thing when that is what the note is about, whatever else it says. */
+const BEFORE_IT = new RegExp(
+  String.raw`(?:\b(?:${USES})|['’]s\s[^,.;:]{1,60}\sis(?:\s+(?:at|with))?)\s+(?:${ARTICLE.source.slice(1)})?$`,
+  "i",
+);
+const AFTER_IT =
+  /^(?:[\s.!]*$|[,;.]|\s+(?:and|as|at|because|by|during|every|for|in|on|since|through|to|when|while|with|bei|fürs?|im|in|mit|seit|und)\b)/i;
 
 const LEAD_IN = new RegExp(
   String.raw`^(?:(?:(?:good\s|big\s)?news|update|note|captain):\s?|(?:${WHEN}|because\sof\s[^,:"]{1,40}|to\sbe\scloser\sto\s[^,:"]{1,40}|after\s\p{L}+\s(?:years|months)\sin\s${PLACE}),\s?)+`,
@@ -175,6 +203,8 @@ interface Home {
   besides: ReadonlySet<string>;
   /** For a newer note: that the home is new, and that nothing leaves this open. */
   news: "plain" | "open" | "none";
+  /** False when only the words "moved to" tell that it is a place. */
+  isKnown: boolean;
   from: string;
 }
 
@@ -184,6 +214,7 @@ interface Change {
   to: RegExp;
   /** The first word of what he changed from. */
   word: string;
+  people: readonly Person[];
   /** Whom and what it is about, and where it holds: an older note has to say just that. */
   about: ReadonlySet<string>;
   /** "Banks" in "switched banks", which the older note need not say. */
@@ -204,7 +235,7 @@ interface Reading {
 }
 
 const SAYS_NEWS =
-  /\b(?:moved|relocated|switched|changed|migrated|upgraded|replaced|liv(?:es?|ing)|based|resides?)\b/i;
+  /\b(?:moved|relocated|shifted|switched|changed|migrated|upgraded|replaced|transferred|converted|(?:went|gone)\s+from|liv(?:es?|ing)|based|resides?|gewechselt|wechselten?|umgestiegen|umgestellt|(?:um)?gezogen)\b/i;
 const LONGEST_READ = 400;
 
 const sentencesOf = (text: string): string[] =>
@@ -244,10 +275,10 @@ function readHome(
   const own = doer ? wordsOf(namesOf(doer.subject), names) : new Set<string>();
   const besides = [...wordsOf(`${head} ${tail.replace(SINCE, "")}`, names)];
   // "Moved to Slack": a name that is not known to be a place has to be told as one.
-  const isPlace = isKnown(place) || isKnown(from) || country !== "" || !/\bmoved\b/.test(sentence);
+  const isPlace = isKnown(place) || isKnown(from) || country !== "" || moved === null;
   const isPlain =
     doer !== null &&
-    isPlace &&
+    (isPlace || !NO_PLACE.test(place)) &&
     isPlainTail(tail) &&
     // "Now lives in Berlin while his flat is renovated"
     (moved !== null || !ONLY_FOR_NOW.test(tail));
@@ -258,6 +289,7 @@ function readHome(
     // An older note that he moved says more than where he lives.
     besides: new Set([...besides.filter((word) => !own.has(word)), ...(moved ? ["moved"] : [])]),
     news: !moved && !/\b(?:now|currently)\b/.test(sentence) ? "none" : isPlain ? "plain" : "open",
+    isKnown: isPlace,
     from,
   };
 }
@@ -269,17 +301,21 @@ function finderOf(value: string): RegExp {
 }
 
 function readChange(sentence: string, names: ReadonlySet<string>): Change | null {
-  const found = CHANGED.exec(sentence) ?? REPLACED.exec(sentence);
+  const found = CHANGED.exec(sentence) ?? REPLACED.exec(sentence) ?? GEWECHSELT.exec(sentence);
   if (!found) return null;
-  const [, head = "", object = "", from = "", to = "", said = ""] = found;
+  const [, head = "", object = "", from = "", to = "", rest = ""] = found;
   const doer = whoDidIt(head, names);
   if (!doer) return null;
+  // "From oat milk to soy milk": the last word belongs to what he changed to.
+  const sort = from.slice(from.lastIndexOf(" "));
+  const said = rest.startsWith(sort) ? rest.slice(sort.length) : rest;
   const scope = SCOPE.exec(said)?.[0] ?? "";
   const tail = said.slice(scope.length);
   const isSort = /^\s+\p{Ll}+$/u.test(object);
   return {
     from: finderOf(from),
     word: from.replace(ARTICLE, "").toLowerCase().match(LETTERS)?.[0] ?? "",
+    people: doer.subject.people,
     to: finderOf(to),
     about: wordsOf(`${doer.text} ${isSort ? "" : object} ${scope}`, names),
     sort: wordsOf(isSort ? object : "", names),
@@ -349,8 +385,14 @@ export function namesOfUser(
   return new Set(words.filter(isName));
 }
 
-type Verdict = "none" | "unsure" | "outdated" | "replaced";
-const WEIGHT: Record<Verdict, number> = { none: 0, unsure: 1, outdated: 2, replaced: 3 };
+type Verdict = "none" | "unsure" | "it seems" | "outdated" | "replaced";
+const WEIGHT: Record<Verdict, number> = {
+  none: 0,
+  unsure: 1,
+  "it seems": 2,
+  outdated: 3,
+  replaced: 4,
+};
 
 /** Whether the older note is about the people of the newer one, or some of them. */
 function comparePeopleOf(older: NoteSubject | null, newer: NoteSubject | null): Sameness {
@@ -374,21 +416,42 @@ function judgeHome(home: Home, news: Home): Verdict {
   const isWider = news.isRegion && !home.isRegion;
   if (who === "unsure" || news.news !== "plain") return "unsure";
   if (!isFromThere && (news.from !== "" || isWider)) return "unsure";
+  if (!news.isKnown) return "it seems";
   return [...home.besides].every(isIn(news.words)) ? "replaced" : "outdated";
+}
+
+/** Whether an older note tells what these people have or use, with `found` as the thing. */
+function isAboutThat(
+  text: string,
+  found: RegExpExecArray,
+  change: Change,
+  names: ReadonlySet<string>,
+): boolean {
+  const before = text.slice(0, found.index);
+  if (!BEFORE_IT.test(before) || !AFTER_IT.test(text.slice(before.length + found[0].length)))
+    return false;
+  const { people } = subjectOf(text, names);
+  if (/\bfavou?rite\b/i.test(before)) return false;
+  return change.people.length === 0
+    ? change.about.size > 0
+    : change.people.every((one) => people.some((other) => comparePeople(one, other) === "same"));
 }
 
 /** `wordsWithout` gives the words of the older note without what is changed. */
 function judgeChange(
   older: Memory,
   change: Change,
+  names: ReadonlySet<string>,
   wordsWithout: (rest: string) => ReadonlySet<string>,
 ): Verdict {
-  const rest = older.text.replace(change.from, " ");
-  if (rest === older.text || change.to.test(older.text)) return "none";
-  const said = wordsWithout(rest);
+  const found = change.from.exec(older.text);
+  if (!found || change.to.test(older.text)) return "none";
+  const said = wordsWithout(older.text.replace(change.from, " "));
   if (![...change.about].every(isIn(said))) return "none";
-  const isAll = [...said].every((word) => change.about.has(word) || change.sort.has(word));
-  return isAll && change.isPlain ? "replaced" : "unsure";
+  if (!change.isPlain) return "unsure";
+  if ([...said].every((word) => change.about.has(word) || change.sort.has(word))) return "replaced";
+  // "Captain works for Deloitte in Frankfurt" is over too, and says more than for whom.
+  return isAboutThat(older.text, found, change, names) ? "outdated" : "unsure";
 }
 
 /** Topics and skills are titles, and an owner rule is his word: neither is ever overtaken. */
@@ -539,9 +602,12 @@ export function noteSuccession(
       }
       const { reading } = newer;
       const byHome = home && reading.home ? judgeHome(home, reading.home) : "none";
-      const byChange = reading.change ? judgeChange(older, reading.change, wordsWithout) : "none";
+      const byChange = reading.change
+        ? judgeChange(older, reading.change, names, wordsWithout)
+        : "none";
       let verdict = WEIGHT[byHome] >= WEIGHT[byChange] ? byHome : byChange;
-      const outdated = verdict === byHome ? "home" : "change";
+      const outdated =
+        verdict === "it seems" ? "home, it seems" : verdict === byHome ? "home" : "change";
       if (WEIGHT[verdict] > 1 && reading.year < new Date(note.savedMs).getUTCFullYear())
         verdict = "unsure";
       if (verdict === "replaced" && (older.pinned === true || older.points.length > 0))

@@ -111,8 +111,7 @@ describe("a home note and a newer note about a move", () => {
   });
 
   it.each([
-    // Not known to be a place, not for good, or long ago.
-    ["Captain lives in Oslo.", "Captain moved to Android last week."],
+    // Not for good, or long ago.
     ["Captain lives in Oslo.", "Captain moved to Berlin for three months."],
     ["Captain lives in Oslo.", "Captain moved to Paris in 2009."],
     ["Captain lives in Oslo.", "Captain now lives in Berlin while his flat is being renovated."],
@@ -139,6 +138,8 @@ describe("a home note and a newer note about a move", () => {
     ["Captain lives in Oslo and is allergic to nuts.", "Captain moved to Berlin."],
     ["Captain lives in Oslo with his wife Mia.", "Captain moved to Berlin."],
     ["Captain moved to Dubai.", "Captain moved to Berlin."],
+    // In no list of places: "moved to" is read as a move, but the home is not left out.
+    ["Captain lives in Oslo.", "Captain moved to Android last week."],
   ])("keeps what else a note says and marks its home as past: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("marked out of date");
   });
@@ -263,13 +264,18 @@ describe("a newer note that something changed from one thing to another", () => 
   });
 
   it.each([
-    ["Captain uses Chrome at work.", "Captain switched from Chrome to Firefox."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed in 2019."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed, then back."],
     ["Captain's friend Jo uses VS Code.", "Captain switched from VS Code to Zed."],
-    ["Captain works at Acme in the finance team.", "Captain changed jobs from Acme to Globex."],
   ])("shows both with their dates when only a part may have changed: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("both dated");
+  });
+
+  it.each([
+    ["Captain uses Chrome at work.", "Captain switched from Chrome to Firefox."],
+    ["Captain works at Acme in the finance team.", "Captain changed jobs from Acme to Globex."],
+  ])("marks a note that says more than what has ended: %s / %s", (older, newer) => {
+    expect(outcome(older, newer)).toBe("marked out of date");
   });
 
   it.each([
@@ -374,11 +380,11 @@ describe("what she is shown", () => {
   it("writes the dates beside two notes that may not agree", async () => {
     const store = await storeWith([
       ["profile", "Captain lives in Oslo.", OLD_DAY],
-      ["profile", "Captain moved to Android.", NEW_DAY],
+      ["profile", "Captain moved to Berlin for three months.", NEW_DAY],
     ]);
     const shown = store.snapshot(4000);
     expect(shown).toContain(`Captain lives in Oslo. (saved ${OLD_DAY}) [`);
-    expect(shown).toContain(`Captain moved to Android. (saved ${NEW_DAY}) [`);
+    expect(shown).toContain(`Captain moved to Berlin for three months. (saved ${NEW_DAY}) [`);
   });
 
   it("brings the old home back for a question about the past, marked as past", async () => {
@@ -404,6 +410,9 @@ describe("what she is shown", () => {
     expect(describeNoteAge({ saved: OLD_DAY })).toBe(`(saved ${OLD_DAY})`);
     expect(describeNoteAge({ saved: OLD_DAY, outdated: "change" })).toBe(
       `(saved ${OLD_DAY}, this has changed since)`,
+    );
+    expect(describeNoteAge({ saved: OLD_DAY, outdated: "home, it seems" })).toBe(
+      `(saved ${OLD_DAY}, it seems the home in it has changed since)`,
     );
   });
 
