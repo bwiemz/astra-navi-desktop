@@ -1009,6 +1009,13 @@ export function findCatalogEntry(presetId: string): RollingModelEntry | null {
   return ROLLING_MODEL_CATALOG.find((entry) => entry.presetId === presetId) ?? null;
 }
 
+/** Her own model a setting names, by its size or by its catalog name; null for any other. */
+export function namedBrainModel(choice: string): BrainModel | null {
+  return Object.hasOwn(BRAIN_MODELS, choice)
+    ? BRAIN_MODELS[choice as BrainModel["id"]]
+    : (findCatalogEntry(choice)?.model ?? null);
+}
+
 /**
  * The catalog model a server runs: the one `modelId` names, or the one whose file is loaded. A
  * brain chosen by name reaches the server as a path alone, and its catalog id is not in the path.

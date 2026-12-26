@@ -31,7 +31,7 @@ import {
   ManagedLlamaServerBackend,
   resolveManagedLlamaAutoConfig,
 } from "../../core/llamaServerBackend.ts";
-import { BRAIN_MODELS } from "../../core/models.ts";
+import { namedBrainModel } from "../../core/models.ts";
 import {
   resolveConfiguredSdftBaseModel,
   resolveSdftLoraSpecForBaseModel,
@@ -210,12 +210,11 @@ export function createCloudCascadeHandlers(
   const resolveBase = () => {
     const cfg = deps.config.value;
     const managed = cfg.inference.managedLlamaServer;
-    const brainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
     return resolveConfiguredSdftBaseModel({
       managedModelPath: managed?.modelPath,
       managedModelId: managed?.modelId,
       brain: cfg.brain,
-      brainModelFileName: brainMeta?.fileName ?? null,
+      brainModelFileName: namedBrainModel(cfg.brain)?.fileName ?? null,
       modelsDirPath: modelsDir(deps.dataPath),
       customBrainModels: cfg.customBrain.models,
     });
