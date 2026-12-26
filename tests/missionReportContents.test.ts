@@ -50,6 +50,11 @@ describe("a value in a report", () => {
     ["pin code 4711", "pin code [hidden]"],
     ["login: tom, Hunter2!", "login: tom, [hidden]"],
     ["Password | Hunter2!", "Password | [hidden]"],
+    ["Wifi: MyNet, key Zx9kL2mQ7", "Wifi: MyNet, key [hidden]"],
+    ["Netflix Zx9kL2mQ7 (password)", "Netflix [hidden] (password)"],
+    ["old password Hunter2!, new one Zx9kL2mQ7", "old password [hidden], new one [hidden]"],
+    ["Secret answer: Fluffy", "Secret answer: [hidden]"],
+    ["2FA backup codes: 1234-5678, 8765-4321", "2FA backup codes: [hidden]"],
   ])("is hidden however the line says that it is one: %s", async (line, shown) => {
     expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": `first\n${line}\n` })).toEqual(["- first", `- ${shown}`]);
   });
@@ -59,7 +64,19 @@ describe("a value in a report", () => {
     expect(await found("Write a summary of users.csv to report.md", files)).toEqual(['- "user","pass word"', '- "ann",[hidden]']);
   });
 
-  it.each(["recovery-codes.txt", "wallet-seed.txt", "seed phrase.txt", "logins.csv"])("is not read from %s", async (name) => {
+  it.each(["pw", "pass", "token", "Wifi key", "Access code", "PIN"])("is hidden below a column called %s", async (head) => {
+    const csv = { "team.csv": `name,${head},city\ntim,Zx9kL2mQ7,Berlin\n` };
+    expect(await found("Write a summary of team.csv to report.md", csv)).toEqual([`- name,${head},city`, "- tim,[hidden],Berlin"]);
+    const table = { "team.md": `| name | ${head} |\n|---|---|\n| tim | Zx9kL2mQ7 |\n` };
+    expect(await found("Write a summary of team.md to report.md", table)).toEqual([`- | name | ${head} |`, "- |---|---|", "- | tim | [hidden] |"]);
+  });
+
+  it.each(["code", "key", "number"])("is shown below a column called %s when it is a short word or a number", async (head) => {
+    const files = { "parts.csv": `name,${head},city\nbolt,1204,Berlin\n` };
+    expect(await found("Write a summary of parts.csv to report.md", files)).toEqual([`- name,${head},city`, "- bolt,1204,Berlin"]);
+  });
+
+  it.each(["pw.txt", "pins.txt", "recovery-codes.txt", "wallet-seed.txt", "seed phrase.txt", "logins.csv"])("is not read from %s", async (name) => {
     expect(await found(`Write a summary of "${name}" to report.md`, { [name]: "a\n" })).toMatch(/passwords, keys or private data/);
   });
 

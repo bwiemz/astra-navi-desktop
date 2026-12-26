@@ -218,7 +218,14 @@ interface Entry {
 }
 
 const HIDDEN = "[hidden]";
-const ALWAYS_SECRET_RE = /^(?:.*[\s_.-])?(?:credentials?|creds|pass[\s_-]?(?:word|phrase|code|wort)s?|passwd|pwds?|secrets?|pins?|kennwort|(?:api|access|private|secret|auth)[\s_-]?(?:keys?|tokens?))$/i;
+/** What a key or code is for, when it is one to keep. */
+const OPENS = "(?:api|access|private|secret|auth|wi-?fi|wlan|door|entry|gate|alarm|safe|security|unlock|login|recovery|backup|2fa)";
+const ALWAYS_SECRET_RE = new RegExp(`^(?:.*[\\s_.-])?(?:credentials?|creds|pass(?:[\\s_-]?(?:word|phrase|code|wort)s?|wd)?|pwd?s?|secrets?|pins?|kennwort|tokens?|${OPENS}[\\s_-]?(?:keys?|codes?))$`, "i");
+/** A word that may stand for one. What looks like a password beside it is hidden. */
+const MAY_BE_SECRET_RE = /(?<!\p{L})(?:pass|pw|pins?|log-?ins?|tokens?|keys?|codes?|secrets?|answers?|kennwort)(?!\p{Ll})|pass(?:word|code|wort)|credential/iu;
+/** Signs, digits and letters of both cases in one word that is no path. */
+const looksSecret = (word: string): boolean =>
+  /\d/.test(word) && /\p{L}/u.test(word) && /\p{Ll}.*\p{Lu}|\p{Lu}.*\p{Ll}|[!?#$%&*+@^]/u.test(word) && !/\/|\.\w{2,4}$/.test(word);
 /** Results of tests and the pins of a board have the same names as secrets, but short numbers. */
 const COUNTED_RE = /^(?:.*[_.-])?(?:pass|pins?)(?:[_.-].*)?$/i;
 const SHORT_NUMBER_RE = /^(?:\d{1,3}(?:\.\d+)?%?|true|false)$/i;
@@ -236,7 +243,7 @@ function safeValue(path: readonly string[], value: string): string {
   // A count such as "max_tokens: 4096" is no token.
   const isPlain = /^(?:[-+]?[\d.,]+|true|false|yes|no|on|off|null|none)$/i.test(value);
   const isSecretName = (name: string): boolean => {
-    if (ALWAYS_SECRET_RE.test(name)) return !/^(?:true|false|yes|no|on|off|null|none)$/i.test(value);
+    if (ALWAYS_SECRET_RE.test(name)) return !/^(?:true|false|yes|no|on|off|null|none)$/i.test(value) && !(isPlain && /tokens?$/i.test(name));
     if (isPlain) return false;
     return [name, name.replace(/s$/i, "")].some((n) => scrubCredentialTokens(`${n}: ${value}`).slice(n.length + 2) !== alone);
   };
@@ -255,7 +262,7 @@ const withoutKeyBlocks = (text: string): string => text.replace(KEY_BLOCK_RE, (b
 
 const PASSWORD = "(?:pass[\\s-]?(?:word|phrase|code|wort)|kennwort|pwd?)";
 const IS_PASSWORD_RE = new RegExp(`^${PASSWORD}`, "i");
-const SECRET_NAME = `(?:${PASSWORD}|pin(?:[\\s-]?code)?|secret|(?:api|access|door|entry|gate|alarm|safe|security|unlock|login|recovery|backup|2fa)[\\s_-]?(?:key|token|code)|token)`;
+const SECRET_NAME = `(?:${PASSWORD}|pin(?:[\\s-]?code)?|secret|${OPENS}[\\s_-]?(?:key|token|code)|token)`;
 /** "for the wifi", "(wifi)" */
 const OF_WHAT = "(?:\\s*\\([^()]{1,40}\\)|\\s+(?:for|of|to|on|at|f\u00FCr|von|zum?r?)(?:\\s+[\\p{L}\\p{N}'\u2019-]+){1,4}?)?";
 const SECRET_VALUE = "([\"'`]?)([^\\s\"'`]{4,})";
@@ -266,10 +273,8 @@ const SECRET_FIRST_RE = new RegExp(
   `(?<![^\\s"'\`])()${SECRET_VALUE}(?=["'\`]?\\s+(?:is|was|as|ist)\\s+(?:the|my|our|your|a|das|die|der|mein\\p{L}*|unser\\p{L}*)\\s+(?:[\\p{L}\\p{N}-]+\\s+)?${SECRET_NAME}(?!\\s+(?!(?:for|of|to|on|at)\\b)\\p{L})\\b)`,
   "giu",
 );
-/** "login ann / x", "pass x": hidden only when x looks like nothing but a password. */
-const LOGIN_RE = new RegExp(`\\b((?:pass|${PASSWORD}|(?:log[\\s-]?in|credentials?|creds|username)${OF_WHAT}\\s*:?\\s+[^\\s/|,:]+)(?:\\s*(?:[/|:,]|\\s-\\s)\\s*|\\s+))${SECRET_VALUE}`, "giu");
-/** The words of a seed phrase are ordinary ones, so all of the line behind the name belongs to it. */
-const SEED_RE = /\b((?:seed|recovery|backup)\s+(?:phrase|words|key)s?\s*(?:\s(?:is|are|was|were)\s|[:=])\s*)\S.*/iu;
+/** The words of a seed phrase or an answer are ordinary ones, so all of the line behind the name belongs to it. */
+const SEED_RE = /\b((?:(?:seed|recovery|backup)\s+(?:phrase|words|key|code)s?|(?:secret|security)\s+answers?)\s*(?:\s(?:is|are|was|were)\s|[:=])\s*)\S.*/iu;
 /** "password = correct horse battery": when the start of a value is hidden, the rest belongs to it. */
 const HIDDEN_START_RE = new RegExp(`^([\\s>*#-]*(?:[\\p{L}\\p{N}_-]+\\s+){0,3}${PASSWORD}\\s*(?:[:=]|\\s[-\u2013\u2014]\\s)\\s*)\\[hidden\\]\\s.*`, "iu");
 /** "The password is required": what may stand there and is no password. */
@@ -284,15 +289,11 @@ function safeLine(text: string): string {
     const isCount = /^token/i.test(lead) && /^[\d.,]+$/.test(word);
     return isWord || isCount || word.length < 4 || word.startsWith("[") ? all : `${lead}${quote}${HIDDEN}${value.slice(word.length)}`;
   };
-  const hideOdd = (all: string, lead: string, quote: string, value: string): string => {
-    const isOdd = /\d/.test(value) && /\p{L}/u.test(value) && /\p{Ll}.*\p{Lu}|\p{Lu}.*\p{Ll}|[!?#$%&*+@^]/u.test(value) && !/\/|\.\w{2,4}$/.test(value);
-    return isOdd ? hide(all, lead, quote, value) : all;
-  };
   const scrub = (part: string): string =>
     scrubCredentialTokens(part)
       .replace(SECRET_SAID_RE, hide)
       .replace(SECRET_FIRST_RE, hide)
-      .replace(LOGIN_RE, hideOdd)
+      .replace(MAY_BE_SECRET_RE.test(text) ? /[^\s"'`,;:|()[\]<>]{6,}/g : /$^/, (word) => (looksSecret(word.replace(/[.!?]+$/, "")) ? HIDDEN : word))
       .replace(/\b((?:PIN|[Pp]in[\s-]?[Cc]ode)\s+)(\d{4,8})\b/g, `$1${HIDDEN}`)
       .replace(SEED_RE, `$1${HIDDEN}`)
       .replace(HIDDEN_START_RE, `$1${HIDDEN}`);
@@ -306,7 +307,7 @@ function safeLine(text: string): string {
 }
 
 /** "Password:" with nothing behind it: what it names stands on the next line. */
-const SECRET_BELOW_RE = /^[\s#>*-]*(?:[\w-]+\s+){0,3}(?:pass(?:word|phrase|code|wort)|kennwort|pin(?:[\s-]?code)?|secret|(?:api|access|private|secret)[\s_-]?key|token)\s*([:=]?)\s*$/i;
+const SECRET_BELOW_RE = /^[\s#>*-]*(?:[\w-]+\s+){0,3}(?:pass(?:word|phrase|code|wort)|kennwort|pin(?:[\s-]?code)?|secret|(?:api|access|private|secret)[\s_-]?key|token)\s*([:=]?)\s*(?:[|>][+-]?)?\s*$/i;
 const COLUMN_BREAKS: readonly RegExp[] = [/\t/g, /\|/g, /;/g, /,/g, /\s{2,}/g];
 
 /** Where the columns of a line start and end; a break inside double quotes is none. */
@@ -322,7 +323,7 @@ function columnsOf(line: string, breaks: RegExp): (readonly [number, number])[] 
 
 /** The lines of a source as they may be shown. A column of passwords is named only at its top, so they are read together. */
 function safeLines(lines: readonly string[]): string[] {
-  let table: { readonly breaks: RegExp; readonly count: number; readonly secret: readonly number[] } | null = null;
+  let table: { readonly breaks: RegExp; readonly count: number; readonly secret: readonly { readonly i: number; readonly sure: boolean }[] } | null = null;
   let below: "" | "word" | "line" = "";
   return lines.map((line) => {
     if (!line) {
@@ -333,10 +334,10 @@ function safeLines(lines: readonly string[]): string[] {
       const columns = columnsOf(line, table.breaks);
       if (columns.length >= table.count) {
         let out = line;
-        for (const i of [...table.secret].reverse()) {
+        for (const { i, sure } of [...table.secret].reverse()) {
           const [start, end] = columns[i] ?? [0, 0];
           const cell = line.slice(start, end);
-          if (/[\p{L}\p{N}]/u.test(cell)) out = `${out.slice(0, start)}${/^\s*/.exec(cell)?.[0] ?? ""}${HIDDEN}${/(?<!\s)\s*$/.exec(cell)?.[0] ?? ""}${out.slice(end)}`;
+          if (sure ? /[\p{L}\p{N}]/u.test(cell) && !SHORT_NUMBER_RE.test(cell.trim()) : looksSecret(cell.trim())) out = `${out.slice(0, start)}${/^\s*/.exec(cell)?.[0] ?? ""}${HIDDEN}${/(?<!\s)\s*$/.exec(cell)?.[0] ?? ""}${out.slice(end)}`;
         }
         return safeLine(out);
       }
@@ -344,7 +345,7 @@ function safeLines(lines: readonly string[]): string[] {
     }
     for (const breaks of COLUMN_BREAKS) {
       const names = columnsOf(line, breaks).map(([start, end]) => line.slice(start, end).trim().replace(/^"|"$/g, ""));
-      const secret = names.flatMap((name, i) => (ALWAYS_SECRET_RE.test(name) ? [i] : []));
+      const secret = names.flatMap((name, i) => (MAY_BE_SECRET_RE.test(name) || ALWAYS_SECRET_RE.test(name) ? [{ i, sure: ALWAYS_SECRET_RE.test(name) }] : []));
       if (names.length < 2 || secret.length === 0 || names.some((name) => wordsIn(name).length > 3)) continue;
       table = { breaks, count: names.length, secret };
       return safeLine(line);
