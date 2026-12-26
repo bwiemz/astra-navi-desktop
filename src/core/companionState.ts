@@ -820,8 +820,6 @@ function trustTierForCleanTurns(turns: number, current: CompanionTrustTier): Com
   return rank[earned] > rank[current] ? earned : current;
 }
 
-/** More than she has slots. */
-const MAX_NOTED_AT = 32;
 
 interface PendingErasure {
   readonly holds: SlotHolds;
@@ -1394,8 +1392,21 @@ export class CompanionStateStore {
     await this.enqueue(() => this.save());
   }
 
+  /** Keeps the time of what she, or a "forget that last message", still has, and of nothing else. */
+  private letGoOfTimes(): void {
+    const held = [this.state, this.previousSnapshot?.state].flatMap((state) =>
+      state
+        ? [state.recentTopic, state.rapportStyle, ...state.runningJokes.map(({ label }) => label)]
+        : [],
+    );
+    for (const slot of this.notedAtMs.keys()) {
+      if (!held.includes(slot)) this.notedAtMs.delete(slot);
+    }
+  }
+
   /** What the erases that waited for it came to in the copies kept aside. */
   private async save(): Promise<KeptAsideErasure> {
+    this.letGoOfTimes();
     const text = (): string => `${JSON.stringify(this.state, null, 2)}\n`;
     let dropped = 0;
     let unopened = 0;
@@ -1550,12 +1561,7 @@ export class CompanionStateStore {
       input.addRunningJoke ? next.runningJokes.at(-1)?.label : null,
     ]) {
       if (!slot) continue;
-      this.notedAtMs.delete(slot);
       this.notedAtMs.set(slot, now.getTime());
-    }
-    for (const slot of this.notedAtMs.keys()) {
-      if (this.notedAtMs.size <= MAX_NOTED_AT) break;
-      this.notedAtMs.delete(slot);
     }
 
     const prior = cloneState(this.state);
