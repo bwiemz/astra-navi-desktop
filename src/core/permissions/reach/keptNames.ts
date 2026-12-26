@@ -7,6 +7,7 @@ import {
   WHATCHANGED,
   type GitNames,
   type GitQuestion,
+  type ReadArg,
   type ReadArgs,
 } from "./operands.ts";
 import { lookUp } from "./onDisk.ts";
@@ -53,8 +54,8 @@ const CHOOSING: ReadonlySet<string> = flagNames(
 );
 /** The same, with a value that has to be there. */
 const CHOOSING_BY: ReadonlySet<string> = flagNames(
-  `glob exclude since until after before author committer grep grep-reflog min-parents max-parents
-   diff-filter`,
+  `glob exclude since since-as-filter until after before max-age min-age author committer grep grep-reflog
+   min-parents max-parents diff-filter`,
 );
 /** Flags that count commits, or follow them, by the paths they are given. */
 const COUNTING: ReadonlySet<string> = flagNames("n max-count skip");
@@ -72,10 +73,18 @@ const SHOWING: ReadonlySet<string> = flagNames(
    no-ext-diff ext-diff textconv no-textconv notes no-notes show-signature show-pulls source
    log-size encoding expand-tabs no-expand-tabs relative no-relative no-pager stdout o
    output-directory cover-letter signoff s no-patch include-untracked verbose v index full-diff
-   follow L submodule ignore-submodules numbered`,
+   follow L submodule ignore-submodules numbered decorate-refs decorate-refs-exclude color-moved-ws
+   ws-error-highlight output-indicator-new output-indicator-old output-indicator-context stat-width
+   stat-name-width stat-graph-width stat-count`,
 );
 /** Flags whose commits are named somewhere else. */
 const ELSEWHERE = ["stdin", "alternate-refs", "bisect", "do-walk"];
+
+/** False for a flag that may take the word after it for its value without this being known. */
+export function isKnownFlag(item: ReadArg): boolean {
+  if (!("flag" in item) || item.value !== null || /^(?:\d+$|no-)/.test(item.flag)) return true;
+  return [CHOOSING, COUNTING, SHOWING].some((flags) => flags.has(item.flag));
+}
 
 interface Words {
   revisions: readonly string[];

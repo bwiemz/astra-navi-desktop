@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import type { FileReading, Input } from "./fileCommands.ts";
-import { KeptNames, type Names } from "./keptNames.ts";
+import { isKnownFlag, KeptNames, type Names } from "./keptNames.ts";
 import { lookUp } from "./onDisk.ts";
 import {
   ANY,
@@ -46,11 +46,31 @@ const CHANGE_FLAGS: FlagSpec = {
   short: "SGOLnI",
   attached: "UMCBXl",
   long: flagNames(
-    `since until after before author committer grep grep-reflog max-count skip diff-filter output
-     date encoding src-prefix dst-prefix line-prefix rotate-to skip-to diff-algorithm anchored
-     find-object ignore-matching-lines exclude glob min-parents max-parents`,
+    `since since-as-filter until after before max-age min-age author committer grep grep-reflog
+     max-count skip diff-filter output date encoding src-prefix dst-prefix line-prefix rotate-to
+     skip-to diff-algorithm anchored find-object ignore-matching-lines exclude glob min-parents
+     max-parents max-depth decorate-refs decorate-refs-exclude word-diff-regex color-moved-ws
+     ws-error-highlight inter-hunk-context output-indicator-new output-indicator-old
+     output-indicator-context stat-width stat-name-width stat-graph-width stat-count`,
   ),
-  complete: new Set(),
+  complete: flagNames("color color-moved word-diff decorate stat"),
+};
+/** `stash show` takes every word that is no flag for the stash. */
+const STASH_FLAGS: FlagSpec = {
+  attached: `${CHANGE_FLAGS.short}${CHANGE_FLAGS.attached}`,
+};
+/** Of these `-n` and the like are other flags. */
+const PATCHES_FLAGS: FlagSpec = {
+  ...CHANGE_FLAGS,
+  short: "ov",
+  long: new Set([
+    ...(CHANGE_FLAGS.long ?? []),
+    ...flagNames(
+      `add-header base cc cover-from-description creation-factor description-file in-reply-to
+       filename-max-length interdiff output-directory range-diff reroll-count signature
+       signature-file start-number subject-prefix suffix to commit-list-format`,
+    ),
+  ]),
 };
 const TOOL_FLAGS: FlagSpec = {
   ...CHANGE_FLAGS,
@@ -416,7 +436,7 @@ class GitCommand {
       return { operands: [...files, ...this.otherObjects(read)] };
     }
     if (subcommand === "format-patch" || subcommand === "range-diff") {
-      const read = new ReadArgs(args, { ...CHANGE_FLAGS, short: "ov" });
+      const read = new ReadArgs(args, PATCHES_FLAGS);
       const patches = this.eachReading(read, (words) => this.patches(read, words));
       return { operands: [...patches, ...this.otherObjects(read)] };
     }
@@ -566,7 +586,7 @@ class GitCommand {
     const isTool = subcommand === "difftool";
     const read = new ReadArgs(
       this.args.slice(inner === "" ? 0 : 1),
-      isTool ? TOOL_FLAGS : CHANGE_FLAGS,
+      isTool ? TOOL_FLAGS : subcommand === "stash" && inner === "show" ? STASH_FLAGS : CHANGE_FLAGS,
     );
     if (isTool && read.has("tool-help")) return [];
     // Cut short, `--no-index` is another flag of `diff`.
@@ -894,6 +914,8 @@ class GitCommand {
     const { loose, changed } = this.at;
     if (loose || changed !== "nothing" || read.afterDashes !== null) return false;
     if (PIECE_BY_PIECE.has(this.subcommand)) return false;
+    // After a flag that is not known here the word may be its value.
+    if (this.subcommand !== "grep" && !read.items.every(isKnownFlag)) return false;
     return words.some((word) => {
       const name = /^:[!^](?![/!^(:])([^*?[\\]+)$/.exec(word)?.[1];
       return name !== undefined && !hasMark(name) && !this.exists(name);

@@ -340,6 +340,21 @@ onPosix("what git says of its files", () => {
     ]);
   }, 60_000);
 
+  it("is not limited to a word that belongs to the flag in front of it", async () => {
+    const world = new World();
+    await world.expectShown([
+      "git log -p --decorate-refs docs",
+      "git log -p --decorate-refs ':!nothere'",
+      "git show --word-diff-regex docs",
+      "git format-patch -1 --stdout --subject-prefix docs",
+    ]);
+    await world.expectLeft([
+      "git log -p --word-diff docs",
+      "git log -p --color --decorate docs",
+      "git log -p --word-diff-regex . docs",
+    ]);
+  }, 60_000);
+
   it("is asked for where a name is worked out and the folder is gone from disk", async () => {
     const world = new World();
     rmSync(join(world.folder, "taxes"), { recursive: true });
