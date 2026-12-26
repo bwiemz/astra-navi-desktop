@@ -218,7 +218,8 @@ goOnAfterStrayErrors({
   listen: (heard) => process.on("uncaughtException", heard),
   // Not "browser-window-created": her own window is none in the mode that crops a larger page.
   onFirstPage: (made) => app.once("web-contents-created", made),
-  showBox: (title, text) => dialog.showErrorBox(title, text),
+  // Before Electron is ready, Linux gets no box but a line on the terminal nobody may be looking at.
+  showBox: (title, text) => void app.whenReady().then(() => dialog.showErrorBox(title, text)),
   record: recordRecentError,
 });
 
