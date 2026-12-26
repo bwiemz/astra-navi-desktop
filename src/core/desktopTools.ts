@@ -16,6 +16,7 @@ import {
   mayBeTyped,
   mayLackToolbar,
   toolbarStrip,
+  type ToolbarOwner,
   type ToolbarVerdict,
   withScheme,
 } from "./browserAddress.ts";
@@ -553,24 +554,24 @@ export function createDesktopTools(
                           windowBlockedReason(win) === null,
                       )
                     : [];
-                /**
-                 * Whether the text where a browser's toolbar should be is sure to be its own, and not
-                 * that of its page or of the window in use, which can be seen through.
-                 */
-                const isOwnToolbar = (
+                /** Whose the text is where a browser's toolbar should be. */
+                const toolbarOwner = (
                   win: WindowDetail,
                   layout: DesktopLayout,
                   target?: WindowDetail,
-                ): boolean => {
-                  if (mayLackToolbar(win)) return false;
-                  if (win.active || win.id === target?.id || layout.placesReliable === false) return true;
+                ): ToolbarOwner => {
                   const front = layout.windows.find((other) => other.active && !other.minimized);
-                  return !(
-                    front &&
+                  // The window in use can be seen through.
+                  const isBehind =
+                    !win.active &&
+                    win.id !== target?.id &&
+                    layout.placesReliable !== false &&
+                    front !== undefined &&
                     !isOwn(front) &&
                     isSurelyAbove(front, win, layout) &&
-                    overlap(front, addressArea(win)) !== null
-                  );
+                    overlap(front, addressArea(win)) !== null;
+                  if (isBehind) return "another window";
+                  return mayLackToolbar(win) ? "window or page" : "window";
                 };
                 /**
                  * The top of the screen, where the toolbar of a window of unknown place mostly is:
@@ -605,34 +606,32 @@ export function createDesktopTools(
                   const isExcluded = (address: string): boolean =>
                     exclusionPolicy?.isExcluded({ browserAt: address }) ?? false;
                   const reads = [seen.closeUpWords ?? [], seen.words ?? []];
-                  const isOwnBar = isOwnToolbar(win, layout, target);
+                  const owner = toolbarOwner(win, layout, target);
+                  const { x, width } = win;
                   if (layout.placesReliable !== false) {
                     const readable = readableParts(win, layout, isOwn);
-                    const places = {
-                      strip: within(readable, toolbarStrip(win)),
-                      address: within(readable, addressCloseUp(win)),
-                      isPlaceKnown: true,
-                      margin: 0,
-                    };
-                    return judgeToolbar(reads, places, win, isOwnBar, isExcluded);
+                    const strip = within(readable, toolbarStrip(win));
+                    const address = within(readable, addressCloseUp(win));
+                    const place = { strip, address, x, width, isKnown: true, margin: 0 };
+                    return judgeToolbar(reads, [place], win, owner, isExcluded);
                   }
                   // It may stand elsewhere than told: at the top of the screen, as most do.
                   const beside = Math.max(0, layout.width - win.width);
-                  const margin = beside <= layout.width * 0.06 ? beside : null;
-                  const verdicts = [toolbarStrip(win), topOfScreen(win, layout)].map((box) => {
-                    // Without the window's own buttons, if it is known where they are.
-                    const width = margin === null ? box.width : addressCloseUp(win).width;
-                    const places = {
-                      strip: [box],
-                      address: [{ ...box, width }],
-                      isPlaceKnown: false,
-                      margin,
-                    };
-                    const there = { ...win, x: box.x, width: box.width };
-                    return judgeToolbar(reads, places, there, isOwnBar, isExcluded);
-                  });
-                  const order = ["excluded", "unsure", "other"] as const;
-                  return order.find((verdict) => verdicts.includes(verdict)) ?? "none";
+                  const top = topOfScreen(win, layout);
+                  if (beside <= layout.width * 0.06) {
+                    // Without the window's own buttons, as it is known where they are.
+                    const address = [{ ...top, width: addressCloseUp(win).width }];
+                    const place = { ...top, strip: [top], address, isKnown: false, margin: beside };
+                    return judgeToolbar(reads, [place], win, owner, isExcluded);
+                  }
+                  const places = [toolbarStrip(win), top].map((box) => ({
+                    ...box,
+                    strip: [box],
+                    address: [box],
+                    isKnown: false,
+                    margin: null,
+                  }));
+                  return judgeToolbar(reads, places, win, owner, isExcluded);
                 };
                 /**
                  * Why what a picture shows is not given out, or null: the toolbar of one of these browsers
