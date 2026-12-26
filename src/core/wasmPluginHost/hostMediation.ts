@@ -4,6 +4,7 @@ import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { parse, resolve } from "node:path";
+import { answerWithCheckedAddress } from "../checkedAddress.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { PolicyContext } from "../permissions.ts";
 import {
@@ -422,20 +423,7 @@ export async function executeMediatedWasmHttpImpl(
           headers: safeHeaders,
           timeout: reqTimeoutMs,
           // Pin DNS resolution to the exact validated IP (eliminates DNS rebinding).
-          lookup: ((_h: string, opts: unknown, cb?: unknown) => {
-            const callback = (typeof opts === "function" ? opts : cb) as (
-              err: NodeJS.ErrnoException | null,
-              address: string | Array<{ address: string; family: number }>,
-              family?: number,
-            ) => void;
-            const allRequested =
-              typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
-            if (allRequested) {
-              callback(null, [{ address: pinnedIp, family: pinnedFamily }]);
-            } else {
-              callback(null, pinnedIp, pinnedFamily);
-            }
-          }) as never,
+          lookup: answerWithCheckedAddress({ address: pinnedIp, family: pinnedFamily }),
         },
         (res) => {
           const chunks: Buffer[] = [];
