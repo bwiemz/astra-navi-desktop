@@ -22,6 +22,7 @@ import {
   NO_INPUT,
   NOTHING,
   type Outcome,
+  placeInStack,
   type Said,
   same,
   type ShellState,
@@ -734,25 +735,10 @@ class LineReader extends LinePrograms {
 
   private builtin(verb: string, args: readonly string[], state: ShellState): Outcome | null {
     if (verb === "cd" || verb === "chdir") return this.changeFolder(args, state);
-    if ((verb === "pushd" || verb === "popd") && args.some((arg) => /^[-+]\d+$/.test(arg))) {
-      // To one of the folders put aside.
-      const folders = state.stack.reduce(allFolders, state.folders);
-      return same({ ...state, folders, before: state.folders });
-    }
-    if (verb === "pushd") {
-      const pushed = { ...state, stack: [...state.stack, state.folders] };
-      return this.changeFolder(args.length > 0 ? args : ["-"], pushed);
-    }
-    if (verb === "popd") {
-      const back = state.stack.at(-1);
-      if (!back) return same(state);
-      return same({
-        ...state,
-        folders: back,
-        before: state.folders,
-        stack: state.stack.slice(0, -1),
-      });
-    }
+    if (verb === "pushd") return this.pushes(args, state);
+    if (verb === "popd") return this.pops(args, state);
+    if (verb === "dirs" && args.some((arg) => /^-\w*c/.test(arg)))
+      return same({ ...state, stack: [] });
     if (verb === "source" || verb === ".") return this.sources(args[0] ?? "", state);
     if (verb === "eval") {
       const line = args.join(" ");
@@ -832,6 +818,53 @@ class LineReader extends LinePrograms {
         ),
       );
     return null;
+  }
+
+  /** `pushd`: to a folder, or to one that was put aside, with those above it put below. */
+  private pushes(args: readonly string[], state: ShellState): Outcome {
+    const { stack, folders } = state;
+    const words = args.filter((arg) => arg !== "--");
+    const [, sign = "", count] = /^([-+])(\d+)$/.exec(words[0] ?? "") ?? [];
+    if (words.length > 0 && count === undefined && !/^[-+]./.test(words[0] ?? "")) {
+      const { yes, no, ...how } = this.changeFolder(words, state);
+      return { yes: yes && { ...yes, stack: stack && [...stack, folders] }, no, ...how };
+    }
+    // With `-n` it is a word that is put aside, read once the shell goes there.
+    if (stack === null || words.length > 1 || (words.length > 0 && count === undefined)) {
+      return this.toAnyAside(state);
+    }
+    // Without a word the two on top change places.
+    const at = placeInStack(stack, sign, count === undefined ? 1 : Number(count));
+    if (at === null) return { yes: null, no: state, expect: "no" };
+    const all = [folders, ...stack.toReversed()];
+    const [next = folders, ...rest] = [...all.slice(at), ...all.slice(0, at)];
+    const moved = { ...state, folders: next, before: folders, stack: rest.reverse() };
+    const left = { ...state, stack: null };
+    return { yes: moved, no: left, ...(state.removed ? {} : { expect: "yes" }) };
+  }
+
+  /** `popd`: back to the folder on top, or one further down is forgotten. */
+  private pops(args: readonly string[], state: ShellState): Outcome {
+    const { stack, folders } = state;
+    const words = args.filter((arg) => arg !== "--" && arg !== "-n");
+    const [, sign = "", count = "0"] = /^([-+])(\d+)$/.exec(words[0] ?? "+0") ?? [];
+    if (stack === null || words.length > 1 || sign === "") return this.toAnyAside(state);
+    const at = placeInStack(stack, sign, Number(count));
+    if (at === null || stack.length === 0) return { yes: null, no: state, expect: "no" };
+    const left = stack.toSpliced(-Math.max(1, at), 1);
+    const back = stack.at(-1);
+    if (at > 0 || args.includes("-n") || !back) return same({ ...state, stack: left });
+    return {
+      yes: { ...state, folders: back, before: folders, stack: left },
+      no: state,
+      ...(state.removed ? {} : { expect: "yes" }),
+    };
+  }
+
+  /** The shell goes to a folder of which it is not known which, or stays. */
+  private toAnyAside(state: ShellState): Outcome {
+    const anywhere = allFolders(state.folders, [{ path: this.workspace, loose: true }]);
+    return same({ ...state, folders: anywhere, before: state.folders, stack: null });
   }
 
   /** `cd`; `opened` for a program that goes there itself, to where a link leads. */

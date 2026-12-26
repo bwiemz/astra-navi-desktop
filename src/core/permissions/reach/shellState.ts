@@ -15,12 +15,15 @@ export interface Folder {
   loose: boolean;
 }
 
+type Stack = readonly (readonly Folder[])[];
+
 /** What is known of the shell between two commands. Never changed in place. */
 export interface ShellState {
   folders: readonly Folder[];
   /** Where `cd -` goes; null before the first `cd`. */
   before: readonly Folder[] | null;
-  stack: readonly (readonly Folder[])[];
+  /** Folders put aside by `pushd`, the last one on top; null when it is not known which. */
+  stack: Stack | null;
   variables: ReadonlyMap<string, readonly string[]>;
   /** Those of them that have one of their values only, by which way the line went. */
   undecided: ReadonlySet<string>;
@@ -109,6 +112,25 @@ function widened(folders: readonly Folder[]): readonly Folder[] {
   return [...above.values()].map((path) => ({ path, loose: true }));
 }
 
+const isSameStack = (a: Stack | null, b: Stack | null): boolean =>
+  a === b || (a?.length === b?.length && a?.every((folders, at) => folders === b?.[at]) === true);
+
+/** What is put aside in one of two states; null when these are not as many. */
+export function eitherStack(a: Stack | null, b: Stack | null): Stack | null {
+  if (isSameStack(a, b)) return a;
+  if (a?.length !== b?.length) return null;
+  return a?.map((folders, at) => allFolders(folders, b?.[at] ?? [])) ?? null;
+}
+
+/**
+ * The folder of `dirs` that `+2` or `-2` means, counted from the one the shell is in or from the
+ * other end; null when there is none.
+ */
+export function placeInStack(stack: Stack, sign: string, count: number): number | null {
+  const at = sign === "-" ? stack.length - count : count;
+  return at < 0 || at > stack.length ? null : at;
+}
+
 /** What is in the files of two states; what only may be in one is not known. */
 export function eitherFile(a: ShellState["files"], b: ShellState["files"]): ShellState["files"] {
   const files = new Map<string, string | null>();
@@ -127,6 +149,7 @@ export function isSettled(before: ShellState, after: ShellState): boolean {
     before.wrote === after.wrote &&
     before.removed === after.removed &&
     before.gitWrote === after.gitWrote &&
+    isSameStack(before.stack, after.stack) &&
     [...after.variables].every(([name, values]) => before.variables.get(name) === values)
   );
 }
@@ -137,8 +160,13 @@ export function afterManyRounds(before: ShellState, after: ShellState): ShellSta
   for (const [name, values] of after.variables) {
     if (before.variables.get(name) !== values) variables.set(name, [ANY]);
   }
-  const { folders } = after;
-  return { ...after, variables, folders: before.folders === folders ? folders : widened(folders) };
+  const { folders, stack } = after;
+  return {
+    ...after,
+    variables,
+    folders: before.folders === folders ? folders : widened(folders),
+    stack: isSameStack(before.stack, stack) ? stack : null,
+  };
 }
 
 /** A list ends the way its last command does, in the state all of them left. */

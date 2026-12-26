@@ -23,11 +23,13 @@ import {
 import {
   allFolders,
   eitherFile,
+  eitherStack,
   type Folder,
   GIVEN,
   MAX_VALUES,
   NOTHING,
   type Outcome,
+  placeInStack,
   type Said,
   type ShellState,
   takesInFolder,
@@ -80,6 +82,9 @@ const PER_NAME = 25;
 export const IGNORE_FILE = /\.gitignore|info[\\/]exclude/i;
 /** Thrown where a line takes more to follow than is allowed for one; `commandReach` catches it. */
 export class TooMuch extends Error {}
+
+/** `~+`, `~-` and `~2` at the beginning of a word: folders the shell has a sign for. */
+const FOLDER_SIGN = /^~([+-]?)(\d+)?(?<=[+\-\d])(?=\/|$)/;
 
 const isSet = ({ kind, ...part }: ShellPart): boolean =>
   kind === "wildcard" && "text" in part && part.text === "[";
@@ -155,7 +160,7 @@ export abstract class LineWords {
       ...a,
       folders: folders(a.folders, b.folders),
       before: a.before && b.before ? folders(a.before, b.before) : (a.before ?? b.before),
-      stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
+      stack: a.stack === b.stack ? a.stack : this.eitherStack(a.stack, b.stack),
       variables,
       undecided,
       files: a.files === b.files ? a.files : eitherFile(a.files, b.files),
@@ -168,6 +173,11 @@ export abstract class LineWords {
       functions:
         a.functions === b.functions ? a.functions : new Map([...a.functions, ...b.functions]),
     };
+  }
+
+  private eitherStack(a: ShellState["stack"], b: ShellState["stack"]): ShellState["stack"] {
+    this.spend((a?.length ?? 0) + (b?.length ?? 0));
+    return eitherStack(a, b);
   }
 
   /** The state after a command whose success is not asked about. */
@@ -268,12 +278,14 @@ export abstract class LineWords {
   protected valueOf(name: string, state: ShellState): readonly string[] {
     const known = state.variables.get(name);
     if (known) return known;
-    const paths = (folders: readonly Folder[] | null): readonly string[] =>
-      folders?.map(({ path, loose }) => (loose ? `${path}/${ANY}` : path)) ?? [ANY];
     if (name === "HOME") return [this.home];
-    if (name === "PWD") return paths(state.folders);
-    if (name === "OLDPWD") return paths(state.before);
+    if (name === "PWD") return this.pathsIn(state.folders);
+    if (name === "OLDPWD") return this.pathsIn(state.before);
     return [ANY];
+  }
+
+  private pathsIn(folders: readonly Folder[] | null): readonly string[] {
+    return folders?.map(({ path, loose }) => (loose ? `${path}/${ANY}` : path)) ?? [ANY];
   }
 
   /** What a value outside of quotes becomes: words of its own, in which wildcards act. */
@@ -314,6 +326,32 @@ export abstract class LineWords {
 
   /** What a word may stand for, before the shell takes it apart. */
   protected values(word: ShellWord, state: ShellState): readonly string[] {
+    const made = this.valuesAsWritten(word, state);
+    // In quotes it is a word like any other.
+    if (!word.dynamic || !made.some((value) => FOLDER_SIGN.test(value))) return made;
+    return unique(made.flatMap((value) => this.withFolder(value, state)));
+  }
+
+  /** `~-/app`, `~2`: the folder before this one, or one that was put aside. */
+  private withFolder(value: string, state: ShellState): readonly string[] {
+    const [sign = "", way = "", count] = FOLDER_SIGN.exec(value) ?? [];
+    if (sign === "") return [value];
+    const { stack } = state;
+    const at = count === undefined || !stack ? null : placeInStack(stack, way, Number(count));
+    const folders =
+      count === undefined
+        ? way === "+"
+          ? state.folders
+          : state.before
+        : at === 0
+          ? state.folders
+          : at !== null && stack?.at(-at);
+    // Without such a folder the shell leaves the word as it is.
+    if (!folders && (stack || count === undefined)) return [value];
+    return this.pathsIn(folders || null).map((path) => path + value.slice(sign.length));
+  }
+
+  private valuesAsWritten(word: ShellWord, state: ShellState): readonly string[] {
     if (!word.dynamic) return [word.text];
     const [stream] = word.scripts ?? [];
     if (/^[<>]\(/.test(word.text) && stream !== undefined) {
@@ -483,6 +521,7 @@ export abstract class LineWords {
       this.spend(1 + values.length);
       // Every bash started from here on runs that file first.
       if (name === "BASH_ENV" && values.some((value) => value !== "")) this.runsUnknown(after);
+      if (name === "DIRSTACK") after.stack = null;
       variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
       if (isUndecided) undecided.add(name);
       else undecided.delete(name);
