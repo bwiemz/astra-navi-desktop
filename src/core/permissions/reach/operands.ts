@@ -39,6 +39,11 @@ export function hasMark(word: string): boolean {
   return MARK.test(word);
 }
 
+/** Whether a word is not all known, but only for wildcards the shell acts on. */
+export function isPattern(word: string): boolean {
+  return hasMark(word) && !hasMark(word.replace(/[\uE000-\uE002]/g, ""));
+}
+
 /** Something a command reads, as the command names it. */
 export interface Operand {
   text: string;
@@ -64,6 +69,8 @@ export interface Operand {
   notIgnored?: true;
   /** Names of folders that are left out with all that is in them, wherever below it they are. */
   skips?: readonly string[];
+  /** The last name on the way to it, which a wildcard stands for, is left out like them. */
+  skipsNamed?: true;
   /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
   limits?: Limits;
   /** What git shows: it is git that knows which files that is, whatever is on disk. */
