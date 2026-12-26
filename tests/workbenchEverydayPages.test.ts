@@ -488,6 +488,7 @@ describe("the Activity page", () => {
           undone.push(id);
           return { ok: true, message: "Put back." };
         },
+        undoingActivity: async () => ({ ok: false, message: "" }),
       },
       setStatus: (message: string) => said.push(message),
     });
@@ -533,6 +534,60 @@ describe("the Activity page", () => {
     buttonNamed(row, "Undo it").click();
     await settled();
     expect(undone).toEqual(["snap-a"]);
+  });
+
+  it("offers to finish an undo that was cut off, and nothing while one is at work", async () => {
+    const entries = [
+      entry("a", { undo: { id: "snap-a", state: "cutOff" } }),
+      entry("b", { undo: { id: "snap-b", state: "underWay" } }),
+    ];
+    const { undone } = await open(() => ({ ok: true, entries, more: false }));
+    const [cut, busy] = rows();
+    if (!cut || !busy) throw new Error("no row");
+    expect(cut.textContent).toContain("The undo was cut off. Press Undo again to finish it.");
+    expect(busy.textContent).toContain("Being taken back right now");
+    expect(busy.querySelector("button")).toBeNull();
+    buttonNamed(cut, "Undo").click();
+    buttonNamed(cut, "Undo it").click();
+    await settled();
+    expect(undone).toEqual(["snap-a"]);
+  });
+
+  it("says how far a long undo is while he waits for it, and then only how it ended", async () => {
+    const { createActivityView } = await rendererModule<ActivityModule>("workbench/activity.ts");
+    const said: string[] = [];
+    let finish = (): void => undefined;
+    const asked: string[] = [];
+    const view = createActivityView(page.root, {
+      everyday: {
+        listActivity: async () => ({
+          ok: true,
+          entries: [entry("a", { undo: { id: "snap-a", state: "possible" } })],
+          more: false,
+        }),
+        undoActivity: () =>
+          new Promise((done) => {
+            finish = () => done({ ok: true, message: "Put back." });
+          }),
+        undoingActivity: async (id: string) => {
+          asked.push(id);
+          return { ok: true, message: "Putting back 1,200 of 50,000" };
+        },
+      },
+      setStatus: (message: string) => said.push(message),
+    });
+    await view.reload();
+    const [row] = rows();
+    if (!row) throw new Error("no row");
+    buttonNamed(row, "Undo").click();
+    buttonNamed(row, "Undo it").click();
+    await vi.waitFor(() => expect(said).toEqual(["Putting back 1,200 of 50,000"]), 5_000);
+    finish();
+    await vi.waitFor(() => expect(said.at(-1)).toBe("Put back."));
+    const times = asked.length;
+    await new Promise((over) => setTimeout(over, 1_200));
+    expect(asked).toEqual(Array.from({ length: times }, () => "snap-a"));
+    expect(said.at(-1)).toBe("Put back.");
   });
 
   it("offers nothing more where the rest can never be put back", async () => {
