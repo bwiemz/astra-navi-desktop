@@ -420,8 +420,9 @@ describe("Settings: a brain that is on its way", () => {
       "It stopped at 13 %, 0.7 GB of 5.7 GB. It was stopped before it was finished.",
     );
     // The machine's own words are for those who unfold them.
-    expect(settings.isShown("banner-dl-details")).toBe(true);
-    expect(settings.query("#banner-dl-machine").textContent).toBe("This operation was aborted");
+    const words = settings.query("#banner-dl-stats + .machine-words > p");
+    expect(settings.isShown(words)).toBe(false);
+    expect(words.textContent).toBe("This operation was aborted");
   }, 60_000);
 
   it("shows the brain that comes in, and the one asked for after it in its place", async () => {

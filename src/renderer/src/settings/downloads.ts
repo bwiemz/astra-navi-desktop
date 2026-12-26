@@ -5,7 +5,7 @@ import {
   whyItStopped,
   type ModelDownloadStatusView,
 } from "../../../shared/brainDownload.ts";
-import { bridge, element, ipcErrorText, machineWords } from "./dom.ts";
+import { bridge, element, foldMachineWords, ipcErrorText, machineWords } from "./dom.ts";
 import { arrangeNotices } from "./notices.ts";
 
 /**
@@ -97,8 +97,7 @@ function draw(): void {
     element<HTMLProgressElement>(`${part}-bar`).value = now.percent;
     element(`${part}-stats`).textContent = now.line;
     const machine = now.state === "error" ? machineWords(new Error(now.error ?? "")) : null;
-    element(`${part}-details`).hidden = machine === null;
-    element(`${part}-machine`).textContent = machine ?? "";
+    foldMachineWords(element(`${part}-stats`), machine);
     element(`${part}-stop`).hidden = !again;
     const button = element<HTMLButtonElement>(`${part}-toggle`);
     button.hidden = now.state === "ready" || now.state === "verifying";

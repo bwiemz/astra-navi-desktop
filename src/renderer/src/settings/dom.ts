@@ -23,7 +23,7 @@ let help: () => void = () => undefined;
 document.getElementById("saved-again")?.addEventListener("click", () => {
   saved.classList.remove("on");
   element("saved-again").hidden = true;
-  element("saved-details").hidden = true;
+  foldMachineWords(element("saved-again"), null);
   help();
 });
 
@@ -32,9 +32,10 @@ export function stamp(text: string, failed = false): void {
   saved.textContent = text;
   saved.classList.toggle("failed", failed);
   saved.classList.add("on");
-  for (const id of ["saved-again", "saved-details"]) {
-    const extra = document.getElementById(id);
-    if (extra) extra.hidden = true;
+  const again = document.getElementById("saved-again");
+  if (again) {
+    again.hidden = true;
+    foldMachineWords(again, null);
   }
   window.clearTimeout(savedTimer);
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 8000 : 1600);
@@ -56,10 +57,26 @@ export function stampProblem(
   again.textContent = button;
   again.hidden = false;
   help = press;
-  const details = element<HTMLDetailsElement>("saved-details");
-  details.open = false;
-  details.hidden = machine === null;
-  element("saved-machine").textContent = machine ?? "";
+  foldMachineWords(again, machine);
+}
+
+/** The machine's own words, folded away right after `place`. `null` takes them away again. */
+export function foldMachineWords(place: HTMLElement, machine: string | null): void {
+  const next = place.nextElementSibling;
+  const old = next?.classList.contains("machine-words") ? next : null;
+  // Drawn again with the same words, it stays as he left it.
+  if (machine !== null && old?.lastElementChild?.textContent === machine) return;
+  old?.remove();
+  if (machine === null) return;
+  const fold = document.createElement("details");
+  fold.className = "machine-words";
+  const summary = document.createElement("summary");
+  summary.textContent = "Technical details";
+  const words = document.createElement("p");
+  words.className = "why";
+  words.textContent = machine;
+  fold.append(summary, words);
+  place.after(fold);
 }
 
 /**

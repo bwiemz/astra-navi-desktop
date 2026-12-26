@@ -65,7 +65,7 @@ const download = (): Promise<void> =>
   untilItComesIn(() => void engine.startBackgroundDownload("small"));
 
 /** What the notice above every page says once the download has stopped, and its buttons. */
-async function whatHeReads(): Promise<{ line: string; buttons: string[]; machine: string | null }> {
+async function whatHeReads(): Promise<{ line: string; buttons: string[]; machine: string }> {
   await until("error");
   await page.settle();
   expect(page.text("banner-dl-title")).toBe("Download stopped");
@@ -74,7 +74,7 @@ async function whatHeReads(): Promise<{ line: string; buttons: string[]; machine
     buttons: ["banner-dl-toggle", "banner-dl-stop"]
       .filter((id) => page.isShown(id))
       .map((id) => page.text(id)),
-    machine: page.isShown("banner-dl-details") ? page.query("#banner-dl-machine").textContent : null,
+    machine: page.query("#banner-dl-stats + .machine-words > p").textContent,
   };
 }
 

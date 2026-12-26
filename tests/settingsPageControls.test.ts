@@ -122,10 +122,10 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.stamp().text).toBe(
       "Your change was not saved: this PC does not let her use one of her files.",
     );
-    expect(settings.isShown("saved-details")).toBe(true);
-    expect(settings.isShown("saved-machine")).toBe(false);
-    settings.query("#saved-details").setAttribute("open", "");
-    expect(settings.text("saved-machine")).toBe(
+    const words = settings.query(".toast .machine-words > p");
+    expect(settings.isShown(words)).toBe(false);
+    settings.query(".toast .machine-words").setAttribute("open", "");
+    expect(settings.text(words)).toBe(
       "EACCES: permission denied, open '/x/config.json'",
     );
     expect(settings.config.value.keepConversations).toBe(before);
@@ -137,7 +137,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.keepConversations).toBe(!before);
     expect(settings.input("keepConversations").checked).toBe(!before);
     expect(settings.isShown("saved-again")).toBe(false);
-    expect(settings.isShown("saved-details")).toBe(false);
+    expect(settings.queryAll(".machine-words")).toEqual([]);
   });
 
   it.each([
@@ -153,7 +153,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     const { text, failed } = settings.stamp();
     expect(failed).toBe(true);
     expect(text.toLowerCase()).toBe(`your change was not saved: ${sentence}`.toLowerCase());
-    expect(settings.query("#saved-machine").textContent).toBe(machine);
+    expect(settings.query(".toast .machine-words > p").textContent).toBe(machine);
     expect(settings.text("saved-again")).toBe("Try again");
   });
 
