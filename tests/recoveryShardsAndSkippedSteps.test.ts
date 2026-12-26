@@ -278,7 +278,7 @@ describe("Mission steps that were not executed report as skipped, not done", () 
             estimatedDurationMs: 5 * 60_000,
             scopedInputs: {
               phase: "real_cmd",
-              command: `${JSON.stringify(process.execPath)} -e "console.log('real-step-ok')"`,
+              command: `"${process.execPath}" -e "console.log('real-step-ok')"`,
             },
           },
         ],

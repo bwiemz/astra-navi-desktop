@@ -1026,10 +1026,9 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
         return origRaise(ev);
       };
 
-      const nodeBin = JSON.stringify(process.execPath);
       const started = missions.start(
         "Cargo build check",
-        `${nodeBin} -e "console.log('error[E0308]: mismatched types\\n  --> src/lib.rs:9:4'); process.exit(1)"`,
+        `"${process.execPath}" -e "console.log('error[E0308]: mismatched types\\n  --> src/lib.rs:9:4'); process.exit(1)"`,
       );
       await missions.waitForMission(started.id);
 
