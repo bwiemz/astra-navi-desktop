@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
@@ -34,6 +34,7 @@ import {
   makeRig,
   onWindows,
   removeRigs,
+  rewriteDotGit,
   tempDirs,
 } from "./helpers/workerCopyRig.ts";
 import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
@@ -43,7 +44,10 @@ import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
  * refused, and what may delete the copy. Real git throughout, no model and no sandbox.
  */
 
-afterEach(removeRigs);
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await removeRigs();
+});
 
 describe("what a merge of a worker's copy brings in", () => {
   it("merges exactly the files that were shown, whatever their names and kinds", async () => {
@@ -306,7 +310,8 @@ describe("what a merge of a worker's copy brings in", () => {
     writeFileSync(join(repo, "app.txt"), "hello v1.1\n");
     commitAll(repo, "second");
     const clone = join(repo, "..", "clone");
-    git(repo, "clone", "-q", "--depth", "1", pathToFileURL(repo).href, clone);
+    const url = pathToFileURL(repo).href;
+    git(repo, "clone", "-q", "-c", "core.autocrlf=false", "--depth", "1", url, clone);
     git(clone, "config", "user.name", "Owner");
     git(clone, "config", "user.email", "owner@local");
     expect(git(clone, "rev-list", "--count", "HEAD")).toBe("1");
@@ -322,6 +327,54 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(readFileSync(join(clone, "two.txt"), "utf8")).toBe("two\n");
     expect(git(clone, "status", "--porcelain")).toBe("");
   }, testLimit(40_000));
+
+  // Git for Windows has it on for the whole computer.
+  it.each(["true", "false"])(
+    "leaves the line ends of the owner's files as his own git would: core.autocrlf=%s",
+    async (autocrlf) => {
+      const { repo, manager } = await makeRig();
+      const system = join(repo, "..", "system.gitconfig");
+      writeFileSync(system, `[core]\n\tautocrlf = ${autocrlf}\n`);
+      vi.stubEnv("GIT_CONFIG_SYSTEM", system);
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", undefined);
+      git(repo, "config", "--unset", "core.autocrlf");
+      writeFileSync(join(repo, "same.txt"), "same\n");
+      commitAll(repo, "more");
+      // As a clone would have them.
+      git(repo, "rm", "-rq", "--cached", ".");
+      git(repo, "reset", "-q", "--hard");
+      const end = autocrlf === "true" ? "\r\n" : "\n";
+      expect(readFileSync(join(repo, "app.txt"), "utf8")).toBe(`hello v1${end}`);
+
+      const mgr = manager();
+      const wt = await mgr.createWorktree({ missionId: "ends", repoPath: repo });
+      const at = (name: string): string => join(wt.worktreePath, name);
+      expect(readFileSync(at("app.txt"), "utf8")).toBe(`hello v1${end}`);
+      expect((await mgr.inspectWorktreeDiff("ends")).hasChanges).toBe(false);
+      writeFileSync(at("app.txt"), `hello v2${end}`);
+      writeFileSync(at("new.txt"), "new\n");
+      // Many a tool saves a file it hasn't changed with line ends of its own.
+      writeFileSync(at("same.txt"), "same\n");
+      const diff = await mgr.inspectWorktreeDiff("ends");
+      expect(diff).toMatchObject({
+        changedFiles: ["app.txt", "new.txt"],
+        cutFiles: [],
+        unreadableFiles: [],
+      });
+      expect(diff.unifiedDiff).not.toContain("\r");
+      expect((await approveAndMerge(mgr, "ends")).merged).toBe(true);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+
+      const clone = join(repo, "..", "clone");
+      git(repo, "clone", "-q", repo, clone);
+      for (const [name, text] of [["app.txt", "hello v2"], ["new.txt", "new"], ["same.txt", "same"]] as const) {
+        expect(readFileSync(join(repo, name), "utf8"), name).toBe(text + end);
+        expect(readFileSync(join(clone, name), "utf8"), name).toBe(text + end);
+        expect(git(repo, "cat-file", "-p", `HEAD:${name}`), name).toBe(text);
+      }
+    },
+    testLimit(40_000),
+  );
 
   it("names the files of a conflict and leaves both sides as they were", async () => {
     const { repo, manager } = await makeRig();
@@ -460,6 +513,72 @@ describe("what a merge of a worker's copy brings in", () => {
       cleanedUp: true,
     });
     expect(readFileSync(join(repo, "package-lock.json"), "utf8")).toBe(lock);
+  }, testLimit(30_000));
+
+  it("looks at a large file without writing it to the disk once more, and merges it whole", async () => {
+    const { repo, copies, manager } = await makeRig();
+    const large = Buffer.alloc(6 * 1024 * 1024, "model\0");
+    writeFileSync(join(repo, "old.gguf"), large);
+    commitAll(repo, "a model");
+    const place = join(copies, "git-worktrees");
+    const sizeOf = (folder: string): number =>
+      readdirSync(folder, { withFileTypes: true, recursive: true })
+        .filter((entry) => entry.isFile())
+        .reduce((sum, { parentPath, name }) => sum + lstatSync(join(parentPath, name)).size, 0);
+    let written = 0;
+    const mgr = manager(
+      hookedGit((stage) => {
+        if (stage !== "after" || !existsSync(place)) return;
+        for (const name of readdirSync(place).filter((one) => one.startsWith(".view-")))
+          written = Math.max(written, sizeOf(join(place, name)));
+      }),
+    );
+    const wt = await mgr.createWorktree({ missionId: "large", repoPath: repo });
+    const at = (name: string): string => join(wt.worktreePath, name);
+    writeFileSync(at("new.gguf"), Buffer.concat([large, Buffer.from("new")]), { mode: 0o755 });
+    writeFileSync(at("old.gguf"), Buffer.concat([large, Buffer.from("old")]));
+    written = 0;
+    const diff = await mgr.inspectWorktreeDiff("large");
+    expect(diff).toMatchObject({ changedFiles: ["new.gguf", "old.gguf"], truncated: false });
+    expect(diff.unifiedDiff).toContain("Binary files /dev/null and b/new.gguf differ");
+    expect(diff.stat).toMatch(/old\.gguf +\| +Bin 6291456 -> 6291459 bytes/);
+    expect(await mgr.inspectWorktreeDiff("large")).toEqual(diff);
+    writeFileSync(at("n.txt"), "n\n");
+    expect((await mgr.inspectWorktreeDiff("large")).changedFiles).toHaveLength(3);
+    expect(written).toBeGreaterThan(0);
+    expect(written).toBeLessThan(1024 * 1024);
+
+    // One byte of it is a change that the owner has not seen.
+    const channel = "pc_local_console";
+    const approvalToken = await mgr.issuePcOnlyMergeApproval("large", { channel });
+    writeFileSync(at("old.gguf"), Buffer.concat([large, Buffer.from("odd")]));
+    expect(await mgr.mergeWorktreeIntoBase("large", { approvalToken, channel })).toMatchObject({
+      merged: false,
+      blockedBy: "diff_changed",
+    });
+    expect((await approveAndMerge(mgr, "large")).merged).toBe(true);
+    expect(readFileSync(join(repo, "new.gguf")).subarray(-3).toString()).toBe("new");
+    expect(readFileSync(join(repo, "old.gguf")).subarray(-3).toString()).toBe("odd");
+    expect(git(repo, "ls-files", "-s", "new.gguf")).toMatch(onWindows ? /^100644 / : /^100755 /);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(git(repo, "fsck", "--no-dangling")).toBe("");
+  }, testLimit(60_000));
+
+  it.skipIf(onWindows)("leaves what it adds writable for a group that shares the project", async () => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "core.sharedRepository", "group");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "shared", repoPath: repo });
+    for (let i = 0; i < 20; i += 1) writeFileSync(join(wt.worktreePath, `${i}.txt`), `${i}\n`);
+    const made = Date.now();
+    expect((await approveAndMerge(mgr, "shared")).merged).toBe(true);
+    const objects = join(repo, ".git", "objects");
+    const added = readdirSync(objects)
+      .map((name) => lstatSync(join(objects, name)))
+      .filter((st) => st.birthtimeMs >= made);
+    expect(added.length).toBeGreaterThan(10);
+    for (const { mode } of added) expect(mode & 0o020).toBe(0o020);
+    expect(lstatSync(join(repo, ".git", "index")).mode & 0o020).toBe(0o020);
   }, testLimit(30_000));
 
   it("names text in UTF-16, which git takes for a binary file, and nothing that is one", async () => {
@@ -1490,13 +1609,28 @@ describe("a worker's copy and the worker", () => {
     expect(existsSync(note)).toBe(false);
   }, testLimit(30_000));
 
+  it("asks about the programs of the project also when it can't get a look at the copy", async () => {
+    const { repo, missions, panel, start } = await makeMissions();
+    await start("asked", script({ "a.txt": "a" }));
+    await missions.waitForMission("asked");
+    git(repo, "config", "filter.x.clean", "cat");
+    missions.inspectWorktreeDiff = () => Promise.reject(new Error("the clean filter failed"));
+    expect((await panel.getSnapshot()).isolatedWorktrees).toMatchObject([
+      {
+        missionId: "asked",
+        problem: "the clean filter failed",
+        laterPrograms: [{ name: "filter.x.clean", value: "cat" }],
+      },
+    ]);
+  }, testLimit(30_000));
+
   it("lists a copy it cannot read as such, instead of as one without changes", async () => {
     const { missions, panel, start } = await makeMissions();
     const copy = await start("broken", script({ "a.txt": "a" }));
     await missions.waitForMission("broken");
-    writeFileSync(join(copy, ".git"), "gitdir: /nowhere\n");
+    rewriteDotGit(join(copy, ".git"), "gitdir: /nowhere\n");
     const view = (await panel.getSnapshot()).isolatedWorktrees?.[0];
-    expect(view).toMatchObject({ missionId: "broken", diffDigest: "" });
+    expect(view).toMatchObject({ missionId: "broken", diffDigest: "", laterPrograms: [] });
     expect(view?.problem).toMatch(/git/);
     expect(existsSync(join(copy, "a.txt"))).toBe(true);
 

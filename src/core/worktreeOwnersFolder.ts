@@ -3,7 +3,12 @@ import type { Stats } from "node:fs";
 import { lstat, readlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { readSmallFile } from "./gitRepoSafety.ts";
-import { GIT_FILES_TIMEOUT_MS, type OwnRepository, type WorktreeGit } from "./worktreeGit.ts";
+import {
+  GIT_FILES_TIMEOUT_MS,
+  type CopyRecord,
+  type OwnRepository,
+  type WorktreeGit,
+} from "./worktreeGit.ts";
 import { lendSharedIndex } from "./worktreeIndex.ts";
 import {
   onDisk,
@@ -13,8 +18,12 @@ import {
   type GitPath,
 } from "./worktreeListing.ts";
 import { makeOwnRepository, sparseCheckoutOf } from "./worktreeOwnRepository.ts";
-import type { OpenCopy } from "./worktreeRecords.ts";
-import { filtersInPlace, programsNotIn, settingsNow } from "./worktreeSettings.ts";
+import {
+  filtersInPlace,
+  programsNotIn,
+  settingsNow,
+  type StartSettings,
+} from "./worktreeSettings.ts";
 
 /**
  * The owner's folder, for the calls that read or write files in it. A worker may have written in
@@ -29,12 +38,18 @@ const MAX_CHECKED_BYTES = 64 * 1024 * 1024;
 export const statOf = (root: string, path: GitPath): Promise<Stats | null> =>
   lstat(onDisk(root, path)).catch(() => null);
 
+/** The repository of a folder of his, and the settings to read and write its files by. */
+export interface OwnersProject {
+  record: Pick<CopyRecord, "commonDir">;
+  settings: StartSettings;
+}
+
 /** Makes that git folder, in `dir`, with `head` for the commit that his folder is on. */
 export async function openOwnersFolder(
   git: WorktreeGit,
   dir: string,
   repoRoot: string,
-  { record, settings }: OpenCopy,
+  { record, settings }: OwnersProject,
   head: string,
 ): Promise<OwnRepository> {
   const now = await settingsNow(git, repoRoot);
@@ -56,7 +71,7 @@ export async function openOwnersFolder(
     settings: {
       ...settings,
       config: [
-        ...filtersInPlace(settings.config, programsNotIn(now, new Set(settings.programs))).filter(
+        ...filtersInPlace(settings.config, programsNotIn(now, settings)).filter(
           ({ key }) => key !== "core.excludesfile",
         ),
         ...excludes,

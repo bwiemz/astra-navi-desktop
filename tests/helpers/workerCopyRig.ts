@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,13 @@ export async function makeRig(name = "repo"): Promise<Rig> {
         ...(gitExec ? { gitExec } : {}),
       }),
   };
+}
+
+/** Has a copy's own `.git` file say something else. */
+export function rewriteDotGit(dotGit: string, text: string): void {
+  // Git hides it on Windows, where a hidden file can be replaced but not written over.
+  rmSync(dotGit);
+  writeFileSync(dotGit, text);
 }
 
 export interface Trap {

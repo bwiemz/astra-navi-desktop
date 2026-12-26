@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, realpath, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isNetworkPath } from "./pathIdentity.ts";
@@ -15,19 +15,14 @@ import {
   isSensitivePath,
 } from "./riskRules.ts";
 import { isInsideDataDir } from "./transientDirs.ts";
-import {
-  GIT_FILES_TIMEOUT_MS,
-  WorktreeGit,
-  type CopyRecord,
-  type GitExecRunner,
-} from "./worktreeGit.ts";
-import { START_INDEX_SUFFIX } from "./worktreeIndex.ts";
+import { clearLeftover, removeCopy } from "./worktreeDeleting.ts";
+import { WorktreeGit, type GitExecRunner } from "./worktreeGit.ts";
 import { shortList } from "./worktreeListing.ts";
 import { makeCopy } from "./worktreeMaking.ts";
+import { MergeTurns } from "./worktreeMergeTurns.ts";
 import { CopyMerger } from "./worktreeMerging.ts";
 import { WorkerNotes, type NoteStore } from "./worktreeNotes.ts";
-import { VIEW_DIR_PREFIX } from "./worktreeOwnRepository.ts";
-import { CopyReader, KEPT_INDEX_SUFFIX, NOT_CARRIED_WHY, type CopyContent } from "./worktreeReading.ts";
+import { CopyReader, NOT_CARRIED_WHY, type CopyContent } from "./worktreeReading.ts";
 import {
   CopyRecords,
   hasControlChars,
@@ -50,12 +45,7 @@ import type {
   WorktreeMergeRequest,
   WorktreeMergeResult,
 } from "./worktreeTypes.ts";
-import {
-  WORKER_NOTE_SUFFIX,
-  WorktreeWorkers,
-  type StopAnswer,
-  type WorkerState,
-} from "./worktreeWorkers.ts";
+import { WorktreeWorkers, type StopAnswer, type WorkerState } from "./worktreeWorkers.ts";
 
 export type { GitExecRunner } from "./worktreeGit.ts";
 export type { NoteStore } from "./worktreeNotes.ts";
@@ -91,13 +81,11 @@ export type * from "./worktreeTypes.ts";
 const CROSS_PLATFORM_UNC_RE = /^(?:\\\\|\/\/)[^/\\]|^\/\/[?.]\/|^\/\?\?\//;
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TTL_MS = 10 * 60_000;
-const VIEW_DIR_LEFTOVER_MS = 60 * 60_000;
 /** How long a new copy may be without its start record. */
 const BEING_MADE_MS = 60_000;
 
-/** The files that go when the copy goes. */
-const BESIDE_A_COPY = [KEPT_INDEX_SUFFIX, START_INDEX_SUFFIX, WORKER_NOTE_SUFFIX];
-
+/** The reason of a cleanup that a merge does itself, as its last part. */
+const AFTER_MERGE = "post-merge";
 /** What git notes in a repository while something is under way that rules out a merge. */
 const UNFINISHED = [
   ["MERGE_HEAD", "merge"],
@@ -121,8 +109,8 @@ export interface MissionWorktreeManagerOptions {
   platform?: NodeJS.Platform;
   /**
    * Where a worker can't write, for what decides what is run on its files; null while there is
-   * no such place. What was not kept there is not taken from anywhere else: after a restart,
-   * programs that only the project's own settings name are then not used on a worker's files.
+   * no such place. Programs that only the project's own settings name are then not used on the
+   * files of a copy from an earlier run, until the owner has said that they are his.
    */
   notes?: () => NoteStore | null;
 }
@@ -187,7 +175,7 @@ export class MissionWorktreeManager {
   private readonly beingCreated = new Set<string>();
   private readonly consumedTokens = new Map<string, number>();
   private readonly workers = new WorktreeWorkers();
-  private lastMerge: Promise<unknown> = Promise.resolve();
+  private readonly turns: MergeTurns;
 
   constructor(options: MissionWorktreeManagerOptions) {
     if (typeof options.runtimeDir !== "string" || !isAbsolute(options.runtimeDir)) {
@@ -199,9 +187,11 @@ export class MissionWorktreeManager {
     this.now = options.now ?? (() => new Date());
     this.approvalSecret = options.approvalSecret ?? randomBytes(32);
     this.git = new WorktreeGit(options.gitExec);
-    this.records = new CopyRecords(this.git, new WorkerNotes(options.notes));
+    const notes = new WorkerNotes(options.notes);
+    this.records = new CopyRecords(this.git, notes);
     this.reader = new CopyReader(this.git, this.records);
-    this.merger = new CopyMerger(this.git, this.records);
+    this.merger = new CopyMerger(this.git, this.records, notes);
+    this.turns = new MergeTurns(this.merger);
     this.platform = options.platform ?? process.platform;
   }
 
@@ -395,14 +385,15 @@ export class MissionWorktreeManager {
         `The branch "${branch}" of an earlier job with this name already exists in ${repoRoot}, and may hold work. Give this job another name, or delete that branch with "git branch -D ${branch}" if you don't need it.`,
       );
     }
-    const made = await this.records.settingsForNewCopy(repoRoot, worktreesRoot);
+    await this.turns.settle(repoRoot);
+    const made = await this.records.settingsForNewCopy(repoRoot);
     try {
       await makeCopy(this.git, { repoRoot, worktreePath, branch, baseRef }, made);
     } catch (error) {
       // Nobody has worked in it, and what is left would stand in the way of the next try.
       const record = await recordOfCopy(worktreePath);
       if (record !== null) {
-        await this.removeCopy(repoRoot, worktreePath, record);
+        await removeCopy(this.git, repoRoot, worktreePath, record);
         await this.deleteBranch(repoRoot, branch);
       }
       throw error;
@@ -444,6 +435,10 @@ export class MissionWorktreeManager {
    * worktree entry.
    */
   async discoverOrphanedWorktrees(): Promise<MissionWorktreeInfo[]> {
+    // First of all what a merge left half done, also where the copy that it was from is gone.
+    for (const repoRoot of await this.merger.unsettled().catch(() => [])) {
+      await this.turns.settle(repoRoot);
+    }
     const base = join(this.runtimeDir, "git-worktrees");
     const baseStat = await lstat(base).catch(() => null);
     if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
@@ -460,28 +455,13 @@ export class MissionWorktreeManager {
 
     const discovered: MissionWorktreeInfo[] = [];
     for (const dirent of entries) {
-      if (dirent.isFile()) {
-        // What was kept beside a copy, when the copy's folder was deleted by hand.
-        const suffix = BESIDE_A_COPY.find((one) => dirent.name.endsWith(one));
-        const file = join(baseReal, dirent.name);
-        if (suffix && !existsSync(file.slice(0, -suffix.length))) {
-          await rm(file, { force: true }).catch(() => undefined);
-        }
-        continue;
-      }
+      if (await clearLeftover(baseReal, dirent, this.records)) continue;
       if (!dirent.isDirectory() || dirent.isSymbolicLink()) continue;
       const idFromFolder = missionIdOfCopy(dirent.name);
       if (idFromFolder !== null && isKnown(idFromFolder)) continue;
       const candidateRaw = join(baseReal, dirent.name);
       const candidateStat = await lstat(candidateRaw).catch(() => null);
       if (!candidateStat || candidateStat.isSymbolicLink() || !candidateStat.isDirectory()) {
-        continue;
-      }
-      if (dirent.name.startsWith(VIEW_DIR_PREFIX)) {
-        // Left by a look that a crash cut short; a look under way is far younger.
-        if (Date.now() - candidateStat.mtimeMs > VIEW_DIR_LEFTOVER_MS) {
-          await rm(candidateRaw, { recursive: true, force: true }).catch(() => undefined);
-        }
         continue;
       }
       const worktreePath = await realpath(candidateRaw).catch(() => resolve(candidateRaw));
@@ -589,6 +569,11 @@ export class MissionWorktreeManager {
     return this.validateRepoPath(mainFolder).catch(() => null);
   }
 
+  /** To be told when the app closes; waits for a merge under way, if not for long. */
+  close(waitMs?: number): Promise<void> {
+    return this.turns.close(waitMs);
+  }
+
   /** Re-registers a persisted active worktree after daemon/app restart if its folder still exists, resolving `baseCommit` from git if redacted. */
   async restoreWorktree(info: Omit<MissionWorktreeInfo, "baseCommit"> & { baseCommit?: string }): Promise<boolean> {
     if (info.state !== "active") return false;
@@ -639,7 +624,10 @@ export class MissionWorktreeManager {
     if (!entry || entry.state !== "active") {
       throw new Error(`No active isolated worktree found for mission "${missionId}".`);
     }
-    return (await this.reader.inspect(entry, false)).preview;
+    const cutShort = await this.turns.settle(entry.repoRoot);
+    const { preview } = await this.reader.inspect(entry, false);
+    if (cutShort === null) return preview;
+    return { ...preview, unifiedDiff: [`[${cutShort}]`, preview.unifiedDiff].join("\n").trimEnd() };
   }
 
   /**
@@ -699,10 +687,12 @@ export class MissionWorktreeManager {
     missionId: string,
     request: WorktreeMergeRequest = {},
   ): Promise<WorktreeMergeResult> {
-    // One at a time: two merges at once would each see the other's half-done work.
-    const merge = this.lastMerge.then(() => this.mergeNow(missionId, request));
-    this.lastMerge = merge.catch(() => undefined);
-    return merge;
+    return this.turns.merge(async () => {
+      const repoRoot = this.worktrees.get(missionId)?.repoRoot;
+      const result = await this.mergeNow(missionId, request);
+      if (result.merged && repoRoot !== undefined) await this.merger.endStep(repoRoot);
+      return result;
+    });
   }
 
   private async mergeNow(
@@ -855,6 +845,9 @@ export class MissionWorktreeManager {
       reason,
     });
 
+    const cutShort = await this.turns.settleNow(entry.repoRoot);
+    if (cutShort !== null) return refuse("dirty_base_repo", `Nothing was merged. ${cutShort}`);
+
     // Taken again, and kept: this very content is what gets merged, whatever is written after.
     let live: { preview: WorktreeDiffPreview; content: CopyContent };
     try {
@@ -982,14 +975,11 @@ export class MissionWorktreeManager {
       const safeMsg =
         rawMsg.replace(/[\r\n\0]+/g, " ").slice(0, 200) || `astra: mission ${entry.missionId}`;
       const commit = await this.merger.commitContent(entry, content, safeMsg);
+      const place = { head: preview.worktreeHead, onOwnBranch: preview.onOwnBranch };
       const recordInCopy = (): Promise<void> =>
-        this.merger.recordInCopy(
-          entry,
-          { head: preview.worktreeHead, onOwnBranch: preview.onOwnBranch },
-          commit,
-        );
+        this.merger.recordInCopy(entry, place, commit);
       const shown = { commit, listed: content.listed ?? "" };
-      const brought = await this.merger.bring(entry, shown, currentHeadRef || null);
+      const brought = await this.merger.bring(entry, shown, currentHeadRef || null, place);
       if (brought.kind === "failed") {
         return refuse(
           "git_error",
@@ -1065,7 +1055,7 @@ export class MissionWorktreeManager {
       const ownTip = await this.git.commitOf(entry.repoRoot, `refs/heads/${entry.branch}`);
       const keepBranch =
         ownTip !== null && !(await this.git.isAncestor(entry.repoRoot, ownTip, brought.commit));
-      const cleanup = await this.cleanupWorktree(missionId, { reason: "post-merge", keepBranch });
+      const cleanup = await this.cleanupWorktree(missionId, { reason: AFTER_MERGE, keepBranch });
       const keptReason = !cleanup.ok
         ? cleanup.reason
         : keepBranch
@@ -1118,8 +1108,12 @@ export class MissionWorktreeManager {
       };
     }
 
+    if (options.reason !== AFTER_MERGE) {
+      await this.turns.settle(entry.repoRoot);
+      await this.merger.giveUp(entry);
+    }
     const record = await this.records.recordToDelete(entry);
-    if (!(await this.removeCopy(entry.repoRoot, entry.worktreePath, record))) {
+    if (!(await removeCopy(this.git, entry.repoRoot, entry.worktreePath, record))) {
       return {
         ok: false,
         missionId,
@@ -1146,33 +1140,6 @@ export class MissionWorktreeManager {
     };
   }
 
-  /** Deletes a copy's folder and all that is noted beside it; false when the folder stays. */
-  private async removeCopy(
-    repoRoot: string,
-    worktreePath: string,
-    record: CopyRecord | null,
-  ): Promise<boolean> {
-    // Forced twice, or git keeps a copy its worker locked. The folder may also be gone already,
-    // or half made.
-    await this.git
-      .inProject(repoRoot, ["worktree", "remove", "--force", "--force", worktreePath], {
-        timeoutMs: GIT_FILES_TIMEOUT_MS,
-      })
-      .catch(() => undefined);
-    await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
-    if (existsSync(worktreePath)) return false;
-    // Only this copy's record: `git worktree prune` would also forget a worktree of the owner's
-    // that is on a disk he has taken out.
-    if (record !== null) {
-      await rm(record.adminDir, { recursive: true, force: true }).catch(() => undefined);
-      await rmdir(dirname(record.adminDir)).catch(() => undefined);
-    }
-    for (const suffix of BESIDE_A_COPY) {
-      await rm(`${worktreePath}${suffix}`, { force: true }).catch(() => undefined);
-    }
-    return true;
-  }
-
   private async deleteBranch(repoRoot: string, branch: string): Promise<boolean> {
     return hooksOff(this.git, repoRoot)
       .then((env) => this.git.inProject(repoRoot, ["branch", "-D", branch], { env }))
@@ -1195,6 +1162,12 @@ export class MissionWorktreeManager {
     if (!entry || !(await this.records.accept(entry, shown))) return false;
     this.reader.forgetAll();
     return true;
+  }
+
+  /** As `WorktreeDiffPreview.laterPrograms`, also for a copy that can't be looked at. */
+  async programsInQuestion(missionId: string): Promise<readonly ProgramSetting[]> {
+    const entry = this.worktrees.get(missionId);
+    return entry ? this.records.programsInQuestion(entry) : [];
   }
 
   /**

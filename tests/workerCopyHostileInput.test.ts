@@ -12,11 +12,12 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeCowUnifiedDiff } from "../src/core/buildFixCowSandbox.ts";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
-import { runGit } from "../src/core/worktreeGit.ts";
+import { noHooksFolder, runGit } from "../src/core/worktreeGit.ts";
+import { isOddEncoding } from "../src/core/worktreeLanding.ts";
 import { filtersForCopy } from "../src/core/worktreeSettings.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import {
@@ -28,6 +29,7 @@ import {
   makeTrap,
   onWindows,
   removeRigs,
+  rewriteDotGit,
   type Trap,
 } from "./helpers/workerCopyRig.ts";
 
@@ -396,7 +398,7 @@ describe("a git repository inside a worker's copy", () => {
 
 describe("the copy's own .git file", () => {
   const tampering: Array<[string, (dotGit: string, planted: string) => void]> = [
-    ["leads to a repository of the worker's", (dotGit, planted) => writeFileSync(dotGit, `gitdir: ${planted}\n`)],
+    ["leads to a repository of the worker's", (dotGit, planted) => rewriteDotGit(dotGit, `gitdir: ${planted}\n`)],
     [
       "is that repository",
       (dotGit, planted) => {
@@ -494,12 +496,14 @@ describe("git settings that a worker changed in the project", () => {
     const withoutHooks: string[] = [];
     let copy = "";
     const mgr = manager((args, options) => {
-      const name = ["worktree", "merge", "update-ref", "branch"].find((one) => args.includes(one));
+      const name = ["worktree", "reset", "merge", "update-ref", "branch"].find((one) =>
+        args.includes(one),
+      );
       if (name !== undefined && !args.includes("remove") && !args.includes("--no-ff")) {
         // A git folder of our own has settings of its own, and those name none.
         const { GIT_DIR: own, GIT_OBJECT_DIRECTORY: objects } = options.env ?? {};
         const off = own && objects
-          ? !/hook/i.test(readFileSync(join(own, "config"), "utf8"))
+          ? !/^\[hook /im.test(readFileSync(join(own, "config"), "utf8"))
           : Object.values(options.env ?? {}).includes("hook.of the = worker's.enabled");
         (off ? withoutHooks : callsWithHooks).push(name);
         // Written meanwhile, so the copy stays, and is told what was merged.
@@ -511,18 +515,55 @@ describe("git settings that a worker changed in the project", () => {
     copy = first.worktreePath;
     writeFileSync(join(copy, "app.txt"), "hello v2\n");
     expect(callsWithHooks.splice(0)).toEqual(["worktree"]);
-    // Git from 2.54 on starts these; the switch for a whole event came later.
+    expect(withoutHooks.splice(0)).toEqual(["reset"]);
+    // Git from 2.54 on starts these; the switch for a whole event came later, and counts no more
+    // once a hook has the event's name.
     const section = "hook.of the = worker's";
     git(repo, "config", `${section}.command`, trap.command("hook"));
     for (const event of ["reference-transaction", "post-checkout", "post-merge", "post-index-change"])
       git(repo, "config", "--add", `${section}.event`, event);
+    git(repo, "config", "hook.reference-transaction.command", trap.command("like the event"));
     expect(await approveAndMerge(mgr, "first")).toMatchObject({ merged: true, cleanedUp: false });
     expect((await mgr.inspectWorktreeDiff("first")).changedFiles).toEqual(["late.txt"]);
     expect(await mgr.cleanupWorktree("first")).toMatchObject({ deletedBranch: true });
     await mgr.createWorktree({ missionId: "second", repoPath: repo });
     expect(callsWithHooks).toEqual([]);
-    expect(withoutHooks).toEqual(["merge", "update-ref", "update-ref", "branch", "worktree"]);
+    expect(withoutHooks).toEqual([
+      "merge",
+      "update-ref",
+      "update-ref",
+      "branch",
+      "worktree",
+      "reset",
+    ]);
     expect(trap.ran()).toEqual([]);
+  }, testLimit(40_000));
+
+  it("leaves no folder for hooks that Git LFS could write its own to", () => {
+    const folder = noHooksFolder("win32", "C:\\Astra\\Astra.exe");
+    // Without a drive, LFS takes it for one inside the work tree.
+    expect(win32.parse(folder).root).toBe("C:\\");
+    expect(() => mkdirSync(noHooksFolder("win32", process.execPath), { recursive: true })).toThrow();
+    expect(noHooksFolder("linux", process.execPath)).toBe("/dev/null");
+  });
+
+  it("moves no branch while one of them has a name that can't be switched off", async () => {
+    const { repo, manager } = await makeRig();
+    const trap = makeTrap(dirname(repo));
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "bytes", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
+    const config = join(repo, ".git", "config");
+    const before = readFileSync(config);
+    const lines = `"]\n\tcommand = ${JSON.stringify(trap.command("hook"))}\n\tevent = reference-transaction\n[hook "reference-transaction"]\n\tcommand = true\n`;
+    writeFileSync(config, Buffer.concat([before, Buffer.from('[hook "\xff', "latin1"), Buffer.from(lines)]));
+    const says = /hook whose name is not readable text.*Take its lines out of the file "\.git\/config"/s;
+    expect((await approveAndMerge(mgr, "bytes")).reason).toMatch(says);
+    await expect(mgr.createWorktree({ missionId: "next", repoPath: repo })).rejects.toThrow(says);
+    expect(trap.ran()).toEqual([]);
+    writeFileSync(config, before);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect((await approveAndMerge(mgr, "bytes")).merged).toBe(true);
   }, testLimit(40_000));
 
   it("merges two sides of a file as the project says, but with no program the worker named", async () => {
@@ -537,6 +578,7 @@ describe("git settings that a worker changed in the project", () => {
     git(repo, "config", "merge.own.driver", `${owners.command("own")} </dev/null; cat %B > %A`);
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "sides", repoPath: repo });
+    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
     git(wt.worktreePath, "config", "merge.keep.driver", `${trap.command("keep")} </dev/null`);
     writeFileSync(join(wt.worktreePath, "docs", "CHANGES"), "first\nworker\n");
     writeFileSync(join(wt.worktreePath, "b.own"), "worker\n");
@@ -552,7 +594,6 @@ describe("git settings that a worker changed in the project", () => {
     expect(git(repo, "fsck", "--no-reflogs", "--lost-found")).toBe("");
 
     // Without the worker's program the file is merged as text, and that ends in a conflict.
-    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
     writeFileSync(join(next.worktreePath, "a.lock"), "worker\n");
     writeFileSync(join(repo, "a.lock"), "owner\n");
     commitAll(repo, "the owner's lock");
@@ -566,7 +607,7 @@ describe("git settings that a worker changed in the project", () => {
   it("merges into the owner's folder, wherever the settings say that his files are", async () => {
     const { repo, manager } = await makeRig();
     const other = join(repo, "..", "other");
-    git(dirname(repo), "clone", "-q", repo, other);
+    git(dirname(repo), "clone", "-q", "-c", "core.autocrlf=false", repo, other);
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "where", repoPath: repo });
     writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
@@ -576,7 +617,7 @@ describe("git settings that a worker changed in the project", () => {
     expect(readFileSync(join(other, "app.txt"), "utf8")).toBe("hello v1\n");
   }, testLimit(30_000));
 
-  it("runs no filter it set up, neither here nor in the next copy, and uses the owner's own", async () => {
+  it("runs no filter it set up, neither here nor in the copy of another, and uses the owner's own", async () => {
     const { repo, manager } = await makeRig();
     const trap = makeTrap(dirname(repo));
     const owners = makeTrap(join(repo, "..", "copies"));
@@ -585,6 +626,7 @@ describe("git settings that a worker changed in the project", () => {
     commitAll(repo, "a filter of the owner's");
     const mgr = manager();
     const wt = await mgr.createWorktree({ missionId: "filter", repoPath: repo });
+    const other = await mgr.createWorktree({ missionId: "other", repoPath: repo });
     const at = (name: string): string => join(wt.worktreePath, name);
     writeFileSync(at("a.own"), "through the owner's filter\n");
     await mgr.inspectWorktreeDiff("filter");
@@ -600,10 +642,8 @@ describe("git settings that a worker changed in the project", () => {
     expect(diff.unifiedDiff).toContain("+b");
     expect(diff.unifiedDiff).toContain("filter.planted.clean");
     expect((await approveAndMerge(mgr, "filter")).blockedBy).toBe("incomplete_copy");
-    // Making a copy fills files in through filters too.
-    const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
-    writeFileSync(join(next.worktreePath, "c.own"), "c\n");
-    await mgr.inspectWorktreeDiff("next");
+    writeFileSync(join(other.worktreePath, "c.own"), "c\n");
+    expect((await mgr.inspectWorktreeDiff("other")).unreadableFiles).toEqual(["c.own"]);
     expect(trap.ran()).toEqual([]);
 
     // Taken out again by the owner, the work can be merged.
@@ -621,23 +661,35 @@ describe("git settings that a worker changed in the project", () => {
     // The folder's name goes into a command line.
     const { repo, manager } = await makeRig("own er's 100%f $HOME");
     const trap = makeTrap(dirname(repo));
+    let ranBefore: string[] | null = null;
     mkdirSync(join(repo, "tools"));
     writeFileSync(join(repo, "tools", "strip.sh"), "tr a-z A-Z\n");
     git(repo, "config", "filter.strip.clean", "sh tools/strip.sh");
     writeFileSync(join(repo, ".gitattributes"), "*.nb filter=strip\n");
     writeFileSync(join(repo, "a.nb"), "a\n");
     commitAll(repo, "a filter in the project");
-    const mgr = manager();
+    const mgr = manager((args, options) => {
+      if (args.some((arg) => arg.endsWith(": Fast-forward"))) ranBefore = trap.ran();
+      return runGit(args, options);
+    });
     const wt = await mgr.createWorktree({ missionId: "tool", repoPath: repo });
     const at = (name: string): string => join(wt.worktreePath, name);
     writeFileSync(at("tools/strip.sh"), `${trap.command("strip")}\n`);
     writeFileSync(at("a.nb"), "changed\n");
     const diff = await mgr.inspectWorktreeDiff("tool");
-    expect(diff).toMatchObject({ changedFiles: ["a.nb", "tools/strip.sh"], unreadableFiles: [] });
-    expect(diff.unifiedDiff).toContain("+changed");
+    expect(diff).toMatchObject({
+      changedFiles: ["a.nb", "tools/strip.sh"],
+      unreadableFiles: [],
+      cutFiles: [],
+    });
+    // Nothing turns it back on its way to the owner's disk, so this is what will be there.
+    expect(diff.unifiedDiff).toContain("+CHANGED");
     expect((await approveAndMerge(mgr, "tool")).merged).toBe(true);
     expect(git(repo, "show", "HEAD:a.nb")).toBe("CHANGED");
-    expect(trap.ran()).toEqual([]);
+    expect(readFileSync(join(repo, "a.nb"), "utf8")).toBe("CHANGED\n");
+    // From then on the worker's version is the project's, approved and merged. Whichever git comes
+    // to the file next starts it, such as in the look for work that came after the merge.
+    expect(ranBefore).toEqual([]);
   }, testLimit(40_000));
 
   it("runs no filter that is told a file's name, and names the files that need it", async () => {
@@ -1030,6 +1082,122 @@ describe("the copy a build is repaired in", () => {
     });
     expect(trap.ran()).toEqual([]);
   }, testLimit(30_000));
+});
+
+describe("a file that git writes to the disk in another form than it keeps", () => {
+  const command = 'touch "$1"';
+  it.each<[string, string, string | Buffer, RegExp]>([
+    [
+      "another encoding",
+      "*.sh working-tree-encoding=UTF-7\n",
+      `usage=+ACI-\n${command}\n+ACI-\n`,
+      /^usage\+AD0AIg\n/,
+    ],
+    ["other line ends", "*.sh eol=crlf\n", `echo a \\\n  ${command} #\n`, /\r\n/],
+    ["the number of the file in it", "*.sh ident\n", `# $Id$\n${command}\n`, /\$Id: [0-9a-f]{40}/],
+    ["a filter of the owner's", "*.sh filter=swap\n", `# ${command}\n`, /^! /],
+  ])("is named when a worker's .gitattributes asks for %s", async (_what, rule, content, lands) => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "filter.swap.clean", "tr '!' '#'");
+    git(repo, "config", "filter.swap.smudge", "tr '#' '!'");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "form", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, ".gitattributes"), rule);
+    writeFileSync(join(wt.worktreePath, "run.sh"), content);
+    writeFileSync(join(wt.worktreePath, "n.txt"), "n\n");
+    const diff = await mgr.inspectWorktreeDiff("form");
+    expect(diff).toMatchObject({ truncated: true, cutFiles: ["run.sh"], unreadableFiles: [] });
+    expect(diff.unifiedDiff).toMatch(/to your disk in another form than they are shown.*: run\.sh\]/);
+    expect(await approveAndMerge(mgr, "form")).toMatchObject({
+      merged: false,
+      blockedBy: "diff_truncated",
+      reason: expect.stringContaining("run.sh") as unknown,
+    });
+    expect(existsSync(join(repo, "run.sh"))).toBe(false);
+    expect((await approveAndMerge(mgr, "form", { mergeNotShownInFull: true })).merged).toBe(true);
+    // Only the word of the owner put something else there than the diff had.
+    expect(readFileSync(join(repo, "run.sh"), "utf8")).toMatch(lands);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  }, testLimit(40_000));
+
+  it("is named for an encoding that hides text, also when the project itself asks for it", async () => {
+    const { repo, manager } = await makeRig();
+    writeFileSync(join(repo, ".gitattributes"), "*.sh working-tree-encoding=UTF-7\n");
+    commitAll(repo, "attributes");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "odd", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "run.sh"), "usage=+ACI-\n");
+    expect((await mgr.inspectWorktreeDiff("odd")).cutFiles).toEqual(["run.sh"]);
+  }, testLimit(30_000));
+
+  it("is told from one whose encoding keeps plain letters as they are", () => {
+    for (const name of ["UTF-16", "utf-16le-bom", "UTF-32", "windows-1252", "SJIS", "CP437", "cp932"])
+      expect(isOddEncoding(name), name).toBe(false);
+    for (const name of ["UTF-7", "UTF-7-IMAP", "IBM037", "CP1026", "ISO-2022-JP", "HZ", "ISO646-DK"])
+      expect(isOddEncoding(name), name).toBe(true);
+  });
+
+  it("is merged as ever when the owner has his files that way, or it comes out as shown", async () => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "filter.caps.clean", "tr a-z A-Z");
+    git(repo, "config", "filter.caps.smudge", "tr A-Z a-z");
+    writeFileSync(
+      join(repo, ".gitattributes"),
+      "*.bat eol=crlf\n*.ini working-tree-encoding=UTF-16LE-BOM\n*.c ident\n",
+    );
+    commitAll(repo, "attributes");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "his", repoPath: repo });
+    const at = (name: string): string => join(wt.worktreePath, name);
+    writeFileSync(at("a.bat"), "echo a\r\n");
+    writeFileSync(at("b.ini"), Buffer.from("\ufeffb=1\n", "utf16le"));
+    writeFileSync(at("c.c"), "/* $Id$ */\n");
+    writeFileSync(at("d.caps"), "through the filter\n");
+    writeFileSync(at("sub.txt"), "text\n");
+    writeFileSync(
+      at(".gitattributes"),
+      `${readFileSync(at(".gitattributes"), "utf8")}*.caps filter=caps\n*.txt text eol=lf\n`,
+    );
+    const diff = await mgr.inspectWorktreeDiff("his");
+    expect(diff).toMatchObject({ truncated: false, cutFiles: [], unreadableFiles: [] });
+    for (const line of ["+echo a", "+b=1", "+through the filter"])
+      expect(diff.unifiedDiff).toContain(line);
+    expect((await approveAndMerge(mgr, "his")).merged).toBe(true);
+    expect(readFileSync(join(repo, "a.bat"), "utf8")).toBe("echo a\r\n");
+    expect(readFileSync(join(repo, "b.ini"), "utf16le")).toBe("\ufeffb=1\n");
+    expect(readFileSync(join(repo, "d.caps"), "utf8")).toBe("through the filter\n");
+  }, testLimit(40_000));
+});
+
+describe.skipIf(onWindows)("a pipe where git looks for its rules", () => {
+  it.each([".gitattributes", "sub/.gitignore"])("is named at once, and never opened: %s", async (name) => {
+    const { repo, manager } = await makeRig();
+    mkdirSync(join(repo, "sub"));
+    writeFileSync(join(repo, "sub", "a.txt"), "a\n");
+    commitAll(repo, "a folder");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "pipe", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "sub", "a.txt"), "b\n");
+    // Git ignores this folder, and what is in it holds nobody up.
+    mkdirSync(join(wt.worktreePath, "out"));
+    execFileSync("mkfifo", [join(wt.worktreePath, name), join(wt.worktreePath, "out", ".gitignore")]);
+    const says = `${name}: not a file, but something that git would wait at for good`;
+    await expect(mgr.inspectWorktreeDiff("pipe")).rejects.toThrow(says);
+    await expect(mgr.inspectWorktreeDiff("pipe")).rejects.toThrow(wt.worktreePath);
+    rmSync(join(wt.worktreePath, name));
+    expect((await mgr.inspectWorktreeDiff("pipe")).changedFiles).toEqual(["sub/a.txt"]);
+    expect((await approveAndMerge(mgr, "pipe")).merged).toBe(true);
+    expect(readFileSync(join(repo, "sub", "a.txt"), "utf8")).toBe("b\n");
+  }, testLimit(25_000));
+
+  it("does not keep the copy from being discarded", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "pipe", repoPath: repo });
+    execFileSync("mkfifo", [join(wt.worktreePath, ".gitattributes")]);
+    expect((await mgr.cleanupWorktree("pipe")).ok).toBe(true);
+    expect(existsSync(wt.worktreePath)).toBe(false);
+  }, testLimit(25_000));
 });
 
 describe("the copy a build is repaired in, of a project with a filter", () => {

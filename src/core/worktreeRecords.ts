@@ -1,17 +1,13 @@
 import { existsSync } from "node:fs";
-import { lstat, readdir, realpath, writeFile } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { readSmallFile } from "./gitRepoSafety.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { isInside } from "./riskRules.ts";
 import type { CopyRecord, WorktreeGit } from "./worktreeGit.ts";
 import { keepStartIndex, letIndexAge } from "./worktreeIndex.ts";
-import {
-  NOTHING_NOTED,
-  type CopyNote,
-  type StartIndex,
-  type WorkerNotes,
-} from "./worktreeNotes.ts";
+import type { CopyNote, MergeStep, StartIndex, WorkerNotes } from "./worktreeNotes.ts";
+import type { OwnersProject } from "./worktreeOwnersFolder.ts";
 import {
   filtersForCopy,
   fingerprint,
@@ -182,17 +178,15 @@ export interface OpenCopy {
   index: StartIndex | null;
 }
 
+/** A copy, and the project it is one of. */
+export type CopyFolders = Pick<MissionWorktreeInfo, "repoRoot" | "worktreePath">;
+
 /** What a new copy is made with. */
 export interface NewCopySettings {
   settings: StartSettings;
-  /** All that git goes by in the project, but for what is in `doubtful`. */
+  /** All that git goes by in the project. */
   all: readonly ScopedSetting[];
-  /** The programs that may be another worker's. */
-  doubtful: readonly ProgramSetting[];
 }
-
-const prints = (some: readonly ProgramSetting[]): string[] =>
-  some.map(({ name, value }) => fingerprint({ key: name, value }));
 
 /** Keeps the records of the copies this run of the app knows, by their folder. */
 export class CopyRecords {
@@ -206,65 +200,15 @@ export class CopyRecords {
   }
 
   /**
-   * To be asked before the copy is made: afterwards its worker may have changed the settings. A
-   * program that they name now may already be the work of another one, and stays off until the
-   * owner has said that it is his (`accept`) or has removed it: one that came up while there was
-   * a copy, and, when there is a copy of which nothing is noted, each that only the repository
-   * itself names. `copies` is the folder the copies are in.
+   * To be asked before the copy is made: afterwards its worker may have changed the settings. All
+   * that they say now counts, as it does for the owner's own git. Else a filter that he set up
+   * while an earlier copy was waiting would be missing in each one after it.
    */
-  async settingsForNewCopy(repoRoot: string, copies: string): Promise<NewCopySettings> {
+  async settingsForNewCopy(repoRoot: string): Promise<NewCopySettings> {
     const commonDir = await this.git.commonDirOf(repoRoot);
     if (commonDir === null) throw new Error(`"${repoRoot}" is not a valid git repository.`);
-    const [now, notes] = await Promise.all([settingsNow(this.git, repoRoot), this.notes.read()]);
-    const { suspects, accepted } = notes.projects.get(commonDir) ?? NOTHING_NOTED;
-    const noted = [...notes.copies].filter(([, copy]) => copy.commonDir === commonDir);
-    const inGit = await this.copiesIn(commonDir, copies);
-    const isAllNoted = inGit.every((copy) => notes.copies.has(copy));
-    const isKnown = (one: ScopedSetting): boolean => {
-      const print = fingerprint(one);
-      if (!startsProgram(one) || accepted.includes(print)) return true;
-      if (suspects.includes(print) || (one.local && !isAllNoted)) return false;
-      return noted.every(([, copy]) => copy.settings.programs.includes(print));
-    };
-    const all = now.filter(isKnown);
-    // One whose folder was deleted by hand stays in git's list, and would be one without a note.
-    const gone = noted
-      .map(([copy]) => copy)
-      .filter((copy) => !existsSync(copy) && !inGit.includes(copy));
-    const unknown = now.filter((one) => !isKnown(one)).map(fingerprint);
-    if (gone.length > 0 || unknown.some((print) => !suspects.includes(print))) {
-      await this.noteSuspects(commonDir, now, unknown, gone);
-    }
-    const settings = await startSettings(this.git, repoRoot, commonDir, all);
-    return { settings, all, doubtful: programsNotIn(now, new Set(settings.programs)) };
-  }
-
-  /** The copies of a project that git knows of, by their folder. */
-  private async copiesIn(commonDir: string, copies: string): Promise<string[]> {
-    const places = (await recordsIn(commonDir)).map((record) =>
-      pathIn(join(record.adminDir, "gitdir"), ""),
-    );
-    return (await Promise.all(places))
-      .filter((place) => place !== null)
-      .map((place) => dirname(place))
-      .filter((copy) => dirname(copy) === copies);
-  }
-
-  /** Also forgets `gone` copies, and the suspects that the settings no longer name. */
-  private async noteSuspects(
-    commonDir: string,
-    now: readonly ScopedSetting[],
-    found: readonly string[],
-    gone: readonly string[],
-  ): Promise<void> {
-    const named = new Set(now.filter(startsProgram).map(fingerprint));
-    await this.notes.change((notes) => {
-      const { suspects, accepted } = notes.projects.get(commonDir) ?? NOTHING_NOTED;
-      const all = [...new Set([...suspects, ...found])].filter((print) => named.has(print));
-      if (all.length + accepted.length === 0) notes.projects.delete(commonDir);
-      else notes.projects.set(commonDir, { suspects: all, accepted });
-      for (const copy of gone) notes.copies.delete(copy);
-    });
+    const all = await settingsNow(this.git, repoRoot);
+    return { settings: await startSettings(this.git, repoRoot, commonDir, all), all };
   }
 
   /**
@@ -283,6 +227,7 @@ export class CopyRecords {
     this.known.set(worktreePath, { record, settings, index });
     const note: CopyNote = { commonDir: record.commonDir, settings, index };
     await this.notes.change((notes) => {
+      for (const copy of notes.copies.keys()) if (!existsSync(copy)) notes.copies.delete(copy);
       notes.copies.set(worktreePath, note);
     });
     // The worker can do without it; only a crash would miss it.
@@ -294,7 +239,7 @@ export class CopyRecords {
   }
 
   /** What is needed to read a copy. Its own `.git` must still be the file that git made. */
-  async open(entry: MissionWorktreeInfo): Promise<OpenCopy> {
+  async open(entry: CopyFolders): Promise<OpenCopy> {
     const { worktreePath, repoRoot } = entry;
     const known = this.known.get(worktreePath);
     const record = await recordOfCopy(worktreePath);
@@ -310,37 +255,51 @@ export class CopyRecords {
       );
     }
     if (known) return known;
-    const { copies, projects } = await this.notes.read();
+    const { copies, isKnown } = await this.notes.read();
     const note = copies.get(worktreePath);
-    const opened =
-      note?.commonDir === record.commonDir
-        ? { record, settings: note.settings, index: note.index }
-        : {
-            record,
-            settings: await this.guessSettings(repoRoot, projects.get(record.commonDir)),
-            index: null,
-          };
+    if (note?.commonDir === record.commonDir) {
+      const opened = { record, settings: note.settings, index: note.index };
+      this.known.set(worktreePath, opened);
+      return opened;
+    }
+    const opened = { record, settings: await this.guessSettings(repoRoot, isKnown), index: null };
+    if (!isKnown) return opened;
     this.known.set(worktreePath, opened);
+    await this.notes.change((notes) => {
+      if (notes.copies.has(worktreePath)) return;
+      const { settings, index } = opened;
+      notes.copies.set(worktreePath, { commonDir: record.commonDir, settings, index });
+    });
     return opened;
   }
 
   /**
-   * For a copy of which nothing is noted: one from an older version of the app, or whose notes
-   * are lost. A program that only the repository itself names may be the worker's.
+   * For a copy of which nothing is noted: one from an older version of the app, or whose note is
+   * lost. What the project's settings say now then counts as its start, as it did in that version.
+   * While nobody can say whether there is a note (`isCertain`), a program that only the repository
+   * itself names may be the worker's, and stays off until the owner has said that it is his.
    */
-  private async guessSettings(
-    repoRoot: string,
-    { suspects, accepted } = NOTHING_NOTED,
-  ): Promise<StartSettings> {
+  private async guessSettings(repoRoot: string, isCertain: boolean): Promise<StartSettings> {
     const commonDir = await this.git.commonDirOf(repoRoot);
     if (commonDir === null) throw new Error(`"${repoRoot}" is not a valid git repository.`);
-    const known = (await settingsNow(this.git, repoRoot)).filter((one) => {
-      const print = fingerprint(one);
-      return (
-        !startsProgram(one) || accepted.includes(print) || (!one.local && !suspects.includes(print))
-      );
-    });
+    const known = (await settingsNow(this.git, repoRoot)).filter(
+      (one) => isCertain || !one.local || !startsProgram(one),
+    );
     return startSettings(this.git, repoRoot, commonDir, known);
+  }
+
+  /** What a merge from a copy goes by that may not be there any more. */
+  async projectOf(repoRoot: string, from: MergeStep): Promise<OwnersProject> {
+    const { copies } = await this.notes.read();
+    const settings =
+      copies.get(from.worktreePath)?.settings ?? (await this.guessSettings(repoRoot, true));
+    return { record: { commonDir: from.commonDir }, settings };
+  }
+
+  /** The programs that the project's settings name, and that are not used on the copy's files. */
+  async programsInQuestion(entry: MissionWorktreeInfo): Promise<ProgramSetting[]> {
+    const { settings } = await this.open(entry);
+    return programsNotIn(await settingsNow(this.git, entry.repoRoot), settings);
   }
 
   /**
@@ -348,26 +307,22 @@ export class CopyRecords {
    * Returns false when his settings name others by now.
    */
   async accept(entry: MissionWorktreeInfo, shown: readonly ProgramSetting[]): Promise<boolean> {
-    const { record, settings } = await this.open(entry);
+    const opened = await this.open(entry);
     const now = await settingsNow(this.git, entry.repoRoot);
-    const later = programsNotIn(now, new Set(settings.programs));
+    const later = programsNotIn(now, opened.settings);
     const isSame =
       later.length === shown.length &&
       later.every((one, i) => one.name === shown[i]?.name && one.value === shown[i].value);
     if (!isSame) return false;
-    const { commonDir } = record;
-    const his = new Set(prints(later));
+    const { commonDir } = opened.record;
+    const his = new Set(later.map(({ name, value }) => fingerprint({ key: name, value })));
     await this.notes.change((notes) => {
-      const { suspects, accepted } = notes.projects.get(commonDir) ?? NOTHING_NOTED;
-      notes.projects.set(commonDir, {
-        suspects: suspects.filter((print) => !his.has(print)),
-        accepted: [...new Set([...accepted, ...his])],
-      });
       for (const [copy, note] of notes.copies) {
         if (note.commonDir !== commonDir) continue;
         notes.copies.set(copy, { ...note, settings: withAccepted(note.settings, now, his) });
       }
     });
+    this.known.set(entry.worktreePath, opened);
     for (const [copy, open] of this.known) {
       if (open.record.commonDir !== commonDir) continue;
       this.known.set(copy, { ...open, settings: withAccepted(open.settings, now, his) });
@@ -375,25 +330,21 @@ export class CopyRecords {
     return true;
   }
 
-  /**
-   * To be told when a copy was deleted: the programs that came up while it was there stay off in
-   * the project's later copies as well.
-   */
-  async forget(entry: MissionWorktreeInfo): Promise<void> {
-    const { worktreePath, repoRoot } = entry;
-    const commonDir = await this.git.commonDirOf(repoRoot);
-    if (commonDir === null) return;
-    const { copies, projects } = await this.notes.read();
-    const known = this.known.get(worktreePath);
+  /** To be told when a copy was deleted. */
+  async forget({ worktreePath }: Pick<CopyFolders, "worktreePath">): Promise<void> {
     this.known.delete(worktreePath);
-    const settings =
-      known?.settings ??
-      copies.get(worktreePath)?.settings ??
-      (await this.guessSettings(repoRoot, projects.get(commonDir)));
-    const accepted = projects.get(commonDir)?.accepted ?? [];
-    const now = await settingsNow(this.git, repoRoot);
-    const later = programsNotIn(now, new Set([...settings.programs, ...accepted]));
-    await this.noteSuspects(commonDir, now, prints(later), [worktreePath]);
+    await this.notes.change((notes) => {
+      notes.copies.delete(worktreePath);
+    });
+  }
+
+  /** Finishes what is left to do for a copy whose folder was taken away when the app ended. */
+  async forgetGone(worktreePath: string): Promise<void> {
+    const note = (await this.notes.read()).copies.get(worktreePath);
+    if (!note) return;
+    const record = await findRecord(note.commonDir, worktreePath);
+    if (record) await rm(record.adminDir, { recursive: true, force: true }).catch(() => undefined);
+    await this.forget({ worktreePath });
   }
 
   /** The record of a copy that is to be deleted, whatever its worker did to it. */

@@ -40,7 +40,9 @@ export interface LaterSettings {
 
 /** Nothing on fetching or showing is here: neither is done with these settings. */
 const FILE_SETTING =
-  /^(?:core\.(?:autocrlf|eol|safecrlf|checkroundtripencoding|filemode|symlinks|ignorecase|precomposeunicode|protecthfs|protectntfs|trustctime|checkstat|longpaths|excludesfile)|filter\..+|merge\..+|diff\.(?:renames|renamelimit|algorithm)|lfs\..+|commit\.gpgsign|user\.signingkey|gpg\..+|i18n\.commitencoding)$/;
+  /^(?:core\.(?:autocrlf|eol|safecrlf|checkroundtripencoding|filemode|symlinks|ignorecase|precomposeunicode|protecthfs|protectntfs|trustctime|checkstat|longpaths|excludesfile|sharedrepository)|filter\..+|merge\..+|diff\.(?:renames|renamelimit|algorithm)|lfs\..+|commit\.gpgsign|user\.signingkey|gpg\..+|i18n\.commitencoding)$/;
+
+const FILTER_PARTS: readonly string[] = ["clean", "smudge", "process"];
 
 const PROGRAM_SETTING =
   /^(?:core\.(?:fsmonitor|hookspath|pager|editor|sshcommand|askpass|gitproxy|alternaterefscommand)|sequence\.editor|pager\..+|credential\.(?:.+\.)?helper|filter\..+\.(?:clean|smudge|process)|diff\.(?:external|.+\.(?:command|textconv))|merge\..+\.driver|(?:difftool|mergetool|guitool|browser|man|trailer)\..+\.(?:cmd|command|path)|gpg\.(?:.+\.)?(?:program|defaultkeycommand)|remote\..+\.(?:uploadpack|receivepack|vcs)|uploadpack\.packobjectshook|gc\.recentobjectshook|interactive\.difffilter|lfs\.(?:extension|customtransfer)\..+|hook\..+\.command|include(?:if\..+)?\.path)$/i;
@@ -174,6 +176,30 @@ export function asSettings(value: unknown): StartSettings | null {
   return { config, programs, attributes, exclude, userAttributes };
 }
 
+/**
+ * The project's settings as they are now, for a look at the owner's own folder: his git goes by
+ * these. Only the programs that `start` does not know are left out, and with them their filters,
+ * and Git LFS keeps nothing in a place that somebody named since.
+ */
+export async function presentSettings(
+  git: WorktreeGit,
+  repoRoot: string,
+  commonDir: string,
+  start: StartSettings,
+): Promise<{ settings: StartSettings; withoutFilters: ReadonlySet<string> }> {
+  const now = await settingsNow(git, repoRoot);
+  const later = programsNotIn(now, start);
+  const withoutFilters = filtersOf(later);
+  const known: GitSetting[] = now.filter(
+    ({ key, value }) =>
+      key !== "lfs.storage" &&
+      !withoutFilters.has(filterOf(key) ?? "") &&
+      !later.some((one) => one.name === key && one.value === value),
+  );
+  known.push(...start.config.filter(({ key }) => key === "lfs.storage"));
+  return { settings: await startSettings(git, repoRoot, commonDir, known), withoutFilters };
+}
+
 /** What the project's settings say now that they did not at `start`. */
 export async function laterSettings(
   git: WorktreeGit,
@@ -185,9 +211,10 @@ export async function laterSettings(
     settingsNow(git, repoRoot),
     filesNow(git, repoRoot, commonDir),
   ]);
+  const programs = programsNotIn(now, start);
   return {
-    programs: programsNotIn(now, new Set(start.programs)),
-    filters: changedFilters(now, start),
+    programs,
+    filters: filtersOf(programs),
     others: [
       files.attributes === start.attributes ? "" : ".git/info/attributes",
       files.userAttributes === start.userAttributes ? "" : "the attributes file of your account",
@@ -196,16 +223,27 @@ export async function laterSettings(
   };
 }
 
-/** The programs that `now` names, but for those with a fingerprint in `known`. */
-export function programsNotIn(
-  now: readonly GitSetting[],
-  known: ReadonlySet<string>,
-): ProgramSetting[] {
-  const others = now.filter((one) => startsProgram(one) && !known.has(fingerprint(one)));
+/**
+ * The programs that `now` names and `start` did not, and those that a filter starts now in place
+ * of others, even if they were known then: his account may name one, and the project another.
+ */
+export function programsNotIn(now: readonly GitSetting[], start: StartSettings): ProgramSetting[] {
+  const known = new Set(start.programs);
+  const isAnother = ({ key, value }: GitSetting): boolean =>
+    filterOf(key) !== null &&
+    value === lastValue(now, key) &&
+    value !== lastValue(start.config, key);
+  const others = now.filter(
+    (one) => startsProgram(one) && (!known.has(fingerprint(one)) || isAnother(one)),
+  );
   const named = new Map(others.map((one) => [fingerprint(one), one]));
   return [...named.values()]
     .map(({ key, value }) => ({ name: key, value: value ?? "" }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function filtersOf(programs: readonly ProgramSetting[]): Set<string> {
+  return new Set(programs.map(({ name }) => filterOf(name)).filter((name) => name !== null));
 }
 
 /** `start`, and with it those of the project's programs that the owner has said are his. */
@@ -214,31 +252,33 @@ export function withAccepted(
   now: readonly GitSetting[],
   accepted: ReadonlySet<string>,
 ): StartSettings {
-  const known = new Set(start.programs);
-  const added = now
-    .filter(startsProgram)
-    .filter((one) => accepted.has(fingerprint(one)) && !known.has(fingerprint(one)));
+  const added = now.filter((one) => startsProgram(one) && accepted.has(fingerprint(one)));
   if (added.length === 0) return start;
   // What else a filter's settings say, such as that git can't do without it, goes with it.
-  const filters = new Set(added.map(({ key }) => filterOf(key)).filter((name) => name !== null));
+  const filters = filtersOf(added.map(({ key }) => ({ name: key, value: "" })));
   const config = now
     .filter((one) => added.includes(one) || filters.has(filterOf(one.key) ?? ""))
     .filter((one) => FILE_SETTING.test(one.key) && (!startsProgram(one) || added.includes(one)))
     .map(({ key, value }) => ({ key, value }));
   return {
     ...start,
-    config: [...start.config, ...config],
-    programs: [...start.programs, ...added.map(fingerprint)],
+    config: [...start.config.filter(({ key }) => !filters.has(filterOf(key) ?? "")), ...config],
+    programs: [...new Set([...start.programs, ...added.map(fingerprint)])],
   };
 }
 
-/** The filters that start another program now than they did at `start`. */
-function changedFilters(now: readonly ScopedSetting[], start: StartSettings): Set<string> {
-  const names = now
-    .filter(startsProgram)
-    .filter(({ key }) => lastValue(start.config, key) !== lastValue(now, key))
-    .map(({ key }) => filterOf(key));
-  return new Set(names.filter((name) => name !== null));
+/**
+ * The settings without those that call a filter required which has no program among them: git
+ * fails on each file of such a one, in every command. Its files are named to the owner instead.
+ */
+export function withoutVainFilters(config: readonly GitSetting[]): GitSetting[] {
+  return config.filter(({ key }) => {
+    const filter = key.match(/^filter\.(.+)\.required$/s)?.[1];
+    return (
+      filter === undefined ||
+      startsFilter(config, filter)
+    );
+  });
 }
 
 /** Settings for one call, over all that any file says. */
@@ -255,14 +295,21 @@ export function asEnvironment(
 }
 
 /**
- * Each hook that settings name, switched off by its own name: some versions of git take hooks from
- * there, but don't know the switch for all hooks of an event that every call has (`runGit`).
+ * Each hook that settings name, switched off by its own name. Every call has the switch for all
+ * hooks of an event as well (`runGit`), but git before 2.56 doesn't know that one, and no version
+ * goes by it once a hook is named like the event.
  */
 function noHooks(now: readonly GitSetting[]): Array<[string, string]> {
   const names = now.map(({ key }) => key.match(/^hook\.(.+)\.(?:command|event)$/s)?.[1]);
-  return [...new Set(names)].flatMap((name): Array<[string, string]> =>
-    name === undefined ? [] : [[`hook.${name}.enabled`, "false"]],
-  );
+  return [...new Set(names)].flatMap((name): Array<[string, string]> => {
+    if (name === undefined) return [];
+    // Git compares names byte for byte, and those of this one are lost: it would not be switched off.
+    if (name.includes("\ufffd"))
+      throw new Error(
+        `The git settings of this project have a hook whose name is not readable text (hook "${name}"), so it can't be switched off here. If you did not set it, a worker may have. Take its lines out of the file ".git/config" of the project, then try again.`,
+      );
+    return [[`hook.${name}.enabled`, "false"]];
+  });
 }
 
 /** For a call that moves or deletes a branch, and does nothing else that starts a program. */
@@ -300,7 +347,13 @@ function inOwnersRepository(later: readonly ProgramSetting[], filled = true): st
   // Git has read included files by now, and takes no empty name of one.
   const off = later.filter(({ name }) => !/^include(?:if\..+)?\.path$/is.test(name));
   if (off.length === 0) return `unset ${LEADS_TO_COPY};`;
-  const set = Object.entries(asEnvironment(off.map(({ name }) => [name, ""] as const)));
+  const set = Object.entries(
+    asEnvironment([
+      ...off.map(({ name }) => [name, ""] as const),
+      // Or git fails on each file of theirs.
+      ...[...filtersOf(off)].map((filter) => [`filter.${filter}.required`, "false"] as const),
+    ]),
+  );
   const values = set.map(([name, value]) => `${name}=${quoted(value, filled)}`).join(" ");
   return `unset ${LEADS_TO_COPY}; ${values}; export ${set.map(([name]) => name).join(" ")};`;
 }
@@ -318,6 +371,28 @@ function inOwnersFolder(repoRoot: string, later: readonly ProgramSetting[]): str
 const GIT_LFS =
   /^(?:git-lfs(?:\.exe)?|git lfs|(?:[a-z]:)?\/[\w./+-]+\/git-lfs(?:\.exe)?|"(?:[a-z]:)?\/[^"$`\\]+\/git-lfs(?:\.exe)?") (?:clean|smudge|filter-process)(?: --skip)?(?: (?:-- )?%f)?$/i;
 
+/** The programs of a filter that do something. */
+function programsOf(config: readonly GitSetting[], filter: string, parts = FILTER_PARTS): string[] {
+  return parts
+    .map((part) => lastValue(config, `filter.${filter}.${part}`)?.trim() ?? "")
+    .filter(Boolean);
+}
+
+export function startsFilter(config: readonly GitSetting[], filter: string): boolean {
+  return programsOf(config, filter).length > 0;
+}
+
+/** Whether a filter makes something else of what git keeps, on its way to the disk. */
+export function fillsFilesIn(config: readonly GitSetting[], filter: string): boolean {
+  return programsOf(config, filter, ["smudge", "process"]).some((program) => program !== "cat");
+}
+
+/** Whether a filter is Git LFS itself, which makes the same file again of what it made of one. */
+export function isGitLfs(config: readonly GitSetting[], filter: string): boolean {
+  const programs = programsOf(config, filter);
+  return programs.length > 0 && programs.every((program) => GIT_LFS.test(program));
+}
+
 /** The programs that those of `start` must not have git start: see `inOwnersRepository`. */
 export async function laterPrograms(
   git: WorktreeGit,
@@ -331,7 +406,7 @@ export async function laterPrograms(
       !GIT_LFS.test(value.trim()),
   );
   if (!mayStartGit) return [];
-  return programsNotIn(await settingsNow(git, repoRoot), new Set(start.programs));
+  return programsNotIn(await settingsNow(git, repoRoot), start);
 }
 
 /** The project's filters for its own files, for a git folder of ours. */
@@ -383,6 +458,30 @@ export function filtersForCopy(
     if (asWritten(command).includes(asWritten(copies))) unusable.add(filter);
     if (isLfs) return setting;
     return { key, value: `${inOwnersFolder(repoRoot, later)} ${command}` };
+  });
+  return { config: ours, unusable };
+}
+
+/**
+ * Filters that make of what git keeps of a worker's file what will be on the owner's disk, for
+ * him to be shown that. They run in his folder too. Not one that is told the file's name, nor Git
+ * LFS, which makes the file again that it made its stand-in of.
+ */
+export function filtersForLanding(
+  config: readonly GitSetting[],
+  repoRoot: string,
+  later: readonly ProgramSetting[],
+): CopyFilters {
+  const unusable = new Set<string>();
+  const ours = config.map((setting): GitSetting => {
+    const { key, value } = setting;
+    const [, filter, part] = key.match(/^filter\.(.+)\.(smudge|process)$/s) ?? [];
+    if (filter === undefined || !value || lastValue(config, key) !== value) return setting;
+    if (part === "process" || value.includes("%f") || GIT_LFS.test(value.trim())) {
+      unusable.add(filter);
+      return setting;
+    }
+    return { key, value: `${inOwnersFolder(repoRoot, later)} ${value.trim()}` };
   });
   return { config: ours, unusable };
 }
