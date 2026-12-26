@@ -78,15 +78,19 @@ function missing(): string | null {
   return isOneToFetch && facts.freeBytes.has(id) && !facts.here.has(id) ? id : null;
 }
 
-/** One of the five things a card can say, and whether it is good news. */
-function tagOf(id: Tier): readonly [text: string, good: boolean] | null {
+type Tag = readonly [text: string, good: boolean];
+
+/** What a card says under its words, and whether that is good news. One that is here says so. */
+function tagsOf(id: Tier): Tag[] {
   const coming = comingAs(id);
-  if (coming) return [`${COMING_WORDS[coming.state]} ${coming.percent} %`, false];
-  if (facts.tooBig.has(id)) return ["Too big for this PC", false];
-  if (facts.hardware?.recommendedTier === id) return ["Best for this PC", true];
-  if (facts.here.has(id)) return id === inUse() ? null : ["On this PC", true];
+  if (coming) return [[`${COMING_WORDS[coming.state]} ${coming.percent} %`, false]];
+  const tags: Tag[] = [];
+  if (facts.tooBig.has(id)) tags.push(["Too big for this PC", false]);
+  else if (facts.hardware?.recommendedTier === id) tags.push(["Best for this PC", true]);
+  if (facts.here.has(id)) tags.push(["On this PC", true]);
+  if (tags.length > 0) return tags;
   const bytes = view?.brains.find((brain) => brain.id === id)?.bytes;
-  return bytes ? [`${gigabytes(bytes)} download`, false] : null;
+  return bytes ? [[`${gigabytes(bytes)} download`, false]] : [];
 }
 
 interface Card {
@@ -94,7 +98,7 @@ interface Card {
   readonly about: string;
   readonly radio: HTMLInputElement;
   readonly words: HTMLElement;
-  readonly tag: HTMLElement;
+  readonly state: HTMLElement;
 }
 
 /** Built once and written into afterwards: a card must not be replaced while it is pressed. */
@@ -116,10 +120,8 @@ function buildCards(page: PageContext): void {
       words.className = "sub";
       const state = document.createElement("span");
       state.className = "state";
-      const tag = document.createElement("span");
-      state.append(tag);
       card.append(radio, title, words, state);
-      cards.push({ id, about, radio, words, tag });
+      cards.push({ id, about, radio, words, state });
       return card;
     }),
   );
@@ -129,15 +131,19 @@ function draw(): void {
   const chosen = wanted ?? inUse();
   const button = element<HTMLButtonElement>("brain-get");
   const atButton = document.activeElement === button;
-  for (const { id, about, radio, words, tag } of cards) {
+  for (const { id, about, radio, words, state } of cards) {
     radio.checked = id === chosen;
     const needs = view?.brains.find((brain) => brain.id === id)?.vramGb;
     words.textContent =
       facts.tooBig.has(id) && needs ? `${about} Needs ${needs} GB of graphics memory.` : about;
-    const [text, good] = tagOf(id) ?? ["", false];
-    tag.className = good ? "tag tag-ok" : "tag";
-    tag.textContent = text;
-    tag.hidden = text === "";
+    state.replaceChildren(
+      ...tagsOf(id).map(([text, good]) => {
+        const tag = document.createElement("span");
+        tag.className = good ? "tag tag-ok" : "tag";
+        tag.textContent = text;
+        return tag;
+      }),
+    );
   }
   drawOffer();
   // A button that goes must not leave the keyboard nowhere.

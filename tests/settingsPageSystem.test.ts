@@ -14,6 +14,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { electronBus } from "./helpers/electronStandIn.ts";
 import { sealedConfigJsonOnDisk, topLevelFilesHolding } from "./helpers/sealedConfig.ts";
 import { expectModeSync } from "./helpers/posixModes.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -294,10 +295,36 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
     expectModeSync(envelope, 0o600);
   }, testLimit(30_000));
 
-  it("greys out the recovery passphrase where a passphrase already unlocks the data", async () => {
+  it("offers a recovery password with a name in sight and nothing greyed out, where one can be set", async () => {
+    const settings = await open({ daemon: keyringDaemon() });
+    const input = settings.input("enc-recovery-passphrase");
+    expect(input.disabled).toBe(false);
+    expect(settings.buttonById("enc-set-passphrase-btn").disabled).toBe(false);
+    // Not a hint inside the field: that is faint, and gone with the first letter.
+    expect(input.placeholder).toBe("");
+    expect(settings.text(settings.query('label[for="enc-recovery-passphrase"]'))).toBe(
+      "Recovery password",
+    );
+    expect(settings.text("enc-passphrase-status")).toBe(
+      "One of your own choice. It opens her memories as the recovery key does.",
+    );
+  }, testLimit(30_000));
+
+  it("offers no recovery password where a password already unlocks the data, and says why", async () => {
     const settings = await open({ daemon: true });
-    expect(settings.input("enc-recovery-passphrase").disabled).toBe(true);
-    expect(settings.buttonById("enc-set-passphrase-btn").disabled).toBe(true);
+    expect(settings.isShown("enc-set-passphrase-form")).toBe(false);
+    expect(settings.text("enc-status-note")).toBe(
+      "Your password opens her memories. The recovery key opens them too, if the password is ever lost.",
+    );
+  });
+
+  it("says that no key or password can be made while her memories are not open", async () => {
+    const settings = await open();
+    expect(settings.isShown("enc-set-passphrase-form")).toBe(false);
+    expect(settings.buttonById("enc-reveal-key").disabled).toBe(true);
+    expect(settings.text("enc-status-note")).toBe(
+      "Her memories are not open right now, so no key or password can be made.",
+    );
   });
 
   it("says what went wrong when a recovery-key call fails, and leaves nothing unhandled", async () => {
@@ -645,10 +672,11 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     settings.click("hotkey-save");
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "Your change was not saved: Could not register shortcut: Ctrl+Alt+F11. Another app may already be using it.",
+      text: "Your change is saved, but it does not work yet: Could not register shortcut: Ctrl+Alt+F11. Another app may already be using it.",
       failed: true,
     });
-    expect(settings.text("hotkey-status")).toBe("Not changed.");
+    expect(settings.text("hotkey-status")).toBe("Not all of them work.");
+    expect((await settings.savedConfig())["hotkeys"]).toMatchObject({ pushToTalk: "Ctrl+Alt+F11" });
 
     refuse = [];
     for (const id of ["hotkey-ptt", "hotkey-summon", "hotkey-click", "hotkey-mark"]) {
@@ -717,6 +745,32 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     expect(settings.stamp().failed).toBe(true);
     expect(look("data-theme")).toBe("light");
     expect(choice("appearance", "light").checked).toBe(true);
+  });
+
+  it("names the version of this copy, installed or not", async () => {
+    for (const packaged of [true, false]) {
+      const settings = await open({
+        beforeLoad: () => void Object.assign(electronBus().app, { version: "2.3.4-beta.5", packaged }),
+      });
+      expect(settings.text(settings.query("#this-version > .what"))).toBe("Astra Navi 2.3.4-beta.5");
+      expect(settings.buttonById("check-updates").disabled).toBe(false);
+      expect(settings.text("update-status")).toBe("");
+      await settings.close();
+    }
+  });
+
+  it("says so in plain words when its version cannot be known, and compares nothing", async () => {
+    // Started from a bare file, Electron gives its own version for the app's.
+    Object.defineProperty(process.versions, "electron", { value: "45.4.1", configurable: true });
+    cleanups.push(async () => void Reflect.deleteProperty(process.versions, "electron"));
+    const settings = await open({
+      beforeLoad: () => void Object.assign(electronBus().app, { version: "45.4.1", packaged: false }),
+    });
+    expect(settings.text(settings.query("#this-version > .what"))).toBe("Astra Navi");
+    expect(settings.text("update-status")).toBe(
+      "This copy was started without being installed, so its version number is not known.",
+    );
+    expect(settings.buttonById("check-updates").disabled).toBe(true);
   });
 
   it("checks for updates at GitHub Releases only, and says so when it cannot be reached", async () => {

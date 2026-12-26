@@ -297,9 +297,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   const encryptionStatusNow = () => buildEncryptionStatusView(deps);
 
   function settingsView(): SettingsView {
+    // Started from a file without its package.json, Electron names its own version for the app's.
+    const version = app.getVersion();
+    const isElectrons = !app.isPackaged && version === process.versions["electron"];
     return buildSettingsViewSnapshot(
       {
         deps,
+        version: isElectrons ? null : version,
         startAtLogin,
         handsAbilities,
         firewall,

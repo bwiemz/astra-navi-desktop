@@ -49,6 +49,8 @@ import { buildExpressiveGpuTtsSettingsView } from "./voiceHardwareIpc.ts";
 
 export interface SettingsViewState {
   deps: SettingsIpcDeps;
+  /** Of this copy of the app; `null` when it cannot be known. */
+  version: string | null;
   startAtLogin: boolean;
   handsAbilities: SettingsView["hands"];
   firewall: SettingsView["station"]["firewall"];
@@ -529,6 +531,7 @@ export function buildSettingsViewSnapshot(
     updatePolicy: {
       standaloneChecksEnabled: shouldCheckGithubUpdates(),
       channel: detectDistributionChannel(),
+      version: state.version,
     },
     desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
     ...(state.lastBootstrapStatus ? { bootstrapStatus: state.lastBootstrapStatus } : {}),

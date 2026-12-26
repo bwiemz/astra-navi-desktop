@@ -76,7 +76,7 @@ export const buildVoice: BuildPage = (page) => {
       language ? voiceLanguageNote(voice, language) : "",
       view.designedVoicesReady
         ? "She says a line in it when you choose one."
-        : 'More voices are an extra download. You find it in "Run set-up again".',
+        : 'More voices are an extra download. You find them in "Run set-up again".',
     ]
       .filter(Boolean)
       .join(" ");

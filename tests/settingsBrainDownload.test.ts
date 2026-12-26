@@ -134,12 +134,16 @@ async function betterOneAt(
   await settings.settle();
 }
 
+/** What the card says under its words, one after the other. */
 const tagOf = (settings: SettingsPage, id: Tier): string =>
-  settings
-    .query(`#brain-choices input[value="${id}"]`)
-    .closest(".choice")
-    ?.querySelector(".tag:not([hidden])")
-    ?.textContent ?? "";
+  [
+    ...(settings
+      .query(`#brain-choices input[value="${id}"]`)
+      .closest(".choice")
+      ?.querySelectorAll(".state > .tag") ?? []),
+  ]
+    .map((tag) => tag.textContent)
+    .join(", ");
 
 const card = (settings: SettingsPage, id: Tier): HTMLInputElement =>
   settings.query<HTMLInputElement>(`#brain-choices input[value="${id}"]`);
@@ -329,8 +333,18 @@ describe("Settings: a brain that is on its way", () => {
     await settings.config.update({ brain: "standard" });
     await betterOneAt(settings, "ready", 1);
     expect(tagOf(settings, "small")).toBe("On this PC");
+    expect(tagOf(settings, "standard")).toBe("Best for this PC, On this PC");
     expect(settings.isShown("brain-offer")).toBe(false);
     expect(settings.input("brain-get").disabled).toBe(false);
+  }, 60_000);
+
+  it("says of every brain that is here that it is, the chosen and the recommended one too", async () => {
+    const here = new Set<Tier>(["small", "standard"]);
+    const settings = await open({ free: 50 * GB, here }, { brain: "small", asked: [] });
+    expect(card(settings, "small").checked).toBe(true);
+    expect(tagOf(settings, "small")).toBe("On this PC");
+    expect(tagOf(settings, "standard")).toBe("Best for this PC, On this PC");
+    expect(tagOf(settings, "large")).not.toContain("On this PC");
   }, 60_000);
 
   it("goes on with a download that waits, from the card it belongs to", async () => {

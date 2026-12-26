@@ -200,6 +200,7 @@ describe("Audit Wave 4 Follow-up (PR #378 review items)", () => {
     } as unknown as SettingsIpcDeps;
     const view = buildSettingsViewSnapshot(
       {
+        version: null,
         deps,
         startAtLogin: false,
         handsAbilities: null,

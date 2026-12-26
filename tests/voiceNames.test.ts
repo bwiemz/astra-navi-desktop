@@ -70,6 +70,9 @@ describe("the name of her voice", () => {
       settings.document.getElementById(id)?.textContent ?? "";
     expect(noteOf(light, "voice-note")).toContain(sentence);
     expect(noteOf(light, "wiz-voice-status")).toContain(sentence);
+    expect(noteOf(light, "voice-note")).toContain(
+      'More voices are an extra download. You find them in "Run set-up again".',
+    );
     await light.close();
 
     // A designed voice speaks every language: neither page warns.

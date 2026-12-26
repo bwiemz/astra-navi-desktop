@@ -403,7 +403,7 @@ export interface SettingsView {
    */
   theseTwo?: { keepAccessibilityOn: boolean; readsSelections: boolean };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
-  updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
+  updatePolicy?: { standaloneChecksEnabled: boolean; channel: string; version: string | null };
   /** Optional desktop session / compositor compatibility note (e.g. non-KDE Wayland or Flatpak). */
   desktopSessionNotice?: string | null;
   /** Optional local service availability reported by the cross-platform bootstrapper. */
