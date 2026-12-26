@@ -116,6 +116,17 @@ const CORRECTED = rows(`
   Kim lives in Bern | Actually Kim doesn't live in Bern | Kim does not live in Bern
   Captain's daughter plays the violin | Sorry, my son plays the violin, not my daughter | Captain's son plays the violin
   Captain's brother is lactose intolerant | Sorry, my sister is lactose intolerant, not my brother | Captain's sister is lactose intolerant
+  Captain drives a Golf | I went from a Golf to a Zoe | Captain drives a Zoe
+  Captain lives in Chennai | I shifted to Coimbatore | Captain lives in Coimbatore
+  Captain arbeitet bei Bosch | Ich bin von Bosch zu Siemens gewechselt | Captain arbeitet bei Siemens
+  Captain nutzt Vodafone fürs Handy | Ich bin von Vodafone zu O2 gewechselt | Captain nutzt O2
+  Captain plays Zelda | Actually I also finished Zelda | Captain finished Zelda
+  Captain drives a BMW | Actually I also sold the BMW | Captain sold the BMW
+  Captain has no children | Our daughter was born yesterday | Captain has a daughter
+  Captain has no children | My son was born last night | Captain's son was born
+  Captain has no wife | Actually my wife is called Eva | Captain's wife is called Eva
+  Captain's home insurance is with Allianz | I switched my home insurance from Allianz to HUK | Captain's home insurance is with HUK
+  Captain's email provider is GMX | I switched my email from GMX to Proton | Captain's email provider is Proton
 `);
 
 /** The same, but the older note is still true, or he did not take it back. */
@@ -197,6 +208,18 @@ const BOTH_HOLD = rows(`
   Captain likes jazz | Actually you don't like jazz | Captain does not like jazz
   Captain speaks French | Kai speaks French, I don't hear any accent | Kai speaks French
   Captain's NAS is in the basement | The router isn't in the basement, it's in the hall | Captain's router is in the hall
+  Captain is allergic to coffee | I switched from coffee to tea | Captain drinks tea
+  Captain's cat is called Chrome | I switched from Chrome to Firefox | Captain uses Firefox
+  Captain's sister works at Bosch | I went from Bosch to Siemens | Captain works at Siemens
+  Captain lives in Berlin | I fly from Berlin to Rome on Friday | Captain flies to Rome on Friday
+  Captain plays Zelda | Actually I also finished Mario | Captain finished Mario
+  Captain's sister has no children | Our daughter was born yesterday | Captain has a daughter
+  Captain has no children | My sister has a daughter now | Captain's sister has a daughter
+  Captain's car insurance is with Allianz | I switched my home insurance from Allianz to HUK | Captain switched his home insurance from Allianz to HUK
+  The laptop runs Windows 11 | the media PC was upgraded from Windows 10 to Windows 11 | The media PC was upgraded from Windows 10 to Windows 11
+  Captain uses Chrome on his phone | I went from Chrome to Firefox on my laptop | Captain uses Firefox on his laptop
+  Captain nutzt Vodafone zu Hause | Ich bin mit dem Handy von Vodafone zu O2 gewechselt | Captain nutzt O2
+  Captain lives in Berlin | I went from Berlin to Rome by train | Captain took the train to Rome
 `);
 
 /** The same, where he also denies something that has nothing to do with the older note. */
@@ -278,6 +301,8 @@ const ONE_OF_SEVERAL = rows(`
   ----X | Kim is Captain's boss + Kim likes tea + Kim is a pilot + Kim has a boat + Captain's meeting is with Jo | Actually my meeting is with Kim, not Jo | Captain's meeting is with Kim
   ---- | Captain likes olives + Captain's brother Tim lives in Hamburg + Captain's brother Tim works at Airbus + Captain's brother Tim is 40 | Actually Tim likes flying | Captain's brother Tim likes flying
   ---- | Captain is learning Italian + Captain's son Max is allergic to peanuts + Captain's son Max is 5 years old + Captain's son Max has a bike | Actually Max is learning to swim | Captain's son Max is learning to swim
+  X- | Captain's sister lives in Bern + Captain's brother lives in Basel | Actually my sister lives in Basel too | Captain's sister lives in Basel
+  -- | Captain's sister lives in Bern + Captain's brother lives in Bern | Actually my cousin lives in Bern too | Captain's cousin lives in Bern
 `);
 
 /** An older note | a newer one that says plainly that it is over. */
@@ -349,6 +374,11 @@ const OVERTAKEN = rows(`
   Captain uses VS Code as his editor. | Captain switched his editor from VS Code to Zed.
   Captain uses VS Code. | Captain switched from VS Code to Zed because it is faster.
   Captain uses VS Code. | Captain got tired of it and switched from VS Code to Zed.
+  Captain nutzt Vodafone. | Captain ist von Vodafone zu O2 gewechselt.
+  Captain wohnt in Kiel. | Captain ist von Kiel nach Trier gezogen.
+  Captain drives a Golf. | Captain went from a Golf to a Zoe.
+  Captain drinks oat milk. | Captain switched from oat milk to soy milk.
+  Captain lives in Norway. | Captain moved to the Netherlands.
 `);
 
 /** The newer note is about someone else, another time, a story, a plan or another thing. */
@@ -454,6 +484,39 @@ const NOT_OVERTAKEN = rows(`
   Captain lives in Oslo. | Captain and Mia are both now living in Berlin and Paris.
   Captain lives in Oslo. | Captain now lives in Berlin on a scholarship.
   Captain lives in Oslo. | Captain now lives in Berlin during the week.
+`);
+
+/** What is written beside an older note that says more than what a newer one ends. */
+const MARKED = rows(`
+  change | Captain works for Deloitte in Frankfurt | Captain changed from Deloitte to KPMG
+  change | Captain uses Vodafone for mobile | Captain switched from Vodafone to O2
+  change | Captain's email provider is GMX | Captain switched his email from GMX to Proton
+  change | Captain works at Bosch as an engineer and has a company car | Captain went from Bosch to Siemens
+  change | Captain's sister works at Aldi in Bonn | Captain's sister changed from Aldi to Lidl
+  change | Captain arbeitet bei Bosch in Reutlingen | Captain wechselte von Bosch zu Siemens
+  home, it seems | Captain lives in Accra | Captain moved to Kumasi
+  home, it seems | Captain lives in Porto Alegre | Captain moved to Florianópolis
+  home, it seems | Captain lives in Chennai | Captain shifted to Coimbatore
+  home, it seems | Captain lives in Erfurt | Captain moved to Weimar
+  none | Captain likes coffee with oat milk | Captain switched from coffee to tea
+  none | Captain is allergic to coffee | Captain switched from coffee to tea
+  none | Captain owns a coffee shop | Captain switched from coffee to tea
+  none | Captain holds shares in Acme | Captain moved from Acme to Globex
+  none | Captain's cat is called Chrome | Captain switched from Chrome to Firefox
+  none | Captain's favourite team is Liverpool | Captain moved from Liverpool to Chelsea
+  none | Captain's sister works at Bosch | Captain moved from Bosch to Siemens
+  none | Captain works at Bosch | Captain's sister moved from Bosch to Siemens
+  none | Captain works at Bosch | Captain might change from Bosch to Siemens
+  none | Captain uses Vodafone at home | Captain switched his mobile from Vodafone to O2
+  none | Captain plays tennis on Monday | Captain moved from Monday to Tuesday
+  none | Captain takes the train from Berlin to Rome | Captain moved from Berlin to Hamburg
+  none | Captains Schwester arbeitet bei Bosch | Captain ist von Bosch zu Siemens gewechselt
+  none | Captain arbeitet bei Bosch | Captain ist nie von Bosch zu Siemens gewechselt
+  none | Captain works in Accra | Captain moved to Kumasi
+  none | Captain lives in Accra | Captain's brother moved to Kumasi
+  none | Captain lives in Accra | Captain wants to move to Kumasi
+  none | Captain lives in Oslo | Captain moved to O2
+  none | Captain lives in Oslo | The team moved to Slack
 `);
 
 /** Questions and requests that need what was. */
@@ -649,8 +712,13 @@ const NOT_ABOUT_PAST = rows(`
 
 const noModel: Embedder = { embed: () => Promise.reject(new Error("no model")) };
 
-/** Saves `text` after he said `said`, and marks each older note that was set aside with an X. */
-async function setAside(older: readonly string[], said: string, text: string): Promise<string> {
+/** Saves `text` after he said `said`, and tells what `read` finds in the store then. */
+async function afterSaving<T>(
+  older: readonly string[],
+  said: string,
+  text: string,
+  read: (memory: MemoryStore, olderIds: readonly string[]) => T,
+): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "astra-note-pairs-"));
   try {
     const memory = new MemoryStore(join(dir, "memory.json"));
@@ -688,11 +756,16 @@ async function setAside(older: readonly string[], said: string, text: string): P
       input: unknown,
     ) => Promise<string>;
     await remember({ kind: "fact", text });
-    return ids.map((id) => (memory.get(id)?.validUntil ? "X" : "-")).join("");
+    return read(memory, ids);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
+/** Marks each older note that was set aside with an X. */
+const setAside = (older: readonly string[], said: string, text: string): Promise<string> =>
+  afterSaving(older, said, text, (memory, ids) =>
+    ids.map((id) => (memory.get(id)?.validUntil ? "X" : "-")).join(""),
+  );
 
 describe("remember, when he corrects something", () => {
   it.each(CORRECTED)("sets aside: %s <- %s", async (older = "", said = "", text = "") => {
@@ -710,12 +783,31 @@ describe("remember, when he corrects something", () => {
     },
   );
 
+  it("saves her wording of a change he told beside the older note, and marks that one", async () => {
+    const older = "Captain's email provider is GMX";
+    const shownAfter = (said: string, text: string): Promise<string> =>
+      afterSaving([older], said, text, (memory) => memory.snapshot());
+    const told = await shownAfter(
+      "I switched from GMX to Proton",
+      "Captain switched his email from GMX to Proton",
+    );
+    expect(told).toContain("Captain switched his email from GMX to Proton");
+    expect(told).toMatch(/provider is GMX \(saved [\d-]+, this has changed since\)/);
+    // He did not say that GMX is over: her guess waits for him and is not shown.
+    const guessed = await shownAfter(
+      "Actually Proton looks nice",
+      "Captain's email provider changed to Proton",
+    );
+    expect(guessed).toContain(`${older} [`);
+    expect(guessed).not.toContain("Proton");
+  });
+
   it.each(ONE_OF_SEVERAL)("%s: %s <- %s", async (marks = "", older = "", said = "", text = "") => {
     expect(await setAside(older.split(" + "), said, text)).toBe(marks);
   });
 });
 
-function successionOf(older: string, newer: string): NoteSuccession {
+function successionOf(older: string, newer: string, isOneShown = false): NoteSuccession {
   const note = (id: string, text: string, at: string): Memory => ({
     id,
     kind: "fact",
@@ -731,7 +823,7 @@ function successionOf(older: string, newer: string): NoteSuccession {
     note("newer", newer, "2026-03-05T00:00:00.000Z"),
   ];
   const order = new Map(notes.map(({ id }, index) => [id, index]));
-  return noteSuccession(notes, notes, order, "Captain");
+  return noteSuccession(isOneShown ? notes.slice(0, 1) : notes, notes, order, "Captain");
 }
 const isOvertaken = (older: string, newer: string): boolean =>
   successionOf(older, newer).replacedBy.has("older");
@@ -743,6 +835,23 @@ describe("a newer note beside an older one", () => {
 
   it.each(NOT_OVERTAKEN)("keeps: %s <- %s", (older = "", newer = "") => {
     expect(isOvertaken(older, newer)).toBe(false);
+  });
+
+  it.each(MARKED)("marks (%s): %s <- %s", (mark = "", older = "", newer = "") => {
+    const { replacedBy, ages } = successionOf(older, newer);
+    expect(replacedBy.has("older")).toBe(false);
+    expect(ages.get("older")?.outdated ?? "none").toBe(mark);
+  });
+
+  it("finds the same when the older note is the only one shown", () => {
+    const pairs = [...OVERTAKEN, ...NOT_OVERTAKEN, ...MARKED.map(([, ...pair]) => pair)];
+    for (const [older = "", newer = ""] of pairs) {
+      const [all, one] = [false, true].map((isOneShown) => successionOf(older, newer, isOneShown));
+      expect(one?.replacedBy.get("older"), `${older} <- ${newer}`).toBe(
+        all?.replacedBy.get("older"),
+      );
+      expect(one?.ages.get("older"), `${older} <- ${newer}`).toEqual(all?.ages.get("older"));
+    }
   });
 
   it("does not call the home of one outdated because another one moved", () => {
