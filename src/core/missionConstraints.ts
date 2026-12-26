@@ -4,12 +4,14 @@ import {
   BACKTICK_COMMAND_RE,
   extractMentionedFiles,
   extractMentionedTargets,
+  FILE_EXT_PATTERN,
   KNOWN_CMD_PREFIX_RE,
   pathMatchesForbidden,
   stripWrappingQuotes,
 } from "./missionPaths.ts";
 import {
   isLeadVerb,
+  isOrder,
   LEFT_AS_IS,
   mayBeRule,
   nameThese,
@@ -68,6 +70,8 @@ export interface MissionNegativeConstraints {
   readonly preserveExistingLines: boolean;
   readonly rawClauses: readonly string[];
   readonly unparsedNegativeClauses: readonly string[];
+  /** Those of them that forbid every change, in a goal that asks for one. */
+  readonly contradicted?: readonly string[];
 }
 
 export interface ConstraintCheckResult {
@@ -370,41 +374,66 @@ interface Held {
   readonly bans: { readonly words: string; readonly scope: "all" | "code" | "others" | "all_but" | "unasked" }[];
   readonly excepted: string[];
   readonly asked: string[];
+  /** Folders among the paths whose ban leaves out what the work names. */
+  readonly othersIn: { readonly words: string; readonly folder: string }[];
 }
-const nothingHeld = (): Held => ({ paths: [], bans: [], excepted: [], asked: [] });
+const nothingHeld = (): Held => ({ paths: [], bans: [], excepted: [], asked: [], othersIn: [] });
 
 /**
  * What all bans on one kind of change come to. The goal's own work stays allowed: "Delete temp.txt.
  * Do not delete anything else." allows exactly temp.txt. Where rule and work contradict each other
  * ("Do not edit files. Edit a.ts"), or nobody can tell what "else" leaves out, the owner is asked.
  */
-function settleBans(held: Held, asksForMore: boolean): { readonly all: boolean; readonly allowed: readonly string[]; readonly open: readonly string[] } {
-  const { bans, excepted } = held;
-  if (bans.some((ban) => ban.scope === "all_but")) return { all: true, allowed: excepted, open: [] };
-  if (bans.length === 0) return { all: false, allowed: excepted, open: [] };
+function settleBans(held: Held, asksForMore: boolean): { readonly all: boolean; readonly allowed: readonly string[]; readonly open: readonly string[]; readonly contradicted?: readonly string[] } {
+  const { bans } = held;
+  const excepted = [...held.excepted, ...held.asked.filter((file) => held.othersIn.some(({ folder }) => pathMatchesForbidden(file, [folder]) !== null))];
+  const open = asksForMore ? held.othersIn.map(({ words }) => words) : [];
+  if (bans.some((ban) => ban.scope === "all_but")) return { all: true, allowed: excepted, open };
+  if (bans.length === 0) return { all: false, allowed: excepted, open };
   if (excepted.length === 0 && asksForMore && bans.every((ban) => ban.scope === "others")) return { all: false, allowed: [], open: bans.map((ban) => ban.words) };
   const against = held.asked.filter((file) => pathMatchesForbidden(file, excepted) === null);
-  const open = bans.filter((ban) => (ban.scope === "all" && against.length > 0) || (ban.scope === "code" && !against.every((file) => isNoCode(file))));
-  return { all: true, allowed: [...excepted, ...against], open: open.map((ban) => ban.words) };
+  const contradicted = bans.filter((ban) => (ban.scope === "all" && against.length > 0) || (ban.scope === "code" && !against.every((file) => isNoCode(file))));
+  return { all: true, allowed: [...excepted, ...against], open: [...open, ...contradicted.map((ban) => ban.words)], contradicted: contradicted.map((ban) => ban.words) };
 }
 
-/** "Anything else", "any other files", "the rest of the repo": everything but what the work is about. */
-const ELSE_RE =
-  /^(?:(?:to|in|on|of|any|all|the|with)\s+)*(?:(?:anything|anywhere|everything|files?|code)\s+else|(?:other|remaining|unrelated|additional|further|more|extra)\s+(?:files?|code|things?|folders?|stuff)|rest(?:\s+of\s+(?:(?:the|my|our)\s+)?(?:files?|code|repo(?:sitory)?|project|workspace|codebase))?)(?:\s+(?:please|at\s+all))?$/i;
+const THINGS = "(?:files?|code|things?|folders?|stuff|repo(?:sitory)?|project|workspace|codebase|anything|anywhere|everything|nothing)";
+const REST_RE = new RegExp(
+  `^(?:(?:to|in|on|of|any|all|the|with|every)\\s+)*(?:${THINGS}\\s+else|(?:others?|remaining|unrelated|additional|further|more|extra)(?:\\s+(?:[a-z]+\\s+)?${THINGS})?|(?:rest|remainder)(?:\\s+of\\s+(?:(?:the|my|our)\\s+)?${THINGS})?)(?:\\s+(?:please|at\\s+all))?(?:\\s+(?:of|in|inside|within|under|from)\\s+(.+))?$`,
+  "i",
+);
+/** "Anything else", "the rest of the repo", "the other files in src/": everything but what the work names, in the folder it says or anywhere. */
+function readRest(object: string): { readonly folder?: string } | null {
+  const said = REST_RE.exec(object.trim());
+  if (said === null) return null;
+  const where = said[1] ?? "";
+  const [folder] = extractMentionedTargets(where, true);
+  return folder === undefined ? (where === "" || new RegExp(`^(?:the|my|our|this)\\s+${THINGS}$`, "i").test(where) ? {} : null) : { folder };
+}
+/** "Nothing else needs to change", "the rest is fine", "no extra files": in whatever words, he is content with what the steps do. */
+const SPEAKS_OF_REST_RE = new RegExp(`(?:^|\\s)(?:(?:any|every|no)(?:thing|where)\\s+else|(?:the|all|any|no|and)\\s+(?:others|rest)|(?:the|all|any|no|other|single)\\s+(?:others?|remaining|unrelated|additional|further|more|extra|temporary)\\s+(?:changes?|edits?|${THINGS})|only\\s+(?:this|that)(?:\\s+one)?\\s+file|(?:not|no|nothing)\\s+more(?:\\s+than\\s+(?:this|that))?\\W*$)(?=\\s|$)`, "i");
+/** "The rest is fine", "please, all others stay": it opens the sentence, or the sentence says no. "I did the rest" is neither. */
+const OPENS_OR_SAYS_NO_RE = /\b(?:not?|nothing|none|never|cannot|without)\b|n['\u2019]t\b|^\W*(?:(?:and|but|please|so|also)\W+)*(?:the|all|any|every\w*|others?|only|just)\b/i;
+const leavesTheRest = (clause: string): boolean =>
+  SPEAKS_OF_REST_RE.test(clause) && OPENS_OR_SAYS_NO_RE.test(clause) && !isOrder(clause.replace(/^(?:please|and|but|so)\s+/i, "")) && extractMentionedTargets(clause, true).length === 0 && !/^(?:if|when|unless|until|what|is|are|does|do|can|could|will)\b/i.test(clause);
 /** "Do not edit a.ts before reading it": forbidden now, and wanted later. */
 const CONDITION_BEHIND_RE = /\s(?:before|until|unless|when|if)\s/i;
 /** "a.ts or anything else": more than the files it names. */
 const AND_MORE_RE = /(?:,|\b(?:or|nor|and))\s+(?:anything|everything|(?:any|all)\s+other|other)\b/i;
 
 /** "Outside src", "outside the lib folder" */
+const IN_FOLDER_RE = /^(?:anything|everything|(?:any\s+|the\s+)?files)\s+(?:in|inside|within|under)\s+(?:the\s+)?([\w.-]+)$/i;
+const NO_FOLDER_RE = /^(?:project|workspace|repo(?:sitory)?|codebase|folder|director(?:y|ies)|scope|it|this|there|here|general|question|place|particular)$/i;
 const OUTSIDE_FOLDER_RE = /\boutside\s+(?:of\s+)?(?:the\s+)?([\w.-]+)(?:\s+(?:folder|directory))?$/i;
 
 const SAYS_ONLY_THAT_RE = new RegExp(`^${ONLY_THAT_ONE}$`, "i");
+/** "Any css file" */
+const EXTENSION_RE = new RegExp(`(?<![.\\w])(?!asset)(?:${FILE_EXT_PATTERN})(?=\\s+files?\\b)`, "gi");
 /** "By hand", "more than necessary", "with a new one": a way of doing it, and nothing here sees which way is taken. */
 const HOW_RE = /\s(?:by\s+hand|manually|from\s+scratch|(?:any\s+)?more\s+than|too\s+(?:much|many|heavily)|a\s+lot|(?:un(?:necessari)?|need(?:less)?)\w*ly|with\s+an?\s+(?:new|different|other|fresh|copy|script|tool)\b)/i;
 
 interface BannedThing {
-  readonly scope: WriteScope | "files" | "others" | "all_but" | "code";
+  /** "others_in": the path is a folder, and what the work names in it is left out. */
+  readonly scope: WriteScope | "files" | "others" | "others_in" | "all_but" | "code";
   readonly paths: readonly string[];
 }
 
@@ -413,9 +442,16 @@ function readBannedThing(object: string, exceptions: readonly string[] | null): 
   const paths = extractMentionedTargets(object, true);
   if (namesTheException(object)) {
     const folder = OUTSIDE_FOLDER_RE.exec(object)?.[1];
-    if (paths.length === 0 && folder !== undefined && !/^(?:project|workspace|repo(?:sitory)?|folder|director(?:y|ies)|scope|it|this)$/i.test(folder)) paths.push(folder);
+    if (paths.length === 0 && folder !== undefined && !NO_FOLDER_RE.test(folder)) paths.push(folder);
     return { scope: paths.length > 0 ? "all_but" : "unclear", paths };
   }
+  // "Don't replace the whole file": a part of it is wanted.
+  if (/^(?:the|this|that)\s+(?:whole|entire)\s+(?:file|text|document|thing)\b/i.test(object)) return { scope: "unclear", paths: [] };
+  // "Anything in lib"
+  const [, inside = ""] = paths.length === 0 ? (IN_FOLDER_RE.exec(object) ?? []) : [];
+  if (inside && !NO_FOLDER_RE.test(inside)) paths.push(inside);
+  const rest = readRest(object);
+  if (rest?.folder !== undefined && exceptions === null) return /\.\w+$/.test(rest.folder) ? { scope: "outcome", paths: [] } : { scope: "others_in", paths: [rest.folder] };
   const first = paths[0];
   // "The .ts files in src/" are only some of each.
   if (paths.some((path) => /^\.\w+$/.test(path)) && /\.\w+["'`]?\s+files?\s+(?:in|under|inside|of)\b/i.test(object)) return { scope: "unclear", paths: [] };
@@ -426,7 +462,7 @@ function readBannedThing(object: string, exceptions: readonly string[] | null): 
   if (exceptions !== null) return { scope: exceptions.length > 0 ? "all_but" : "unclear", paths: exceptions };
   // What an edit does not name it leaves alone anyway.
   if (/\belse\s+(?:in|on)\s+(?:it|there|(?:the|that|this)\s+file)$/i.test(object)) return { scope: "outcome", paths: [] };
-  if (ELSE_RE.test(object)) return { scope: "others", paths: [] };
+  if (rest !== null) return { scope: "others", paths: [] };
   const scope = readWriteScope(object);
   return { scope: scope === "all" && /\b(?:code|sources?)\b/i.test(object) ? "code" : scope, paths: [] };
 }
@@ -488,7 +524,7 @@ const SETS_A_MODE_RE = /^(?:(?:offline|read)[\s-]+only|no\s+(?:web|network|inter
 
 /** "Only change a.ts", "change only the docs folder": the whole rest is to stay as it is. */
 const ONLY_THESE_RE =
-  /^(?:please\s+)?(?:only\s+(?:edit|change|modify|touch|update|work\s+(?:on|in))|(?:edit|change|modify|touch|update|work)\s+only(?:\s+(?:on|in))?|stick\s+to|stay\s+(?:in|within|inside)|(?:limit|confine|restrict)\s+yourself\s+to)\s+(.+)$/i;
+  /^(?:please\s+)?(?:only\s+(?:edit|change|modify|touch|update|write\s+to|work\s+(?:on|in))|(?:edit|change|modify|touch|update|write|work)\s+only(?:\s+(?:on|in|to))?|stick\s+to|stay\s+(?:in|within|inside)|(?:limit|confine|restrict)\s+yourself\s+to)\s+(.+)$/i;
 /** "Fix everything but b.ts" */
 const ALL_BUT_RE = /\b(?:everything|anything|all\s+[^,]*?)\s+but\s+(.+)$/i;
 
@@ -536,6 +572,8 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   /** "Do not reformat a.ts": it protects that file, unless the goal itself has it changed. */
   const waysOfWriting: { readonly paths: readonly string[]; readonly words: string }[] = [];
   const butThese: string[] = [];
+  /** "The rest is fine": holds for what the goal does not name, when it names something. */
+  const contentWith: string[] = [];
   /** Some work names no file, so nobody can say what "anything else" leaves out. */
   let asksForMore = false;
   let lastFiles: readonly string[] = [];
@@ -580,7 +618,8 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     const held = act.kind === "delete" || act.kind === "move" ? [deletes] : [...(act.kind === "way" && paths.length > 0 ? [] : [writes]), ...(act.deletions === "kept" ? [] : [deletes])];
     if (scope === "unclear") return act.kind === "write" ? "limit" : "open";
     if (conditional || CONDITION_BEHIND_RE.test(act.object)) return "open";
-    if (scope === "files" || scope === "earlier_files") {
+    if (scope === "others_in") for (const each of held) each.othersIn.push({ words, folder: paths[0] ?? "" });
+    if (scope === "files" || scope === "earlier_files" || scope === "others_in") {
       if (act.kind === "way") waysOfWriting.push({ paths, words });
       for (const { paths: list } of held) for (const path of paths) addUnique(list, path);
       for (const { excepted } of held) for (const path of exceptions ?? []) addUnique(excepted, path);
@@ -603,7 +642,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     const before = item.afterComma ? opening : "";
     opening = before || whole;
     // "No network access while updating a.ts": the work named after "while" is not prohibited.
-    const seg = SETS_A_MODE_RE.test(whole) ? (whole.split(/\s+while\s+/i)[0] ?? whole) : whole;
+    const seg = (SETS_A_MODE_RE.test(whole) ? (whole.split(/\s+while\s+/i)[0] ?? whole) : whole).replace(EXTENSION_RE, ".$&");
     const { circumstance } = splitCircumstance(seg);
     let ban: Ban | null = readBan(seg, before);
     let words = whole;
@@ -640,6 +679,9 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
             held.bans.push({ words: whole, scope: "all" });
             for (const path of onlyThese) addUnique(held.excepted, path);
           }
+        } else if (leavesTheRest(whole)) {
+          addUnique(rawClauses, whole);
+          contentWith.push(whole);
         } else if (item.contrastiveAllowance !== true && mayBeRule(whole)) {
           addUnique(rawClauses, whole);
           addUnique(asked, whole);
@@ -681,7 +723,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
       continue;
     }
     // "Without removing existing lines" must not ban editing the file.
-    if (mentioned.length === 0 && PRESERVE_PARTIAL_RE.test(seg) && !ban.acts.some((act) => ELSE_RE.test(act.object))) {
+    if (mentioned.length === 0 && PRESERVE_PARTIAL_RE.test(seg) && !ban.acts.some((act) => readRest(act.object) !== null)) {
       preserveExistingLines = true;
       open = null;
       continue;
@@ -730,6 +772,10 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     for (const path of paths) if (!own.includes(path)) addUnique(writes.paths, path);
   }
   for (const path of butThese) addUnique(writes.excepted, path);
+  for (const words of contentWith) {
+    if ([writes, deletes].every(({ asked: files, excepted }) => files.length + excepted.length === 0)) addUnique(asked, words);
+    else for (const { bans } of [writes, deletes]) bans.push({ words, scope: "others" });
+  }
   const writing = settleBans(writes, asksForMore);
   const deleting = settleBans(deletes, asksForMore);
   for (const clause of [...writing.open, ...deleting.open, ...(writes.bans.some((ban) => ban.scope === "all") ? [] : someWrites)]) addUnique(asked, clause);
@@ -751,6 +797,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     preserveExistingLines,
     rawClauses,
     unparsedNegativeClauses: asked,
+    ...(writing.contradicted?.length ? { contradicted: writing.contradicted } : {}),
   };
 }
 
@@ -871,7 +918,7 @@ export function checkFileMutationAgainstConstraints(
   const matched = pathMatchesForbidden(targetPath, isDelete ? constraints.forbiddenDeletePaths : constraints.forbiddenWritePaths, workspaceRoot);
   if (matched) {
     // Honor an explicit, strictly more specific carve-out (e.g. "Don't edit src/, except src/server.ts").
-    const excepted = isDelete ? null : pathMatchesForbidden(targetPath, constraints.allowedWritePaths ?? [], workspaceRoot);
+    const excepted = pathMatchesForbidden(targetPath, (isDelete ? constraints.allowedDeletePaths : constraints.allowedWritePaths) ?? [], workspaceRoot);
     if (excepted !== null && excepted.length > matched.length) return ALLOWED;
     return refused(`Refused ${opKind} on "${targetPath}": matches prohibited path "${matched}" in mission constraints.`);
   }

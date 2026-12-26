@@ -119,7 +119,7 @@ const REWRITES: readonly Rewrite[] = [
   [/(?<=\w\.[a-z]\w{0,7}|\uE000|\b(?:please|thanks|thank\syou)[.!]?)\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]|\.{2,}|\u2026|(?<=\s)[:;]-?[)D])+(?=\s*(?:$|[\n.!?]))/dgiu, () => ""],
   // "Apart from that, don't touch it"
   [
-    new RegExp(`${SENTENCE_START}(?:otherwise|(?:(?:apart|aside)\\s+from|besides|beyond|other\\s+than|except\\s+for)\\s+(?:that|this))\\s?,?\\s+(?:please\\s+)?(?:(?:change|touch|edit|modify|do)\\s+nothing|(?:leave|keep)\\s+(?:it|everything|all|the\\s+file)\\s+(?:alone|untouched|unchanged|as\\s+(?:it\\s+)?is)|(?:do\\s+not|don['\u2019]?t)\\s+(?:change|touch|edit|modify)\\s+(?:it|anything|the\\s+file))(?=\\s*(?:$|[.;,!]))`, "dgi"),
+    new RegExp(`${SENTENCE_START}(?:otherwise|(?:(?:apart|aside)\\s+from|besides|beyond|other\\s+than|except\\s+for)\\s+(?:that|this))\\s?,?\\s+(?=[^.;,!?\\n]*\\b(?:nothing|no|not|never|don['\u2019]?t|leave|keep|stays?|remains?)\\b)[^.;,!?\\n]*(?=\\s*(?:$|[.;,!]))`, "dgi"),
     () => "change nothing else",
   ],
   // "Fix a.ts rather than b.ts": the second one is not to be changed.
