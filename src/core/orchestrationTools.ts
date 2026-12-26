@@ -31,7 +31,7 @@ import {
 } from "./missionSubWorkers.ts";
 import type { MissionWorktreeInfo, WorktreeDiffPreview } from "./missionWorktree.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
-import { isNetworkPath } from "./pathIdentity.ts";
+import { isNetworkPath, networkPathDoNotLook } from "./pathIdentity.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import {
   evaluatePlanConsensus,
@@ -224,6 +224,10 @@ async function resolveSafeScoutPath(
     return { ok: false, reason: "Network/UNC paths are refused inside read-only scouts." };
   }
   const candidate = isAbsolute(raw) ? resolve(raw) : resolve(cleanRoot, raw);
+  // Scouts run without a question, so nobody has said yes to a link that leads to a share.
+  if (networkPathDoNotLook(candidate)) {
+    return { ok: false, reason: "Network/UNC paths are refused inside read-only scouts." };
+  }
   const directBlock = isScoutPathBlocked(candidate, policy, exclusionPolicy);
   if (directBlock) return { ok: false, reason: directBlock };
 
