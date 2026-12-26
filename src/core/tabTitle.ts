@@ -24,37 +24,51 @@ export function startsTitle(address: string, title: string): boolean {
 /** So many letters beside those of an address have to be the title's as well. */
 const TITLE_LETTERS = 3;
 
+/** A window's title, ready to be looked for in many rows. */
+export interface PageTitle {
+  letters: string;
+  /** One of its words is an address; and one with a path. */
+  hasAddress: boolean;
+  hasPath: boolean;
+}
+
+export function pageTitle(title: string, isAddress: (word: string) => boolean): PageTitle {
+  const addresses = title.split(/\s+/).filter(isAddress);
+  return {
+    letters: lettersOf(title),
+    hasAddress: addresses.length > 0,
+    hasPath: addresses.some((word) => word.includes("/")),
+  };
+}
+
 /**
  * Where in `row`, words that stand together in a toolbar, the window's `title` is. A tab may show
  * only its start. Null when the row has no more of it than an address: "example.com" of "example.com -
  * Search" is in the bar as well.
  */
 export function titleSpan(
-  row: readonly SeenWord[],
-  title: string,
-  isAddress: (word: string) => boolean,
+  row: readonly (SeenWord & { isAddress: boolean })[],
+  title: PageTitle,
 ): { left: number; right: number } | null {
-  const addresses = title.split(/\s+/).filter(isAddress);
-  const hasPath = addresses.some((word) => word.includes("/"));
-  const wanted = lettersOf(title);
+  const words = row.map((word) => ({ ...word, letters: lettersOf(word.text) }));
   let span: { left: number; right: number } | null = null;
   let longest = 0;
-  for (const [i, first] of row.entries()) {
+  for (const [i, first] of words.entries()) {
     let length = 0;
     let wrong = 0;
     let beside = 0;
-    for (const word of row.slice(i)) {
+    for (let at = i; at < words.length; at += 1) {
+      const word = words[at] ?? first;
       // An address is the bar's, unless the title has one as well, and with a path if that has one.
-      const isBars = addresses.length === 0 || (word.text.includes("/") && !hasPath);
-      if (isAddress(word.text) && isBars) break;
-      const letters = lettersOf(word.text);
-      const wrongHere = wrongLetters(letters, wanted, length);
+      const isBars = !title.hasAddress || (word.text.includes("/") && !title.hasPath);
+      if (word.isAddress && isBars) break;
+      const wrongHere = wrongLetters(word.letters, title.letters, length);
       // The mark before a title, and the button behind it, are not its own.
-      if (wrongHere === letters.length && (letters || length === 0)) break;
-      length += letters.length;
+      if (wrongHere === word.letters.length && (word.letters || length === 0)) break;
+      length += word.letters.length;
       wrong += wrongHere;
       if (!isLikely(wrong, length)) break;
-      if (!isAddress(word.text)) beside += letters.length;
+      if (!word.isAddress) beside += word.letters.length;
       if (beside < TITLE_LETTERS || length <= longest) continue;
       longest = length;
       span = { left: first.left, right: word.right };

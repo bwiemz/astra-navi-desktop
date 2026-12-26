@@ -138,6 +138,7 @@ import {
 } from "../helpers/contractProbe.ts";
 import { runAstraCli, runNodeScript } from "./helpers/cliDriver.ts";
 import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 import {
   findOpenExternalCallSites,
   inspectBrowserWindowConfigs,
@@ -689,7 +690,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       });
     });
 
-    const settingsHtml = await readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8");
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
     for (const ctrl of extractListenerToggleControls(settingsHtml)) {
       if (
         /local[-_ ]?api|mcp[-_ ]?server|outbound[-_ ]?mcp|a2a|wyoming|allow[-_ ]?lan/i.test(
@@ -1402,7 +1403,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
     // 7. Verify user-facing recovery surface exists in Settings IPC / HTML / CLI
     const [settingsIpc, settingsHtml, cliIndex] = await Promise.all([
       readFile(resolve(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8"),
-      readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8"),
+      settingsPageMarkup(REPO_ROOT),
       readFile(resolve(REPO_ROOT, "src/cli/index.ts"), "utf8"),
     ]);
     const hasRecoverySurface =
@@ -2981,7 +2982,7 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
       readFile(resolve(REPO_ROOT, "README.md"), "utf8"),
       readFile(resolve(REPO_ROOT, "PRIVACY.md"), "utf8"),
       readFile(resolve(REPO_ROOT, "SECURITY.md"), "utf8"),
-      readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8"),
+      settingsPageMarkup(REPO_ROOT),
     ]);
 
     expect(settingsHtml.toLowerCase()).not.toContain("never uploaded to any cloud");

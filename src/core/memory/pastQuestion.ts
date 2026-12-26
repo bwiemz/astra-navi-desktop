@@ -13,7 +13,7 @@ import { placeKinds } from "./placeNames.ts";
  */
 
 const WHO = "(?:i|we|he|she|they|(?:the )?captain|the user)";
-const OWN = "(?:my|our|his|her|their|[^ ']+'s)";
+const OWN = "(?:my|our|his|her|their|[^ ']{1,40}'s)";
 /** The same where a sentence may go on before it. */
 const OF_HIS = "(?:\\b(?:my|our|his|her|their)|'s)";
 const OLD = "(?:old|older|former|previous|prior|past|earlier)";
@@ -27,8 +27,8 @@ const LIFE = `(?:${HOMES}|jobs?|employers?|workplaces?|compan(?:y|ies)|boss(?:es
 /** Things on the computer and errands of the day, which are no part of anyone's past. */
 const THINGS =
   "(?:files?|folders?|documents?|photos?|pictures?|screenshots?|downloads?|uploads?|commits?|branch(?:es)?|tabs?|" +
-  "windows?|e?mails?|messages?|notes?|projects?|versions?|releases?|builds?|logs?|backups?|settings?|scripts?|" +
-  "tests?|requests?|tasks?|reminders?|questions?|answers?|orders?|repl(?:y|ies)|chats?|commands?|songs?|" +
+  "windows?|e?mails?(?! address)|messages?|notes?|projects?|versions?|releases?|builds?|logs?|backups?|settings?|scripts?|" +
+  "tests?|requests?|tasks?(?! apps?\\b)|reminders?|questions?|answers?|orders?|repl(?:y|ies)|chats?|commands?|songs?|" +
   "tracks?|playlists?|pages?|errors?|calendar|weather|score|screen|parcel|package)";
 const LIVED = "(?:lived|worked|resided|studied|moved|drove|owned)";
 /** After "before": a time of the day, or a time to come. */
@@ -112,7 +112,7 @@ const PERSONS_PAST: readonly RegExp[] = [
     `\\b(?:i|we|he|she|they|captain|'ve|have|has) (?:ever |once |always |previously |already |all )*(?:${LIVED}|been (?:living|working|in))\\b(?! (?:the|this|that|it)\\b)`,
     "i",
   ),
-  /\bstill (?:live|living|in)\b|\bsince when (?:do|does|am|is)\b|\boriginally\b|\bmoved?\b.{0,40}\bfrom where\b/i,
+  /\bused? to be\b|\bstill (?:live|living|in)\b|\bsince when (?:do|does|am|is)\b|\boriginally\b|\bmoved?\b.{0,40}\bfrom where\b/i,
   // "What did the workstation run before Arch?", "And the job before Globex?"
   new RegExp(
     `\\b(?:did|was|were|had|came|treated)\\b.{0,60} (?:before${NO_TIME}|previously|formerly)\\b`,

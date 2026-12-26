@@ -12,10 +12,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import type * as FileSystem from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CascadeController, DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
 import { CascadeAwareSession } from "../src/core/cascadeSession.ts";
 import { ClusterTurnLedger } from "../src/core/clusterTurnLedger.ts";
@@ -32,6 +33,42 @@ import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
 import { expectNoThrownErrors, scriptedBrain, type Prompted } from "./helpers/scriptedBrain.ts";
+
+/** What another disk tells otherwise than the one the tests are run on. */
+interface Disk {
+  /** It lists by name, as NTFS does. */
+  isSorted?: boolean;
+  /** It takes so long for every 50 names. */
+  waitMs?: number;
+  /** It does not keep when something came or went in a folder. */
+  hasNoFolderDates?: boolean;
+}
+const disk = vi.hoisted(() => ({ now: {} as Disk }));
+vi.mock("node:fs/promises", async (original) => {
+  const real = await original<typeof FileSystem>();
+  async function* listed(folder: string) {
+    const all = await real.readdir(folder, { withFileTypes: true });
+    all.sort((a, b) => (a.name.toUpperCase() < b.name.toUpperCase() ? -1 : 1));
+    for (const [at, entry] of all.entries()) {
+      if (at % 50 === 0) await new Promise((done) => setTimeout(done, disk.now.waitMs ?? 0));
+      yield entry;
+    }
+  }
+  return {
+    ...real,
+    opendir: async (...asked: [string, { bufferSize: number }]) =>
+      disk.now.isSorted ? listed(asked[0]) : await real.opendir(...asked),
+    lstat: async (...asked: [string, { bigint?: false }?]) => {
+      const info = await real.lstat(...asked);
+      return disk.now.hasNoFolderDates && info.isDirectory()
+        ? Object.assign(info, { ctimeMs: 0, mtimeMs: 0 })
+        : info;
+    },
+  };
+});
+afterEach(() => {
+  disk.now = {};
+});
 
 const HELD = /already executed earlier in this turn/;
 const sh = (command: string): [string, Record<string, unknown>] => [
@@ -670,28 +707,64 @@ describe("a build that is run once more after a cut", () => {
     expect(asked).toEqual([]);
   });
 
-  it("is asked about when there is too much to look through and something was added", async () => {
-    const big = {
-      "./build.sh": () => {
-        for (let at = 0; at < 600; at += 1) put(`dist/${at}.js`);
-      },
-      "./add-licence.sh": () => put("dist/LICENCE"),
-    };
-    const { ledger, asked, call } = desk(big, () => true);
-    await call(sh("./build.sh"));
-    await call(sh("git commit -am one"));
-    ledger.interrupted();
-    // Nothing has come or gone in there since.
-    expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
-    expect(asked).toEqual([]);
-    await call(sh("./add-licence.sh"));
-    ledger.interrupted();
-    expect(await call(sh("./build.sh"))).toMatch(HELD);
-    // One yes is enough for a build, until the turn is cut off again.
-    for (let round = 0; round < 3; round += 1) {
+  it.each<[string, Disk]>([
+    ["this disk", {}],
+    ["one that lists by name", { isSorted: true }],
+    ["a slow one", { isSorted: true, waitMs: 5 }],
+    ["one without a date for folders", { isSorted: true, hasNoFolderDates: true }],
+  ])(
+    "is asked about when something was added to too much to look through: %s",
+    async (_, other) => {
+      disk.now = other;
+      const big = {
+        "./build.sh": () => {
+          for (let at = 0; at < 600; at += 1) put(`dist/${at}.js`);
+        },
+        "./add-licence.sh": () => put("dist/LICENCE"),
+      };
+      const { ledger, asked, call } = desk(big, () => true);
+      await call(sh("./build.sh"));
+      await call(sh("git commit -am one"));
+      ledger.interrupted();
+      // Nothing has come or gone in there since.
       expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
-    }
-    expect(asked).toEqual([expect.stringMatching(/may (?:clear away|also replace)/) as string]);
+      expect(asked).toEqual([]);
+      await call(sh("./add-licence.sh"));
+      ledger.interrupted();
+      expect(await call(sh("./build.sh"))).toMatch(HELD);
+      // One yes is enough for a build, until the turn is cut off again.
+      for (let round = 0; round < 3; round += 1) {
+        expect(await call(sh("./build.sh"))).toBe("did ./build.sh");
+      }
+      expect(asked).toEqual([
+        expect.stringContaining("may also replace what was made since: dist") as string,
+      ]);
+    },
+  );
+
+  it.each<[string, boolean, [string, Record<string, unknown>]]>([
+    ["a program", true, sh("./gen.sh")],
+    ["a program that is sent to a file", true, sh("./gen.sh > log.txt")],
+    ["a copy of nobody knows how much", true, sh("cp -r assets dist/")],
+    ["a file somewhere", true, sh('echo x > "$OUT/a.js"')],
+    ["clicks", true, [TOOLS.operate, { action: "click", name: "Export" }]],
+    ["a tool of someone else", true, ["archive.unpack", { archive: "a.zip" }]],
+    ["a commit", false, sh('git add -A && git commit -m "one"')],
+    ["a named file", false, sh("echo x > notes.txt && cp notes.txt more.txt")],
+    ["a file of a tool", false, write("notes.txt")],
+    ["a test", false, sh("npm test")],
+    ["packages", false, sh("npm install left-pad")],
+    ["a reminder", false, remind("bins")],
+  ])("goes by what came since where the disk cannot tell: %s", async (_, isHeld, between) => {
+    disk.now = { isSorted: true, hasNoFolderDates: true };
+    for (let at = 0; at < 600; at += 1) put(`dist/${at}.js`);
+    await aMoment();
+    const ledger = new ClusterTurnLedger({ workspace: dir, home: dir });
+    const build = { command: "./build.sh" };
+    ledger.record(TOOLS.runCommand, build, "ok");
+    ledger.record(between[0], between[1], "ok");
+    ledger.interrupted();
+    expect(await ledger.isHeldRepeat(TOOLS.runCommand, build)).toBe(isHeld);
   });
 
   it("just runs when only builds and edits came after it", async () => {
@@ -770,7 +843,13 @@ describe("a step whose result is no longer there", () => {
 });
 
 describe("what is looked at on the disk", () => {
-  const made = (paths: string[], from: number, written: string[] = [], look = new LookLeft()) => {
+  const made = (
+    paths: string[],
+    from: number,
+    written: string[] = [],
+    look = new LookLeft(),
+    isUnclear = false,
+  ) => {
     const place = { workspace: dir, home: dir };
     const span = { from, to: from };
     const since = {
@@ -778,6 +857,7 @@ describe("what is looked at on the disk", () => {
       until: Date.now() + 100,
       remakers: [],
       written: new Written(written, place),
+      isUnclear,
     };
     return madeSince({ paths, isCertain: true, isWide: false }, since, place, look);
   };
@@ -815,6 +895,39 @@ describe("what is looked at on the disk", () => {
     expect(await made(["b"], 0)).toEqual([join("b", "new.js")]);
     // What a call is known to have written costs no look.
     expect(await made(["b"], 0, ["b/new.js"], look)).toEqual([join("b", "new.js")]);
+    // Where one may have put anything anywhere, not having looked is no answer.
+    expect(await made(["b"], 0, [], look, true)).toEqual(["b (too much to look through)"]);
+    expect(await made(["b"], Date.now() + 50, [], new LookLeft(), true)).toEqual([]);
+  });
+
+  it("is not known where there are too many folders to find the ones builds go to", async () => {
+    for (let at = 0; at < 220; at += 1) mkdirSync(join(dir, "src", `m${at}`), { recursive: true });
+    const since = Date.now() + 50;
+    expect(await made(["*"], since, [], new LookLeft(), true)).toEqual([
+      expect.stringMatching(/ \(too much to look through\)$/) as string,
+    ]);
+    expect(await made(["*"], since)).toEqual([]);
+    rmSync(join(dir, "src"), { recursive: true });
+    expect(await made(["*"], since, [], new LookLeft(), true)).toEqual([]);
+  });
+
+  it("is what was written to a folder of which it cannot be told that a build filled it", async () => {
+    const written = Array.from({ length: 100 }, (_, at) => `f${at}/a.txt`);
+    const since = Date.now() - 1_000;
+    for (const path of written) put(path);
+    expect(await made(["*"], since, written.slice(0, 5))).toEqual([]);
+    expect(await made(["*"], since, written)).not.toEqual([]);
+  });
+
+  it("is not what was added to many folders that no build has filled", async () => {
+    const written = Array.from({ length: 20 }, (_, at) => `f${at}/new.txt`);
+    for (const path of written)
+      for (let at = 0; at < 10; at += 1) put(join(dirname(path), `${at}.txt`));
+    await aMoment();
+    const since = Date.now();
+    await aMoment();
+    for (const path of written) put(path);
+    expect(await made(["*"], since, written)).toEqual([]);
   });
 
   it.each(["$OUT/a", "%TEMP%\\a", "out/*.js", "-", "~other/a", "//host/a"])(
@@ -825,7 +938,7 @@ describe("what is looked at on the disk", () => {
   );
 
   it("is only what is known to be written where the folder of the turn is not known", async () => {
-    const since = { call: { from: 0, to: 0 }, until: Date.now(), remakers: [] };
+    const since = { call: { from: 0, to: 0 }, until: Date.now(), remakers: [], isUnclear: true };
     const written = new Written(["notes/a.txt", "notes2/b.txt", "app/dist/c.txt"], null);
     const inside = (path: string): Promise<string[]> =>
       madeSince(

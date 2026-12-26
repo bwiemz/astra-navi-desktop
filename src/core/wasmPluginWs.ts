@@ -3,6 +3,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP, type Socket } from "node:net";
+import { answerWithCheckedAddress } from "./checkedAddress.ts";
 import {
   classifyPluginNetLocality,
   isDeclaredPluginDestination,
@@ -856,22 +857,10 @@ export class WasmPluginWsManager {
             headers: safeHeaders,
             timeout: timeoutMs,
             // Pin DNS strictly to the validated IP from judgeResolvedPluginDestination.
-            lookup: ((_h: string, opts: unknown, cb?: unknown) => {
-              const callback = (typeof opts === "function" ? opts : cb) as (
-                err: NodeJS.ErrnoException | null,
-                address: string | Array<{ address: string; family: number }>,
-                family?: number,
-              ) => void;
-              const allRequested =
-                typeof opts === "object" &&
-                opts !== null &&
-                (opts as { all?: boolean }).all === true;
-              if (allRequested) {
-                callback(null, [{ address: checked.pinnedIp, family: checked.pinnedFamily }]);
-              } else {
-                callback(null, checked.pinnedIp, checked.pinnedFamily);
-              }
-            }) as never,
+            lookup: answerWithCheckedAddress({
+              address: checked.pinnedIp,
+              family: checked.pinnedFamily,
+            }),
           });
         } catch (err) {
           finish({

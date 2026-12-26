@@ -363,6 +363,29 @@ function hasChanged({ steps }: Pick<LedgerEntry, "steps">): boolean {
   return steps.some(({ kind, remakes }) => kind !== "look" && !remakes);
 }
 
+/** These make no files where builds put theirs, but for the ones that the line names. */
+const MAKES_NONE =
+  /^(?:cat|chmod|echo|git(?: -C \S+)? (?:add|commit|push|tag)|(?:npm|pip3?|pnpm|yarn) (?:add|ci|i|install)|printf|rm|rmdir)\b/;
+const NAMES_ALL = /^(?:cp|mv|sed|tee|touch)\b/;
+/** The tools of Astra that may make files without naming them. */
+const MAKES_ANY: ReadonlySet<string> = new Set([
+  TOOLS_DEF.runCommand,
+  TOOLS_DEF.operate,
+  TOOLS_DEF.startMission,
+]);
+
+/** True for a call that may have made files which cannot be told from it. */
+function mayHaveMade({ toolName, steps }: LedgerEntry): boolean {
+  if (OWN_TOOLS.has(toolName) && !MAKES_ANY.has(toolName)) return false;
+  const isCommand = toolName === TOOLS_DEF.runCommand;
+  return steps.some(({ kind, remakes, shown, writes }) => {
+    if (remakes || !(kind === "work" || (kind === "deed" && isCommand))) return false;
+    const isNamed = !isCommand || NAMES_ALL.test(shown);
+    const isTold = MAKES_NONE.test(shown) || (isNamed && writes.length > 0);
+    return !isTold || writes.some((path) => /[$%]/.test(path));
+  });
+}
+
 export class ClusterTurnLedger {
   /** The one started last at the end. */
   private readonly entries: LedgerEntry[] = [];
@@ -597,6 +620,7 @@ export class ClusterTurnLedger {
         after.flatMap(({ steps }) => steps.flatMap(({ writes }) => writes)),
         this.place,
       ),
+      isUnclear: after.some(mayHaveMade),
     };
     this.sinceCalls.set(last, since);
     return since;
@@ -612,7 +636,7 @@ export class ClusterTurnLedger {
     // Done again since the cut, there is nothing left from before it.
     if (this.runsOf(step).some((run) => !this.isFromBefore(run))) return [];
     // What was there once is not to go because it was made again meanwhile.
-    const told = this.lost.get(key);
+    const told = this.lost.get(key) ?? look.told.get(key);
     if (told) return told;
     const since = this.sinceCall(last);
     const own = { paths: step.writesAnew ? step.writes : [], isCertain: true, isWide: false };
@@ -625,6 +649,7 @@ export class ClusterTurnLedger {
       const { paths } = since.written;
       names.push(...(await namedIn(step.shown, step.goesBy[0] ?? null, paths, this.place)));
     }
+    look.told.set(key, names);
     if (names.length > 0) this.lost.set(key, names);
     return names;
   }

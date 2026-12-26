@@ -136,6 +136,7 @@ import {
 } from "./helpers/electronInspect.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
 import { sealedConfigJsonOnDisk, sealedConfigStore } from "../../helpers/sealedConfig.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 import {
   createIsolatedE2eEnv,
   snapshotDataDir,
@@ -1403,7 +1404,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       expect(existsSync(resolve(REPO_ROOT, relPath)), `Missing cited path: ${relPath}`).toBe(true);
     }
 
-    const settingsHtml = await readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8");
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
     expect(settingsHtml.toLowerCase()).not.toContain("never uploaded to any cloud");
     expect(settingsHtml.toLowerCase()).not.toContain("in plain json");
   });
@@ -1860,7 +1861,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
       readFile(resolve(REPO_ROOT, "docs/api/openapi.yaml"), "utf8"),
       readFile(resolve(REPO_ROOT, "docs/OPEN_SPEC.md"), "utf8"),
       readFile(resolve(REPO_ROOT, "SECURITY.md"), "utf8"),
-      readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8"),
+      settingsPageMarkup(REPO_ROOT),
       existsSync(resolve(REPO_ROOT, "docs/CLAIMS.md"))
         ? readFile(resolve(REPO_ROOT, "docs/CLAIMS.md"), "utf8")
         : Promise.resolve(""),
@@ -2699,7 +2700,7 @@ describe("Tier 3: Cross-Feature Pairwise Interactions (F01–F19)", () => {
         readFile(resolve(REPO_ROOT, "PRIVACY.md"), "utf8"),
         readFile(resolve(REPO_ROOT, "SECURITY.md"), "utf8"),
         readFile(resolve(REPO_ROOT, "docs/api/openapi.yaml"), "utf8"),
-        readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8"),
+        settingsPageMarkup(REPO_ROOT),
         readFile(resolve(REPO_ROOT, "src/renderer/src/workbench/wave2Panel.ts"), "utf8"),
         readFile(resolve(REPO_ROOT, "src/shared/studioTools.ts"), "utf8"),
       ]);

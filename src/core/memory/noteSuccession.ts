@@ -47,78 +47,80 @@ export function describeNoteAge(age: NoteAge): string {
   return `(saved ${age.saved}${since})`;
 }
 
+// Every pattern below is read against text with single spaces, and none of them may cost more than
+// the length of the text asks for: no repeat holds another that fits the same words.
 const NAME = String.raw`\p{Lu}[\p{L}\p{N}-]*`;
-const PLACE = String.raw`(?:the\s+)?${NAME}(?:\s+(?:(?:de|del|la|le|am|of|upon)\s+)?${NAME}){0,3}`;
+const PLACE = String.raw`(?:the\s)?${NAME}(?:\s(?:(?:de|del|la|le|am|of|upon)\s)?${NAME}){0,3}`;
 const YEAR = String.raw`(?:19|20)\d\d`;
 const MONTH =
   "(?:January|February|March|April|May|June|July|(?:August|(?:Septem|Octo|Novem|Decem)ber))";
-const DATE = String.raw`(?:${YEAR}-\d\d-\d\d|(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?${MONTH}|${MONTH}\s+\d{1,2}(?:st|nd|rd|th)?)(?:,?\s+${YEAR})?`;
+const DATE = String.raw`(?:${YEAR}-\d\d-\d\d|(?:the\s)?\d{1,2}(?:st|nd|rd|th)?\s(?:of\s)?${MONTH}|${MONTH}\s\d{1,2}(?:st|nd|rd|th)?)(?:,?\s${YEAR})?`;
 const WHEN =
-  String.raw`on\s+${DATE}|in\s+(?:early\s+|late\s+|mid-)?${MONTH}(?:\s+${YEAR})?|in\s+${YEAR}|` +
-  String.raw`in\s+(?:the\s+)?(?:spring|summer|autumn|fall|winter)(?:\s+of\s+${YEAR})?|` +
-  String.raw`at\s+the\s+(?:start|beginning|end)\s+of\s+(?:the\s+(?:month|year)|${MONTH})|` +
-  String.raw`(?:last|this)\s+(?:week(?:end)?|month|spring|summer|autumn|fall|winter|\p{Lu}\p{Ll}+day)|` +
-  String.raw`(?:yesterday|today)(?:\s+(?:morning|afternoon|evening))?|now|recently|` +
-  String.raw`(?:an?|two|three|four|five|six|\d+)\s+(?:days?|weeks?|months?)\s+ago`;
+  String.raw`on\s${DATE}|in\s(?:early\s|late\s|mid-)?${MONTH}(?:\s${YEAR})?|in\s${YEAR}|` +
+  String.raw`in\s(?:the\s)?(?:spring|summer|autumn|fall|winter)(?:\sof\s${YEAR})?|` +
+  String.raw`at\sthe\s(?:start|beginning|end)\sof\s(?:the\s(?:month|year)|${MONTH})|` +
+  String.raw`(?:last|this)\s(?:week(?:end)?|month|spring|summer|autumn|fall|winter|\p{Lu}\p{Ll}+day)|` +
+  String.raw`(?:yesterday|today)(?:\s(?:morning|afternoon|evening))?|now|recently|` +
+  String.raw`(?:an?|two|three|four|five|six|\d+)\s(?:days?|weeks?|months?)\sago`;
 const HIS = "(?:his|her|their|my|our)";
 const FAMILY =
   "(?:wife|husband|partner|girlfriend|boyfriend|family|kids?|children|sons?|daughters?|cats?|dogs?)";
-/** What may follow the news without taking any of it back. */
+/** What may follow the news without taking any of it back. No text fits it in two ways. */
 const PLAIN_TAIL = new RegExp(
-  String.raw`^(?:\s*,?\s*(?:${WHEN}|permanently|for\s+good|` +
-    String.raw`with\s+(?:${HIS}\s+${FAMILY}(?:,?\s+${NAME}\b,?)?|${NAME})(?:\s+and\s+${HIS}\s+(?:\p{Ll}+\s+)?${FAMILY})?|` +
-    String.raw`for\s+(?:work|(?:an?|the|${HIS})\s+(?:new\s+)?(?:job|position))(?:\s+(?:at|with)\s+${NAME})?))*` +
-    String.raw`(?:\s*,?\s*(?:because|while\s+${NAME}|to\s+be\s+(?:closer|nearer)|who\s+works|` +
-    String.raw`and\s+(?:now\s+|currently\s+|already\s+)?(?:works|lives|loves|likes|enjoys|is\s+(?:happy|settling)))\b[^.!?]*)?[\s.!]*$`,
+  String.raw`^(?:(?:\s?,)?\s?(?:${WHEN}|permanently|for\sgood|` +
+    String.raw`with\s(?:${HIS}\s${FAMILY}(?:,?\s${NAME})?|${NAME})(?:,?\sand\s${HIS}\s(?:\p{Ll}+\s)?${FAMILY})?|` +
+    String.raw`for\s(?:work|(?:an?|the|${HIS})\s(?:new\s)?(?:job|position))(?:\s(?:at|with)\s${NAME})?)(?![\p{L}\p{N}-]))*` +
+    String.raw`(?:(?:\s?,)?\s?(?:because|while\s${NAME}|to\sbe\s(?:closer|nearer)|who\sworks|` +
+    String.raw`and\s(?:now\s|currently\s|already\s)?(?:works|lives|loves|likes|enjoys|is\s(?:happy|settling)))\b[^.!?]*)?[\s.!]*$`,
   "u",
 );
 /** Words that take it back, or put it into another time or a story. */
 const DOUBT =
-  /\b(?:but|not|no|never|\w+n['’]t|back|again|return\w*|left(?!\s+(?:his|her|their|my)\s+job)|cancel\w*|called\s+off|mind|go\s+home|unfortunately|father|mother|parents|gap|summer\s+job|war|army|school|stud(?:y|i)\w*|games?|novel|story|film|dream\w*|plan\w*|until|only|temporar\w*|moved|switched)\b/i;
+  /\b(?:but|not|no|never|\w+n['’]t|back|again|return\w*|left(?!\s(?:his|her|their|my)\sjob)|cancel\w*|called\soff|mind|go\shome|unfortunately|father|mother|parents|gap|summer\sjob|war|army|school|stud(?:y|i)\w*|games?|novel|story|film|dream\w*|plan\w*|until|only|temporar\w*|moved|switched)\b/i;
 /** The long pattern costs more to build than all other work of a turn: most notes end here. */
 const isPlainTail = (tail: string): boolean =>
   /^[\s.!]*$/.test(tail) || (PLAIN_TAIL.test(tail) && !DOUBT.test(tail));
 const ONLY_FOR_NOW = /\b(?:because|while|for)\b/;
 /** "The standup moved to Friday." */
 const A_TIME = new RegExp(String.raw`^(?:${MONTH}|\p{Lu}\p{Ll}+day)\b`, "u");
-const TALKS_OF_THE_NEWS = /^(?:It|That|This|The\s+(?:move|switch|change))\b/u;
+const TALKS_OF_THE_NEWS = /^(?:It|That|This|The\s(?:move|switch|change))\b/u;
 
-const AUX = String.raw`(?:['’](?:s|ve)|\s+(?:has|have)|\s+(?:was|were)|\s+(?:is|are))?(?:\s+(?:just|recently|finally|now|already|since))*`;
+const AUX = String.raw`(?:['’](?:s|ve)|\s(?:has|have)|\s(?:was|were)|\s(?:is|are))?(?:\s(?:just|recently|finally|now|already|since)){0,3}`;
 /** "To a new flat in", which says no more than the place after it. */
-const A_FLAT_IN = String.raw`(?:(?:an?|the|${HIS})\s+[\p{Ll}\s]*?(?:flat|apartment|house)\s+in\s+)?`;
+const A_FLAT_IN = String.raw`(?:(?:an?|the|${HIS})\s[\p{Ll}\s]{0,40}?(?:flat|apartment|house)\sin\s)?`;
 const MOVED = new RegExp(
-  String.raw`^(?<head>.*?)${AUX}\s+(?:moved|relocated)(?:\s+(?:back|house))?\s+(?:from\s+(?<start>${PLACE})(?:,\s*${PLACE})?\s+)?(?:in)?to\s+${A_FLAT_IN}(?<place>${PLACE})(?<said>.*)$`,
+  String.raw`^(?<head>.*?)${AUX}\s(?:moved|relocated)(?:\s(?:back|house))?\s(?:from\s(?<start>${PLACE})(?:,\s?${PLACE})?\s)?(?:in)?to\s${A_FLAT_IN}(?<place>${PLACE})(?<said>.*)$`,
   "u",
 );
 const LIVES = new RegExp(
-  String.raw`^(?<head>.*?)(?:\s+(?:is|are|am))?(?:\s+(?:now|currently))?\s+(?:lives?|living|based|resides?)(?:\s+(?:now|currently))?\s+in\s+${A_FLAT_IN}(?:\p{Ll}+\s+)?(?<place>${PLACE})(?<said>.*)$`,
+  String.raw`^(?<head>.*?)(?:\s(?:is|are|am))?(?:\s(?:now|currently))?\s(?:lives?|living|based|resides?)(?:\s(?:now|currently))?\sin\s${A_FLAT_IN}(?:\p{Ll}+\s)?(?<place>${PLACE})(?<said>.*)$`,
   "u",
 );
 /** What may stand between the new place and the rest: its country, and where he came from. */
 const COUNTRY = new RegExp(
-  String.raw`^\s*(?:,\s*${PLACE}|\((?!from\b)${PLACE}\))(?!\s+(?:stay|and))`,
+  String.raw`^\s?(?:,\s?${PLACE}|\((?!from\b)${PLACE}\))(?!\s(?:stay|and))`,
   "u",
 );
-const FROM = new RegExp(String.raw`^\s*\(?from\s+(${PLACE})\)?`, "u");
-const SINCE = new RegExp(String.raw`\bsince\s+(?:${MONTH}\s+)?${YEAR}`, "i");
-const ARTICLE = new RegExp(String.raw`^(?:an?|the|${HIS})\s+`, "i");
+const FROM = new RegExp(String.raw`^\s?\(?from\s(${PLACE})\)?`, "u");
+const SINCE = new RegExp(String.raw`\bsince\s(?:${MONTH}\s)?${YEAR}`, "i");
+const ARTICLE = new RegExp(String.raw`^(?:an?|the|${HIS})\s`, "i");
 const TOKEN = String.raw`[\p{L}\p{N}](?:[^\s,;:!?()"]*[^\s,;:!?()".'’])?`;
-const VALUE = String.raw`(?:(?:an?|the|${HIS})\s+)?${TOKEN}(?:\s+[\p{Lu}\p{N}](?:[^\s,;:!?()"]*[^\s,;:!?()".'’])?)*`;
+const VALUE = String.raw`(?:(?:an?|the|${HIS})\s)?${TOKEN}(?:\s[\p{Lu}\p{N}](?:[^\s,;:!?()"]*[^\s,;:!?()".'’])?)*`;
 const CHANGED = new RegExp(
-  String.raw`^(.*?)${AUX}(?:\s+been)?\s+(?:switched|changed|moved|migrated|upgraded)(\s+[^,.;:]{1,40}?)?\s+from\s+(.{1,60}?)\s+to\s+(${VALUE})(.*)$`,
+  String.raw`^(.*?)${AUX}(?:\sbeen)?\s(?:switched|changed|moved|migrated|upgraded)(\s[^,.;:]{1,40}?)?\sfrom\s(.{1,60}?)\sto\s(${VALUE})(.*)$`,
   "u",
 );
 const REPLACED = new RegExp(
-  String.raw`^(.*?)${AUX}()\s+replaced\s+(.{1,60}?)\s+with\s+(${VALUE})(.*)$`,
+  String.raw`^(.*?)${AUX}()\sreplaced\s(.{1,60}?)\swith\s(${VALUE})(.*)$`,
   "u",
 );
 /** Where or for what a change holds: "at work", "on his laptop". */
-const SCOPE = /^\s+(?:at|on|for)\s+(?:(?:his|her|their|my|the)\s+)?\p{Ll}+(?!\s+(?:at|with)\b)/u;
+const SCOPE = /^\s(?:at|on|for)\s(?:(?:his|her|their|my|the)\s)?\p{Ll}+(?!\s(?:at|with)\b)/u;
 const HAS_IT =
   /\b(?:uses?|using|runs?|running|drives?|driving|owns?|plays?|drinks?|drinking|prefers?|works?\s+(?:at|for)|working\s+(?:at|for)|(?:is\s+)?(?:employed\s+)?(?:at|by|with|on)(?=\s*$))\b/i;
 
 const LEAD_IN = new RegExp(
-  String.raw`^(?:(?:(?:good\s+|big\s+)?news|update|note|captain):\s*|(?:${WHEN}|because\s+of\s+[^,:"]{1,40}|to\s+be\s+closer\s+to\s+[^,:"]{1,40}|after\s+\p{L}+\s+(?:years|months)\s+in\s+${PLACE}),\s*)+`,
+  String.raw`^(?:(?:(?:good\s|big\s)?news|update|note|captain):\s?|(?:${WHEN}|because\sof\s[^,:"]{1,40}|to\sbe\scloser\sto\s[^,:"]{1,40}|after\s\p{L}+\s(?:years|months)\sin\s${PLACE}),\s?)+`,
   "u",
 );
 /** Another one's words, or a clause about somebody else. */
@@ -140,7 +142,7 @@ function whoDidIt(head: string, names: ReadonlySet<string>): Doer | null {
     : (LEAD_IN.exec(head.charAt(0).toLowerCase() + head.slice(1))?.[0] ?? "");
   const text = head
     .slice(lead.length)
-    .replace(/\s*\((?:and\s+)?\p{Lu}\p{L}+\)|,\s*\d+\s+years\s+old,/gu, "")
+    .replace(/\s?\((?:and\s)?\p{Lu}\p{L}+\)|,\s?\d+\syears\sold,/gu, "")
     .trim();
   if (/[:"“”?]/.test(text)) return null;
   const whole = subjectOf(text, names);
@@ -168,6 +170,7 @@ interface Home {
   /** Null when it is not plain whose home it is. */
   subject: NoteSubject | null;
   place: string;
+  isRegion: boolean;
   /** What else an older note says, as words. */
   besides: ReadonlySet<string>;
   /** For a newer note: that the home is new, and that nothing leaves this open. */
@@ -194,6 +197,8 @@ interface Reading {
   names: string;
   home: Home | null;
   change: Change | null;
+  /** All its words, once they were needed. */
+  words?: ReadonlySet<string>;
   /** The latest year named. What happened before another note was saved is no news to it. */
   year: number;
 }
@@ -205,6 +210,7 @@ const LONGEST_READ = 400;
 const sentencesOf = (text: string): string[] =>
   text
     .slice(0, LONGEST_READ)
+    .replace(/[^\S\r\n]+/g, " ")
     .replace(/\b(St|Dr|Mrs?)\.\s/g, "$1 ")
     .split(/(?<=[.!?])\s+|[\r\n]+/)
     .filter((sentence) => sentence !== "");
@@ -248,6 +254,7 @@ function readHome(
   return {
     subject: doer?.subject ?? null,
     place: foldPlace(place),
+    isRegion: placeKinds(place)[0] === "region",
     // An older note that he moved says more than where he lives.
     besides: new Set([...besides.filter((word) => !own.has(word)), ...(moved ? ["moved"] : [])]),
     news: !moved && !/\b(?:now|currently)\b/.test(sentence) ? "none" : isPlain ? "plain" : "open",
@@ -364,7 +371,7 @@ function judgeHome(home: Home, news: Home): Verdict {
   if (who === "different") return "none";
   const isFromThere = news.from === home.place;
   // A country said after a city may be the same home seen from further away.
-  const isWider = placeKinds(news.place)[0] === "region" && placeKinds(home.place)[0] !== "region";
+  const isWider = news.isRegion && !home.isRegion;
   if (who === "unsure" || news.news !== "plain") return "unsure";
   if (!isFromThere && (news.from !== "" || isWider)) return "unsure";
   return [...home.besides].every(isIn(news.words)) ? "replaced" : "outdated";
@@ -410,29 +417,49 @@ const isNewer = (one: Note, other: Note): boolean =>
 /** A note is compared with this many of the newest that can bear on it, at most. */
 const NOTES_COMPARED = 100;
 const LETTERS = /[\p{L}\p{N}]+/gu;
-const ANYONE = "home of ?";
 
-/** Under what a newer note is looked up: whose home it tells of, or the word he changed from. */
-function* keysOfHome({ subject }: Home): Iterable<string> {
-  if (!subject) yield ANYONE;
+/**
+ * Under what the news of a home is kept, so that an older note is held only against news of
+ * those it may be about. Two names tell two people apart; a name and a role do not.
+ */
+function* keysOfNews({ subject }: Home): Iterable<string> {
+  if (!subject) yield "someone";
   for (const { him, role, name } of subject?.people ?? []) {
-    if (him) yield "home of him";
+    if (him) yield "him";
+    if (name !== "") yield `named ${name}`;
     // "Mia" may be his wife.
-    else if (role === "" || name === "") yield ANYONE;
-    if (name !== "") yield `home of ${name}`;
-    for (const like of role === "" ? [] : rolesAround(role)) yield `home of ${like}`;
+    if (!him && role === "") yield "a name";
+    if (!him && name === "") yield "a role";
+    for (const like of role === "" ? [] : rolesAround(role)) {
+      yield name === "" ? `the ${like}` : `a ${like}`;
+    }
+  }
+}
+
+/** Under what the news that may bear on an older note's home is found. */
+function* keysOfOlder({ subject }: Home): Iterable<string> {
+  yield "someone";
+  if (!subject) yield* ["a name", "a role"];
+  for (const { him, role, name } of subject?.people ?? []) {
+    if (him) yield "him";
+    if (name !== "") yield `named ${name}`;
+    if (!him && role === "") yield "a role";
+    if (!him && name === "") yield* ["a name", `a ${role}`];
+    if (role !== "") yield `the ${role}`;
   }
 }
 
 /**
  * Reads what newer notes in `sources` do to the notes in `shown`. `order` breaks the tie
- * between notes saved in the same instant.
+ * between notes saved in the same instant. With `isPastOnly`, only what was replaced is told:
+ * a question about the past needs no more.
  */
 export function noteSuccession(
   shown: readonly Memory[],
   sources: readonly Memory[],
   order: ReadonlyMap<string, number>,
   userAddress?: string,
+  isPastOnly = false,
 ): NoteSuccession {
   const replacedBy = new Map<string, string>();
   const ages = new Map<string, NoteAge>();
@@ -447,32 +474,52 @@ export function noteSuccession(
   const newest = sources
     .filter((memory) => takesPart(memory) && SAYS_NEWS.test(memory.text) && mayOvertake(memory))
     .map(noteOf)
-    .filter(({ reading }) => reading.home !== null || reading.change !== null)
+    .filter(({ reading: { home, change } }) =>
+      isPastOnly ? home?.news === "plain" || change?.isPlain : home !== null || change !== null,
+    )
     .sort((a, b) => (isNewer(a, b) ? -1 : 1));
   if (newest.length === 0) return { replacedBy, ages };
-  const newsOn = new Map<string, Note[]>();
+  const homesOf = new Map<string, Note[]>();
+  /** By the first word of what was changed from, then by the last of whom or what it is about. */
+  const changesFrom = new Map<string, Map<string, Note[]>>();
+  const keep = (map: Map<string, Note[]>, key: string, note: Note): void => {
+    const notes = map.get(key);
+    if (!notes) map.set(key, [note]);
+    else if (notes.length < NOTES_COMPARED && notes.at(-1) !== note) notes.push(note);
+  };
   for (const note of newest) {
     const { home, change } = note.reading;
-    const value = change?.word;
-    for (const key of [...(home ? keysOfHome(home) : []), ...(value ? [`from ${value}`] : [])]) {
-      const notes = newsOn.get(key);
-      if (!notes) newsOn.set(key, [note]);
-      else if (notes.length < NOTES_COMPARED && notes.at(-1) !== note) notes.push(note);
-    }
+    for (const key of home ? keysOfNews(home) : []) keep(homesOf, key, note);
+    if (!change || change.word === "") continue;
+    const changes = changesFrom.get(change.word) ?? new Map<string, Note[]>();
+    changesFrom.set(change.word, changes);
+    keep(changes, [...change.about].at(-1) ?? "", note);
   }
-  const hasChanges = newest.some(({ reading }) => reading.change !== null);
+  const changedWords = new RegExp([...changesFrom.keys()].join("|"));
   const shownIds = new Set(shown.map((memory) => memory.id));
   const savedOn = (memory: Memory): string => memory.updatedAt.slice(0, 10);
 
   for (const older of shown) {
     if (!takesPart(older)) continue;
+    const lower = older.text.toLowerCase();
+    const mayHaveChanged = changesFrom.size > 0 && changedWords.test(lower);
+    // Most notes of a large store end here, before anything is read.
+    if (!mayHaveChanged && !SAYS_NEWS.test(older.text)) continue;
+    const reading = readingOf(older, names, namesKey);
+    const { home } = reading;
+    const mayBear = new Set(
+      home ? [...keysOfOlder(home)].flatMap((key) => homesOf.get(key) ?? []) : [],
+    );
+    for (const word of new Set(mayHaveChanged ? lower.match(LETTERS) : [])) {
+      const changes = changesFrom.get(word);
+      if (!changes) continue;
+      reading.words ??= wordsOf(older.text, names);
+      for (const about of ["", ...reading.words]) {
+        for (const newer of changes.get(about) ?? []) mayBear.add(newer);
+      }
+    }
+    if (mayBear.size === 0) continue;
     const note = noteOf(older);
-    const { home } = note.reading;
-    const words = hasChanges ? (older.text.toLowerCase().match(LETTERS) ?? []) : [];
-    const keys = [
-      ...(home ? [...keysOfHome(home), ANYONE] : []),
-      ...words.map((word) => `from ${word}`),
-    ];
     const known = new Map<string, ReadonlySet<string>>();
     const wordsWithout = (rest: string): ReadonlySet<string> => {
       const words = known.get(rest) ?? wordsOf(rest.replace(HAS_IT, " "), names);
@@ -480,7 +527,7 @@ export function noteSuccession(
       return words;
     };
     let worst: Verdict = "none";
-    for (const newer of new Set(keys.flatMap((key) => newsOn.get(key) ?? []))) {
+    for (const newer of mayBear) {
       if (
         newer.memory.id === older.id ||
         // "Captain" in another family member's notes is another person.

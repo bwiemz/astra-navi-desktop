@@ -28,6 +28,8 @@ export interface Since {
   /** When something ran that can as well make again what it made: tests, builds, the same call. */
   readonly remakers: readonly Span[];
   readonly written: Written;
+  /** Something was among it that may have put files anywhere: what was not looked at may be new. */
+  readonly isUnclear: boolean;
 }
 
 /** The files that calls are known to have written, by each folder they are in. */
@@ -63,28 +65,79 @@ export class Written {
 }
 
 /**
- * How much may be looked at for one call, counted in names read from a folder. What costs as much
- * as many of them: opening a folder, asking about one file. Past that nothing more is found.
+ * Looks at the disk up to a limit, counted in names read from a folder. What costs as much as many
+ * of them: opening a folder, asking about one file. What was looked at once is known from then on.
  */
-export class LookLeft {
-  private left = 4_000;
+class Look {
+  private readonly infos = new Map<string, Promise<Stats | null>>();
+  private readonly lists = new Map<string, Promise<Dirent[]>>();
+  private left: number;
 
-  take(count: number): boolean {
+  constructor(left: number) {
+    this.left = left;
+  }
+
+  /** Something was left out, so that what was not found may be there all the same. */
+  get isSpent(): boolean {
+    return this.left < 0;
+  }
+
+  private take(count: number): boolean {
     this.left -= count;
-    return this.left >= 0;
+    return !this.isSpent;
   }
-  /** How many of `count` files may still be asked about. */
-  ask(count: number): number {
-    const most = Math.max(0, Math.floor(this.left / ASKING));
-    this.left -= ASKING * Math.min(count, most);
-    return Math.min(count, most);
+
+  /** What the disk tells of these, up to the first that is one too many. */
+  async infosOf(paths: readonly string[]): Promise<(Stats | null)[]> {
+    const asked: Promise<Stats | null>[] = [];
+    for (const path of paths) {
+      const info = this.infos.get(path) ?? (this.take(ASKING) ? statOf(path) : null);
+      if (info === null) break;
+      this.infos.set(path, info);
+      asked.push(info);
+    }
+    return await Promise.all(asked);
   }
+
+  entriesIn(folder: string, most = Infinity): Promise<Dirent[]> {
+    const key = `${most} ${folder}`;
+    const list = this.lists.get(key) ?? this.read(folder, most);
+    this.lists.set(key, list);
+    return list;
+  }
+
+  private async read(folder: string, most: number): Promise<Dirent[]> {
+    const inside: Dirent[] = [];
+    if (!this.take(OPENING)) return inside;
+    try {
+      for await (const entry of await opendir(folder, { bufferSize: 128 })) {
+        if (inside.length >= most || !this.take(1)) break;
+        inside.push(entry);
+      }
+    } catch {
+      // One that may not be read is no place for a build to put something in, either.
+    }
+    return inside;
+  }
+}
+
+/** How much is looked at for one call, so that one part of it leaves enough for the others. */
+export class LookLeft {
+  /** To find the folders called like those that builds make. */
+  readonly search = new Look(6_000);
+  /** To tell whether a build has filled another one. */
+  readonly filled = new Look(2_000);
+  /** To find what is new in them. */
+  readonly files = new Look(3_000);
+  /** What came of it, by step: a long line may hold the same one hundreds of times. */
+  readonly told = new Map<string, readonly string[]>();
 }
 const OPENING = 30;
 const ASKING = 6;
 /** Folders gone through side by side: waiting for one after another costs several times as much. */
 const FOLDERS_AT_ONCE = 32;
-/** How much of a folder is looked at to tell whether a build has filled it. */
+/** How much of a folder is looked at to tell whether a build has filled it: mostly a few do. */
+const FEW_SAMPLED = 8;
 const MOST_SAMPLED = 64;
 
 export const MOST_NAMED = 3;
@@ -128,33 +181,26 @@ function named(file: string, { workspace }: TurnPlace): string {
   return name.length > MOST_CHARS_NAMED ? `…${name.slice(-MOST_CHARS_NAMED)}` : name;
 }
 
-async function entriesIn(folder: string, look: LookLeft, most = Infinity): Promise<Dirent[]> {
-  const inside: Dirent[] = [];
-  if (!look.take(OPENING)) return inside;
-  try {
-    for await (const entry of await opendir(folder, { bufferSize: 128 })) {
-      if (inside.length >= most || !look.take(1)) break;
-      inside.push(entry);
-    }
-  } catch {
-    // One that may not be read is no place for a build to put something in, either.
-  }
-  return inside;
-}
-
 /**
  * True for a folder with nothing in it from before the build and something made by it: it was
- * cleared or made for that, whatever it is called, and will be again.
+ * cleared or made for that, whatever it is called, and will be again. True as well where too much
+ * was looked at to tell.
  */
-async function isFilledBy(folder: string, { from, to }: Span, look: LookLeft): Promise<boolean> {
+async function isFilledBy(folder: string, { from, to }: Span, look: Look): Promise<boolean> {
   const isBefore = (time: number): boolean => time < from - CLOCK_LAG_MS;
-  const info = look.ask(1) > 0 ? await statOf(folder) : null;
+  const [info] = await look.infosOf([folder]);
+  if (info === undefined) return true;
   if (!info?.isDirectory() || isBefore(info.ctimeMs)) return false;
-  const inside = await entriesIn(folder, look, MOST_SAMPLED);
-  const asked = inside.slice(0, look.ask(inside.length));
-  const born = await Promise.all(asked.map(({ name }) => statOf(join(folder, name))));
-  const times = born.map((one) => one?.birthtimeMs ?? Infinity);
-  return !times.some(isBefore) && times.some((time) => Math.floor(time) <= to);
+  let isMade = false;
+  for (const most of [FEW_SAMPLED, MOST_SAMPLED]) {
+    const inside = await look.entriesIn(folder, most);
+    const born = await look.infosOf(inside.map(({ name }) => join(folder, name)));
+    const times = born.map((one) => one?.birthtimeMs ?? Infinity);
+    if (times.some(isBefore)) return false;
+    isMade = times.some((time) => Math.floor(time) <= to);
+    if (inside.length < most) break;
+  }
+  return isMade || look.isSpent;
 }
 
 /**
@@ -166,12 +212,15 @@ async function outputFolders(
   folder: string,
   written: Written,
   build: Span,
-  look: LookLeft,
+  { filled, search }: LookLeft,
 ): Promise<string[]> {
   const found = new Set<string>();
   for (const outer of written.foldersIn(folder)) {
     const isInside = [...found].some((one) => pathIn(one, outer) !== null);
-    if (!isInside && (BUILD_OUTPUT.has(basename(outer)) || (await isFilledBy(outer, build, look))))
+    if (
+      !isInside &&
+      (BUILD_OUTPUT.has(basename(outer)) || (await isFilledBy(outer, build, filled)))
+    )
       found.add(outer);
   }
   let parts = [folder];
@@ -179,11 +228,11 @@ async function outputFolders(
     const inner: string[] = [];
     for (let at = 0; at < parts.length; at += FOLDERS_AT_ONCE) {
       const some = parts.slice(at, at + FOLDERS_AT_ONCE);
-      const inside = await Promise.all(some.map((part) => entriesIn(part, look)));
+      const inside = await Promise.all(some.map((part) => search.entriesIn(part)));
       for (const [which, entries] of inside.entries()) {
         for (const entry of entries) {
-          const path = join(some[which] ?? "", entry.name);
           if (!entry.isDirectory() || /^(?:\.|node_modules$)/.test(entry.name)) continue;
+          const path = join(some[which] ?? "", entry.name);
           if (BUILD_OUTPUT.has(entry.name)) found.add(path);
           else if (depth < 2) inner.push(path);
         }
@@ -194,22 +243,33 @@ async function outputFolders(
   return [...found];
 }
 
-/** Goes through files and folders, nearest first, for what was changed when. */
+/** What was changed, and where that was not looked for to the end. */
+interface Changed {
+  readonly found: readonly string[];
+  readonly unseen: readonly string[];
+}
+
+/**
+ * Goes through files and folders, nearest first, for what was changed when. Where that was too much
+ * and nothing was found, a folder that something came or went in stands for it. One with an older
+ * date is `unseen` all the same: a file in it may have been changed, and not every disk keeps the
+ * date of a folder. What was read of it is no sample: some systems list by name.
+ */
 async function changedIn(
   start: readonly string[],
   isWhen: (time: number) => boolean,
-  look: LookLeft,
-): Promise<string[]> {
+  look: Look,
+): Promise<Changed> {
   const found: string[] = [];
   let paths = start;
+  let places = start;
   let isTold = true;
   let touched: string | null = null;
   while (paths.length > 0 && found.length <= MOST_NAMED) {
-    const asked = paths.slice(0, look.ask(paths.length));
-    const infos = await Promise.all(asked.map(statOf));
+    const infos = await look.infosOf(paths);
     const folders: string[] = [];
     for (const [at, info] of infos.entries()) {
-      const path = asked[at] ?? "";
+      const path = paths[at] ?? "";
       if (info?.isDirectory()) {
         folders.push(path);
         if (isWhen(info.ctimeMs)) touched ??= path;
@@ -217,39 +277,44 @@ async function changedIn(
         // named is judged by it all the same: made executable, it still says what was written.
       } else if (info && isWhen(isTold ? info.mtimeMs : info.ctimeMs)) found.push(path);
     }
+    if (isTold) places = [...folders, ...paths.slice(infos.length)];
     isTold = false;
     const inside: string[] = [];
     for (let at = 0; at < folders.length; at += FOLDERS_AT_ONCE) {
       const some = folders.slice(at, at + FOLDERS_AT_ONCE);
-      const entries = await Promise.all(some.map((folder) => entriesIn(folder, look)));
+      const entries = await Promise.all(some.map((folder) => look.entriesIn(folder)));
       inside.push(
         ...entries.flatMap((all, which) => all.map(({ name }) => join(some[which] ?? "", name))),
       );
     }
-    if (!look.take(0) && found.length === 0 && touched !== null) return [touched];
     paths = inside;
   }
-  return found;
+  if (found.length > 0 || !look.isSpent) return { found, unseen: [] };
+  return touched !== null ? { found: [touched], unseen: [] } : { found, unseen: places };
 }
 
 /**
  * The files in these places that were made or changed since a call, the first few by name: what
- * other calls are known to have written there, and what the disk tells. Past what may be looked
- * at, a folder that something came or went in is named itself. None where nothing is known.
+ * other calls are known to have written there, and what the disk tells. Where that was too much to
+ * look through, the folder itself, unless no other call can have put anything there.
  */
 export async function madeSince(
   { paths, isWide, called }: Clearing,
-  { call, until, remakers, written }: Since,
+  { call, until, remakers, written, isUnclear }: Since,
   place: TurnPlace | null,
   look: LookLeft,
 ): Promise<string[]> {
   const start: string[] = [];
+  const searched: string[] = [];
   for (const path of paths) {
     const folder = located(path.replace(EVERY, "") || ".", place ?? ANYWHERE);
     if (folder === null) continue;
     if (!EVERY.test(path)) start.push(folder);
-    else if (place !== null) start.push(...(await outputFolders(folder, written, call, look)));
-    else start.push(...written.foldersIn(folder).filter((one) => BUILD_OUTPUT.has(basename(one))));
+    else if (place !== null) {
+      start.push(...(await outputFolders(folder, written, call, look)));
+      searched.push(folder);
+    } else
+      start.push(...written.foldersIn(folder).filter((one) => BUILD_OUTPUT.has(basename(one))));
   }
   const files = start
     .flatMap((path) => written.in(path))
@@ -266,8 +331,15 @@ export async function madeSince(
   };
   const still = await Promise.all(known.map(statOf));
   const found = new Set(known.filter((_file, at) => still[at] !== null));
-  if (!isWide) for (const file of await changedIn(start, isWhen, look)) found.add(file);
-  return [...found].map((file) => named(file, place));
+  const changed = isWide ? null : await changedIn(start, isWhen, look.files);
+  for (const file of changed?.found ?? []) found.add(file);
+  if (found.size > 0 || !isUnclear)
+    return [...found].slice(0, MOST_NAMED + 1).map((file) => named(file, place));
+  // There may be more folders that builds go to than were found.
+  const unseen = changed?.unseen.length ? changed.unseen : look.search.isSpent ? searched : [];
+  return unseen
+    .slice(0, MOST_NAMED + 1)
+    .map((folder) => `${named(folder, place)} (too much to look through)`);
 }
 
 /** A line of a program that writes, moves or removes what it names. */
