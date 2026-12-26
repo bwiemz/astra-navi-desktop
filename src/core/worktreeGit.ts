@@ -43,9 +43,18 @@ const HOOK_EVENTS = [
   "reference-transaction",
 ] as const;
 
+/**
+ * A folder for hooks that is not there and that no program can make. Git LFS writes hooks of its
+ * own into this folder each time it runs as a filter. It takes a path without a drive on Windows
+ * for one inside the work tree, so there it is one below a file.
+ */
+export function noHooksFolder(platform: NodeJS.Platform, program: string): string {
+  return platform === "win32" ? `${program}/none` : "/dev/null";
+}
+
 const FIXED_SETTINGS: readonly string[] = [
   "core.fsmonitor=false",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${noHooksFolder(process.platform, process.execPath)}`,
   ...HOOK_EVENTS.map((event) => `hook.${event}.enabled=false`),
   "protocol.ext.allow=never",
   "submodule.recurse=false",

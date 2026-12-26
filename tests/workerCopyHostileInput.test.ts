@@ -12,11 +12,11 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeCowUnifiedDiff } from "../src/core/buildFixCowSandbox.ts";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
-import { runGit } from "../src/core/worktreeGit.ts";
+import { noHooksFolder, runGit } from "../src/core/worktreeGit.ts";
 import { filtersForCopy } from "../src/core/worktreeSettings.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import {
@@ -536,6 +536,14 @@ describe("git settings that a worker changed in the project", () => {
     ]);
     expect(trap.ran()).toEqual([]);
   }, testLimit(40_000));
+
+  it("leaves no folder for hooks that Git LFS could write its own to", () => {
+    const folder = noHooksFolder("win32", "C:\\Astra\\Astra.exe");
+    // Without a drive, LFS takes it for one inside the work tree.
+    expect(win32.parse(folder).root).toBe("C:\\");
+    expect(() => mkdirSync(noHooksFolder("win32", process.execPath), { recursive: true })).toThrow();
+    expect(noHooksFolder("linux", process.execPath)).toBe("/dev/null");
+  });
 
   it("moves no branch while one of them has a name that can't be switched off", async () => {
     const { repo, manager } = await makeRig();
