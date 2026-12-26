@@ -970,6 +970,8 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
             15_000,
             "MCP Elicitation form modal visible",
           );
+          // A prompt takes no answer in its first moment.
+          await pause(500);
           await stageCdp.eval(`(() => {
             document.getElementById('mcp-elicit-input-project').value = 'astra-live';
             document.getElementById('mcp-elicit-input-retries').value = '2';
@@ -1007,6 +1009,8 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
             10_000,
             "Decline modal visible",
           );
+          // A prompt takes no answer in its first moment.
+          await pause(500);
           await stageCdp.eval("document.getElementById('mcp-elicit-decline').click()");
           const declineRes = await declineRpcPromise;
           expect(declineRes.ok).toBe(true);
@@ -1051,6 +1055,7 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
           expect(enterGuardError).toContain("Enter will not auto-confirm");
 
           // Explicit Cancel resolves URL prompt cleanly
+          await pause(250);
           await stageCdp.eval("document.getElementById('mcp-elicit-cancel').click()");
           const urlRes = await urlRpcPromise;
           expect(urlRes.ok).toBe(true);

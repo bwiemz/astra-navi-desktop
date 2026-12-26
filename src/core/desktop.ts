@@ -21,7 +21,7 @@ import {
   openSessionBus,
   type SessionBus,
 } from "./sessionBus.ts";
-import { isSurelyAbove } from "./windowStacking.ts";
+import { isSurelyAbove, tilingLayer } from "./windowStacking.ts";
 
 /**
  * Working the desktop directly: its windows, what is playing, the volume, the
@@ -764,27 +764,6 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080, 'onlyMonitor': only_monitor()}))",
 ].join("\n");
 
-/**
- * The layer of a window on a tiling desktop (Hyprland, Sway): tiled windows lie under floating
- * ones, pinned ones over both. `place` (0 to 1) is where a floating window stands in the
- * desktop's list, which holds them bottom first. Beside a full-screen window that no longer
- * tells: older floating windows are under it, newer ones over it, so all of them share its layer.
- */
-function tilingLayer(w: {
-  floating: boolean;
-  fullScreen: boolean;
-  besideFullScreen: boolean;
-  pinned?: boolean;
-  overlayWorkspace?: boolean;
-  place: number;
-}): number {
-  const base = w.overlayWorkspace ? 3 : 0;
-  if (w.pinned) return base + 2 + w.place;
-  if (w.fullScreen) return base + 1;
-  if (!w.floating) return base;
-  return base + 1 + (w.besideFullScreen ? 0 : w.place);
-}
-
 /** The desktop that monitors make up together. One left of or above the first starts below 0. */
 function desktopOf(
   monitors: readonly { x: number; y: number; width: number; height: number }[],
@@ -891,6 +870,9 @@ export function parseHyprlandClientsJson(
 
   const isFullScreen = (c: Record<string, unknown>): boolean =>
     c["fullscreen"] === true || c["fullscreen"] === 1 || c["fullscreen"] === 2;
+  // Older versions tell it by a mode of its own.
+  const isMaximized = (c: Record<string, unknown>): boolean =>
+    c["fullscreen"] === 1 || (c["fullscreen"] === true && c["fullscreenMode"] === 1);
   const fullScreenWorkspaceIds = new Set(
     parsed
       .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null)
@@ -928,6 +910,7 @@ export function parseHyprlandClientsJson(
       ...(elsewhere ? { otherWorkspace: true as const } : {}),
       pid: typeof c["pid"] === "number" ? c["pid"] : -1,
       fullScreen,
+      ...(isMaximized(c) ? { maximized: true } : {}),
       dialog: c["floating"] === true && Boolean(c["transient"]),
       layer: tilingLayer({
         floating: c["floating"] === true,
@@ -1468,6 +1451,8 @@ export interface WindowDetail extends DesktopWindow {
   /** The process that owns it. */
   pid: number;
   fullScreen: boolean;
+  /** Told as full-screen, it fills but the work area: panels and its own toolbars stay on show. */
+  maximized?: boolean;
   /** A dialog or another window that belongs to a bigger one. */
   dialog: boolean;
   /** Its place in the pile of windows; the highest is on top. */

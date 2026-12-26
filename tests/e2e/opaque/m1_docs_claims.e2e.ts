@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -272,10 +273,7 @@ describe("F09: Docs Truth Pass, Privacy Policy & Claims Ledger", () => {
 
   it("[Tier 2][F09] settings.html is free of contradicted privacy claims", async () => {
     await makeIsolatedEnv("f09-settings-truth");
-    const settingsHtml = await readFile(
-      resolve(REPO_ROOT, "src/renderer/settings.html"),
-      "utf8",
-    );
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
     expect(settingsHtml.toLowerCase()).not.toContain("never uploaded to any cloud");
     expect(settingsHtml.toLowerCase()).not.toContain("stored strictly on this computer in plain json");
   });

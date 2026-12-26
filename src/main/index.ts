@@ -161,6 +161,7 @@ import {
   rescueOffscreenStageWindow,
   snapStageWindowToNearestEdge,
 } from "./bootstrap/stageWindowOps.ts";
+import { goOnAfterStrayErrors } from "./bootstrap/strayErrors.ts";
 import {
   buildAiReportContextHelper,
   buildWorkbenchControllerDeps,
@@ -212,6 +213,12 @@ const aux = createMainAuxState();
 
 process.on("unhandledRejection", (reason) => {
   recordRecentError("unhandledRejection", reason);
+});
+goOnAfterStrayErrors({
+  listen: (heard) => process.on("uncaughtException", heard),
+  onFirstWindow: (made) => app.once("browser-window-created", made),
+  showBox: (title, text) => dialog.showErrorBox(title, text),
+  record: recordRecentError,
 });
 
 if (process.platform === "linux") {
