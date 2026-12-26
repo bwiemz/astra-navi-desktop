@@ -25,6 +25,14 @@ interface NoChangesReading {
 }
 
 const words = (list: string): ReadonlySet<string> => new Set(list.split(/\s+/).filter(Boolean));
+/** Each verb with its "-ing" form, however that is spelled. */
+const forms = (list: string): string[] =>
+  [...words(list)].flatMap((w) => [w, `${w}ing`, `${w.replace(/e$/, "")}ing`, `${w}${w.slice(-1)}ing`]);
+const verbs = (list: string): ReadonlySet<string> => new Set(forms(list));
+const past = (w: string): string => `${w.replace(/e$/, "").replace(/y$/, "i").replace(/mit$/, "mitt")}ed`;
+const plural = (w: string): string => (/[^aeiou]y$/.test(w) ? `${w.slice(0, -1)}ies` : /(?:s|x|ch|sh)$/.test(w) ? `${w}es` : `${w}s`);
+/** Each thing with its plural. */
+const nouns = (list: string): ReadonlySet<string> => new Set([...words(list)].flatMap((w) => [w, plural(w)]));
 
 /** Open a clause that hangs on another one; what that means for the phrase is `frameOf`'s to say. */
 const SUBORDINATORS = words(
@@ -42,9 +50,9 @@ const ORDERS_THAT = words(
     "request ask require demand prefer expect aware rule rules condition constraint requirement provided understood agreed confirm like",
 );
 /** What a rule is called when it is named as one: "the rule is no changes". */
-const RULE_NOUNS = words("rule rules constraint constraints requirement requirements condition conditions policy limit limits restriction restrictions instruction instructions");
+const RULE_NOUNS = nouns("rule constraint requirement condition policy limit restriction instruction");
 /** First person, before "no changes": "I'm asking for ...". */
-const REQUESTS = words("ask asking request requesting demand demanding insist insisting want wanting need needing");
+const REQUESTS = verbs("ask request demand insist want need");
 /** Open a clause that stands on its own. */
 const CONNECTORS = words("and or but so while then nor plus : ( ) ,");
 
@@ -68,8 +76,8 @@ const AND_OR = words("and or");
 const OR_NOR = words("or nor");
 const ONLY = words("only just simply");
 const MANNER = words("how way");
-const MAKE = words("make making");
-const TURN = words("turn turning switch switching");
+const MAKE = verbs("make");
+const TURN = verbs("turn switch");
 const SWITCHED_ON = words("on enabled active");
 
 const TASK_THINGS = words(
@@ -77,55 +85,44 @@ const TASK_THINGS = words(
     "time step steps phase turn day week afternoon morning evening duration hour now",
 );
 /** What a coding mission works on. Doing something to these "in offline-only mode" says how to do it. */
-const WORK_THINGS = words(
-  "test tests suite suites unit integration e2e build builds compile repo repository project code codebase workspace docs documentation readme " +
-    "changelog file files folder directory lint linter types typecheck typechecks script scripts todo todos failing broken flaky ci pipeline module " +
-    "modules function functions class classes package packages spec specs dependencies source sources tree branch pr diff commit commits config " +
-    "configuration report notes note log logs summary answer plan list overview " +
-    "refactor refactoring cleanup rewrite migration",
+const WORK_THINGS = nouns(
+  "test suite unit integration e2e build compile repo repository project code codebase workspace docs documentation readme changelog file folder " +
+    "directory lint linter types typecheck script todo failing broken flaky ci pipeline module function class package spec dependencies source tree branch " +
+    "pr diff commit config configuration report note log summary answer plan list overview refactor refactoring cleanup rewrite migration",
 );
 /** "Fix the crash in offline-only mode": the mode is where the fault shows, not how to work. */
-const FAULTS = words(
-  "bug bugs crash crashes error errors issue issues problem problems glitch glitches leak leaks failure failures regression regressions exception " +
-    "exceptions hang hangs freeze freezes typo typos flicker warning warnings race deadlock lag slowdown fault faults defect defects stutter mismatch",
+const FAULTS = nouns(
+  "bug crash error issue problem glitch leak failure regression exception hang freeze typo flicker warning race deadlock lag slowdown fault defect " +
+    "stutter mismatch",
 );
 
-const STATE_VERBS = words(
-  "use using switch switching stay staying remain remaining keep keeping work working operate operating run running go going act acting enter entering " +
-    "enforce enforcing respect respecting honour honor follow following obey obeying stick sticking put turn proceed continue continuing do doing " +
-    "perform performing conduct conducting carry carrying start starting begin beginning treat treating assume assuming consider execute executing",
+const STATE_VERBS = verbs(
+  "use switch stay remain keep work operate run go act enter enforce respect honour honor follow obey stick put turn proceed continue do perform conduct " +
+    "carry start begin treat assume consider execute",
 );
 /** Can switch a feature on for its users just as well as set a rule for this mission. */
 const EITHER_VERBS = words("enable activate set select choose pick apply require");
 const NEGATIONS = words("don't dont never not without avoid avoiding");
 /** With an object, "leave" says how to keep it: "leave the repo read-only". */
-const LEAVE_VERBS = words("leave leaving exit exiting quit quitting disable disabling stop stopping end ending");
+const LEAVE_VERBS = verbs("leave exit quit disable stop end");
 /** Doing one of these is the job itself, so whatever it acts on is part of the product. */
-const READ_VERBS = words(
-  "audit auditing review reviewing inspect inspecting analyse analyze analysing analyzing scan scanning explore investigate read reading look looking " +
-    "examine study summarise summarize summarizing walk go tell list browse search trace map open report give find finding figure diagnose diagnosing " +
-    "assess compare comparing identify determine clarify understand learn",
+const READ_VERBS = verbs(
+  "audit review inspect analyse analyze scan explore investigate read look examine study summarise summarize walk go tell list browse search trace map " +
+    "open report give find figure diagnose assess compare identify determine clarify understand learn",
 );
-const CHECK_VERBS = words(
-  "verify verifying check checking validate validating confirm confirming test testing try reproduce debug debugging demo measure profile benchmark simulate simulating",
+const CHECK_VERBS = verbs("verify check validate confirm test try reproduce debug demo measure profile benchmark simulate");
+const SHOW_VERBS = verbs("let show display hide render print return announce mention label allow skip disable enable handle detect expect report log");
+const BUILD_VERBS = verbs(
+  "add implement create build support introduce design document describe explain expose toggle wire ship release publish mock write make mark mount " +
+    "declare rename name remove delete drop translate",
 );
-const SHOW_VERBS = words(
-  "let letting show showing display displaying hide hiding render rendering print printing return returning announce mention label allow allowing skip skipping " +
-    "disable enable handle handling detect detecting expect report log",
-);
-const BUILD_VERBS = words(
-  "add adding implement implementing create creating build building support supporting introduce introducing design designing document documenting " +
-    "describe describing explain explaining expose exposing toggle toggling wire wiring ship shipping release releasing publish publishing mock mocking " +
-    "write writing make making mark marking mount mounting declare declaring rename renaming name remove removing delete deleting drop translate",
-);
-const JOB_VERBS = words(
-  "fix fixing repair repairing update updating improve improving refactor refactoring clean cleaning polish redesign rework restore finish complete " +
-    "completing extend port move moving extract style deploy package bundle sign install installing launch merge merging rebase edit editing change " +
-    "changing format reformat sort split replace append insert generate convert migrate upgrade bump investigate lint typecheck compile save send push " +
-    "commit get bring solve resolve address tidy optimise optimize speed debug",
+const JOB_VERBS = verbs(
+  "fix repair update improve refactor clean polish redesign rework restore finish complete extend port move extract style deploy package bundle sign " +
+    "install launch merge rebase edit change format reformat sort split replace append insert generate convert migrate upgrade bump investigate lint " +
+    "typecheck compile save send push commit get bring solve resolve address tidy optimise optimize speed debug",
 );
 /** "Make the field read-only": the phrase says what the thing becomes. */
-const BECOME_VERBS = words("make making mark marking mount mounting declare declaring render rendering set turn leave show open");
+const BECOME_VERBS = verbs("make mark mount declare render set turn leave show open");
 
 const MANNER_PREPS = words("in into under with using as on via by to within inside");
 const TOPIC_PREPS = words("for about of from around regarding against between over like");
@@ -149,9 +146,9 @@ const PREDICATES = new Set([
 /** "Offline-only mode is required" may be said of this job as well as of the product. */
 const IN_FORCE = words("required mandatory used enforced respected");
 
-const MODE_NOUNS = words(
-  "mode modes state behaviour behavior basis manner way environment constraint restriction rule rules policy setup condition conditions approach " +
-    "profile operation operations work working execution access command commands tool tools action actions step steps query queries",
+const MODE_NOUNS = nouns(
+  "mode state behaviour behavior basis manner way environment constraint restriction rule policy setup condition approach profile operation work working " +
+    "execution access command tool action step query",
 );
 const LOOK_NOUNS = words(
   "audit inspection analysis review summary scan exploration look investigation research survey triage diagnosis walkthrough overview assessment " +
@@ -164,15 +161,13 @@ const WORK_AFTER_NOUN = words("update fix refactor rewrite migration upgrade");
 const ACT_OR_RESULT = words("build test");
 /** A control can be a feature of the product, or be switched on for this work. */
 const FLAG_NOUNS = words("flag option setting settings switch toggle");
-const PRODUCT_NOUNS = words(
-  "view viewer views banner banners indicator indicators ui panel screen screens fallback handling handler feature features path flow flows button " +
-    "buttons label labels icon badge message messages page pages tab tabs menu dialog dialogs popup toast notice hint text string strings installer " +
-    "release releases app apps version versions library component components widget logic support test tests field fields property properties attribute " +
-    "attributes input inputs column columns table tables role roles user users account accounts permission permissions endpoint endpoints api preview " +
-    "file files filesystem volume variable variables store replica database cache error errors warning warnings bug crash case cases scenario scenarios " +
-    "simulation checkbox form parser helper hook guard editor player map copy docs documentation guide default package packages branch build builds " +
-    "bundle binary code data site website game service server client theme plugin script scripts function method class module token key connection " +
-    "transaction mount object list instructions tutorial section article post entry log logs history",
+const PRODUCT_NOUNS = nouns(
+  "view viewer banner indicator ui panel screen fallback handling handler feature path flow button label icon badge message page tab menu dialog popup " +
+    "toast notice hint text string installer release app version library component widget logic support test field property attribute input column table " +
+    "role user account permission endpoint api preview file filesystem volume variable store replica database cache error warning bug crash case scenario " +
+    "simulation checkbox form parser helper hook guard editor player map copy docs documentation guide default package branch build bundle binary code data " +
+    "site website game service server client theme plugin script function method class module token key connection transaction mount object list " +
+    "instructions tutorial section article post entry log history",
 );
 
 /** "No changes are made" and the like: the clause orders it, whatever its grammar. */
@@ -192,9 +187,7 @@ const CHANGE_VERBS_AFTER_TO = words(
   "commit save push apply show display report merge sync synchronise synchronize stage publish undo redo submit review deploy write make upload download " +
     "send discard revert list see preview export import flush persist keep",
 );
-const MAKE_VERBS = words(
-  "make making do doing perform performing apply applying introduce introducing write accept allow permit tolerate want use using assume assuming require with",
-);
+const MAKE_VERBS = verbs("make do perform apply introduce write accept allow permit tolerate want use assume require with");
 const TELLS_OF_OTHERS = words(
   "makes made has have had having shows contains sees produces causes needs requires gives returns reports finds uses does did accepts allows expects " +
     "means yields leaves detects handles saying says say stating states reading titled named called",
@@ -400,7 +393,7 @@ export function isOrder(clause: string): boolean {
   return ORDERS_RE.test(said) && ![PREPOSITIONS, SUBORDINATORS, DETERMINERS, FILLERS].some((set) => set.has(first)) && !(until < 0 ? rest : rest.slice(0, until)).some((w) => PREDICATES.has(w) || FINITE.has(w) || /(?:ed|[^s]s)$/.test(w));
 }
 
-const TELLS_ABOUT = words("explain explaining describe describing");
+const TELLS_ABOUT = verbs("explain describe");
 /** Finding out or telling, which can be done "in read-only mode" whatever it is about. */
 const LOOK_VERBS = new Set([
   ...READ_VERBS,
@@ -967,13 +960,13 @@ export function readNoNetworkClause(clause: string, opening = ""): PhraseReading
   return strictest(readings);
 }
 
-const WHOLE_WORKSPACE = words(
-  "anything everything anywhere file files code codebase repo repository project workspace source sources tree working disk folder folders directory " +
-    "directories content contents whole entire local data changes edits modifications",
+const WHOLE_WORKSPACE = nouns(
+  "anything everything anywhere file code codebase repo repository project workspace source tree working disk folder directory content whole entire local " +
+    "data changes edits modifications",
 );
-const OUTCOMES = words(
-  "behaviour behavior behaviours behaviors behavioural behavioral functionality functional semantics semantic output outputs result results meaning logic performance " +
-    "appearance look feel wording formatting style stylistic visual cosmetic breaking big major",
+const OUTCOMES = nouns(
+  "behaviour behavior behavioural behavioral functionality functional semantic output result meaning logic performance appearance look feel wording " +
+    "formatting style stylistic visual cosmetic breaking big major",
 );
 
 /** What an object covers once it names no file: the whole workspace, an outcome, or something only the owner can judge. */
@@ -1011,7 +1004,7 @@ function readOneScope(object: string): WriteScope {
 }
 
 /** What stands before a path, when that is a part of the file and not the file: "the public API of", "how". */
-const INSIDE_A_FILE = words("line lines text content contents word words character characters thing things part parts bit bits every single");
+const INSIDE_A_FILE = nouns("line text content word character thing part bit every single");
 export function readPartOf(before: string, isFolder: boolean): WriteScope | null {
   const said = tokenize(before).map((t) => t.word);
   if (said.some((w) => MANNER.has(w))) return "outcome";
@@ -1025,9 +1018,6 @@ export function readPartOf(before: string, isFolder: boolean): WriteScope | null
   if (last === undefined || (isFolder && joint !== "of" && !OUTCOMES.has(last))) return null;
   return OUTCOMES.has(last) ? "outcome" : "unclear";
 }
-
-const forms = (list: string): string[] =>
-  [...words(list)].flatMap((w) => [w, `${w}ing`, `${w.replace(/e$/, "")}ing`, `${w}${w.slice(-1)}ing`]);
 
 /**
  * "some_writes" are held for the files they name or by a ban on all writes, and so is a "way" of
@@ -1168,8 +1158,10 @@ const NEGATION = new RegExp(
 );
 const WITHOUT = /^(?:without|avoid(?:ing)?|refrain\s+from)\s+/i;
 
-const DONE_FORMS = "changed:change modified:modify edited:edit touched:touch altered:alter overwritten:overwrite written:write renamed:rename deleted:delete removed:remove created:create updated:update pushed:push committed:commit installed:install uploaded:upload downloaded:download published:publish deployed:deploy merged:merge sent:send run:run executed:execute";
-const STEMS: ReadonlyMap<string, string> = new Map(DONE_FORMS.split(" ").map((pair) => pair.split(":") as [string, string]));
+const STEMS: ReadonlyMap<string, string> = new Map([
+  ...[...words("change modify edit touch alter rename delete remove create update push commit install upload download publish deploy merge execute")].map((w) => [past(w), w] as const),
+  ["overwritten", "overwrite"], ["written", "write"], ["sent", "send"], ["run", "run"],
+]);
 const DONE_TO = `(?:(?:ever|again)\\s+)?(?:be(?:ing)?\\s+|get(?:ting)?\\s+)?(${[...STEMS.keys()].join("|")})\\b`;
 const WANTED_SO = new RegExp(`^(?:i|we)\\s+(?:do\\s+not|don't)\\s+want\\s+(anything|(?:any\\s+|the\\s+)?files?)\\s+(?:to\\s+)?${DONE_TO}`, "i");
 const MUST = "(?:should|must|may|shall|can|could|is\\s+to|are\\s+to|is|are|gets?)";
@@ -1186,16 +1178,17 @@ const PATH = "[\"'`]?(?:[\\w.-]+/)*[\\w-]*\\.?[\\w-]+(?:\\.\\w+|/)[\"'`]?";
  * What each word adds to a rule about named files. A clause that holds any other word is not read
  * here, so nothing it says beside the names is passed over.
  */
+const allForms = (list: string): string => [...forms(list), ...nouns(list), ...[...words(list)].map(past)].join(" ");
 const FILE_RULE_WORDS: ReadonlyMap<string, string> = new Map(
   Object.entries({
-    write: "change changes changed changing edit edits edited editing modify modified modifying modification modifications touch touched touching alter altered altering update updated updating",
-    delete: "delete deleted deleting deletion deletions remove removed removing",
+    write: `${allForms("change edit modify touch alter update")} modification modifications`,
+    delete: `${allForms("delete remove")} deletion deletions`,
     not: "not never no none nothing neither nobody cannot can't don't dont doesn't didn't won't mustn't shouldn't shan't avoid avoiding refrain stop forbid forbids forbidden prohibited banned hands limits scope bounds",
     only: "only just solely exclusively limit limited restrict restricted confine confined stick",
     except: "except excepting but than besides apart aside outside beyond minus exception",
     all: "anything everything file files all any other others",
     rest: "rest remainder else",
-    hold: "leave leaves leaving let keep keeps keeping stay stays staying remain remains remaining",
+    hold: [...forms("leave let keep stay remain"), ...nouns("leave keep stay remain")].join(" "),
     state: "untouched unchanged unmodified alone intact same left safe",
     apart: "no-go taboo spare ignore exclude excluding excluded omit skip freeze read-only",
     tells: "does did",
@@ -1230,7 +1223,7 @@ export function plainFileRule(written: string, ordered: boolean): string | null 
   const says = (list: string): boolean => around.some((t) => words(list).has(t.word));
   const names = clause.slice(said[first]?.start, said[last]?.end);
   const nots = roles.filter((role) => role === "not").length;
-  const act = has("delete") ? "delete" : says("change changes changed changing edit edits edited editing") ? "change" : "touch";
+  const act = has("delete") ? "delete" : says(allForms("change edit")) ? "change" : "touch";
   // "Only with my permission" is about asking him.
   if (nots > 1 || (has("only") && says("permission")) || (has("delete") && has("write")) || (says("does did doesn't didn't") && !ordered && !says("rather prefer"))) return null;
   // "You may only read a.ts", "a.ts is only to be read"
@@ -1451,9 +1444,9 @@ export const LEFT_AS_IS = new RegExp(`^(?!(?:leave|keep)\\b)[^,]*\\s${LEFT_STATE
 const PROGRAM = "(?:npm\\s+test|git\\s+reset|npm\\s+run|blender|unity|unrealbuildtool|ubt|unrealeditor(?:-cmd)?|build\\.sh|curl|wget|dotnet\\s+(?:build|test))";
 const NO_THINGS = new RegExp(`^(?:please\\s+)?no\\s+(?:(deletes?|deletions?)|(?=(?:(?:local|shell|external|npm|other|further|more)\\s+)?(?:scripts?|commands?)\\b|${PROGRAM}\\b))(.*)$`, "i");
 /** What a mission could use or make: "no git", "no online services", "no new files". */
-const USED_THINGS = words(
-  "git npm yarn pnpm pip docker sudo shell terminal online cloud server servers telemetry external third-party remote command commands script scripts program programs " +
-    "service services request requests dependency dependencies package packages library libraries deployment deployments new",
+const USED_THINGS = nouns(
+  "git npm yarn pnpm pip docker sudo shell terminal online cloud server telemetry external third-party remote command script program service request " +
+    "dependency package library deployment new",
 );
 /** "No commits", "no git push": acts and things that nothing here can see. "No rush" and "no file was found" forbid nothing. */
 function limitsByNo(plain: string): boolean {

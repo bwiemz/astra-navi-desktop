@@ -11,7 +11,7 @@ import {
   isNegativeClause,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { asksForOutcome, asksForWork, CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, goesOnSetting, isManner, leadsWithVerb, limitsTheWhole, NAMES_LINES_RE, onlyNamesFiles, rulesAgainstReading, splitRemark, stepsOfPairs, unreadWords } from "./missionGoalSteps.ts";
+import { asksForOutcome, asksForWork, CONDITION_LEAD_RE, FILLER, GOAL_HELP, goalClauses, isFiller, goesOnSetting, isManner, leadsWithVerb, limitsTheWhole, LOOKS_LEAD_RE, NAMES_LINES_RE, onlyNamesFiles, rulesAgainstReading, splitRemark, stepsOfPairs, unreadWords } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
 import { describeSpans, maskQuotedText, QUOTED, spansInclude, tidyGoal } from "./missionLineRefs.ts";
 import {
@@ -116,7 +116,7 @@ interface ExtractedHttpIntent {
   readonly probePath: string;
 }
 
-const STEP_LEAD = "^(?:(?:and|then|also|please|now|next|finally|first|just|step\\s+\\d+[:.)]?)\\s+)*";
+const STEP_LEAD = `^${FILLER}`;
 
 /** Sending something out is a step only where the clause asks for it: "email" may also be a field. */
 const IRREVERSIBLE_EXTERNAL_RE = new RegExp(
@@ -125,23 +125,10 @@ const IRREVERSIBLE_EXTERNAL_RE = new RegExp(
   "i",
 );
 
-const RESEARCH_INTENT_RE =
-  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose|look\s+(?:at|for|through|into)|go\s+through|examine|proofread)\b/i;
-
-const WRITE_OR_EDIT_INTENT_RE =
-  /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|extract|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
-
-const LEADS_WITH_LOOKING_RE = new RegExp(
-  `${STEP_LEAD}(?:find|search|inspect|audit|scan|check|locate|analy[sz]e|review|summari[sz]e|count|show|display|open|cat|diagnose|look|go\\s+through|examine|proofread)\\b`,
-  "i",
-);
 const ASKS_RE = new RegExp(`${STEP_LEAD}(?:what|which|where|how|why|who|tell\\s+me|explain|describe)\\b`, "i");
 const MAY_ASK_RE = /^(?:is|are|was|were|do|does|did|has|have|can|could|will|would|should)\b/i;
 /** Asks for a change of some kind, whether or not a mission can make it. */
-const LEADS_WITH_CHANGING_RE = new RegExp(
-  `${STEP_LEAD}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make(?!\\s+sure\\b)|fix|correct|repair|improve|write|create|save|generate|produce|record|document|export|put|store|append|add|insert|delete|remove|erase|wipe|drop|clear|move|copy|sort|extract|pull|get|collect|refactor|rewrite|convert|format|merge|split|install|uninstall|upgrade|translate)\\b`,
-  "i",
-);
+const leadsWithChanging = (clause: string): boolean => leadsWithVerb(clause) && /^(?:write|delete)$/.test(readLead(clause));
 
 /** Wants an answer. A mission has no place to give one, except in a report it writes. */
 const WANTS_ANSWER_RE = new RegExp(`${STEP_LEAD}(?:(?:check|verify|confirm|see|make\\s+sure|ensure)\\s+(?:that|if|whether)|summari[sz]e|list|count|compare|explain|describe|tell\\s+me|show(?:\\s+me)?|display|let\\s+me\\s+know|report\\s+back|(?:check|proofread|look\\s+(?:at|in|through)|go\\s+through|review)\\s.*\\sfor)\\b`, "i");
@@ -151,9 +138,6 @@ const SAVES_OUTPUT_RE = new RegExp(
   `${STEP_LEAD}(?:save|write|put|store|record|export|output|copy|append|add)\\s+(?:all\\s+)?(?:it|them|that|this|(?:the|its|their|all)\\s+(?:(?:test|build|command|full|complete|whole)\\s+)?(?:results?|outputs?|logs?|errors?|failures?|findings))\\s+(?:in|to|into|as|under)\\b`,
   "i",
 );
-
-const COMMAND_INTENT_RE =
-  /\b(?:run|running|execute|executing|test|tests|typecheck|lint|build|compile|verify\s+build|check\s+types)\b/i;
 
 const WEB_SEARCH_OR_EXTERNAL_FETCH_RE =
   /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\b[^.;]*\bonline|fetch\s+https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\]))/i;
@@ -403,9 +387,9 @@ function reorderTemporalClauses(clauses: readonly string[]): string[] {
     const first = clause.slice(0, (m?.[1] ?? "").length).trim();
     const behind = clause.slice(clause.length - (m?.[3] ?? "").length).trim();
     // "Run npm test before you commit"
-    const own = /^(?:you|we|i)\s+(.+)$/is.exec(behind)?.[1];
+    const own = /^(?:you|we)\s+(.+)$/is.exec(behind)?.[1];
     const second = own !== undefined && leadsWithVerb(own) ? own : behind;
-    const areSteps = second === own || DOING_RE.test(second) || COMMAND_INTENT_RE.test(second) || WRITE_OR_EDIT_INTENT_RE.test(second) || RESEARCH_INTENT_RE.test(second);
+    const areSteps = second === own || DOING_RE.test(second) || asksForWork(second);
     if (!m || !areSteps || isFiller(clause)) out.push(clause);
     else out.push(...(m[2]?.toLowerCase() === "after" ? [second, first] : [first, second]));
   }
@@ -436,7 +420,7 @@ function whyUnclear(words: string): string | null {
   const said = words.slice(0, 160);
   if (KEEPS_ONE_RE.test(masked)) return `I can't follow "${said}": I can change every match, or only the first one. To change another one, name its line, such as "on line 2".`;
   // "The file has 4 lines" speaks of all of them.
-  if (NAMES_LINES_RE.test(masked) && !/\b(?:has|have|had)\s+(?:\w+\s+)?\d+\s+lines?\b/i.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
+  if (NAMES_LINES_RE.test(masked) && !/\b(?:has|have|had)\s+(?:\w+\s+)?\d+\s+lines?\b/i.test(masked) && !leadsWithChanging(masked)) {
     const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
     return number
       ? `I could not tell what "${said}" asks for. To change only that line, write "on line ${number}"; to keep it as it is, write "leave line ${number} alone".`
@@ -720,7 +704,7 @@ export function decomposeNaturalLanguageGoal(
     // 0. Out-of-workspace path traversal / absolute system path attempt on mutating clauses -> fail closed immediately!
     const parsedEdit = readEdit(clause);
     const badPath =
-      WRITE_OR_EDIT_INTENT_RE.test(clause) || LEADS_WITH_CHANGING_RE.test(clause) ||
+      parsedEdit !== null || asksForWork(clause) ||
       /\b(?:overwrite|erase|wipe|truncate|delete|remove|rm|unlink|rename|move|copy|cp|mv)\b/i.test(clause)
         ? detectOutOfWorkspacePathAttempt(withoutTexts(clause, parsedEdit?.edits ?? []))
         : null;
@@ -759,7 +743,7 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
 
-    const looksOnly = LEADS_WITH_LOOKING_RE.test(clause);
+    const looksOnly = LOOKS_LEAD_RE.test(clause);
     const deletes = readLead(clause) === "delete";
     const forbidsAll = constraints.readOnly || (deletes ? constraints.forbidAllDeletes : constraints.forbidAllWrites && !constraints.allowedWritePaths?.length);
     if (parsedEdit?.reportOnSteps !== undefined && stepsSoFar.length > 0) {
@@ -895,7 +879,7 @@ export function decomposeNaturalLanguageGoal(
       if (target) lastMentionedFiles = [target];
       continue;
     }
-    if (LEADS_WITH_CHANGING_RE.test(clause) && !isManner(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause)) {
+    if (leadsWithChanging(clause) && !isManner(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause)) {
       if (forbidsAll) {
         detectedIntents.push("blocked_prohibited_write:unspecified");
         forbidden.push(clause);
@@ -916,7 +900,7 @@ export function decomposeNaturalLanguageGoal(
     if (wantsAnswer) unanswered.push(clause);
     const asks = filesInClause.length > 0 && wantsAnswer;
     // "My boss will check it" tells of somebody else.
-    if ((asks || (RESEARCH_INTENT_RE.test(clause) && (todo.length === 1 || asksForWork(clause)))) && !needsOtherProgram && !isManner(clause)) {
+    if ((asks || looksOnly) && !needsOtherProgram && !isManner(clause)) {
       const targetFiles =
         filesInClause.length > 0
           ? filesInClause

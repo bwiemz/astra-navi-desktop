@@ -18,17 +18,15 @@ export const GOAL_HELP =
 const FILE = `["'\`]?(?:${FILE_PATH_TOKEN_SOURCE}|(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w.-]*)["'\`]?`;
 const has = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 
-const FILLER = "(?:(?:and|then|also|please|now|next|finally|first|just|afterwards|so)\\s+)*";
+export const FILLER = "(?:(?:and|then|also|please|now|next|finally|first|just|afterwards|so|step\\s+\\d+[:.)]?)\\s+)*";
 /** "First, in b.txt": matches only what stands before the place. */
 const PLACE_ONLY_RE = has(`^${FILLER}(?=(?:only\\s+)?(?:on|in|at|inside|within)\\s+(?:the\\s+)?(?:file\\s+)?(?:${FILE}|(?:[\\w-]+\\s+){0,3}lines?\\b))`);
 const CHANGE_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|append|add|insert)\\b`);
-const ANY_VERB_LEAD_RE = has(
-  `^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|write|create|save|generate|produce|output|record|document|export|put|store|append|add|insert|delete|remove|erase|drop|clear|move|copy|sort|extract|pull|get|collect|gather|take|list|read|open|show|find|search|inspect|check|verify|audit|scan|review|analy[sz]e|summari[sz]e|count|run|execute|test|build|compile|lint|publish|deploy|release|submit|send|push|merge|commit|email|do|don't|don\u2019t|never|keep|leave|preserve|stop|wait|install|start)\\b`,
-);
+const FILLER_RE = has(`^${FILLER}`);
 /** "If it works", "only when it is there": when to do a step. */
 export const CONDITION_LEAD_RE = has(`^${FILLER}(?:only\\s+(?:if|when)|unless|if|when|whenever|once|until|in\\s+case|provided|assuming|as\\s+(?:soon|long)\\s+as|should)\\b`);
 const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance)|(?:all|every\\s+one|each)\\s+of\\s+them(?=\\s*(?:$|[.,(]|(?:in|on)\\b))|whole\\s+words?|everywhere|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b`);
-export const leadsWithVerb = (text: string): boolean => ANY_VERB_LEAD_RE.test(text);
+export const leadsWithVerb = (text: string): boolean => isOrder(text.replace(FILLER_RE, ""));
 const LISTS_THINGS_RE = has(`^${FILLER}(?:write|create|save|generate|produce|output|record|export|put|store|extract|pull|get|collect|gather|copy|take|list)\\b`);
 const TAKES_TEXT_RE = has(`^${FILLER}(?:write|save|append|add|put|replace|change|set|update)\\b`);
 const ENDS_IN_LINES_RE = has(`\\blines?\\s+(?:${NUMBER_SOURCE}|\\d+\\s*-\\s*\\d+)(?:\\s*,\\s*(?:\\d+))*$`);
@@ -78,7 +76,7 @@ const ONLY_WORD_RE = /^(?:(?:only|just)\s+(?:change\s+)?|change\s+(?:only|just)\
 
 /** Joins two parts of one step, or returns null when they are two steps. `before` is no rule. */
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
-  if (NOT_THESE_FILES_RE.test(part) && ANY_VERB_LEAD_RE.test(before) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
+  if (NOT_THESE_FILES_RE.test(part) && leadsWithVerb(before) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
   if (isNegativeClause(part)) return null;
   const lines = CHANGE_LEAD_RE.test(before) ? onlyLines(part) : null;
   if (lines !== null) return `${before} on ${lines}`;
@@ -106,7 +104,7 @@ function joinParts(before: string, part: string, afterComma: boolean): string | 
   const searched = LOOKS_FOR_RE.exec(before);
   const [, text, foundIn = ""] = FINDS_RE.exec(before) ?? ["", searched?.[2], ` in ${searched?.[1] ?? ""}`];
   if (text && changed) return `${changed[1] ?? ""}${text} ${changed[2] ?? ""}${NAMES_A_FILE_RE.test(part) ? "" : foundIn}`;
-  if (!afterComma || ANY_VERB_LEAD_RE.test(part)) return null;
+  if (!afterComma || leadsWithVerb(part)) return null;
   if (ENDS_IN_LINES_RE.test(mask) && STARTS_WITH_NUMBERS_RE.test(part)) return `${before}, ${part}`;
   if (FILES_ONLY_RE.test(part) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
   // "Create report.md with PORT" + "HOST" + "NAME from app.env"
@@ -151,7 +149,7 @@ export const goesOnSetting = (before: string, clause: string): string | null => 
   return file !== undefined && PAIR_ONLY_RE.test(maskQuotedText(clause)) ? `Set ${clause.replace(/^and\s+/i, "")} in ${file}` : null;
 };
 
-const LOOKS_LEAD_RE = has(`^${FILLER}(?:read|open|find|inspect|check|review|look|scan|audit|analy[sz]e|search|go\\s+through|examine|proofread|summari[sz]e)\\b`);
+export const LOOKS_LEAD_RE = has(`^${FILLER}(?:read|open|find|inspect|check|review|look|scan|audit|analy[sz]e|search|go\\s+through|examine|proofread|summari[sz]e|locate|list|count|show|display|cat|diagnose)\\b`);
 const AND_DOES_RE =
   /\s+(?:and|then)\s+(?:(?:then|also)\s+)?(?=(?:fix|correct|repair|resolve|solve|improve|translate|convert|refactor|rewrite|rephrase|clean|tidy|simplify|shorten|format|reformat|rename|list|copy|move|mark|remove|sort|translate)\b(?!\s*(?:,|and\b|or\b|$)))/i;
 
@@ -184,7 +182,7 @@ function spellOutSummary(text: string, about: string | undefined): string {
 
 /** "Except a.txt" and "other than a.txt" are an exception to what stands before them. */
 function isException(segment: GoalSegment | undefined): boolean {
-  return segment?.contrastiveAllowance === true && !ANY_VERB_LEAD_RE.test(segment.text);
+  return segment?.contrastiveAllowance === true && !leadsWithVerb(segment.text);
 }
 
 /** Splits a goal into its steps. `skip` holds the parts that are restrictions, not steps. */
@@ -250,17 +248,16 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
 const words = (list: string): ReadonlySet<string> => new Set(list.split(" "));
 /** Words of asking, greeting and thanking. What is made of nothing else asks for nothing, wherever it stands. */
 const POLITE = words(
-  "but please kindly pls plz thx thanks thank cheers many lot so very much in advance a an asap soon as possible for me us my ok okay hi hello hey there dear astra navi good morning afternoon evening day " +
-    "can could would will should must may you we i i'd need want like love it that that's this be is it's great nice lovely glad happy if to mind maybe perhaps simply just let let's help go ahead try remember sure make careful " +
-    "carefully quick quickly quietly now then next first firstly finally lastly also too well again once more when whenever needed necessary have has time chance moment minute and done ready step start starting begin by immediately right away today any " +
-    "currently already automatically temporarily permanently usual always",
+  "but please kindly pls plz thx thanks thank cheers many lot so very much in advance a an asap soon as possible for me us my ok okay hi hello hey there dear astra navi good morning day " +
+    "can could would will should must may you we i i'd need want like it that that's this be is it's great if to mind maybe perhaps simply just let let's help go ahead try remember sure make careful " +
+    "carefully quick quickly now then next first finally also too well again once more when whenever needed necessary have has time and done ready step start by immediately right away today any temporarily",
 );
 /** What a mission says of itself when it ends. "Tell me when it works" and "check that all tests pass" ask for no more than that. */
 const TELLS_OUTCOME_RE = has(`^(?:(?:and|then|also|please)\\s+)*(?:(?:you|they|it|all)\\s+)?(?:let\\s+me|tell|notify|show|report|see|verify|check|confirm|make\\s+sure|ensure|double-?check|save|give|send|wait|stop|abort|must|should|(?:has|have|needs?)\\s+to|be\\s+sure)\\b`);
 const OUTCOME = words(
-  "let know tell notify show report back see verify check double-check double confirm ensure save give send wait until stop abort happens broken finish finished complete completed end ended works work worked succeed succeeds succeeded pass passes passed run runs ran went goes " +
-    "fail fails failed break breaks broke wrong how whether what which that the they them everything something anything all any still both no not on at after of one results result output outcome code exit exits 0 test tests build checks command errors error failures " +
-    "correct fine green clean file files changes change contents was were are",
+  "let know tell notify show report back see verify check double-check double confirm ensure save give send wait until stop abort happen broken finish complete end work succeed pass run ran go went " +
+    "fail break broke wrong how whether what which that the they them everything something anything all any still both no not on at after of one result output outcome code exit 0 test build " +
+    "command error failure correct fine green clean file change content was were are",
 );
 const spoken = (text: string): string[] => maskQuotedText(text).toLowerCase().replace(/[\u2019]/g, "'").split(/[\s,;:.!?()/-]+/).filter(Boolean);
 
@@ -290,7 +287,7 @@ export function unreadWords(text: string): string {
 
 /** Whether a clause asks only how the mission went, which it says anyway. Behind a change, "check the tests" is a step of its own. */
 export const asksForOutcome = (clause: string, behindCommand: boolean): boolean =>
-  TELLS_OUTCOME_RE.test(clause) && spoken(clause).every((word) => POLITE.has(word) || OUTCOME.has(word)) && (behindCommand || !/\b(?:tests?|build|checks|command|errors?|failures)\b/i.test(clause));
+  TELLS_OUTCOME_RE.test(clause) && spoken(clause).every((word) => POLITE.has(word) || [word, word.replace(/e?s$/, ""), word.replace(/s$/, ""), word.replace(/ed$/, ""), word.replace(/d$/, "")].some((w) => OUTCOME.has(w))) && (behindCommand || !/\b(?:tests?|build|checks|command|errors?|failures)\b/i.test(clause));
 
 const ASKED = "(?:can|could|would|will)\\s+you\\s+|you\\s+(?:should|must|need\\s+to|have\\s+to)\\s+|i(?:['\u2019]d|\\s+would)?\\s+(?:want|need|like)\\s+you\\s+to\\s+";
 const POLITE_LEAD_RE = has(`^${FILLER}(?:but\\s+)?(?:${ASKED}|(?:can|could|shall)\\s+we\\s+|i(?:['\u2019]d|\\s+would)?\\s+(?:want|like)\\s+to\\s+|let['\u2019]?s\\s+|(?:make\\s+sure|try|remember)\\s+to\\s+|help\\s+me\\s+(?:to\\s+)?)?${FILLER}`);
