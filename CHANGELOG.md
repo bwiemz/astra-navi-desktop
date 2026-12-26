@@ -54,6 +54,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Work on another PC:** When a Home Cluster PC drops out in the middle of a turn, nothing that already ran there is done a second time without asking.
 - **Notes that changed:** A correction reaches the note it corrects, and an older note is set aside only where you plainly said that it is over. Asked about the past, she finds the older one again.
 - **What she says she did:** A sentence about something done or changed is kept only where a tool really did it; more true sentences about earlier work get through.
+- **Searching without a connection:** When the internet could not be reached, a search could stop the whole app until it was closed by force. Now only that search fails, and she goes on.
 - **Looking at the screen:** The address of the page is read more reliably, so pages on the private list (banks, sign-in) are left out in more browsers, window sizes and languages, and fewer harmless pages are.
 - **Private folders:** A command that would reach a private folder in a roundabout way (a link, a wildcard, a setting of a program) is seen, and one that plainly leaves it out may run.
 - **Damaged or busy files:** A file of hers that cannot be read is set aside with a copy, and she goes on; a save that did not work says so.
