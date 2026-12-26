@@ -60,6 +60,7 @@ import {
   parseUnrealBuildLog,
   readLogTail,
 } from "../core/unrealBuildWatch.ts";
+import { listOfWords, type WordsKept } from "../core/wordsKept.ts";
 import type { BrainEvent, EvidenceLine, MarksView } from "../shared/ipc.ts";
 
 /** Held while `theseTwo.keepAccessibilityOn` is on. */
@@ -181,8 +182,20 @@ function isGone(mark: Mark): boolean {
   return mark.stale !== null && "gone" in mark.stale;
 }
 
+const branchOf = (anchor: Mark["anchor"]): string | null =>
+  anchor?.kind === "file" ? anchor.branch : null;
+
 export class TheseTwoWiring {
   readonly store: MarkStore;
+  /** What he marked, and where it is from. */
+  readonly words: WordsKept = listOfWords<Mark>({
+    all: () => this.store.all(),
+    words: ({ text, source, anchor }) => [text, source, anchor?.path, branchOf(anchor)],
+    at: ({ takenAt }) => takenAt,
+    remove: (gone) => {
+      for (const { label } of gone) this.store.forget(label, "asked");
+    },
+  });
   private readonly deps: TheseTwoWiringDeps;
   private readonly clipboard: ClipboardMark;
   private readonly klipper: ClipboardSource;
@@ -406,7 +419,11 @@ export class TheseTwoWiring {
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const run = this.chain.then(work, work);
-    this.chain = run.catch(() => undefined);
+    // Not what it came back with: marks he may have let go of since.
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   }
 

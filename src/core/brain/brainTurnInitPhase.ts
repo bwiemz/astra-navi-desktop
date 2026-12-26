@@ -32,10 +32,11 @@ import {
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import { tryConsumeBrainSecondThoughtHit } from "./brainExecutionEngine.ts";
 import { repeatedCallRules } from "./brainTurnSupport.ts";
-import type {
-  BrainTurnRuntime,
-  PhaseOutcome,
-  TurnRunContext,
+import {
+  addressKeysIn,
+  type BrainTurnRuntime,
+  type PhaseOutcome,
+  type TurnRunContext,
 } from "./brainTurnRuntime.ts";
 import type { OffMachineCall, OwnerWordsEntry, QueuedMessage } from "./brainTypes.ts";
 import { readFromOutside, recordTold } from "./plainTelling.ts";
@@ -218,9 +219,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     if (!message.correction && !message.emptyRetry && !brain.turnAway && !isQueueTaskId(message.taskId)) {
       brain.approvalBudget.beginTrustedOwnerTurn({ source: "trusted_owner" });
     }
-    for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
-      brain.learnAddress(url);
-    }
+    for (const key of addressKeysIn(vouched)) brain.knownAddresses.add(key);
   }
   brain.abort = new AbortController();
   brain.resetPresenceTurn();

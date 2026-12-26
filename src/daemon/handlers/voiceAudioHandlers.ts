@@ -125,6 +125,8 @@ export interface VoiceAudioController {
   beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> };
   getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[];
   getUtteranceBus(): ReceiptBoundUtteranceBus;
+  /** Lets go of what was said and is over. */
+  forgetSpoken(): void;
   getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
   getVoiceMuteState(): { mic: boolean; voice: boolean };
   setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean };
@@ -246,7 +248,9 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     },
     getShmemControlPlane: deps.getShmemControlPlane,
   });
-  let hearingTurn: Promise<unknown> = Promise.resolve();
+  /** Ends without what was heard: his words are not kept beyond their turn. */
+  let hearingTurn: Promise<void> = Promise.resolve();
+  const over = (): void => undefined;
   let waitingToBeHeard = 0;
   const voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
   const fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
@@ -666,7 +670,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
       return transcribeNoting(builtEars, samples);
     });
-    hearingTurn = heard.catch(() => undefined);
+    hearingTurn = heard.then(over, over);
     try {
       return { text: await heard };
     } finally {
@@ -699,7 +703,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
       return transcribeNoting(builtEars, samples16k);
     });
-    hearingTurn = heard.catch(() => undefined);
+    hearingTurn = heard.then(over, over);
     return heard;
   }
 
@@ -1028,6 +1032,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     beginClose,
     getFastVoiceTelemetry: () => [...fastVoiceTelemetry],
     getUtteranceBus,
+    forgetSpoken: () => utteranceBus?.forgetTurns(),
     getUtteranceBusTelemetry: () => getUtteranceBus().getTelemetry(),
     getVoiceMuteState: () => ({ ...voiceMuteState }),
     setVoiceMuteState,

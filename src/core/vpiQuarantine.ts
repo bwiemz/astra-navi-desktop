@@ -1,6 +1,7 @@
 import { loadSharp } from "./lazySharp.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
+import { listOfWords, takeOut, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Phase v7.3 Track 1 — Structural Visual Prompt-Injection Quarantine (`VPI-Bench`, arXiv:2506.02456).
@@ -863,6 +864,22 @@ export class VpiQuarantineLedger {
     this.totalBadgesStripped += obs.spoofedBadgesStripped.length;
     this.totalContrastAnomalies += obs.contrastAnomalies.length;
   }
+
+  /** What stood on the screen; what of it was suspicious stays counted. */
+  readonly words: WordsKept = listOfWords<VpiQuarantinedObservation>({
+    all: () => this.entries,
+    words: ({ app, windowTitle, dualSlot, suspiciousDirectivesStripped, contrastAnomalies }) => [
+      app,
+      windowTitle,
+      dualSlot.raw_screen_text_untrusted,
+      ...dualSlot.scene_facts,
+      ...dualSlot.visible_errors,
+      ...suspiciousDirectivesStripped,
+      ...textsIn(contrastAnomalies),
+    ],
+    at: ({ atMs }) => atMs,
+    remove: (gone) => takeOut(this.entries, gone),
+  });
 
   listRecent(limit = 16): readonly VpiQuarantinedObservation[] {
     return this.entries.slice(-Math.max(1, limit)).reverse();

@@ -20,6 +20,7 @@ import {
   type OcrObservedRegion,
   type VpiQuarantinedObservation,
 } from "./vpiQuarantine.ts";
+import { goes, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Phase v7.3 Track 1 — Zero-Game-Cost Two-Stage Continuous Delta-Vision Engine
@@ -690,6 +691,26 @@ export class DeltaVisionEngine {
     return this.visionTainted;
   }
 
+  /** What she saw of late. That she looked at all goes on to count as text from outside. */
+  readonly words: WordsKept = {
+    find: async (erased) => [
+      ...(await this.ledger.words.find(erased)),
+      ...this.rollingSummaries.filter((line) => goes(erased, [line])),
+    ],
+    drop: async (erased) => {
+      const left = this.rollingSummaries.filter((line) => !goes(erased, [line]));
+      const gone = this.rollingSummaries.length - left.length;
+      this.rollingSummaries.splice(0, this.rollingSummaries.length, ...left);
+      const { dropped } = await this.ledger.words.drop(erased);
+      const [latest = null] = this.ledger.listRecent(1);
+      if (dropped > 0) this.lastObservation = latest;
+      if (this.visionTaintSource !== null && goes(erased, [this.visionTaintSource])) {
+        this.visionTaintSource = "an earlier look";
+      }
+      return { dropped: dropped + gone };
+    },
+  };
+
   getRollingSummaries(): readonly string[] {
     return [...this.rollingSummaries];
   }
@@ -729,7 +750,8 @@ export class DeltaVisionEngine {
   private latchTaintFromObservation(obs: VpiQuarantinedObservation): void {
     this.lastObservation = obs;
     this.visionTainted = true;
-    this.visionTaintSource = obs.app || obs.windowTitle || obs.source;
+    // Never the title of the window: this stays as long as the talk does.
+    this.visionTaintSource = obs.app || obs.source;
     this.visionTaintTrippedAtMs = obs.atMs;
     this.ledger.record(obs);
     this.appendRollingSummary(obs);

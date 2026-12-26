@@ -639,6 +639,13 @@ export function normalizeKnownAddressKey(url: string): string {
   }
 }
 
+/** The keys of the addresses in his words. */
+export function addressKeysIn(words: string): string[] {
+  return (words.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []).map((url) =>
+    normalizeKnownAddressKey(url.replace(/(?<![.,;:!?])[.,;:!?]+$/, "")),
+  );
+}
+
 /** Canonical permission-memory key for approved shell commands. */
 export function approvedCommandMemoryKey(command: string): string {
   return `Run this command?\u0000${command}`;

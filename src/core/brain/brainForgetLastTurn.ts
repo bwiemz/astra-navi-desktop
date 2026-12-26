@@ -12,7 +12,7 @@ import type { RetryWhenFree } from "../sealedFile.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { EVERYTHING, type Erased } from "../wordsKept.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
-import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
+import { addressKeysIn, type BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import type { QueuedMessage, TurnTaintProvenance } from "./brainTypes.ts";
 import type { ForgetsLeft } from "./forgetsLeft.ts";
 
@@ -155,6 +155,14 @@ export function letGoOfLastTurn(brain: BrainTurnRuntime): void {
   brain.lastStanceEvaluation = null;
   brain.lastChaperoneEvaluation = null;
   brain.lastTurnReceipts = [];
+  letGoOfTools(brain);
+  brain.deps.engine.eraseFromTaskContext?.(() => true);
+}
+
+/** Lets go of the tools of the last turn: each has what that turn was given at hand. */
+export function letGoOfTools(brain: BrainTurnRuntime): void {
+  brain.uncataloguedTools = null;
+  brain.deferredCatalog.forgetTools();
 }
 
 /** Lets go of what waits its turn to be told. What he said himself is left. */
@@ -242,6 +250,12 @@ async function forgetLastTurnNow(
     brain.ownerWordsThisConversation = brain.ownerWordsThisConversation.filter(
       (entry) => entry !== taken,
     );
+    const isLeft = (key: string): boolean =>
+      brain.ownerWordsThisConversation.some(({ words }) => addressKeysIn(words).includes(key));
+    for (const key of addressKeysIn(taken.words)) if (!isLeft(key)) brain.knownAddresses.delete(key);
+  }
+  if (since !== undefined) {
+    brain.shadowIfc.forgetLastMessage(taken?.words ?? "", Date.parse(since));
   }
   letGoOfLastTurn(brain);
   dropUntold(

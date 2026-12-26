@@ -58,6 +58,7 @@ import {
   forgetLastTurn,
   type ForgetState,
   letGoOfLastTurn,
+  letGoOfTools,
   takeUpForgetsLeft,
 } from "./brainForgetLastTurn.ts";
 import { ForgetsLeft } from "./forgetsLeft.ts";
@@ -807,6 +808,12 @@ export function dropWorkingWords(brain: BrainTurnRuntime, erased: Erased): void 
   brain.sessionReadReceipts = brain.sessionReadReceipts.filter(
     (receipt) => !holds(...textsIn(receipt)),
   );
+  brain.lastTurnReceipts = brain.lastTurnReceipts.filter((receipt) => !holds(...textsIn(receipt)));
+  for (const url of brain.knownAddresses) if (holds(url)) brain.knownAddresses.delete(url);
+  if (brain.visualTaint && holds(brain.visualTaint.source)) {
+    brain.visualTaint = { source: "an earlier turn" };
+  }
+  letGoOfTools(brain);
   if (holds(...textsIn(brain.lastStanceEvaluation))) brain.lastStanceEvaluation = null;
   if (holds(...textsIn(brain.lastChaperoneEvaluation))) brain.lastChaperoneEvaluation = null;
   brain.deps.engine.eraseFromTaskContext?.((text) => erased.holds(text));

@@ -14,6 +14,8 @@ import { planMission } from "../src/core/missionPlan.ts";
 import { PureStringMemo } from "../src/core/pathCheckMemo.ts";
 import { deckLogFile } from "../src/core/paths.ts";
 import { RetryWhenFree } from "../src/core/sealedFile.ts";
+import type { StoryDraft } from "../src/core/storiesStore.ts";
+import { quarantineVisualObservation } from "../src/core/vpiQuarantine.ts";
 import { EVERYTHING, listOfWords, type Erased, type WordsKept } from "../src/core/wordsKept.ts";
 import type { DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -26,6 +28,7 @@ import {
   type WordPlace,
   type WordPlaceId,
 } from "../src/shared/wordPlaces.ts";
+import { eachHeld, heldStrings } from "./helpers/heldStrings.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import { dataKeysOf, makeRig, newDaemon, rpc, scriptModel, type Rig } from "./helpers/zpDataDir.ts";
 
@@ -127,6 +130,30 @@ async function countIn(daemon: AstraDaemon, name: string): Promise<Record<string
   return counts;
 }
 
+/** A build he put right, as she would offer to keep it. */
+const storyAbout = (name: string, words: string): StoryDraft => ({
+  goal: words,
+  items: [
+    {
+      file: "Boat.cs",
+      line: 7,
+      code: "CS0103",
+      text: `the name '${name}' does not exist`,
+    },
+  ],
+  redForMs: 40 * 60_000,
+  failedRuns: 3,
+  steps: [{ at: "2026-12-15T11:00:00.000Z", outcome: "failed", branch: "main" }],
+  evidence: {
+    project: "Boat",
+    target: "Editor",
+    branch: "main",
+    run: "run-7",
+    passedAt: "2026-12-15T11:40:00.000Z",
+  },
+  match: { root: "/tmp/boat", target: "Editor", signatures: [`CS0103 ${name}`] },
+});
+
 /** Told apart by the phone, and taken once each. */
 let phoneTurns = 0;
 
@@ -140,31 +167,9 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   await present(daemon.getAgenda()).add(words, tomorrow, null, false);
   present(daemon.getFastVoiceTimers()).setTimer(3_600_000, words);
   await present(daemon.getDailyRituals()).addMilestone({ title: words, summary: words });
-  await present(daemon.getStories()).store.add(
-    {
-      goal: words,
-      items: [
-        {
-          file: "Boat.cs",
-          line: 7,
-          code: "CS0103",
-          text: `the name '${name}' does not exist`,
-        },
-      ],
-      redForMs: 40 * 60_000,
-      failedRuns: 3,
-      steps: [{ at: "2026-12-15T11:00:00.000Z", outcome: "failed", branch: "main" }],
-      evidence: {
-        project: "Boat",
-        target: "Editor",
-        branch: "main",
-        run: "run-7",
-        passedAt: "2026-12-15T11:40:00.000Z",
-      },
-      match: { root: "/tmp/boat", target: "Editor", signatures: [`CS0103 ${name}`] },
-    },
-    { goal: `${words}, at last` },
-  );
+  await present(daemon.getStories()).store.add(storyAbout(name, words), {
+    goal: `${words}, at last`,
+  });
   const planned = planMission(
     { title: words, notBefore: tomorrow.toISOString(), steps: [{ title: words, command: "true" }] },
     [],
@@ -203,7 +208,7 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     { id: "phone-1", name: "His phone" },
   );
   const { bridge } = inside.syncConnectors.ensureSyncSubsystem();
-  const id = `${name.replace(" ", "-")}-${(phoneTurns += 1)}`;
+  const id = String((phoneTurns += 1));
   const heard = await bridge.ingestOfflinePhoneTurns({
     deviceId: "phone-1",
     turns: [
@@ -216,6 +221,31 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     expiresAt: tomorrow.toISOString(),
   });
   expect([heard.accepted, published.ok]).toEqual([1, true]);
+}
+
+/** Puts words of `name` where only the running program has them, by what each part offers for it. */
+async function fillMemory(daemon: AstraDaemon, name: string): Promise<void> {
+  const inside = daemon as unknown as DaemonRuntimeHost;
+  const words = `call ${name} about the boat`;
+  present(inside.sharedAttention).observeActiveWindow({ app: "Letters", title: words });
+  await present(inside.guidedCoach).start(words, {
+    steps: [{ label: "Letter", instruction: `Write to ${name}.` }],
+  });
+  inside.theseTwo.store.put({
+    ...{ label: name === GONE ? "A" : "B", route: "clipboard", source: "Letters", text: words },
+    ...{ takenAt: Date.now(), windowRect: null, textRect: null, anchor: null, stale: null },
+  });
+  const seen = quarantineVisualObservation({ source: "look", windowTitle: words, ocrText: words });
+  inside.v5Handlers.visionVpi.getEngine().recordQuarantinedObservation(seen);
+  present(daemon.getStories()).offers.create(storyAbout(name, words));
+  present(inside.continuity).issueNotificationLease({
+    notificationId: `notice-${name}`,
+    ...{ category: "reminder", urgency: "timely", title: words, body: words },
+  });
+  inside.fastFollowUps?.ask({
+    ...{ kind: "timer", command: { kind: "cancel" }, candidateIds: ["t1"] },
+    ...{ labels: [words], spokenCount: 1 },
+  });
 }
 
 /** The files and tables of a stopped or running data folder that hold `name` outside of `RULE`. */
@@ -254,6 +284,40 @@ const erase = (daemon: AstraDaemon, name: string): Promise<ErasureCascadeExecuti
     matchTokens: [name],
     reason: `forget ${name}`,
   }) as Promise<ErasureCascadeExecutionResult>;
+
+/** The daemon, and the parts of it that only a function has at hand. */
+function allOf(daemon: AstraDaemon): object {
+  const { v5Handlers, syncConnectors } = daemon as unknown as DaemonRuntimeHost;
+  return {
+    daemon,
+    vision: v5Handlers.visionVpi.getEngine(),
+    questions: v5Handlers.roomProtocols.getElicitationController(),
+    failover: v5Handlers.homeCluster.getFailoverController(),
+    bridge: syncConnectors.getSyncBridge(),
+    exchange: syncConnectors.getSyncEngine(),
+  };
+}
+
+/** What in the running program holds `name`, whole or cut into words, outside of `RULE`. */
+function holdersOf(daemon: AstraDaemon, name: string): string[] {
+  const parts = name.toLowerCase().split(" ");
+  const found = heldStrings(allOf(daemon), (text) => {
+    const lower = text.replaceAll(RULE, "").toLowerCase();
+    return parts.every((part) => lower.includes(part));
+  });
+  return [...new Set(found.map(({ at }) => at))].sort();
+}
+
+/** Where `fillMemory` puts them. */
+const ONLY_IN_MEMORY = [
+  "DeltaVisionEngine.lastObservation",
+  "FastFollowUps.held",
+  "FourDeviceLeaseLedger.leasePayloads",
+  "GuidedCoach.sessions",
+  "MarkStore.held",
+  "SharedAttention.candidates",
+  "StoryOffers.held",
+];
 
 async function rigged(): Promise<{ rig: Rig; daemon: AstraDaemon }> {
   const rig = await makeRig("astra-erase-places-", dirs);
@@ -330,6 +394,63 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       const again = await start(rig);
       expect(Object.values(await countIn(again, GONE)).every((count) => count === 0)).toBe(true);
       expect((await countIn(again, STAYS))["reminders"]).toBe(stood["reminders"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "leaves the words nowhere in the running program, whoever keeps them",
+    async () => {
+      const { daemon } = await rigged();
+      for (const name of [STAYS, GONE]) {
+        await fill(daemon, name);
+        await fillMemory(daemon, name);
+      }
+      await present(daemon.getMemoryStore()).addOwnerRule(RULE, {
+        ...{ actor: "human_owner", ownerConfirmed: true },
+      });
+      const [stood, before] = [holdersOf(daemon, STAYS), holdersOf(daemon, GONE)];
+      expect(before).toEqual(expect.arrayContaining(ONLY_IN_MEMORY));
+      expect(before.length).toBeGreaterThan(ONLY_IN_MEMORY.length + 20);
+
+      await erase(daemon, GONE);
+      expect(holdersOf(daemon, GONE)).toEqual([]);
+      // What is his own word is checked against all of his messages: she forgets them, and trusts
+      // less. The look that is left is found first as the last one she had.
+      const after = holdersOf(daemon, STAYS);
+      expect(stood.filter((at) => !after.includes(at))).toEqual([
+        "ShadowIfcTracker.userMessagesLower",
+        "VpiQuarantineLedger.entries",
+      ]);
+      expect(after).toContain("DeltaVisionEngine.lastObservation");
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "asks every part of the running program that offers its words",
+    async () => {
+      const { daemon } = await rigged();
+      const parts = new Map<WordsKept, string>();
+      eachHeld(allOf(daemon), (value, at) => {
+        const words = value as Partial<WordsKept> | null | undefined;
+        if (typeof words?.find === "function" && typeof words.drop === "function") {
+          parts.set(value as WordsKept, at);
+        }
+      });
+      expect(parts.size).toBeGreaterThan(30);
+      const asked = new Set<WordsKept>();
+      for (const words of parts.keys()) {
+        const find = words.find.bind(words);
+        vi.spyOn(words, "find").mockImplementation((erased) => {
+          asked.add(words);
+          return find(erased);
+        });
+      }
+      await countIn(daemon, GONE);
+      const left = [...parts].filter(([words]) => !asked.has(words)).map(([, at]) => at);
+      // The one of the count she keeps by kind of remark, which has no notices to hand on.
+      expect(left).toEqual(["FourDeviceLeaseLedger.words"]);
     },
     testLimit(60_000),
   );
@@ -413,6 +534,20 @@ describe("'Forget our conversations'", () => {
       expect(left).toMatchObject({ reminders: 1, agenda: 1, missions: 1 });
       const { files, tables } = await whereOnDisk(rig, "still have to");
       expect([files, tables]).toEqual([[], []]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "leaves nothing of what was only said in the running program",
+    async () => {
+      const { daemon } = await rigged();
+      await say(daemon, `I have a job interview with ${GONE} tomorrow`);
+      await say(daemon, `Was ${GONE} at the harbour? https://harbour.example/boats?of=1`);
+      expect(holdersOf(daemon, GONE).length).toBeGreaterThan(8);
+      expect(holdersOf(daemon, "harbour.example")).toContain("Brain.knownAddresses");
+      await rpc(daemon, "chat.forgetAll", {});
+      expect([holdersOf(daemon, GONE), holdersOf(daemon, "harbour.example")]).toEqual([[], []]);
     },
     testLimit(60_000),
   );
@@ -871,7 +1006,9 @@ describe("what 'forget that last message' says of the rest", () => {
       const checked = { action: "passthrough", replyText: `Noted: ${GONE}.` };
       Object.assign(brain, { lastStanceEvaluation: checked });
       const cleared = vi.spyOn(PureStringMemo.prototype, "clear");
+      expect(holdersOf(daemon, GONE).length).toBeGreaterThan(5);
       await brain.forgetLastTurn();
+      expect(holdersOf(daemon, GONE)).toEqual([]);
       expect(parts.lastStanceEvaluation).toBeNull();
       expect(cleared).toHaveBeenCalledTimes(2);
       await erase(daemon, STAYS);

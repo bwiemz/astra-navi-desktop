@@ -262,7 +262,8 @@ export class LocalEmbedder implements Embedder {
     this.clearQueryCache();
   }
 
-  private clearQueryCache(): void {
+  /** Lets go of what was asked of late, which is kept only to be answered faster again. */
+  clearQueryCache(): void {
     this.queryCache.clear();
     this.queryInFlight.clear();
   }

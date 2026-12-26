@@ -281,6 +281,12 @@ function ownCharsOf(taint: unknown): number | undefined {
   return typeof chars === "number" ? chars : undefined;
 }
 
+/** The program she saw the screen of, by its name. */
+function seenInHolds(taint: unknown, matcher: ErasureMatcher): boolean {
+  const seenIn = (taint as { visualTaintSource?: unknown } | undefined)?.visualTaintSource;
+  return typeof seenIn === "string" && matcher.matches(seenIn);
+}
+
 export interface ConversationErasure<T, P> {
   /** The items and their provenance, without what is erased. */
   readonly items: T[];
@@ -296,7 +302,7 @@ export interface ConversationErasure<T, P> {
  * Takes what is erased out of a conversation. An exchange in which he or she said it is dropped.
  * One where only the app's own notes hold it stays, without each such note: a memory that names
  * him, the `[rapport]` topic taken from a message that is dropped, or the record of the answer
- * he cut in on when that exchange is.
+ * he cut in on when that exchange is. So does one where only the program she saw is named so.
  */
 export function eraseFromConversation<T extends SavedItem, P>(
   items: readonly T[],
@@ -338,21 +344,27 @@ export function eraseFromConversation<T extends SavedItem, P>(
     const emptied =
       scrubbed &&
       rest.every((item) => (userTextOf(item) ?? "").trim() === "" || item.type !== "user");
-    if (dropped[i] || scrubbed) {
+    const taint = taints?.[i];
+    const named = seenInHolds(taint, matcher);
+    if (dropped[i] || scrubbed || named) {
       count += 1;
       if (excerpts.length < 5) {
         const words = redactSnippet(ownerWords(i));
         excerpts.push({
           surface: "conversation",
           id: dropped[i] ? `conv:${i}` : `conv:${i}:note`,
-          snippet: dropped[i] ? words : `Her own note beside: ${words}`,
+          snippet: dropped[i]
+            ? words
+            : `${scrubbed ? "Her own note" : "The program she saw"} beside: ${words}`,
         });
       }
     }
     if (dropped[i] || emptied) return;
     kept.push(...rest);
-    const taint = taints?.[i];
-    if (taint !== undefined) keptTaints.push(taint);
+    // That she saw the screen stays known: it is what makes her ask before she acts.
+    if (taint !== undefined) {
+      keptTaints.push(named ? { ...taint, visualTaintSource: undefined } : taint);
+    }
   });
   return { items: kept, taints: keptTaints, count, excerpts, erasedTexts };
 }
