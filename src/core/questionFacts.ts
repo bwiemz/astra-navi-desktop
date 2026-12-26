@@ -893,7 +893,9 @@ async function toolUndo(
   if (!toolName.includes(":") && !changesSomething(toolName, input)) return undoFact(UNDO.nothing);
   if (toolName === TOOLS.setReminder) return undoFact(UNDO.cancel);
   if (toolName === TOOLS.writeFile && path !== null) {
-    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy);
+    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy, {
+      beforeYes: true,
+    });
     if (whole && (await around.copiesKept?.().catch(() => false)) === true) {
       return undoFact(UNDO.copy);
     }
@@ -1019,7 +1021,9 @@ export async function commandQuestionFacts(
     : undefined;
   let copyKept = false;
   if (reading && !effect.onlyLooks && effect.unseenProgram === null && copiesKept !== undefined) {
-    const plan = await planCommandCopies(command, policy, effect.unseenProgram);
+    const plan = await planCommandCopies(command, policy, effect.unseenProgram, {
+      beforeYes: true,
+    });
     copyKept = "whole" in plan && plan.whole && (await copiesKept().catch(() => false));
   }
   return commandFacts(command, place, about, {
