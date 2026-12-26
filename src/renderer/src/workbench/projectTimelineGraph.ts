@@ -32,6 +32,8 @@ export interface ProjectTimelineGraphUiState {
   showSuperseded: boolean;
   lastSymbolQueryOutput: string | null;
   lastEraseReceipt: ProjectGraphEraseResponse | null;
+  /** The project she asks about before erasing it, and what would go. */
+  eraseQuestion: { projectId: string; text: string } | null;
 }
 
 const MASTERY_OPTIONS: readonly MasteryLevel[] = ["L0", "L1", "L2", "L3"];
@@ -143,8 +145,8 @@ export function renderWorkbenchProjectTimelineGraphPanel(
 
   const confirmBox = el("div", "list-row stack");
   confirmBox.id = "pg-erase-confirm-box";
-  confirmBox.hidden = true;
-  const confirmSummary = el("p", "muted", "");
+  confirmBox.hidden = !uiState.eraseQuestion;
+  const confirmSummary = el("p", "muted", uiState.eraseQuestion?.text ?? "");
   confirmSummary.id = "pg-erase-confirm-summary";
   const confirmActions = el("div", "row");
   const confirmEraseBtn = el("button", "btn-danger", "Confirm Erase");
@@ -155,18 +157,19 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   cancelEraseBtn.type = "button";
   confirmActions.append(confirmEraseBtn, cancelEraseBtn);
   confirmBox.append(confirmSummary, confirmActions);
-  let pendingErasePid: string | null = null;
-  const clearEraseConfirm = (): void => {
-    pendingErasePid = null;
-    confirmBox.hidden = true;
-    confirmSummary.textContent = "";
+  // Kept with the page's state: the page is drawn anew whenever something changes, and the
+  // question has to stand until it is answered.
+  const askToErase = (question: { projectId: string; text: string } | null): void => {
+    uiState.eraseQuestion = question;
+    confirmBox.hidden = question === null;
+    confirmSummary.textContent = question?.text ?? "";
   };
   cancelEraseBtn.addEventListener("click", () => {
-    clearEraseConfirm();
+    askToErase(null);
     ops.setStatus("Project erasure canceled.");
   });
   confirmEraseBtn.addEventListener("click", async () => {
-    const pid = pendingErasePid;
+    const pid = uiState.eraseQuestion?.projectId;
     if (!pid) return;
     confirmEraseBtn.disabled = true;
     try {
@@ -175,7 +178,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
         reason: `Workbench confirmed project erasure for ${pid}`,
       });
       uiState.lastEraseReceipt = res;
-      clearEraseConfirm();
+      askToErase(null);
       ops.setStatus(
         res.ok
           ? formatProjectErasureSummary(pid, res.receipt, res.residualRows)
@@ -206,18 +209,17 @@ export function renderWorkbenchProjectTimelineGraphPanel(
           return;
         }
         const c = previewRes.preview.counts;
-        pendingErasePid = pid;
-        confirmSummary.textContent =
-          `Erase project "${pid}" by project ID/tag only (unrelated memories are kept)? ` +
-          `${c.projectGraphFacts ?? 0} fact node(s), ${c.projectGraphSymbols ?? 0} AST symbol(s), ` +
-          `${c.projectGraphEpisodes ?? 0} resolution episode(s), ${c.projectGraphMastery ?? 0} mastery record(s), ` +
-          `${c.memoryFacts} project-scoped memory note(s), ${c.memoryOsNodes} Memory OS node(s).`;
-        confirmBox.hidden = false;
+        askToErase({
+          projectId: pid,
+          text:
+            `Erase project "${pid}" by project ID/tag only (unrelated memories are kept)? ` +
+            `${c.projectGraphFacts ?? 0} fact node(s), ${c.projectGraphSymbols ?? 0} AST symbol(s), ` +
+            `${c.projectGraphEpisodes ?? 0} resolution episode(s), ${c.projectGraphMastery ?? 0} mastery record(s), ` +
+            `${c.memoryFacts} project-scoped memory note(s), ${c.memoryOsNodes} Memory OS node(s).`,
+        });
         ops.setStatus(`Review erasure preview for "${pid}" and click Confirm Erase to proceed.`);
       } else {
-        pendingErasePid = pid;
-        confirmSummary.textContent = `Erase project "${pid}" by project ID/tag only?`;
-        confirmBox.hidden = false;
+        askToErase({ projectId: pid, text: `Erase project "${pid}" by project ID/tag only?` });
       }
     } finally {
       eraseBtn.disabled = snapshot.locked;
