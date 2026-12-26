@@ -9,6 +9,7 @@ import { isIP, type AddressInfo } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
 import { isPrivateLanIpv4 } from "./mdns.ts";
+import { INTERNAL_FAILURE_CODE, outwardFailure } from "./outwardFailure.ts";
 import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
 import {
   isStrictTailscaleIp,
@@ -1293,7 +1294,7 @@ export async function startPairMtlsServer(options: {
             })
             .catch((err: unknown) => {
               res.writeHead(500, { "content-type": "application/json" });
-              res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+              res.end(JSON.stringify({ code: INTERNAL_FAILURE_CODE, error: outwardFailure("pair", err) }));
             });
         });
         return;

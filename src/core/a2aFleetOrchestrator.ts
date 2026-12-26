@@ -31,6 +31,7 @@ import {
   hashApprovalCommand,
   verifyCrossDeviceApprovalTokenDetailed,
 } from "./missionApproval.ts";
+import { INTERNAL_FAILURE_CODE, outwardFailure } from "./outwardFailure.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { PairedDevice } from "./station.ts";
 import type { QueuedActionResolutionEvent, StationContinuityHub } from "./stationContinuityWs.ts";
@@ -623,7 +624,8 @@ export async function createPinnedMtlsA2aWorkerServer(
               sendJson(res, 500, {
                 ok: false,
                 outputSummary: "",
-                error: err instanceof Error ? err.message : String(err),
+                code: INTERNAL_FAILURE_CODE,
+                error: outwardFailure("fleet", err),
               });
             });
         });
