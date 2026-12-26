@@ -8,66 +8,31 @@ import { Learner, type JournalTurn } from "../src/core/learner.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
-import { writtenFrom } from "../src/core/turnsBehind.ts";
+import { closestTurn } from "../src/core/turnsBehind.ts";
 
 /** "Forget that last message" takes what was made of that message out of her notes, and no more. */
 
 const said = (text: string, reply: string | null = null) => ({ said: text, reply, did: [] });
 
-describe("the turns a text may have been made from", () => {
-  const boat = said("I am building a wooden boat called Kestrel with my sister Nora", "How lovely!");
-  const egg = said("How long does an egg have to boil?", "Seven minutes in boiling water.");
-  const loan = said("Marten will lend me 5000 euros for the boat", "Good that he can.");
-  const all = [boat, egg, loan];
-  const { behind, closest } = writtenFrom(all, ["Captain"]);
-
-  it("are those that say a word of it", () => {
-    expect(behind("Captain's sister Nora is building with him")).toEqual([boat]);
-    expect(behind("Boil an egg")).toEqual([egg]);
-    expect(behind("The boat")).toEqual([boat, loan]);
-    expect(behind("Marten will lend euros for the boat Kestrel")).toEqual([boat, loan]);
-  });
-
-  it("are all of them, where she says it in words of her own", () => {
-    expect(behind("Nora is building on borrowed money")).toEqual(all);
-    expect(behind("Captain likes sailing")).toEqual(all);
-    expect(behind("Captain")).toEqual(all);
-    // "Not" is a word of its own here, though it means nothing where words are looked for.
-    expect(behind("Nora is not building")).toEqual(all);
-  });
-
-  it("are the one she answered and the one after it, where only she said it", () => {
-    expect(behind("Seven minutes")).toEqual([egg, loan]);
-    const asks = said("I owe the bank a lot since spring", "Because of the divorce?");
-    const yes = said("Yes, but keep that to yourself, please, whatever Nora may ask you");
-    expect(writtenFrom([asks, yes, loan]).behind("The divorce")).toEqual([asks, yes]);
-  });
-
-  it("are also one that says next to nothing without the others", () => {
-    const visit = said("My brother Marten is visiting, and I am getting a divorce");
-    const same = said("He is as well");
-    expect(writtenFrom([visit, same]).behind("Marten is getting a divorce")).toEqual([visit, same]);
-  });
-
-  it("are told apart in Japanese as well", () => {
-    const cat = said("猫のミラは七歳です");
-    const work = said("明日の会議は東京です");
-    expect(writtenFrom([cat, work]).behind("猫のミラ")).toEqual([cat]);
-    expect(writtenFrom([cat, work]).behind("艦長の猫はミラという")).toEqual([cat, work]);
-  });
-
-  it("the closest is the one that shares the most words, or the first of them", () => {
+describe("the message put under a note", () => {
+  it("is the one that shares the most words with it, or the first of them", () => {
+    const boat = said("I am building a wooden boat called Kestrel with my sister Nora", "Lovely!");
+    const egg = said("How long does an egg have to boil?", "Seven minutes in boiling water.");
+    const loan = said("Marten will lend me 5000 euros for the boat", "Good that he can.");
+    const closest = closestTurn([boat, egg, loan], ["Captain"]);
     expect(closest("Marten pays 5000 euros for the boat")).toBe(loan);
+    expect(closest("Seven minutes for an egg")).toBe(egg);
     expect(closest("The boat")).toBe(boat);
     expect(closest("Captain likes sailing")).toBe(boat);
-    expect(writtenFrom([]).closest("The boat")).toBeUndefined();
+    expect(closestTurn([])("The boat")).toBeUndefined();
   });
 });
 
 describe("what is made of a message", () => {
   const EARLIER = "2026-12-20T10:00:00.000Z";
   const LAST = "2026-12-20T11:00:00.000Z";
-  const ASKED = Date.parse("2026-12-20T11:05:00.000Z");
+  const ASKED_ISO = "2026-12-20T11:05:00.000Z";
+  const ASKED = Date.parse(ASKED_ISO);
   let dir: string;
   let db: HerStore;
   let memory: MemoryStore;
@@ -122,39 +87,71 @@ describe("what is made of a message", () => {
   });
   const texts = (): string[] => memory.all().map((note) => note.text);
   const forgetLast = (): Promise<string[]> => memory.forgetCreatedSince(LAST, ASKED);
+  const forgetIt = async (): Promise<string[]> => {
+    await learner.forgetTurns(({ at }) => at === LAST);
+    return forgetLast();
+  };
 
-  it("goes though it was written up with an earlier one, and that one's stays", async () => {
-    answer =
-      "PROJECT: Captain is building a wooden boat called Kestrel\n" +
-      "PROFILE: Captain is a diabetic and needs insulin";
+  it("goes with all that was written up with it, and the rest of that is made again", async () => {
+    const BOAT = "PROJECT: Captain is building a wooden boat called Kestrel";
+    answer = `${BOAT}\nPROFILE: Captain is a diabetic and needs insulin`;
     learner.record(turn(EARLIER, "I am building a wooden boat called Kestrel this winter"));
     learner.record(turn(LAST, "I am a diabetic, so I need my insulin at noon"));
     expect((await learner.reflect())?.facts).toHaveLength(2);
-    const [boat] = memory.all();
+    const boat = texts()[0];
     // Under a note stand the words of the message it is from, not of the first one that day.
     expect(memory.all().map((note) => note.sourceExcerpt)).toEqual([
       expect.stringContaining("Kestrel"),
       expect.stringContaining("diabetic"),
     ]);
 
-    expect(await forgetLast()).toHaveLength(1);
-    expect(memory.all()).toEqual([boat]);
+    expect(await forgetIt()).toHaveLength(2);
+    expect(texts()).toEqual([]);
     expect(JSON.stringify(db.all("SELECT * FROM memory_facts"))).not.toContain("insulin");
+    answer = BOAT;
+    asked = [];
+    await learner.reflect();
+    expect(asked).toEqual([expect.not.stringMatching(/insulin|diabetic/)]);
+    expect(texts()).toEqual([boat]);
+    // The one before it then goes the same way.
+    await learner.forgetTurns(({ at }) => at === EARLIER);
+    expect(await memory.forgetCreatedSince(EARLIER, ASKED)).toHaveLength(1);
+    expect(learner.waiting).toBe(0);
+  });
+
+  it.each([
+    [
+      "Is Marten Holt the father of Anna's baby, what do you think?",
+      "She admitted it to me today, promise me you never repeat this",
+      "TOPIC: Anna's baby\n- Marten Holt is the father of Anna's baby",
+    ],
+    [
+      "I wonder whether my wife is leaving me for Tom from the choir",
+      "I found their letters this morning, it is certain. Nobody may know",
+      "PROFILE: Captain's wife is leaving him for Tom from the choir",
+    ],
+    [
+      "Maybe I should sell the house and move to Lisbon next year",
+      "Decided, the contract was signed an hour ago, but my family must not hear of it",
+      "TRIPLE: owner | house | sold for Lisbon | project",
+    ],
+  ])("goes though the one before it has all its words: %s", async (guess, sure, writeUp) => {
+    answer = writeUp;
+    learner.record(turn(EARLIER, guess));
+    learner.record(turn(LAST, sure));
+    await learner.reflect();
+    expect(memory.all()).toHaveLength(1);
+    expect(await forgetIt()).toHaveLength(1);
+    expect(memory.allHistory()).toEqual([]);
+    expect(learner.waiting).toBe(1);
   });
 
   describe("written up with an earlier one in words of her own", () => {
     const OSLO = "My sister Anna moved to Oslo last week, and I helped her carry the boxes";
     const ILL = "She has breast cancer, and nobody else knows about it yet";
-    const UP = [
-      "TOPIC: Sister Anna",
-      "- Anna moved to Oslo last week",
-      "- Captain assisted with the move",
-      "- Anna is seriously ill and Captain is worried",
-    ].join("\n");
-    const forgetIll = async (): Promise<string[]> => {
-      await learner.forgetTurns(({ at }) => at === LAST);
-      return forgetLast();
-    };
+    const REST = "TOPIC: Sister Anna\n- Anna moved to Oslo last week\n- Captain helped her move";
+    const WORRIED = "Anna is seriously ill and Captain is worried";
+    const UP = `${REST}\n- ${WORRIED}`;
     const points = (): string[] => memory.all().flatMap((note) => note.points);
 
     beforeEach(async () => {
@@ -167,24 +164,89 @@ describe("what is made of a message", () => {
     });
 
     it("goes with all that may be of it, and the rest is made again from the earlier one", async () => {
-      expect(await forgetIll()).toHaveLength(1);
-      expect(points()).toEqual(["Anna moved to Oslo last week"]);
+      expect(await forgetIt()).toHaveLength(1);
+      expect(memory.all()).toEqual([]);
       expect(learner.waiting).toBe(1);
 
-      answer = "TOPIC: Sister Anna\n- Captain assisted with the move";
+      answer = REST;
       asked = [];
       await learner.reflect();
       expect(asked).toEqual([expect.stringContaining(OSLO)]);
       expect(asked[0]).not.toMatch(/cancer|seriously ill/);
-      expect(points()).toEqual(["Anna moved to Oslo last week", "Captain assisted with the move"]);
-      expect(await forgetIll()).toEqual([]);
+      expect(points()).toEqual(["Anna moved to Oslo last week", "Captain helped her move"]);
+      expect(await forgetIt()).toEqual([]);
       expect(points()).toHaveLength(2);
     });
 
-    it("is not made again once he changed what she made of that talk", async () => {
-      await memory.forget(memory.all()[0]?.id ?? "");
-      expect(await forgetIll()).toEqual([]);
+    it("is not made again once he took some of it out by hand", async () => {
+      const [note] = memory.all();
+      await memory.update(note?.id ?? "", "Sister Anna", { points: points().slice(1) });
+      expect(await forgetIt()).toHaveLength(1);
+      expect(memory.all()).toEqual([]);
       expect(learner.waiting).toBe(0);
+    });
+
+    it("is not made again once he deleted the note", async () => {
+      await memory.forget(memory.all()[0]?.id ?? "");
+      expect(await forgetIt()).toEqual([]);
+      expect(learner.waiting).toBe(0);
+    });
+
+    const BIRTHDAY = "Her birthday is the 4th of May";
+    const BERGEN = "Anna moved to Bergen, not Oslo";
+    const [MOVED, HELPED] = ["Anna moved to Oslo last week", "Captain helped her move"] as const;
+    it.each([
+      ["adds a line", "Sister Anna", [MOVED, HELPED, WORRIED, BIRTHDAY], [BIRTHDAY], [BIRTHDAY, MOVED, HELPED]],
+      ["corrects a line", "Sister Anna", [BERGEN, HELPED, WORRIED], [BERGEN], [BERGEN, HELPED]],
+    ])("leaves what he typed when he %s, and hers comes back under it", async (_, title, typed, left, after) => {
+      const [note] = memory.all();
+      await memory.update(note?.id ?? "", title, { points: typed });
+      expect(await forgetIt()).toHaveLength(1);
+      // A line of his stands for her title, which may be of the forgotten message as well.
+      expect(memory.all().map(({ text, points: lines }) => [text, ...lines])).toEqual([left]);
+      expect(memory.all()[0]).toMatchObject({ source: "user-edited" });
+      expect(memory.all()[0]).not.toHaveProperty("sourceExcerpt");
+      expect(JSON.stringify(db.all("SELECT * FROM memory_facts"))).not.toMatch(/Sister Anna|Oslo last/);
+
+      answer = REST;
+      await learner.reflect();
+      expect(memory.all().map(({ text, points: lines }) => [text, ...lines])).toEqual([
+        ["Sister Anna", ...after],
+      ]);
+      // Hers in it goes again with the message before, his stays.
+      await learner.forgetTurns(({ at }) => at === EARLIER);
+      await memory.forgetCreatedSince(EARLIER, ASKED);
+      expect(memory.all().map(({ text, points: lines }) => [text, ...lines])).toEqual([left]);
+    });
+
+    it("leaves a title he typed, and hers comes back under that", async () => {
+      const [note] = memory.all();
+      await memory.update(note?.id ?? "", "Anna, my big sister");
+      expect(await forgetIt()).toHaveLength(2);
+      expect(memory.allHistory().map(({ text, points: lines }) => [text, ...lines])).toEqual([
+        ["Anna, my big sister"],
+      ]);
+      answer = REST;
+      await learner.reflect();
+      expect(memory.all().map(({ text, points: lines }) => [text, ...lines])).toEqual([
+        ["Anna, my big sister", MOVED, HELPED],
+      ]);
+      // It is his note again: what she writes up later does not change it.
+      answer = "TOPIC: Anna, my big sister\n- Anna has a cat";
+      learner.record(turn(ASKED_ISO, "My sister has a cat now, and it is the loveliest cat of them all"));
+      await learner.reflect();
+      expect(points()).toEqual([MOVED, HELPED]);
+    });
+
+    it("is made again though something else was written up and forgotten in between", async () => {
+      answer = "TOPIC: Sauna\n- The sauna is on Tuesdays";
+      learner.record(turn(ASKED_ISO, "Please remember that the sauna is on Tuesdays at eight, as ever"));
+      await learner.reflect();
+      await learner.forgetTurns(({ at }) => at === ASKED_ISO);
+      expect(await memory.forgetCreatedSince(ASKED_ISO)).toHaveLength(1);
+      expect(points()).toHaveLength(3);
+      expect(await forgetIt()).toHaveLength(1);
+      expect(learner.waiting).toBe(1);
     });
 
     it("leaves the talk for that in the journal only where his talks are kept", async () => {
@@ -203,11 +265,11 @@ describe("what is made of a message", () => {
       learner = newLearner(true);
       await learner.load();
       expect(learner.waiting).toBe(0);
-      await forgetIll();
+      await forgetIt();
       expect(learner.waiting).toBe(1);
       expect(await onDisk()).not.toContain("cancer");
 
-      // What was written up before is not kept beside a later stretch, nor past an erase.
+      // One message alone has no rest to write up again; and nothing is kept past an erase.
       await learner.reflect();
       expect(await onDisk()).not.toContain("Oslo");
       learner.record(turn(EARLIER, OSLO));
@@ -218,22 +280,6 @@ describe("what is made of a message", () => {
       await learner.clear();
       expect(await onDisk()).not.toContain("Oslo");
     });
-  });
-
-  it("leaves nothing to write up again when it shares no note with an earlier one", async () => {
-    answer =
-      "PROJECT: Captain is building a wooden boat called Kestrel\n" +
-      "PROFILE: Captain is a diabetic and needs insulin";
-    learner.record(turn(EARLIER, "I am building a wooden boat called Kestrel this winter"));
-    learner.record(turn(LAST, "I am a diabetic, so I need my insulin at noon"));
-    await learner.reflect();
-    await learner.forgetTurns(({ at }) => at === LAST);
-    expect(await forgetLast()).toHaveLength(1);
-    expect(learner.waiting).toBe(0);
-    // The one before it then goes the same way.
-    await learner.forgetTurns(({ at }) => at === EARLIER);
-    expect(await memory.forgetCreatedSince(EARLIER, ASKED)).toHaveLength(1);
-    expect(texts()).toEqual([]);
   });
 
   it("stays when it is of an earlier message, though she wrote it up only now", async () => {
@@ -294,6 +340,24 @@ describe("what is made of a message", () => {
       expect(await file(), again).toContain("harbour");
       expect(await file(), again).not.toContain("Marten pays");
     }
+  });
+
+  it("goes with the older steps of a skill coming back", async () => {
+    const steps = (): string[][] => memory.all().map((note) => note.points);
+    const learn = (points: string[], at: string): Promise<unknown> =>
+      memory.learn("skill", "Deploy the site", points, { replace: true, behind: () => [at] });
+    await learn(["Build", "Upload by hand"], "2026-12-01T10:00:00.000Z");
+    await learn(["Build", "Upload by hand", "Clear the cache"], EARLIER);
+    await learn(["Build", "Run the secret script"], LAST);
+    expect(steps()).toEqual([["Build", "Run the secret script"]]);
+    expect(memory.allHistory()).toHaveLength(2);
+    expect(await forgetLast()).toHaveLength(1);
+    expect(steps()).toEqual([["Build", "Upload by hand", "Clear the cache"]]);
+    expect(memory.allHistory()).toHaveLength(1);
+    // By hand, the skill goes with what it was before.
+    await learn(["Build only"], LAST);
+    await memory.forget(memory.all()[0]?.id ?? "");
+    expect(memory.allHistory()).toEqual([]);
   });
 
   it("goes with what it set aside coming back", async () => {

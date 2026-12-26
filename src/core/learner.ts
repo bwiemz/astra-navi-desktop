@@ -9,7 +9,7 @@ import {
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "./erasureLiveSurfaces.ts";
-import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
+import { compileErasureTokenMatcher, oneLine, savedTextMatches } from "./memory/policy.ts";
 import { leftAfterErase, RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
@@ -22,15 +22,16 @@ import {
   PROVENANCE_CLASSES,
   type Memory,
   type MemoryStore,
+  type MessagesBehind,
   type ProvenanceClass,
 } from "./memory.ts";
-import { madeOfBoth, markOfMade } from "./memory/madeOf.ts";
+import { markOfMade } from "./memory/madeOf.ts";
 import { addressTermsFor, HER_NAMES } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { writtenFrom } from "./turnsBehind.ts";
+import { closestTurn } from "./turnsBehind.ts";
 
 export { withoutSecrets } from "./secrets.ts";
 
@@ -58,8 +59,10 @@ export interface JournalTurn {
   turnId?: string;
   /** Out-of-band provenance class attached to the turn. */
   provenanceClass?: ProvenanceClass;
-  /** It is written up, and this is what was made of it (`markOfMade`). */
+  /** It is written up, and this is what was made of its stretch (`markOfMade`). */
   writtenUp?: string;
+  /** It was, and the notes of it went with a message he had forgotten: however short, it is again. */
+  again?: true;
 }
 
 export interface Learned {
@@ -109,6 +112,11 @@ export function quietTimeFor(idleUnloadMs: number): number {
 }
 
 const MAX_TURNS = 40;
+/**
+ * So many stretches that were written up stay with those to write up. When a message of one is
+ * forgotten, every note of that stretch goes, and the rest of it is written up again.
+ */
+const KEPT_STRETCHES = 3;
 /** How much conversation is written up in one go; the rest waits for the next. */
 const MAX_WRITE_UP_CHARS = 5000;
 /** Less than this and there is nothing to learn yet. */
@@ -174,6 +182,7 @@ const TurnSchema = z.object({
   provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
   /** It is written up, and this is what was made of it (`markOfMade`). */
   writtenUp: z.string().optional(),
+  again: z.literal(true).optional(),
 });
 const JournalSchema = z.object({ version: z.literal(1), turns: z.array(TurnSchema) });
 
@@ -500,8 +509,8 @@ function isTurnTaintedBlocked(turn: JournalTurn): boolean {
 
 const timesOf = (turns: readonly JournalTurn[]): Set<string> => new Set(turns.map(({ at }) => at));
 
-function asNotWrittenUp(turn: JournalTurn): JournalTurn {
-  const again = { ...turn };
+function toWriteUpAgain(turn: JournalTurn): JournalTurn {
+  const again: JournalTurn = { ...turn, again: true };
   delete again.writtenUp;
   return again;
 }
@@ -528,10 +537,7 @@ interface PendingErasure {
  */
 export class Learner {
   private readonly deps: LearnerDeps;
-  /**
-   * Those to write up, and before them the last stretch that was: when one of its messages is
-   * forgotten, the notes that may be of it go, and are made again from the rest of the stretch.
-   */
+  /** Those to write up, and before them the last stretches that were (`KEPT_STRETCHES`). */
   private turns: JournalTurn[] = [];
   private timer: NodeJS.Timeout | null = null;
   private working: AbortController | null = null;
@@ -609,6 +615,12 @@ export class Learner {
   /** How many exchanges are waiting to be written up. */
   get waiting(): number {
     return this.toWriteUp().length;
+  }
+
+  private lastStretches(count: number): JournalTurn[] {
+    const made = new Set(this.turns.flatMap(({ writtenUp }) => writtenUp ?? []));
+    const last = new Set([...made].slice(-count));
+    return this.turns.filter(({ writtenUp }) => writtenUp !== undefined && last.has(writtenUp));
   }
 
   private toWriteUp(): JournalTurn[] {
@@ -713,22 +725,22 @@ export class Learner {
   }
 
   /**
-   * Forgets the turns `which` says yes to, so that no write-up is given them, and has those that
-   * share a note with one of them written up again: asked for before her notes forget theirs.
+   * Forgets the turns `which` says yes to, so that no write-up is given them, and has the rest of
+   * their stretch written up again: asked for before her notes forget theirs.
    * Throws while the saved journal is in use; they are then taken out of it once it is free.
    */
   async forgetTurns(
     which: (turn: JournalTurn, index: number, turns: readonly JournalTurn[]) => boolean,
   ): Promise<void> {
     await this.settle();
-    const again = this.sharingNotesWith(this.turns.filter(which));
+    const again = this.restOfStretch(this.turns.filter(which));
     const { executed } = await this.eraseTurns(
       (turns) => {
         const gone = turns.filter(which);
         return {
           kept: turns
             .filter((turn) => !gone.includes(turn))
-            .map((turn) => (again.has(turn.at) ? asNotWrittenUp(turn) : turn)),
+            .map((turn) => (again.has(turn.at) ? toWriteUpAgain(turn) : turn)),
           gone,
           changed: gone.length > 0,
         };
@@ -741,15 +753,17 @@ export class Learner {
   }
 
   /**
-   * The rest of the stretch that was written up with one of `gone`, where they share a note. None
-   * once a note of it was changed: what he took out of her notes by hand must not come back.
+   * What was written up together with one of `gone`. None of it once something of what was made of
+   * it is not there any more: what he took out of her notes by hand must not come back.
    */
-  private sharingNotesWith(gone: readonly JournalTurn[]): ReadonlySet<string> {
-    const rest = this.turns.filter((turn) => turn.writtenUp !== undefined && !gone.includes(turn));
-    if (gone.length === 0 || rest.length === 0) return new Set();
+  private restOfStretch(gone: readonly JournalTurn[]): ReadonlySet<string> {
+    const made = new Set(gone.map(({ writtenUp }) => writtenUp));
+    const rest = this.turns.filter(
+      (turn) => turn.writtenUp !== undefined && made.has(turn.writtenUp) && !gone.includes(turn),
+    );
+    if (rest.length === 0) return new Set();
     const notes = this.deps.memory.allHistory();
-    const asWritten = rest.every(({ at, writtenUp }) => markOfMade(notes, at) === writtenUp);
-    return asWritten && madeOfBoth(notes, timesOf(gone), timesOf(rest)) ? timesOf(rest) : new Set();
+    return timesOf(rest.filter(({ at, writtenUp }) => markOfMade(notes, at) === writtenUp));
   }
 
   private eraseTurns(
@@ -873,9 +887,10 @@ export class Learner {
         (record) => record.ok && record.detail.length > 0 && !JUST_LOOKING.has(record.tool),
       ),
     );
+    const isAgain = cleanBatch.some(({ again }) => again);
     if (
       cleanBatch.length === 0 ||
-      (saidChars < MIN_SAID_CHARS && !usedTools && !hasImplicitCorrection)
+      (saidChars < MIN_SAID_CHARS && !usedTools && !hasImplicitCorrection && !isAgain)
     ) {
       return null;
     }
@@ -906,16 +921,18 @@ export class Learner {
     try {
       const said = cleanBatch.map((turn) => turn.said).join(" ");
       const userAddress = this.deps.userAddress?.();
-      const from = writtenFrom(cleanBatch, addressTermsFor(userAddress ?? ""));
+      const closest = closestTurn(cleanBatch, addressTermsFor(userAddress ?? ""));
       const excerptOf = (turn: JournalTurn | undefined): string =>
         (turn?.said ?? "").slice(0, 200).trim();
-      const behind = (text: string): string[] => {
-        const quoted = cleanBatch.find((turn) => excerptOf(turn) === text);
-        return (quoted ? [quoted] : from.behind(text)).map((turn) => turn.at);
+      // She writes in words of her own, and what makes a thing so can be another message than the
+      // one that has its words: all of the stretch is behind what she writes of it.
+      const behind: MessagesBehind = (text, quoted) => {
+        const said = quoted ? cleanBatch.filter((turn) => oneLine(excerptOf(turn)) === text) : [];
+        return (said.length > 0 ? said : cleanBatch).map(({ at }) => at);
       };
-      /** Where a note with this text comes from: the message it is closest to. */
+      /** What to put under a note with this text: the message it is closest to. */
       const sourceOf = (text: string): { sourceTurnId?: string; sourceExcerpt: string } => {
-        const turn = from.closest(text);
+        const turn = closest(text);
         return {
           ...(turn?.turnId ? { sourceTurnId: turn.turnId } : {}),
           sourceExcerpt: excerptOf(turn),
@@ -958,8 +975,7 @@ export class Learner {
         const valid = checked.data;
         const written =
           valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`;
-        const madeFrom = `${written} ${valid.value}`;
-        const source = from.closest(madeFrom);
+        const source = closest(`${written} ${valid.value}`);
         const sourceTurnId = source?.turnId;
         const slotKey = `${normalizeEntity(valid.subject)}:${normalizeField(valid.field)}`;
         // What he told her is not overwritten by her reading: a differing value goes to his
@@ -984,7 +1000,7 @@ export class Learner {
                 reason: "Learned structured preference update after a quiet pause in conversation.",
                 validFrom: learned.when,
                 ...(sourceTurnId ? { sourceTurnId } : {}),
-                behind: () => behind(madeFrom),
+                behind,
               },
               holder.id,
             );
@@ -1018,7 +1034,7 @@ export class Learner {
                 at: source?.at ?? learned.when,
                 summary: `Learned ${valid.subject}.${valid.field} = ${valid.value}`,
               },
-              behind: () => behind(madeFrom),
+              behind,
             },
             { ...(this.deps.episodic ? { episodic: this.deps.episodic } : {}) },
           );
@@ -1179,11 +1195,11 @@ export class Learner {
 
       // Only now is the batch done with. Turns jotted down meanwhile stay.
       const done = new Set(fullBatch);
-      const notes = this.deps.memory.allHistory();
+      const made = markOfMade(this.deps.memory.allHistory(), cleanBatch[0]?.at ?? "");
+      const isToKeep = made !== "" && cleanBatch.length > 1;
       this.turns = [
-        ...(cleanBatch.length > 1
-          ? cleanBatch.map((turn) => ({ ...turn, writtenUp: markOfMade(notes, turn.at) }))
-          : []),
+        ...this.lastStretches(isToKeep ? KEPT_STRETCHES - 1 : KEPT_STRETCHES),
+        ...(isToKeep ? cleanBatch.map((turn) => ({ ...turn, writtenUp: made })) : []),
         ...this.toWriteUp().filter((turn) => !done.has(turn)),
       ];
       await this.persist();

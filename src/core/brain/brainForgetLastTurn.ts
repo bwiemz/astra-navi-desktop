@@ -245,15 +245,27 @@ async function forgetLastTurnNow(
   await finishForgets(brain, state).catch(() => state.saveRetry.schedule());
   const waiting = waitingFor(forget);
   state.lastForget = waiting.length > 0 ? forget : null;
-  const kept = since === undefined ? [] : await brain.deps.wordPlaces?.keptSince(Date.parse(since));
+  const kept = since === undefined ? [] : await keptSince(brain, Date.parse(since));
   return {
     removed: true,
     userText,
     forgottenMemories: forget.notes,
-    ...(kept?.length ? { kept } : {}),
+    ...(kept.length > 0 ? { kept } : {}),
     ...(waiting.length > 0 ? { waiting } : {}),
     ...(waiting.length > 0 && !state.forgetsLeft.goesOnWith(since) ? { endsWithHer: true } : {}),
   };
+}
+
+/** What was added since then and stays, in plain words. */
+async function keptSince(brain: BrainTurnRuntime, sinceMs: number): Promise<string[]> {
+  const { memory, wordPlaces } = brain.deps;
+  const typed = memory
+    .all()
+    .some((note) => note.source === "user-edited" && Date.parse(note.updatedAt) >= sinceMs);
+  return [
+    ...(typed ? ["what you wrote into her notes yourself"] : []),
+    ...((await wordPlaces?.keptSince(sinceMs)) ?? []),
+  ];
 }
 
 /** Everything that forgetting this message comes to. */
