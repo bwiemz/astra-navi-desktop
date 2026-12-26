@@ -4,6 +4,7 @@ import {
   htmlToText,
   pageLinks,
   parseSearchResults,
+  unwrapResultUrl,
   WEB_USER_AGENT,
 } from "../src/core/web.ts";
 
@@ -62,6 +63,25 @@ describe("parseSearchResults", () => {
 
   it("returns nothing for a page without results", () => {
     expect(parseSearchResults("<html><body>Unusual traffic detected</body></html>")).toEqual([]);
+  });
+});
+
+describe("unwrapResultUrl", () => {
+  const wrapped = "/l/?uddg=https%3A%2F%2Farchlinux.org%2F";
+
+  it("takes the address out of DuckDuckGo's own redirect, also from a subdomain or a relative link", () => {
+    for (const start of ["//duckduckgo.com", "https://duckduckgo.com", "https://html.duckduckgo.com", ""])
+      expect(unwrapResultUrl(`${start}${wrapped}`), start).toBe("https://archlinux.org/");
+  });
+
+  it("keeps the address of another site whose name only ends or begins the same way", () => {
+    for (const host of ["otherduckduckgo.com", "duckduckgo.com.example.org"])
+      expect(unwrapResultUrl(`https://${host}${wrapped}`), host).toBe(`https://${host}${wrapped}`);
+  });
+
+  it("gives nothing for a redirect that leads to no web address", () => {
+    expect(unwrapResultUrl("https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)")).toBeNull();
+    expect(unwrapResultUrl("https://duckduckgo.com/about")).toBeNull();
   });
 });
 

@@ -204,7 +204,8 @@ export function unwrapResultUrl(href: string): string | null {
   const absolute = href.startsWith("//") ? `https:${href}` : href;
   try {
     const url = new URL(absolute, "https://duckduckgo.com");
-    const target = url.hostname.endsWith("duckduckgo.com")
+    const isDuckDuckGo = url.hostname === "duckduckgo.com" || url.hostname.endsWith(".duckduckgo.com");
+    const target = isDuckDuckGo
       ? url.searchParams.get("uddg")
       : url.toString();
     return target && /^https?:\/\//i.test(target) ? target : null;

@@ -203,7 +203,7 @@ function longText(text: string, start: number, limit: number, format: SettingsFo
 }
 
 const MARKDOWN_TITLE_RE = /^#\s+(.*?\S)\s*#*\s*$/;
-const SECTION_RE = /^\s*\[{1,2}\s*([^[\]]+?)\s*\]{1,2}\s*(?:[#;].*)?$/;
+const SECTION_RE = /^\s*\[{1,2}([^[\]]+)\]{1,2}\s*(?:[#;].*)?$/;
 const PLAIN_ASSIGNMENT_RE = /^(\s*(?:export\s+|[-*]\s+)?)(["']?)([^\s=:#;"'[\]{}<>(][^=:"'{}<>]*?)\2(\s*(?:=|:(?=\s|$))\s*)/;
 const INI_ASSIGNMENT_RE = /^(\s*(?:export\s+)?)(["']?)([^\s=:#;"'[\]{}][^=:"'{}]*?)\2(\s*[=:]\s*)/;
 /** "host: a, port: 80" on one line of a note. */
