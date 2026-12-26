@@ -918,7 +918,7 @@ class GitCommand {
     if (this.subcommand !== "grep" && !read.items.every(isKnownFlag)) return false;
     return words.some((word) => {
       const name = /^:[!^](?![/!^(:])([^*?[\\]+)$/.exec(word)?.[1];
-      return name !== undefined && !hasMark(name) && !this.exists(name);
+      return name !== undefined && !hasMark(name) && this.isNowhere(name);
     });
   }
 
@@ -1083,6 +1083,12 @@ class GitCommand {
     // `HEAD^{/fix.*}` and `main@{yesterday}` are revisions.
     const hasPattern = (/[*?[]/.test(word) || hasMark(word)) && !/[\^@]\{/.test(word);
     return hasPattern || this.exists(word) ? "path" : "revision";
+  }
+
+  /** Whether it is certain that there is nothing by that name. */
+  private isNowhere(word: string): boolean {
+    this.at.spend(PER_LOOKUP);
+    return lookUp(locate(word, this.at.folder, false, this.at.home).path, false) === "nothing";
   }
 
   private exists(word: string): boolean {
