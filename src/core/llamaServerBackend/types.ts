@@ -255,9 +255,9 @@ export interface ManagedLlamaServerConfig {
   moeCacheCpuShare?: number;
   /**
    * Explicit prompt-cache RAM ceiling in MiB (`--cache-ram <MiB>`).
-   * When omitted, scales automatically with host RAM (`1024` for `<= 16 GiB`,
-   * `2048` for `<= 32 GiB`, `4096` for `> 32 GiB`) so `llama-server` never
-   * silently defaults to `8192 MiB`.
+   * When omitted, it is what the cache is needed for (`fitCacheRam`), at most
+   * `1024` for `<= 16 GiB` of host RAM, `2048` for `<= 32 GiB` and `4096` above, so
+   * `llama-server` never silently defaults to `8192 MiB`.
    */
   cacheRamMb?: number;
   /** Parallel request slots (`-np`, defaults to `2` for slot-0 chat + slot-1 vision/decide isolation; forced to `1` when MTP is active). */
@@ -335,7 +335,7 @@ export interface ManagedLlamaServerConfig {
   preferExpectedAttention?: boolean;
   /** Optional speculative decoding mode (`"auto" | "none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-dflash" | "draft-dflash2" | "draft-mtp,ngram-mod"`). */
   speculativeMode?: SpeculativeDecodingMode;
-  /** Optional `--ctx-checkpoints <N>` override (DeltaNet/hybrid-linear models default to 16, less on machines with little RAM; pass `null` to omit). */
+  /** Optional `--ctx-checkpoints <N>` override (DeltaNet/hybrid-linear models default to 12, less on machines with little RAM; pass `null` to omit). */
   ctxCheckpoints?: number | null;
   /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported (the default goes by the context; pass `null` to omit). */
   checkpointMinStep?: number | null;

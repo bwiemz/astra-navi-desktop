@@ -52,6 +52,7 @@ import {
 import {
   estimateManagedLlamaResourceFootprint,
   resolveCtxCheckpointArgs,
+  fitCacheRam,
   resolveDefaultCacheRamMb,
 } from "./resourceFootprint.ts";
 import {
@@ -989,6 +990,14 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     hostRamBytes: input.hostRamBytes,
   });
   args.push(...checkpointArgs);
+  const cacheRamMb = fitCacheRam(args, emitCacheRam ? requestedCacheRamMb : 0, {
+    config: cfg,
+    mtp: effectiveMtpEnabled,
+    contextSize: effectiveContextSize,
+    kvPrecisions: [kvKeyPrecision, kvValuePrecision],
+    ctxCheckpoints,
+    draft: activeDraftModelPath !== null,
+  });
 
   // Thinking & template parity: emit `--jinja` and `--reasoning-budget 256` when probed supported.
   const modelSupportsThinking =
@@ -1124,7 +1133,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     moeOffloadBlockedByHostRam,
     unifiedVision,
     supportsAudioInput,
-    cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
+    cacheRamMb,
     kvKeyPrecision,
     kvValuePrecision,
     asymmetricKvActive,
