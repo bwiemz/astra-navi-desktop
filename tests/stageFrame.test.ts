@@ -101,7 +101,7 @@ describe("where she stands on her stage", () => {
   it("starts what she says a little above her head, whatever size she is given", () => {
     for (const scale of [0.9, 1, 1.3]) {
       const framing = { ...DEFAULT_MODEL_FRAMING, scale };
-      expect(overHerPx(framing) - framedHeadTopPx(framing), `scale ${scale}`).toBeCloseTo(39, 0);
+      expect(overHerPx(framing) - framedHeadTopPx(framing), `scale ${scale}`).toBeCloseTo(45, 0);
     }
     expect(overHerPx(null)).toBe(overHerPx(DEFAULT_MODEL_FRAMING));
     // Never so low that the room above her is hers alone, and never out of the compact window.

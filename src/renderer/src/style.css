@@ -16,9 +16,11 @@
 body {
   /* From the foot of her stage to the underside of what stands over her head. The page keeps it
      to her height (main.ts); so are the rooms the message box and his marks take. */
-  --over-her: 327px;
+  --over-her: 333px;
   --ask-room: 0px;
   --marks-room: 0px;
+  /* What the plate that says where her brain is takes between that and her head, while it shows. */
+  --badge-room: 0px;
   /* From the window's foot to the foot of her stage: only with her balloon below her (RB45). */
   --foot: 0px;
   font-family: var(--font-body);
@@ -2642,6 +2644,7 @@ body[data-dropping="true"] .stage-wrap::after {
   position: absolute;
   top: auto;
   bottom: calc(var(--over-her) - 36px);
+  margin-bottom: var(--badge-room);
   left: 50%;
   transform: translateX(-50%);
   z-index: 5;
@@ -2659,10 +2662,27 @@ body[data-framing-open="true"] .controls-island {
   pointer-events: auto;
 }
 
-/* Large text gives it two rows. Under something open they go down, not up over that. */
-:root:is([data-text="130"], [data-text="150"]) body[data-layout="balloon"] .controls-island {
-  top: calc(100% - var(--over-her) + 4px);
+/* Under what stands above her (main.ts says whether) it is as wide as that, and as far from it as
+   the other parts are from each other. What has no room in one row goes down, not up over that. */
+body[data-above-her="true"] .controls-island {
+  top: calc(100% - var(--over-her) + 8px + var(--badge-room));
+  right: 16px;
   bottom: auto;
+  left: auto;
+  width: min(368px, calc(var(--window-width, 100vw) - 32px));
+  max-width: none;
+  transform: none;
+}
+
+body[data-above-her="true"] .quick-button {
+  flex: 1 1 auto;
+  padding: 0 6px;
+}
+
+body[data-above-her="true"] .controls-more {
+  right: 0;
+  left: auto;
+  transform: none;
 }
 
 body[data-click-through="true"] .controls-island,
@@ -2725,7 +2745,7 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .controls-more {
   top: calc(100% + 6px);
-  max-height: calc(var(--over-her) - 36px - 6px - 46px);
+  max-height: calc(var(--over-her) - 44px - 6px - 46px - var(--badge-room));
   padding: 6px;
   gap: 0;
 }
@@ -3244,7 +3264,7 @@ body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
 /* Her brain is not on this computer: said above her head, always. */
 .remote-inference-badge {
   position: absolute;
-  bottom: calc(var(--over-her) - 32px + var(--foot));
+  bottom: calc(var(--over-her) - 32px);
   right: calc(var(--stage-width) / 2);
   transform: translateX(50%);
   z-index: 4;
@@ -3264,12 +3284,16 @@ body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
   pointer-events: auto;
 }
 
-.remote-inference-badge[data-scope="remote-internet"] {
-  color: var(--danger);
+body[data-above-her="true"] .stage-wrap > .remote-inference-badge {
+  top: calc(100% - var(--over-her) + 8px);
+  right: 16px;
+  bottom: auto;
+  max-width: min(368px, calc(var(--window-width, 100vw) - 32px));
+  transform: none;
 }
 
-body[data-layout="compact"]:has(.remote-inference-badge:not([hidden])) .controls-island {
-  bottom: var(--over-her);
+.remote-inference-badge[data-scope="remote-internet"] {
+  color: var(--danger);
 }
 
 /* She is using something from outside this talk, and asks more often because of it. */
@@ -3830,11 +3854,6 @@ body[data-front="dialog"] .permission {
 }
 
 /* What opens there grows from her feet and stops short of the card. */
-body[data-front="question"] .controls-island {
-  top: calc(100% - var(--over-her) + 4px);
-  bottom: auto;
-}
-
 body[data-front="question"] :is(.framing-popover, .emote-popover) {
   top: auto;
   bottom: 46px;

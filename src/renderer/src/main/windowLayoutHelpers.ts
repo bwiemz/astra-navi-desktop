@@ -63,7 +63,7 @@ export function renderWindowBoxDom(
   }
   const { style } = windowBoxElement;
   if (!windowBox.isCrop()) {
-    for (const name of ["left", "top", "width", "height", "--window-height"]) {
+    for (const name of ["left", "top", "width", "height", "--window-width", "--window-height"]) {
       style.removeProperty(name);
     }
     return;
@@ -73,6 +73,7 @@ export function renderWindowBoxDom(
   style.top = `${box.y}px`;
   style.width = `${box.width}px`;
   style.height = `${box.height}px`;
+  style.setProperty("--window-width", `${box.width}px`);
   style.setProperty("--window-height", `${box.height}px`);
 }
 

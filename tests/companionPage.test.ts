@@ -656,8 +656,8 @@ describe("the first run", { timeout: testLimit(30_000) }, () => {
     size("first-run", "offsetTop", 86);
     companion.push("ui:focus-input");
     await companion.settle();
-    // Her dock takes 36 px under what she says, and none of the card.
-    expect(overHer()).toBe("384px");
+    // Her dock takes 8 + 34 px under the message box, and none of the card.
+    expect(overHer()).toBe("390px");
     // On a short screen the card makes way while something stands there, and the place is hers.
     size("first-run", "offsetHeight", 0);
     companion.press("ask-input", "Escape");

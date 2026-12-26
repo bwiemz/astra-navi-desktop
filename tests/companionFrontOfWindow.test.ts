@@ -252,7 +252,7 @@ describe("the front of her window", { timeout: testLimit(60_000) }, () => {
       Number.parseInt(companion.document.body.style.getPropertyValue("--over-her"), 10);
     const usual = overHer();
     await ask(companion);
-    expect(overHer()).toBe(usual - 26);
+    expect(overHer()).toBe(usual - 32);
     expect(overHer()).toBeGreaterThan(framedHeadTopPx(null));
     await answered(companion);
     expect(overHer()).toBe(usual);
@@ -431,5 +431,52 @@ describe("the ring that drags her window", () => {
     expect(
       mission.compareDocumentPosition(plate) & companion.window.Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+});
+
+describe("her quick bar under what stands above her", () => {
+  it.each([false, true])(
+    "keeps the edges of that and the usual distance, and stands over her alone else (fixed size: %s)",
+    async (fixedSize) => {
+      const companion = await open({ fixedSize });
+      const { document } = companion;
+      const bar = companion.byId("controls-island");
+      const at = (name: string): string =>
+        companion.window.getComputedStyle(bar).getPropertyValue(name);
+      const isUnderIt = (): boolean => {
+        const is = document.body.dataset["aboveHer"] === "true";
+        expect(at("transform")).toBe(is ? "none" : "translateX(-50%)");
+        expect(at("right") === "16px").toBe(is);
+        return is;
+      };
+      expect(isUnderIt()).toBe(false);
+      companion.push("ui:focus-input");
+      await companion.settle();
+      expect(isUnderIt()).toBe(true);
+      const { right } = companion.window.getComputedStyle(companion.byId("ask"));
+      expect(right).toBe("16px");
+      companion.press("ask-input", "Escape");
+      await companion.settle();
+      expect(isUnderIt()).toBe(false);
+      // The conversation stands beside her, and above her only where her window cannot grow.
+      companion.click("log-toggle");
+      expect(isUnderIt()).toBe(fixedSize);
+    },
+    testLimit(30_000),
+  );
+
+  it("is as wide as that, whatever the size of the text", () => {
+    const rule = (selector: string): string => {
+      const at = STYLE.indexOf(`\n${selector} {`);
+      expect(at, selector).toBeGreaterThan(0);
+      return STYLE.slice(at, STYLE.indexOf("}", at));
+    };
+    const bar = rule('body[data-above-her="true"] .controls-island');
+    expect(bar).toContain("top: calc(100% - var(--over-her) + 8px + var(--badge-room));");
+    expect(bar).toContain("width: min(368px, calc(var(--window-width, 100vw) - 32px));");
+    for (const above of [".ask", ".balloon", 'body[data-fixed="true"] .log']) {
+      expect(rule(above), above).toContain("width: min(368px, calc(100% - 32px));");
+      expect(rule(above), above).toContain("right: 16px;");
+    }
   });
 });

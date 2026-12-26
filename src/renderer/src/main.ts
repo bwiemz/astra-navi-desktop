@@ -376,10 +376,14 @@ let reportedUiOpen: StageUiOpenState | null = null;
 const STAGE_HEIGHT_PX = 430;
 /** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
 const ABOVE_FIRST_RUN = 40;
+/** Added to that where the dock keeps its distance from something open above it. */
+const DOCK_GAP_PX = 6;
+/** The place of the plate that says where her brain is, from its top to what it hangs under. */
+const BADGE_DROP_PX = 28;
 /** How far her question comes down into the gap over her head, where nothing floats while she asks. */
-const QUESTION_GAP_PX = 26;
+const QUESTION_GAP_PX = 32;
 /** The same with her plates in it: into her hair at most. */
-const PLATES_GAP_PX = 46;
+const PLATES_GAP_PX = 52;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -413,6 +417,7 @@ function syncBalloonSide(): void {
   } else {
     delete document.body.dataset["balloonBelow"];
   }
+  placeOverHer();
   // The box follows her stage in the same task, so her body keeps its place on the page.
   windowBox.setDrawn(below ? "top" : "bottom");
   renderWindowBox();
@@ -421,7 +426,7 @@ function syncBalloonSide(): void {
 /** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
 function onWindowResize(): void {
   syncBalloonSide();
-  placeQuestion();
+  placeOverHer();
   if (!foldingHome || balloonBelowWanted || balloonBelowApplied()) return;
   releaseFold();
   updateLayout();
@@ -467,7 +472,6 @@ function updateLayout(): void {
   document.body.dataset["avatarOnly"] = String(avatarOnly);
   // What a connected app asked while she did comes up once she has her answer.
   if (front.sync()) queueMicrotask(() => mcpElicitationModal?.showWaiting());
-  placeQuestion();
   placeOverHer();
   // Her balloon stands on the message box while that floats over her head.
   const floating = !avatarOnly && !askForm.hidden && !logOpen;
@@ -491,9 +495,10 @@ function updateLayout(): void {
   );
 }
 
-/** Whether her question stands above her head, or where it can cover nothing of hers. */
+/** Whether what is open, and her question in it, stands above her head or where it covers nothing of hers. */
 function placeQuestion(): void {
   const beside = logOpen ? document.body.dataset["fixed"] !== "true" : balloonBelowApplied();
+  document.body.dataset["aboveHer"] = String(!beside && document.body.dataset["layout"] !== "compact");
   if (front.now() !== "question") delete windowBoxElement.dataset["question"];
   else windowBoxElement.dataset["question"] = beside ? "beside" : "above";
 }
@@ -503,11 +508,21 @@ function placeQuestion(): void {
  * question comes down into the gap where her dock and her plates float else, and has more room.
  */
 function placeOverHer(): void {
+  placeQuestion();
   const herTop = overHerPx(stage?.getFraming());
   const card = !standIn.hidden && firstRun.offsetHeight > 0;
-  const above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
+  // While she asks, that plate is in the card.
+  const badge = remoteBadge.closest(".stage-wrap") ? remoteBadge.offsetHeight : 0;
+  document.body.style.setProperty("--badge-room", `${badge && badge + 8}px`);
+  let above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
+  if (document.body.dataset["aboveHer"] === "true") above += DOCK_GAP_PX + (badge && badge + 8);
+  else if (badge) {
+    // Whatever the size of the text, that plate stays in her window.
+    const room = balloonBelowApplied() ? STAGE_HEIGHT_PX : windowBox.size().height;
+    above = Math.min(above, room + BADGE_DROP_PX - badge);
+  }
   const lower =
-    front.now() === "question"
+    windowBoxElement.dataset["question"] === "above"
       ? Math.max(QUESTION_GAP_PX, Math.min(front.questionPlatesHeight(), PLATES_GAP_PX))
       : 0;
   document.body.style.setProperty("--over-her", `${Math.max(herTop, above) - lower}px`);
@@ -1875,6 +1890,7 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
+  new ResizeObserver(placeOverHer).observe(remoteBadge);
   new ResizeObserver(() => {
     updateLayout();
     // Her answers may have moved under his pointer.

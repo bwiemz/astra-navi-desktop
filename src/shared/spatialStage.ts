@@ -779,8 +779,8 @@ export function framedHeadTopPx(framing: Partial<ModelFraming> | null | undefine
   return ((BODY - view.bottom) / view.size) * STAGE_FRAME.height;
 }
 
-/** From the top of her head to the underside of what she says, in CSS pixels. */
-const ABOVE_HER_HEAD = 39;
+/** From the top of her head to the underside of what she says, in CSS pixels: her quick bar fits in. */
+const ABOVE_HER_HEAD = 45;
 
 /**
  * How far above the lower edge of the stage her balloon and the message box start. They keep to
