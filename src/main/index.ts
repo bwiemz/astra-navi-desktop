@@ -566,6 +566,7 @@ function stageContents(): Electron.WebContents | null {
 }
 
 function sendToWindow(channel: string, payload?: unknown): void {
+  if (channel === "chat:forgotten") voice.forgetReply();
   if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
 }
 
