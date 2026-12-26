@@ -33,6 +33,7 @@ import {
   TOOLS,
   type PolicyContext,
 } from "../src/core/permissions.ts";
+import { modulePaths } from "../src/core/permissions/reach/gitCommands.ts";
 import { runCommand } from "../src/core/shell.ts";
 import type { OrderCheck } from "../src/core/standingOrders.ts";
 
@@ -935,3 +936,28 @@ describe.skipIf(!hasGit || !posix)(
     });
   },
 );
+
+describe("the folders that .gitmodules names", () => {
+  it("are found with and without quotes, in every line ending, and only from `path`", () => {
+    const text = [
+      '[submodule "a"]',
+      "\tpath = libs/a",
+      "\turl = https://git.example/a.git",
+      '[submodule "b c"]',
+      '  path="libs/b c"  ',
+      "path =",
+      "\tpathspec = libs/no",
+      "path = x=y",
+    ];
+    for (const end of ["\n", "\r\n"])
+      expect(modulePaths(text.join(end)), JSON.stringify(end)).toEqual(["libs/a", "libs/b c", "x=y"]);
+  });
+
+  it("are found at once in the longest file that is read, however it is filled", () => {
+    const start = performance.now();
+    const size = 64 * 1024;
+    expect(modulePaths(`${"\n".repeat(size)}path = a`)).toEqual(["a"]);
+    expect(modulePaths(`path = a${" ".repeat(size)}""x`)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});

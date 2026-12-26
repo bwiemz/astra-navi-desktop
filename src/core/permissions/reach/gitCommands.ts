@@ -323,6 +323,16 @@ function modulesIn(top: string): string | null {
   }
 }
 
+/** Each `path = folder` in it, with or without quotes. Somebody else wrote the file, so it is read in one pass. */
+export function modulePaths(text: string): string[] {
+  return text.split(/[\r\n]+/).flatMap((line) => {
+    const equals = line.indexOf("=");
+    if (equals < 0 || line.slice(0, equals).trim() !== "path") return [];
+    const folder = line.slice(equals + 1).trim().replace(/^"|"$/g, "");
+    return folder === "" || folder.includes('"') ? [] : [folder];
+  });
+}
+
 class GitCommand {
   private readonly subcommand: string;
   private readonly args: readonly string[];
@@ -771,10 +781,7 @@ class GitCommand {
   /** The folders of the repositories inside this one, which git can be told to go through. */
   private modules(): string[] {
     const text = modulesIn(this.at.top);
-    if (text === null) return ["."];
-    return [...text.matchAll(/^\s*path\s*=\s*"?([^"\r\n]+?)"?\s*$/gm)].map(
-      (line) => line[1] ?? ".",
-    );
+    return text === null ? ["."] : modulePaths(text);
   }
 
   /** What a search that goes past what git has takes in. */
