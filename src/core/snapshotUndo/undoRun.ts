@@ -802,13 +802,19 @@ class UndoRun {
   }
 
   private async giveMark(path: string, marks: FileMarks, counts: boolean): Promise<void> {
+    const place = this.plan.places.get(path);
+    const seen = place && (this.standing.get(place) ?? place.now?.look);
+    const found = lookAt(path);
+    // An old date on what he just wrote into it would hide that from him and his backups.
+    if (seen?.kind === "file" && found?.kind === "file" && !sameText(found, seen)) {
+      return this.leave(path, "It was changed again while the undo was at work.", "changed");
+    }
     try {
       const known = marks.mode !== null || marks.mtimeMs !== undefined;
       if (known && !(await setMarks(path, marks, false, this.deps.platform))) {
         this.leave(path, "It could not be given back to the one it belonged to.", "owner");
       } else if (counts) this.restored.add(path);
       this.done.add(path);
-      const place = this.plan.places.get(path);
       const look = place && this.standing.has(place) ? lookAt(path) : null;
       if (place && look) this.standing.set(place, look);
     } catch (error) {

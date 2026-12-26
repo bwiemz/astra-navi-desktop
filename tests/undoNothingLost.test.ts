@@ -384,6 +384,17 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       expect(result.restoredPaths).toHaveLength(2);
     });
 
+    it("and gives what he wrote into a file with a new date no old one", async () => {
+      await put("a.txt", "ORIGINAL");
+      const old = new Date("2020-02-02T02:02:02Z");
+      utimesSync(at("a.txt"), old, old);
+      const id = await hers(["a.txt"], async () => utimesSync(at("a.txt"), new Date(), new Date()));
+      const result = await meanwhile(id, () => appendFileSync(at("a.txt"), " and HIS"));
+      expect(everything()).toEqual({ "a.txt": "ORIGINAL and HIS" });
+      expect(statSync(at("a.txt")).mtimeMs).toBeGreaterThan(old.getTime() + 1_000_000);
+      expect(result.skippedPaths).toMatchObject([{ path: at("a.txt"), why: "changed" }]);
+    });
+
     it("and keeps a new folder that he saved something in", async () => {
       const id = await hers(["fresh"], () => put("fresh/hers.txt", "HERS"));
       const result = await meanwhile(id, () => writeFileSync(at("fresh/his.txt"), "HIS"));
