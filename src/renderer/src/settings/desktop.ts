@@ -36,9 +36,9 @@ export function wireDesktop(save: (patch: SettingsPatch) => Promise<boolean>): v
     const hotkeys = { pushToTalk, summonHide, clickThrough, markSelection, dismissMarks };
     status.textContent = "One moment.";
     void save({ hotkeys }).then((saved) => {
-      // A shortcut another program holds is refused: the reason is in the stamp below.
+      // The stamp below says why, and whether it is stored: one that another program holds is.
       status.textContent = !saved
-        ? "Not changed."
+        ? "Not all of them work."
         : Object.values(hotkeys).some((key) => key !== "")
           ? "They work now."
           : "She has no shortcuts now.";

@@ -256,6 +256,9 @@ const MACHINE_WORDS: readonly (readonly [pattern: RegExp, words: FailureWords])[
   [/\bE(?:IO|EXIST|MFILE|PIPE)\b/, FAILURE_WORDS.other],
 ];
 
+/** Begins the report of a change that is stored, when a part of her could not follow it. */
+export const SAVED_BUT = "Your change is saved, but it does not work yet: ";
+
 /** The words for such a message; `null` for a sentence that was written to be read. */
 export const machineTextWords = (text: string): FailureWords | null =>
   MACHINE_WORDS.find(([pattern]) => pattern.test(text))?.[1] ?? null;

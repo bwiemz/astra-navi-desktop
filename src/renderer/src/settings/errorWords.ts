@@ -1,4 +1,4 @@
-import { machineTextWords, type FailureWords } from "../../../shared/plainWords.ts";
+import { machineTextWords, SAVED_BUT, type FailureWords } from "../../../shared/plainWords.ts";
 
 /** What a failed call said, without the wrapping Electron puts round a handler's message. */
 function said(error: unknown): string {
@@ -13,13 +13,15 @@ export function problemWords(error: unknown): FailureWords | null {
 
 /** The machine's own words, for those who want them; `null` when the error came with a sentence. */
 export const machineWords = (error: unknown): string | null =>
-  problemWords(error) ? said(error) : null;
+  problemWords(error) ? said(error).replace(SAVED_BUT, "") : null;
 
-/** One sentence for a change that could not be saved: that it was not, and why. */
+/** One sentence for a change that failed: that it was not saved, or does not work yet, and why. */
 export function notSavedText(error: unknown): string {
+  const text = said(error);
   const plain = problemWords(error)?.sentence;
-  if (/\bnothing was (?:saved|changed)\b/i.test(said(error))) return said(error);
-  const why = plain ? plain.charAt(0).toLowerCase() + plain.slice(1) : said(error);
+  const why = plain ? plain.charAt(0).toLowerCase() + plain.slice(1) : text.replace(SAVED_BUT, "");
+  if (text.startsWith(SAVED_BUT)) return SAVED_BUT + why;
+  if (/\bnothing was (?:saved|changed)\b/i.test(text)) return text;
   return why ? `Your change was not saved: ${why}` : "Your change was not saved.";
 }
 

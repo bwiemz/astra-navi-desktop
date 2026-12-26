@@ -40,6 +40,7 @@ import {
 } from "../shared/customBrainIpc.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
 import { DEFAULT_PAGE_LOOK, pageGroundColour } from "../shared/appearance.ts";
+import { SAVED_BUT } from "../shared/plainWords.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type {
@@ -748,13 +749,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await attempt(() => setReadingNotices(patch.readNotices === true));
     }
     if (patch.station !== undefined) await attempt(() => setStationOpen(patch.station === true));
+    // What follows is about settings that are stored by now, whatever becomes of it.
+    const follow = (change: () => Promise<void>): Promise<void> =>
+      attempt(async () => {
+        try {
+          await change();
+        } catch (error) {
+          const why = error instanceof Error ? error.message : String(error);
+          throw new Error(SAVED_BUT + why, { cause: error });
+        }
+      });
     if (patch.listeners !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onListenersChanged?.();
       });
     }
     if (patch.connectors !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onConnectorsChanged?.();
       });
     }
@@ -765,12 +776,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       deps.onOfflineChanged?.();
     }
     if (patch.ambientPresence !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onAmbientPresenceChanged?.();
       });
     }
     if (patch.selfRepair !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onSelfRepairChanged?.();
       });
     }
@@ -824,7 +835,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.handsOff !== undefined ||
       patch.doNotDisturb !== undefined
     ) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onTacticalOfficerChanged?.();
       });
     }
@@ -833,7 +844,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.handsOff !== undefined ||
       patch.listeners !== undefined
     ) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onWindowsAgentPlatformChanged?.();
       });
     }
@@ -841,7 +852,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       const hotkeyResult = deps.applyHotkeys?.();
       if (hotkeyResult && hotkeyResult.failed.length > 0) {
         failure ??= new Error(
-          `Could not register shortcut: ${hotkeyResult.failed.join(", ")}. Another app may already be using it.`,
+          `${SAVED_BUT}Could not register shortcut: ${hotkeyResult.failed.join(", ")}. Another app may already be using it.`,
         );
       }
     }
