@@ -515,6 +515,23 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(readFileSync(join(repo, "package-lock.json"), "utf8")).toBe(lock);
   }, testLimit(30_000));
 
+  it.skipIf(onWindows)("leaves what it adds writable for a group that shares the project", async () => {
+    const { repo, manager } = await makeRig();
+    git(repo, "config", "core.sharedRepository", "group");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "shared", repoPath: repo });
+    for (let i = 0; i < 20; i += 1) writeFileSync(join(wt.worktreePath, `${i}.txt`), `${i}\n`);
+    const made = Date.now();
+    expect((await approveAndMerge(mgr, "shared")).merged).toBe(true);
+    const objects = join(repo, ".git", "objects");
+    const added = readdirSync(objects)
+      .map((name) => lstatSync(join(objects, name)))
+      .filter((st) => st.birthtimeMs >= made);
+    expect(added.length).toBeGreaterThan(10);
+    for (const { mode } of added) expect(mode & 0o020).toBe(0o020);
+    expect(lstatSync(join(repo, ".git", "index")).mode & 0o020).toBe(0o020);
+  }, testLimit(30_000));
+
   it("names text in UTF-16, which git takes for a binary file, and nothing that is one", async () => {
     const { repo, manager } = await makeRig();
     const mgr = manager();
