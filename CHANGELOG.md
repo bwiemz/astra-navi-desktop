@@ -58,6 +58,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Private folders:** A command that would reach a private folder in a roundabout way (a link, a wildcard, a setting of a program) is seen, and one that plainly leaves it out may run.
 - **Damaged or busy files:** A file of hers that cannot be read is set aside with a copy, and she goes on; a save that did not work says so.
 - **Undo with much in it:** A new folder with hundreds of files, or with large ones, is taken away again; before, it stopped the undo of everything else too. Where the disk has no room for the copy that an undo makes first, only that place stays as it is, and the undo names it. Undoing one change no longer uses up the copy that an earlier one needs. Very large files are compared without being read whole, and a file keeps its tags (extended attributes, on Linux) when its old text is put back.
+- **Other computers and programs that ask her:** When something goes wrong while she answers one (another assistant over A2A, an MCP client, the local API), it hears only that. Her answer could name your files and folders before; that now stands in her log alone.
 
 ### Removed
 
