@@ -4,66 +4,47 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Zero-dependency native iOS QR code scanner backed by `AVCaptureSession` +
-/// `AVCaptureMetadataOutput` (`.qr`). Compiles cleanly on iOS Simulator with a non-camera fallback.
-public struct QrMeshScannerView: View {
-    public let onScannedPayload: (String) -> Void
-    public let onCancel: () -> Void
+/// Reads the PC's pairing code with the camera (`AVCaptureSession`, no library). In the
+/// Simulator, which has no camera, it says so.
+struct QrMeshScannerView: View {
+    let onScannedPayload: (String) -> Void
+    let onCancel: () -> Void
 
-    public init(
-        onScannedPayload: @escaping (String) -> Void,
-        onCancel: @escaping () -> Void
-    ) {
+    @State private var problem: CameraProblem?
+
+    init(onScannedPayload: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
         self.onScannedPayload = onScannedPayload
         self.onCancel = onCancel
     }
 
-    public var body: some View {
-        NavigationView {
+    enum CameraProblem: Equatable {
+        case notAllowed
+        case noCamera
+
+        var words: String {
+            switch self {
+            case .notAllowed:
+                return "Astra may not use the camera. Allow it in the iPhone's Settings, or type the address instead."
+            case .noCamera:
+                return "There is no camera to use here. Type the address instead."
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
             ZStack {
                 #if targetEnvironment(simulator)
-                VStack(spacing: 16) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 56))
-                        .foregroundStyle(Color.accentColor)
-                    Text("Camera QR Scanner")
-                        .font(.title3.bold())
-                    Text(
-                        "Live AVCaptureSession QR scanning requires a physical iPhone camera. On iOS Simulator, paste your astranavi://pair-mesh link directly in Private Mesh Setup."
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(uiColor: .systemGroupedBackground))
+                problemPage(.noCamera)
                 #else
-                QrCaptureViewControllerRepresentable(
-                    onScannedPayload: onScannedPayload
-                )
-                .ignoresSafeArea()
-
-                VStack {
-                    Text("Point camera at the Astra Navi Desktop QR code")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.65), in: Capsule())
-                        .padding(.top, 20)
-
-                    Spacer()
-
-                    RoundedRectangle(cornerRadius: 18)
-                        .stroke(Color.cyan, lineWidth: 3)
-                        .frame(width: 240, height: 240)
-
-                    Spacer()
+                if let problem {
+                    problemPage(problem)
+                } else {
+                    camera
                 }
                 #endif
             }
-            .navigationTitle("Scan Desktop QR")
+            .navigationTitle("Scan the code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -71,106 +52,150 @@ public struct QrMeshScannerView: View {
                 }
             }
         }
+        .tint(Color.astraAccent)
     }
+
+    private func problemPage(_ problem: CameraProblem) -> some View {
+        AstraScroll {
+            AstraNote(text: problem.words, tone: .care)
+            if problem == .notAllowed, let settings = URL(string: UIApplication.openSettingsURLString) {
+                Button("Open Settings") { UIApplication.shared.open(settings) }
+                    .buttonStyle(.astraMain)
+            }
+        }
+    }
+
+    #if !targetEnvironment(simulator)
+    private var camera: some View {
+        QrCaptureViewControllerRepresentable(
+            onScannedPayload: onScannedPayload,
+            onProblem: { found in problem = found }
+        )
+        .ignoresSafeArea(.container, edges: .bottom)
+        .overlay {
+            RoundedRectangle(cornerRadius: AstraShape.sheet, style: .continuous)
+                .strokeBorder(Color.astraFill, lineWidth: 3)
+                .frame(maxWidth: 260, maxHeight: 260)
+                .aspectRatio(1, contentMode: .fit)
+                .padding(32)
+                .accessibilityHidden(true)
+        }
+        .overlay(alignment: .bottom) {
+            Text("Point the camera at the code on your PC")
+                .font(AstraType.bodyStrong)
+                .foregroundStyle(Color.astraText)
+                .multilineTextAlignment(.center)
+                .padding(16)
+                .background(Color.astraCard, in: AstraShape.rounded)
+                .padding(24)
+        }
+    }
+    #endif
 }
 
 #if !targetEnvironment(simulator)
 private struct QrCaptureViewControllerRepresentable: UIViewControllerRepresentable {
     let onScannedPayload: (String) -> Void
+    let onProblem: (QrMeshScannerView.CameraProblem) -> Void
 
     func makeUIViewController(context: Context) -> QrCaptureViewController {
         let controller = QrCaptureViewController()
-        controller.setOnScannedPayload(onScannedPayload)
+        controller.onScannedPayload = onScannedPayload
+        controller.onProblem = onProblem
         return controller
     }
 
     func updateUIViewController(_ uiViewController: QrCaptureViewController, context: Context) {
-        uiViewController.setOnScannedPayload(onScannedPayload)
+        uiViewController.onScannedPayload = onScannedPayload
+        uiViewController.onProblem = onProblem
     }
 }
 
+/// Owns the capture session. Everything about the session happens on its own queue, in this
+/// order: configure, commit, start. Starting before the commit raises an exception.
 private final class QrCaptureSessionController: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
     let captureSession = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "app.astranavi.station.qr.capture")
-    private let lock = NSLock()
+    // Both only touched on `sessionQueue`.
     private var configured = false
     private var delivered = false
-    private var onScannedPayload: (@MainActor @Sendable (String) -> Void)?
+    private let onCode: @MainActor @Sendable (String) -> Void
+    private let onProblem: @MainActor @Sendable (QrMeshScannerView.CameraProblem) -> Void
 
-    func setHandler(_ handler: (@MainActor @Sendable (String) -> Void)?) {
-        lock.lock()
-        onScannedPayload = handler
-        lock.unlock()
+    init(
+        onCode: @escaping @MainActor @Sendable (String) -> Void,
+        onProblem: @escaping @MainActor @Sendable (QrMeshScannerView.CameraProblem) -> Void
+    ) {
+        self.onCode = onCode
+        self.onProblem = onProblem
+        super.init()
     }
 
-    func configureIfAuthorized() {
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        switch status {
+    func start() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            setupCaptureSession()
+            startOnQueue()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard granted else { return }
-                self?.setupCaptureSession()
+                if granted {
+                    self?.startOnQueue()
+                } else {
+                    self?.report(.notAllowed)
+                }
             }
         default:
-            break
+            report(.notAllowed)
         }
     }
 
-    func startRunning() {
-        lock.lock()
-        delivered = false
-        lock.unlock()
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let isReady = self.configured
-            self.lock.unlock()
-            guard isReady, !self.captureSession.isRunning else { return }
-            self.captureSession.startRunning()
-        }
-    }
-
-    func stopRunning() {
+    func stop() {
         sessionQueue.async { [weak self] in
             guard let self, self.captureSession.isRunning else { return }
             self.captureSession.stopRunning()
         }
     }
 
-    private func setupCaptureSession() {
+    private func startOnQueue() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let alreadyConfigured = self.configured
-            self.lock.unlock()
-            guard !alreadyConfigured else { return }
-
-            self.captureSession.beginConfiguration()
-            defer { self.captureSession.commitConfiguration() }
-
-            guard let device = AVCaptureDevice.default(for: .video),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  self.captureSession.canAddInput(input)
-            else {
+            self.delivered = false
+            if !self.configured {
+                self.configured = self.configure()
+            }
+            guard self.configured else {
+                self.report(.noCamera)
                 return
             }
-            self.captureSession.addInput(input)
-
-            let metadataOutput = AVCaptureMetadataOutput()
-            guard self.captureSession.canAddOutput(metadataOutput) else { return }
-            self.captureSession.addOutput(metadataOutput)
-            metadataOutput.setMetadataObjectsDelegate(self, queue: self.sessionQueue)
-            if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
-                metadataOutput.metadataObjectTypes = [.qr]
+            if !self.captureSession.isRunning {
+                self.captureSession.startRunning()
             }
-
-            self.lock.lock()
-            self.configured = true
-            self.lock.unlock()
-            self.captureSession.startRunning()
         }
+    }
+
+    private func configure() -> Bool {
+        captureSession.beginConfiguration()
+        defer { captureSession.commitConfiguration() }
+
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              captureSession.canAddInput(input)
+        else {
+            return false
+        }
+        captureSession.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard captureSession.canAddOutput(output) else { return false }
+        captureSession.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: sessionQueue)
+        guard output.availableMetadataObjectTypes.contains(.qr) else { return false }
+        output.metadataObjectTypes = [.qr]
+        return true
+    }
+
+    private func report(_ problem: QrMeshScannerView.CameraProblem) {
+        let tell = onProblem
+        Task { @MainActor in tell(problem) }
     }
 
     func metadataOutput(
@@ -178,56 +203,40 @@ private final class QrCaptureSessionController: NSObject, AVCaptureMetadataOutpu
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+        guard !delivered,
+              let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               readable.type == .qr,
               let payload = readable.stringValue,
               !payload.isEmpty
         else {
             return
         }
-        lock.lock()
-        let alreadyDelivered = delivered
-        let handler = onScannedPayload
-        if !alreadyDelivered {
-            delivered = true
-        }
-        lock.unlock()
-        guard !alreadyDelivered else { return }
-        if captureSession.isRunning {
-            captureSession.stopRunning()
-        }
-        if let handler {
-            Task { @MainActor in
-                handler(payload)
-            }
-        }
+        delivered = true
+        captureSession.stopRunning()
+        let tell = onCode
+        Task { @MainActor in tell(payload) }
     }
 }
 
 @MainActor
 private final class QrCaptureViewController: UIViewController {
-    private let sessionController = QrCaptureSessionController()
-    private var previewLayer: AVCaptureVideoPreviewLayer?
-    private var onScannedPayload: ((String) -> Void)?
+    var onScannedPayload: ((String) -> Void)?
+    var onProblem: ((QrMeshScannerView.CameraProblem) -> Void)?
 
-    func setOnScannedPayload(_ handler: @escaping (String) -> Void) {
-        onScannedPayload = handler
-        sessionController.setHandler { [weak self] payload in
-            self?.onScannedPayload?(payload)
-        }
-    }
+    private lazy var session: QrCaptureSessionController = QrCaptureSessionController(
+        onCode: { [weak self] payload in self?.onScannedPayload?(payload) },
+        onProblem: { [weak self] problem in self?.onProblem?(problem) }
+    )
+    private var previewLayer: AVCaptureVideoPreviewLayer?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-
-        let layer = AVCaptureVideoPreviewLayer(session: sessionController.captureSession)
+        let layer = AVCaptureVideoPreviewLayer(session: session.captureSession)
         layer.videoGravity = .resizeAspectFill
         layer.frame = view.bounds
         view.layer.addSublayer(layer)
         previewLayer = layer
-
-        sessionController.configureIfAuthorized()
     }
 
     override func viewDidLayoutSubviews() {
@@ -237,12 +246,12 @@ private final class QrCaptureViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        sessionController.startRunning()
+        session.start()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        sessionController.stopRunning()
+        session.stop()
     }
 }
 #endif

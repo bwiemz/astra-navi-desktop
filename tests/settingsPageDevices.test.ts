@@ -6,9 +6,10 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { HTMLElement, HTMLInputElement } from "happy-dom";
+import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from "happy-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { SettingsBridge } from "../src/shared/settings.ts";
+import { buildPairingUri, encodeQrMatrix } from "../src/core/qrCode.ts";
+import type { SettingsBridge, StationView } from "../src/shared/settings.ts";
 import {
   loopbackStationReach,
   openSettingsPage,
@@ -61,6 +62,7 @@ function askStation(
   port: number,
   path: string,
   body: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -74,7 +76,7 @@ function askStation(
         // same); the request never leaves 127.0.0.1.
         rejectUnauthorized: false,
         agent: false,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -127,33 +129,71 @@ describe("Settings: the station for your other devices", () => {
     const view = settings.controller.settingsView();
     const address = view.station.addresses[0] ?? "";
     expect(address).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
-    expect(settings.text("station-note")).toContain(`https:// included: ${address}`);
-    expect(settings.text("station-note")).toContain(
-      `fingerprint ends in ${view.station.fingerprint?.slice(-47) ?? "?"}`,
-    );
+    expect(settings.text("station-note")).toBe("On. Only devices you pair here can use her.");
     expect(settings.isShown("station-pairing")).toBe(true);
     expect(settings.isShown("pair-qr")).toBe(false);
+    // The address and the certificate's print, for typing instead of scanning.
+    settings.query("#pair-other").setAttribute("open", "");
+    expect(settings.text("pair-address")).toContain(`Open ${address} in the browser`);
+    expect(settings.text("pair-fingerprint")).toContain(
+      `fingerprint ends in ${view.station.fingerprint?.slice(-47) ?? "?"}`,
+    );
+    // Without a name and password nobody could use her from there: said first.
+    expect(settings.isShown("pair-needs-signin")).toBe(true);
+    settings.click("pair-open-signin");
+    expect(settings.document.activeElement).toBe(settings.input("signin-name"));
 
-    // A pairing code, the same one in the words and in the QR code's address.
+    // Three steps, and one code: the same one in the number and in the picture.
+    const steps = (): string[] =>
+      settings.queryAll("#pair-steps li").map((step) => settings.text(step));
+    expect(steps()).toHaveLength(3);
+    expect(steps()[0]).toMatch(/^Open the Astra app on your phone\./);
     settings.click("pair");
     await settings.settle();
-    const shown =
-      /^Type (\d{3}) (\d{3}) on the other device, or scan the QR code\. Good until /.exec(
-        settings.text("pair-code"),
-      );
+    const shown = /^(\d{3}) (\d{3})$/.exec(settings.text("pair-code"));
     if (!shown) throw new Error(`No pairing code in "${settings.text("pair-code")}".`);
     const code = `${shown[1] ?? ""}${shown[2] ?? ""}`;
+    expect(settings.text("pair-code-until")).toMatch(/^It works once, until .+\.$/);
     expect(settings.isShown("pair-qr")).toBe(true);
-    expect(settings.query("#pair-qr-svg svg path").getAttribute("d")?.length).toBeGreaterThan(100);
-    const pairingUri = settings.byId("pair-qr-caption").getAttribute("title") ?? "";
-    expect(pairingUri).toContain(code);
-    expect(pairingUri).toContain("127.0.0.1");
+    const picture = (): string => settings.query("#pair-qr-svg svg path").getAttribute("d") ?? "";
+    const pictureOf = (text: string): string => {
+      const { size, modules } = encodeQrMatrix(text);
+      const parts: string[] = [];
+      for (let y = 0; y < size; y += 1) {
+        for (let x = 0; x < size; x += 1) {
+          if (modules[y]?.[x]) parts.push(`M${x + 4},${y + 4}h1v1h-1z`);
+        }
+      }
+      return parts.join("");
+    };
+    const fingerprint = view.station.fingerprint ?? "";
+    expect(picture()).toBe(pictureOf(buildPairingUri({ address, fingerprint, code })));
+
+    // For an iPhone, or any browser: other steps, and the page's own address with the code
+    // behind the "#", which a browser sends to nobody. It is the same code, not a second one.
+    // The app checks her certificate itself; in a browser the user has to, so what it must end
+    // in stands in the step that speaks of the warning, not under a fold.
+    expect(settings.isShown("pair-print")).toBe(false);
+    settings.click(settings.query('#pair-kind input[value="browser"]'));
+    expect(settings.isShown("pair-print")).toBe(true);
+    expect(settings.text("pair-print")).toBe(fingerprint.slice(-47));
+    expect(steps()[1]).toContain(
+      `Go on only if it is hers: its SHA-256 fingerprint ends in ${fingerprint.slice(-47)}`,
+    );
+    expect(steps()[1]).toMatch(/If it ends differently, close the page/);
+    expect(picture()).toBe(pictureOf(`${address}/#pair=${code}`));
+    expect(settings.text("pair-code")).toBe(`${code.slice(0, 3)} ${code.slice(3)}`);
+    expect(settings.calls("settings:pair-device")).toHaveLength(1);
 
     // A phone types the code it was shown: it is paired, and listed when the window is back.
     const port = Number(new URL(address).port);
     const paired = await askStation(port, "/pair", { code, name: "Test phone" });
     expect(paired.status).toBe(200);
     await comeBackToTheWindow(settings);
+    // It arrived: said by name, and the used code leaves the page.
+    expect(settings.stamp()).toMatchObject({ text: "Test phone is connected", failed: false });
+    expect(settings.isShown("pair-qr")).toBe(false);
+    expect(settings.text("pair-code")).toBe("");
     expect(settings.isShown("station-devices")).toBe(true);
     expect(settings.text(row(settings, "devices", "Test phone"))).toMatch(
       /^Test phone \(paired .+, (?:not seen yet|last seen .+)\) Remove$/,
@@ -164,7 +204,7 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text("pair-firewall-cmd")).toContain(String(view.station.port));
     settings.click("pair-firewall-copy");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Copied firewall command");
+    expect(settings.stamp().text).toBe("Copied");
     expect(await settings.window.navigator.clipboard.readText()).toBe(
       settings.text("pair-firewall-cmd"),
     );
@@ -194,6 +234,103 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.strayErrors).toEqual([]);
   }, 60_000);
 
+  it("leaves the keyboard on a device's button while the list is read again, and when it grows", async () => {
+    const settings = await open();
+    const { ipcMain } = await import("electron");
+    const paired = (id: string, name: string): StationView["devices"][number] => ({
+      id,
+      name,
+      pairedAt: "2026-01-05T10:00:00Z",
+      lastSeenAt: null,
+      talksSince: null,
+    });
+    let devices = [paired("d1", "Test phone")];
+    ipcMain.removeHandler("settings:load");
+    ipcMain.handle("settings:load", () => {
+      const view = settings.controller.settingsView();
+      return { ...view, station: { ...view.station, on: true, devices } };
+    });
+    await comeBackToTheWindow(settings);
+    const remove = (name: string): HTMLButtonElement =>
+      settings.button("Remove", row(settings, "devices", name));
+    const first = remove("Test phone");
+    first.focus();
+    await comeBackToTheWindow(settings);
+    expect(remove("Test phone")).toBe(first);
+    expect(settings.document.activeElement).toBe(first);
+
+    devices = [paired("d0", "Tablet"), ...devices];
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Tablet")).toBeDefined();
+    expect(settings.document.activeElement).toBe(remove("Test phone"));
+
+    // Its own device gone, the keyboard is not put on another one's button.
+    devices = [paired("d0", "Tablet")];
+    await comeBackToTheWindow(settings);
+    expect(settings.document.activeElement).not.toBe(remove("Tablet"));
+  }, 60_000);
+
+  it("says which watch may talk to her since when, and ends that without removing the watch", async () => {
+    const settings = await stationPage();
+    settings.setChecked("station", true);
+    await settings.until(() => settings.stamp().text === "Saved", "the station to open", 30_000);
+    const port = Number(new URL(settings.controller.settingsView().station.addresses[0] ?? "").port);
+    const bridge = settings.electron.exposed.get("aichanSettings") as SettingsBridge;
+    const pair = async (name: string): Promise<{ Authorization: string }> => {
+      const { code } = await bridge.pairDevice();
+      const { json } = await askStation(port, "/pair", { code, name });
+      return { Authorization: `Bearer ${String(json["token"])}` };
+    };
+    const watch = await pair("Test watch");
+    const phone = await pair("Test phone");
+    settings.fill("signin-name", "captain");
+    settings.fill("signin-password", "correct horse battery");
+    settings.fill("signin-again", "correct horse battery");
+    settings.click(submitButton(settings.byId("signin-form")));
+    await settings.until(() => settings.text("signin-note") !== "", "the account", 30_000);
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Test watch").textContent).not.toContain("May talk");
+
+    const signedIn = await askStation(
+      port,
+      "/sign-in",
+      { username: "captain", password: "correct horse battery" },
+      phone,
+    );
+    const asked = await askStation(port, "/api/watch/talk/ask", {}, watch);
+    const id = settings.controller.settingsView().station.devices.find(
+      ({ name }) => name === "Test watch",
+    )?.id;
+    const allowed = await askStation(
+      port,
+      "/api/watch/talk/allow",
+      { device: id, code: asked.json["code"] },
+      { ...phone, "X-Session": String(signedIn.json["session"]) },
+    );
+    expect(allowed.status).toBe(200);
+    const got = await askStation(port, "/api/watch/talk/collect", { ask: asked.json["ask"] }, watch);
+    const talk = { ...watch, "X-Session": String(got.json["session"]) };
+    // Taken, without waiting for her answer.
+    const say = { text: "hello", waitForReplyMs: 0 };
+    expect((await askStation(port, "/api/companion/ptt", say, talk)).status).toBe(202);
+
+    await comeBackToTheWindow(settings);
+    expect(settings.text(row(settings, "devices", "Test watch"))).toMatch(
+      /May talk to her since .+\. You allowed that on your phone\. End talking Remove$/,
+    );
+    expect(row(settings, "devices", "Test phone").textContent).not.toContain("May talk");
+
+    settings.failNext("settings:end-device-talk", "The station is busy.");
+    settings.click(settings.button("End talking", row(settings, "devices", "Test watch")));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "The station is busy.", failed: true });
+    settings.click(settings.button("End talking", row(settings, "devices", "Test watch")));
+    await settings.settle();
+    expect(settings.stamp().text).toBe("Ended");
+    expect(row(settings, "devices", "Test watch").textContent).not.toContain("May talk");
+    expect((await askStation(port, "/api/companion/ptt", say, talk)).status).toBe(401);
+  }, 60_000);
+
   it("asks for a pairing code only while the station is open", async () => {
     const settings = await stationPage();
     // The button is not on screen while it is off; the call itself is refused too.
@@ -206,7 +343,7 @@ describe("Settings: the station for your other devices", () => {
     const settings = await stationPage();
     const form = settings.byId("signin-form");
     expect(settings.text("signin-state")).toBe(
-      "Not set yet. Until a name and password are set, your paired devices cannot be used.",
+      "Not chosen yet. Until then, a paired phone cannot use her.",
     );
     expect(settings.text(submitButton(form))).toBe("Save name and password");
 
@@ -356,34 +493,36 @@ describe("Settings: a mission shared with your other devices", () => {
       finishedAt: null,
     });
     await comeBackToTheWindow(settings);
-    expect(settings.text("pinned-mission-note")).toBe("No mission is pinned to paired devices.");
-    expect(row(settings, "pinned-missions", "Tidy the notes").textContent).toContain("[m-abc123]");
+    expect(settings.text("pinned-mission-note")).toBe("None is shown on your phone.");
+    expect(settings.text(row(settings, "pinned-missions", "Tidy the notes"))).toBe(
+      "Tidy the notes (Not started yet) Show on my phone",
+    );
 
     settings.failNext("settings:pin-mission", "The mission board is locked.");
-    settings.click(settings.button("Pin to devices", "pinned-missions"));
+    settings.click(settings.button("Show on my phone", "pinned-missions"));
     await settings.settle();
     expect(settings.stamp()).toMatchObject({ text: "The mission board is locked.", failed: true });
     expect(board.pinned()).toBeNull();
 
-    settings.click(settings.button("Pin to devices", "pinned-missions"));
+    settings.click(settings.button("Show on my phone", "pinned-missions"));
     await settings.settle();
     expect(settings.stamp()).toMatchObject({ text: "Pinned", failed: false });
     expect(board.pinned()?.id).toBe("m-abc123");
     expect(settings.text("pinned-mission-note")).toMatch(
-      /^Sharing "Tidy the notes" \(\w+, 0\/1 steps\) with paired devices\. /,
+      /^Your phone can follow "Tidy the notes" \(0 of 1 steps done\)\. /,
     );
 
     settings.failNext("settings:pin-mission", "The mission board is locked.");
-    settings.click(settings.button("Unpin", "pinned-missions"));
+    settings.click(settings.button("Stop showing", "pinned-missions"));
     await settings.settle();
     expect(settings.stamp()).toMatchObject({ text: "The mission board is locked.", failed: true });
     expect(board.pinned()?.id).toBe("m-abc123");
 
-    settings.click(settings.button("Unpin", "pinned-missions"));
+    settings.click(settings.button("Stop showing", "pinned-missions"));
     await settings.settle();
     expect(settings.stamp()).toMatchObject({ text: "Unpinned", failed: false });
     expect(board.pinned()).toBeNull();
-    expect(settings.text("pinned-mission-note")).toBe("No mission is pinned to paired devices.");
+    expect(settings.text("pinned-mission-note")).toBe("None is shown on your phone.");
 
     // Sharing it started nothing.
     expect(board.get("m-abc123")?.steps[0]?.state).toBe("waiting");

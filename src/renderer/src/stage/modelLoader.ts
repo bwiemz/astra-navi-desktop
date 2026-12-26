@@ -1,6 +1,7 @@
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import type { Material } from "@babylonjs/core/Materials/material";
+import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture";
 import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
@@ -33,6 +34,8 @@ import type { Canvas2DContextLike } from "../canvas2dStage.ts";
 import { loadVrmIntoScene, type LoadedVrmRig } from "../vrmLoader.ts";
 import type { VrmaStageBridge } from "../vrmaStageBridge.ts";
 import { TALK_MORPHS, VRM_VISEME_CANDIDATES } from "./expressions.ts";
+import { shareOneMorphShader } from "./morphShader.ts";
+import { sizeTextures } from "./smallTextures.ts";
 import type {
   ReachAccess,
   Rig,
@@ -426,10 +429,12 @@ export async function loadMmdRigFromUrl(params: {
   isSuperseded: () => boolean;
   isDisposed: () => boolean;
   shouldPausePhysics: () => boolean;
+  isLowPower: () => boolean;
 }): Promise<{
   rig: Rig;
   mmdMeshes: Mesh[];
   mmdMaterials: Material[];
+  pictures: readonly BaseTexture[];
   boneCount: number;
   morphNames: ReadonlySet<string>;
 } | null> {
@@ -437,7 +442,12 @@ export async function loadMmdRigFromUrl(params: {
   const container = await LoadAssetContainerAsync(url, scene, {
     pluginExtension: cleanUrl.endsWith(".pmd") ? ".pmd" : ".pmx",
     // Passed explicitly: without a builder the loader produces meshes with no materials.
-    pluginOptions: { mmdmodel: { materialBuilder: new MmdStandardMaterialBuilder() } },
+    pluginOptions: {
+      mmdmodel: {
+        materialBuilder: new MmdStandardMaterialBuilder(),
+        boundingBoxMargin: MMD_CULLING_MARGIN,
+      },
+    },
   });
   if (isSuperseded()) {
     container.dispose();
@@ -448,11 +458,10 @@ export async function loadMmdRigFromUrl(params: {
   const modelNeedsPhysics = Array.isArray(mmdMeta?.rigidBodies)
     ? mmdMeta.rigidBodies.length > 0
     : true;
-  const mmdRuntime = await physics.ensureMmdRuntime(
-    modelNeedsPhysics,
-    isDisposed,
-    shouldPausePhysics,
-  );
+  const [mmdRuntime] = await Promise.all([
+    physics.ensureMmdRuntime(modelNeedsPhysics, isDisposed, shouldPausePhysics),
+    sizeTextures(container.textures, params.isLowPower),
+  ]);
   if (isSuperseded()) {
     container.dispose();
     return null;
@@ -481,6 +490,11 @@ export async function loadMmdRigFromUrl(params: {
   } catch (error) {
     container.dispose();
     throw error;
+  }
+
+  const { maxVertexUniformVectors } = scene.getEngine().getCaps();
+  for (const part of [mesh, ...mesh.getChildMeshes()]) {
+    shareOneMorphShader(part.morphTargetManager, maxVertexUniformVectors);
   }
 
   const bone = (...names: string[]): IMmdRuntimeLinkedBone | null => {
@@ -580,13 +594,26 @@ export async function loadMmdRigFromUrl(params: {
     rig,
     mmdMeshes,
     mmdMaterials,
+    pictures: container.textures,
     boneCount: model.runtimeBones.length,
     morphNames,
   };
 }
 
-/** Computes world-space framing bounds from mesh bounding boxes with vertex-buffer fallback. */
-export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): StageBounds {
+/**
+ * Units the MMD loader adds to every side of a mesh's box, so hair and skirts that physics swings
+ * outside the file's pose are not culled. The box is that much larger than the character.
+ */
+export const MMD_CULLING_MARGIN = 10;
+
+/**
+ * Computes world-space framing bounds from mesh bounding boxes with vertex-buffer fallback.
+ * `margin` is what the loader added to the boxes and is taken off again.
+ */
+export function computeMeshBounds(
+  parts: readonly StageMeshBoundSource[],
+  margin = 0,
+): StageBounds {
   let bottom = Infinity;
   let top = -Infinity;
   let left = Infinity;
@@ -605,10 +632,10 @@ export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): Stage
           Number.isFinite(max.y) &&
           max.y - min.y > 1e-4
         ) {
-          if (min.y < bottom) bottom = min.y;
-          if (max.y > top) top = max.y;
-          if (min.x < left) left = min.x;
-          if (max.x > right) right = max.x;
+          bottom = Math.min(bottom, min.y + margin);
+          top = Math.max(top, max.y - margin);
+          left = Math.min(left, min.x + margin);
+          right = Math.max(right, max.x - margin);
           continue;
         }
       }
@@ -626,16 +653,17 @@ export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): Stage
       if (x > right) right = x;
     }
   }
-  if (!Number.isFinite(bottom) || !Number.isFinite(top)) {
+  if (!(top - bottom > 0.01)) {
     bottom = 0;
     top = 20;
     left = -5;
     right = 5;
   }
   return {
-    height: Math.max(1, top - bottom),
+    height: top - bottom,
     centerX: (left + right) / 2,
-    centerY: bottom + Math.max(1, top - bottom) / 2,
+    centerY: (bottom + top) / 2,
+    width: Math.max(0, right - left),
   };
 }
 
@@ -703,7 +731,9 @@ export async function playMotionClipBytes(params: {
     const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     const animation = await loader.loadFromBufferAsync(name, buffer);
     const handle = rig.mmdModel.createRuntimeAnimation(animation);
-    rig.mmdModel.setRuntimeAnimation(handle);
+    // Not to set how many face shapes may move: it would count the clip's alone, and stay so
+    // after it, when her own (a word, a blink on top of a smile) would then not all show.
+    rig.mmdModel.setRuntimeAnimation(handle, false);
     params.setActiveVmd({
       name,
       handle,
@@ -768,12 +798,15 @@ export interface StageAvatarLoadCallbacks {
   getLoadToken: () => number;
   isDisposed: () => boolean;
   shouldPausePhysics: () => boolean;
+  /** The low-power mode is on: her pictures are smaller. */
+  isLowPower: () => boolean;
   mountVrmRig: (vrmRig: LoadedVrmRig) => void;
   mountGlbFallbackRig: (glbRig: LoadedGlbFallbackRig) => void;
   mountMmdResult: (loaded: {
     rig: Rig;
     mmdMeshes: Mesh[];
     mmdMaterials: Material[];
+    pictures: readonly BaseTexture[];
     boneCount: number;
     morphNames: ReadonlySet<string>;
   }) => void;
@@ -939,6 +972,7 @@ export async function loadModelUrlIntoStage(
     isSuperseded: () => token !== host.getLoadToken(),
     isDisposed: host.isDisposed,
     shouldPausePhysics: host.shouldPausePhysics,
+    isLowPower: host.isLowPower,
   });
   if (!loaded) return false;
   host.mountMmdResult(loaded);

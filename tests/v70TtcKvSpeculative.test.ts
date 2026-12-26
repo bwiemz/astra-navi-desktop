@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { defineChatSessionFunction } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SessionKvPrefixStabilizer } from "../src/core/contextFolding.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import {
   probeKvAndSpeculativeCapabilities,
   resolveSpeculativeDecodingArgs,
@@ -253,7 +253,7 @@ describe("Phase v7.0 Track 1: Unified --spec-type Chains, --ctx-checkpoints & Ac
 
     const parsedCaps = parseLlamaServerHelpOutput(MODERN_V7_HELP, "/usr/local/lib/ollama/llama-server", 1);
 
-    // 1. Qwen3.5-9B default: emits --ctx-checkpoints 32 and --cache-ram, spec=none (empirical Step 0 gate!)
+    // 1. Qwen3.5-9B default: emits --ctx-checkpoints 16 and --cache-ram, spec=none (empirical Step 0 gate!)
     const built9b = buildManagedLlamaServerArgs({
       config: {
         enabled: true,
@@ -267,7 +267,7 @@ describe("Phase v7.0 Track 1: Unified --spec-type Chains, --ctx-checkpoints & Ac
       hostRamBytes: 64 * 1024 ** 3,
     });
     expect(built9b.args).toContain("--ctx-checkpoints");
-    expect(built9b.args[built9b.args.indexOf("--ctx-checkpoints") + 1]).toBe("32");
+    expect(built9b.args[built9b.args.indexOf("--ctx-checkpoints") + 1]).toBe("16");
     expect(built9b.args).toContain("--cache-ram");
     expect(built9b.activeSpecType).toBe("none");
     expect(built9b.args).not.toContain("--draft-max");

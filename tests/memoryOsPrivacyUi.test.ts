@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,9 +13,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ErasureReceiptStore } from "../src/core/erasureCascade.ts";
 import { MemoryOsStore } from "../src/core/memoryOs.ts";
+import { describeUncheckedCopies } from "../src/shared/erasureSurfaceSummary.ts";
+import { damageSealedFile } from "./helpers/sealedAside.ts";
 import type {
   AnlifeBundleBridge,
   ErasureCascadeBridge,
+  ExclusionsBridge,
   MemoryOsBridge,
 } from "../src/shared/v6MountedIpc.ts";
 
@@ -37,6 +40,7 @@ const panelCtrlMod = (await import(
       memoryOs?: MemoryOsBridge;
       erasureCascade?: ErasureCascadeBridge;
       anlifeBundle?: AnlifeBundleBridge;
+      exclusions?: ExclusionsBridge;
     },
     options?: { doc?: Document; autoLoad?: boolean },
   ): { refreshAll(): Promise<void> } | null;
@@ -381,5 +385,137 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
       "anlife-status-line Imported",
     );
     expect(doc.getElementById("anlife-status-line")?.textContent).toContain("Imported");
+  });
+
+  it("shows the start of a long built-in list, and every site of the user's own rule", async () => {
+    const doc = new Window().document;
+    const slot = doc.createElement("div");
+    slot.id = "slot-memory-os-privacy";
+    doc.body.appendChild(slot);
+    mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
+    const sites = Array.from({ length: 30 }, (_, i) => `site${i}.example`);
+    const rule = { apps: [], urls: sites, paths: [], createdAt: "", locked: false, reason: "" };
+    const rules = [
+      { ...rule, id: "banks", locked: true },
+      { ...rule, id: "own" },
+    ];
+    const answer = async () => ({ ok: true as const, rules });
+    const exclusions: ExclusionsBridge = { list: answer, add: answer, remove: answer };
+    const memoryOs = {} as MemoryOsBridge;
+    const erasureCascade = {} as ErasureCascadeBridge;
+    const anlifeBundle = {} as AnlifeBundleBridge;
+    mountMemoryOsPrivacyPanel(
+      { memoryOs, erasureCascade, anlifeBundle, exclusions },
+      { doc, autoLoad: false },
+    );
+    // Adding a rule shows the list anew.
+    (doc.getElementById("exclusion-url-input") as HTMLInputElement).value = "site0.example";
+    (doc.getElementById("exclusion-add-btn") as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(doc.querySelectorAll("#exclusion-rules-list li")).toHaveLength(2);
+    });
+    const [banks, own] = [...doc.querySelectorAll("#exclusion-rules-list li")];
+    expect(banks?.textContent).toContain("site19.example and 10 more");
+    expect(banks?.textContent).not.toContain("site20.example");
+    expect(own?.textContent).toContain("site29.example");
+  });
+
+  it("says that a damaged copy could not be checked, and what deletes it, until it is gone", async () => {
+    const dataDir = makeTmp("astra-memos-damaged-");
+    const encryptedStore = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const memoryOs = new MemoryOsStore({ encryptedStore });
+    const receiptStore = new ErasureReceiptStore({ encryptedStore });
+    await encryptedStore.writeEncrypted(
+      "journal.enc",
+      JSON.stringify({ version: 1, turns: [{ said: "Marten Holt is diabetic" }] }),
+    );
+    damageSealedFile(dataDir, "journal.enc");
+    registerMemoryOsPrivacyIpc({
+      config: {} as never,
+      assertSettingsWindow: () => undefined,
+      assertDataUnlocked: () => undefined,
+      getDataDir: () => dataDir,
+      getMemoryOs: () => memoryOs,
+      getErasureReceiptStore: () => receiptStore,
+      getEncryptedStore: () => encryptedStore,
+    });
+    const call = async (channel: string, input?: unknown): Promise<never> =>
+      (await ipcHandlers.get(channel)?.({}, input)) as never;
+
+    const doc = new Window().document;
+    const slot = doc.createElement("div");
+    slot.id = "slot-memory-os-privacy";
+    doc.body.appendChild(slot);
+    mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
+    let ran: Awaited<ReturnType<ErasureCascadeBridge["run"]>> | null = null;
+    mountMemoryOsPrivacyPanel(
+      {
+        memoryOs: {
+          snapshot: () => call(MEMORY_OS_PRIVACY_IPC_CHANNELS.memoryOsSnapshot),
+          queryTimeline: () => call(MEMORY_OS_PRIVACY_IPC_CHANNELS.memoryOsQueryTimeline),
+          addFact: () => Promise.reject(new Error("not used")),
+        },
+        erasureCascade: {
+          preview: (input) => call(MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadePreview, input),
+          run: async (input) =>
+            (ran = await call(MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadeRun, input)),
+          listReceipts: () => call(MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureReceiptsList),
+        },
+        anlifeBundle: {
+          exportBundle: () => Promise.reject(new Error("not used")),
+          importBundle: () => Promise.reject(new Error("not used")),
+        },
+      },
+      { doc, autoLoad: false },
+    );
+    const eraseHim = async (): Promise<string> => {
+      const status = (): string => doc.getElementById("erasure-status-line")?.textContent ?? "";
+      (doc.getElementById("erasure-target-query") as HTMLInputElement).value = "Marten Holt";
+      (doc.getElementById("erasure-run-btn") as HTMLButtonElement).click();
+      await vi.waitFor(() => expect(status()).toContain("Preview ready"), 15_000);
+      (doc.getElementById("erasure-confirm-btn") as HTMLButtonElement).click();
+      await vi.waitFor(() => expect(status()).toContain("Receipt"), 15_000);
+      return status();
+    };
+
+    expect(await eraseHim()).toMatch(
+      /^Erased, but not everything could be checked\. A damaged copy of the journal does not open and could not be checked\. "Forget all past conversations" deletes it\. \(Receipt /,
+    );
+    expect(ran).toMatchObject({
+      complete: false,
+      verified: true,
+      incompleteSurfaces: [],
+      receipt: {
+        surfaces: {
+          journal: { executed: true, purgedCount: 0, residualCount: 1, uncheckedCopies: 1 },
+          liveConversation: { executed: true, purgedCount: 0, residualCount: 0 },
+        },
+      },
+    });
+
+    for (const name of readdirSync(dataDir)) {
+      if (name.startsWith("journal.enc")) rmSync(join(dataDir, name));
+    }
+    expect(await eraseHim()).toContain("0/7 surfaces residual");
+    expect(ran).toMatchObject({ complete: true });
+  });
+});
+
+describe("what an erase says of damaged copies it could not look through", () => {
+  const unchecked = (uncheckedCopies: number) => ({ executed: true, uncheckedCopies });
+
+  it("names where they are, and how to delete them", () => {
+    expect(describeUncheckedCopies({ companionState: unchecked(1), journal: { executed: true } })).toBe(
+      'A damaged copy of the companion state does not open and could not be checked. "Forget all past conversations" deletes it.',
+    );
+    expect(describeUncheckedCopies({ journal: unchecked(2), liveConversation: unchecked(1) })).toBe(
+      '3 damaged copies (conversation history, journal) do not open and could not be checked. "Forget all past conversations" deletes them.',
+    );
+  });
+
+  it("says nothing when there are none, whatever else was not erased", () => {
+    for (const surfaces of [{}, { journal: { executed: true } }, { journal: { executed: false } }]) {
+      expect(describeUncheckedCopies(surfaces)).toBeNull();
+    }
   });
 });

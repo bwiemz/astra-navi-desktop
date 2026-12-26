@@ -1,3 +1,4 @@
+import type { EverydayBridge } from "./everyday.ts";
 import type { MissionControlBridge } from "./missionControl.ts";
 import type { StudioToolsBridge } from "./studioTools.ts";
 import type { WebMcpWorkbenchBridge } from "./v61IfcWebMcpIpc.ts";
@@ -52,94 +53,180 @@ export type WorkbenchTab =
 
 export interface WorkbenchTabMeta {
   id: WorkbenchTab;
-  label: string;
-  shortDesc: string;
+  /** What it is called, in everyday words. */
+  name: string;
+  /** Its name among experts, as her documents and commands write it. */
+  title: string;
+  /** What it is for, in one sentence. */
+  about: string;
+  /** One of the expert tools, folded away under "Lab". */
+  lab?: true;
 }
 
+/** In the order of the rail: the four everyday pages, then the Lab. */
 export const WORKBENCH_TABS: readonly WorkbenchTabMeta[] = [
-  { id: "missions", label: "Missions", shortDesc: "Multi-step DAGs & checkpoints" },
-  { id: "memory", label: "Memory Graph", shortDesc: "Semantic notes & episodic thresholds" },
-  { id: "policy", label: "Policy Composer", shortDesc: "Standing orders, rules & replay" },
-  { id: "xray", label: "Turn X-Ray", shortDesc: "Latency, tokens & conflicts" },
-  { id: "audio", label: "Audio & AEC", shortDesc: "Room echo, barge-in & wake gate" },
-  { id: "avatar", label: "Avatar Studio", shortDesc: "Stage framing, lighting & props" },
-  { id: "extensions", label: "Extensions & Sync", shortDesc: "Vault RAG, LAN peers & plugins" },
-  { id: "browser", label: "Browser Tools", shortDesc: "WebMCP origins, schemas & kill-switch" },
+  {
+    id: "missions",
+    name: "Tasks",
+    title: "Missions",
+    about: "Longer jobs, step by step. When she needs your OK, it waits here.",
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    title: "Memory Graph",
+    about: "What she remembers about you. Correct it or make her forget it.",
+  },
+  {
+    id: "policy",
+    name: "Automations",
+    title: "Policy Composer",
+    about: "Reminders, and the things she keeps an eye on for you.",
+  },
+  {
+    id: "xray",
+    name: "Activity",
+    title: "Turn X-Ray",
+    about: "What she did, newest first. Take it back where that is possible.",
+  },
+  {
+    id: "audio",
+    name: "Room sound",
+    title: "Audio & AEC",
+    about: "How well she hears you while she is speaking herself.",
+    lab: true,
+  },
+  {
+    id: "avatar",
+    name: "Her stage",
+    title: "Avatar Studio",
+    about: "Camera, light and things around her.",
+    lab: true,
+  },
+  {
+    id: "extensions",
+    name: "Add-ons and sync",
+    title: "Extensions & Sync",
+    about: "Extra tools, your notes, and sync with your other devices.",
+    lab: true,
+  },
+  {
+    id: "browser",
+    name: "Browser tools",
+    title: "Browser Tools",
+    about: "Which websites may offer her tools, and a switch that stops them all.",
+    lab: true,
+  },
   {
     id: "project-graph",
-    label: "Project Timeline & Graph",
-    shortDesc: "Bi-temporal facts, AST symbols & L0-L3 mastery",
+    name: "Project history",
+    title: "Project Timeline & Graph",
+    about: "What she knows about a project, and since when.",
+    lab: true,
   },
-  { id: "fleet", label: "Personal Fleet DAG", shortDesc: "AAIF A2A peers, signed cards & mission DAG" },
+  {
+    id: "fleet",
+    name: "Other assistants",
+    title: "Personal Fleet DAG",
+    about: "Assistants on your other machines that she can share work with.",
+    lab: true,
+  },
   {
     id: "tool-catalog",
-    label: "Tool Catalog & Search",
-    shortDesc: "2-tier prefix budget, BM25+TDWA & MCP10",
+    name: "All her tools",
+    title: "Tool Catalog & Search",
+    about: "Everything she can use, with search.",
+    lab: true,
   },
   {
     id: "subworkers",
-    label: "Sub-Worker & CoW Diff",
-    shortDesc: "Confined workers, CoW diffs & WASI CodeAct",
+    name: "Helpers",
+    title: "Sub-Worker & CoW Diff",
+    about: "Small helpers that work on a copy, and what they changed there.",
+    lab: true,
   },
   {
     id: "computer-use",
-    label: "Computer Use & Grounding",
-    shortDesc: "2-pass native-DPI, Rust AT-SPI2/EIS & CoW tx",
+    name: "Working in programs",
+    title: "Computer Use & Grounding",
+    about: "How she finds buttons and types in other programs.",
+    lab: true,
   },
   {
     id: "vision-vpi",
-    label: "Vision Scope & Taint",
-    shortDesc: "Delta-Vision, Game-Mode 0 fps & VPI quarantine",
+    name: "What she sees",
+    title: "Vision Scope & Taint",
+    about: "What she looks at on the screen, and what she refuses to obey there.",
+    lab: true,
   },
   {
     id: "credentials",
-    label: "Credentials & Presence",
-    shortDesc: "WebAuthn L3 prf, TPM/FIDO2 & RFC 9901 SD-JWT",
+    name: "Keys and proof",
+    title: "Credentials & Presence",
+    about: "How she knows it's you, and what she may show about you.",
+    lab: true,
   },
   {
     id: "home-cluster",
-    label: "Home Cluster Topology & Thermal",
-    shortDesc: "prima.cpp / rpc-server PQC mTLS ring & failover",
+    name: "Several PCs, one brain",
+    title: "Home Cluster Topology & Thermal",
+    about: "Share a big brain between your PCs.",
+    lab: true,
   },
   {
     id: "vharness",
-    label: "Kernel & Proof Ticket Audit",
-    shortDesc: "Verus astra-vharness-kernel, Lean 4 TAP tickets & cancel barrier",
+    name: "Safety proofs",
+    title: "Kernel & Proof Ticket Audit",
+    about: "The checked core that decides what may run.",
+    lab: true,
   },
   {
     id: "skill-evolution-dgm",
-    label: "Project LoRA & Skill Evolution",
-    shortDesc: "Per-project deletable .lora adapters, immutable evaluator SHA & DGM ratification",
+    name: "Learning per project",
+    title: "Project LoRA & Skill Evolution",
+    about: "What she learned for one project. You can delete it.",
+    lab: true,
   },
   {
     id: "shared-ground",
-    label: "Shared Ground & Causality",
-    shortDesc: "Selective CMI memory gate, CausalCompose edges, Shared Ground & Agency",
+    name: "What we agreed on",
+    title: "Shared Ground & Causality",
+    about: "Facts and limits you both take as given.",
+    lab: true,
   },
   {
     id: "sel4-edge",
-    label: "seL4 Edge Supervisor",
-    shortDesc: "Microkit Rust no_std policy PD, <5 ms policy halt & Tier-3 fail-closed gate",
+    name: "Emergency brake",
+    title: "seL4 Edge Supervisor",
+    about: "A separate watcher that can halt her.",
+    lab: true,
   },
   {
     id: "omni-shadow",
-    label: "Omni & Shadow-State",
-    shortDesc: "Dual-head <|tool_call|> watermark, AMBIENT_AUDIO_UNTRUSTED & Titans shadow rollback",
+    name: "Trial runs",
+    title: "Omni & Shadow-State",
+    about: "She tries something in a copy first and can roll it back.",
+    lab: true,
   },
   {
     id: "room-twin",
-    label: "3D Room Twin & Stereo AR",
-    shortDesc: "Clio/SpatialLM-0.5B encrypted 3D twin, MIT L2 relighting & XREAL Aura 6DoF AR",
+    name: "Room in 3D",
+    title: "3D Room Twin & Stereo AR",
+    about: "A model of your room, for AR glasses.",
+    lab: true,
   },
   {
     id: "robotics-safety",
-    label: "Robotics Safety & Bounds",
-    shortDesc: "SmolVLA bridge, >=1000 Hz Rust OSCBF, ISO 10218 <10 N clamp & E-STOP",
+    name: "Robots",
+    title: "Robotics Safety & Bounds",
+    about: "Speed and force limits for a connected robot, and the stop button.",
+    lab: true,
   },
 ];
 
 export interface WorkbenchBridge {
   missionControl: MissionControlBridge;
+  everyday: EverydayBridge;
   studioTools: StudioToolsBridge;
   wave2: Wave2Bridge;
   webMcp: WebMcpWorkbenchBridge;
@@ -163,4 +250,6 @@ export interface WorkbenchBridge {
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;
+  /** A task, a question, a reminder or a watch changed: the page reads again. Carries nothing. */
+  onWorkChanged(cb: () => void): () => void;
 }

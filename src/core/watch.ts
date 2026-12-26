@@ -103,7 +103,7 @@ const SMALL_WINDOW_AREA = 700 * 500;
  * secret-entry window. The lists are the canonical ones in `privacyDefaults.ts`.
  */
 export function isPrivate(
-  seen: Pick<WindowSeen, "app" | "title">,
+  seen: Pick<WindowSeen, "app" | "title"> & { notABank?: boolean },
   skip: readonly string[],
 ): boolean {
   const app = seen.app.toLowerCase();
@@ -111,7 +111,7 @@ export function isPrivate(
     isPrivateAppName(seen.app) ||
     CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(seen.title) ||
     isPrivateWindowTitle(seen.title) ||
-    isBankingWindowTitle(seen.title) ||
+    (!seen.notABank && isBankingWindowTitle(seen.title)) ||
     skip.some((name) => name.trim().length > 0 && app.includes(name.trim().toLowerCase()))
   );
 }

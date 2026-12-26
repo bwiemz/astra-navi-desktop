@@ -375,6 +375,10 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      # The draft step at the end needs these notes; stop here instead of after every build.
+      - name: Stop unless CHANGELOG.md has a section for the tagged version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/extract-release-notes.mjs --tag "${GITHUB_REF_NAME}" > /dev/null
       - run: npm ci --ignore-scripts
       - name: Check each plugin's built file comes from its source
         run: node scripts/build-plugins.ts --check

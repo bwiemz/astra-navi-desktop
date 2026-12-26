@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="watch_message" type="id" />
+    <item name="watch_address" type="id" />
+    <item name="watch_fingerprint" type="id" />
+    <item name="watch_code" type="id" />
+</resources>

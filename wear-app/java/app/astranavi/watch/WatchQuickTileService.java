@@ -12,10 +12,8 @@ import android.service.quicksettings.TileService;
 import android.util.Log;
 
 /**
- * Dynamic Quick Settings / Wear OS Tile launcher for Astra Watch Station.
- * Reflects live recovery/handoff/approval/offline status ("Step 2 (1/2)", "Continue", "PC-only",
- * "Ready", "Offline") via Tile label, subtitle, mood icon, and active/inactive state, and opens
- * WatchMainActivity straight into the matching action or 1-tap Push-to-Talk.
+ * The tile in the watch's quick settings: her look, one line about what she is doing, lit while
+ * something waits. A tap opens the app, where whatever waits comes first.
  */
 public final class WatchQuickTileService extends TileService {
     private static final String TAG = "AstraWatchQsTile";
@@ -35,21 +33,20 @@ public final class WatchQuickTileService extends TileService {
         Tile tile = getQsTile();
         if (tile == null) return;
         WatchStateStore.TileGlance glance = WatchStateStore.readCachedGlance(this);
-        tile.setLabel(glance.tileLabel);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.setSubtitle(glance.tileSubtitle);
-        }
-        Bitmap moodMask = WatchFaceRenderer.renderQuickGlanceIcon(glance.expression, 96, true);
+        String words =
+                WatchStationClient.isPaired(this)
+                        ? glance.words(this)
+                        : getString(R.string.status_unpaired);
+        tile.setLabel(getString(R.string.app_name));
+        tile.setSubtitle(words);
+        tile.setContentDescription(getString(R.string.app_name) + ", " + words);
+        Bitmap moodMask = WatchFaceRenderer.renderQuickGlanceIcon(glance.expression, 96);
         tile.setIcon(Icon.createWithBitmap(moodMask));
-        tile.setState(glance.urgent ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+        tile.setState(glance.urgent() ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.updateTile();
         Log.i(
                 TAG,
-                "Updated QuickTile label="
-                        + glance.tileLabel
-                        + " subtitle="
-                        + glance.tileSubtitle
-                        + " action="
+                "Updated QuickTile action="
                         + glance.tileAction
                         + " pending="
                         + glance.pendingCount);
@@ -74,11 +71,7 @@ public final class WatchQuickTileService extends TileService {
 
     static Intent buildLaunchIntent(Context context, WatchStateStore.TileGlance glance) {
         Intent launch = new Intent(context, WatchMainActivity.class);
-        String action = glance == null ? WatchStateStore.ACTION_PTT : glance.tileAction;
-        launch.putExtra(WatchMainActivity.EXTRA_TILE_ACTION, action);
-        if (WatchStateStore.ACTION_PTT.equals(action)) {
-            launch.putExtra(WatchMainActivity.EXTRA_START_PTT, true);
-        }
+        launch.putExtra(WatchMainActivity.EXTRA_TILE_ACTION, glance.tileAction);
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return launch;
     }

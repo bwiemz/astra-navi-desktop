@@ -45,11 +45,13 @@ import {
   NATIVE_VOICE_IPC_CHANNELS,
   type MicHotplugState,
 } from "../../shared/nativeVoiceIpc.ts";
+import type { FasterRepliesView } from "../../shared/fasterReplies.ts";
 import { createOffTacticalOfficerStatus } from "../../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../../shared/windowsAgentPlatform.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";
 import type { LinuxDesktopEnvironment } from "../kwin.ts";
 import { readRepairList } from "../missionControlIpc.ts";
+import type { PageLookController } from "../pageLook.ts";
 import { resolveUnifiedDesktopKeyring } from "../safeStorageKeyring.ts";
 import {
   forwardSelfRepair,
@@ -102,6 +104,7 @@ export interface SettingsControllerDepsContext {
   showSelfCheck: () => Promise<void>;
   runSelfCheck: SettingsIpcDeps["runSelfCheck"];
   applyHotkeys: () => { failed: string[] };
+  pageLook: PageLookController;
   applyStageOptions: (options?: { preserveFocus?: boolean }) => void;
   readStageEmbodimentConfig: () => StageEmbodimentConfig;
   getStageNeuralAnimationStatus: () => StageNeuralAnimationTelemetry;
@@ -237,6 +240,7 @@ export function buildSettingsControllerDeps(
     fullVoiceReady: () => voice.fullVoiceReady(),
     createVoice: () => voice.createVoice(),
     chooseBrain: ctx.chooseBrain,
+    whenBrainIdle: async () => ctx.getDaemon()?.getBrain()?.whenIdle(),
     chooseLean: ctx.chooseLean,
     chooseLanguage: ctx.chooseLanguage,
     chooseVoice: (voiceEngine, design) => voice.chooseVoice(voiceEngine, design),
@@ -282,6 +286,7 @@ export function buildSettingsControllerDeps(
       ctx.rebuildTrayMenu();
     },
     applyHotkeys: ctx.applyHotkeys,
+    pageLook: ctx.pageLook,
     applyStageOptions: ctx.applyStageOptions,
     getStageEmbodimentConfig: () => ctx.readStageEmbodimentConfig(),
     getNeuralAnimationStatus: () => ctx.getStageNeuralAnimationStatus(),
@@ -773,6 +778,16 @@ export function buildSettingsControllerDeps(
       await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
       ctx.syncLiveSubtitles();
     },
+    fasterReplies: async (change) => {
+      const method = `model.faster.${change?.do ?? "status"}`;
+      const params = change ? { id: change.id } : {};
+      const daemon = ctx.getDaemon();
+      if (daemon) return (await daemon.invokeRpc(method, params)) as FasterRepliesView;
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) return attachedClient.call<FasterRepliesView>(method, params);
+      if (change) throw new Error("AstraDaemon is not running.");
+      return null;
+    },
     resourceGovernor: () => ctx.getDaemon()?.getResourceGovernor() ?? null,
     hydrateHardwareProfile: () =>
       ctx.getDaemon()?.waitForHardwareProfile(2_500) ?? Promise.resolve(),
@@ -987,10 +1002,15 @@ export function buildSettingsControllerDeps(
     executeDaemonErasureCascade: async (params) => {
       const daemon = ctx.getDaemon();
       if (daemon) {
-        return (await daemon.invokeRpc(
-          "memory.erasureCascade",
-          params as Record<string, unknown>,
-        )) as ErasureCascadeExecutionResult;
+        try {
+          return (await daemon.invokeRpc(
+            "memory.erasureCascade",
+            params as Record<string, unknown>,
+          )) as ErasureCascadeExecutionResult;
+        } finally {
+          // Attached, her daemon tells the window itself.
+          if (params.matchTokens?.length) ctx.sendToWindow("chat:forgotten");
+        }
       }
       const attachedClient = ctx.getAttachedClient();
       if (ctx.isAttachedMode() && attachedClient) {

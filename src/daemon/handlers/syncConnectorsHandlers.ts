@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import type { ConversationArchive } from "../../core/archive.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { CompanionStateStore } from "../../core/companionState.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
@@ -26,6 +27,7 @@ import type { Learner } from "../../core/learner.ts";
 import type { ImportedSkillEntry, ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { ListenersRuntimeStatus } from "../../core/localApiServer.ts";
 import type { MemoryStore } from "../../core/memory.ts";
+import { compileErasureTokenMatcher } from "../../core/memory/policy.ts";
 import type {
   ConnectorKind,
   ConnectorOptInState,
@@ -40,6 +42,7 @@ import type {
 } from "../../core/memoryDreamer.ts";
 import { MEMORY_OS_SEALED_FILE, MemoryOsStore } from "../../core/memoryOs.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
+import type { WordPlacesSurface } from "../../core/erasurePlaces.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../../core/migrationImport.ts";
 import {
   buildMissionLeaseRpcHandlers,
@@ -76,7 +79,7 @@ import {
   syncKeyFingerprint,
   type SyncPairingStateSnapshot,
 } from "../../core/sync/syncPairing.ts";
-import type { DaemonRpcHandler } from "../ipcServer.ts";
+import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createMemoryDreamingMigrationController } from "./memoryDreamingMigration.ts";
 import { buildSyncConnectorsRpcHandlers } from "./syncConnectorsRpc.ts";
 
@@ -127,8 +130,11 @@ export interface SyncConnectorsHandlerDeps {
   getEncryptedStore: () => EncryptedStore | null;
   getEpisodicGraph: () => EpisodicGraph | null;
   getCompanionState?: () => CompanionStateStore | null;
+  wordPlaces?: WordPlacesSurface;
+  getIpcServer?: () => DaemonIpcServer | null;
   getLearner?: () => Learner | null;
   getBrain: () => Brain | null;
+  getArchive?: () => ConversationArchive | null;
   getEngine: () => LocalEngine | null;
   getRecall: () => Recall | null;
   getGameWatch: () => GameWatch | null;
@@ -854,11 +860,13 @@ export function createSyncConnectorsHandlers(
     const enc = deps.getEncryptedStore();
     if (!enc) return;
     // Catch-up sync & sealed hydration on startup/unlock ONLY when persisted records or
-    // memory-os.enc already exist (virgin cold-boot writes zero files, preserving CLM-60).
-    if (memoryStore.allHistory().length > 0) {
+    // memory-os.enc already exist (virgin cold-boot writes zero files, preserving CLM-60). With no
+    // note left the file is looked through as well: she may have closed before it lost the last.
+    if (
+      memoryStore.allHistory().length > 0 ||
+      existsSync(join(enc.dataDir, MEMORY_OS_SEALED_FILE))
+    ) {
       await scheduleMemoryOsSync(memoryStore);
-    } else if (existsSync(join(enc.dataDir, MEMORY_OS_SEALED_FILE))) {
-      await getMemoryOs().load();
     }
   }
 
@@ -921,6 +929,25 @@ export function createSyncConnectorsHandlers(
     evalLogPaths?: readonly string[];
     reason: string;
   }): Promise<ErasureCascadeExecutionResult> {
+    // By id alone there are no words to look for in what she is saying or keeping just now.
+    const matcher = compileErasureTokenMatcher(input.matchTokens);
+    if (matcher.tokens.length === 0) return eraseNow(input);
+    // A reply being written, an exchange still being kept or a write-up under way would put the
+    // words back into a store this had already erased them from. A message sent meanwhile waits.
+    const brain = deps.getBrain();
+    try {
+      await brain?.hold();
+      deps.getArchive?.()?.eraseWaiting(matcher);
+      await deps.getLearner?.()?.settle();
+      return await eraseNow(input);
+    } finally {
+      brain?.release();
+    }
+  }
+
+  function eraseNow(
+    input: Parameters<typeof executeErasureCascade>[0],
+  ): Promise<ErasureCascadeExecutionResult> {
     return executeCryptographicErasure({
       targetIds: input.targetIds,
       ...(input.compartmentId ? { compartmentId: input.compartmentId } : {}),
@@ -954,6 +981,7 @@ export function createSyncConnectorsHandlers(
         brain: deps.getBrain?.() ?? null,
         learner: deps.getLearner?.() ?? null,
         companionState: deps.getCompanionState?.() ?? null,
+        wordPlaces: deps.wordPlaces ?? null,
         encryptedStore: deps.getEncryptedStore?.() ?? null,
       },
     });
@@ -982,6 +1010,7 @@ export function createSyncConnectorsHandlers(
         brain: deps.getBrain?.() ?? null,
         learner: deps.getLearner?.() ?? null,
         companionState: deps.getCompanionState?.() ?? null,
+        wordPlaces: deps.wordPlaces ?? null,
         encryptedStore: deps.getEncryptedStore?.() ?? null,
         dataDir: deps.dataPath,
       },

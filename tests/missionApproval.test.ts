@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApprovalDesk, type ApprovalCard } from "../src/core/missionApproval.ts";
 import { describeFrom, planMission, type StepQuestion } from "../src/core/missionPlan.ts";
+import { commandFacts } from "../src/core/questionFacts.ts";
 
 function question(sensitive = false): StepQuestion {
   const made = planMission(
@@ -160,6 +161,29 @@ describe("putting a mission's step to the user", () => {
     await tick();
     expect(offered[0]?.command).toBe("echo <U+202E>txt.exe && rm -rf /srv/<U+200B>old");
     expect(shown[0]?.card.command).toBe(offered[0]?.command);
+  });
+
+  it("carries the checker's plain facts on every card, and promises nothing without them", async () => {
+    const { desk, shown, offered } = rig();
+    const bare = desk.ask(question(), new AbortController().signal);
+    expect(offered[0]?.facts).toMatchObject({
+      herWords: "Upgrade",
+      undo: { answer: "unknown" },
+      sent: { text: "Yes, to your other PC" },
+      exact: { text: "apt-get -y upgrade" },
+      pcOnly: false,
+    });
+    shown[0]?.answer(true);
+    await bare;
+    const facts = commandFacts(
+      "apt-get -y upgrade",
+      { startsIn: null, home: "/home/kim", elsewhere: "proxmox" },
+      { title: "Run this command?" },
+    );
+    const known = desk.ask({ ...question(true), facts }, new AbortController().signal);
+    expect(desk.allCards()[0]?.facts).toEqual(facts);
+    shown[1]?.answer(false);
+    await known;
   });
 
   it("puts the question up at the PC again when it could not be shown", async () => {

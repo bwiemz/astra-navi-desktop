@@ -1,5 +1,11 @@
 import { randomBytes } from "node:crypto";
+import {
+  applyArchivedErasures,
+  findArchivedErasures,
+  type ArchivedErasures,
+} from "../archivedTurns.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
+import { withoutExcerpt, withoutWhatWasMade } from "./madeOf.ts";
 import {
   compileErasureTokenMatcher,
   inferProvenanceClass,
@@ -30,7 +36,9 @@ import {
   deleteFactsFromDb,
   syncSingleMemoryToDb,
   upsertEdgeRow,
-  upsertFactRow,
+  countVectorRowsOfNotes,
+  deleteRowsOfNotes,
+  upsertFactRows,
   writeReopenedToDb,
 } from "./storage.ts";
 
@@ -150,10 +158,8 @@ export async function invalidateFactMutation(
 
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) {
         upsertEdgeRow(db, ctx.encryptedStore, edge);
       }
@@ -192,10 +198,8 @@ export async function quarantineMutation(
   }
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
     db.settle();
@@ -229,13 +233,13 @@ export async function quarantineByTurnMutation(
   if (ids.length === 0 && touchedEdges.length === 0) return [];
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
+    const touched = new Set(ids);
     db.together(() => {
-      for (const id of ids) {
-        const m = ctx.memories.find((item) => item.id === id);
-        if (m) upsertFactRow(db, ctx.encryptedStore, m, hasWords, hasTrigrams);
-      }
+      upsertFactRows(
+        db,
+        ctx.encryptedStore,
+        ctx.memories.filter((m) => touched.has(m.id)),
+      );
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
     db.settle();
@@ -282,10 +286,8 @@ export async function releaseQuarantineMutation(
   }
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
   }
@@ -792,8 +794,7 @@ function collectMemoryErasureTargets(
   purgeIds: string[];
   matchedMemories: Memory[];
   matchedEdgeCount: number;
-  matchedTurnIds: number[];
-  matchedTurnExcerpts: Array<{ id: string; snippet: string }>;
+  turns: ArchivedErasures;
 } {
   const idSet = new Set((criteria.targetIds ?? []).map((id) => id.trim()).filter(Boolean));
   const comp = criteria.compartmentId?.trim() || null;
@@ -858,41 +859,10 @@ function collectMemoryErasureTargets(
       (matcher.tokens.length > 0 && matcher.matches(`${e.sourceEntity} ${e.relation} ${e.targetEntity}`)),
   ).length;
 
-  const matchedTurnIds: number[] = [];
-  const matchedTurnExcerpts: Array<{ id: string; snippet: string }> = [];
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
-  if (db && matcher.tokens.length > 0 && db.hasTable("turns")) {
-    const enc = db.getEncryptedStore();
-    const allTurns = db.all<{ id: number; said: string; reply: string }>(
-      "SELECT id, said, reply FROM turns",
-    );
-    const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-      if (typeof raw !== "string" || !raw) return "";
-      if (raw.startsWith("enc:v1:")) {
-        if (!enc) return "";
-        try {
-          return enc.openTurnField(raw, id, col);
-        } catch {
-          return "";
-        }
-      }
-      return raw;
-    };
-    for (const row of allTurns) {
-      const said = openTurnCol(row.said, row.id, "said");
-      const reply = openTurnCol(row.reply, row.id, "reply");
-      const hay = `${said} ${reply}`;
-      if (hay.trim() && matcher.matches(hay)) {
-        matchedTurnIds.push(row.id);
-        if (matchedTurnExcerpts.length < 5) {
-          const clean = withoutSecrets(oneLine(said || reply)).slice(0, 120);
-          matchedTurnExcerpts.push({ id: `turn:${row.id}`, snippet: clean });
-        }
-      }
-    }
-  }
+  const turns = db ? findArchivedErasures(db, matcher) : { gone: [], trimmed: [] };
 
-  return { purgeIds, matchedMemories, matchedEdgeCount, matchedTurnIds, matchedTurnExcerpts };
+  return { purgeIds, matchedMemories, matchedEdgeCount, turns };
 }
 
 /**
@@ -924,14 +894,18 @@ export function previewForErasureCascadeQuery(
       snippet: withoutSecrets(oneLine(mem.text)).slice(0, 120),
     });
   }
-  for (const turn of plan.matchedTurnExcerpts) {
+  for (const { id, said, reply } of plan.turns.gone) {
     if (excerpts.length >= 5) break;
-    excerpts.push({ surface: "turn", id: turn.id, snippet: turn.snippet });
+    excerpts.push({
+      surface: "turn",
+      id: `turn:${id}`,
+      snippet: withoutSecrets(oneLine(said || reply)).slice(0, 120),
+    });
   }
   return {
     memoryCount: plan.matchedMemories.length,
     edgeCount: plan.matchedEdgeCount,
-    turnCount: plan.matchedTurnIds.length,
+    turnCount: plan.turns.gone.length,
     memoryIds: plan.matchedMemories.map((m) => m.id),
     excerpts,
   };
@@ -959,6 +933,7 @@ export async function purgeForErasureCascadeMutation(
   const drop = new Set(purgeIds);
   const beforeMem = ctx.memories.length;
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
+  const edgesBefore = ctx.edges;
   ctx.edges = ctx.edges.filter(
     (e) =>
       (e.factId === null || !drop.has(e.factId)) &&
@@ -969,46 +944,35 @@ export async function purgeForErasureCascadeMutation(
         matcher.matches(`${e.sourceEntity} ${e.relation} ${e.targetEntity}`)
       ),
   );
+  const keptEdges = new Set(ctx.edges);
+  const purgedEdgeIds = edgesBefore.filter((e) => !keptEdges.has(e)).map((e) => e.id);
   const removedMemories = beforeMem - ctx.memories.length;
 
   let purgedVectorRows = 0;
   let vacuumed = false;
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
   if (db) {
-    const hasFacts = db.hasTable("memory_facts");
-    const hasEdges = db.hasTable("memory_edges");
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
-    const hasVectors = db.hasTable("memory_vectors");
-    const hasTurnWords = db.hasTable("turn_words");
     db.together(() => {
-      for (const id of purgeIds) {
-        if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
-        if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ? OR id = ?", id, id);
-        if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-        if (hasVectors) {
-          const countRow = db.one<{ c: number }>(
-            "SELECT COUNT(*) AS c FROM memory_vectors WHERE id = ?",
-            id,
-          );
-          purgedVectorRows += Number(countRow?.c ?? 0);
-          db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        }
+      purgedVectorRows += countVectorRowsOfNotes(db, purgeIds);
+      deleteRowsOfNotes(db, purgeIds);
+      if (db.hasTable("memory_edges")) {
+        db.deleteRowsOf("memory_edges", "id", [...purgeIds, ...purgedEdgeIds]);
       }
-      for (const turnId of plan.matchedTurnIds) {
-        db.run("DELETE FROM turns WHERE id = ?", turnId);
-        if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", turnId);
-      }
+      applyArchivedErasures(db, plan.turns);
     });
     vacuumed = db.vacuum();
   }
 
-  if (removedMemories > 0 || purgeIds.length > 0) {
+  // An edge can match where no note does: while the file still names it, it is back at the next
+  // start. So is a note that an earlier try, or a forget, took out of memory only.
+  const fileChanges =
+    removedMemories > 0 || purgeIds.length > 0 || purgedEdgeIds.length > 0 || ctx.unsaved;
+  if (fileChanges) {
     dropFromReviews(ctx.memories, purgeIds);
     await ctx.persist();
-    await ctx.purgeBackups();
   }
+  const { gone, trimmed } = plan.turns;
+  if (fileChanges || gone.length > 0 || trimmed.length > 0) await ctx.purgeBackups();
 
   return {
     purgedMemoryIds: purgeIds,
@@ -1054,31 +1018,104 @@ function restoreSetAsideByCut(
   return reopened;
 }
 
-/** Removes memories newly created on or after `sinceIso` and returns their IDs. */
+/**
+ * Before notes are taken back that had taken the place of others by themselves ("editor: Zed"
+ * after "editor: VS Code"): those hold again. In memory only, as `restoreSetAsideByCut`.
+ */
+function restoreSupersededBy(ctx: MemoryStoreContext, drop: ReadonlySet<string>): ReopenedNote[] {
+  const reopened: ReopenedNote[] = [];
+  for (const memory of ctx.memories) {
+    const closedAt = memory.validUntil ?? null;
+    if (closedAt === null || memory.setAside || drop.has(memory.id)) continue;
+    if (!memory.supersededById || !drop.has(memory.supersededById)) continue;
+    memory.validUntil = null;
+    memory.invalidatedByEpisodeId = null;
+    delete memory.supersededById;
+    const edges = ctx.edges.filter((e) => e.factId === memory.id && e.validUntil === closedAt);
+    for (const edge of edges) {
+      edge.validUntil = null;
+      edge.invalidatedByEpisodeId = null;
+    }
+    reopened.push({ memory, cause: undefined, edges });
+  }
+  return reopened;
+}
+
+/**
+ * Takes out of her notes what was made of a message said between `sinceIso` and `untilMs`, and
+ * returns the ids of those that went or lost some of it.
+ */
 export async function forgetCreatedSinceMutation(
   ctx: MemoryStoreContext,
   sinceIso: string,
+  untilMs = Number.POSITIVE_INFINITY,
 ): Promise<string[]> {
   ctx.assertWritable();
   const cutoff = Date.parse(sinceIso);
   if (!Number.isFinite(cutoff)) return [];
-  const removedIds = ctx.memories
-    .filter((mem) => {
-      const createdMs = Date.parse(mem.createdAt);
-      return Number.isFinite(createdMs) && createdMs >= cutoff;
-    })
-    .map((mem) => mem.id);
-  if (removedIds.length === 0) return [];
+  const removedIds: string[] = [];
+  const changedIds: string[] = [];
+  for (const mem of ctx.memories) {
+    const left = withoutWhatWasMade(mem, cutoff, untilMs);
+    if (left === "gone") removedIds.push(mem.id);
+    else if (left === "less") changedIds.push(mem.id);
+  }
+  if (removedIds.length === 0 && changedIds.length === 0) {
+    // An earlier try took them out of memory and could not save that.
+    if (ctx.unsavedForget) await saveForgotten(ctx);
+    return [];
+  }
   const drop = new Set(removedIds);
   // The restore and the drop happen together, with no wait between them: a save or a forget
   // made meanwhile is neither lost nor undone, and no write has both notes standing.
-  const reopened = restoreSetAsideByCut(ctx, drop, cutoff);
+  const reopened = [
+    ...restoreSetAsideByCut(ctx, drop, cutoff),
+    ...restoreSupersededBy(ctx, drop),
+  ];
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
-  deleteFactsFromDb(ctx, removedIds, reopened);
   dropFromReviews(ctx.memories, removedIds);
+  ctx.unsavedForget = {
+    ids: [...(ctx.unsavedForget?.ids ?? []), ...removedIds],
+    changed: [...(ctx.unsavedForget?.changed ?? []), ...changedIds],
+    reopened: [...(ctx.unsavedForget?.reopened ?? []), ...reopened],
+  };
+  await saveForgotten(ctx);
+  return [...removedIds, ...changedIds];
+}
+
+/**
+ * Takes the lines of talk said until then off her notes, which otherwise stay as they are, and
+ * returns them.
+ */
+export async function forgetExcerptsMutation(
+  ctx: MemoryStoreContext,
+  untilMs: number,
+): Promise<string[]> {
+  ctx.assertWritable();
+  const taken: string[] = [];
+  const changed: string[] = [];
+  for (const note of ctx.memories) {
+    const excerpt = withoutExcerpt(note, untilMs);
+    if (excerpt === null) continue;
+    taken.push(excerpt);
+    changed.push(note.id);
+  }
+  if (changed.length > 0) {
+    const { ids = [], changed: before = [], reopened = [] } = ctx.unsavedForget ?? {};
+    ctx.unsavedForget = { ids, changed: [...before, ...changed], reopened };
+  }
+  if (ctx.unsavedForget) await saveForgotten(ctx);
+  return taken;
+}
+
+async function saveForgotten(ctx: MemoryStoreContext): Promise<void> {
+  const { ids = [], changed = [], reopened = [] } = ctx.unsavedForget ?? {};
+  const less = ctx.memories.filter((note) => changed.includes(note.id));
+  deleteFactsFromDb(ctx, ids, reopened, less);
   await ctx.releaseOrphanedHolds();
   await ctx.persist();
+  if (ctx.unsaved) throw new Error("The second copy of her notes is in use by another program.");
   await ctx.purgeBackups();
-  return removedIds;
+  ctx.unsavedForget = null;
 }

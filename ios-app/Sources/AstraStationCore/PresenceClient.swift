@@ -1,13 +1,35 @@
 import CryptoKit
 import Foundation
 
-/// Wire request body for `POST /api/phone/presence` matching the Companion API Contract.
+/// Whether the phone is at home, worked out on the phone. What it looks at (the router, the one
+/// chosen as home, the PC's Bluetooth) stays there: only the answer is ever sent.
+public enum HomeCheck {
+    /// - Parameters:
+    ///   - router: what `PresenceClient.hashBSSID` makes of the router the phone is connected to.
+    ///     Nil when iOS doesn't name it.
+    ///   - home: the same of the router chosen as home. Nil while none is: any Wi-Fi counts then.
+    /// - Returns: `.unknown` when the phone can't tell. Nothing is sent then: a PC that locks when
+    ///   its owner is away must not be told so by a guess.
+    public static func state(
+        isOnWifi: Bool,
+        router: String?,
+        home: String?,
+        isPCNear: Bool
+    ) -> PresenceState {
+        if isPCNear { return .home }
+        guard isOnWifi else { return .away }
+        guard let home, !home.isEmpty else { return .home }
+        guard let router else { return .unknown }
+        return router == home ? .home : .away
+    }
+}
+
+/// Wire request body for `POST /api/phone/presence` matching the Companion API Contract. This is
+/// all the PC is told: the switch in the app, `README.md` and `docs/PRIVACY_POLICY.md` list it.
 public struct PresenceReportPayload: Codable, Equatable, Sendable {
     public let state: PresenceState
     public let source: PresenceSource
     public let deviceName: String
-    /// SHA-256 hex digest of the normalized Wi-Fi BSSID (never raw SSID or plaintext MAC).
-    public let bssidHash: String?
     /// Epoch milliseconds when the reading was observed.
     public let timestamp: Int64
     public let immediate: Bool?
@@ -16,14 +38,12 @@ public struct PresenceReportPayload: Codable, Equatable, Sendable {
         state: PresenceState,
         source: PresenceSource,
         deviceName: String,
-        bssidHash: String? = nil,
         timestamp: Int64,
         immediate: Bool? = nil
     ) {
         self.state = state
         self.source = source
         self.deviceName = deviceName
-        self.bssidHash = bssidHash
         self.timestamp = timestamp
         self.immediate = immediate
     }
@@ -35,7 +55,6 @@ public struct PresenceReportPayload: Codable, Equatable, Sendable {
             "deviceName": deviceName,
             "timestamp": timestamp,
         ]
-        if let bssidHash { obj["bssidHash"] = bssidHash }
         if let immediate { obj["immediate"] = immediate }
         return obj
     }
@@ -111,8 +130,8 @@ public enum PresenceReportOutcome: Equatable, Sendable {
     case unreachable(String)
 }
 
-/// Sends Home/Away Wi-Fi & Bluetooth presence updates to `POST /api/phone/presence` over a
-/// TLS-pinned session with client-side BSSID hashing and duplicate-report suppression.
+/// Sends Home/Away presence updates to `POST /api/phone/presence` over a TLS-pinned session, with
+/// duplicate-report suppression.
 public actor PresenceClient {
     private let minRepeatIntervalMs: Int64
     private var lastSentState: PresenceState?
@@ -122,8 +141,9 @@ public actor PresenceClient {
         self.minRepeatIntervalMs = max(0, minRepeatIntervalMs)
     }
 
-    /// Normalizes a Wi-Fi BSSID (`AA:BB:CC:DD:EE:FF`) and returns its 64-hex SHA-256 digest.
-    /// Raw BSSIDs and SSIDs never leave the device.
+    /// Normalizes a Wi-Fi BSSID (`AA:BB:CC:DD:EE:FF`) and returns its 64-hex SHA-256 digest: what
+    /// the phone keeps of the home router and compares (`HomeCheck`). It never leaves the phone.
+    /// Whoever has the hash can find the address again, so it is no less private than that.
     public static func hashBSSID(_ rawBssid: String) -> String? {
         let trimmed = rawBssid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
@@ -151,8 +171,6 @@ public actor PresenceClient {
         state: PresenceState,
         source: PresenceSource,
         deviceName: String,
-        rawBssid: String? = nil,
-        bssidHash: String? = nil,
         timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         immediate: Bool? = nil,
         using credentialsSource: any StationSessionSource,
@@ -176,12 +194,10 @@ public actor PresenceClient {
             deviceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
         )
         let effectiveName = cleanName.isEmpty ? "iPhone" : cleanName
-        let resolvedHash = bssidHash ?? rawBssid.flatMap(Self.hashBSSID)
         let payload = PresenceReportPayload(
             state: state,
             source: source,
             deviceName: effectiveName,
-            bssidHash: resolvedHash,
             timestamp: timestampMs,
             immediate: immediate
         )

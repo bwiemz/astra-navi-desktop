@@ -4,3 +4,4 @@ package-lock.json
 phone-app/build
 evals/results/*
 !evals/results/README.md
+src/renderer/src/tokens.css

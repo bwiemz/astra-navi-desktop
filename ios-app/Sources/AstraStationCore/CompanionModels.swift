@@ -108,6 +108,8 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
     public let missionResume: Bool?
     public let kind: String?
     public let category: String?
+    /// What the PC has checked about it; nil from a PC that does not say.
+    public let facts: QuestionFacts?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -125,6 +127,7 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         case missionResume
         case kind
         case category
+        case facts
     }
 
     public init(
@@ -142,7 +145,8 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         sensitive: Bool? = nil,
         missionResume: Bool? = nil,
         kind: String? = nil,
-        category: String? = nil
+        category: String? = nil,
+        facts: QuestionFacts? = nil
     ) {
         self.id = id
         self.mission = mission
@@ -159,6 +163,29 @@ public struct ApprovalCard: Codable, Identifiable, Equatable, Sendable {
         self.missionResume = missionResume
         self.kind = kind
         self.category = category
+        self.facts = facts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let checked = QuestionFacts.on(c, forKey: .facts)
+        id = try c.decode(String.self, forKey: .id)
+        mission = try c.decode(String.self, forKey: .mission)
+        missionId = try c.decode(String.self, forKey: .missionId)
+        step = try c.decode(Int.self, forKey: .step)
+        steps = try c.decode(Int.self, forKey: .steps)
+        title = try c.decode(String.self, forKey: .title)
+        whereLocation = try c.decode(String.self, forKey: .whereLocation)
+        command = try c.decode(String.self, forKey: .command)
+        reason = try c.decode(String.self, forKey: .reason)
+        askedAt = try c.decode(String.self, forKey: .askedAt)
+        let marked = try c.decodeIfPresent(Bool.self, forKey: .pcOnly)
+        pcOnly = checked.onlyAtPC ? true : marked
+        sensitive = try c.decodeIfPresent(Bool.self, forKey: .sensitive)
+        missionResume = try c.decodeIfPresent(Bool.self, forKey: .missionResume)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        facts = checked.facts
     }
 
     /// Fail-closed PC-only classification matching desktop `isPcOnlyApprovalCard`.
@@ -655,6 +682,9 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
     public let queuedNotifications: Int
     public let presenceState: PresenceState
     public let updatedAt: Date
+    /// On the watch: the certificate fingerprint of the PC all of this is from. Public pairing
+    /// metadata, never a secret.
+    public var station: String?
 
     enum CodingKeys: String, CodingKey {
         case mood
@@ -676,6 +706,7 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         case queuedNotifications
         case presenceState
         case updatedAt
+        case station
     }
 
     public init(
@@ -789,6 +820,7 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         queuedNotifications = try c.decodeIfPresent(Int.self, forKey: .queuedNotifications) ?? 0
         presenceState = try c.decodeIfPresent(PresenceState.self, forKey: .presenceState) ?? .unknown
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        station = try c.decodeIfPresent(String.self, forKey: .station)
     }
 
     /// Reads the last non-secret widget snapshot from the given `UserDefaults` suite.
@@ -799,6 +831,39 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
             return CompanionWidgetSnapshot(displayStatus: .offline)
         }
         return decoded
+    }
+
+    /// The same news with another time.
+    public func at(_ date: Date) -> CompanionWidgetSnapshot {
+        var same = CompanionWidgetSnapshot(
+            mood: mood,
+            displayStatus: displayStatus,
+            activeMissionTitle: activeMissionTitle,
+            activeMissionDoneSteps: activeMissionDoneSteps,
+            activeMissionTotalSteps: activeMissionTotalSteps,
+            pendingApprovalsCount: pendingApprovalsCount,
+            pendingRecoveryCount: pendingRecoveryCount,
+            pendingRecoveryPcOnly: pendingRecoveryPcOnly,
+            pendingRecoveryStepNumber: pendingRecoveryStepNumber,
+            pendingRecoveryAttempt: pendingRecoveryAttempt,
+            pendingRecoveryMaxAttempts: pendingRecoveryMaxAttempts,
+            pendingHandoffTitle: pendingHandoffTitle,
+            pendingHandoffTicketId: pendingHandoffTicketId,
+            dndActive: dndActive,
+            gameName: gameName,
+            unreadNotifications: unreadNotifications,
+            queuedNotifications: queuedNotifications,
+            presenceState: presenceState,
+            updatedAt: date
+        )
+        same.station = station
+        return same
+    }
+
+    /// Whether a widget has something else to show than for `other`. The system allows a widget
+    /// only so many reloads a day; the same news again is not worth one.
+    public func isNews(after other: CompanionWidgetSnapshot) -> Bool {
+        at(other.updatedAt) != other
     }
 
     /// Persists the non-secret snapshot (never contains tokens, sessions, or approval commands).

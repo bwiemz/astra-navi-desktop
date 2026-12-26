@@ -1,5 +1,5 @@
-/** Structured PC commands, Mission Inbox rendering, pinned missions, traces, and approval cards. */
-export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structured PC commands (/api/command) -----
+/** Commands for the PC, her tasks, and what she did for a reply. */
+export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- commands for the PC (/api/command) -----
   function clearCommandConfirm() {
     if (pendingCommandConfirm) clearTimeout(pendingCommandConfirm.wake);
     pendingCommandConfirm = null;
@@ -21,7 +21,7 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
   function dispatchStationCommand(cmd, args, approvalToken) {
     if (!token || !session) return;
     if (commandRun) commandRun.disabled = true;
-    if (commandNote) commandNote.textContent = "Running " + cmd + "…";
+    if (commandNote) commandNote.textContent = "Running " + cmd;
     var bodyPayload = { command: cmd, args: args || {} };
     if (approvalToken) bodyPayload.approvalToken = approvalToken;
     post("/api/command", bodyPayload, true)
@@ -32,10 +32,10 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
           var digest = String(result.data.actionDigest || "");
           var summary = String(result.data.summary || cmd);
           if (commandConfirmDigest) {
-            commandConfirmDigest.textContent = "Confirm action (digest " + digest.slice(0, 12) + "…)";
+            commandConfirmDigest.textContent = "Its mark: " + digest.slice(0, 12);
           }
           if (commandConfirmText) {
-            commandConfirmText.textContent = "Confirm running on your PC: " + summary;
+            commandConfirmText.textContent = "This runs on your PC: " + summary;
           }
           if (commandConfirm) commandConfirm.hidden = false;
           if (commandConfirmOk) commandConfirmOk.disabled = true;
@@ -52,12 +52,12 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
             confirmEntry.ready = true;
             if (commandConfirmOk) commandConfirmOk.disabled = false;
           }, CARD_WAKES_MS);
-          if (commandNote) commandNote.textContent = "Tap Confirm action to run " + cmd + ".";
+          if (commandNote) commandNote.textContent = "Nothing runs until you say so.";
           return;
         }
         clearCommandConfirm();
         if (result.status === 202 || result.status === 200) {
-          if (commandNote) commandNote.textContent = cmd + ": completed.";
+          if (commandNote) commandNote.textContent = cmd + ": done.";
           if (commandOutput) {
             var shown = result.data && result.data.result !== undefined ? result.data.result : result.data;
             commandOutput.textContent = JSON.stringify(shown, null, 2);
@@ -66,7 +66,7 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
           return;
         }
         if (commandNote) {
-          commandNote.textContent = (result.data && result.data.error) || "Command failed (" + result.status + ").";
+          commandNote.textContent = (result.data && result.data.error) || "That did not work. Try again.";
         }
       })
       .catch(function () {
@@ -98,12 +98,12 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
         try {
           var parsed = JSON.parse(rawArgs);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            if (commandNote) commandNote.textContent = "Arguments must be a JSON object.";
+            if (commandNote) commandNote.textContent = "What it needs must be written as a JSON object.";
             return;
           }
           parsedArgs = parsed;
         } catch (e) {
-          if (commandNote) commandNote.textContent = "Arguments must be valid JSON.";
+          if (commandNote) commandNote.textContent = "What it needs is not valid JSON.";
           return;
         }
       }
@@ -114,7 +114,7 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
   if (commandConfirmCancel) {
     commandConfirmCancel.addEventListener("click", function () {
       clearCommandConfirm();
-      if (commandNote) commandNote.textContent = "Command cancelled.";
+      if (commandNote) commandNote.textContent = "Not run.";
     });
   }
 
@@ -127,287 +127,308 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
     });
   }
 
+  // ----- her tasks -----
+  function taskWords(state) {
+    var known = WORDS.task[String(state || "")];
+    return known ? known.name : "";
+  }
+  function lastTaskId() {
+    return inboxState && inboxState.lastActionableTaskId ? String(inboxState.lastActionableTaskId) : undefined;
+  }
+  function isOpenState(state) { return state === "running" || state === "waiting_decision"; }
+  function pinnedOpen() {
+    return Boolean(pinned) && pinned.state !== "completed" && pinned.state !== "cancelled";
+  }
+
+  // The one task worth a line above the message box: the one of this phone, else the one
+  // she is working on.
+  function runningTask() {
+    if (pinnedOpen()) return { title: String(pinned.title || "A task"), words: stepWords(pinned) };
+    var now = inboxState && inboxState.activeObjective;
+    if (!now || !isOpenState(now.status)) return null;
+    return { title: String(now.title || "A task"), words: String(now.progress || "") || taskWords(now.status) };
+  }
+
+  function syncTasks() {
+    var items = inboxState && Array.isArray(inboxState.items) ? inboxState.items : [];
+    var open = items.filter(function (item) { return isOpenState(item.status); }).length;
+    var counted = pinnedOpen() && !items.some(function (item) { return sameTask(item); }) ? open + 1 : open;
+    setWords(tasksCount, counted > 0 ? String(counted) : "None");
+    tasksNone.hidden = !pinnedBox.hidden || !inboxBox.hidden || !inboxDecisionBox.hidden;
+    syncHerStatus();
+    syncStrip();
+  }
+
+  // The pinned mission is in the inbox too; it is shown once.
+  function sameTask(item) {
+    return Boolean(pinned) && Boolean(item) && String(item.missionId || "") === String(pinned.id);
+  }
+
+  function trackItem(state, title, under) {
+    var li = document.createElement("li");
+    var kind = state === "done" ? "done" : state === "running" ? "busy" : state === "asking" ? "now"
+      : state === "failed" ? "bad" : "later";
+    li.className = kind;
+    var spot = piece("span", "mark", "");
+    if (kind !== "later") {
+      spot.appendChild(icon({ done: "check", busy: "busy", now: "ask", bad: "warn" }[kind], "i-s"));
+    }
+    li.appendChild(spot);
+    li.appendChild(piece("b", "", title));
+    if (under) li.appendChild(piece("span", "sub", under));
+    return li;
+  }
+
   function renderMissionInbox(inbox) {
     inboxState = inbox && typeof inbox === "object" ? inbox : null;
-    if (!inboxBox) return;
-    var obj = inboxState && inboxState.activeObjective ? inboxState.activeObjective : null;
+    var now = inboxState && inboxState.activeObjective ? inboxState.activeObjective : null;
     var verified = inboxState && Array.isArray(inboxState.verifiedOutcomes) ? inboxState.verifiedOutcomes : [];
-    var decision = inboxState && inboxState.nextDecision ? inboxState.nextDecision : null;
-    var recoveries = inboxState && Array.isArray(inboxState.recoveryProposals)
-      ? inboxState.recoveryProposals.filter(function (p) {
-          return p && typeof p === "object" && (!p.status || p.status === "pending");
+    var items = inboxState && Array.isArray(inboxState.items) ? inboxState.items : [];
+    var proposals = inboxState && Array.isArray(inboxState.recoveryProposals)
+      ? inboxState.recoveryProposals.filter(function (one) {
+          return one && typeof one === "object" && (!one.status || one.status === "pending");
         })
       : [];
-    var items = inboxState && Array.isArray(inboxState.items) ? inboxState.items : [];
-    if (!obj && verified.length === 0 && !decision && recoveries.length === 0 && items.length === 0) {
-      inboxBox.hidden = true;
-      if (inboxTitle) inboxTitle.textContent = "";
-      if (inboxMeta) inboxMeta.textContent = "";
-      if (inboxSummary) { inboxSummary.textContent = ""; inboxSummary.hidden = true; }
-      if (inboxVerified) inboxVerified.textContent = "";
-      if (inboxVerifiedBox) inboxVerifiedBox.hidden = true;
-      if (inboxRecoveryBox) { inboxRecoveryBox.textContent = ""; inboxRecoveryBox.hidden = true; }
-      if (inboxDecisionPrompt) inboxDecisionPrompt.textContent = "";
-      if (inboxDecisionActions) inboxDecisionActions.textContent = "";
-      if (inboxDecisionBox) inboxDecisionBox.hidden = true;
-      if (inboxNote) inboxNote.textContent = "";
+
+    // What she would like to try after a step went wrong is a question like any other.
+    var asked = {};
+    proposals.forEach(function (one) {
+      asked["recovery-" + String(one.proposalId || "").trim()] = true;
+      showRecovery(one);
+    });
+    cardOrder.slice().forEach(function (id) {
+      if (id.indexOf("recovery-") === 0 && !asked[id] && !cards[id].busy && !cards[id].done) removeCard(id);
+    });
+    renderDecision(inboxState && inboxState.nextDecision ? inboxState.nextDecision : null);
+
+    var showNow = Boolean(now) && !sameTask(now);
+    inboxNow.hidden = !showNow;
+    setWords(inboxTitle, showNow ? String(now.title || "A task") : "");
+    setWords(inboxMeta, showNow
+      ? taskWords(now.status) + (now.progress ? ", " + String(now.progress) : "") : "");
+    setWords(inboxSummary, showNow && now.summary ? String(now.summary) : "");
+    inboxSummary.hidden = !inboxSummary.textContent;
+
+    inboxVerified.textContent = "";
+    verified.slice(0, 6).forEach(function (one) {
+      inboxVerified.appendChild(trackItem("done", String(one.label || "Done"), one.detail ? String(one.detail) : ""));
+    });
+    inboxVerifiedBox.hidden = verified.length === 0;
+
+    var others = items.filter(function (item) {
+      return item && !sameTask(item) && !(now && item.taskId === now.taskId);
+    }).slice(0, 8);
+    inboxMore.textContent = "";
+    others.forEach(function (item) {
+      var state = item.status === "completed" ? "done" : item.status === "running" ? "running"
+        : item.status === "waiting_decision" ? "asking" : item.status === "failed" ? "failed" : "later";
+      inboxMore.appendChild(trackItem(state, String(item.title || "A task"),
+        taskWords(item.status) + (item.progress ? ", " + String(item.progress) : "")));
+    });
+    inboxMoreBox.hidden = others.length === 0;
+
+    var anything = Boolean(now) || verified.length > 0 || items.length > 0;
+    if (!anything) inboxNote.textContent = "";
+    inboxBox.hidden = !anything;
+    inboxStop.hidden = !(now && isOpenState(now.status)) || sameTask(now);
+    inboxUndo.hidden = !lastTaskId();
+    syncTasks();
+  }
+
+  // Something she wants to know about a task that is no step to allow. One that is asked as
+  // a question already is not asked twice.
+  function renderDecision(decision) {
+    var asked = decision && [decision.id, decision.approvalId, decision.proposalId ? "recovery-" + decision.proposalId : ""]
+      .some(function (id) { return Boolean(id && cards[String(id)]); });
+    var shown = decision && decision.prompt && !decision.proposalId && !asked ? decision : null;
+    var key = shown ? String(shown.id) + String(shown.prompt) : "";
+    if (inboxDecisionBox.dataset.key === key) return;
+    inboxDecisionBox.dataset.key = key;
+    inboxDecisionActions.textContent = "";
+    inboxDecisionPrompt.textContent = shown ? String(shown.prompt) : "";
+    inboxDecisionBox.hidden = !shown;
+    if (!shown) return;
+    if (shown.pcOnly === true || shown.sensitive === true) {
+      inboxDecisionActions.appendChild(piece("p", "sub", WORDS.ask.answerAtPc + ". " + WORDS.ask.onlyAtPc));
       return;
     }
-
-    if (inboxTitle) inboxTitle.textContent = obj ? String(obj.title || "Current objective") : "Mission Inbox";
-    if (inboxMeta) {
-      inboxMeta.textContent = obj
-        ? String(obj.status || "") + (obj.progress ? " · " + String(obj.progress) : "")
-        : String(items.length) + " item" + (items.length === 1 ? "" : "s");
-    }
-    if (inboxSummary) {
-      var sumText = obj && obj.summary ? String(obj.summary) : "";
-      inboxSummary.textContent = sumText;
-      inboxSummary.hidden = !sumText;
-    }
-
-    if (inboxVerified && inboxVerifiedBox) {
-      inboxVerified.textContent = "";
-      verified.slice(0, 6).forEach(function (v) {
-        var li = document.createElement("li");
-        var label = String(v.label || "Verified");
-        var detail = v.detail ? " — " + String(v.detail) : "";
-        li.textContent = label + detail;
-        inboxVerified.appendChild(li);
+    var options = Array.isArray(shown.options) && shown.options.length > 0 ? shown.options : ["Yes", "No"];
+    var shownAt = Date.now();
+    function no(option) { return /^(deny|cancel|no|reject|stop)$/i.test(String(option).trim()); }
+    // The answers stand in the order of every other question: no on the left.
+    options.slice().sort(function (a, b) { return Number(no(b)) - Number(no(a)); }).forEach(function (option) {
+      var choice = button("btn", String(option));
+      choice.addEventListener("click", function () {
+        if (Date.now() - shownAt < CARD_WAKES_MS) return;
+        actMissionInbox({
+          action: "decide",
+          taskId: shown.taskId || lastTaskId(),
+          decisionId: shown.id,
+          allow: !no(option),
+          option: String(option)
+        });
       });
-      inboxVerifiedBox.hidden = verified.length === 0;
-    }
-
-    var renderedRecoveryIds = {};
-    if (inboxRecoveryBox) {
-      inboxRecoveryBox.textContent = "";
-      recoveries.forEach(function (prop) {
-        var propId = String(prop.proposalId || "").trim();
-        if (!propId) return;
-        renderedRecoveryIds[propId] = true;
-        var isPcOnly = Boolean(prop.pcOnly === true || prop.sensitive === true);
-        var stepNum = Math.max(1, Number(prop.stepNumber) || 1);
-        var attemptNum = Math.max(1, Math.min(2, Number(prop.recoveryAttempt) || 1));
-        var maxAtt = Math.max(1, Math.min(2, Number(prop.maxAttempts) || 2));
-
-        var card = document.createElement("article");
-        card.className = isPcOnly ? "inbox-recovery-card ask-pc-only" : "inbox-recovery-card";
-        card.dataset.proposalId = propId;
-        if (isPcOnly) card.dataset.pcOnly = "yes";
-
-        card.appendChild(piece(
-          "p",
-          "inbox-recovery-head",
-          "Step " + stepNum + " failed — Approve revised step? (Attempt " + attemptNum + "/" + maxAtt + ")"
-        ));
-        if (prop.failedStepTitle) {
-          card.appendChild(piece("p", "inbox-recovery-failed", "Failed step: " + String(prop.failedStepTitle)));
-        }
-        if (prop.failureReason) {
-          card.appendChild(piece("p", "inbox-recovery-reason", "Reason: " + String(prop.failureReason)));
-        }
-        var toolSuffix = prop.proposedToolName ? " (" + String(prop.proposedToolName) + ")" : "";
-        card.appendChild(piece(
-          "p",
-          "inbox-recovery-tool",
-          "Revised step: " + String(prop.proposedStepTitle || "Revised step") + toolSuffix
-        ));
-        if (prop.proposedCommandPreview) {
-          card.appendChild(piece("pre", "pinned-cmd inbox-recovery-preview", String(prop.proposedCommandPreview)));
-        }
-
-        var actionsRow = document.createElement("div");
-        actionsRow.className = "inbox-recovery-actions";
-        if (isPcOnly) {
-          card.appendChild(piece("p", "ask-pc-only-badge", "Approve on PC only"));
-          var pcOnlyBtn = piece("button", "", "Approve on PC only");
-          pcOnlyBtn.type = "button";
-          pcOnlyBtn.disabled = true;
-          actionsRow.appendChild(pcOnlyBtn);
-          card.appendChild(actionsRow);
-          card.appendChild(piece(
-            "p",
-            "inbox-recovery-note",
-            "Approve on PC only. Sensitive, key, or mission-resume recovery actions must be approved directly on your PC."
-          ));
-        } else {
-          var approveBtn = piece("button", "", "Approve revised step");
-          approveBtn.type = "button";
-          approveBtn.addEventListener("click", function () {
-            actMissionInbox({
-              action: "decide_recovery",
-              proposalId: propId,
-              taskId: prop.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
-              allow: true
-            });
-          });
-          var denyBtn = piece("button", "quiet", "Deny");
-          denyBtn.type = "button";
-          denyBtn.addEventListener("click", function () {
-            actMissionInbox({
-              action: "decide_recovery",
-              proposalId: propId,
-              taskId: prop.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
-              allow: false
-            });
-          });
-          actionsRow.appendChild(approveBtn);
-          actionsRow.appendChild(denyBtn);
-          card.appendChild(actionsRow);
-          var freshOk = isFreshAuthActive();
-          var stepUpPill = piece(
-            "p",
-            "inbox-recovery-stepup",
-            freshOk
-              ? "Biometric step-up active (<= 5m)"
-              : "Requires <= 5m biometric or sign-in step-up"
-          );
-          stepUpPill.dataset.fresh = freshOk ? "yes" : "no";
-          card.appendChild(stepUpPill);
-        }
-        inboxRecoveryBox.appendChild(card);
-      });
-      inboxRecoveryBox.hidden = recoveries.length === 0;
-    }
-
-    if (inboxDecisionBox && inboxDecisionPrompt && inboxDecisionActions) {
-      inboxDecisionActions.textContent = "";
-      var decisionCoveredByRecovery = Boolean(
-        decision && (
-          (decision.proposalId && renderedRecoveryIds[String(decision.proposalId)]) ||
-          (decision.id && renderedRecoveryIds[String(decision.id)])
-        )
-      );
-      if (decision && decision.prompt && !decisionCoveredByRecovery) {
-        inboxDecisionPrompt.textContent = String(decision.prompt);
-        if (decision.pcOnly === true || decision.sensitive === true) {
-          var disabledPcBtn = piece("button", "", "Approve on PC only");
-          disabledPcBtn.type = "button";
-          disabledPcBtn.disabled = true;
-          inboxDecisionActions.appendChild(disabledPcBtn);
-        } else {
-          var opts = Array.isArray(decision.options) && decision.options.length > 0
-            ? decision.options
-            : ["Approve", "Deny"];
-          opts.forEach(function (opt, idx) {
-            var btn = piece("button", idx === 0 ? "" : "quiet", String(opt));
-            btn.type = "button";
-            btn.addEventListener("click", function () {
-              var isDeny = /^(deny|cancel|no|reject|stop)$/i.test(String(opt).trim());
-              actMissionInbox({
-                action: "decide",
-                taskId: decision.taskId || (inboxState && inboxState.lastActionableTaskId) || undefined,
-                decisionId: decision.id,
-                allow: !isDeny,
-                option: String(opt)
-              });
-            });
-            inboxDecisionActions.appendChild(btn);
-          });
-        }
-        inboxDecisionBox.hidden = false;
-      } else {
-        inboxDecisionPrompt.textContent = "";
-        inboxDecisionBox.hidden = true;
-      }
-    }
-
-    inboxBox.hidden = false;
+      inboxDecisionActions.appendChild(choice);
+    });
   }
 
   function actMissionInbox(payload) {
     if (!token || !session) return;
-    if (inboxNote) inboxNote.textContent = "";
-    if (inboxWhere) inboxWhere.disabled = true;
-    if (inboxStop) inboxStop.disabled = true;
-    if (inboxUndo) inboxUndo.disabled = true;
+    inboxNote.textContent = "";
+    inboxWhere.disabled = inboxStop.disabled = inboxUndo.disabled = true;
     post("/api/mission/inbox/act", payload, true)
       .then(function (result) {
         if (refused(result.status, result.data, function () { actMissionInbox(payload); })) return;
         if (result.status === 403 && result.data && result.data.error === "pc-only-approval") {
-          if (inboxNote) inboxNote.textContent = String(result.data.reason || "Approve on PC only.");
+          inboxNote.textContent = String(result.data.reason || WORDS.ask.onlyAtPc);
           return;
         }
         if (result.data && (result.data.inbox || result.data.snapshot)) {
           renderMissionInbox(result.data.inbox || result.data.snapshot);
         }
         var msg = (result.data && (result.data.message || result.data.error))
-          || (result.status === 200 ? "Updated." : "Action failed.");
-        if (inboxNote) inboxNote.textContent = String(msg);
+          || (result.status === 200 ? "Done." : "That did not work. Try again.");
+        inboxNote.textContent = String(msg);
       })
-      .catch(function () {
-        if (inboxNote) inboxNote.textContent = NO_ANSWER;
-      })
-      .then(function () {
-        if (inboxWhere) inboxWhere.disabled = false;
-        if (inboxStop) inboxStop.disabled = false;
-        if (inboxUndo) inboxUndo.disabled = false;
-      });
+      .catch(function () { inboxNote.textContent = NO_ANSWER; })
+      .then(function () { inboxWhere.disabled = inboxStop.disabled = inboxUndo.disabled = false; });
+  }
+  inboxWhere.addEventListener("click", function () {
+    actMissionInbox({ action: "where_were_we", taskId: lastTaskId() });
+  });
+  inboxStop.addEventListener("click", function () {
+    actMissionInbox({ action: "stop", taskId: lastTaskId() });
+  });
+  inboxUndo.addEventListener("click", function () {
+    actMissionInbox({ action: "undo", taskId: lastTaskId() });
+  });
+
+  function stepWords(mission) {
+    var steps = Array.isArray(mission.steps) ? mission.steps : [];
+    var done = steps.filter(function (step) { return step.state === "done" || step.state === "skipped"; }).length;
+    var words = taskWords(mission.state);
+    return steps.length > 0 ? words + ", " + done + " of " + steps.length + " steps done" : words;
+  }
+
+  var STEP_WORDS = {
+    asking: WORDS.task.awaiting_approval.name, running: WORDS.task.running.name,
+    failed: WORDS.task.failed.name, skipped: "Left out"
+  };
+
+  function calmPinnedStop() {
+    pinnedStop.dataset.sure = "";
+    pinnedStop.textContent = WORDS.act.stopTask;
   }
 
   function renderPinned(mission) {
-    if (!mission || !mission.id) {
-      pinnedId = null;
-      pinnedBox.hidden = true;
-      pinnedTitle.textContent = "";
-      pinnedMeta.textContent = "";
-      pinnedGoal.hidden = true;
-      pinnedWake.hidden = true;
-      pinnedIssue.hidden = true;
-      pinnedSteps.textContent = "";
-      pinnedThread.textContent = "";
-      steerForm.hidden = true;
-      pinnedStop.hidden = true;
-      pinnedStop.dataset.sure = "";
-      pinnedStop.textContent = "Stop mission";
-      pinnedNote.textContent = "";
-      return;
-    }
-    pinnedId = String(mission.id);
-    var steps = Array.isArray(mission.steps) ? mission.steps : [];
-    var doneCount = 0;
-    steps.forEach(function (s) { if (s.state === "done") doneCount += 1; });
-    pinnedTitle.textContent = String(mission.title || "Mission");
-    pinnedMeta.textContent = String(mission.state || "") + " (" + doneCount + "/" + steps.length + ")";
-    if (mission.goal) { pinnedGoal.textContent = "Goal: " + String(mission.goal); pinnedGoal.hidden = false; }
-    else { pinnedGoal.hidden = true; }
-    if (mission.wake) { pinnedWake.textContent = "Wake: " + String(mission.wake); pinnedWake.hidden = false; }
-    else { pinnedWake.hidden = true; }
-    if (mission.note) { pinnedIssue.textContent = String(mission.note); pinnedIssue.hidden = false; }
-    else { pinnedIssue.hidden = true; }
+    pinned = mission && mission.id ? mission : null;
+    pinnedBox.hidden = !pinned;
+    var steps = pinned && Array.isArray(pinned.steps) ? pinned.steps : [];
+    setWords(pinnedTitle, pinned ? String(pinned.title || "A task") : "");
+    setWords(pinnedMeta, pinned ? stepWords(pinned) : "");
+    setWords(pinnedGoal, pinned && pinned.goal ? String(pinned.goal) : "");
+    pinnedGoal.hidden = !pinnedGoal.textContent;
+    setWords(pinnedWake, pinned && pinned.wake ? "Starts: " + String(pinned.wake) : "");
+    pinnedWake.hidden = !pinnedWake.textContent;
+    setWords(pinnedIssue, pinned && pinned.note ? String(pinned.note) : "");
+    pinnedIssue.hidden = !pinnedIssue.textContent;
 
     pinnedSteps.textContent = "";
     steps.forEach(function (step) {
-      var li = document.createElement("li");
-      li.appendChild(piece("strong", "", "[" + String(step.state || "") + "] " + String(step.title || "") + " (" + String(step.where || "this PC") + ")"));
-      li.appendChild(piece("pre", "pinned-cmd", String(step.command || "")));
-      if (step.outputPreview) li.appendChild(piece("p", "", "Output (program text): " + String(step.outputPreview)));
-      var arts = Array.isArray(step.artifacts) ? step.artifacts : [];
-      if (arts.length > 0) {
-        var names = arts.map(function (a) { return String(a.name || "artifact") + " (" + Number(a.bytes || 0) + " B)"; });
-        li.appendChild(piece("p", "", "Artifacts: " + names.join(", ")));
+      var where = String(step.where || "this PC");
+      var under = [STEP_WORDS[step.state] || "", where === "this PC" || where === "here" ? "" : "on " + where]
+        .filter(Boolean).join(", ");
+      var li = trackItem(String(step.state || ""), String(step.title || "A step"), under);
+      var files = Array.isArray(step.artifacts) ? step.artifacts : [];
+      if (step.command || step.outputPreview || files.length > 0) {
+        var more = document.createElement("details");
+        more.className = "fold fold-small";
+        var summary = piece("summary", "", WORDS.act.technicalDetails);
+        summary.appendChild(icon("right", "i-s"));
+        more.appendChild(summary);
+        more.appendChild(piece("pre", "output", String(step.command || "")));
+        if (step.outputPreview) {
+          more.appendChild(piece("p", "sub", "What the program wrote"));
+          more.appendChild(piece("pre", "output", String(step.outputPreview)));
+        }
+        if (files.length > 0) {
+          more.appendChild(piece("p", "sub", "Files: " + files.map(function (file) {
+            return String(file.name || "a file") + " (" + Number(file.bytes || 0) + " bytes)";
+          }).join(", ")));
+        }
+        li.appendChild(more);
       }
       pinnedSteps.appendChild(li);
     });
 
     pinnedThread.textContent = "";
-    var threadList = Array.isArray(mission.thread) ? mission.thread : [];
-    threadList.forEach(function (entry) {
-      var li = document.createElement("li");
-      var who = entry.by && entry.by.from === "pc" ? "PC"
-        : entry.by && entry.by.from === "device" ? String(entry.by.name || "device")
-        : "Mission";
-      li.textContent = "[" + who + "] " + String(entry.text || "");
-      pinnedThread.appendChild(li);
+    var notes = pinned && Array.isArray(pinned.thread) ? pinned.thread : [];
+    notes.forEach(function (entry) {
+      var by = entry.by && entry.by.from === "pc" ? "You, at the PC"
+        : entry.by && entry.by.from === "device" ? String(entry.by.name || "Another device")
+        : "Astra";
+      pinnedThread.appendChild(turnItem(by, String(entry.text || "")));
     });
+    pinnedNotes.hidden = notes.length === 0;
 
-    var open = mission.state !== "completed" && mission.state !== "cancelled";
-    steerForm.hidden = !open;
-    pinnedStop.hidden = !open;
-    pinnedStop.dataset.sure = "";
-    pinnedStop.textContent = "Stop mission";
-    pinnedBox.hidden = false;
+    steerForm.hidden = !pinnedOpen();
+    pinnedStop.hidden = !pinnedOpen();
+    calmPinnedStop();
+    if (!pinned) pinnedNote.textContent = "";
+    // The inbox leaves out what is shown here.
+    renderMissionInbox(inboxState);
   }
+
+  function turnItem(who, words) {
+    var li = piece("li", "turn", "");
+    li.appendChild(piece("span", "meta", who));
+    li.appendChild(piece("p", "", words));
+    return li;
+  }
+
+  steerForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var text = steerInput.value.trim();
+    if (!text || !pinned || steerSend.disabled) return;
+    steerSend.disabled = true;
+    pinnedNote.textContent = "";
+    post("/mission/steer", { missionId: String(pinned.id), note: text }, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        if (result.status === 200 && result.data.mission) {
+          steerInput.value = "";
+          renderPinned(result.data.mission);
+          pinnedNote.textContent = "She knows.";
+        } else {
+          pinnedNote.textContent = result.data.error || "That did not reach her. Try again.";
+        }
+      })
+      .catch(function () { pinnedNote.textContent = NO_ANSWER; })
+      .then(function () { steerSend.disabled = false; });
+  });
+
+  pinnedStop.addEventListener("click", function () {
+    if (!pinned) return;
+    if (pinnedStop.dataset.sure !== "yes") {
+      pinnedStop.dataset.sure = "yes";
+      pinnedStop.textContent = "Tap again to stop it";
+      return;
+    }
+    pinnedStop.disabled = true;
+    pinnedNote.textContent = "";
+    post("/mission/stop", { missionId: String(pinned.id) }, true)
+      .then(function (result) {
+        if (refused(result.status, result.data)) return;
+        pinnedNote.textContent = result.status === 200
+          ? "Stopped."
+          : (result.data.error || "It could not be stopped. Try again.");
+      })
+      .catch(function () { pinnedNote.textContent = NO_ANSWER; })
+      .then(function () {
+        pinnedStop.disabled = false;
+        calmPinnedStop();
+      });
+  });
 
   function clearTracesView() {
     traceStatus.textContent = "";
@@ -421,24 +442,23 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
 
   function loadTraces() {
     if (!token || !session) return;
-    traceStatus.textContent = "Loading…";
+    traceStatus.textContent = "Asking your PC";
     ask("GET", "/traces", null, true)
       .then(function (result) {
         if (refused(result.status, result.data)) return;
         if (result.status !== 200) {
-          traceStatus.textContent = result.data.error || "Could not load traces.";
+          traceStatus.textContent = result.data.error || NO_ANSWER;
           return;
         }
         var items = Array.isArray(result.data.traces) ? result.data.traces : [];
         traceList.textContent = "";
         if (items.length === 0) {
-          traceStatus.textContent = "No turns from paired devices recorded yet.";
+          traceStatus.textContent = "Nothing yet. It fills up when you write to her from here.";
           return;
         }
-        traceStatus.textContent = items.length + (items.length === 1 ? " turn" : " turns") + ", newest first.";
+        traceStatus.textContent = items.length + (items.length === 1 ? " reply" : " replies") + ", newest first.";
         items.forEach(function (trace) {
           var li = document.createElement("li");
-          li.className = "trace-entry";
           li.appendChild(piece("strong", "", String(trace.said || "") + " — " + String(trace.summary || "")));
           var toks = trace.tokens || {};
           li.appendChild(piece("p", "", "Tokens: prompt " + (toks.prompt != null ? toks.prompt : "?") + ", read " + (toks.read != null ? toks.read : "?") + ", written " + (toks.written != null ? toks.written : "?") + ", held " + (toks.held != null ? toks.held : "?")));
@@ -459,144 +479,8 @@ export const STATION_SCRIPT_COMMANDS_AND_INBOX = String.raw`  // ----- structure
       .catch(function () { traceStatus.textContent = NO_ANSWER; });
   }
 
-  // How many there are is said above them: the second may be below the edge of the band.
-  function countCards() {
-    var many = Object.keys(cards).length;
-    if (many === 0) { dropCards(); return; }
-    asksHead.textContent = many === 1
-      ? "Waiting for your answer"
-      : many + " steps are waiting for your answer";
-  }
-
-  function removeCard(id) {
-    var card = cards[id];
-    if (!card) return;
-    delete cards[id];
-    clearTimeout(card.wake);
-    asks.removeChild(card.root);
-    countCards();
-  }
-
-  function showCard(given) {
-    var id = String((given && given.id) || "");
-    if (!/^[A-Za-z0-9_-]{16,40}$/.test(id) || cards[id]) return;
-    if (Object.keys(cards).length === 0) {
-      asks.textContent = "";
-      asks.appendChild(asksHead);
-    }
-    var isPcOnly = Boolean(
-      given && (given.pcOnly === true || given.sensitive === true || given.missionResume === true)
-    );
-    var root = document.createElement("article");
-    root.className = isPcOnly ? "ask ask-pc-only" : "ask";
-    root.dataset.id = id;
-    if (isPcOnly) root.dataset.pcOnly = "yes";
-    var step = Number(given.step) || 0, steps = Number(given.steps) || 0;
-    root.appendChild(piece("p", "ask-mission",
-      String(given.mission || "A mission") + (step && steps ? ", step " + step + " of " + steps : "")));
-    root.appendChild(piece("h3", "ask-title", String(given.title || "A step")));
-    if (isPcOnly) {
-      root.appendChild(piece("p", "ask-pc-only-badge", "Approve on PC only"));
-    }
-    root.appendChild(piece("p", "ask-where", "Runs on " + String(given.where || "this PC") + ":"));
-    root.appendChild(piece("pre", "ask-command", String(given.command || "")));
-    root.appendChild(piece("p", "ask-reason", String(given.reason || "")));
-    var row = document.createElement("div");
-    row.className = "ask-buttons";
-    var deny = piece("button", "quiet", "Do not allow");
-    var allow = piece("button", "", isPcOnly ? "Approve on PC only" : "Allow this step");
-    deny.type = "button";
-    allow.type = "button";
-    deny.disabled = true;
-    allow.disabled = true;
-    row.appendChild(deny);
-    row.appendChild(allow);
-    root.appendChild(row);
-    var note = piece("p", "ask-note", isPcOnly
-      ? "Approve on PC only. Sensitive, key, or mission-resume actions must be approved directly on your PC."
-      : "");
-    note.setAttribute("role", "status");
-    root.appendChild(note);
-    var card = {
-      root: root,
-      row: row,
-      allow: allow,
-      deny: deny,
-      note: note,
-      pcOnly: isPcOnly,
-      busy: false,
-      done: false,
-      ready: false,
-      wake: 0
-    };
-    cards[id] = card;
-    wakeLater(id, card);
-    countCards();
-    allow.addEventListener("click", function () { answerCard(id, true); });
-    deny.addEventListener("click", function () { answerCard(id, false); });
-    asks.appendChild(root);
-    asks.hidden = false;
-  }
-
-  function answerCard(id, allow) {
-    var card = cards[id];
-    if (!card || card.pcOnly || !card.ready || card.busy || card.done) return;
-    card.busy = true;
-    card.allow.disabled = true;
-    card.deny.disabled = true;
-    card.note.textContent = "";
-    // The card may be gone, or the page signed out, by the time the answer comes back.
-    function still() { return cards[id] === card; }
-    function again(words) {
-      card.busy = false;
-      if (!card.pcOnly) {
-        card.allow.disabled = false;
-        card.deny.disabled = false;
-      }
-      card.note.textContent = words;
-    }
-    function settled(words) {
-      card.busy = false;
-      card.done = true;
-      // Answered: the buttons go, and what was answered stands in their place.
-      card.row.hidden = true;
-      card.note.textContent = words;
-      setTimeout(function () { if (still()) removeCard(id); }, 4000);
-    }
-    post("/approve", { id: id, allow: allow }, true)
-      .then(function (result) {
-        if (!still()) return;
-        if (result.status === 200) {
-          settled(allow ? "Allowed. She is carrying on." : "Not allowed. The mission stops at this step.");
-          return;
-        }
-        if (result.status === 409) {
-          settled(result.data.error || "That was answered somewhere else already.");
-          return;
-        }
-        if (result.status === 403 && result.data && result.data.error === "pc-only-approval") {
-          card.pcOnly = true;
-          card.busy = false;
-          card.allow.disabled = true;
-          card.deny.disabled = true;
-          card.allow.textContent = "Approve on PC only";
-          card.root.dataset.pcOnly = "yes";
-          card.note.textContent = String(result.data.reason || "Approve on PC only.");
-          return;
-        }
-        if (result.status === 401 && result.data && result.data.need === "fresh-biometric") {
-          card.busy = false;
-          card.allow.disabled = false;
-          card.deny.disabled = false;
-          card.note.textContent = "Fresh biometric or sign-in verification required.";
-          refused(result.status, result.data, function () { answerCard(id, allow); });
-          return;
-        }
-        // Signed out in the meantime: the sign-in screen, and the question is asked again
-        // after it. Signing in answers nothing; only a tap on a card does.
-        if (refused(result.status, result.data)) return;
-        again(result.data.error || "That did not work. Try again.");
-      })
-      .catch(function () { if (still()) again(NO_ANSWER); });
-  }
+  traceDrawer.addEventListener("toggle", function () {
+    if (traceDrawer.open) loadTraces();
+  });
+  traceRefresh.addEventListener("click", loadTraces);
 `;

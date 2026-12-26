@@ -6,6 +6,7 @@ import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { Initiative, ShipEvent } from "./initiative.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { listOfWords, readIfBusyBefore, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Noticing habits. Each time she does a kind of task she already has a note for, the
@@ -241,9 +242,30 @@ export class RoutineWatch {
     await this.persist();
   }
 
+  readonly words: WordsKept = listOfWords<readonly [string, { title: string; at: string[] }]>({
+    ready: () => readIfBusyBefore(this.sealed, () => this.load()),
+    all: () => Object.entries(this.data.seen),
+    words: ([, { title }]) => [title],
+    at: ([, { at }]) => at[0],
+    remove: (gone) => {
+      const ids = new Set([...gone].map(([id]) => id));
+      this.data.seen = Object.fromEntries(
+        Object.entries(this.data.seen).filter(([id]) => !ids.has(id)),
+      );
+      this.data.offered = this.data.offered.filter((id) => !ids.has(id));
+    },
+    save: () => this.save(),
+    document: () => this.sealed,
+  });
+
   private persist(): Promise<void> {
+    return this.save().catch((error: unknown) => console.warn("[routines] could not save:", error));
+  }
+
+  private save(): Promise<void> {
     const payload = JSON.stringify(this.data);
     this.writeChain = this.writeChain
+      .catch(() => undefined)
       .then(async () => {
         if (this.sealed) {
           await this.sealed.write(payload);
@@ -251,8 +273,7 @@ export class RoutineWatch {
         }
         await mkdir(dirname(this.file), { recursive: true });
         await writeFileDurably(this.file, payload);
-      })
-      .catch((error: unknown) => console.warn("[routines] could not save:", error));
+      });
     return this.writeChain;
   }
 }

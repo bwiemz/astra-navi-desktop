@@ -291,22 +291,21 @@ export class CopyMerger {
   }
 
   /**
-   * Whether the owner has something of his own in the folder that he has not committed. A file of
-   * a filter that is off here is not taken for that: it may only differ because of it. If it is
-   * one that the merge writes to, git refuses.
+   * The files of the owner's in the folder that he has changed or added and not committed. One of
+   * a filter that is off here is left out: it may only differ because of it. If it is one that the
+   * merge writes to, git refuses.
    */
-  async hasOwnChanges(entry: MissionWorktreeInfo): Promise<boolean> {
+  async ownChanges(entry: MissionWorktreeInfo): Promise<string[]> {
     const { repoRoot, worktreePath } = entry;
     const { commit } = await this.headOf(repoRoot);
-    if (commit === null) return false;
+    if (commit === null) return [];
     const opened = await this.records.open(entry);
-    return withViewDir(
-      worktreePath,
-      async (dir) => (await this.ownChanges(repoRoot, dir, opened, commit)).length > 0,
+    return withViewDir(worktreePath, async (dir) =>
+      (await this.changesOfHis(repoRoot, dir, opened, commit)).map(shownPath),
     );
   }
 
-  private async ownChanges(
+  private async changesOfHis(
     repoRoot: string,
     dir: string,
     { record, settings: atStart }: OwnersProject,
@@ -492,7 +491,7 @@ export class CopyMerger {
     const see = `"git status" there shows what is not committed. Commit that, or put it aside with "git stash", then go on.`;
     const project = await this.records.projectOf(repoRoot, step);
     const changed = (head: string): Promise<GitPath[]> =>
-      this.ownChanges(repoRoot, join(dir, `at-${head}`), project, head);
+      this.changesOfHis(repoRoot, join(dir, `at-${head}`), project, head);
     if (now.commit !== before || now.branch !== branch) {
       const others = now.commit === null ? [] : await changed(now.commit);
       return others.length === 0

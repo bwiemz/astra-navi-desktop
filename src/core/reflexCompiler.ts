@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { scrubNativeHelperEnv } from "./platform/nativeSubstrate.ts";
 import { withoutUnseen } from "./unseen.ts";
 import {
@@ -38,16 +39,16 @@ export const MAX_REFLEX_RULES = 64 as const;
 export const MAX_REFLEX_STATES = 16 as const;
 export const COLD_START_COMPILE_BUDGET_MS = 2_500 as const;
 
-export const ReflexTunableParamsSchema = z.object({
+export const ReflexTunableParamsSchema = lazySchema(() => z.object({
   coinBias: z.number().finite().min(0).max(1).default(0.15),
   safetyMarginPx: z.number().finite().min(4).max(160).default(18),
   pauseOnPopup: z.boolean().default(true),
   leadTimeMs: z.number().finite().min(0).max(80).default(16),
   dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
-});
+}));
 export type ReflexTunableParams = z.infer<typeof ReflexTunableParamsSchema>;
 
-export const ReflexRoiKindSchema = z.enum([
+export const ReflexRoiKindSchema = lazySchema(() => z.enum([
   "lane_hazard",
   "lane_upper",
   "lane_lower",
@@ -56,18 +57,18 @@ export const ReflexRoiKindSchema = z.enum([
   "popup_guard",
   "toast_watch",
   "spotlight_track",
-]);
+]));
 export type ReflexRoiKind = z.infer<typeof ReflexRoiKindSchema>;
 
-export const ReflexColorSignatureSchema = z.object({
+export const ReflexColorSignatureSchema = lazySchema(() => z.object({
   r: z.number().int().min(0).max(255),
   g: z.number().int().min(0).max(255),
   b: z.number().int().min(0).max(255),
   tolerance: z.number().finite().min(4).max(200).default(48),
-});
+}));
 export type ReflexColorSignature = z.infer<typeof ReflexColorSignatureSchema>;
 
-export const ReflexRoiSchema = z.object({
+export const ReflexRoiSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(48),
   kind: ReflexRoiKindSchema,
   laneIndex: z.number().int().min(-1).max(7).default(-1),
@@ -77,10 +78,10 @@ export const ReflexRoiSchema = z.object({
   h: z.number().finite().gt(0).max(1),
   targetColor: ReflexColorSignatureSchema.optional(),
   threshold: z.number().finite().min(0.01).max(1).default(0.12),
-});
+}));
 export type ReflexRoi = z.infer<typeof ReflexRoiSchema>;
 
-export const ReflexRuleConditionSchema = z.object({
+export const ReflexRuleConditionSchema = lazySchema(() => z.object({
   roiId: z.string().min(1).max(48),
   metric: z.enum([
     "occupancy",
@@ -93,19 +94,19 @@ export const ReflexRuleConditionSchema = z.object({
   ]),
   op: z.enum(["gt", "gte", "lt", "lte"]),
   threshold: z.number().finite(),
-});
+}));
 export type ReflexRuleCondition = z.infer<typeof ReflexRuleConditionSchema>;
 
-export const ReflexRuleSchema = z.object({
+export const ReflexRuleSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(48),
   priority: z.number().int().min(0).max(1000),
   cooldownMs: z.number().finite().min(0).max(2000).default(40),
   conditions: z.array(ReflexRuleConditionSchema).min(1).max(8),
   action: z.string().min(1).max(32),
-});
+}));
 export type ReflexRule = z.infer<typeof ReflexRuleSchema>;
 
-export const ReflexGraphSchema = z.object({
+export const ReflexGraphSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(64),
   version: z.literal(1),
   tier: z.enum(["tier_a_graph", "tier_b_wasi"]).default("tier_a_graph"),
@@ -128,7 +129,7 @@ export const ReflexGraphSchema = z.object({
   compiledFromFrames: z.number().int().min(1).max(600),
   compileDurationMs: z.number().finite().min(0),
   graphSha256: z.string().regex(/^[a-f0-9]{64}$/),
-});
+}));
 export type ReflexGraph = z.infer<typeof ReflexGraphSchema>;
 
 export interface RawRgbFrame {

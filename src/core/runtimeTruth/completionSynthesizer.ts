@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import { doingOfState } from "./deviceStates.ts";
 import {
   GUARD_LINES,
   countDistinctVerifiedEntities,
@@ -33,7 +34,7 @@ function joinNaturalList(items: readonly string[]): string {
 
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
-  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other");
+  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other" && k !== "unknown");
   if (specific.length > 0) return [...new Set(specific)];
   if (raw.includes("command")) return ["command"];
   if (raw.includes("read_only")) return ["read_only"];
@@ -286,8 +287,16 @@ function formatSingleUnverifiedClaimDenial(
     return `我无法确认未验证的操作（${label}）已完成。`;
   }
 
+  // A click or a script ran, and nobody can say that it was not that.
+  if (receipts.some((r) => r.postConditionStatus === "verified" && inferReceiptActionKinds(r).includes("unknown"))) {
+    return `I cannot confirm this yet: ${claim.states?.map(doingOfState).join(" or ") ?? label}.`;
+  }
+
   // English deterministic denial statements: every clause is explicitly negated so
   // synthesized replies self-verify cleanly under `CpuSpanVerifier.verifySync`.
+  if (claim.states && claim.states.length > 0) {
+    return `I did not ${claim.states.map(doingOfState).join(" or ")} (cannot confirm that change).`;
+  }
   if (isServiceClaimKind(claim.kind)) {
     const verb =
       claim.kind === "service_start"
@@ -384,7 +393,7 @@ function formatSingleUnverifiedClaimDenial(
     return "I did not create a reminder (cannot confirm unverified reminder create).";
   }
   if (claim.kind === "reminder_cancel") {
-    return "I did not cancel that reminder (cannot confirm unverified reminder cancel).";
+    return `I did not cancel that ${claim.targets[0] ?? "reminder"} (cannot confirm unverified ${claim.targets[0] ? "cancellation" : "reminder cancel"}).`;
   }
   if (claim.kind === "dnd_toggle") {
     return "I did not change Do Not Disturb (cannot confirm unverified Do Not Disturb toggle).";

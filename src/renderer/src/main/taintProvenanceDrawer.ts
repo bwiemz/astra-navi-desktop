@@ -37,21 +37,21 @@ export interface TaintProvenanceDrawerController {
 
 const KIND_LABELS: Record<TaintLineageEntry["kind"], string> = {
   web: "Web",
-  webmcp: "WebMCP",
-  mcp: "MCP",
+  webmcp: "Web page tool",
+  mcp: "Connected app",
   file: "File",
   visual: "Screen",
   audio: "Audio",
   clipboard: "Clipboard",
   browser: "Browser",
   plugin: "Plugin",
-  other: "External",
+  other: "Outside",
 };
 
 function formatTurnAge(turnsAgo: number): string {
-  if (turnsAgo <= 0) return "this turn";
-  if (turnsAgo === 1) return "1 turn ago";
-  return `${turnsAgo} turns ago`;
+  if (turnsAgo <= 0) return "just now";
+  if (turnsAgo === 1) return "one message ago";
+  return `${turnsAgo} messages ago`;
 }
 
 export function formatProvenanceChipLabel(
@@ -79,17 +79,17 @@ export async function clearContextTaintSafely(
   onCleared?: () => void,
 ): Promise<{ cleared: boolean; error?: string }> {
   const clear = bridge.clearContextTaint;
-  if (!clear) return { cleared: false, error: "Couldn't start a fresh topic right now." };
+  if (!clear) return { cleared: false, error: "I can't start a fresh topic right now." };
   try {
     const res = await clear();
     if (res?.cleared) {
       onCleared?.();
       return { cleared: true };
     }
-    return { cleared: false, error: "Couldn't start a fresh topic; extra confirmation remains active." };
+    return { cleared: false, error: "That did not work. I still ask you more often." };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { cleared: false, error: `Couldn't start a fresh topic: ${msg}` };
+    return { cleared: false, error: `I couldn't start a fresh topic: ${msg}` };
   }
 }
 
@@ -116,19 +116,18 @@ export function createTaintProvenanceDrawer(
       deps.summaryEl.textContent =
         clearError ??
         (latestLineage?.summary ||
-          "Extra confirmation is active because this chat read untrusted screen or external content.");
+          "I ask you more often, because this conversation has text from outside in it.");
     }
     if (deps.modeEl) {
       deps.modeEl.textContent =
-        "Session-wide IFC taint stays active across single-target grants. Only starting a fresh topic clears it.";
+        "What was written there could try to steer me. Only a fresh topic ends this, not a single yes.";
     }
     if (deps.listEl) {
       const entries = latestLineage?.entries ?? [];
       if (entries.length === 0) {
         const empty = document.createElement("li");
         empty.className = "taint-provenance-item taint-provenance-empty";
-        empty.textContent =
-          "Untrusted screen or outside content was recorded in this conversation.";
+        empty.textContent = "Something from your screen or from outside.";
         deps.listEl.replaceChildren(empty);
       } else {
         deps.listEl.replaceChildren(
@@ -139,7 +138,7 @@ export function createTaintProvenanceDrawer(
             const badge = document.createElement("span");
             badge.className = "taint-provenance-kind";
             badge.dataset["kind"] = entry.kind;
-            badge.textContent = KIND_LABELS[entry.kind] ?? "External";
+            badge.textContent = KIND_LABELS[entry.kind] ?? KIND_LABELS.other;
 
             const source = document.createElement("strong");
             source.className = "taint-provenance-source";
@@ -147,7 +146,8 @@ export function createTaintProvenanceDrawer(
 
             const meta = document.createElement("span");
             meta.className = "taint-provenance-meta";
-            meta.textContent = `${entry.tool} · ${formatTurnAge(entry.turnsAgo)}`;
+            meta.textContent = formatTurnAge(entry.turnsAgo);
+            meta.title = entry.tool;
 
             li.append(badge, source, meta);
             return li;
@@ -227,7 +227,7 @@ export function createTaintProvenanceDrawer(
             const detail =
               typeof res.error === "string" && res.error.trim().length > 0 ? res.error.trim() : null;
             clearError =
-              detail ?? "Could not start a fresh topic; extra confirmation remains active.";
+              detail ?? "That did not work. I still ask you more often.";
             tainted = true;
             expanded = true;
             syncPill();
@@ -235,7 +235,7 @@ export function createTaintProvenanceDrawer(
         })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
-          clearError = `Could not start a fresh topic: ${msg}`;
+          clearError = `I couldn't start a fresh topic: ${msg}`;
           tainted = true;
           expanded = true;
           syncPill();

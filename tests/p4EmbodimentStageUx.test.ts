@@ -15,6 +15,7 @@ import {
 } from "../src/renderer/src/avatarAnimator.ts";
 import { DEFAULT_TOUCH_HITBOXES } from "../src/renderer/src/spatialStage.ts";
 import type { LayeredSpriteRigManifest } from "../src/shared/avatar2d.ts";
+import { framedHeadTopPx, overHerPx, STAGE_FRAME } from "../src/shared/spatialStage.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../src/shared/windowPerching.ts";
 
 const { bulletWasmInitSpy } = vi.hoisted(() => ({
@@ -99,15 +100,6 @@ interface ControlsIslandModuleLike {
   CI_PILL_LIGHTING_ID: string;
   CI_PILL_SUBTITLES_ID: string;
   CONTROLS_ISLAND_IDLE_HIDE_MS: number;
-  computeControlsIslandDockRect(
-    stageWidth?: number,
-    stageHeight?: number,
-    askClearPx?: number,
-  ): { x: number; y: number; width: number; height: number };
-  rectsOverlap(
-    a: { x: number; y: number; width: number; height: number },
-    b: { x: number; y: number; width: number; height: number },
-  ): boolean;
   mountControlsIslandQuickPills(
     container: unknown,
     options?: { hoverTarget?: unknown; idleHideMs?: number },
@@ -143,14 +135,11 @@ interface StageHudModuleLike {
 }
 
 interface ControlCenterTabsModuleLike {
-  clearPersistedControlCenterTab(): void;
   readPersistedControlCenterTab(): string | null;
-  wireControlCenterTabs(): {
-    getActiveTab(): string;
-    selectTab(tab: string): string;
-    isQuickJumpOpen(): boolean;
-    searchQuickJump(query: string): { id: string; tabId: string; title: string }[];
-  };
+  wireControlCenterTabs(options: {
+    onOpen: (tabs: readonly string[]) => void;
+    turnAdvancedOn: () => void;
+  }): { getActiveTab(): string; selectTab(tab: string): string };
 }
 
 async function importStageModule(): Promise<StageModuleLike> {
@@ -589,26 +578,23 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
     expect(Math.abs(stepped.saccadeYawDeg)).toBeGreaterThan(0.5);
   });
 
-  it("2. relocates Controls Island clear of DEFAULT_TOUCH_HITBOXES.head with 0px horizontal overflow and 1.5s idle auto-hide", async () => {
+  it("2. relocates Controls Island clear of DEFAULT_TOUCH_HITBOXES.head at any height, and hides it after 1.5s", async () => {
     const ci = await importControlsIslandModule();
-    const stageW = 280;
-    const stageH = 430;
-    const headRect = {
-      x: DEFAULT_TOUCH_HITBOXES.head.xMin * stageW,
-      y: DEFAULT_TOUCH_HITBOXES.head.yMin * stageH,
-      width: (DEFAULT_TOUCH_HITBOXES.head.xMax - DEFAULT_TOUCH_HITBOXES.head.xMin) * stageW,
-      height: (DEFAULT_TOUCH_HITBOXES.head.yMax - DEFAULT_TOUCH_HITBOXES.head.yMin) * stageH,
-    };
+    const headTop = DEFAULT_TOUCH_HITBOXES.head.yMin * STAGE_FRAME.height;
 
-    for (const askClearPx of [0, 56, 120, 200]) {
-      const dock = ci.computeControlsIslandDockRect(stageW, stageH, askClearPx);
-      expect(ci.rectsOverlap(dock, headRect), `askClearPx=${askClearPx}`).toBe(false);
-      expect(dock.x).toBeGreaterThanOrEqual(0);
-      expect(dock.x + dock.width).toBeLessThanOrEqual(stageW);
+    // It hangs under the line her balloon and the message box start at, whatever her height,
+    // and ends above her head, where a pat lands.
+    const styleCss = readFileSync(resolve(ROOT, "src/renderer/src/style.css"), "utf8");
+    expect(styleCss).toMatch(/\.controls-island\s*\{[^}]*bottom:\s*calc\(var\(--over-her\) - 36px\)/s);
+    expect(styleCss).toMatch(/\.ask\s*\{[^}]*bottom:\s*var\(--over-her\)/s);
+    expect(STAGE_FRAME.height - (overHerPx(null) - 36)).toBeLessThanOrEqual(headTop);
+    for (const scale of [0.6, 0.8, 1, 1.2]) {
+      expect(overHerPx({ scale }) - 36, `scale ${scale}`).toBeGreaterThanOrEqual(
+        Math.floor(framedHeadTopPx({ scale })),
+      );
+      expect(overHerPx({ scale }), `scale ${scale}`).toBeLessThanOrEqual(STAGE_FRAME.height);
     }
 
-    // CSS also relocates .controls-island off the top head zone
-    const styleCss = readFileSync(resolve(ROOT, "src/renderer/src/style.css"), "utf8");
     expect(styleCss).toMatch(/\.controls-island\s*\{[^}]*top:\s*auto/s);
     expect(styleCss).toMatch(/\.controls-island\[data-dock-visible="true"\]/);
 
@@ -754,67 +740,64 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
         expect(chipBtn?.textContent).toBe("Undone");
       });
       undoCtrl.unmount();
+
+      // One that did not put everything back never reads as done, and says what is missing.
+      for (const [restoredCount, reads] of [
+        [1, "Partly undone"],
+        [0, "Undo failed"],
+      ] as const) {
+        const message = "Not as before.";
+        const other = hudMod.createLiveUndoChipsController(undoWrap, {
+          onUndo: () => Promise.resolve({ ok: false, restoredCount, message }),
+        });
+        other.pushSnapshot({ snapshotId: "snap-43", tool: "edit_file", paths: ["a.ts"] });
+        const chip = undoWrap.querySelector('[data-snapshot-id="snap-43"]') as {
+          textContent: string | null;
+          title: string;
+          click(): void;
+        } | null;
+        chip?.click();
+        await vi.waitFor(() => expect(chip?.textContent).toBe(reads));
+        expect(chip?.title).toBe(message);
+        other.unmount();
+      }
     } finally {
       dom.cleanup();
     }
   });
 
-  it("4. removes legacy #sections atomically, preserves default 'all' + ?tab=companion persistence, and provides textContent-only Ctrl+K quick-jump across all 6 tabs", async () => {
+  it("4. shows everything without an address, opens the first page for the app, and goes on where it was left", async () => {
     const ccMod = await importControlCenterTabsModule();
     const settingsHtml = readFileSync(resolve(ROOT, "src/renderer/settings.html"), "utf8");
     expect(settingsHtml).not.toContain('id="sections"');
     expect(settingsHtml).toMatch(/linux[- ]only/i);
+    const built: string[] = [];
+    const options = {
+      onOpen: (tabs: readonly string[]) => void built.push(...tabs),
+      turnAdvancedOn: () => undefined,
+    };
 
-    // 4a. Default launch (no ?tab= query): defaults strictly to "all", cc-tab-all active, zero #sections crash
+    // 4a. Without ?tab= every page is shown, one below the other
     const domDefault = mountDomSandbox("https://local.test/settings.html", settingsHtml);
     try {
-      ccMod.clearPersistedControlCenterTab();
-      const cc = ccMod.wireControlCenterTabs();
+      const cc = ccMod.wireControlCenterTabs(options);
       expect(cc.getActiveTab()).toBe("all");
       expect(domDefault.win.document.getElementById("cc-tab-all")?.getAttribute("aria-selected")).toBe(
         "true",
       );
-      expect(domDefault.win.document.getElementById("sections")).toBeNull();
-
-      // Ctrl+K opens quick-jump palette and searches across ALL 6 Control Center tabs & sections
-      expect(cc.isQuickJumpOpen()).toBe(false);
-      domDefault.win.document.dispatchEvent(
-        new domDefault.win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(cc.isQuickJumpOpen()).toBe(true);
-
-      const tailscaleHits = cc.searchQuickJump("Tailscale");
-      expect(tailscaleHits.some((e) => e.tabId === "devices")).toBe(true);
-      const pluginsHits = cc.searchQuickJump("Plugins");
-      expect(pluginsHits.some((e) => e.tabId === "safety")).toBe(true);
-      const xrayHits = cc.searchQuickJump("X-Ray");
-      expect(xrayHits.some((e) => e.tabId === "developer")).toBe(true);
-
-      // Typing in input + pressing Enter jumps to the matched tab & closes palette
-      const qjInput = domDefault.win.document.getElementById("cc-quick-jump-input") as unknown as {
-        value: string;
-        dispatchEvent(ev: unknown): boolean;
-      };
-      qjInput.value = "Brain";
-      qjInput.dispatchEvent(new domDefault.win.Event("input", { bubbles: true }));
-      qjInput.dispatchEvent(new domDefault.win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-      expect(cc.isQuickJumpOpen()).toBe(false);
-      expect(cc.getActiveTab()).toBe("brain");
-
-      // Re-selecting cc-tab-all works cleanly
-      cc.selectTab("all");
-      expect(cc.getActiveTab()).toBe("all");
+      expect(new Set(built).size).toBe(15);
     } finally {
       domDefault.cleanup();
     }
 
-    // 4b. Production ?tab=companion launch defaults to "companion" and persists/restores last-selected tab
+    // 4b. The app opens ?tab=companion: only that page is built, and the last one is remembered
+    built.length = 0;
     const domFirst = mountDomSandbox("https://local.test/settings.html?tab=companion", settingsHtml);
     let savedStorageValue: string | null;
     try {
-      ccMod.clearPersistedControlCenterTab();
-      const cc1 = ccMod.wireControlCenterTabs();
+      const cc1 = ccMod.wireControlCenterTabs(options);
       expect(cc1.getActiveTab()).toBe("companion");
+      expect(built).toEqual(["companion"]);
       cc1.selectTab("memory");
       expect(ccMod.readPersistedControlCenterTab()).toBe("memory");
       savedStorageValue = domFirst.win.localStorage.getItem("astra.controlCenter.lastTab");
@@ -827,12 +810,11 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
       if (savedStorageValue) {
         domSecond.win.localStorage.setItem("astra.controlCenter.lastTab", savedStorageValue);
       }
-      const cc2 = ccMod.wireControlCenterTabs();
+      const cc2 = ccMod.wireControlCenterTabs(options);
       expect(cc2.getActiveTab()).toBe("memory");
-      // cc-tab-all stays selectable even in ?tab=companion launches
+      // "Everything on one page" can be chosen here too
       cc2.selectTab("all");
       expect(cc2.getActiveTab()).toBe("all");
-      ccMod.clearPersistedControlCenterTab();
     } finally {
       domSecond.cleanup();
     }

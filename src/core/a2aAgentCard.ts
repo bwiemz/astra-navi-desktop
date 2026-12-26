@@ -7,6 +7,7 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
@@ -112,7 +113,7 @@ function findForbiddenKeys(value: unknown, path = ""): string[] {
   return hits;
 }
 
-export const A2aSkillSchema = z
+export const A2aSkillSchema = lazySchema(() => z
   .object({
     id: z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
     name: z.string().min(1).max(80),
@@ -129,11 +130,11 @@ export const A2aSkillSchema = z
         message: `Privileged owner-only tool "${skill.id}" must never be exposed as an A2A skill.`,
       });
     }
-  });
+  }));
 
 export type A2aSkill = z.infer<typeof A2aSkillSchema>;
 
-export const A2aAgentCardSchema = z
+export const A2aAgentCardSchema = lazySchema(() => z
   .object({
     protocolVersion: z.literal(A2A_PROTOCOL_VERSION),
     name: z.string().min(1).max(80),
@@ -179,7 +180,7 @@ export const A2aAgentCardSchema = z
         message: "A2A Agent Card metadata must never contain credentials or secret tokens.",
       });
     }
-  });
+  }));
 
 export type A2aAgentCard = z.infer<typeof A2aAgentCardSchema>;
 

@@ -906,25 +906,20 @@ export class MissionWorktreeManager {
     }
 
     // Ensure base repo working tree has no uncommitted edits before merging.
-    let hasOwnChanges: boolean;
+    let ownChanges: string[];
     try {
-      hasOwnChanges = await this.merger.hasOwnChanges(entry);
+      ownChanges = await this.merger.ownChanges(entry);
     } catch (error) {
       return refuse(
         "git_error",
         `Your project could not be read, so nothing was merged: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (hasOwnChanges) {
-      return {
-        ok: false,
-        merged: false,
-        missionId,
-        branch: entry.branch,
-        baseBranch: entry.baseBranch,
-        blockedBy: "dirty_base_repo",
-        reason: "Base repository has uncommitted changes; commit or stash them before merging worktree.",
-      };
+    if (ownChanges.length > 0) {
+      return refuse(
+        "dirty_base_repo",
+        `Nothing was merged: ${entry.repoRoot} has uncommitted changes of your own: ${shortList(ownChanges, 3)}. Commit or stash them, then merge this.`,
+      );
     }
 
     // Verify the repository is actually on the recorded target branch BEFORE consuming the token or merging!

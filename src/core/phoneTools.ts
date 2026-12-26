@@ -193,7 +193,7 @@ export function createPhoneTools(
           },
           timeout_ms: {
             type: "number",
-            description: "Capture timeout in milliseconds (1000 to 120000).",
+            description: "1000 to 120000.",
           },
         },
         required: ["purpose"],

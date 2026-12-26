@@ -14,6 +14,7 @@ import type {
   BeforeModelStepContext,
   BeforeModelStepHook,
   BeforeModelStepResult,
+  RepeatedCallRules,
 } from "../../src/core/openaiBackend.ts";
 import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
@@ -34,6 +35,8 @@ export interface Prompted {
   signal: AbortSignal;
   /** Whether that signal was already aborted when the prompt began. */
   abortedAtStart: boolean;
+  /** What the brain tells a session whose model can change partway about calls that already ran. */
+  repeatedCalls: RepeatedCallRules | undefined;
   /** Asks the brain's step check about one model step, as a backend does before each request. */
   step(ctx: BeforeModelStepContext): Promise<BeforeModelStepResult | undefined>;
 }
@@ -135,6 +138,7 @@ export async function scriptedBrain(
         signal: AbortSignal;
         stopOnAbortSignal?: boolean;
         beforeModelStep?: BeforeModelStepHook;
+        repeatedCalls?: RepeatedCallRules;
         onStepTelemetry?: (telemetry: Record<string, unknown>) => void;
       },
     ): Promise<string> => {
@@ -161,6 +165,7 @@ export async function scriptedBrain(
         },
         signal: opts.signal,
         abortedAtStart: opts.signal.aborted,
+        repeatedCalls: opts.repeatedCalls,
         step: async (ctx: BeforeModelStepContext) =>
           (await opts.beforeModelStep?.(ctx)) ?? undefined,
       };

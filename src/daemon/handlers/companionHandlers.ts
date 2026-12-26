@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import type { AgentQueueManager } from "../../core/agentQueue.ts";
 import type { Agenda } from "../../core/agenda.ts";
 import { briefingLines } from "../../core/agendaTools.ts";
-import type { ConversationArchive } from "../../core/archive.ts";
+import { historyBefore, type ConversationArchive } from "../../core/archive.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { CharacterStateMachine } from "../../core/characterState.ts";
 import type { ConfigStore } from "../../core/config.ts";
@@ -38,6 +38,7 @@ import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
+import { plainBriefing, type BriefingFacts } from "../../core/plainBriefing.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
@@ -72,6 +73,7 @@ import {
   StreamingVoiceCascade,
 } from "../../core/voice/streamingVoiceCascade.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
+import type { ConversationsForgotten } from "../../shared/ipc.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
 import type { RealtimeReflexController } from "./realtimeReflexHandlers.ts";
@@ -152,7 +154,7 @@ export interface CompanionHandlerDeps {
   /** The saved stories and their offers (C1): read at each call, never kept. */
   getStories?: () => Stories | null;
   getIpcServer: () => DaemonIpcServer | null;
-  forgetPastExchanges: () => Promise<void>;
+  forgetPastExchanges: () => Promise<ConversationsForgotten>;
   briefingDayEnd?: (now: Date) => number;
   formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
 }
@@ -549,6 +551,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       kind: "routine",
       requested: false,
       text: describeRoutine(routine, deps.config.value.character.userAddress),
+      plain: `On ${routine.days} different days, around ${routine.usualTime}, you asked me to: "${routine.title.replace(/\s+/gu, " ")}". Shall I save it as a skill you can start with one click, or remind you at that time?`,
     });
   }
 
@@ -613,11 +616,26 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       : briefingLines(onToday, now);
     if (agendaToday) parts.push(agendaToday);
     if (lastEntries.length > 0) parts.push(`Latest Deck Log entries:\n${lastEntries.join("\n")}`);
+    const facts: BriefingFacts = {
+      now,
+      address: deps.config.value.character.userAddress,
+      status,
+      alerts: findAlerts(status),
+      updates,
+      reminders: dueToday,
+      agenda: onToday,
+      log: lastEntries,
+    };
+    const outsideText = lastEntries.length > 0 || agendaToday !== "";
     const raised = initiative?.raise({
       kind: "briefing",
       requested: false,
-      outsideText: lastEntries.length > 0 || agendaToday !== "",
+      outsideText,
       text: parts.join("\n\n"),
+      plain: plainBriefing(facts),
+      ...(outsideText
+        ? { known: plainBriefing({ ...facts, agenda: { items: [], unread: [] }, log: [] }) }
+        : {}),
     });
     if (raised) await deps.config.update({ lastBriefingDay: today });
   }
@@ -669,8 +687,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         }
         const rawLimit = typeof params["limit"] === "number" ? Math.trunc(params["limit"]) : 40;
         const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 40));
+        const before = historyBefore(params["before"]);
         return {
-          exchanges: archive.latest(limit).map(({ at, said, reply }) => ({ at, said, reply })),
+          exchanges: archive.latest(limit, before).map(({ at, said, reply }) => ({ at, said, reply })),
         };
       },
       "chat.forgetLast": async () => {
@@ -683,9 +702,12 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         );
       },
       "chat.forgetAll": async () => {
-        await deps.forgetPastExchanges();
-        deps.getIpcServer()?.broadcastEvent("chat:forgotten", {});
-        return { ok: true };
+        try {
+          return { ok: true, ...(await deps.forgetPastExchanges()) };
+        } finally {
+          // Also when a file still in use is named: what a window shows is forgotten either way.
+          deps.getIpcServer()?.broadcastEvent("chat:forgotten", {});
+        }
       },
       "chat.getContextTaint": () => {
         const taint = deps.getBrain()?.getContextTaintState() ?? {

@@ -6,7 +6,7 @@ import XCTest
 /// - `WatchApprovalClient` (state polling, one-tap approve/deny, idempotency, offline fallback, offline-turn sync)
 /// - `WatchPTTController` (text & binary/base64 WAV Push-to-Talk, 2 MiB limit, 200 vs 202, renew-once)
 /// - `WatchHapticEngine` (alert pattern mapping + DND / quiet mode respect)
-/// - `PresenceClient` (BSSID SHA-256 hashing, deduplication, Bearer-only presence reporting)
+/// - `HomeCheck` and `PresenceClient` (home or away is told on the phone, Bearer-only reports without anything of a Wi-Fi)
 /// - `ANCSProtocol` (UUID alignment with `watch-companion-protocol.json` and `src/core/ancs.ts`)
 final class WatchCompanionClientTests: XCTestCase {
     private var files: [URL] = []
@@ -239,8 +239,10 @@ final class WatchCompanionClientTests: XCTestCase {
                 ])
             ),
         ])
+        let message = UUID()
         let textOutcome = await ptt.sendText(
             "Status check on my build?",
+            id: message,
             waitForReplyMs: 12_000,
             using: source,
             transport: .stubbed()
@@ -254,7 +256,11 @@ final class WatchCompanionClientTests: XCTestCase {
         XCTAssertEqual(textReq.request.url?.path, "/api/companion/ptt")
         XCTAssertEqual(
             jsonObject(textReq.body),
-            (["text": "Status check on my build?", "waitForReplyMs": 12_000] as [String: Any]) as NSDictionary
+            ([
+                "text": "Status check on my build?",
+                "id": message.uuidString,
+                "waitForReplyMs": 12_000,
+            ] as [String: Any]) as NSDictionary
         )
 
         // 2. Binary audio/wav PTT -> 202 accepted
@@ -272,6 +278,7 @@ final class WatchCompanionClientTests: XCTestCase {
         ])
         let wavOutcome = await ptt.sendAudio(
             sampleWav,
+            id: message,
             mimeType: "audio/wav",
             mode: .binaryWav,
             waitForReplyMs: 8000,
@@ -285,6 +292,7 @@ final class WatchCompanionClientTests: XCTestCase {
         let wavReq = try XCTUnwrap(StationStub.requests().first)
         XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "Content-Type"), "audio/wav")
         XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "X-Wait-Reply-Ms"), "8000")
+        XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "X-Message-Id"), message.uuidString)
         XCTAssertEqual(wavReq.body, sampleWav)
 
         // 3. Oversized audio rejected locally before sending
@@ -293,6 +301,22 @@ final class WatchCompanionClientTests: XCTestCase {
         guard case .payloadInvalid = tooBig else {
             return XCTFail("Expected .payloadInvalid for >2MiB audio, got \(tooBig)")
         }
+    }
+
+    /// The PC accepts a question before she has answered it, with an empty reply.
+    func testAnEmptyReplyIsNoAnswerOfHers() throws {
+        let ptt = try XCTUnwrap(try loadWatchFixture()["ptt"] as? [String: Any])
+        let turn = try XCTUnwrap(ptt["textTurn"] as? [String: Any])
+        func words(of name: String, saying reply: String? = nil) throws -> String? {
+            var body = try XCTUnwrap((turn[name] as? [String: Any])?["body"] as? [String: Any])
+            if let reply { body["reply"] = reply }
+            return try JSONDecoder().decode(PushToTalkResponse.self, from: try json(body)).words
+        }
+        XCTAssertEqual(try words(of: "repliedResponse"), "All green! Step 2 of 5 finished two minutes ago.")
+        XCTAssertNil(try words(of: "acceptedResponse"))
+        XCTAssertNil(try words(of: "repliedResponse", saying: " \n"))
+        XCTAssertNil(PushToTalkResponse(ok: true, status: "accepted").words)
+        XCTAssertEqual(try words(of: "acceptedResponse", saying: " Ten minutes.\n"), "Ten minutes.")
     }
 
     // MARK: - Haptic Alert Engine + DND Respect
@@ -340,43 +364,55 @@ final class WatchCompanionClientTests: XCTestCase {
         XCTAssertFalse(blockedByLocalQuiet)
     }
 
-    // MARK: - Home/Away Presence & BSSID Hashing
+    // MARK: - Home/Away Presence
 
-    func testPresenceHashesBssidSendsBearerOnlyAndDeduplicates() async throws {
-        let base = try ProtocolFixture.load()
+    func testThePhoneItselfTellsWhetherItIsHome() throws {
         let watchFixture = try loadWatchFixture()
         let sample = try XCTUnwrap(watchFixture["sample"] as? [String: Any])
         let rawBssid = try XCTUnwrap(sample["bssidRaw"] as? String)
-        let expectedHash = try XCTUnwrap(sample["bssidSha256"] as? String)
-
+        let home = try XCTUnwrap(sample["bssidSha256"] as? String)
         // Single-digit hex octet normalization matches lowercase padded BSSID SHA-256
-        XCTAssertEqual(PresenceClient.hashBSSID(rawBssid), expectedHash)
-        XCTAssertEqual(PresenceClient.hashBSSID("AA:BB:CC:DD:EE:F"), expectedHash)
+        XCTAssertEqual(PresenceClient.hashBSSID(rawBssid), home)
+        XCTAssertEqual(PresenceClient.hashBSSID("AA:BB:CC:DD:EE:F"), home)
+        let elsewhere = PresenceClient.hashBSSID("02:00:00:00:00:01")
 
+        func state(wifi: Bool, router: String?, home: String?, near: Bool = false) -> PresenceState {
+            HomeCheck.state(isOnWifi: wifi, router: router, home: home, isPCNear: near)
+        }
+        XCTAssertEqual(state(wifi: true, router: home, home: home), .home)
+        XCTAssertEqual(state(wifi: true, router: elsewhere, home: home), .away)
+        XCTAssertEqual(state(wifi: false, router: nil, home: home), .away)
+        // The PC is within Bluetooth range, whatever the Wi-Fi.
+        XCTAssertEqual(state(wifi: true, router: elsewhere, home: home, near: true), .home)
+        XCTAssertEqual(state(wifi: false, router: nil, home: nil, near: true), .home)
+        // No home router chosen: any Wi-Fi counts, as the switch says.
+        XCTAssertEqual(state(wifi: true, router: elsewhere, home: nil), .home)
+        XCTAssertEqual(state(wifi: true, router: nil, home: ""), .home)
+        // iOS doesn't name the router: that is no "away".
+        XCTAssertEqual(state(wifi: true, router: nil, home: home), .unknown)
+    }
+
+    func testPresenceSendsHomeOrAwayAndNothingOfAWifi() async throws {
+        let base = try ProtocolFixture.load()
         // Bearer-only credentials (no X-Session required for POST /api/phone/presence)
         let source = StubSource(current: try base.credentials(session: nil))
         let pins = PinLog()
-        StationStub.play([
-            .http(
-                status: 200,
-                body: try json([
-                    "ok": true,
-                    "state": "home",
-                    "previousState": "away",
-                    "changed": true,
-                    "pendingTransition": false,
-                    "action": "welcome-back",
-                    "locked": false,
-                ])
-            ),
+        let answer = try json([
+            "ok": true,
+            "state": "home",
+            "previousState": "away",
+            "changed": true,
+            "pendingTransition": false,
+            "action": "welcome-back",
+            "locked": false,
         ])
+        StationStub.play([.http(status: 200, body: answer), .http(status: 200, body: answer)])
 
         let presence = PresenceClient(minRepeatIntervalMs: 30_000)
         let outcome = await presence.report(
             state: .home,
             source: .combined,
             deviceName: "Captain iPhone",
-            rawBssid: rawBssid,
             timestampMs: 1_765_044_120_000,
             using: source,
             transport: .stubbed(log: pins)
@@ -391,10 +427,16 @@ final class WatchCompanionClientTests: XCTestCase {
         XCTAssertEqual(req.request.url?.path, "/api/phone/presence")
         XCTAssertEqual(req.request.value(forHTTPHeaderField: "Authorization"), "Bearer \(base.deviceToken)")
         XCTAssertNil(req.request.value(forHTTPHeaderField: "X-Session"))
-        let sentBody = try XCTUnwrap(jsonObject(req.body) as? [String: Any])
-        XCTAssertEqual(sentBody["bssidHash"] as? String, expectedHash)
-        XCTAssertNil(sentBody["bssid"])
-        XCTAssertNil(sentBody["ssid"])
+        // All of it: the words of the switch, the README and the privacy policy list the same.
+        XCTAssertEqual(
+            jsonObject(req.body),
+            [
+                "state": "home",
+                "source": "combined",
+                "deviceName": "Captain iPhone",
+                "timestamp": 1_765_044_120_000,
+            ] as NSDictionary
+        )
 
         // Repeat within 30s deduplicates locally
         let dup = await presence.report(
@@ -406,6 +448,27 @@ final class WatchCompanionClientTests: XCTestCase {
             transport: .stubbed()
         )
         XCTAssertEqual(dup, .deduplicated)
+        // Another PC has not been told yet.
+        await presence.reset()
+        let toTheNext = await presence.report(
+            state: .home,
+            source: .wifi,
+            deviceName: "Captain iPhone",
+            timestampMs: 1_765_044_126_000,
+            immediate: true,
+            using: source,
+            transport: .stubbed()
+        )
+        guard case .reported = toTheNext else { return XCTFail("Expected .reported, got \(toTheNext)") }
+        let sent = try XCTUnwrap(jsonObject(try XCTUnwrap(StationStub.requests().last).body) as? [String: Any])
+        XCTAssertEqual(Set(sent.keys), ["state", "source", "deviceName", "timestamp", "immediate"])
+
+        // Not knowing is no answer.
+        let unknown = await presence.report(
+            state: .unknown, source: .wifi, deviceName: "Captain iPhone", using: source, transport: .stubbed()
+        )
+        guard case .rejected = unknown else { return XCTFail("Expected .rejected, got \(unknown)") }
+        XCTAssertEqual(StationStub.requests().count, 2)
     }
 
     // MARK: - Offline Turn Sync Bridge + ANCS Constants

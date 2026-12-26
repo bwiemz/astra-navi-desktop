@@ -1,5 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  statfs,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import type { ActionLog } from "./actionLog.ts";
@@ -43,17 +54,26 @@ import {
   DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES,
   DEFAULT_TMUTIL_COOLDOWN_MS,
   defaultExec,
+  diskTime,
   extractTmutilDate,
   hasSymlinkComponent,
+  hasAncestorSymlink,
+  isBelow,
+  linkTextAt,
   lstatSafe,
+  marksOf,
+  marksSetSince,
+  missingFoldersTo,
+  modeOf,
   recordlessAbandoned,
   sealingErrorCode,
-  settleRestoredCopy,
+  setMarks,
   sha256File,
   SNAPSHOT_ID_RE,
   SnapshotAwaitingSealError,
   SnapshotSealingUnavailableError,
   undoRefusal,
+  undoTempPath,
   writeJsonAtomic,
 } from "./snapshotUndo/helpers.ts";
 import { tryNativeDirectorySnapshot } from "./snapshotUndo/nativeSnapshots.ts";
@@ -62,6 +82,10 @@ import { planUndoOperations } from "./snapshotUndo/undoPlanner.ts";
 import type {
   CapturePreChangeRequest,
   InventoryDefaults,
+  LeftAlone,
+  LeftOut,
+  LeftWhy,
+  PlannedUndoOp,
   SnapshotBackend,
   SnapshotDirFileEntry,
   SnapshotExecFn,
@@ -78,6 +102,7 @@ import type {
 export { SnapshotAwaitingSealError, SnapshotSealingUnavailableError };
 export type {
   CapturePreChangeRequest,
+  LeftOut,
   SnapshotBackend,
   SnapshotDirFileEntry,
   SnapshotExecFn,
@@ -88,6 +113,44 @@ export type {
   UndoOptions,
   UndoResult,
 };
+
+const OTHER_OWNER = "It could not be given back to the one it belonged to.";
+const NO_NEW_COPY = "No copy of how it is now could be kept first; it was left as it is.";
+
+/** Whether its owner may see, add and remove what is in a folder of this mode. */
+const opensFolder = (mode: number | null): boolean => ((mode ?? 0) & 0o700) === 0o700;
+
+/** What another try can do nothing about. */
+const STAYS: ReadonlySet<LeftWhy | undefined> = new Set<LeftWhy>([
+  "noCopy",
+  "otherName",
+  "owner",
+  "rights",
+]);
+
+interface CaptureOptions {
+  /**
+   * The snapshot that is being undone: this is the copy made first of what that changes. In it a
+   * link is noted by where it leads, which any other capture refuses, a folder is copied whole or
+   * not at all, and no copy that something can still be undone by makes room for it.
+   */
+  undoOf?: string;
+}
+
+/** What a manifest needs, a sealed copy takes a third more than the file, and some room stays. */
+const SHARE_OF_FREE_ROOM = 0.7;
+
+/** Whether nothing more will be put back from it: its undo is done, or an undo made it. */
+const isSpent = (record: SnapshotRecord | null): boolean =>
+  record?.undoneAt !== undefined || record?.tool === "snapshot_undo";
+
+/** The place that a step of an undo changes. */
+const placeOfOp = (op: PlannedUndoOp): string =>
+  op.kind === "restore-file"
+    ? op.target.path
+    : op.kind === "restore-dir-item"
+      ? op.dstPath
+      : op.path;
 
 /**
  * Captures pre-mutation filesystem snapshots (native Btrfs/snapper/APFS/VSS/ReFS
@@ -642,6 +705,8 @@ export class SnapshotUndoManager {
       if (!target) continue;
       const next: SnapshotTargetEntry = { ...target };
       delete next.backupPieces;
+      // An older version never wrote down a link, so none is put anywhere on its word.
+      delete next.dirLinks;
       if (target.backupRelPath) {
         const newRel = `files/t${idx}`;
         const pieces = await sealCopy(target.backupRelPath, newRel);
@@ -675,6 +740,11 @@ export class SnapshotUndoManager {
     // and undo checks its places as a capture's (`undoRefusal`). An older version gave it only
     // to the copy an undo made first; undoing that copy now changes no private place back.
     delete sealedRecord.allowPrivate;
+    delete sealedRecord.newFolders;
+    delete sealedRecord.newFolderMarks;
+    // Nor is it believed that a place was put back already, which an undo would then leave out.
+    delete sealedRecord.putBack;
+    delete sealedRecord.putBackBut;
     if (sealedRecord.backend === "btrfs-subvolume" || sealedRecord.backend === "refs-clone") {
       // That copy of the whole folder sat inside the snapshot folder in plain; it goes with it.
       sealedRecord.backend = "cow-journal";
@@ -719,7 +789,14 @@ export class SnapshotUndoManager {
     };
   }
 
-  private async pruneSnapshots(preserveIds: ReadonlySet<string> = new Set()): Promise<void> {
+  /**
+   * Lets older copies go until the others have room; the ones named in `preserveIds` are kept.
+   * An undo (`onlySpent`) never takes from another change the copy it can be undone by.
+   */
+  private async pruneSnapshots(
+    preserveIds: ReadonlySet<string>,
+    onlySpent: boolean,
+  ): Promise<void> {
     const entries: {
       snapshotId: string;
       dir: string;
@@ -771,16 +848,32 @@ export class SnapshotUndoManager {
       }
     }
 
-    entries.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-    let totalBytes = entries.reduce((sum, e) => sum + e.bytes, 0);
-
-    while (totalBytes > this.maxTotalSnapshotBytes || entries.length > this.maxSnapshotCount) {
-      const idx = entries.findIndex(
-        (e) => !e.unopened && !e.beingMade && !protectedIds.has(e.snapshotId),
+    const mayGo = entries
+      .filter(
+        (e) =>
+          !e.unopened &&
+          !e.beingMade &&
+          !protectedIds.has(e.snapshotId) &&
+          (!onlySpent || isSpent(e.record)),
+      )
+      // The most worth keeping first: what can still be undone, then the newest.
+      .sort(
+        (a, b) =>
+          Number(isSpent(a.record)) - Number(isSpent(b.record)) ||
+          b.sortKey.localeCompare(a.sortKey),
       );
-      if (idx === -1) break;
-      const [victim] = entries.splice(idx, 1);
-      if (!victim) break;
+    let count = entries.length - mayGo.length;
+    const sizeOf = (list: typeof entries): number => list.reduce((sum, e) => sum + e.bytes, 0);
+    const limit = this.maxTotalSnapshotBytes;
+    // One very large copy leaves half of the room to those that something can be undone by.
+    let room = Math.max(limit - sizeOf(entries) + sizeOf(mayGo), onlySpent ? 0 : limit / 2);
+
+    for (const victim of mayGo) {
+      if (count < this.maxSnapshotCount && victim.bytes <= room) {
+        count += 1;
+        room -= victim.bytes;
+        continue;
+      }
       if (victim.record?.backend === "apfs-tmutil") {
         const dateToken = extractTmutilDate(victim.record.nativeRef);
         if (dateToken) {
@@ -794,7 +887,6 @@ export class SnapshotUndoManager {
         }).catch(() => undefined);
       }
       await rm(victim.dir, { recursive: true, force: true }).catch(() => undefined);
-      totalBytes -= victim.bytes;
     }
   }
 
@@ -819,7 +911,7 @@ export class SnapshotUndoManager {
 
   private async capturePreChangeInternal(
     req: CapturePreChangeRequest,
-    options: { skipNativeSnapshots?: boolean; preserveSnapshotIds?: ReadonlySet<string> },
+    options: CaptureOptions,
   ): Promise<SnapshotRecord> {
     // Sealed, an id is random: it names a folder's digest and goes into her action log, and
     // neither should say when she changed something. (Throws here, before anything is
@@ -840,16 +932,26 @@ export class SnapshotUndoManager {
     } finally {
       await rm(owner, { force: true }).catch(() => undefined);
     }
-    const preserve = new Set<string>(options.preserveSnapshotIds ?? []);
-    preserve.add(snapshotId);
-    await this.pruneSnapshots(preserve);
+    const { undoOf } = options;
+    await this.pruneSnapshots(
+      new Set(undoOf === undefined ? [snapshotId] : [snapshotId, undoOf]),
+      undoOf !== undefined,
+    );
     return record;
+  }
+
+  /** How many bytes can be copied without filling the disk that the copies are kept on. */
+  private async roomForCopies(): Promise<number> {
+    const disk = await statfs(this.snapshotRoot).catch(() => null);
+    // Some file systems know nothing of their size.
+    if (!disk || disk.blocks === 0) return Infinity;
+    return disk.bavail * disk.bsize * SHARE_OF_FREE_ROOM;
   }
 
   /** Keeps a copy of what each of `req.paths` holds in the new snapshot at `loc`, then its record. */
   private async fillSnapshot(
     req: CapturePreChangeRequest,
-    options: { skipNativeSnapshots?: boolean },
+    options: CaptureOptions,
     snapshotId: string,
     loc: SnapshotLocation,
     sealing: boolean,
@@ -857,7 +959,8 @@ export class SnapshotUndoManager {
     const snapshotDir = loc.dir;
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
 
-    const uniqueRawPaths = [...new Set(req.paths.map((p) => p.trim()).filter(Boolean))];
+    // Letter for letter: a name may well start or end with a space.
+    const uniqueRawPaths = [...new Set(req.paths.filter((p) => p.trim() !== ""))];
     if (uniqueRawPaths.length === 0) {
       throw new Error("Snapshot capture requires at least one target path.");
     }
@@ -868,10 +971,28 @@ export class SnapshotUndoManager {
     let sawApfsClone = false;
     let partial = false;
     const targets: SnapshotTargetEntry[] = [];
+    const missingFolders = new Set<string>();
+    const leftOut: LeftOut[] = [...(req.leftOut ?? [])];
+    const forUndo = options.undoOf !== undefined;
+    let room = await this.roomForCopies();
 
     for (let idx = 0; idx < uniqueRawPaths.length; idx += 1) {
       const raw = uniqueRawPaths[idx];
       if (!raw) continue;
+      const noted = forUndo ? await linkTextAt(raw) : null;
+      if (noted !== null) {
+        targets.push({
+          path: raw,
+          existedBefore: true,
+          kind: "symlink",
+          sha256Before: null,
+          sizeBytes: null,
+          mode: null,
+          backupRelPath: null,
+          linkBefore: noted,
+        });
+        continue;
+      }
       const resolved = await assertSafeTarget(raw, this.targetPolicyDeps(), req.workspace, req.allowPrivate === true);
       const { stat: lInfo, error: lErr } = await lstatSafe(resolved);
 
@@ -900,6 +1021,7 @@ export class SnapshotUndoManager {
           mode: null,
           backupRelPath: null,
         });
+        for (const folder of await missingFoldersTo(resolved)) missingFolders.add(folder);
         continue;
       }
 
@@ -910,6 +1032,8 @@ export class SnapshotUndoManager {
       if (lInfo.isFile()) {
         const backupRelPath = `files/t${idx}`;
         try {
+          if (lInfo.size > room) throw new Error("There is not enough room for a copy of it.");
+          room -= lInfo.size;
           const copy = await this.storeCopy(resolved, loc, backupRelPath);
           if (copy.usedReflink) sawReflink = true;
           if (copy.usedApfsClone) sawApfsClone = true;
@@ -919,7 +1043,7 @@ export class SnapshotUndoManager {
             kind: "file",
             sha256Before: copy.sha256,
             sizeBytes: lInfo.size,
-            mode: lInfo.mode & 0o777,
+            ...marksOf(lInfo),
             backupRelPath,
             ...(copy.pieces !== undefined ? { backupPieces: copy.pieces } : {}),
           });
@@ -931,7 +1055,7 @@ export class SnapshotUndoManager {
             kind: "file",
             sha256Before: null,
             sizeBytes: lInfo.size,
-            mode: lInfo.mode & 0o777,
+            ...marksOf(lInfo),
             backupRelPath: null,
             captureErrors: [
               {
@@ -944,8 +1068,13 @@ export class SnapshotUndoManager {
         continue;
       }
 
-      if (lInfo.isDirectory()) {
-        if (!nativeRef && !options.skipNativeSnapshots) {
+      if (!lInfo.isDirectory()) {
+        leftOut.push({
+          path: resolved,
+          reason: "It is neither a file nor a folder; no copy was kept.",
+        });
+      } else {
+        if (!nativeRef && !forUndo) {
           const native = await tryNativeDirectorySnapshot(resolved, snapshotDir, snapshotId, {
             enableNativeSnapshots: this.enableNativeSnapshots,
             enableVss: this.enableVss,
@@ -965,16 +1094,26 @@ export class SnapshotUndoManager {
             nativeRef = native.nativeRef;
           }
         }
-        const inv = await collectDirectoryInventory(resolved, snapshotRootCanonical, this.inventoryDefaults());
+        const limits = this.inventoryDefaults();
+        const inv = await collectDirectoryInventory(
+          resolved,
+          snapshotRootCanonical,
+          forUndo
+            ? { ...limits, maxFilesPerDir: Infinity, maxTotalBytesPerDir: room }
+            : { ...limits, maxTotalBytesPerDir: Math.min(limits.maxTotalBytesPerDir, room) },
+        );
         const dirManifest: SnapshotDirFileEntry[] = [];
         const captureErrors = [...inv.captureErrors];
-        for (let fIdx = 0; fIdx < inv.files.length; fIdx += 1) {
-          const item = inv.files[fIdx];
+        // An undo takes a folder away whole or not at all: a part of it is of no use to it.
+        const files = forUndo && inv.truncated ? [] : inv.files;
+        for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
+          const item = files[fIdx];
           if (!item) continue;
           // Sealed, a copy is named by its number: the file's own name stays in the record.
           const backupRelPath = sealing
             ? `files/d${idx}/f${fIdx}`
             : `files/d${idx}/${item.relPath}`;
+          room -= item.sizeBytes;
           try {
             const copy = await this.storeCopy(item.absPath, loc, backupRelPath);
             if (copy.usedReflink) sawReflink = true;
@@ -984,6 +1123,10 @@ export class SnapshotUndoManager {
               sha256: copy.sha256,
               sizeBytes: item.sizeBytes,
               mode: item.mode,
+              owner: item.owner,
+              mtimeMs: item.mtimeMs,
+              ...(item.inode !== undefined ? { inode: item.inode } : {}),
+              ...(item.ino !== undefined ? { ino: item.ino } : {}),
               backupRelPath,
               ...(copy.pieces !== undefined ? { backupPieces: copy.pieces } : {}),
             });
@@ -998,17 +1141,24 @@ export class SnapshotUndoManager {
         if (dirTruncated || inv.inventoryTruncated || captureErrors.length > 0) {
           partial = true;
         }
+        const { mode, owner } = marksOf(lInfo);
         targets.push({
           path: resolved,
           existedBefore: true,
           kind: "directory",
           sha256Before: null,
           sizeBytes: null,
-          mode: lInfo.mode & 0o777,
+          mode,
+          owner,
           backupRelPath: null,
           dirManifest,
-          ...(inv.allDirRelPaths.length > 0 ? { dirSubdirs: inv.allDirRelPaths } : {}),
-          ...(inv.omittedEntries.length > 0 ? { dirOmittedEntries: inv.omittedEntries } : {}),
+          dirSubdirs: inv.allDirRelPaths,
+          dirSubdirMarks: inv.allDirMarks,
+          dirLinks: inv.links,
+          // Taken last: what is changed from now on has this date at least.
+          ...(inv.omittedEntries.length > 0
+            ? { dirOmittedEntries: inv.omittedEntries, changedFrom: await diskTime(snapshotDir) }
+            : {}),
           ...(dirTruncated ? { dirTruncated: true } : {}),
           ...(dirTruncated && !inv.inventoryTruncated
             ? { dirPreExistingPaths: inv.allRelPaths }
@@ -1034,6 +1184,9 @@ export class SnapshotUndoManager {
       ...(req.workspace ? { workspace: await canonical(req.workspace) } : {}),
       ...(req.allowPrivate === true ? { allowPrivate: true } : {}),
       ...(partial ? { partial: true } : {}),
+      ...(leftOut.length > 0 ? { leftOut } : {}),
+      ...(req.onlyFolder === true ? { onlyFolder: true } : {}),
+      ...(missingFolders.size > 0 ? { missingFolders: [...missingFolders] } : {}),
       targets,
     };
 
@@ -1166,7 +1319,8 @@ export class SnapshotUndoManager {
         backend: record.backend,
         restoredPaths: [],
         removedPaths: [],
-        skippedPaths: [],
+        skippedPaths: [...(record.undoneBut ?? [])],
+        stopped: "already",
         error: `Snapshot "${snapshotId}" was already undone at ${record.undoneAt}.`,
       };
     }
@@ -1237,7 +1391,7 @@ export class SnapshotUndoManager {
 
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
     const {
-      finalPlannedOps,
+      finalPlannedOps: planned,
       effectivePreUndoPaths,
       restoredPaths,
       removedPaths,
@@ -1246,8 +1400,10 @@ export class SnapshotUndoManager {
       hadLostOmittedEntries,
     } = await planUndoOperations(record, snapshotRootCanonical, this.inventoryDefaults(), options);
 
-    // Capture a pre-undo snapshot of all safe mutable targets before touching live disk.
+    // Capture a pre-undo snapshot of all safe mutable targets before touching live disk. A place
+    // of which it holds no copy is left as it is.
     let preUndoSnapshotId: string | undefined;
+    let uncopied: string[] = [];
     if (effectivePreUndoPaths.length > 0) {
       try {
         const preUndoRec = await this.capturePreChangeInternal(
@@ -1262,25 +1418,22 @@ export class SnapshotUndoManager {
             // so that this undo can itself be undone.
             allowPrivate: true,
           },
-          {
-            skipNativeSnapshots: true,
-            preserveSnapshotIds: new Set([snapshotId]),
-          },
+          { undoOf: snapshotId },
         );
-        if (preUndoRec.partial) {
-          return {
-            ok: false,
-            snapshotId,
-            backend: record.backend,
-            restoredPaths: [],
-            removedPaths: [],
-            skippedPaths,
-            ...(conflicts.length > 0 ? { conflicts } : {}),
-            partial: true,
-            error: `Pre-undo snapshot for "${snapshotId}" was partial; aborted undo without modifying live files.`,
-          };
+        const copied: SnapshotTargetEntry[] = [];
+        for (const target of preUndoRec.targets) {
+          const whole = !target.dirTruncated && !target.captureErrors?.length;
+          if (whole) copied.push(target);
+          else uncopied.push(target.path);
         }
-        preUndoSnapshotId = preUndoRec.snapshotId;
+        if (copied.length > 0) preUndoSnapshotId = preUndoRec.snapshotId;
+        if (uncopied.length > 0) {
+          const at = this.locate(preUndoRec.snapshotId);
+          const held: SnapshotRecord = { ...preUndoRec, targets: copied };
+          delete held.partial;
+          if (copied.length > 0) await this.writeRecordAt(at, held);
+          else await rm(at.dir, { recursive: true, force: true });
+        }
       } catch (err) {
         return {
           ok: false,
@@ -1290,94 +1443,139 @@ export class SnapshotUndoManager {
           removedPaths: [],
           skippedPaths,
           ...(conflicts.length > 0 ? { conflicts } : {}),
+          stopped: "noNewCopy",
           error: `Pre-undo snapshot failed (${err instanceof Error ? err.message : String(err)}); aborted undo without modifying live files.`,
         };
       }
     }
 
-    // Phase 2: Perform atomic restoration & cleanup.
+    uncopied = uncopied.filter((path) => !uncopied.some((place) => isBelow(place, path)));
+    for (const path of uncopied) {
+      skippedPaths.push({ path, reason: NO_NEW_COPY, why: "noNewCopy" });
+    }
+    const finalPlannedOps = planned.filter((op) => {
+      const path = placeOfOp(op);
+      return !uncopied.some((place) => place === path || isBelow(place, path));
+    });
+
+    // Phase 2: Perform atomic restoration & cleanup. A place where it fails is left as it is
+    // and told of; the others are put back all the same.
+    const putBack = new Set(record.putBack ?? []);
+    const closed = await this.openHerFolders(finalPlannedOps);
+    const replacedFolders = finalPlannedOps.flatMap((op) =>
+      (op.kind === "restore-file" || op.kind === "restore-dir-item") && op.curIsDir
+        ? [placeOfOp(op)]
+        : [],
+    );
     for (const op of finalPlannedOps) {
-      if (op.kind === "remove-file") {
-        if (
-          finalPlannedOps.some((other) => {
-            if (
-              !(
-                (other.kind === "restore-file" || other.kind === "restore-dir-item") &&
-                other.curIsDir
-              )
-            ) {
-              return false;
+      const path = placeOfOp(op);
+      if (
+        (op.kind === "remove-file" || op.kind === "remove-dir") &&
+        replacedFolders.some((folder) => isBelow(folder, path))
+      ) {
+        continue;
+      }
+      try {
+        switch (op.kind) {
+          case "remove-file":
+            await rm(path, { force: true });
+            removedPaths.push(path);
+            break;
+          case "remove-dir": {
+            // Never by a recursive removal: what is not in the plan keeps its folder standing.
+            for (const name of op.names) await rm(join(path, name), { force: true });
+            const inner = op.dirs.map((dir) => join(path, dir));
+            let gone = true;
+            for (const dir of [...inner.sort((x, y) => y.length - x.length), path]) {
+              gone = (await this.removeEmptyFolder(dir, skippedPaths)) && gone;
             }
-            const ancPath = other.kind === "restore-file" ? other.target.path : other.dstPath;
-            return resolve(op.path) !== resolve(ancPath) && isInside(op.path, ancPath);
-          })
-        ) {
-          continue;
+            if (!gone) continue;
+            removedPaths.push(path);
+            break;
+          }
+          case "prepare-dir":
+            if (op.removeNonDir) await rm(path, { force: true });
+            if (op.mkdirNeeded) await mkdir(path, { recursive: true });
+            break;
+          case "restore-file":
+          case "restore-dir-item": {
+            const copy =
+              op.kind === "restore-file"
+                ? { ...op.target, sha256: op.target.sha256Before }
+                : op.item;
+            if (!copy.backupRelPath) continue;
+            await mkdir(dirname(path), { recursive: true });
+            await this.putInPlace(path, op.curIsDir, async (tmp) => {
+              await this.restoreCopy(
+                loc,
+                copy.backupRelPath as string,
+                copy.backupPieces,
+                copy.sha256,
+                tmp,
+              );
+              await this.keepAttributes(path, tmp, copy.ino);
+              // Its own marks, set on the open copy, which is flushed; then put in place by a
+              // rename tried again while Windows refuses it because something has the file open.
+              const { mode, owner } = op.rights ?? copy;
+              if (!(await setMarks(tmp, { mode, owner, mtimeMs: copy.mtimeMs }, true))) {
+                skippedPaths.push({ path, reason: OTHER_OWNER, why: "owner" });
+              }
+            });
+            restoredPaths.push(path);
+            break;
+          }
+          case "restore-link":
+            await mkdir(dirname(path), { recursive: true });
+            await this.putInPlace(path, false, (tmp) => symlink(op.text, tmp));
+            restoredPaths.push(path);
+            break;
+          case "restore-marks":
+            if (!(await setMarks(path, op, false))) {
+              skippedPaths.push({ path, reason: OTHER_OWNER, why: "owner" });
+            } else if (!op.folder || !restoredPaths.some((other) => isBelow(path, other))) {
+              restoredPaths.push(path);
+            }
+            break;
         }
-        await rm(op.path, { force: true });
-        removedPaths.push(op.path);
-        continue;
-      }
-      if (op.kind === "prepare-dir") {
-        if (op.removeNonDir) {
-          await rm(op.path, { force: true });
-        }
-        if (op.mkdirNeeded) {
-          await mkdir(op.path, { recursive: true });
-        }
-        continue;
-      }
-      if (op.kind === "restore-file") {
-        const target = op.target;
-        if (!target.backupRelPath) continue;
-        if (op.curIsDir) {
-          await rm(target.path, { recursive: true, force: true });
-        }
-        await mkdir(dirname(target.path), { recursive: true });
-        const tmpDst = `${target.path}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
-        try {
-          await this.restoreCopy(
-            loc,
-            target.backupRelPath,
-            target.backupPieces,
-            target.sha256Before,
-            tmpDst,
-          );
-          // Its own mode, set on the open copy, which is flushed; then put in place by a rename
-          // tried again while Windows refuses it because something has the file open.
-          await settleRestoredCopy(tmpDst, target.mode);
-          await renameReplacing(tmpDst, target.path);
-        } catch (err) {
-          await rm(tmpDst, { force: true }).catch(() => undefined);
-          throw err;
-        }
-        restoredPaths.push(target.path);
-        continue;
-      }
-      if (op.kind === "restore-dir-item") {
-        if (op.curIsDir) {
-          await rm(op.dstPath, { recursive: true, force: true });
-        }
-        await mkdir(dirname(op.dstPath), { recursive: true });
-        const tmpDst = `${op.dstPath}.astra-undo-${process.pid}.${randomUUID()}.tmp`;
-        try {
-          await this.restoreCopy(
-            loc,
-            op.item.backupRelPath,
-            op.item.backupPieces,
-            op.item.sha256,
-            tmpDst,
-          );
-          await settleRestoredCopy(tmpDst, op.item.mode);
-          await renameReplacing(tmpDst, op.dstPath);
-        } catch (err) {
-          await rm(tmpDst, { force: true }).catch(() => undefined);
-          throw err;
-        }
-        restoredPaths.push(op.dstPath);
+        putBack.add(path);
+      } catch (err) {
+        skippedPaths.push({
+          path,
+          reason: `It could not be put back (${err instanceof Error ? err.message : String(err)}).`,
+          why: "unsafe",
+        });
       }
     }
+    // Where one of them stays, it is as closed as it was.
+    for (const [folder, mode] of closed) await setMarks(folder, { mode }, false).catch(() => false);
+    // The folders that were made on the way to what she made new, once nothing is in them.
+    const newFolders = (record.newFolders ?? []).map((folder, index) => ({
+      folder,
+      after: record.newFolderMarks?.[index] ?? {},
+    }));
+    for (const { folder, after } of newFolders.sort((x, y) => y.folder.length - x.folder.length)) {
+      if (putBack.has(folder) || (await hasAncestorSymlink(folder, record.workspace))) continue;
+      const { stat } = await lstatSafe(folder);
+      if (!stat?.isDirectory()) continue;
+      if (marksSetSince(stat, after)) {
+        const reason = "The new folder was closed or opened to others after the action; preserved.";
+        skippedPaths.push({ path: folder, reason, why: "changed" });
+        continue;
+      }
+      if (!(await this.removeEmptyFolder(folder, skippedPaths))) continue;
+      removedPaths.push(folder);
+      putBack.add(folder);
+    }
 
+    // Put back, and still not as before: a later try, which leaves the place alone, says so too.
+    const putBackBut = [
+      ...(record.putBackBut ?? []),
+      ...skippedPaths.filter(({ path }) => putBack.has(path)),
+    ];
+    skippedPaths.push(...(record.putBackBut ?? []));
+    for (const { path, reason } of record.leftOut ?? []) {
+      skippedPaths.push({ path, reason, why: "noCopy" });
+    }
     if (preUndoSnapshotId) {
       await this.recordPostChange(preUndoSnapshotId);
     }
@@ -1393,15 +1591,23 @@ export class SnapshotUndoManager {
         ),
       );
     const hasFailure = skippedPaths.length > 0 || conflicts.length > 0 || hasPartialCapture;
-    const ok = !hasFailure;
+    const changedSomething = restoredPaths.length > 0 || removedPaths.length > 0;
+    const ok = changedSomething && !hasFailure;
+    const unchanged = !changedSomething && !hasFailure;
 
     const undoneAt = this.now().toISOString();
-    const shouldMarkUndone = restoredPaths.length > 0 || removedPaths.length > 0 || ok;
-    if (shouldMarkUndone || preUndoSnapshotId) {
+    // While another try may still put something back, it can be tried again: it then takes up
+    // what is still as she left it.
+    const rest = conflicts.length === 0 && skippedPaths.every(({ why }) => STAYS.has(why));
+    const finished = rest && (changedSomething || putBack.size > 0 || skippedPaths.length > 0);
+    if (finished || preUndoSnapshotId || putBack.size > (record.putBack?.length ?? 0)) {
       const updated: SnapshotRecord = {
         ...record,
         ...(preUndoSnapshotId ? { preUndoSnapshotId } : {}),
-        ...(shouldMarkUndone ? { undoneAt } : {}),
+        ...(putBack.size > 0 ? { putBack: [...putBack] } : {}),
+        ...(putBackBut.length > 0 ? { putBackBut } : {}),
+        ...(finished ? { undoneAt } : {}),
+        ...(finished && hasFailure ? { undoneBut: skippedPaths } : {}),
       };
       await this.writeRecordAt(loc, updated);
     }
@@ -1425,13 +1631,17 @@ export class SnapshotUndoManager {
     if (hasPartialCapture) {
       failureParts.push("snapshot capture was partial or truncated");
     }
-    const error = failureParts.length > 0 ? `Undo incomplete/failed: ${failureParts.join("; ")}` : undefined;
+    const error = unchanged
+      ? "Nothing had to be put back: every place there is a copy of is as it was."
+      : failureParts.length > 0
+        ? `Undo incomplete/failed: ${failureParts.join("; ")}`
+        : undefined;
 
     this.actionLog?.add({
       at: undoneAt,
       tool: "snapshot_undo",
       detail: `Undid ${snapshotId} (restored ${restoredPaths.length}, removed ${removedPaths.length}${conflicts.length > 0 ? `, conflicts ${conflicts.length}` : ""}${skippedPaths.length > 0 ? `, skipped ${skippedPaths.length}` : ""})`,
-      outcome: ok ? "done" : "failed",
+      outcome: ok || unchanged ? "done" : "failed",
       asked: options?.asked ?? false,
       by: options?.by ?? "system",
       snapshotId,
@@ -1446,8 +1656,97 @@ export class SnapshotUndoManager {
       skippedPaths,
       ...(conflicts.length > 0 ? { conflicts } : {}),
       ...(hasPartialCapture ? { partial: true } : {}),
+      ...(unchanged ? { unchanged: true } : {}),
+      ...(finished ? { finished: true } : {}),
+      ...(uncopied.length > 0 && !changedSomething ? { stopped: "noNewCopy" as const } : {}),
+      ...(record.onlyFolder === true ? { onlyFolder: true } : {}),
       ...(preUndoSnapshotId ? { preUndoSnapshotId } : {}),
       ...(error ? { error } : {}),
     };
+  }
+
+  /** Makes something at a name beside `path` and puts it in its place, never through a link. */
+  private async putInPlace(
+    path: string,
+    overFolder: boolean,
+    make: (tmp: string) => Promise<void>,
+  ): Promise<void> {
+    const tmp = undoTempPath(path);
+    try {
+      await make(tmp);
+      if (overFolder) await rm(path, { recursive: true, force: true });
+      await renameReplacing(tmp, path);
+    } catch (err) {
+      // Where the name was taken nothing was made here, and what stands there is not hers.
+      if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Gives the copy at `tmp` the extended attributes (tags) of the file at `path`, when that is
+   * still the one the copy was made of: they are no part of a copy, and stay with a file that is
+   * written into.
+   */
+  private async keepAttributes(path: string, tmp: string, ino: number | undefined): Promise<void> {
+    if (this.platform !== "linux" || ino === undefined) return;
+    const { stat } = await lstatSafe(path);
+    if (!stat?.isFile() || stat.ino !== ino) return;
+    const args = ["--attributes-only", "--preserve=xattr", "-P", "-T", "--", path, tmp];
+    await this.exec("cp", args, { timeoutMs: 5000 }).catch(() => undefined);
+  }
+
+  /**
+   * Opens the folders to her that an undo has to work in and that are closed even to their owner
+   * (a copy of a disc is): the new ones it takes away, and those that are to be open again.
+   * Returns the new ones with the mode they had, the innermost first.
+   */
+  private async openHerFolders(ops: readonly PlannedUndoOp[]): Promise<[string, number][]> {
+    const isNew = new Map<string, boolean>();
+    for (const op of ops) {
+      if (op.kind === "remove-dir") {
+        for (const folder of [op.path, ...op.dirs.map((dir) => join(op.path, dir))]) {
+          isNew.set(folder, true);
+        }
+      } else if (op.kind === "restore-marks" && op.folder && opensFolder(op.mode)) {
+        isNew.set(op.path, false);
+      }
+    }
+    const closed: [string, number][] = [];
+    for (const folder of [...isNew.keys()].sort((x, y) => x.length - y.length)) {
+      const { stat } = await lstatSafe(folder);
+      if (!stat?.isDirectory() || opensFolder(stat.mode)) continue;
+      const mode = modeOf(stat);
+      // Where it can't be (Windows has no such modes), what is then done in it says why it failed.
+      const open = await setMarks(folder, { mode: mode | 0o700 }, false).catch(() => false);
+      if (open && isNew.get(folder) === true) closed.unshift([folder, mode]);
+    }
+    return closed;
+  }
+
+  /**
+   * True when the folder is gone. With something in it, it stays, and is told of unless what
+   * is in it has been told of already.
+   */
+  private async removeEmptyFolder(folder: string, skipped: LeftAlone[]): Promise<boolean> {
+    try {
+      await rmdir(folder);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return true;
+      if (skipped.some(({ path }) => path === folder || isBelow(folder, path))) return false;
+      const filled = code === "ENOTEMPTY" || code === "EEXIST";
+      skipped.push({
+        path: folder,
+        reason: filled
+          ? "The new folder has something else in it now; preserved without deletion."
+          : `The new folder could not be removed (${err instanceof Error ? err.message : String(err)}).`,
+        why: filled ? "changed" : "unsafe",
+      });
+      return false;
+    }
   }
 }

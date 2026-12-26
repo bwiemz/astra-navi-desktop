@@ -121,6 +121,114 @@ async function readPlainCopy(plainFile: string): Promise<PlainCopy> {
   }
 }
 
+/**
+ * Does `work` again, waiting longer each time, until it succeeds: a file another program has
+ * open is free a moment later, and what the owner asked for must not wait for his next click.
+ */
+export class RetryWhenFree {
+  private timer: NodeJS.Timeout | null = null;
+  private attempt = 0;
+  private stopped = false;
+  private readonly work: () => Promise<void>;
+  private readonly delaysMs: readonly number[];
+
+  constructor(
+    work: () => Promise<void>,
+    delaysMs: readonly number[] = [250, 1_000, 2_000, 5_000, 10_000, 30_000],
+  ) {
+    this.work = work;
+    this.delaysMs = delaysMs;
+  }
+
+  /** Tries again after the next delay (the last one is repeated). */
+  schedule(): void {
+    if (this.timer || this.stopped) return;
+    const delay = this.delaysMs[Math.min(this.attempt, this.delaysMs.length - 1)] ?? 30_000;
+    this.attempt += 1;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.work().then(
+        () => this.settle(),
+        () => this.schedule(),
+      );
+    }, delay);
+    this.timer.unref?.();
+  }
+
+  /** It is done, or no longer wanted: the next `schedule` begins with the first delay. */
+  settle(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.attempt = 0;
+  }
+
+  /** No more tries (she is stopping). */
+  stop(): void {
+    this.stopped = true;
+    this.settle();
+  }
+}
+
+/** What an erase came to in the copies kept aside (`SealedDocument.dropKeptAside`). */
+export interface KeptAsideErasure {
+  /** The copies that held it, deleted. */
+  readonly dropped: number;
+  /** The copies that do not open, still there: any of them may hold it. */
+  readonly unopened: number;
+}
+
+/**
+ * What is left after an erase, `left` places that still hold it. A copy that could not be looked
+ * into counts too, and is named apart: erasing again does not help there, "forget it" does.
+ */
+export function leftAfterErase(
+  left: number,
+  { unopened }: Pick<KeptAsideErasure, "unopened">,
+): { residualCount: number; uncheckedCopies?: number } {
+  return {
+    residualCount: left + unopened,
+    ...(unopened > 0 ? { uncheckedCopies: unopened } : {}),
+  };
+}
+
+/** The full paths of the copies of the file `name` that were moved aside in `folder`. */
+export async function copiesSetAside(folder: string, name: string): Promise<string[]> {
+  const stem = `${name}.unopened-`;
+  let names: string[];
+  try {
+    names = await readdir(folder);
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  return names
+    .filter((other) => other.startsWith(stem) && /^[0-9a-f]+$/.test(other.slice(stem.length)))
+    .map((other) => join(folder, other));
+}
+
+/**
+ * What a copy moved aside holds: "" when that is nothing, null when it does not open. Throws when
+ * that can't be told now, as while another program has it open.
+ */
+export async function openCopySetAside(
+  file: string,
+  enc: EncryptedStore | null,
+  sealedName: string,
+): Promise<string | null> {
+  try {
+    const bytes = await readFileNoFollow(file);
+    // What a power cut leaves of a file being written: nothing is in it.
+    if (bytes.every((byte) => byte === 0)) return "";
+    // Sealed under the document's own name, which is what it opens as.
+    return enc
+      ? enc.unseal(bytes.toString("utf8"), sealedName).toString("utf8")
+      : bytes.toString("utf8");
+  } catch (error) {
+    if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) throw error;
+    return isMissing(error) ? "" : null;
+  }
+}
+
 /** One JSON document, sealed whole. */
 export class SealedDocument {
   readonly plainFile: string;
@@ -153,6 +261,11 @@ export class SealedDocument {
   /** True when the last read failed due to a transient lock or locked vault key. */
   hasTransientReadFailure(): boolean {
     return this.transientReadFailed;
+  }
+
+  /** True when the copy on disk could not be used, so the next `write` moves it aside first. */
+  get movesAsideOnNextWrite(): boolean {
+    return this.unopened || this.unread;
   }
 
   /**
@@ -259,6 +372,12 @@ export class SealedDocument {
     this.unread = true;
   }
 
+  /** Moves a copy that could not be used aside now, as the next `write` would. */
+  async setAside(): Promise<void> {
+    if (this.unopened) await this.moveAside("did not open");
+    else if (this.unread) await this.moveAside("could not be read");
+  }
+
   /** Writes the document whole. A plain file at the plain name is not touched (see `read`). */
   async write(text: string): Promise<void> {
     if (this.transientReadFailed) {
@@ -266,8 +385,7 @@ export class SealedDocument {
         `Refused to overwrite "${this.sealedName}" after a transient read failure; retry reading once the file lock clears.`,
       );
     }
-    if (this.unopened) await this.moveAside("did not open");
-    else if (this.unread) await this.moveAside("could not be read");
+    await this.setAside();
     if (!this.enc) {
       await writePlainPrivate(this.plainFile, text);
       return;
@@ -275,6 +393,63 @@ export class SealedDocument {
     await this.sweep();
     await this.enc.writeEncrypted(this.sealedName, text);
     await rm(`${this.plainFile}.tmp`, { force: true });
+  }
+
+  /**
+   * Writes the document whole over whatever is there, opened or not: for the owner's "forget
+   * it". Nothing of what was there is kept: copies kept aside earlier and a plain copy that is
+   * hers are deleted too. When the copy cannot be written over yet (another program has it
+   * open, her key is locked) it throws, and that copy stays protected from `write` as it was.
+   */
+  async replace(text: string): Promise<void> {
+    if (this.enc) {
+      await this.sweep();
+      await this.enc.writeEncrypted(this.sealedName, text);
+      if (await this.plainCopyIsHers()) {
+        noteBroughtIn(this.enc, this.plainFile);
+        await dropPlain(this.plainFile);
+      }
+      await rm(`${this.plainFile}.tmp`, { force: true });
+    } else {
+      await writePlainPrivate(this.plainFile, text);
+    }
+    this.unopened = false;
+    this.unread = false;
+    this.transientReadFailed = false;
+    for (const aside of await this.keptAside()) await rm(aside, { force: true });
+  }
+
+  /**
+   * Deletes each copy kept aside (see `moveAside`) that opens and whose text `matches`. One that
+   * does not open is left, and counted: a damaged one can still give most of what it holds to
+   * whoever has her key, and one sealed under an earlier key opens again with it. With
+   * `everything` it goes as well.
+   */
+  async dropKeptAside(
+    matches: (text: string) => boolean,
+    everything = false,
+  ): Promise<KeptAsideErasure> {
+    let dropped = 0;
+    let unopened = 0;
+    for (const aside of await this.keptAside()) {
+      const text = await openCopySetAside(aside, this.enc, this.sealedName);
+      if (text === null && !everything) {
+        unopened += 1;
+        continue;
+      }
+      if (text === "" || (text !== null && !matches(text))) continue;
+      assertDataDirWritable(aside);
+      await rm(aside, { force: true });
+      dropped += 1;
+    }
+    return { dropped, unopened };
+  }
+
+  /** The full paths of the copies of this document that were moved aside. */
+  private keptAside(): Promise<string[]> {
+    return this.enc
+      ? copiesSetAside(this.enc.dataDir, this.sealedName)
+      : copiesSetAside(dirname(this.plainFile), basename(this.plainFile));
   }
 
   /** Whether the plain file at the plain name is a copy of hers (any plain file, without a store). */
@@ -651,6 +826,19 @@ export class SealedLog {
     return records;
   }
 
+  /** The records the open segment has on the disk; null when it is not there. */
+  private async savedOpenText(enc: EncryptedStore): Promise<string | null> {
+    try {
+      const raw = (await readWithLockRetry(() => enc.readEncrypted(this.openName))).toString(
+        "utf8",
+      );
+      return raw.replace(OPEN_HEADER_RE, "");
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw error;
+    }
+  }
+
   /** One segment's text; null when it is not there, or does not open (then it is named). */
   private async readSegment(enc: EncryptedStore, name: string): Promise<string | null> {
     try {
@@ -662,8 +850,76 @@ export class SealedLog {
   }
 
   /**
-   * Deletes every segment, and a plaintext file of hers, once anything being written has
-   * been. A plaintext file that is not hers is left where it is.
+   * Takes out every record `goes` says yes to, and deletes each segment set aside that holds
+   * one. A line that is no JSON is handed over as it is. Throws while a segment can't be read or
+   * written: what is done stays done, and the same call made again goes on from there.
+   */
+  async dropRecords(goes: (record: unknown) => boolean): Promise<KeptAsideErasure> {
+    let dropped = 0;
+    let unopened = 0;
+    const without = (text: string): string => {
+      const lines = text.split("\n");
+      const kept = lines.filter((line) => {
+        if (!line.trim()) return true;
+        let record: unknown = line;
+        try {
+          record = JSON.parse(line);
+        } catch {
+          // damaged, and still readable to whoever opens it
+        }
+        return !goes(record);
+      });
+      dropped += lines.length - kept.length;
+      return kept.length === lines.length ? text : kept.join("\n");
+    };
+    await this.queue(async () => {
+      this.refuseIfReadOnly();
+      const enc = this.enc;
+      if (!enc) {
+        const plain = await readPlainCopy(this.plainFile);
+        if (plain.found !== "bytes") return;
+        const text = plain.bytes.toString("utf8");
+        const left = without(text);
+        if (left !== text) await writeFileDurably(this.plainFile, left);
+        return;
+      }
+      // Read first: a segment that does not open is set aside by it.
+      const open = await this.readOpen(enc);
+      for (const name of await this.closedNames(enc)) {
+        let text: string;
+        try {
+          text = (await readWithLockRetry(() => enc.readEncrypted(name))).toString("utf8");
+        } catch (error) {
+          if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError)
+            throw error;
+          if (!isMissing(error)) unopened += 1;
+          continue;
+        }
+        const left = without(text);
+        if (left !== text) await enc.writeEncrypted(name, left);
+      }
+      const left = without(open.text);
+      // Compared with what is on the disk: records that were closed already can still be in it.
+      const saved = await this.savedOpenText(enc);
+      if (saved !== null && saved !== left) {
+        await enc.writeEncrypted(this.openName, `#sealed-log seq=${open.seq}\n${left}`);
+      }
+      this.open = { seq: open.seq, text: left };
+      for (const aside of await copiesSetAside(enc.dataDir, this.openName)) {
+        const text = await openCopySetAside(aside, enc, this.openName);
+        if (text === null) unopened += 1;
+        else if (text.split("\n").some((line) => line.trim() !== "" && goes(line))) {
+          await rm(aside, { force: true });
+          dropped += 1;
+        }
+      }
+    });
+    return { dropped, unopened };
+  }
+
+  /**
+   * Deletes every segment, the ones set aside too, and a plaintext file of hers, once anything
+   * being written has been. A plaintext file that is not hers is left where it is.
    */
   clear(): Promise<void> {
     return this.queue(async () => {
@@ -679,6 +935,9 @@ export class SealedLog {
         // removed after the closed ones, a stop between would bring its records back.
         for (const name of [this.openName, ...(await this.closedNames(enc))]) {
           await rm(join(enc.dataDir, name), { force: true });
+        }
+        for (const aside of await copiesSetAside(enc.dataDir, this.openName)) {
+          await rm(aside, { force: true });
         }
       } else {
         await rm(this.plainFile, { force: true });

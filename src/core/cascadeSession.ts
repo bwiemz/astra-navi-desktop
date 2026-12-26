@@ -1,4 +1,4 @@
-import type { ChatHistoryItem } from "node-llama-cpp";
+import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
 import {
   buildStitchPrompt,
   EscalationRefusedError,
@@ -98,8 +98,24 @@ export class CascadeAwareSession implements ChatSessionLike {
     this.primary.setChatHistory(items);
   }
 
-  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+  meter(): ReturnType<NonNullable<ChatSessionLike["meter"]>> {
     return this.primary.meter?.() ?? null;
+  }
+
+  async readAhead(
+    ...asked: Parameters<NonNullable<ChatSessionLike["readAhead"]>>
+  ): Promise<boolean> {
+    return (await this.primary.readAhead?.(...asked)) ?? false;
+  }
+
+  startOfNext(
+    toolsOfNext?: ChatSessionModelFunctions,
+  ): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.primary.startOfNext?.(toolsOfNext) ?? null;
+  }
+
+  thinkingLeadsPrompt(): boolean {
+    return this.primary.thinkingLeadsPrompt?.() ?? false;
   }
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
@@ -254,6 +270,8 @@ export class CascadeAwareSession implements ChatSessionLike {
         // Downstream already emitted escalated text: never append the primary reply onto it.
         return escalatedPartial.trim() ? escalatedPartial : primaryReply;
       };
+      // The larger model answers the same request once more, with the same tools.
+      options?.repeatedCalls?.ledger?.interrupted();
       try {
         escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
       } catch (error) {

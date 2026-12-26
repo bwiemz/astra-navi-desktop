@@ -1393,7 +1393,8 @@ const SAFE_VERSION_HELP_PROGRAMS = new Set([
   "patch", "top", "htop",
 ]);
 
-function isReadOnlyWords(words: string[]): boolean {
+/** `isReadOnlyCommand` for one simple command, already split into words. */
+export function isReadOnlyWords(words: string[]): boolean {
   const [name, ...args] = words;
   if (name === undefined) return false;
   // No listed command needs a web address, and several programs quietly fetch one.

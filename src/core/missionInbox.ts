@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import {
   MAX_HYBRID_RECOVERY_ATTEMPTS,
   type HybridRecoveryProposal,
@@ -22,6 +23,7 @@ import {
   type MissionInboxVerifiedOutcome,
   type WhereWereWeReport,
 } from "../shared/missionInbox.ts";
+import { undoWords } from "../shared/undoWords.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ApprovalAnswerOutcome, ApprovalCard } from "./missionApproval.ts";
@@ -30,6 +32,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
+import { listOfWords, readIfBusyBefore, textsIn, type WordsKept } from "./wordsKept.ts";
 
 export {
   MAX_HYBRID_RECOVERY_ATTEMPTS,
@@ -58,6 +61,7 @@ const MAX_SNAPSHOTS_PER_ITEM = 25;
 const MAX_RECOVERY_PROPOSALS = 50;
 const MAX_TEXT_CHARS = 400;
 const MAX_TITLE_CHARS = 140;
+/** A preview of this length may have been cut. The phone apps hold the same number. */
 const MAX_PREVIEW_CHARS = 500;
 const PROPOSAL_ID_RE = /^[A-Za-z0-9_:-]{6,80}$/;
 
@@ -85,6 +89,11 @@ export class HybridRecoveryLimitError extends Error {
 export function scrubHybridRecoveryText(raw: string, max = MAX_TEXT_CHARS): string {
   const scrubbed = scrubCredentialTokens(withoutSecrets(raw));
   return scrubbed.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** Whether a proposal's command may go on past what is shown of it. */
+export function mayBeCutShort(preview: string): boolean {
+  return preview.length >= MAX_PREVIEW_CHARS;
 }
 
 /**
@@ -137,7 +146,7 @@ export function toHybridRecoverySummary(proposal: HybridRecoveryProposal): Hybri
   };
 }
 
-const StatusSchema = z.enum([
+const StatusSchema = lazySchema(() => z.enum([
   "running",
   "waiting_decision",
   "paused",
@@ -145,28 +154,28 @@ const StatusSchema = z.enum([
   "stopped",
   "undone",
   "failed",
-]);
+]));
 
-const SourceSchema = z.enum(["desktop", "phone", "voice", "cli", "mission"]);
+const SourceSchema = lazySchema(() => z.enum(["desktop", "phone", "voice", "cli", "mission"]));
 
-const VerifiedOutcomeSchema = z.object({
+const VerifiedOutcomeSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(80),
   taskId: z.string().min(1).max(120),
   label: z.string().min(1).max(MAX_TITLE_CHARS),
   detail: z.string().max(MAX_TEXT_CHARS),
   verifiedAt: z.string(),
   artifactPath: z.string().max(400).optional(),
-});
+}));
 
-const DraftOutcomeSchema = z.object({
+const DraftOutcomeSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(80),
   taskId: z.string().min(1).max(120),
   label: z.string().min(1).max(MAX_TITLE_CHARS),
   detail: z.string().max(MAX_TEXT_CHARS),
   createdAt: z.string(),
-});
+}));
 
-const DecisionSchema = z.object({
+const DecisionSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(120),
   taskId: z.string().min(1).max(120),
   kind: z.enum(["approval", "clarification", "review"]),
@@ -179,9 +188,9 @@ const DecisionSchema = z.object({
   createdAt: z.string(),
   resolvedAt: z.string().optional(),
   resolution: z.string().max(200).optional(),
-});
+}));
 
-const HybridRecoveryProposalSchema = z.object({
+const HybridRecoveryProposalSchema = lazySchema(() => z.object({
   proposalId: z.string().min(1).max(120),
   missionId: z.string().min(1).max(120),
   taskId: z.string().min(1).max(120),
@@ -201,9 +210,9 @@ const HybridRecoveryProposalSchema = z.object({
   createdAt: z.string(),
   resolvedAt: z.string().optional(),
   resolvedVia: z.string().max(120).optional(),
-});
+}));
 
-const ItemSchema = z.object({
+const ItemSchema = lazySchema(() => z.object({
   taskId: z.string().min(1).max(120),
   missionId: z.string().max(120).optional(),
   title: z.string().min(1).max(MAX_TITLE_CHARS),
@@ -220,15 +229,15 @@ const ItemSchema = z.object({
   stoppedAt: z.string().optional(),
   undoneAt: z.string().optional(),
   lastUndoSummary: z.string().max(MAX_TEXT_CHARS).optional(),
-});
+}));
 
-const PersistedSchema = z.object({
+const PersistedSchema = lazySchema(() => z.object({
   version: z.literal(1),
   lastActionableTaskId: z.string().nullable(),
   updatedAt: z.string(),
   items: z.array(ItemSchema),
   recoveryProposals: z.array(HybridRecoveryProposalSchema).default([]),
-});
+}));
 
 function cleanText(raw: string, max = MAX_TEXT_CHARS): string {
   return raw.replace(/\s+/g, " ").trim().slice(0, max);
@@ -543,6 +552,43 @@ export class MissionInboxStore {
       });
     return this.writeChain;
   }
+
+  readonly words: WordsKept = listOfWords<MissionInboxItem | HybridRecoveryProposal>({
+    ready: () => readIfBusyBefore(this.sealed, () => this.load()),
+    all: () => [...this.items, ...this.recoveryProposals],
+    words: (entry) =>
+      "proposalId" in entry
+        ? [
+            entry.failedStepTitle,
+            entry.failureReason,
+            entry.proposedStepTitle,
+            entry.proposedCommandPreview,
+            ...textsIn(entry.facts),
+          ]
+        : [
+            entry.title,
+            entry.summary,
+            entry.progress,
+            entry.lastUndoSummary,
+            ...entry.verifiedOutcomes.flatMap((done) => [
+              done.label,
+              done.detail,
+              done.artifactPath,
+            ]),
+            ...entry.draftOutcomes.flatMap((draft) => [draft.label, draft.detail]),
+            ...textsIn(entry.nextDecision),
+          ],
+    at: (entry) => entry.createdAt,
+    remove: (gone) => {
+      this.items = this.items.filter((item) => !gone.has(item));
+      this.recoveryProposals = this.recoveryProposals.filter((proposal) => !gone.has(proposal));
+      this.updatedAt = this.nowIso();
+      this.normalizeBinding();
+      this.emit();
+    },
+    save: () => this.persist(),
+    document: () => this.sealed,
+  });
 
   private normalizeBinding(): void {
     if (
@@ -1407,12 +1453,15 @@ export class MissionInboxStore {
       };
     }
 
-    if (item.status === "undone" && item.snapshotIds.length === 0) {
+    if ((item.status === "undone" || item.lastUndoSummary) && item.snapshotIds.length === 0) {
       return {
         ok: false,
         action: "undo",
         taskId: item.taskId,
-        message: `"${item.title}" was already undone.`,
+        message:
+          item.status === "undone"
+            ? `"${item.title}" was already undone.`
+            : `"${item.title}" can't be undone any further than it was.`,
         snapshot: this.snapshot(),
       };
     }
@@ -1427,43 +1476,46 @@ export class MissionInboxStore {
 
     if (item.snapshotIds.length > 0 && undoFn) {
       const toUndo = [...item.snapshotIds].reverse();
-      const restoredPaths: string[] = [];
-      const removedPaths: string[] = [];
-      const skippedPaths: { path: string; reason: string }[] = [];
+      const results: Omit<UndoResult, "backend" | "snapshotId">[] = [];
       const undoneIds: string[] = [];
       let failureError: string | undefined;
+      let stays = false;
 
       for (const snapshotId of toUndo) {
         try {
           const result = await undoFn(snapshotId, cloneItem(item));
-          if (!result.ok) {
-            failureError = result.error ?? `Undo failed for snapshot ${snapshotId}.`;
-            break;
+          results.push(result);
+          // One of which more may come back keeps its place here, to be tried again. What came
+          // before it is undone all the same: an undo leaves alone what is not as that change
+          // left it.
+          if (result.ok || result.finished || result.stopped === "already") {
+            undoneIds.push(snapshotId);
+            stays ||= !result.ok && (result.partial === true || result.skippedPaths.length > 0);
+          } else if (!result.unchanged) {
+            failureError ??= result.error ?? `Undo failed for snapshot ${snapshotId}.`;
           }
-          undoneIds.push(snapshotId);
-          restoredPaths.push(...result.restoredPaths);
-          removedPaths.push(...result.removedPaths);
-          skippedPaths.push(...result.skippedPaths);
         } catch (error) {
-          failureError = error instanceof Error ? error.message : String(error);
-          break;
+          failureError ??= error instanceof Error ? error.message : String(error);
+          results.push({ ok: false, restoredPaths: [], removedPaths: [], skippedPaths: [] });
         }
       }
 
       const undoReport: MissionInboxUndoReport = {
         snapshotIds: undoneIds,
-        restoredPaths,
-        removedPaths,
-        skippedPaths,
+        restoredPaths: results.flatMap((result) => result.restoredPaths),
+        removedPaths: results.flatMap((result) => result.removedPaths),
+        skippedPaths: results.flatMap((result) => result.skippedPaths),
         ...(failureError ? { error: failureError } : {}),
       };
 
-      if (failureError && undoneIds.length === 0) {
+      const summary = `"${item.title}": ${undoWords(results)}`;
+      const changedFiles = undoReport.restoredPaths.length + undoReport.removedPaths.length > 0;
+      if (undoneIds.length === 0 && !changedFiles) {
         return {
           ok: false,
           action: "undo",
           taskId: item.taskId,
-          message: `Could not undo "${item.title}": ${failureError}`,
+          message: summary,
           snapshot: this.snapshot(),
           undo: undoReport,
         };
@@ -1471,26 +1523,24 @@ export class MissionInboxStore {
 
       const now = this.nowIso();
       item.snapshotIds = item.snapshotIds.filter((id) => !undoneIds.includes(id));
-      item.status = "undone";
-      item.undoneAt = now;
+      // A task that is only partly undone is not shown as undone.
+      if (!failureError && !stays) {
+        item.status = "undone";
+        item.undoneAt = now;
+      }
       item.updatedAt = now;
       item.nextDecision = null;
-      const totalChanged = restoredPaths.length + removedPaths.length;
-      const summary =
-        totalChanged > 0
-          ? `Undid "${item.title}": restored ${restoredPaths.length} file(s), removed ${removedPaths.length} file(s).`
-          : `Undid "${item.title}" (${undoneIds.length} snapshot${undoneIds.length === 1 ? "" : "s"}).`;
-      item.lastUndoSummary = summary;
+      item.lastUndoSummary = cleanText(summary);
       this.lastActionableTaskId = item.taskId;
       this.updatedAt = now;
       this.emit();
       await this.persist();
 
       return {
-        ok: !failureError,
+        ok: !failureError && results.some((result) => result.ok),
         action: "undo",
         taskId: item.taskId,
-        message: failureError ? `${summary} Partial error: ${failureError}` : summary,
+        message: summary,
         snapshot: this.snapshot(),
         undo: undoReport,
       };

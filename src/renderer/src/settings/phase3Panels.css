@@ -16,7 +16,7 @@
   display: grid;
   gap: 10px;
   padding: 14px 16px;
-  background: linear-gradient(180deg, rgb(98 227 255 / 5%), transparent 40%), var(--hull);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 5%, transparent), transparent 40%), var(--hull);
   border: 1px solid var(--edge);
   border-radius: 12px;
   box-shadow: var(--lift-small);
@@ -33,26 +33,26 @@
 .p3-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 700;
 }
 
 .p3-subtitle {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 600;
 }
 
 .p3-note {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--nebula);
 }
 
 .p3-status {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 800;
   color: var(--starlight);
 }
@@ -85,24 +85,24 @@
   background: var(--hull-hi);
   color: var(--starlight);
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
 }
 
 .p3-badge-ok {
-  border-color: rgb(108 245 194 / 55%);
+  border-color: color-mix(in srgb, var(--ok-dot) 55%, transparent);
   background: var(--signal-soft);
   color: var(--signal);
 }
 
 .p3-badge-warn {
-  border-color: rgb(255 194 102 / 60%);
+  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
   background: var(--beacon-soft);
   color: var(--beacon);
 }
 
 .p3-badge-danger {
-  border-color: rgb(255 107 139 / 60%);
+  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
   background: var(--flare-soft);
   color: var(--flare);
 }
@@ -120,20 +120,20 @@
   border-left: 3px solid var(--holo);
   background: var(--holo-soft);
   color: var(--starlight);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   font-weight: 800;
 }
 
 .p3-banner-warn {
   background: var(--beacon-soft);
-  border-color: rgb(255 194 102 / 45%);
+  border-color: color-mix(in srgb, var(--warn-dot) 45%, transparent);
   border-left-color: var(--beacon);
   color: var(--starlight);
 }
 
 .p3-banner-danger {
   background: var(--flare-soft);
-  border-color: rgb(255 107 139 / 45%);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   border-left-color: var(--flare);
   color: var(--starlight);
 }
@@ -153,7 +153,7 @@
   display: grid;
   gap: 4px;
   font-family: var(--font-display);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
 }
 
@@ -162,7 +162,7 @@
   align-items: flex-start;
   gap: 9px;
   font-family: var(--font-display);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -177,7 +177,7 @@
 .p3-textarea {
   width: 100%;
   font: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   color: var(--starlight);
   background: var(--void);
   border: 1px solid var(--hull-line);
@@ -213,7 +213,7 @@
   background: var(--void);
   color: var(--starlight);
   font-family: var(--font-code);
-  font-size: 12px;
+  font-size: 0.75rem;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -235,21 +235,21 @@
 
 .p3-metric-label {
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   color: var(--nebula);
 }
 
 .p3-metric-value {
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--holo);
 }
 
 .p3-metric-detail {
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   color: var(--nebula);
 }
 
@@ -282,12 +282,12 @@
 
 .p3-item-title {
   font-family: var(--font-display);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
 }
 
 .p3-item-meta {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--nebula);
 }
 
@@ -306,14 +306,14 @@
   border-radius: 999px;
   background: var(--hull-hi);
   color: var(--starlight);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 800;
 }
 
 .p3-chip-remove {
   padding: 0 5px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.4;
 }
 
@@ -334,7 +334,7 @@
 
 .p3-doctor-fix-note {
   margin: 6px 0 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--nebula);
 }
 
@@ -358,7 +358,7 @@
 .p3-hearing-head {
   padding: 0 10px;
   font-family: var(--font-display);
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   font-weight: 600;
   color: var(--nebula);
 }
@@ -400,7 +400,7 @@
 
 .p3-budget-stop {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 .p3-budget-stop > .p3-budget-summary {
@@ -436,7 +436,7 @@
 
 .p3-budget-detail {
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--nebula);
 }
 
@@ -446,7 +446,7 @@
 
 .p3-hearing-num {
   font-family: var(--font-code);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   color: var(--holo);
 }
@@ -454,7 +454,7 @@
 .p3-hearing-when,
 .p3-hearing-route,
 .p3-hearing-label {
-  font-size: 11.5px;
+  font-size: 0.71875rem;
   color: var(--nebula);
 }
 

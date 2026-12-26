@@ -196,7 +196,8 @@ interface Prompted {
 export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): Promise<string> } {
   const engine = daemon.getEngine();
   if (!engine) throw new Error("The daemon did not start its engine.");
-  let history: ChatHistoryItem[] = [];
+  // What was already read back, as when she goes on at her start with something to forget.
+  let history = engine.getHistory();
   const script: { onPrompt(prompt: Prompted): Promise<string> } = {
     onPrompt: () => Promise.resolve("Fine."),
   };
@@ -222,10 +223,12 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
     sideQuestion: () => Promise.resolve(null),
     brainInfo: () =>
       Promise.resolve({ label: "Standard 9B", fileName: null, onDisk: true, loaded: true }),
+    isDownloaded: () => Promise.resolve(true),
   } satisfies Partial<Record<keyof LocalEngine, unknown>>);
   // Her quarantined reader summarises what a file says with a session of its own.
   Object.assign(engine as unknown as Record<string, unknown>, {
-    nativeLocalSession: () =>
+    inMemory: () => Promise.resolve({}),
+    apartLocalSession: () =>
       Promise.resolve({
         prompt: () =>
           Promise.resolve(
@@ -237,6 +240,7 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
           ),
         setChatHistory: () => undefined,
         getChatHistory: () => [],
+        dispose: () => undefined,
       }),
   });
   return script;
@@ -797,6 +801,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
+  ["forget-later", "a \"forget that last message\" a busy file held up, for her next start"],
   ["held-for-later", "what she holds back to tell him later, kept across a restart"],
   ["agenda", "the user's agenda"],
   ["reminders", "the user's reminders"],
@@ -3123,6 +3128,7 @@ export async function exerciseDaemon(
     baseline: null,
     held: null,
     lastCheckedAt: null,
+    paused: false,
   });
   let seenGame: string | null = CANARY.game;
   let clock = Date.parse(CANARY_TIME.game);

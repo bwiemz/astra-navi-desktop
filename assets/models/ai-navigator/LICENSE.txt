@@ -4,7 +4,8 @@ License: All Rights Reserved — Bundled-App Asset License.
 
 While the Astra Navi Desktop source code is licensed under MIT, this original character
 design, compiled `ai-navigator.pmx` model, and accompanying textures are excluded from
-the MIT license.
+the MIT license. So are the still pictures rendered from this model, which lie beside it in
+`assets/models/ai-navigator-pictures/`; this license covers them in the same way.
 
 Permitted: Running and redistributing these unmodified files solely as the default bundled
 character inside Astra Navi Desktop builds.

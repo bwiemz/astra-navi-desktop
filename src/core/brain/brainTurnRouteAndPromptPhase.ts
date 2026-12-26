@@ -1,13 +1,8 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import type { InferenceLocalityView } from "../../shared/ipc.ts";
-import { createPluginTools } from "../agentTools.ts";
 import { characterOverrideFromConfig, replaceInternalCaptain } from "../characterLayer.ts";
 import { evaluateContextPulseTurnPolicy } from "../contextPulseTaint.ts";
 import { DataRoutingPolicy, DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
-import {
-  DEFERRED_TOOL_ACTIVATION_THRESHOLD,
-  DEFERRED_TOOL_AUTO_THRESHOLD,
-} from "../deferredToolCatalog.ts";
 import {
   collectOffMachinePrivacySignals,
   ExclusionPolicy,
@@ -16,13 +11,11 @@ import {
 import { hardenFunctionsForGrammar, ToolLoopGuard } from "../grammarGuard.ts";
 import { scrubTextForCloud } from "../hybridPipeline.ts";
 import { buildInterruptionRecord } from "../interruptionRecord.ts";
-import { createMcpTools } from "../mcpTools.ts";
 import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
-import { TOOLS } from "../permissions.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
-import { hasWorkedOnOwnMachine } from "../savedTasks.ts";
+import { extractRequestedRepeatCount, timesAskedForDeed } from "../repeatRequest.ts";
 import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import {
   MARKS_TAINT_SOURCE,
@@ -30,15 +23,15 @@ import {
   marksKeptOffPart,
   staysOnThisPc,
 } from "../theseTwo/markedPrompt.ts";
-import { HINTS } from "../toolRouter.ts";
 import { formatVocalToneAside } from "../voice/expressiveAudio.ts";
-import { alreadyDone, offersNoTools, READ_OUT_HEARD_BACK } from "./brainHelpers.ts";
+import { alreadyDone, READ_OUT_HEARD_BACK } from "./brainHelpers.ts";
 import {
   createBeforeModelStepHelper,
   wrapSelectedTurnToolsHelper,
 } from "./brainToolLoopHelpers.ts";
 import type { BrainTurnRuntime, PhaseOutcome, TurnRunContext } from "./brainTurnRuntime.ts";
 import type { TurnConsent } from "./brainTypes.ts";
+import { toolsForTurn } from "./turnTools.ts";
 
 /**
  * Phase 4: Resolves active inference locality, enforces marks PC-locality & instructions
@@ -396,78 +389,25 @@ export async function assembleToolsAndPromptPhase(
       : message.away
         ? `${AWAY_MARK} `
         : "";
-  // Telling an event is only telling. Its text can carry a program's output or old
-  // log lines, so she gets no tools while relaying it; whatever such text "asks for"
-  // cannot be carried out. A correction gets tools, as it exists to make her act, unless
-  // it only asks her to answer: a retry after tools ran, or the wrap-up once her time ran
-  // out (`offersNoTools`).
-  const builtInUsual = brain.buildBuiltInTools(
+  const loopGuard = new ToolLoopGuard({
+    maxCallsPerTurn: effectiveMaxToolSteps,
+    timesAskedFor: (tool, args) =>
+      extractRequestedRepeatCount(brain.requestOwnWords || ctx.effectiveMessageText, tool, args),
+  });
+  ctx.loopGuard = loopGuard;
+  const { every: everyTool, selected: selectedTools } = await toolsForTurn(brain, {
     host,
     message,
-    turnTaskId,
+    taskId: turnTaskId,
     signal,
-    ctx.turnDataKinds,
-    ctx.turnProvenance,
-    () => ctx.assertOffMachineClipboardAllowed,
-  );
-  const usual: ChatSessionModelFunctions = offersNoTools(message)
-    ? {}
-    : {
-        ...builtInUsual,
-        ...(deps.mcp ? createMcpTools(host, deps.mcp) : {}),
-        ...(deps.pluginRegistry && deps.pluginExecutors
-          ? createPluginTools(host, deps.pluginRegistry, deps.pluginExecutors)
-          : {}),
-        ...(await brain.createSkillAndWorkflowTools(host, builtInUsual)),
-      };
-  const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
+    dataKinds: ctx.turnDataKinds,
+    provenance: ctx.turnProvenance,
+    clipboardCheck: () => ctx.assertOffMachineClipboardAllowed,
+    loopGuard,
+    only: ctx.routedOfferedOverride,
+    offeredToSave: offerSaveTask,
+  });
   ctx.everyTool = everyTool;
-
-  const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
-  ctx.loopGuard = loopGuard;
-  const totalToolCount = Object.keys(everyTool).length;
-  if (totalToolCount > 0) {
-    brain.deferredCatalog.syncFromFunctions(everyTool, { mcpHub: deps.mcp ?? null });
-  }
-  const deferredMode = deps.config.value.deferredToolCatalog ?? "auto";
-  const useDeferredTier0 =
-    !message.event &&
-    !ctx.routedOfferedOverride &&
-    ((deferredMode === "on" && totalToolCount > DEFERRED_TOOL_ACTIVATION_THRESHOLD) ||
-      (deferredMode === "auto" && totalToolCount >= DEFERRED_TOOL_AUTO_THRESHOLD));
-  const fitted = useDeferredTier0
-    ? brain.deferredCatalog.buildTier0Functions(everyTool, {
-        host,
-        shadowIfc: brain.shadowIfc,
-        sequenceGuard: brain.sequenceGuard,
-        loopGuard,
-      }).functions
-    : await brain.fitting(everyTool, message);
-  const routedOfferedOverride = ctx.routedOfferedOverride;
-  const routedTools =
-    routedOfferedOverride && !message.event
-      ? Object.fromEntries(
-          Object.entries(fitted).filter(([name]) => routedOfferedOverride.includes(name)),
-        )
-      : fitted;
-  // After an offer to save, his next message gets `save_task` whatever the routing said.
-  const saveTaskFn = everyTool[TOOLS.saveTask];
-  // `save_task` costs about 400 tokens of every turn's window, so it is on offer only when
-  // it may be wanted: after her offer, for his words ("save that"), once two calls on his
-  // own machines worked, and for a correction that sends her to save.
-  const saveTaskWanted =
-    offerSaveTask ||
-    message.correction === true ||
-    (HINTS[TOOLS.saveTask]?.words?.test(message.text) ?? false) ||
-    hasWorkedOnOwnMachine(brain.savedTasks);
-  const routedWithoutSave = Object.fromEntries(
-    Object.entries(routedTools).filter(([name]) => name !== TOOLS.saveTask),
-  );
-  const selectedTools: ChatSessionModelFunctions = saveTaskWanted
-    ? saveTaskFn && !Object.hasOwn(routedTools, TOOLS.saveTask)
-      ? { ...routedTools, [TOOLS.saveTask]: saveTaskFn }
-      : routedTools
-    : routedWithoutSave;
   const wrappedSelectedTools: ChatSessionModelFunctions = wrapSelectedTurnToolsHelper({
     deps,
     selectedTools,
@@ -532,7 +472,7 @@ export async function assembleToolsAndPromptPhase(
     }),
     resolveWorkflowRecorder: () => brain.resolveWorkflowRecorder(),
   });
-  const functions = hardenFunctionsForGrammar(
+  const hardened = hardenFunctionsForGrammar(
     wrappedSelectedTools,
     loopGuard,
     undefined,
@@ -548,6 +488,13 @@ export async function assembleToolsAndPromptPhase(
         gateReason: entry.gateReason,
       }),
   );
+  // Outside the loop guard: a job started over from the top is no loop, and is told what is done.
+  const functions = ctx.repeatedCalls.ledger.guard(hardened, {
+    ...ctx.repeatedCalls,
+    timesAskedFor: (named) =>
+      timesAskedForDeed(brain.requestOwnWords || ctx.effectiveMessageText, named),
+    onCut: () => loopGuard.startOver(),
+  });
   if (signal.aborted) return { earlyReturn: true };
   ctx.functions = functions;
   brain.offeredNow = Object.keys(functions);

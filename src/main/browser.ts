@@ -18,12 +18,16 @@ const HUMAN_CHECK_TIMEOUT_MS = 120_000;
 const MAX_PAGE_CHARS = 6000;
 /** A host found to be public is trusted for this long before being looked up again. */
 const HOST_TRUST_MS = 60_000;
+/** Her browser closes after this long without a page to open; hidden, it keeps a process of its own. */
+const IDLE_TEARDOWN_MS = 180_000;
 
 export interface BrowserDeckOptions {
   /** Tells the user why a browser window has just appeared. */
   onNeedsHuman(message: string): void;
   /** True once the app is closing, when the window must really close rather than hide. */
   isQuitting(): boolean;
+  /** How long her browser stays open, hidden, for the next page (tests shorten it). */
+  idleTeardownMs?: number;
 }
 
 interface RawResult {
@@ -51,6 +55,9 @@ export class BrowserDeck {
   private readonly publicUntil = new Map<string, number>();
   /** One page at a time: the next request waits for the one before it. */
   private chain: Promise<unknown> = Promise.resolve();
+  /** Pages asked for and not yet left again. */
+  private pagesInUse = 0;
+  private closeTimer: NodeJS.Timeout | null = null;
 
   constructor(options: BrowserDeckOptions) {
     this.options = options;
@@ -68,15 +75,22 @@ export class BrowserDeck {
   }
 
   dispose(): void {
+    this.keepOpen();
     this.discardWindow();
   }
 
   /** Runs one operation at a time, and leaves no page running afterwards. */
   private inTurn<T>(task: () => Promise<T>): Promise<T> {
+    this.keepOpen();
+    this.pagesInUse += 1;
     const next = this.chain
       .catch(() => undefined)
       .then(task)
-      .finally(() => this.leavePage());
+      .finally(() => this.leavePage())
+      .finally(() => {
+        this.pagesInUse -= 1;
+        if (this.pagesInUse === 0) this.closeLater();
+      });
     this.chain = next.catch(() => undefined);
     return next;
   }
@@ -90,6 +104,21 @@ export class BrowserDeck {
     if (!window || window.isDestroyed()) return;
     window.hide();
     await window.webContents.loadURL("about:blank").catch(() => undefined);
+  }
+
+  /** Closes her browser for good unless another page is wanted first. Its session stays. */
+  private closeLater(): void {
+    if (!this.window) return;
+    this.closeTimer = setTimeout(
+      () => this.discardWindow(),
+      this.options.idleTeardownMs ?? IDLE_TEARDOWN_MS,
+    );
+    this.closeTimer.unref();
+  }
+
+  private keepOpen(): void {
+    if (this.closeTimer) clearTimeout(this.closeTimer);
+    this.closeTimer = null;
   }
 
   private discardWindow(): void {

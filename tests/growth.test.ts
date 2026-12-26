@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { CPU_TIME_IS_FINE } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
-/** Holds the thread for `ms`, as work does. */
+/** Uses the CPU for `ms`, as work does, however long that takes on a busy machine's clock. */
 function busyFor(ms: number): void {
-  const until = performance.now() + ms;
-  while (performance.now() < until) {
+  const now = (): number => {
+    if (!CPU_TIME_IS_FINE) return performance.now();
+    const { user, system } = process.cpuUsage();
+    return (user + system) / 1000;
+  };
+  const until = now() + ms;
+  while (now() < until) {
     // working
   }
 }
@@ -15,17 +21,36 @@ function blockedFor(ms: number): void {
 }
 
 describe("measuring how work grows with its input", () => {
-  it("measures on past large runs held up waiting for a core, and finds linear work linear", () => {
-    // Held up in each of the first five rounds, as a run longer than the scheduler's slice is on
-    // a machine with more work than cores, while a short one is not.
+  it.runIf(CPU_TIME_IS_FINE)("does not count what a large run waits for a core, not in one round", () => {
+    // Held up in every round, as a run longer than the scheduler's slice is on a machine with more
+    // work than cores, while a short one is not.
     let largeRuns = 0;
     const growth = measureGrowth(
-      "linear work, its first large runs held up",
+      "linear work, its large runs always held up",
       (size) => size,
       (size) => {
         if (size >= 4000) {
           largeRuns += 1;
-          if (largeRuns <= 5) blockedFor(30);
+          blockedFor(30);
+        }
+        busyFor(size / 1000);
+      },
+      { small: 1000, large: 4000 },
+    );
+    expect(superLinear([growth])).toEqual([]);
+    expect(largeRuns).toBeLessThan(50);
+  });
+
+  it("measures on past large runs with more to do, and finds linear work linear", () => {
+    // Slower in each of the first five rounds, as when a cache or a core is shared with others.
+    let largeRuns = 0;
+    const growth = measureGrowth(
+      "linear work, its first large runs slower",
+      (size) => size,
+      (size) => {
+        if (size >= 4000) {
+          largeRuns += 1;
+          if (largeRuns <= 5) busyFor(30);
         }
         busyFor(size / 1000);
       },

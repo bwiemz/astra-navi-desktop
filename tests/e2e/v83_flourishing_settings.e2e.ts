@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AstraDaemon } from "../../src/daemon/runtime.ts";
 import { testLimit } from "../helpers/testLimit.ts";
 import { REPO_ROOT } from "./helpers/contractProbe.ts";
+import { openSettingsPages } from "./helpers/settingsPages.ts";
 
 /**
  * Phase v8.3 Track 2 Dual-Mode E2E Proof (`tests/e2e/v83_flourishing_settings.e2e.ts`).
@@ -421,6 +422,7 @@ describe("Phase v8.3 Track 2 Dual-Mode E2E: Settings Well-Being & Boundaries", (
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "rules");
         // 1. Wait for Settings hydration & Well-Being & Boundaries panel mount
         await settingsCdp.waitFor<boolean>(
           "Boolean(window.aichanSettings && window.aichanSettings.flourishing && document.getElementById('flourishing-boundaries-root') && document.getElementById('flourishing-save-btn'))",

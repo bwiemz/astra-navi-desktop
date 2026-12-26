@@ -1,6 +1,5 @@
 import { posix } from "node:path";
 import {
-  isBankingHostname,
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "../privacyDefaults.ts";
@@ -18,7 +17,8 @@ export interface UrlMatchDeps {
   readonly rules: readonly ExclusionRule[];
   readonly urlRegExpsFor: (glob: string) => RegExp[];
   readonly matchesPath: (rawPath: string) => boolean;
-  readonly includeLockedBanking?: boolean;
+  /** The built-in rule for banks: `host` as found in `address`. Null without the built-in rules. */
+  readonly isBankHost: ((host: string, address: string) => boolean) | null;
 }
 
 export function matchesExcludedUrl(rawUrl: string, deps: UrlMatchDeps): boolean {
@@ -318,14 +318,12 @@ export function matchesExcludedUrl(rawUrl: string, deps: UrlMatchDeps): boolean 
       collectUrlForms(`//${normalizedInput.slice(labelSchemeMatch[0].length)}`);
     }
 
-    if (deps.includeLockedBanking !== false) {
-      for (const hostLower of hostCandidates) {
-        if (isBankingHostname(hostLower)) return true;
-      }
+    for (const hostLower of hostCandidates) {
+      if (deps.isBankHost?.(hostLower, whatwgClean)) return true;
     }
 
     for (const rule of deps.rules) {
-      // Locked banking domains are already evaluated by `isBankingHostname` above so public
+      // Locked banking domains are already evaluated by `isBankHost` above so public
       // developer/docs subdomains (e.g. `developer.paypal.com`) stay exempt while explicit
       // user-defined rules still match every subdomain.
       if (rule.locked && rule.id === "locked-default-banking-sites") continue;

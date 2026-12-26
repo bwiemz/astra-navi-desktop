@@ -34,19 +34,32 @@ import {
 } from "./toolsAndSets.ts";
 import type { PolicyContext, Verdict } from "./types.ts";
 
+/** A yes to a command that may take in something private is for that one time. */
+function askedForPrivacy(verdict: Verdict, mayInclude: string): Verdict {
+  return verdict.decision === "allow"
+    ? { decision: "ask", sensitive: true, rememberable: false, reason: mayInclude }
+    : {
+        ...verdict,
+        sensitive: true,
+        rememberable: false,
+        reason: `${mayInclude}\n${verdict.reason}`,
+      };
+}
+
 async function evaluateCoreVerdict(
   toolName: string,
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
-  await checkToolCallExclusions(toolName, input, context);
+  const doubt = await checkToolCallExclusions(toolName, input, context);
   const seq = askSequenceGuard(toolName, input, context);
   if (seq?.blocked) {
     throw new Error(
       seq.reason ?? `Blocked toxic cross-tool sequence [MCP10] involving "${toolName}".`,
     );
   }
-  const verdict = await evaluateRuleVerdict(toolName, input, context);
+  const ruled = await evaluateRuleVerdict(toolName, input, context);
+  const verdict = doubt === null ? ruled : askedForPrivacy(ruled, doubt.notice);
   return seq?.stepUpRequired ? withSequenceStepUp(verdict, seq, toolName) : verdict;
 }
 

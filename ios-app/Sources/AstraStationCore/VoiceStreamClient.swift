@@ -7,6 +7,30 @@ public enum VoiceStreamCodec: String, Codable, Equatable, Sendable {
     case pcm16
 }
 
+/// What her spoken reply is sent as. It is asked for in `start` and named by the Station in
+/// `started`; it is not what this phone sends itself, so nothing may be guessed from that.
+public struct VoiceReplyFormat: Equatable, Sendable {
+    /// PCM16 at the rate her voice is made at. The Station has no Opus encoder.
+    public static let requested = VoiceReplyFormat(codec: .pcm16, sampleRate: 24_000)
+
+    public let codec: VoiceStreamCodec
+    public let sampleRate: Int
+
+    public init(codec: VoiceStreamCodec, sampleRate: Int) {
+        self.codec = codec
+        self.sampleRate = sampleRate
+    }
+
+    /// The format to expect before the Station named one, or when it is too old to name it: such
+    /// a Station sends PCM16 at the rate of the turn. In an Opus turn that would be taken for
+    /// Opus, so there is no format and its sound is not played.
+    static func assumed(for config: VoiceStreamConfig) -> VoiceReplyFormat? {
+        config.codec == .pcm16
+            ? VoiceReplyFormat(codec: .pcm16, sampleRate: config.sampleRate)
+            : nil
+    }
+}
+
 /// Wire configuration for 20 ms streaming voice over `/api/voice/stream`.
 public struct VoiceStreamConfig: Codable, Equatable, Sendable {
     public static let opusSampleRate = 48_000
@@ -137,7 +161,10 @@ public enum VoiceStreamCloseReason: Equatable, Sendable {
 public enum VoiceStreamEvent: Equatable, Sendable {
     case connected(VoiceStreamCapabilities)
     case laneChanged(lane: String, reason: String)
-    case audioChunk(Data)
+    /// The reply's format, as the Station's `started` event names it.
+    case replyFormat(VoiceReplyFormat)
+    /// A piece of her spoken reply together with what it is, so nobody decodes it as another codec.
+    case audioChunk(Data, VoiceReplyFormat)
     case interrupted
     case turnComplete(mood: String)
     case fallbackRequired(reason: String)
@@ -334,6 +361,7 @@ public actor VoiceStreamClient {
         )
 
         let loop = Task { [weak self] in
+            var replyFormat = VoiceReplyFormat.assumed(for: config)
             do {
                 try await socketTask.send(.string(startJSON))
                 continuation.yield(.connected(initialCaps))
@@ -351,11 +379,14 @@ public actor VoiceStreamClient {
 
                     switch msg {
                     case let .data(audioPayload):
-                        if !audioPayload.isEmpty {
-                            continuation.yield(.audioChunk(audioPayload))
+                        if !audioPayload.isEmpty, let replyFormat {
+                            continuation.yield(.audioChunk(audioPayload, replyFormat))
                         }
                     case let .string(rawText):
                         if let parsed = Self.parseServerTextFrame(rawText) {
+                            if case let .replyFormat(named) = parsed {
+                                replyFormat = named
+                            }
                             continuation.yield(parsed)
                         }
                     }
@@ -423,7 +454,7 @@ public actor VoiceStreamClient {
     // MARK: - Control Frame Serialization & Parsing
 
     public static func makeStartFrameJSON(config: VoiceStreamConfig) -> String {
-        "{\"type\":\"start\",\"codec\":\"\(config.codec.rawValue)\",\"sampleRate\":\(config.sampleRate),\"frameMs\":\(config.frameMs),\"raw\":true}"
+        "{\"type\":\"start\",\"codec\":\"\(config.codec.rawValue)\",\"sampleRate\":\(config.sampleRate),\"frameMs\":\(config.frameMs),\"raw\":true,\"replyCodec\":\"\(VoiceReplyFormat.requested.codec.rawValue)\",\"replySampleRate\":\(VoiceReplyFormat.requested.sampleRate)}"
     }
 
     public static func makeControlFrameJSON(type: String) -> String {
@@ -454,6 +485,14 @@ public actor VoiceStreamClient {
             return negotiated.supportsOpusWss
                 ? .connected(negotiated)
                 : .fallbackRequired(reason: "Server hello did not advertise opus-wss-v1.")
+        case "started":
+            guard let codec = (obj["replyCodec"] as? String).flatMap(VoiceStreamCodec.init(rawValue:)),
+                  let rate = obj["replySampleRate"] as? Int,
+                  rate > 0
+            else {
+                return nil
+            }
+            return .replyFormat(VoiceReplyFormat(codec: codec, sampleRate: rate))
         case "lane":
             let lane = (obj["lane"] as? String) ?? "default"
             let reason = (obj["reason"] as? String) ?? ""

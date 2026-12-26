@@ -258,7 +258,7 @@ describe("Phase 3 Controls Island & Stage Living Companion Polish", () => {
     ctrl.cycleLightingMood();
     expect(ctrl.getState()["yieldedTo2D"]).toBe(true);
     expect(ctrl.getState()["suspended"]).toBe(true);
-    expect(holoBtn.title).toContain("0-FPS / 2D yield preserved");
+    expect(holoBtn.title).toContain("You will see it when she moves again");
 
     // Verify stage.ts itself guards stir() against waking suspended or 2D-yielded WebGL
     const stageSrc = readFileSync(join(ROOT, "src/renderer/src/stage.ts"), "utf8");
@@ -277,6 +277,9 @@ describe("Phase 3 Controls Island & Stage Living Companion Polish", () => {
     expect(activeCompanionPage.byId("ci-pill-lighting").textContent).toBe("Light: Studio");
     expect(activeCompanionPage.byId("ci-pill-subtitles").textContent).toBe("Subtitles");
 
+    // They are seldom needed: one step behind "More".
+    expect(activeCompanionPage.isShown("controls-island-quick-pills")).toBe(false);
+    activeCompanionPage.click("tb-more");
     activeCompanionPage.click("ci-pill-hologram");
     expect(stage.callsOf("setHologramShader")).toContainEqual([true]);
 

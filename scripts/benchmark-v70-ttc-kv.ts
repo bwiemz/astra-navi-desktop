@@ -220,7 +220,6 @@ async function runVoiceAndToolAndSessionProofs() {
       parallelSlots: 2,
       enableJinja: true,
       reasoningBudget: 256,
-      ctxCheckpoints: 32,
       cacheRamMb: 4096,
       thinkingSlotPolicy: "auto",
     },

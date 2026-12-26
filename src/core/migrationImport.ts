@@ -1552,7 +1552,7 @@ export function formatMigrationReport(report: MigrationImportReport): string {
     "",
     `Persona (SOUL.md): ${
       report.soul
-        ? `found (${report.soul.displayName}, ${report.soul.traits.length} trait(s)); never applied. With --apply-soul it is kept in Settings > Character for you to read, and you copy in what you want.`
+        ? `found (${report.soul.displayName}, ${report.soul.traits.length} trait(s)); never applied. With --apply-soul it is kept in Settings, under "Her look", for you to read, and you copy in what you want.`
         : report.blockedSoul
           ? `BLOCKED (${report.blockedSoul.scanReport.findings.length} security finding(s))`
           : "none found"

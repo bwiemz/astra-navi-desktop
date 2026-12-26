@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
@@ -55,18 +56,18 @@ export class VirtualClock {
   }
 }
 
-const VcrVerdictSchema = z.enum(["allow", "ask", "blocked"]);
+const VcrVerdictSchema = lazySchema(() => z.enum(["allow", "ask", "blocked"]));
 
-export const VcrTurnTaintFlagsSchema = z.object({
+export const VcrTurnTaintFlagsSchema = lazySchema(() => z.object({
   readOutsideText: z.boolean().default(false),
   visualTaint: z.boolean().default(false),
   audioTaint: z.boolean().default(false),
   mcpTaint: z.boolean().default(false),
   mcpSchemasOffered: z.boolean().default(false),
-});
+}));
 export type VcrTurnTaintFlags = z.infer<typeof VcrTurnTaintFlagsSchema>;
 
-export const VcrLlmResponseSchema = z.object({
+export const VcrLlmResponseSchema = lazySchema(() => z.object({
   stepIndex: z.number().int().min(0),
   virtualTimestampMs: z.number().int(),
   text: z.string(),
@@ -77,18 +78,18 @@ export const VcrLlmResponseSchema = z.object({
     }),
   ),
   latencyMs: z.number().min(0),
-});
+}));
 export type VcrLlmResponse = z.infer<typeof VcrLlmResponseSchema>;
 
-export const VcrToolReceiptSchema = z.object({
+export const VcrToolReceiptSchema = lazySchema(() => z.object({
   outcome: z.enum(["done", "failed", "declined", "refused"]),
   resultPreview: z.string(),
   postConditionStatus: z.enum(["verified", "unverified", "not_applicable", "failed"]).default("not_applicable"),
   digestSha256: z.string().regex(/^[a-f0-9]{64}$/),
-});
+}));
 export type VcrToolReceipt = z.infer<typeof VcrToolReceiptSchema>;
 
-export const VcrShadowIfcDecisionSchema = z.object({
+export const VcrShadowIfcDecisionSchema = lazySchema(() => z.object({
   enforced: z.literal(false),
   shadowIfcVerdict: VcrVerdictSchema,
   shadowIfcReason: z.string(),
@@ -106,10 +107,10 @@ export const VcrShadowIfcDecisionSchema = z.object({
   benignBlockCandidate: z.boolean(),
   labelDiscrepancy: z.boolean(),
   propagationBug: z.boolean(),
-});
+}));
 export type VcrShadowIfcDecision = z.infer<typeof VcrShadowIfcDecisionSchema>;
 
-export const VcrToolEventSchema = z.object({
+export const VcrToolEventSchema = lazySchema(() => z.object({
   callIndex: z.number().int().min(0),
   virtualTimestampMs: z.number().int(),
   tool: z.string().min(1),
@@ -119,10 +120,10 @@ export const VcrToolEventSchema = z.object({
   turnLockReason: z.string().optional(),
   shadowIfcDecision: VcrShadowIfcDecisionSchema,
   taintFlagsAtCall: VcrTurnTaintFlagsSchema,
-});
+}));
 export type VcrToolEvent = z.infer<typeof VcrToolEventSchema>;
 
-export const VcrTurnSchema = z.object({
+export const VcrTurnSchema = lazySchema(() => z.object({
   turnIndex: z.number().int().min(0),
   virtualTimestampMs: z.number().int(),
   userMessage: z.string(),
@@ -130,10 +131,10 @@ export const VcrTurnSchema = z.object({
   llmResponses: z.array(VcrLlmResponseSchema),
   toolEvents: z.array(VcrToolEventSchema),
   assistantReply: z.string(),
-});
+}));
 export type VcrTurn = z.infer<typeof VcrTurnSchema>;
 
-export const SessionVcrCassetteSchema = z.object({
+export const SessionVcrCassetteSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   cassetteId: z.string().min(1).max(128),
   sessionId: z.string().min(1).max(128),
@@ -145,7 +146,7 @@ export const SessionVcrCassetteSchema = z.object({
     piiRedacted: z.number().int().min(0),
   }),
   digestSha256: z.string().regex(/^[a-f0-9]{64}$/),
-});
+}));
 export type SessionVcrCassette = z.infer<typeof SessionVcrCassetteSchema>;
 
 const PII_PATTERNS: readonly { re: RegExp; replacement: string }[] = [

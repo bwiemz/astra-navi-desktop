@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { CrashpadSummary } from "./crashSummary.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
@@ -43,14 +44,14 @@ export interface CrashBreadcrumb {
   detail?: string;
 }
 
-const CrashBreadcrumbSchema = z.object({
+const CrashBreadcrumbSchema = lazySchema(() => z.object({
   at: z.string().min(1).max(64),
   category: z.string().min(1).max(48),
   action: z.string().min(1).max(64),
   detail: z.string().max(240).optional(),
-});
+}));
 
-const SanitizedCrashRecordSchema = z.object({
+const SanitizedCrashRecordSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   id: z.string().min(1).max(64),
   at: z.string().min(1).max(64),
@@ -65,11 +66,11 @@ const SanitizedCrashRecordSchema = z.object({
   sanitizedStack: z.string().max(MAX_STACK_CHARS),
   breadcrumbs: z.array(CrashBreadcrumbSchema).max(MAX_BREADCRUMBS),
   exportedAt: z.string().max(64).nullable(),
-});
+}));
 
 export type SanitizedCrashRecord = z.infer<typeof SanitizedCrashRecordSchema>;
 
-const StoredCrashpadSummarySchema = z.object({
+const StoredCrashpadSummarySchema = lazySchema(() => z.object({
   dumpId: z.string().min(1).max(64),
   crashedModule: z.string().min(1).max(160),
   version: z.string().min(1).max(64),
@@ -77,9 +78,9 @@ const StoredCrashpadSummarySchema = z.object({
   topFrames: z.array(z.string().min(1).max(240)).max(16),
   timestampIso: z.string().min(1).max(64),
   scrubbed: z.literal(true),
-});
+}));
 
-const CrashHealthStateSchema = z.object({
+const CrashHealthStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   crashReportsEnabled: z.boolean(),
   totalSessions: z.number().int().min(0),
@@ -92,7 +93,7 @@ const CrashHealthStateSchema = z.object({
   crashRecords: z.array(SanitizedCrashRecordSchema).max(MAX_STORED_CRASH_RECORDS),
   crashpadSummaries: z.array(StoredCrashpadSummarySchema).max(MAX_STORED_CRASH_RECORDS).default([]),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
 export type CrashHealthState = z.infer<typeof CrashHealthStateSchema>;
 

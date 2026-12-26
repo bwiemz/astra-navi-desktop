@@ -54,11 +54,8 @@ import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { SelfEcho } from "../core/voice/selfEchoWords.ts";
-import {
-  ThinkBlockStripper,
-  type Speaker,
-  type SpeakerAudioOnsetEvent,
-} from "../core/voice/speaker.ts";
+import { SettledReply, settledText, type SettledStretch } from "../core/voice/settledReply.ts";
+import type { Speaker, SpeakerAudioOnsetEvent } from "../core/voice/speaker.ts";
 import { SentenceSplitter } from "../core/voice/speechText.ts";
 import type {
   SpeculativePrefetchKind,
@@ -180,6 +177,13 @@ export {
  */
 
 const CONVERSATION_WINDOW_MS = 25_000;
+
+/** How often it is looked at whether her next clause still comes, once playback ran empty. */
+const GAP_LOOK_MS = 125;
+/** A clause that takes longer than this to make is not waited for: she counts as silent. */
+const LONGEST_GAP_MS = 20_000;
+/** How long her voice is still in the room after the last sample played: wireless speakers are late. */
+const ECHO_LINGERS_MS = 250;
 /**
  * With her name required, how long a conversation may run on follow-ups alone. Without a
  * limit, a television talking after one exchange would keep being answered for ever.
@@ -221,6 +225,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let speakThisReply = false;
   let trackTts = false;
   let speakerPlaying = false;
+  /** Her audio was cut off by us, so the window's next "nothing left" is no natural end. */
+  let silenced = false;
+  let gapWatch: ReturnType<typeof setInterval> | null = null;
+  let echoCover: ReturnType<typeof setTimeout> | null = null;
   let conversationOpenUntil = 0;
   let lastNamedAt = 0;
   let replyWasInitiated = false;
@@ -300,7 +308,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     });
   const createBusSentenceSplitter = (): SentenceSplitter =>
     new SentenceSplitter({ firstClauseFlush: false, preserveProsodyTags: true });
-  const busThinkStripper = new ThinkBlockStripper();
+  /** Decides what of a reply may be said, before anything is cut into sentences or cleaned. */
+  const busReply = new SettledReply({ keepsOwnTags: true });
   let busSentenceSplitter = createBusSentenceSplitter();
   let activeVoiceBusTurnId: string | null = null;
   let inBusBargeIn = false;
@@ -374,18 +383,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   };
 
-  const flushBusPendingReplyText = (): void => {
-    const tail = busThinkStripper.flush();
-    if (tail) {
-      speaker?.noteReplyText(tail);
-      if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
-        desktopDuplexChannel.pushVerifiedIncrementalDelta(tail);
-      } else {
-        for (const sentence of busSentenceSplitter.push(tail)) {
-          emitGatedReplySentence(sentence);
-        }
-      }
+  const takeBusReplyText = (settled: readonly SettledStretch[]): void => {
+    const written = settled.map((stretch) => stretch.raw).join("");
+    if (!written) return;
+    if (activeVoiceBusTurnId) {
+      utteranceBus.recordTurnMilestone(activeVoiceBusTurnId, { firstLlmTokenAtMs: busNowMs() });
     }
+    speaker?.noteReplyText(written);
+    if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
+      // As written: its tool barrier has to see the tool calls that are not said.
+      desktopDuplexChannel.pushVerifiedIncrementalDelta(written);
+      return;
+    }
+    for (const sentence of busSentenceSplitter.push(settledText(settled))) {
+      emitGatedReplySentence(sentence);
+    }
+  };
+
+  const flushBusPendingReplyText = (): void => {
+    takeBusReplyText(busReply.end());
     if (desktopDuplexChannel.hasActiveVerifiedIncrementalStream()) {
       void desktopDuplexChannel.flushVerifiedIncrementalStream();
     }
@@ -396,7 +412,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   };
 
   const resetBusTextBuffers = (): void => {
-    busThinkStripper.reset();
+    busReply.reset();
     busSentenceSplitter = createBusSentenceSplitter();
     void desktopDuplexChannel.endLiveTokenStream();
   };
@@ -524,6 +540,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (process.env["AI_CHAN_DEBUG"] && out.type !== "audio") {
       console.log("[voice]", JSON.stringify(out));
     }
+    if (
+      out.type === "addressed" ||
+      (out.type === "state" && out.state === "hearing" && out.forHer === true)
+    ) {
+      deps.onSpeechForHer?.();
+    }
     deps.sendToWindow("voice:event", out);
   }
 
@@ -589,6 +611,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   /** Her audio stops now; what she had still to say is not touched (paused or not). */
   function silenceNow(): void {
+    silenced = true;
     cancelVoicedActivityFiller();
     fillerPlayer.setActiveFillerEndMs(0);
     bargeIn.endSpeaking();
@@ -634,6 +657,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
     trackTts = false;
+    forgetPlaybackTimers();
     speakerPlaying = false;
     listener?.setGuarded(false);
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
@@ -1419,7 +1443,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       {
         isListening: () => listening,
         isMicMuted: () => micMuted,
-        isSpeakerPlaying: () => speakerPlaying,
+        isSpeakerPlaying: () => speakerPlaying || echoCover !== null,
         incrementAudioBlocks: () => {
           debugAudioBlocks += 1;
         },
@@ -1463,9 +1487,59 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     );
   }
 
+  function forgetPlaybackTimers(): void {
+    if (gapWatch !== null) clearInterval(gapWatch);
+    if (echoCover !== null) clearTimeout(echoCover);
+    gapWatch = null;
+    echoCover = null;
+  }
+
+  /** What tells her own voice from his is put away: nothing of hers is in the room any more. */
+  function endEchoCover(): void {
+    listener?.setGuarded(false);
+    selfEchoDetector.clearAudioRef();
+    legacyAec?.reset();
+    legacyRefRing?.clear();
+    activeAec3?.reset();
+    activeAec3RefRing?.clear();
+  }
+
+  /** The window says her audio began, or that it has nothing left to play. */
   function setSpeakerPlaying(speaking: boolean): void {
+    forgetPlaybackTimers();
+    if (speaking || !speakerPlaying || !speaker?.moreComing) {
+      playbackChanged(speaking);
+      return;
+    }
+    // Playback ran empty while her next clause is being made. She has not finished: for the
+    // echo canceller, the guard and the turn she is still speaking, until nothing more comes.
+    let looks = 0;
+    let quietLooks = 0;
+    gapWatch = setInterval(() => {
+      looks += 1;
+      // Two looks, because a clip handed to the window is no longer coming and not yet playing.
+      quietLooks = speaker?.moreComing ? 0 : quietLooks + 1;
+      if (quietLooks < 2 && looks * GAP_LOOK_MS < LONGEST_GAP_MS) return;
+      forgetPlaybackTimers();
+      playbackChanged(false);
+    }, GAP_LOOK_MS);
+    gapWatch.unref?.();
+  }
+
+  function playbackChanged(speaking: boolean): void {
     speakerPlaying = speaking;
-    listener?.setGuarded(speaking);
+    if (speaking) {
+      silenced = false;
+      listener?.setGuarded(true);
+    } else if (silenced) {
+      endEchoCover();
+    } else {
+      echoCover = setTimeout(() => {
+        echoCover = null;
+        endEchoCover();
+      }, ECHO_LINGERS_MS);
+      echoCover.unref?.();
+    }
     selfEchoDetector.notePlaybackState(speaking, nowMs());
     if (speaking) {
       interruptedForCurrentSpeech = false;
@@ -1475,11 +1549,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       // A drain, often the gap between two sentences: only what already played is closed.
       selfEcho.playbackIdle();
       bargeIn.endSpeaking();
-      selfEchoDetector.clearAudioRef();
-      legacyAec?.reset();
-      legacyRefRing?.clear();
-      activeAec3?.reset();
-      activeAec3RefRing?.clear();
     }
     // The follow-up window starts when she stops talking, not when she started.
     if (!speaking && !replyWasInitiated) {
@@ -1493,8 +1562,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         deps,
         utteranceBus,
         readBack,
-        busThinkStripper,
-        busSentenceSplitter,
+        busReply,
         pendingPermissionIds,
         busNowMs,
         getSpeaker: () => speaker,
@@ -1563,7 +1631,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           currentMood = mood;
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
-        emitGatedReplySentence,
+        takeBusReplyText,
+        // Put away after a quiet while, the light voice takes about a second to come back. Of that
+        // it saves what passes until the first words are there: nothing for an answer that comes
+        // at once, all of it for one that is thought about. In a game it waits until it is needed.
+        wakeVoice: () => {
+          const voice = voiceBackend;
+          if (!(voice instanceof OnnxVoice) || !voice.supports(deps.config.value.language)) return;
+          if (gameModeActive || deps.isGameModeActive?.() === true) return;
+          // One that does not load is told of by the sentence that needs it.
+          void voice.warm({ primeInference: true }).catch(() => undefined);
+        },
         beginDuplexSpeechTurn: (turnId) => {
           desktopDuplexChannel.beginReplyTurn(turnId);
           // Connect live verified incremental speech queue through `ReceiptBoundUtteranceBus`
@@ -1595,11 +1673,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
               },
             });
           }
-        },
-        hasActiveVerifiedIncrementalSpeech: () =>
-          desktopDuplexChannel.hasActiveVerifiedIncrementalStream(),
-        pushVerifiedIncrementalSpeech: (delta) => {
-          desktopDuplexChannel.pushVerifiedIncrementalDelta(delta);
         },
         endDuplexSpeechTurn: () => {
           void desktopDuplexChannel.flushVerifiedIncrementalStream();
@@ -1635,6 +1708,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   async function dispose(): Promise<void> {
+    forgetPlaybackTimers();
     cancelVoicedActivityFiller();
     holdState.cancelCalledTimer();
     unsubscribeCallHushing?.();

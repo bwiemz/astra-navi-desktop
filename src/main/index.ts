@@ -61,6 +61,7 @@ import {
   resizeAboutCorner,
   resizeAboutTopRight,
 } from "../shared/ipc.ts";
+import type { QuestionFacts } from "../shared/questionFacts.ts";
 import { computeMultiMonitorDock, type DockEdge } from "../shared/spatialStage.ts";
 import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import {
@@ -84,6 +85,7 @@ import {
   LinuxInputRegionController,
 } from "./linuxInputRegion.ts";
 import { startsAtLogin } from "./loginStart.ts";
+import { createPageLook } from "./pageLook.ts";
 import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
 import {
@@ -152,6 +154,7 @@ import {
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
+  keepCompiledPages,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
@@ -582,6 +585,7 @@ function sendStageCrop(): void {
 let commandLineImportStore: EncryptedStore | null = null;
 
 const stageCrashRecovery = new StageRendererRecoveryGuard();
+const pageLook = createPageLook(config, APP_ORIGIN);
 const modelFiles = createMainModelFiles({
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
@@ -591,6 +595,7 @@ const modelFiles = createMainModelFiles({
   getCommandLineImportStore: () => commandLineImportStore,
   sendToWindow,
   appState,
+  pageLook: pageLook.look,
 });
 const { loadModelBundle, packIntoBundle, registerProtocol, importModel, importModelFile, removeModel } =
   modelFiles;
@@ -717,7 +722,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
         ...defaultPosition(size),
         frame: solidDocked,
         transparent: !solidDocked,
-        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        backgroundColor: solidDocked ? pageLook.ground() : "#00000000",
         hasShadow: solidDocked,
         resizable: solidDocked,
         maximizable: false,
@@ -1083,7 +1088,7 @@ const settings = createSettingsController({
       setLockedEncryptionError: (err) => { lockedEncryptionError = err; },
       setQuitting: (q) => { quitting = q; }, isFullscreenGameActive: () => fullscreenGameActive,
       chooseBrain, chooseLean, chooseLanguage, setHandsOff, forgetConversations,
-      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, showWindow,
+      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, pageLook, showWindow,
       importModel, getEffectivePerchStatus, loadAndBindCharacterBundle, loadModelBundle, interruptBrain,
       appState, sendPresence, sendToWindow, rebuildTrayMenu: () => rebuildTrayMenu(),
     }),
@@ -1107,6 +1112,7 @@ const workbench = createWorkbenchController({
     appOrigin: APP_ORIGIN, config, getDaemon: () => daemon, getAttachedClient: () => attachedClient,
     getLockedEncryptionError: () => lockedEncryptionError, readRepairListRpc,
   }),
+  pageLook,
   relaunchApp: () =>
     relaunchCleanly(() => {
       quitting = true;
@@ -1175,6 +1181,14 @@ function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEve
 
 function toldStopped(): void {
   sendToWindow("chat:dropped", typedTaken);
+}
+
+/** For the button under an answer that did not fit any more: what she knows of him stays. */
+async function startNewConversation(): Promise<void> {
+  daemon?.getReach()?.forgetExchanges();
+  const brain = daemon?.getBrain();
+  await (brain ? brain.newConversation() : attachedClient?.newConversation());
+  toldStopped();
 }
 
 const controlSeparation = new ControlSeparationController({
@@ -1341,7 +1355,7 @@ async function setHandsOff(off: boolean): Promise<void> {
 }
 
 async function askAboutStep(
-  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string },
+  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string; facts?: QuestionFacts },
   sensitive: boolean,
   signal: AbortSignal,
 ): Promise<boolean | null> {
@@ -1434,6 +1448,7 @@ async function main(): Promise<void> {
   });
 
   await app.whenReady();
+  keepCompiledPages();
 
   const unifiedKeyring = initDesktopKeyringAndBrowserDeck({
     aux,
@@ -1484,6 +1499,7 @@ async function main(): Promise<void> {
       formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
       uiBridge: {
         ...buildMainEmbeddedAuxUiBridge({
+          workChanged: () => workbench.workChanged(),
           config, voice, settings, theseTwo, aux, stageSubsystems,
           getMainWindow: () => mainWindow, getBrainDownloading: () => brainDownloading,
           setBrainDownloading: (dl) => { brainDownloading = dl; }, isScreenLocked: () => screenLocked,
@@ -1659,6 +1675,7 @@ async function main(): Promise<void> {
         handleMainAttachedAuxEvent(ev, {
           config, aux, settings, voice, stageSubsystems, isScreenLocked: () => screenLocked,
           sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots,
+          workChanged: () => workbench.workChanged(),
         });
       }
     });
@@ -1863,6 +1880,7 @@ async function main(): Promise<void> {
     setSilhouettePassThrough,
     setQuietForOneHour,
     clearContextTaint,
+    startNewConversation,
     setHandsOff,
     sendToWindow,
     isLocked: () => screenLocked || lockedEncryptionError !== null,
@@ -1903,6 +1921,7 @@ async function main(): Promise<void> {
     agenda: () => daemon?.getAgenda() ?? null,
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+    onCalendarsChanged: sendPresence,
   });
   const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
   const auxCtx = {

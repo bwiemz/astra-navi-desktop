@@ -224,6 +224,17 @@ export class SavedTaskJournal {
     return { turnedOn, args };
   }
 
+  /**
+   * Drops each request with a call that holds what is erased, whole: a task saved from the rest
+   * of its calls would miss a step. Where text came from is kept, so nothing is trusted more.
+   */
+  eraseHolding(holds: (args: string) => boolean): void {
+    const gone = new Set(
+      this.list.filter((e) => holds(JSON.stringify(e.args))).map((e) => e.request),
+    );
+    if (gone.size > 0) this.list = this.list.filter((e) => !gone.has(e.request));
+  }
+
   entries(): readonly JournalEntry[] {
     return this.list;
   }

@@ -87,6 +87,7 @@ import type {
   DuplexVoiceStatusView,
 } from "../../shared/nativeVoiceIpc.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DreamingStatusView,
   SyncRunResultView,
@@ -95,6 +96,7 @@ import type {
 import type { TacticalOfficerStatus } from "../../shared/tacticalOfficer.ts";
 import type { WindowsAgentPlatformStatus } from "../../shared/windowsAgentPlatform.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";
+import type { PageLookController } from "../pageLook.ts";
 import type { StoriesAccess } from "./storiesIpc.ts";
 
 export interface SettingsIpcDeps {
@@ -117,6 +119,8 @@ export interface SettingsIpcDeps {
   helperModels?(): HelperModelStatus[] | undefined;
   /** The user's yes to fetching one helper model; saves it and starts the download. */
   allowHelperModel?(key: HelperModelKey): Promise<void>;
+  /** "Faster replies", asked of the daemon; null while there is none. */
+  fasterReplies?(change?: FasterRepliesChange): Promise<FasterRepliesView | null>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;
@@ -127,6 +131,8 @@ export interface SettingsIpcDeps {
   fullVoiceReady(): boolean;
   createVoice(): Promise<void>;
   chooseBrain(choice: string): void;
+  /** Resolves when she is not in the middle of a reply. */
+  whenBrainIdle?(): Promise<void>;
   chooseLean(lean: boolean): void;
   chooseLanguage(language: LanguageCode): void;
   chooseVoice(engine: "full" | "light", design: string): void;
@@ -152,6 +158,8 @@ export interface SettingsIpcDeps {
   /** Optional override for Settings "Check for Updates" (defaults to Ed25519 SignedRuntimeManifest verification). */
   checkSignedUpdates?(): Promise<UpdateCheckResult>;
   applyHotkeys?(): { failed: string[] };
+  /** Appearance and text size: the ground of a new window, and telling the open pages. */
+  pageLook?: Pick<PageLookController, "ground" | "apply">;
   applyStageOptions?(): void;
   getStageEmbodimentConfig?(): StageEmbodimentConfig;
   getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;

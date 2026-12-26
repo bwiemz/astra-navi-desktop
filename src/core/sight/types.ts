@@ -44,11 +44,27 @@ export interface Vision {
   };
 }
 
+/** A piece of the text in a picture and where it stood, in the desktop's own units. */
+export interface SeenWord {
+  text: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export interface Seen {
   /** What the picture shows, in a sentence or two. Empty when the vision model could not be used. */
   description: string;
   /** The text visible in it. */
   text: string;
+  /**
+   * Where that text stood, for a look at the screen. Only for telling which window an address
+   * belongs to: never handed to the model.
+   */
+  words?: readonly SeenWord[];
+  /** The same for the strips given as `ReadPictureOptions.closeUps`, read once more for themselves. */
+  closeUpWords?: readonly SeenWord[];
   /** Which local visual describer produced `description`. */
   visionEngine?: "llama-mmproj" | "florence-2";
   /**
@@ -588,6 +604,25 @@ export interface SightCaptureHost {
   }>;
 }
 
+export interface ReadPictureOptions {
+  question?: string;
+  windowTitle?: string;
+  /** The desktop the picture shows, when it is one: `Seen.words` is given in its units. */
+  desktop?: { width: number; height: number; originX?: number; originY?: number };
+  /** Strips of that desktop in which every letter counts, as in the address of a browser. */
+  closeUps?: readonly CloseUp[];
+}
+
+/** A strip of the desktop, in its own units, to be read letter by letter. */
+export interface CloseUp {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** `WindowDetail.dpiScale` of the window it belongs to. */
+  dpiScale?: number;
+}
+
 /** Host interface delegated by `Sight` to `sightVision.ts`. */
 export interface SightVisionHost {
   readonly cacheDir: string;
@@ -612,7 +647,7 @@ export interface SightVisionHost {
   read(
     file: string,
     signal?: AbortSignal,
-    options?: { question?: string; windowTitle?: string },
+    options?: ReadPictureOptions,
   ): Promise<Seen>;
   restVisionOnly(): Promise<void>;
   rest(): Promise<void>;

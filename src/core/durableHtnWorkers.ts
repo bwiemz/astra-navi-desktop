@@ -6,6 +6,8 @@ import { performance } from "node:perf_hooks";
 import {
   DurableHtnError,
   type LeafWorkerContext,
+  type LeafWorkerExecutor,
+  type LeafWorkerFollowUp,
   type LeafWorkerOutcome,
 } from "./durableHtnEngine.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -18,7 +20,6 @@ import {
   SUBWORKER_RESEARCH_COMPARTMENT,
   SUBWORKER_UI_VERIFY_COMPARTMENT,
   type BuildFixCommandSpec,
-  type BuildFixFileEdit,
   type MissionSubWorkerPool,
 } from "./missionSubWorkers.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
@@ -31,16 +32,22 @@ import {
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
 import {
-  applySurgicalEditToText,
   checkCommandAgainstConstraints,
   checkFileMutationAgainstConstraints,
   checkNetworkAgainstConstraints,
   computeSurgicalDiffSummary,
   extractMissionConstraints,
-  extractValuesFromSourceText,
   isPlaceholderReportContent,
   type SurgicalFileEdit,
 } from "./goalMissionDecomposer.ts";
+import { rulesAgainstReading } from "./missionGoalSteps.ts";
+import { alreadyDoneReason, cannotDoReason, nothingToDoReason } from "./durableHtnApproval.ts";
+import { splitRawLines, stripEol } from "./editableText.ts";
+import { sha256Text } from "./missionDiff.ts";
+import { isAlreadyApplied, isApprovedPlan, openMissionFiles, planEdits, readEditSpecs, type PlannedChange } from "./missionEditPlan.ts";
+import { describeSpans, spansInclude } from "./missionLineRefs.ts";
+import { checkStaging, isUnusableProposal, stagedChangeState, stagedRecord } from "./missionStaging.ts";
+import { editLineSpans } from "./missionSurgicalEdits.ts";
 import { MissionEnvelopeError } from "./missionEnvelope.ts";
 import type { WasiCodeActRunner } from "./wasiCodeAct.ts";
 import { z } from "zod";
@@ -113,6 +120,8 @@ export async function executeConfinedWorkspaceResearch(params: {
   readonly targetDir?: string;
   readonly query: string;
   readonly exclusionPolicy?: ExclusionPolicy;
+  /** Files the goal says not to read, by their path in the workspace. */
+  readonly mayRead?: (relativePath: string) => boolean;
   readonly maxFiles?: number;
   readonly maxMatches?: number;
   readonly signal?: AbortSignal;
@@ -174,7 +183,7 @@ export async function executeConfinedWorkspaceResearch(params: {
         queue.push(fullPath);
         continue;
       }
-      if (!lst.isFile()) continue;
+      if (!lst.isFile() || params.mayRead?.(relPath) === false) continue;
 
       filesScanned += 1;
       if (sampledPaths.length < 6) sampledPaths.push(relPath);
@@ -290,97 +299,6 @@ function asString(val: unknown, maxLen = 500): string | undefined {
   return trimmed.length > 0 ? trimmed.slice(0, maxLen) : undefined;
 }
 
-function parseSurgicalEdits(raw: unknown): SurgicalFileEdit[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: SurgicalFileEdit[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const filePath = asString(rec["relativePath"], 240) ?? asString(rec["path"], 240);
-    if (!filePath) continue;
-    const op = typeof rec["op"] === "string" ? rec["op"].trim() : "write";
-    if (op === "replace_text") {
-      const find = typeof rec["find"] === "string" ? rec["find"] : undefined;
-      const replace = typeof rec["replace"] === "string" ? rec["replace"] : undefined;
-      const contextKey = asString(rec["contextKey"], 160);
-      const rawLineNumber = rec["lineNumber"];
-      const lineNumber =
-        typeof rawLineNumber === "number" && Number.isInteger(rawLineNumber) && rawLineNumber >= 1
-          ? rawLineNumber
-          : undefined;
-      const rawRange = rec["lineRange"];
-      const lineRange =
-        Array.isArray(rawRange) &&
-        rawRange.length === 2 &&
-        typeof rawRange[0] === "number" &&
-        typeof rawRange[1] === "number" &&
-        Number.isInteger(rawRange[0]) &&
-        Number.isInteger(rawRange[1]) &&
-        rawRange[0] >= 1 &&
-        rawRange[1] >= rawRange[0]
-          ? ([rawRange[0], rawRange[1]] as const)
-          : undefined;
-      if (find !== undefined && replace !== undefined) {
-        out.push({
-          op: "replace_text",
-          relativePath: filePath,
-          find,
-          replace,
-          ...(contextKey ? { contextKey } : {}),
-          ...(lineNumber !== undefined ? { lineNumber } : {}),
-          ...(lineRange !== undefined ? { lineRange } : {}),
-          ...(rec["all"] === true ? { all: true } : {}),
-        });
-      }
-      continue;
-    }
-    if (op === "extract_report") {
-      const sourcePath = asString(rec["sourcePath"], 240);
-      const extractKeys = Array.isArray(rec["extractKeys"])
-        ? rec["extractKeys"].filter((k): k is string => typeof k === "string" && k.trim().length > 0).slice(0, 16)
-        : undefined;
-      const extractPattern = asString(rec["extractPattern"], 240);
-      const instruction = asString(rec["instruction"], 400) ?? "Extract factual report";
-      out.push({
-        op: "extract_report",
-        relativePath: filePath,
-        ...(sourcePath ? { sourcePath } : {}),
-        ...(extractKeys && extractKeys.length > 0 ? { extractKeys } : {}),
-        ...(extractPattern ? { extractPattern } : {}),
-        instruction,
-      });
-      continue;
-    }
-    if (op === "replace_line") {
-      const lineNumber = rec["lineNumber"];
-      const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
-      const expectedOld = typeof rec["expectedOld"] === "string" ? rec["expectedOld"] : undefined;
-      if (typeof lineNumber === "number" && Number.isInteger(lineNumber) && lineNumber >= 1 && content !== undefined) {
-        out.push({
-          op: "replace_line",
-          relativePath: filePath,
-          lineNumber,
-          content,
-          ...(expectedOld !== undefined ? { expectedOld } : {}),
-        });
-      }
-      continue;
-    }
-    if (op === "append") {
-      const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
-      if (content !== undefined) {
-        out.push({ op: "append", relativePath: filePath, content });
-      }
-      continue;
-    }
-    const content = typeof rec["content"] === "string" ? rec["content"] : undefined;
-    if (content !== undefined) {
-      out.push({ op: "write", relativePath: filePath, content });
-    }
-  }
-  return out.length > 0 ? out : undefined;
-}
-
 function parseCommandSpec(raw: unknown): BuildFixCommandSpec | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -400,228 +318,28 @@ function parseCommandSpec(raw: unknown): BuildFixCommandSpec | undefined {
   };
 }
 
-function sha256Utf8(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function splitUtf8Lines(text: string): string[] {
-  return text.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
-}
-
-function computeEditSubstrings(
-  edit: SurgicalFileEdit,
-  extraRequired: readonly string[] = [],
-): { requiredSubstrings: string[]; forbiddenSubstrings: string[] } {
-  const required = [...extraRequired.filter((s) => s.length > 0)];
-  const forbidden: string[] = [];
-  if (edit.op === "replace_text") {
-    if (edit.replace.length > 0) required.push(edit.replace);
-    if (edit.find.length > 0 && !edit.replace.includes(edit.find)) {
-      forbidden.push(edit.find);
-    }
-  } else if (edit.op === "replace_line") {
-    if (edit.content.length > 0) required.push(edit.content);
-    if (edit.expectedOld && edit.expectedOld.length > 0 && !edit.content.includes(edit.expectedOld)) {
-      forbidden.push(edit.expectedOld);
-    }
-  } else if (edit.op === "append") {
-    const trimmed = edit.content.trim();
-    if (trimmed.length > 0) required.push(trimmed);
-  } else if (edit.op === "write") {
-    if (edit.content.length > 0) required.push(edit.content.slice(0, 240));
-  } else if (edit.op === "extract_report") {
-    forbidden.push("Status: Generated by verified mission plan.");
+/**
+ * Checks a file against the edit itself, for a check whose edit left no record of the result.
+ * With a record the SHA-256 decides and none of this is needed.
+ */
+function editMismatch(text: string, edit: SurgicalFileEdit): string | null {
+  const name = edit.relativePath;
+  const writesBoilerplate = edit.op === "write" && isPlaceholderReportContent(edit.content);
+  if (!writesBoilerplate && isPlaceholderReportContent(text)) {
+    return `Placeholder report detected in "${name}": file contains template instructions instead of extracted/verified content.`;
   }
-  return { requiredSubstrings: [...new Set(required)], forbiddenSubstrings: [...new Set(forbidden)] };
-}
-
-async function resolveSurgicalEditContent(params: {
-  readonly edit: SurgicalFileEdit;
-  readonly existing: string | null;
-  readonly allowedRoot: string;
-  readonly ctx: LeafWorkerContext;
-}): Promise<
-  | {
-      readonly ok: true;
-      readonly nextContent: string;
-      readonly requiredSubstrings: string[];
-      readonly forbiddenSubstrings: string[];
-    }
-  | { readonly ok: false; readonly error: string }
-> {
-  const { edit, existing, allowedRoot, ctx } = params;
-  if (edit.op === "extract_report") {
-    if (edit.sourcePath) {
-      const sourceAbs = ctx.assertPathWithinEnvelope(
-        isAbsolute(edit.sourcePath) ? edit.sourcePath : join(allowedRoot, edit.sourcePath),
-      );
-      const sourceText = await readFile(sourceAbs, "utf8").catch((err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return null;
-        throw err;
-      });
-      if (sourceText === null) {
-        return {
-          ok: false,
-          error: `Source file "${edit.sourcePath}" not found; refused to write a placeholder report.`,
-        };
-      }
-      const extracted = extractValuesFromSourceText(
-        sourceText,
-        edit.sourcePath,
-        edit.relativePath,
-        edit.extractKeys,
-        edit.extractPattern,
-      );
-      if (!extracted.ok) {
-        return { ok: false, error: extracted.error };
-      }
-      const { requiredSubstrings, forbiddenSubstrings } = computeEditSubstrings(
-        edit,
-        extracted.requiredSubstrings,
-      );
-      return {
-        ok: true,
-        nextContent: extracted.content,
-        requiredSubstrings,
-        forbiddenSubstrings,
-      };
-    }
-    const priorEntries = Object.entries(ctx.priorNodeSummaries);
-    if (priorEntries.length === 0) {
-      return {
-        ok: false,
-        error: `No source file or prior step output available to populate "${edit.relativePath}"; refused to write a placeholder report.`,
-      };
-    }
-    const lines = [
-      `# Report: ${edit.relativePath}`,
-      "",
-      ...priorEntries.map(([nodeId, summary]) => `- ${nodeId}: ${summary}`),
-      "",
-    ];
-    const firstEntry = priorEntries[0];
-    const firstSummarySnippet = firstEntry ? firstEntry[1].slice(0, 120) : "";
-    const { requiredSubstrings, forbiddenSubstrings } = computeEditSubstrings(
-      edit,
-      firstSummarySnippet ? [firstSummarySnippet] : [],
-    );
-    return {
-      ok: true,
-      nextContent: lines.join("\n"),
-      requiredSubstrings,
-      forbiddenSubstrings,
-    };
-  }
-
-  const patched = applySurgicalEditToText(existing, edit);
-  if (!patched.ok) return { ok: false, error: patched.error };
-  const { requiredSubstrings, forbiddenSubstrings } = computeEditSubstrings(edit);
-  return {
-    ok: true,
-    nextContent: patched.nextContent,
-    requiredSubstrings,
-    forbiddenSubstrings,
-  };
-}
-
-function verifyDiskAgainstEditExpectation(params: {
-  readonly diskText: string;
-  readonly artifactRel: string;
-  readonly afterSha256?: string;
-  readonly changedLineNumbers?: readonly number[];
-  readonly editSpec?: Record<string, unknown>;
-  readonly requiredSubstrings?: readonly string[];
-  readonly forbiddenSubstrings?: readonly string[];
-}): { readonly ok: true; readonly detail: string } | { readonly ok: false; readonly error: string } {
-  const liveSha = sha256Utf8(params.diskText);
-  if (params.afterSha256 && liveSha !== params.afterSha256) {
-    return {
-      ok: false,
-      error: `Stale verification detected for "${params.artifactRel}": file changed on disk after execution (expected sha256 ${params.afterSha256.slice(0, 12)}, actual ${liveSha.slice(0, 12)}).`,
-    };
-  }
-
-  const op = typeof params.editSpec?.["op"] === "string" ? params.editSpec["op"] : undefined;
-  const allowLiteralBoilerplate =
-    op === "write" &&
-    typeof params.editSpec?.["content"] === "string" &&
-    isPlaceholderReportContent(params.editSpec["content"]);
-  if (!allowLiteralBoilerplate && isPlaceholderReportContent(params.diskText)) {
-    return {
-      ok: false,
-      error: `Placeholder report detected in "${params.artifactRel}": file contains template instructions instead of extracted/verified content.`,
-    };
-  }
-
-  const rawLineNum = params.editSpec?.["lineNumber"];
-  const lineNumber =
-    typeof rawLineNum === "number" && Number.isInteger(rawLineNum) && rawLineNum >= 1
-      ? rawLineNum
-      : undefined;
-  const rawRange = params.editSpec?.["lineRange"];
-  const lineRange =
-    Array.isArray(rawRange) &&
-    rawRange.length === 2 &&
-    typeof rawRange[0] === "number" &&
-    typeof rawRange[1] === "number" &&
-    Number.isInteger(rawRange[0]) &&
-    Number.isInteger(rawRange[1])
-      ? ([rawRange[0], rawRange[1]] as const)
-      : undefined;
-
-  if (lineNumber !== undefined || lineRange !== undefined) {
-    const startLine = lineRange ? lineRange[0] : (lineNumber ?? 1);
-    const endLine = lineRange ? lineRange[1] : (lineNumber ?? startLine);
-    const outOfScopeLines = (params.changedLineNumbers ?? []).filter(
-      (ln) => ln < startLine || ln > endLine,
-    );
-    if (outOfScopeLines.length > 0) {
-      return {
-        ok: false,
-        error: `Editing scope violation in "${params.artifactRel}": modified line(s) [${outOfScopeLines.join(", ")}] outside requested ${lineRange ? `lines ${startLine}-${endLine}` : `line ${startLine}`}.`,
-      };
-    }
-    const diskLines = splitUtf8Lines(params.diskText);
-    const scopedSlice = diskLines.slice(startLine - 1, endLine).join("");
-    for (const req of params.requiredSubstrings ?? []) {
-      if (req && !scopedSlice.includes(req)) {
-        return {
-          ok: false,
-          error: `Expected content "${req.slice(0, 60)}" missing on ${lineRange ? `lines ${startLine}-${endLine}` : `line ${startLine}`} of "${params.artifactRel}".`,
-        };
-      }
-    }
-    for (const forb of params.forbiddenSubstrings ?? []) {
-      if (forb && scopedSlice.includes(forb)) {
-        return {
-          ok: false,
-          error: `Replaced text "${forb.slice(0, 60)}" still present on ${lineRange ? `lines ${startLine}-${endLine}` : `line ${startLine}`} of "${params.artifactRel}".`,
-        };
-      }
-    }
-  } else {
-    for (const req of params.requiredSubstrings ?? []) {
-      if (req && !params.diskText.includes(req)) {
-        return {
-          ok: false,
-          error: `Expected content "${req.slice(0, 60)}" missing from "${params.artifactRel}".`,
-        };
-      }
-    }
-    for (const forb of params.forbiddenSubstrings ?? []) {
-      if (forb && params.diskText.includes(forb) && op === "extract_report") {
-        return {
-          ok: false,
-          error: `Forbidden placeholder text "${forb.slice(0, 60)}" found in "${params.artifactRel}".`,
-        };
-      }
-    }
-  }
-
-  return {
-    ok: true,
-    detail: `sha256=${liveSha.slice(0, 12)}, bytes=${Buffer.byteLength(params.diskText, "utf8")}`,
-  };
+  if (edit.op === "extract_report" || edit.op === "set_value") return null;
+  const wanted = edit.op === "replace_text" ? edit.replace : edit.op === "append" ? edit.content.trim() : edit.content;
+  const spans = editLineSpans(edit);
+  const scoped =
+    spans.length === 0
+      ? text
+      : splitRawLines(text)
+          .filter((_, i) => spansInclude(spans, i + 1))
+          .map(stripEol)
+          .join("\n");
+  if (scoped.includes(wanted)) return null;
+  return `Expected content "${wanted.slice(0, 60)}" missing ${spans.length > 0 ? `on ${describeSpans(spans)} of` : "from"} "${name}".`;
 }
 
 const HTN_RESEARCH_SCHEMA = z.object({
@@ -660,25 +378,84 @@ function buildVerifiedLeafOutcome(params: {
   };
 }
 
+/** An outcome that ends or parks the step with words for the person, instead of another try. */
+function followUpOutcome(
+  followUp: LeafWorkerFollowUp,
+  summary: string,
+  actionSignature: string,
+  startedMs: number,
+  extra: { readonly tool?: string; readonly target?: string } = {},
+): LeafWorkerOutcome {
+  const elapsedMs = Math.max(1, Math.round(performance.now() - startedMs));
+  return {
+    ok: false,
+    followUp,
+    summary,
+    errorMessage: summary,
+    actionSignature: `${actionSignature}:${followUp.kind}`,
+    durationVirtualMs: elapsedMs,
+    tokensUsed: 0,
+    lanCallsUsed: 0,
+    verifiedReceipts: [
+      buildMissionVerifiedToolReceipt({
+        tool: extra.tool ?? "write_file",
+        input: JSON.stringify({ path: extra.target ?? "" }),
+        result: summary,
+        outcome: "refused",
+        ms: elapsedMs,
+      }),
+    ],
+  };
+}
+
+function skippedOutcome(summary: string, actionSignature: string, startedMs: number): LeafWorkerOutcome {
+  return {
+    ok: true,
+    skipped: true,
+    summary,
+    actionSignature: `${actionSignature}:skipped`,
+    durationVirtualMs: Math.max(1, Math.round(performance.now() - startedMs)),
+    tokensUsed: 0,
+    lanCallsUsed: 0,
+    verifiedReceipts: [],
+  };
+}
+
+/** A file is no longer the way the step was planned for. */
+class FileChangedError extends Error {}
+
 /**
  * Creates the production real-execution `LeafWorkerExecutor` for `DurableHtnEngine`.
  * Zero simulated no-op completions and zero hardcoded fake durations or token budgets.
  */
-export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
+export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): LeafWorkerExecutor {
   const execCmd =
     deps.executeCommand ??
     ((command: string, opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) =>
       runCommand(command, opts));
 
-  return async (ctx: LeafWorkerContext): Promise<LeafWorkerOutcome> => {
+  const execute = async (ctx: LeafWorkerContext): Promise<LeafWorkerOutcome> => {
     const started = performance.now();
     const allowedRoot = ctx.allowedWriteRoots[0] ?? ".";
     const phase = asString(ctx.scopedInputs["phase"], 80) ?? ctx.capability;
     const goalText = asString(ctx.scopedInputs["goal"], 240) ?? ctx.nodeTitle;
     const trustedGoal = ctx.missionGoal ?? goalText;
     const missionConstraints = extractMissionConstraints(trustedGoal);
+    const ruleAgainstReading = rulesAgainstReading(trustedGoal);
+    const mayRead = (relativePath: string): boolean => ruleAgainstReading(relativePath) === undefined;
     const exclusionPolicy = deps.getExclusionPolicy?.();
     const pool = deps.getSubWorkerPool?.() ?? null;
+    const signature = `${ctx.capability}:${phase}`;
+    const files = openMissionFiles({
+      root: allowedRoot,
+      resolvePath: (path) => ctx.assertPathWithinEnvelope(path),
+      ...(exclusionPolicy ? { exclusionPolicy } : {}),
+    });
+
+    const cannotDo = cannotDoReason(ctx.scopedInputs);
+    if (cannotDo !== null) return followUpOutcome({ kind: "not_possible" }, cannotDo, signature, started);
+    const nothingToDo = nothingToDoReason(ctx.scopedInputs);
+    if (nothingToDo !== null) return skippedOutcome(nothingToDo, signature, started);
 
     // 1. Real confined read-only workspace inspection / research (and fail-closed offline web_search)
     if (ctx.capability === "read_only_research") {
@@ -748,6 +525,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
               workspaceRoot: allowedRoot,
               query,
               exclusionPolicy,
+              mayRead,
               signal: wCtx.signal,
             });
             capturedReceipts = [...inspected.receipts];
@@ -789,6 +567,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         workspaceRoot: allowedRoot,
         query,
         exclusionPolicy,
+        mayRead,
       });
       return buildVerifiedLeafOutcome({
         ok: true,
@@ -940,100 +719,110 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       // Deterministic content-aware & expected-diff artifact verification (read-only path containment!)
       const artifactRel = asString(ctx.scopedInputs["artifactPath"], 240);
       if (artifactRel) {
-        const artifactPath = ctx.assertPathWithinEnvelope(
-          isAbsolute(artifactRel) ? artifactRel : join(allowedRoot, artifactRel),
-        );
-        const st = await stat(artifactPath).catch(() => null);
-        const diskText =
-          st !== null && st.isFile()
-            ? await readFile(artifactPath, "utf8").catch(() => null)
-            : null;
-        const elapsedMs = performance.now() - started;
-        if (st === null || !st.isFile() || st.size <= 0 || diskText === null) {
-          const receipt = buildMissionVerifiedToolReceipt({
-            tool: "read_file",
-            input: JSON.stringify({ path: artifactPath }),
-            result: `Missing or empty artifact at ${artifactPath}.`,
-            outcome: "failed",
-            ms: Math.round(elapsedMs),
-          });
-          return buildVerifiedLeafOutcome({
+        const artifactPath = files.identify(artifactRel);
+        const failed = (error: string, reason: string): LeafWorkerOutcome =>
+          buildVerifiedLeafOutcome({
             ok: false,
-            rawSummary: `Artifact verification failed: ${artifactPath} not found or empty.`,
-            actionSignature: `${ctx.capability}:${phase}`,
-            elapsedMs,
-            receipts: [receipt],
-            errorMessage: `Missing UI artifact: ${artifactPath}`,
+            rawSummary: error,
+            actionSignature: `${signature}${reason}`,
+            elapsedMs: performance.now() - started,
+            receipts: [
+              buildMissionVerifiedToolReceipt({
+                tool: "read_file",
+                input: JSON.stringify({ path: artifactPath }),
+                result: error,
+                outcome: "failed",
+                ms: Math.round(performance.now() - started),
+              }),
+            ],
+            errorMessage: error,
           });
-        }
 
         const verificationKind = asString(ctx.scopedInputs["verificationKind"], 64);
         const sourceEditNodeId = asString(ctx.scopedInputs["sourceEditNodeId"], 120);
-        const expectations = ctx.getMutationExpectations({
-          ...(sourceEditNodeId ? { nodeId: sourceEditNodeId } : {}),
-          relativePath: artifactRel,
-        });
-        const scopedEdits = parseSurgicalEdits(ctx.scopedInputs["edits"]);
-        const latestExpectation = expectations[0];
-        let verifyDetail = `bytes=${st.size}, sha256=${sha256Utf8(diskText).slice(0, 12)}`;
-        if (latestExpectation) {
-          const check = verifyDiskAgainstEditExpectation({
-            diskText,
-            artifactRel,
-            afterSha256: latestExpectation.afterSha256,
-            changedLineNumbers: latestExpectation.changedLineNumbers,
-            editSpec: latestExpectation.editSpec,
-            requiredSubstrings: latestExpectation.requiredSubstrings,
-            forbiddenSubstrings: latestExpectation.forbiddenSubstrings,
-          });
-          if (!check.ok) {
-            const receipt = buildMissionVerifiedToolReceipt({
-              tool: "read_file",
-              input: JSON.stringify({ path: artifactPath }),
-              result: check.error,
-              outcome: "failed",
-              ms: Math.round(elapsedMs),
-            });
+        // A step that was planned anew keeps the name of the one it replaces in front.
+        const expected = ctx
+          .getMutationExpectations({ relativePath: artifactRel })
+          .find((e) => !sourceEditNodeId || e.nodeId === sourceEditNodeId || e.nodeId.startsWith(`${sourceEditNodeId}-replan-`));
+        const now = files.readTarget(artifactRel);
+        const diskText = now.ok ? now.text : null;
+
+        if (expected && typeof expected.editSpec["stagedProposalId"] === "string" && now.ok) {
+          const state = stagedChangeState(pool, expected.editSpec, expected, diskText);
+          if (state === "waiting") {
+            return followUpOutcome(
+              { kind: "wait_for_apply" },
+              `Waiting for you to apply the change to ${artifactRel}. This is a git project, so the change is kept apart until you do: open "Sub-Worker & CoW Diff" in the workbench, look at the change and press "Approve & Apply" (or discard it). Then go on with this mission.`,
+              signature,
+              started,
+              { tool: "read_file", target: artifactPath },
+            );
+          }
+          if (state === "discarded") {
+            return followUpOutcome({ kind: "discarded" }, `You did not apply the change to ${artifactRel}, so I stopped here.`, signature, started, { tool: "read_file", target: artifactPath });
+          }
+          if (state === "lost") {
+            return followUpOutcome(
+              { kind: "redo", nodeId: expected.nodeId },
+              `The change to ${artifactRel} was not applied before Astra was restarted, so I prepare it again.`,
+              signature,
+              started,
+              { tool: "read_file", target: artifactPath },
+            );
+          }
+          if (state === "different") {
+            return followUpOutcome(
+              { kind: "discarded" },
+              `${artifactRel} was changed while my change to it waited, and Astra was restarted since, so I can't tell whether you applied it. I stopped here and left the file as it is.`,
+              signature,
+              started,
+              { tool: "read_file", target: artifactPath },
+            );
+          }
+          if (state === "applied" || state === "edited_since") {
+            const detail = state === "applied" ? `sha256=${sha256Text(diskText ?? "").slice(0, 12)}, applied by you` : "applied by you; the file has other changes too, which are not mine";
             return buildVerifiedLeafOutcome({
-              ok: false,
-              rawSummary: check.error,
-              actionSignature: `${ctx.capability}:${phase}:content-mismatch`,
-              elapsedMs,
-              receipts: [receipt],
-              errorMessage: check.error,
+              ok: true,
+              rawSummary: `Verified content and diff of ${artifactPath} (${detail}).`,
+              actionSignature: signature,
+              elapsedMs: performance.now() - started,
+              receipts: [
+                buildMissionVerifiedToolReceipt({
+                  tool: "read_file",
+                  input: JSON.stringify({ path: artifactPath }),
+                  result: `Verified artifact ${artifactPath} (${detail}).`,
+                  outcome: "done",
+                  ms: Math.round(performance.now() - started),
+                }),
+              ],
             });
           }
-          verifyDetail = `${check.detail}, changedLines=[${latestExpectation.changedLineNumbers.join(",")}]`;
-        } else if (verificationKind === "content_diff_verified" || (scopedEdits && scopedEdits.length > 0)) {
-          const firstEdit = scopedEdits?.[0];
-          const editSubs = firstEdit
-            ? computeEditSubstrings(firstEdit)
-            : { requiredSubstrings: [], forbiddenSubstrings: [] };
-          const check = verifyDiskAgainstEditExpectation({
-            diskText,
-            artifactRel,
-            editSpec: firstEdit ? (firstEdit as unknown as Record<string, unknown>) : undefined,
-            requiredSubstrings: editSubs.requiredSubstrings,
-            forbiddenSubstrings: editSubs.forbiddenSubstrings,
-          });
-          if (!check.ok) {
-            const receipt = buildMissionVerifiedToolReceipt({
-              tool: "read_file",
-              input: JSON.stringify({ path: artifactPath }),
-              result: check.error,
-              outcome: "failed",
-              ms: Math.round(elapsedMs),
-            });
-            return buildVerifiedLeafOutcome({
-              ok: false,
-              rawSummary: check.error,
-              actionSignature: `${ctx.capability}:${phase}:content-mismatch`,
-              elapsedMs,
-              receipts: [receipt],
-              errorMessage: check.error,
-            });
+        }
+
+        if (!now.ok) return failed(now.error, ":unreadable");
+        if (diskText === null || (diskText === "" && expected?.afterSha256 !== sha256Text(""))) {
+          return failed(`Artifact verification failed: ${artifactPath} not found or empty.`, "");
+        }
+        const liveSha = sha256Text(diskText);
+        const elapsedMs = performance.now() - started;
+        let verifyDetail = `bytes=${Buffer.byteLength(diskText, "utf8")}, sha256=${liveSha.slice(0, 12)}`;
+        if (expected) {
+          if (liveSha !== expected.afterSha256) {
+            return failed(
+              `Stale verification detected for "${artifactRel}": file changed on disk after execution (expected sha256 ${expected.afterSha256.slice(0, 12)}, actual ${liveSha.slice(0, 12)}).`,
+              ":content-mismatch",
+            );
           }
-          verifyDetail = check.detail;
+          verifyDetail = `${verifyDetail}, changedLines=[${expected.changedLineNumbers.join(",")}]`;
+        } else {
+          const scopedEdits = readEditSpecs(ctx.scopedInputs["edits"]);
+          const [firstEdit] = scopedEdits.ok ? scopedEdits.edits : [];
+          const error = firstEdit
+            ? editMismatch(diskText, firstEdit)
+            : verificationKind === "content_diff_verified" && isPlaceholderReportContent(diskText)
+              ? `Placeholder report detected in "${artifactRel}": file contains template instructions instead of extracted/verified content.`
+              : null;
+          if (error) return failed(error, ":content-mismatch");
         }
 
         const receipt = buildMissionVerifiedToolReceipt({
@@ -1056,6 +845,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
         workspaceRoot: allowedRoot,
         query: "index.html renderer ui",
         exclusionPolicy,
+        mayRead,
         maxFiles: 80,
       });
       return buildVerifiedLeafOutcome({
@@ -1078,32 +868,9 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
           `Refused out-of-workspace path target "${targetRel}" strictly before execution (zero bytes written).`,
         );
       }
-      if (intentRec["action"] === "partial_edit_requires_spec") {
-        const targetRel = asString(intentRec["targetPath"], 240);
-        const msg = targetRel
-          ? `Refused whole-file overwrite of "${targetRel}": partial edit requested without explicit find/replace or line content.`
-          : "Refused whole-file overwrite: partial edit requested without explicit target file or find/replace content.";
-        const elapsedMs = performance.now() - started;
-        return buildVerifiedLeafOutcome({
-          ok: false,
-          rawSummary: msg,
-          actionSignature: `${ctx.capability}:${phase}:edit-spec-required`,
-          elapsedMs,
-          receipts: [
-            buildMissionVerifiedToolReceipt({
-              tool: "write_file",
-              input: JSON.stringify({ path: targetRel ?? "(unspecified)" }),
-              result: msg,
-              outcome: "refused",
-              ms: Math.round(elapsedMs),
-            }),
-          ],
-          errorMessage: msg,
-        });
-      }
     }
 
-    const codeActScript = asString(ctx.scopedInputs["script"], 16_000);
+    const codeActScript = typeof ctx.scopedInputs["script"] === "string" ? ctx.scopedInputs["script"].trim() || undefined : undefined;
     const codeActRunner = deps.getCodeActRunner?.() ?? null;
     if (ctx.capability === "CodeAct" && codeActScript && codeActRunner) {
       ctx.assertCommandAllowed(codeActScript);
@@ -1134,8 +901,8 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       });
     }
 
-    const surgicalEdits = parseSurgicalEdits(ctx.scopedInputs["edits"]);
-    const command = asString(ctx.scopedInputs["command"], 1_000);
+    // Not cut to a length: what runs is what the card showed.
+    const command = typeof ctx.scopedInputs["command"] === "string" ? ctx.scopedInputs["command"].trim() || undefined : undefined;
     const commandSpec = parseCommandSpec(ctx.scopedInputs["commandSpec"]);
     const testCommandSpec = parseCommandSpec(ctx.scopedInputs["testCommand"]);
 
@@ -1156,240 +923,205 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       }
     }
 
-    // 3a. Confined CoW git-worktree build_fix worker when edits or testCommandSpec are provided with a pool AND git repo.
-    const canUseCowGitPool = pool !== null && existsSync(join(allowedRoot, ".git"));
-    if (canUseCowGitPool && (surgicalEdits || testCommandSpec)) {
-      let resolvedCowEdits: BuildFixFileEdit[] | undefined;
-      if (surgicalEdits && surgicalEdits.length > 0) {
-        resolvedCowEdits = [];
-        for (const edit of surgicalEdits) {
-          const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
-          const resolvedPath = ctx.assertWriteWithinEnvelope(
-            isAbsolute(edit.relativePath) ? edit.relativePath : join(allowedRoot, edit.relativePath),
-            opKind,
-          );
-          const check = checkFileMutationAgainstConstraints(
-            resolvedPath,
-            opKind,
-            missionConstraints,
-            allowedRoot,
-          );
-          if (!check.allowed) {
-            throw new DurableHtnError(
-              "CONSTRAINT_VIOLATION",
-              check.reason ?? `Prohibited ${opKind} on "${resolvedPath}".`,
-            );
-          }
-          const existing =
-            edit.op === "write" || edit.op === "extract_report"
-              ? null
-              : await readFile(resolvedPath, "utf8").catch((err: NodeJS.ErrnoException) => {
-                  if (err.code === "ENOENT") return null;
-                  throw err;
-                });
-          const patched = await resolveSurgicalEditContent({
-            edit,
-            existing,
-            allowedRoot,
-            ctx,
-          });
-          if (!patched.ok) {
-            const elapsedMs = performance.now() - started;
-            return buildVerifiedLeafOutcome({
-              ok: false,
-              rawSummary: patched.error,
-              actionSignature: `${ctx.capability}:${phase}:surgical-edit-failed`,
-              elapsedMs,
-              receipts: [
-                buildMissionVerifiedToolReceipt({
-                  tool: "write_file",
-                  input: JSON.stringify({ path: resolvedPath, op: edit.op }),
-                  result: patched.error,
-                  outcome: "failed",
-                  ms: Math.round(elapsedMs),
-                }),
-              ],
-              errorMessage: patched.error,
-            });
-          }
-          const diff = computeSurgicalDiffSummary(existing, patched.nextContent, edit.relativePath);
-          ctx.recordMutationExpectation({
-            relativePath: edit.relativePath,
-            resolvedPath,
-            beforeSha256: diff.beforeSha256,
-            afterSha256: diff.afterSha256,
-            editSpec: edit as unknown as Record<string, unknown>,
-            changedLineNumbers: diff.changedLineNumbers,
-            requiredSubstrings: patched.requiredSubstrings,
-            forbiddenSubstrings: patched.forbiddenSubstrings,
-            unifiedDiff: diff.unifiedDiff,
-          });
-          resolvedCowEdits.push({ relativePath: edit.relativePath, content: patched.nextContent });
-        }
-      }
-      const parentPolicy = buildParentOrchestratorPolicyIr({
-        policyId: `htn-${ctx.missionId}`,
-        workspaceRoots: [allowedRoot],
-        allowedHosts: ["127.0.0.1", "[::1]", "localhost"],
-        allowNetworkEgress: false,
-        maxSteps: 8,
-        maxFuel: 250_000_000,
-        maxTimeoutMs: 30_000,
-        maxMemoryMb: 512,
-      });
-      const cowRes = await runConfinedBuildFixWorker(pool, {
-        title: ctx.nodeTitle,
-        repoDir: allowedRoot,
-        allowedRootPrefix: allowedRoot,
-        parentPolicy,
-        childPolicy: {
-          policyId: `htn-cow-${ctx.nodeId}`,
-          allowedCapabilities: ["cow_build_fix"],
-          allowedPathPrefixes: [allowedRoot],
-          allowedHosts: [],
-          allowNetworkEgress: false,
-          allowDestructiveOps: false,
-          maxSteps: 8,
-          allowedTools: ["cow_read_file", "cow_write_file", "cow_run_test"],
-          maxFuel: 250_000_000,
-          maxTimeoutMs: 25_000,
-          maxMemoryMb: 512,
-          allowedCompartments: [SUBWORKER_BUILD_FIX_COMPARTMENT],
-        },
-        ...(resolvedCowEdits ? { edits: resolvedCowEdits } : {}),
-        ...(commandSpec ? { command: commandSpec } : {}),
-        ...(testCommandSpec ? { testCommand: testCommandSpec } : {}),
-      });
-      const elapsedMs = performance.now() - started;
-      const passed = cowRes.ok && (cowRes.proposal ? cowRes.proposal.testReceipt.passed : true);
-      const receipt = buildMissionVerifiedToolReceipt({
-        tool: "run_command",
-        input: JSON.stringify({
-          command: testCommandSpec?.command ?? commandSpec?.command ?? "cow_build_fix",
-          cwd: allowedRoot,
-        }),
-        result: cowRes.proposal
-          ? `CoW proposal ${cowRes.proposal.proposalId}: ${cowRes.proposal.changedFiles.length} file(s), exit=${cowRes.proposal.testReceipt.exitCode}`
-          : (cowRes.error ?? "CoW build_fix failed."),
-        outcome: passed ? "done" : "failed",
-        ms: Math.round(elapsedMs),
-      });
-      return buildVerifiedLeafOutcome({
-        ok: passed,
-        rawSummary: passed && cowRes.proposal
-          ? `Staged CoW proposal ${cowRes.proposal.proposalId} (${cowRes.proposal.changedFiles.length} file(s), test exit ${cowRes.proposal.testReceipt.exitCode}).`
-          : `CoW build_fix failed: ${cowRes.error ?? "test failed"}`,
-        actionSignature: `${ctx.capability}:${phase}`,
-        elapsedMs,
-        receipts: [receipt],
-        ...(passed ? {} : { errorMessage: cowRes.error ?? "CoW build_fix failed." }),
-      });
-    }
-
-    // 3a-direct. Direct envelope-confined surgical file edits when `edits` are supplied without a git CoW SubWorkerPool.
-    if (!canUseCowGitPool && surgicalEdits && surgicalEdits.length > 0) {
-      const receipts: VerifiedToolReceipt[] = [];
-      const writtenPaths: string[] = [];
-      for (const edit of surgicalEdits) {
+    // 3a. File edits, planned the same way as the card that was approved. Nothing is written before
+    // every edit of the step is known to work and to give what was approved.
+    const specs = readEditSpecs(ctx.scopedInputs["edits"]);
+    if (!specs.ok) return followUpOutcome({ kind: "not_possible" }, specs.error, signature, started);
+    let changes: readonly PlannedChange[] = [];
+    if (specs.edits.length > 0) {
+      for (const edit of specs.edits) {
         const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
         const resolvedPath = ctx.assertWriteWithinEnvelope(
           isAbsolute(edit.relativePath) ? edit.relativePath : join(allowedRoot, edit.relativePath),
           opKind,
         );
-        const permCheck = checkFileMutationAgainstConstraints(
-          resolvedPath,
-          opKind,
-          missionConstraints,
-          allowedRoot,
-        );
-        if (!permCheck.allowed) {
-          throw new DurableHtnError(
-            "CONSTRAINT_VIOLATION",
-            permCheck.reason ?? `Prohibited ${opKind} on "${resolvedPath}".`,
-          );
+        const check = checkFileMutationAgainstConstraints(resolvedPath, opKind, missionConstraints, allowedRoot);
+        if (!check.allowed) {
+          throw new DurableHtnError("CONSTRAINT_VIOLATION", check.reason ?? `Prohibited ${opKind} on "${resolvedPath}".`);
         }
-        const effectKind =
-          edit.op === "append" ? "file_append" : edit.op === "write" ? "file_write" : "file_edit";
-        const editHash = createHash("sha256").update(JSON.stringify(edit)).digest("hex").slice(0, 12);
-        const editEffect = await ctx.executeNonIdempotentEffect({
-          idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:edit:${createHash("sha256").update(resolvedPath).digest("hex").slice(0, 8)}:${editHash}`,
-          effectKind,
-          target: resolvedPath,
-          payload: { path: resolvedPath, op: edit.op },
-          reversible: true,
-          execute: async () => {
-            const existing =
-              edit.op === "write" || edit.op === "extract_report"
-                ? null
-                : await readFile(resolvedPath, "utf8").catch((err: NodeJS.ErrnoException) => {
-                    if (err.code === "ENOENT") return null;
-                    throw err;
-                  });
-            const patched = await resolveSurgicalEditContent({
-              edit,
-              existing,
-              allowedRoot,
-              ctx,
-            });
-            if (!patched.ok) {
-              return { ok: false as const, error: patched.error, bytes: 0 };
-            }
-            const diff = computeSurgicalDiffSummary(existing, patched.nextContent, edit.relativePath);
-            await mkdir(dirname(resolvedPath), { recursive: true });
-            await writeFile(resolvedPath, patched.nextContent, "utf8");
-            const st = await stat(resolvedPath);
-            ctx.recordMutationExpectation({
-              relativePath: edit.relativePath,
-              resolvedPath,
-              beforeSha256: diff.beforeSha256,
-              afterSha256: diff.afterSha256,
-              editSpec: edit as unknown as Record<string, unknown>,
-              changedLineNumbers: diff.changedLineNumbers,
-              requiredSubstrings: patched.requiredSubstrings,
-              forbiddenSubstrings: patched.forbiddenSubstrings,
-              unifiedDiff: diff.unifiedDiff,
-            });
-            return { ok: true as const, bytes: st.size };
-          },
-        });
-        if (!editEffect.result.ok) {
-          const elapsedMs = performance.now() - started;
-          const failMsg = editEffect.result.error ?? `Failed surgical ${edit.op} on ${resolvedPath}.`;
-          return buildVerifiedLeafOutcome({
-            ok: false,
-            rawSummary: failMsg,
-            actionSignature: `${ctx.capability}:${phase}:surgical-edit-failed`,
-            elapsedMs,
-            receipts: [
-              ...receipts,
-              buildMissionVerifiedToolReceipt({
-                tool: "write_file",
-                input: JSON.stringify({ path: resolvedPath, op: edit.op }),
-                result: failMsg,
-                outcome: "failed",
-                ms: Math.round(elapsedMs),
-              }),
-            ],
-            errorMessage: failMsg,
+      }
+      if (ctx.approvedChanges && isAlreadyApplied(ctx.approvedChanges, files)) {
+        const paths = ctx.approvedChanges.map((c) => c.relativePath);
+        for (const approved of ctx.approvedChanges) {
+          if (ctx.getMutationExpectations({ nodeId: ctx.nodeId, relativePath: approved.relativePath }).length > 0) continue;
+          ctx.recordMutationExpectation({
+            relativePath: approved.relativePath,
+            resolvedPath: files.identify(approved.relativePath),
+            beforeSha256: approved.beforeSha256,
+            afterSha256: approved.afterSha256,
+            editSpec: {},
+            changedLineNumbers: [],
+            requiredSubstrings: [],
+            forbiddenSubstrings: [],
+            unifiedDiff: "",
           });
         }
-        writtenPaths.push(resolvedPath);
-        receipts.push(
-          buildMissionVerifiedToolReceipt({
-            tool: "write_file",
-            input: JSON.stringify({ path: resolvedPath, op: edit.op }),
-            result: `Updated (${edit.op}) ${resolvedPath} (${editEffect.result.bytes} bytes, replayed=${String(editEffect.replayedFromLedger)}).`,
-            outcome: "done",
-            ms: Math.round(performance.now() - started),
-          }),
-        );
+        return buildVerifiedLeafOutcome({
+          ok: true,
+          rawSummary: `The approved change was already in ${paths.join(", ")}; it was not made a second time.`,
+          actionSignature: signature,
+          elapsedMs: performance.now() - started,
+          receipts: paths.map((path) =>
+            buildMissionVerifiedToolReceipt({
+              tool: "read_file",
+              input: JSON.stringify({ path: files.identify(path) }),
+              result: `${path} already has the approved content.`,
+              outcome: "done",
+              ms: Math.round(performance.now() - started),
+            }),
+          ),
+        });
       }
+      const plan = planEdits(specs.edits, files);
+      if (ctx.approvedChanges && (!plan.ok || !isApprovedPlan(plan.changes, ctx.approvedChanges))) {
+        return followUpOutcome({ kind: "ask_again" }, "A file changed after this step was approved, so nothing was written.", signature, started);
+      }
+      if (!plan.ok) return followUpOutcome({ kind: "not_possible" }, plan.error, `${signature}:surgical-edit-failed`, started);
+      changes = plan.changes;
+      if (changes.length === 0 && !command && !testCommandSpec) return skippedOutcome(alreadyDoneReason(plan.unchanged), signature, started);
+    }
+    const expectResult = (change: PlannedChange, extra: Readonly<Record<string, unknown>> = {}): void => {
+      const diff = computeSurgicalDiffSummary(change.beforeText, change.afterText, change.relativePath);
+      ctx.recordMutationExpectation({
+        relativePath: change.relativePath,
+        resolvedPath: files.identify(change.relativePath),
+        beforeSha256: change.beforeSha256,
+        afterSha256: change.afterSha256,
+        editSpec: { ...change.edits[0], ...extra },
+        changedLineNumbers: diff.changedLineNumbers,
+        requiredSubstrings: [],
+        forbiddenSubstrings: [],
+        unifiedDiff: diff.unifiedDiff,
+      });
+    };
+
+    // In a git project the change is staged as a diff that the person applies.
+    if (pool !== null && existsSync(join(allowedRoot, ".git")) && (changes.length > 0 || testCommandSpec)) {
+      const realRoot = await realpath(allowedRoot).catch(() => resolve(allowedRoot));
+      const staging = await checkStaging(allowedRoot, realRoot, changes, files);
+      if (staging.kind === "refuse") return followUpOutcome({ kind: "not_possible" }, staging.reason, signature, started);
+      /** Only an edit whose exact diff was approved may go to the project without being staged. */
+      const mayWriteDirectly = ctx.approvedChanges !== undefined && !testCommandSpec && !commandSpec;
+      if (staging.kind === "write_directly" && !mayWriteDirectly) {
+        return followUpOutcome({ kind: "not_possible" }, `${staging.reason}, so I can't prepare a clean diff. Commit or undo them first.`, signature, started);
+      }
+      if (staging.kind === "stage") {
+        const parentPolicy = buildParentOrchestratorPolicyIr({
+          policyId: `htn-${ctx.missionId}`,
+          workspaceRoots: [allowedRoot],
+          allowedHosts: ["127.0.0.1", "[::1]", "localhost"],
+          allowNetworkEgress: false,
+          maxSteps: 8,
+          maxFuel: 250_000_000,
+          maxTimeoutMs: 30_000,
+          maxMemoryMb: 512,
+        });
+        const cowRes = await runConfinedBuildFixWorker(pool, {
+          title: ctx.nodeTitle,
+          repoDir: allowedRoot,
+          allowedRootPrefix: allowedRoot,
+          parentPolicy,
+          childPolicy: {
+            policyId: `htn-cow-${ctx.nodeId}`,
+            allowedCapabilities: ["cow_build_fix"],
+            allowedPathPrefixes: [allowedRoot],
+            allowedHosts: [],
+            allowNetworkEgress: false,
+            allowDestructiveOps: false,
+            maxSteps: 8,
+            allowedTools: ["cow_read_file", "cow_write_file", "cow_run_test"],
+            maxFuel: 250_000_000,
+            maxTimeoutMs: 25_000,
+            maxMemoryMb: 512,
+            allowedCompartments: [SUBWORKER_BUILD_FIX_COMPARTMENT],
+          },
+          ...(changes.length > 0 ? { edits: changes.map((c) => ({ relativePath: c.relativePath, content: c.afterText })) } : {}),
+          ...(commandSpec ? { command: commandSpec } : {}),
+          ...(testCommandSpec ? { testCommand: testCommandSpec } : {}),
+        });
+        const { proposal } = cowRes;
+        const unusable = mayWriteDirectly && isUnusableProposal(cowRes, changes);
+        if (unusable && proposal) await pool.getCowRegistry().discard(proposal.proposalId);
+        if (!unusable) {
+          const elapsedMs = performance.now() - started;
+          if (proposal?.status === "blocked") {
+            return followUpOutcome({ kind: "not_possible" }, `This change was blocked: ${cowRes.error ?? "it is not safe to apply"}`, signature, started);
+          }
+          const passed = cowRes.ok && (proposal ? proposal.testReceipt.passed : true);
+          if (passed && proposal) for (const change of changes) expectResult(change, stagedRecord(proposal, change));
+          const receipt = buildMissionVerifiedToolReceipt({
+            tool: "run_command",
+            input: JSON.stringify({
+              command: testCommandSpec?.command ?? commandSpec?.command ?? "cow_build_fix",
+              cwd: allowedRoot,
+            }),
+            result: proposal
+              ? `CoW proposal ${proposal.proposalId}: ${proposal.changedFiles.length} file(s), exit=${proposal.testReceipt.exitCode}`
+              : (cowRes.error ?? "CoW build_fix failed."),
+            outcome: passed ? "done" : "failed",
+            ms: Math.round(elapsedMs),
+          });
+          return buildVerifiedLeafOutcome({
+            ok: passed,
+            rawSummary: passed && proposal
+              ? `Staged CoW proposal ${proposal.proposalId} (${proposal.changedFiles.length} file(s), test exit ${proposal.testReceipt.exitCode}).`
+              : `CoW build_fix failed: ${cowRes.error ?? "test failed"}`,
+            actionSignature: signature,
+            elapsedMs,
+            receipts: [receipt],
+            ...(passed ? {} : { errorMessage: cowRes.error ?? "CoW build_fix failed." }),
+          });
+        }
+      }
+    }
+
+    const editReceipts: VerifiedToolReceipt[] = [];
+    const writtenPaths: string[] = [];
+    for (const change of changes) {
+      const resolvedPath = files.identify(change.relativePath);
+      const op = change.edits.every((e) => e.op === "append") ? "append" : change.edits.every((e) => e.op === "write") ? "write" : "edit";
+      let written;
+      try {
+        written = await ctx.executeNonIdempotentEffect({
+          idempotencyKey: `${ctx.missionId}:${ctx.nodeId}:edit:${sha256Text(resolvedPath).slice(0, 8)}:${change.afterSha256.slice(0, 16)}`,
+          effectKind: `file_${op}`,
+          target: resolvedPath,
+          payload: { path: resolvedPath, op },
+          reversible: true,
+          execute: async () => {
+            await mkdir(dirname(resolvedPath), { recursive: true });
+            const now = files.readTarget(change.relativePath);
+            if (!now.ok || now.text !== change.beforeText) throw new FileChangedError(change.relativePath);
+            // Recorded first: after a crash in between, the file is still recognised as done.
+            expectResult(change);
+            await writeFile(resolvedPath, change.afterText, "utf8");
+            return { bytes: Buffer.byteLength(change.afterText, "utf8") };
+          },
+        });
+      } catch (err) {
+        if (!(err instanceof FileChangedError)) throw err;
+        return ctx.approvedChanges
+          ? followUpOutcome({ kind: "ask_again" }, `${change.relativePath} changed after this step was approved, so it was not written.`, signature, started)
+          : followUpOutcome({ kind: "not_possible" }, `${change.relativePath} changed while I was working on it, so I left it alone.`, signature, started);
+      }
+      writtenPaths.push(resolvedPath);
+      editReceipts.push(
+        buildMissionVerifiedToolReceipt({
+          tool: "write_file",
+          input: JSON.stringify({ path: resolvedPath, op }),
+          result: `Updated (${op}) ${resolvedPath} (${written.result.bytes} bytes, replayed=${String(written.replayedFromLedger)}).`,
+          outcome: "done",
+          ms: Math.round(performance.now() - started),
+        }),
+      );
+    }
+    if (writtenPaths.length > 0 && !command) {
       return buildVerifiedLeafOutcome({
         ok: true,
         rawSummary: `Wrote ${writtenPaths.length} file(s): ${writtenPaths.join(", ")}.`,
-        actionSignature: `${ctx.capability}:${phase}`,
+        actionSignature: signature,
         elapsedMs: performance.now() - started,
-        receipts,
+        receipts: editReceipts,
         writtenPaths,
       });
     }
@@ -1430,7 +1162,8 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
           : `Scoped command failed (exit ${cmdRes.result.exitCode}): ${cmdRes.result.output.slice(0, 180)}`,
         actionSignature: `${ctx.capability}:${phase}`,
         elapsedMs,
-        receipts: [receipt],
+        receipts: [...editReceipts, receipt],
+        ...(writtenPaths.length > 0 ? { writtenPaths } : {}),
         ...(ok ? {} : { errorMessage: `Command exited with code ${cmdRes.result.exitCode}` }),
       });
     }
@@ -1493,17 +1226,13 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
     // 3d. Explicit artifact write ONLY when `artifactPath` was actually requested by the mission spec.
     const explicitArtifactRel = asString(ctx.scopedInputs["artifactPath"], 240);
     if (!explicitArtifactRel) {
-      const elapsedMs = performance.now() - started;
-      return {
-        ok: true,
-        skipped: true,
-        summary: `Skipped "${ctx.nodeTitle}" (${ctx.capability}): no executable script, edits, command, missionStep, or artifactPath was supplied.`,
-        actionSignature: `${ctx.capability}:${phase}:skipped`,
-        durationVirtualMs: Math.max(1, Math.round(elapsedMs)),
-        tokensUsed: 0,
-        lanCallsUsed: 0,
-        verifiedReceipts: [],
-      };
+      return skippedOutcome(
+        phase === "external_submit"
+          ? "Nothing was published or sent: the goal names no command for it. To have it done, name the command, for example: Run npm run release."
+          : `"${ctx.nodeTitle}" had nothing to do: no file change and no command belongs to it.`,
+        signature,
+        started,
+      );
     }
 
     const targetArtifact = ctx.assertWriteWithinEnvelope(
@@ -1559,4 +1288,5 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}) {
       lanCallsUsed: 0,
     });
   };
+  return Object.assign(execute, { getExclusionPolicy: () => deps.getExclusionPolicy?.() });
 }

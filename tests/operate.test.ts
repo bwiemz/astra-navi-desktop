@@ -182,6 +182,23 @@ describe("which window is meant", () => {
     );
   });
 
+  it("means the one on the screen when others that fit are out of sight", () => {
+    const here = win({ id: "{code}", app: "Code", title: "notes.md" });
+    const away = win({
+      id: "{ff}",
+      app: "firefox",
+      title: "Release notes — Mozilla Firefox",
+      minimized: true,
+      otherWorkspace: true,
+    });
+    expect(pickTarget({ window: "notes" }, [away, here], OWN).id).toBe("{code}");
+    // Named so that only the other one fits, it is still found; with none in sight she asks.
+    expect(pickTarget({ window: "release notes" }, [away, here], OWN).id).toBe("{ff}");
+    expect(() =>
+      pickTarget({ window: "notes" }, [away, { ...here, minimized: true }], OWN),
+    ).toThrow(/matches "notes" alone: 2 do/);
+  });
+
   it("says what is open when nothing matches, leaving her own window out", () => {
     expect(() => pickTarget({ window: "spotify" }, [kate, firefox, her], OWN)).toThrow(
       'No open window matches "spotify". Open programs: org.kde.kate, firefox.',

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,7 +16,6 @@ import {
 import { dataDir } from "../core/paths.ts";
 import {
   createOsKeyringBackend,
-  heldPassphraseForOwnProgram,
   holdPassphraseOutOfEnvironment,
   withoutSecrets,
 } from "../core/secrets.ts";
@@ -33,6 +31,7 @@ import {
 } from "../daemon/serviceUnits.ts";
 import { CUSTOM_MODELS_HELP_LINES } from "./customModels.ts";
 import { DOCTOR_HELP_LINES, runDoctorCommand } from "./doctor.ts";
+import { startDaemonInBackground } from "./index/backgroundDaemon.ts";
 import { runConfigAndCoreCommand } from "./index/configAndCoreCommands.ts";
 import { runExtensionsAndDataCommand } from "./index/extensionsAndDataCommands.ts";
 import {
@@ -48,6 +47,12 @@ import type { CliCommandContext, CliDeps, CliOutputStream, ParsedArgs } from "./
 
 export type { CliDeps, CliOutputStream };
 
+// The URL's own path keeps `%20` for a space and, on Windows, a `/` before the drive: as a file
+// name it is not there, and a run through a link to this file did nothing.
+const THIS_FILE = fileURLToPath(import.meta.url);
+
+/** What Node is started on to run this command: in a build, the entry that imports this file. */
+const OWN_PROGRAM = THIS_FILE.endsWith(".ts") ? THIS_FILE : join(dirname(THIS_FILE), "index.js");
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positional: string[] = [];
@@ -766,29 +771,7 @@ export async function runCli(
           }
         }
 
-        const cliPath = resolve(import.meta.dirname, "index.ts");
-        const pid = deps.spawnDetachedDaemon
-          ? deps.spawnDetachedDaemon(cliPath)
-          : (() => {
-              const child = spawn(
-                process.execPath,
-                [cliPath, "daemon", "start", "--foreground"],
-                // It opens her data, so it is the one program handed the passphrase back.
-                {
-                  detached: true,
-                  stdio: "ignore",
-                  env: { ...process.env, ...heldPassphraseForOwnProgram() },
-                },
-              );
-              child.unref();
-              return child.pid;
-            })();
-        out.write(
-          asJson
-            ? `${JSON.stringify({ started: true, pid: pid ?? null }, null, 2)}\n`
-            : `Started AstraDaemon in background (pid=${pid ?? "unknown"}).\n`,
-        );
-        return 0;
+        return await startDaemonInBackground({ cliPath: OWN_PROGRAM, asJson, out, err, deps });
       }
 
       throw new Error(`Unknown daemon subcommand: ${sub}`);
@@ -845,22 +828,27 @@ export function installHeadlessDaemonProcessGuards(
   };
 }
 
+/**
+ * True when Node was started on this very file. In a build it is a part that `src/entry/cli`
+ * imports, under a name `runsOwnCli` does not know: there it never runs as a program itself.
+ */
 function isExecutedDirectly(): boolean {
   const entry = process.argv[1];
-  if (!entry) return false;
+  if (!entry || !THIS_FILE.endsWith(".ts")) return false;
   try {
-    // The URL's own path keeps `%20` for a space and, on Windows, a `/` before the drive:
-    // as a file name it is not there, and a run through a link to this file did nothing.
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync(entry) === realpathSync(THIS_FILE);
   } catch {
     return import.meta.url === pathToFileURL(entry).href;
   }
 }
 
-if (isExecutedDirectly()) {
+/** Runs the command this process was started with; its result is the process's exit code. */
+export function runAsProgram(): void {
   // Before anything starts: no command, model server or other program it starts gets her key.
   holdPassphraseOutOfEnvironment();
   void runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
 }
+
+if (isExecutedDirectly()) runAsProgram();

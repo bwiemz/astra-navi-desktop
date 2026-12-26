@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type {
   ChatHistoryItem,
   ChatModelFunctionCall,
@@ -40,6 +41,14 @@ import {
 interface OfferedTools {
   functions?: ChatModelFunctions;
   documentFunctionParams?: boolean;
+  /** Told what is left of the calls when the conversation was shortened (`ClusterTurnLedger`). */
+  ledger?: CallKeeper;
+}
+
+interface CallKeeper {
+  shortenedTo(
+    messages: readonly { tool_calls: { function: { name: string; arguments: string } }[] }[],
+  ): void;
 }
 
 /** Which tools the reply now being written was offered; see `withToolAwareContextFit`. */
@@ -190,15 +199,30 @@ export function fitChatHistory(
 }
 
 /** The strategy given to the local sessions, in place of the library's own. */
-const fitStrategy: NonNullable<LlamaChatSessionContextShiftOptions["strategy"]> = (request) => ({
-  chatHistory: fitChatHistory(request, offeredNow.getStore() ?? {}),
-  metadata: null,
-});
+const fitStrategy: NonNullable<LlamaChatSessionContextShiftOptions["strategy"]> = (request) => {
+  const offered = offeredNow.getStore() ?? {};
+  const chatHistory = fitChatHistory(request, offered);
+  offered.ledger?.shortenedTo(
+    chatHistory.map((item) => ({
+      tool_calls: calls(item).map(({ name, params }) => ({
+        function: { name, arguments: JSON.stringify(params ?? {}) },
+      })),
+    })),
+  );
+  return { chatHistory, metadata: null };
+};
 
 function offeredIn(
-  options: { functions?: ChatModelFunctions; documentFunctionParams?: boolean } | undefined,
+  options:
+    | {
+        functions?: ChatModelFunctions;
+        documentFunctionParams?: boolean;
+        repeatedCalls?: { readonly ledger?: CallKeeper };
+      }
+    | undefined,
 ): OfferedTools {
   return {
+    ...(options?.repeatedCalls?.ledger ? { ledger: options.repeatedCalls.ledger } : {}),
     ...(options?.functions ? { functions: options.functions } : {}),
     ...(options?.documentFunctionParams === undefined
       ? {}
@@ -296,6 +320,8 @@ export interface WireContextFitResult<T extends WireContextMessage = WireContext
   trimmed: boolean;
   droppedTurns: number;
   estimatedTokens: number;
+  /** What it was made to fit into. */
+  budget: number;
   /** True when Stage 0 pre-rot Context Folding compressed completed sub-trajectories. */
   folded?: boolean;
   foldedBranches?: number;
@@ -307,6 +333,55 @@ export interface WireContextFitOptions {
   preRotCeilingTokens?: number;
   /** Enable Stage 0 structured sub-trajectory Context Folding before destructive trimming. */
   enableContextFolding?: boolean;
+  /** How many tokens a request comes to; `estimateWireTokens` when not given. */
+  count?: (messages: readonly WireContextMessage[], tools: readonly unknown[]) => number;
+  /** Where the conversation was cut before, so that it is cut there again; written to. */
+  cut?: ContextCut;
+  /** The most the turn he is in may take, where it alone is over the limit for a request. */
+  mostForTurn?: number;
+  /** Tokens to leave free in it. What is folded and what is not does not depend on them. */
+  spare?: number;
+}
+
+/** How far a conversation was cut, in messages after the instructions, and which conversation. */
+interface CutMade {
+  readonly dropped: number;
+  readonly shortened: number;
+  /** Tells whether the messages up to there are still the same. */
+  readonly of: string;
+}
+
+/** Which finished tool work was folded, by where it begins among the messages. */
+interface FoldsMade {
+  readonly starts: readonly number[];
+  readonly end: number;
+  /** Tells whether the messages up to the last of it are still the same. */
+  readonly of: string;
+}
+
+/**
+ * Remembers where a conversation was cut from one request to the next.
+ *
+ * A server reads on from where a request differs from the one before. A conversation cut to just
+ * what fits is cut a little further with every message, so all of what is left is read each time.
+ * With this it is cut well below the limit once, and at the same place until it is full again.
+ */
+export class ContextCut {
+  made: CutMade | null = null;
+  folds: FoldsMade | null = null;
+}
+
+/** The share of the room for earlier exchanges that a cut leaves filled. */
+const CUT_TO = 0.6;
+
+/** The messages as they are read; the ids of tool calls are not. */
+function digestOf(messages: readonly WireContextMessage[]): string {
+  const hash = createHash("sha256");
+  for (const { role, content, tool_calls: made } of messages) {
+    const calls = made?.map((call) => [call.function.name, call.function.arguments]);
+    hash.update(JSON.stringify([role, content, calls]));
+  }
+  return hash.digest("base64");
 }
 
 /** True when an HTTP wire backend error reports a context-window overflow (e.g. `exceed_context_size_error`). */
@@ -324,6 +399,13 @@ export function parseReportedContextLimit(error: unknown): number | null {
     );
   const parsed = Number(match?.[1] ?? match?.[2] ?? 0);
   return Number.isFinite(parsed) && parsed >= 1_024 ? parsed : null;
+}
+
+/** How large the server found a request it refused, when its error says so. */
+export function parseReportedRequestTokens(error: unknown): number | null {
+  const msg = error instanceof Error ? error.message : String(error);
+  const parsed = Number(/request\s*\(\s*(\d+)\s*tokens?\s*\)/i.exec(msg)?.[1] ?? 0);
+  return parsed > 0 ? parsed : null;
 }
 
 /**
@@ -394,6 +476,29 @@ export function estimateTextTokens(text: string): number {
   return text.length === 0 ? 0 : Math.ceil(estimateTextTokensRaw(text));
 }
 
+/**
+ * What is kept for a picture at least, and for one whose size is not known. Vision models read a
+ * square of the picture as one token: 32 by 32 pixels for the ones she comes with (Qwen3.5 and
+ * 3.8), 28 by 28 for a Qwen2.5-VL. A screen of 1,280 by 800 takes 1,002 or 1,336 with the marks
+ * around it.
+ */
+const LEAST_PICTURE_TOKENS = 1_336;
+const PICTURE_SQUARE_PX = 32;
+/** A picture that would take more is made smaller by llama.cpp until it does not. */
+const MOST_PICTURE_TOKENS = 4_096;
+/** Where a PNG names its size: its first 24 bytes, which are 32 letters of base64. */
+const PNG_SIZE = /^data:image\/png;base64,(iVBORw0KGgo[A-Za-z0-9+/]{21})/;
+
+/** What a picture takes of the context, by its size in pixels; the size of its data says nothing. */
+export function estimatePictureTokens(url: string): number {
+  const start = PNG_SIZE.exec(url)?.[1];
+  if (start === undefined) return LEAST_PICTURE_TOKENS;
+  const header = Buffer.from(start, "base64");
+  const squares = (pixels: number): number => Math.ceil(pixels / PICTURE_SQUARE_PX);
+  const tokens = squares(header.readUInt32BE(16)) * squares(header.readUInt32BE(20));
+  return Math.min(MOST_PICTURE_TOKENS, Math.max(LEAST_PICTURE_TOKENS, tokens)) + 2;
+}
+
 function wireContentTokens(content: WireContextMessage["content"]): number {
   if (typeof content === "string") return estimateTextTokensRaw(content);
   if (!Array.isArray(content)) return 0;
@@ -404,8 +509,8 @@ function wireContentTokens(content: WireContextMessage["content"]): number {
       if (typeof rec["text"] === "string") {
         total += estimateTextTokensRaw(rec["text"]);
       } else if (rec["type"] === "image_url") {
-        // Conservative image patch token reservation (~1,024 chars ≈ 293 tokens).
-        total += 1_024 / MESSAGE_CHARS_PER_TOKEN;
+        const url = (rec["image_url"] as { url?: unknown } | undefined)?.url;
+        total += estimatePictureTokens(typeof url === "string" ? url : "");
       } else if (rec["type"] === "input_audio") {
         total += 1_536 / MESSAGE_CHARS_PER_TOKEN;
       }
@@ -456,6 +561,42 @@ export function estimateWireTokens(
   return Math.ceil(msgTokens + estimateToolSchemaTokens(tools));
 }
 
+function droppedNotice(turns: number): string {
+  return `[Note: ${turns} earlier turn(s) were compacted to stay within the model context window.]`;
+}
+
+/** A message as it was before it was told how many turns were dropped ahead of it. */
+export function withoutDroppedNotice(text: string): string {
+  const turns = /^\[Note: (\d+) earlier turn/.exec(text)?.[1];
+  const notice = turns === undefined ? "" : `${droppedNotice(Number(turns))}\n\n`;
+  return text.startsWith(notice) ? text.slice(notice.length) : text;
+}
+
+/** Shortens an earlier message's tool output, long arguments and reasoning. True if anything changed. */
+function shortenEarlierMessage(m: WireContextMessage): boolean {
+  if (m.role === "tool") {
+    if (typeof m.content !== "string" || m.content.length <= SHORTEN_ABOVE_CHARS) return false;
+    m.content = `${m.content.slice(0, EARLIER_KEEP_CHARS)}${EARLIER_RESULT_NOTE}`;
+    return true;
+  }
+  if (m.role !== "assistant") return false;
+  let changed = false;
+  if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
+    m.reasoning_content = "";
+    changed = true;
+  }
+  for (const tc of m.tool_calls ?? []) {
+    if (
+      typeof tc.function?.arguments === "string" &&
+      tc.function.arguments.length > SHORTEN_ABOVE_CHARS
+    ) {
+      tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /**
  * Non-destructively fits OpenAI / managed `llama-server` wire messages into `maxInputTokens`
  * counting the offered tool schemas. When already within budget, returns a shallow reference
@@ -474,9 +615,12 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   maxInputTokens: number,
   options?: WireContextFitOptions,
 ): WireContextFitResult<T> {
-  const budget = Math.max(1_024, Math.floor(maxInputTokens));
+  const most = Math.max(1_024, Math.floor(maxInputTokens));
+  let budget = Math.max(1_024, most - Math.floor(options?.spare ?? 0));
+  const cut = options?.cut;
   const preRotCeiling = options?.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS;
-  const initialTokens = estimateWireTokens(messages, tools);
+  const count = options?.count ?? estimateWireTokens;
+  const initialTokens = count(messages, tools);
 
   // Stage 0 (FoldAgent 32K Pre-Rot Context Folding): compress completed multi-step tool
   // sub-trajectories into structured `<folded_branch>` digests before destructive truncation
@@ -489,13 +633,28 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   let foldTokensSaved = 0;
 
   if (shouldAttemptFold) {
+    const before = cut?.folds ?? null;
     const foldRes = foldWireSubTrajectories(messages, {
       preRotCeilingTokens: preRotCeiling,
-      maxInputTokens: budget,
+      maxInputTokens: most,
       tools,
       forceFold: initialTokens > budget,
+      foldAgain:
+        before !== null && digestOf(messages.slice(0, before.end)) === before.of
+          ? before.starts
+          : [],
     });
     if (foldRes.folded) {
+      if (cut) {
+        const starts = foldRes.foldedBranches.map((branch) => branch.startedAtStep);
+        const last = foldRes.foldedBranches.at(-1);
+        const end = 1 + (last?.foldedAtStep ?? last?.startedAtStep ?? -1);
+        cut.folds = {
+          starts,
+          end,
+          of: digestOf(messages.slice(0, end)),
+        };
+      }
       workingMessages = foldRes.messages;
       folded = true;
       foldedBranches = foldRes.branchesFolded;
@@ -503,30 +662,42 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
 
-  const afterFoldTokens = folded ? estimateWireTokens(workingMessages, tools) : initialTokens;
-  if (afterFoldTokens <= budget) {
+  const first = workingMessages[0]?.role === "system" ? 1 : 0;
+  const before = cut?.made ?? null;
+  const sameCut =
+    before !== null &&
+    workingMessages.length > first + Math.max(before.dropped, before.shortened) &&
+    digestOf(
+      workingMessages.slice(first, first + Math.max(before.dropped, before.shortened)),
+    ) === before.of
+      ? before
+      : null;
+
+  const afterFoldTokens = folded ? count(workingMessages, tools) : initialTokens;
+  if (afterFoldTokens <= budget && sameCut === null) {
     return {
       messages: [...workingMessages],
       trimmed: folded,
       droppedTurns: 0,
       estimatedTokens: afterFoldTokens,
+      budget,
       ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
     };
   }
 
   const wire: T[] = workingMessages.map((msg) => structuredClone(msg));
-  const fits = (): boolean => estimateWireTokens(wire, tools) <= budget;
+  const fits = (): boolean => count(wire, tools) <= budget;
   let trimmed = folded;
   let droppedTurns = 0;
   const finishFit = (): WireContextFitResult<T> => ({
     messages: wire,
     trimmed,
     droppedTurns,
-    estimatedTokens: estimateWireTokens(wire, tools),
+    estimatedTokens: count(wire, tools),
+    budget,
     ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
   });
 
-  const first = wire[0]?.role === "system" ? 1 : 0;
   const lastUserIdx = (): number => {
     for (let i = wire.length - 1; i >= first; i -= 1) {
       if (wire[i]?.role === "user") return i;
@@ -534,39 +705,72 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     return Math.max(first, wire.length - 1);
   };
 
-  // 1. Earlier turns' verbose tool results, assistant arguments, and reasoning (oldest first).
-  const initialLastUser = lastUserIdx();
-  for (let i = first; i < initialLastUser; i += 1) {
-    const m = wire[i];
-    if (!m) continue;
-    if (m.role === "tool" && typeof m.content === "string" && m.content.length > SHORTEN_ABOVE_CHARS) {
-      m.content = `${m.content.slice(0, EARLIER_KEEP_CHARS)}${EARLIER_RESULT_NOTE}`;
-      trimmed = true;
-      if (fits()) break;
-    } else if (m.role === "assistant") {
-      if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
-        m.reasoning_content = "";
-        trimmed = true;
-        if (fits()) break;
-      }
-      if (Array.isArray(m.tool_calls)) {
-        for (const tc of m.tool_calls) {
-          if (
-            tc.function &&
-            typeof tc.function.arguments === "string" &&
-            tc.function.arguments.length > SHORTEN_ABOVE_CHARS
-          ) {
-            tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
-            trimmed = true;
-            if (fits()) break;
-          }
-        }
-        if (fits()) break;
-      }
+  let droppedMessages = 0;
+  let shortenedMessages = 0;
+  const lastExchangeStart = (): number => {
+    for (let i = lastUserIdx() - 1; i > first; i -= 1) if (wire[i]?.role === "user") return i;
+    return first;
+  };
+  const oldestEnd = (): number => {
+    const curLastUser = lastUserIdx();
+    let groupEnd = first + 1;
+    while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") groupEnd += 1;
+    return groupEnd;
+  };
+  const dropOldest = (): void => {
+    const groupEnd = oldestEnd();
+    wire.splice(first, groupEnd - first);
+    droppedMessages += groupEnd - first;
+    droppedTurns += 1;
+    trimmed = true;
+  };
+
+  // Cut where it was cut before.
+  if (sameCut) {
+    for (let i = first; i < first + sameCut.shortened; i += 1) {
+      const m = wire[i];
+      if (m && shortenEarlierMessage(m)) trimmed = true;
     }
+    shortenedMessages = sameCut.shortened;
+    while (droppedMessages < sameCut.dropped && lastUserIdx() > first) dropOldest();
   }
-  if (fits()) {
-    return finishFit();
+
+  // What a new cut comes down to. Only what is earlier than this turn can be cut for it. A message
+  // that alone takes more than a cut frees leads to another cut with the next one in any case, so
+  // for it no more goes than must.
+  const activeStartsAt = Math.max(first, lastUserIdx());
+  const activeTokens = count([...wire.slice(0, first), ...wire.slice(activeStartsAt)], tools);
+  const freed = Math.max(0, budget - activeTokens) * (1 - CUT_TO);
+  const muchSaid =
+    activeStartsAt === wire.length - 1 && activeTokens - count(wire.slice(0, first), tools) > freed;
+  const cutTo = cut === undefined || muchSaid ? budget : budget - freed;
+  const cutEnough = (): boolean => count(wire, tools) <= cutTo;
+  const rememberCut = (): void => {
+    if (!cut) return;
+    const far = Math.max(droppedMessages, shortenedMessages);
+    cut.made =
+      far === 0
+        ? null
+        : {
+            dropped: droppedMessages,
+            shortened: shortenedMessages,
+            of: digestOf(workingMessages.slice(first, first + far)),
+          };
+  };
+
+  // 1. Earlier turns' verbose tool results, assistant arguments, and reasoning (oldest first).
+  // The exchange before this one is shortened only as far as it must be.
+  if (!fits()) {
+    const lastExchange = lastExchangeStart();
+    const initialLastUser = lastUserIdx();
+    for (let i = first; i < initialLastUser; i += 1) {
+      const m = wire[i];
+      if (i >= lastExchange && fits()) break;
+      if (!m || !shortenEarlierMessage(m)) continue;
+      trimmed = true;
+      shortenedMessages = Math.max(shortenedMessages, droppedMessages + i - first + 1);
+      if (i >= lastExchange ? fits() : cutEnough()) break;
+    }
   }
 
   // 2. Drop oldest complete non-system turn groups (never dropping the active turn, and never
@@ -574,25 +778,27 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor,
   // including a single Turn 0 with `[ship's clock]`/`[form]` or one short tool call on 16K+).
   const COMPACTION_NOTICE_FLOOR_TOKENS = budget >= 8_192 ? 220 : 92;
-  while (!fits()) {
-    const curLastUser = lastUserIdx();
-    if (curLastUser <= first) break;
-    let groupEnd = first + 1;
-    while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") {
-      groupEnd += 1;
-    }
-    if (droppedTurns === 0 && groupEnd === curLastUser) {
-      const soleEarlierTokens = estimateWireTokens(wire.slice(first, groupEnd));
-      if (soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) {
-        break;
+  // Counting goes through the whole conversation, so it is done once for each exchange dropped.
+  let tokens = count(wire, tools);
+  if (tokens > budget) {
+    while (tokens > cutTo) {
+      const curLastUser = lastUserIdx();
+      if (curLastUser <= first) break;
+      if (lastExchangeStart() === first) {
+        if (tokens <= budget) break;
+        const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
+        if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
       }
+      const without = count([...wire.slice(0, first), ...wire.slice(oldestEnd())], tools);
+      // A page he pasted, larger than all the cut is to free: it goes when it must.
+      if (cut && tokens <= budget && tokens - without > freed) break;
+      dropOldest();
+      tokens = without;
     }
-    wire.splice(first, groupEnd - first);
-    droppedTurns += 1;
-    trimmed = true;
   }
+  rememberCut();
   if (droppedTurns > 0) {
-    const notice = `[Note: ${droppedTurns} earlier turn(s) were compacted to stay within the model context window.]`;
+    const notice = droppedNotice(droppedTurns);
     const firstMsg = wire[first];
     if (firstMsg && firstMsg.role === "user") {
       if (typeof firstMsg.content === "string") {
@@ -609,6 +815,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
       } as T);
     }
   }
+  // Nothing earlier is left to cut.
+  budget = Math.max(budget, Math.floor(options?.mostForTurn ?? 0));
   if (fits()) {
     return finishFit();
   }
@@ -620,39 +828,19 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     if (wire[i]?.role === "tool") inTurnToolIndices.push(i);
   }
   const newestToolIdx = inTurnToolIndices.at(-1);
-  for (const idx of inTurnToolIndices.slice(0, -1)) {
-    const m = wire[idx];
-    if (m && typeof m.content === "string" && m.content.length > SHORTEN_ABOVE_CHARS) {
-      m.content = `${m.content.slice(0, EARLIER_KEEP_CHARS)}${EARLIER_RESULT_NOTE}`;
-      trimmed = true;
-      if (fits()) break;
+  const shortenUntilFits = (indices: readonly number[]): void => {
+    for (const idx of indices) {
+      if (fits()) return;
+      const m = wire[idx];
+      if (m && shortenEarlierMessage(m)) trimmed = true;
     }
+  };
+  shortenUntilFits(inTurnToolIndices.slice(0, -1));
+  const inTurnReplies: number[] = [];
+  for (let i = activeStart; i < wire.length - 1; i += 1) {
+    if (wire[i]?.role === "assistant") inTurnReplies.push(i);
   }
-  if (!fits()) {
-    for (let i = activeStart; i < wire.length - 1; i += 1) {
-      const m = wire[i];
-      if (!m || m.role !== "assistant") continue;
-      if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 200) {
-        m.reasoning_content = "";
-        trimmed = true;
-        if (fits()) break;
-      }
-      if (Array.isArray(m.tool_calls)) {
-        for (const tc of m.tool_calls) {
-          if (
-            tc.function &&
-            typeof tc.function.arguments === "string" &&
-            tc.function.arguments.length > SHORTEN_ABOVE_CHARS
-          ) {
-            tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
-            trimmed = true;
-            if (fits()) break;
-          }
-        }
-        if (fits()) break;
-      }
-    }
-  }
+  shortenUntilFits(inTurnReplies);
   if (fits()) {
     return finishFit();
   }
@@ -686,7 +874,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     messages: wire,
     trimmed,
     droppedTurns,
-    estimatedTokens: estimateWireTokens(wire, tools),
+    estimatedTokens: count(wire, tools),
+    budget,
     ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
   };
 }

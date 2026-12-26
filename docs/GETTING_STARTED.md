@@ -76,43 +76,40 @@ Pick whichever format matches your system:
 When Astra Navi opens for the first time, the 4-step **Guided Setup** wizard takes under a minute
 to pick your preferences (plus your one-time brain download):
 
-![Astra Navi Guided Setup Step 1 showing Small brain recommendation and ~4 min download time](media/guide-wizard.png)
+![Set-up, step 1 of 4: Astra suggests the middle brain, 5.7 GB from Hugging Face, with 18 GB free, and a Download her brain button](media/guide-wizard.png)
 
-### 1. Hardware & Brain
+### 1. A brain
 
-- Astra automatically checks your graphics card, system memory, and free disk space, then suggests
-  a brain tier in plain English (**Small**, **Standard**, or **Large**) along with the expected
-  download time on a typical 100 Mbps connection.
-- Click **Download & Prepare Brain** (you can **Pause** and **Resume** anytime).
-- **Want to start chatting in under a minute?** Click **Start Quick-Start Download** to fetch a
-  small ~500 MB starter brain (~43 sec at 100 Mbps) so you can chat right away while your full
-  brain finishes downloading in the background.
-- **Already use Ollama or LM Studio?** Click **Find Ollama / LM Studio** to connect local models
-  already on your computer.
+- Astra looks at your graphics card, memory and free disk space and suggests one brain (**Small**,
+  **Standard**, or **Large**), with its exact size and the space that is left.
+- **Download her brain** starts it. Nothing is downloaded before that, and you can **Pause** and
+  **Go on** anytime.
+- **Let me talk sooner:** on a computer that suits a larger brain, a small one can come first
+  (2.7 GB more). She answers with it while the better one downloads, and changes over by herself.
+- **Already use Ollama or LM Studio?** Under **More options**, **Look for them** finds local models
+  on your computer. Another brain size and a first look at her 3D picture are there as well.
 
-> **Tip:** You can click **Preview 3D Avatar** right away while your brain downloads!
+### 2. Her look
 
-### 2. Character & Voice
+- Astra Navi comes with her own 3D character. **Bring my own character…** takes a VRoid Studio
+  (`.vrm`) or MMD (`.pmx`) model you own.
+- Tell her what she should call you.
 
-- **Avatar:** Astra Navi ships ready with her built-in 3D anime navigator model. You can also
-  click **Import VRM / PMX Avatar…** anytime to load a VRoid Studio (`.vrm`), MMD (`.pmx`/`.pmd`),
-  or 2D layered sprite character you own.
-- **Language & Voice:** Pick your preferred language and click **Play sample** to test voices.
+### 3. Her voice
 
-### 3. Wake Word & Optional Local Helpers
+- Pick your language and a voice; **Listen** plays a sample.
+- **Listen for my name** lets Astra hear her name without the microphone button. It is off until
+  you switch it on, and the sound is checked on your computer only.
+- **Helper models and extras** lists the small models for hearing, her voice, seeing pictures and
+  finding notes. Each one says its size, and is downloaded only after you allow that one.
 
-Every optional helper starts **Off** so nothing downloads behind your back:
+### 4. Ready
 
-- **Hands-free wake word ("Astra"):** Let Astra listen locally for her name so you don't need to
-  click the microphone button.
-- **Voice, Hearing, Screen Description & Memory Search:** Toggle only the helpers you want. Each
-  helper clearly shows its download size before fetching anything.
+- Astra checks her own safety rules, says whether she can answer already, and offers three things
+  to try. Pick one, or press **Finish**.
 
-### 4. Safety & Ready Check
-
-- Astra runs a quick built-in policy audit (`PASS — 0 critical, 0 warnings`) to confirm your
-  local-first defaults before launching.
-- Click **Finish & Launch** to meet Astra on your desktop!
+You can press **Do this later** at any step. **Run set-up again**, at the bottom left of Settings,
+goes on where you left it.
 
 ---
 
@@ -125,9 +122,12 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 - **Talk by Voice:** Click the **Microphone** button (or say *"Astra"* if you enabled the wake
   word). You can interrupt her naturally mid-sentence — say *"Stop talking and keep going"* to
   silence her voice without canceling a task, or *"Wait, change that to Tuesday"* to steer her.
-- **Quick Controls:** Hover over Astra to see quick toggles for **Push-to-Talk**, **Avatar-Only
-  Mode**, **Quiet 1h / Tuck**, **Click-Through Lock** (so clicks pass through her window), and the
-  instant **Hands-Off Kill Switch** (immediately stops all desktop actions).
+- **Quick Controls:** Point at Astra to see four buttons above her head: **Quiet** (for one hour),
+  **Hands off** (immediately stops all desktop actions), **Settings**, and **More**. Behind **More**
+  are **Only show her**, **Let clicks go through her**, subtitles, her light and her moves.
+- **What can I ask?** The message box shows examples that work with what you have set up: one about
+  your day appears once you add a calendar, for instance. The **+** button
+  adds files; you can also drop them on her or paste them.
 
 ### Everyday Prompts to Try
 
@@ -143,14 +143,18 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 ### Understanding the Ask-First Permission Card & One-Click Undo
 
 Whenever Astra wants to create, edit, or delete a file — or run a system action — she pauses and
-shows a **4-row preview card** before changing anything:
+shows a **question card** before changing anything:
 
 ![Ask-First 4-row safety preview card before saving grocery-list.txt](media/guide-ask-permission.png)
 
-1. **Action & target:** Exactly what she wants to change and where.
-2. **Reversibility:** Whether an instant backup snapshot is ready (so you can click **Undo**).
-3. **Blast radius:** How many files are affected and confirmation that nothing leaves your PC.
-4. **Preview diff:** Expand to inspect the exact lines before clicking **Allow once** or **Don't**.
+1. **What it touches:** Which files or folders, and how many.
+2. **Can it be undone?** Whether she keeps a copy first (so you can click **Undo**).
+3. **Is anything sent?** Whether something leaves your PC, and where to. "Not by her" means that she
+   sends nothing, but a program that syncs the folder, if you use one, takes the file along.
+4. **Exactly what will run or change:** The whole text. **Allow once** only works after you have seen
+   its end; **Don't allow** always works.
+
+When she cannot tell one of these, the card says so instead of guessing.
 
 Once you click **Allow once**, Astra completes the task and gives you a one-click **Undo** button
 right above the chat box:
@@ -161,18 +165,20 @@ right above the chat box:
 
 ## Step 4: Pick Your Comfort Level on the Settings Page
 
-Open **Ship's Settings** anytime (from the system tray icon or Settings button). Near the top, pick
-a **Quick Posture Preset** that matches how much help you want:
+Open **Settings** anytime (from the system tray icon or the Settings button) and choose under
+**Privacy & safety** how much she may do:
 
-![Ship's Settings showing Companion, Desktop Helper, and Full Ship AI Quick Posture Presets](media/guide-settings-postures.png)
+![Settings, page Privacy & safety: Just with you, Beside you and At the controls, with Just with you chosen](media/guide-settings-postures.png)
 
-- **Companion *(default)*:** Chat, voice, memory, and tools only when you ask. Background screen
-  and audio watchers stay completely off.
-- **Desktop Helper:** Adds opt-in screen context, PC audio awareness, and calendar help.
-- **Full Ship AI:** Unlocks desktop automation hands, proactive alerts, and advanced tools.
+- **Just with you *(default)*:** Chat, voice, memory, and tools only when you ask. Watching the
+  screen and hearing what your PC plays stay completely off.
+- **Beside you:** She also knows which window you are in and hears what your PC plays. She still
+  asks before she acts.
+- **At the controls:** She also reads notifications and may work inside your programs. You are
+  asked for each program.
 
-You can switch presets in one click at any time — or flip the **Advanced** switch in the top-right
-corner if you ever want fine-grained controls.
+You can change it in one click at any time. **Find a setting** (Ctrl+K) finds every setting by the
+word you use for it; everything technical is under **Advanced**.
 
 ### Playing Games or Giving a Presentation?
 
@@ -192,13 +198,16 @@ Want Astra to send task updates to your phone, let you approve actions from the 
 your phone's camera to look at a receipt or textbook?
 
 1. Make sure your computer and phone are on the same home Wi-Fi (or Tailscale).
-2. On your computer, open **Settings → Devices & Sync** and click **Pair a Device** to display a
-   QR code.
+2. On your computer, open **Settings → Phone & devices**, switch on **Let my other devices talk to
+   her** and press **Show a pairing code**. It works once, for five minutes.
 3. **On Android:** Download `astra-navi.apk` from the
    [Releases page](https://github.com/bwiemz/astra-navi-desktop/releases), open the app, and scan
    the QR code.
-4. **On iPhone:** Scan the QR code with your camera to open Astra's private web app in Safari, then
-   tap **Share → Add to Home Screen**.
+4. **On iPhone, or in any browser:** Choose **iPhone, or any browser** above the code and scan it with
+   your camera. The browser warns about a certificate it does not know: Astra made it herself. Go
+   on only if its SHA-256 fingerprint ends in the characters Settings shows above the code. In
+   Safari, **Share → Add to Home Screen** keeps her as an app.
+5. Choose a name and a password under **Signing in on your phone**; the phone asks for them.
 
 Your phone connects directly to your PC over encrypted local Wi-Fi — no cloud middleman.
 
@@ -208,7 +217,7 @@ Your phone connects directly to your PC over encrypted local Wi-Fi — no cloud 
 
 ### Viewing, Editing, or Forgetting Memories
 
-Open **Settings → Memory & Files** anytime:
+Open **Settings → Memory** anytime:
 
 - Read every note Astra has saved about your preferences, projects, and reminders.
 - **Pin** important facts so she always keeps them in mind, or **edit** anything she misheard.
@@ -222,7 +231,8 @@ Because all your chats, notes, and settings are encrypted on your computer, Sett
 one-time **Recovery Key (`ANRK1-...`)** on first setup. Write it down or save it in a password
 manager — if you ever reinstall your OS or move to a new computer, that key unlocks your data.
 
-For extra peace of mind, **Settings → Sovereign Recovery** also lets you:
+For extra peace of mind, **Settings → Updates & backup** makes an encrypted backup, and
+**Advanced → Memory & sync** also lets you:
 
 - Export an encrypted backup bundle (`.anprof` or quantum-safe `.anlife`) to move Astra to a new
   PC.
@@ -236,7 +246,7 @@ For extra peace of mind, **Settings → Sovereign Recovery** also lets you:
 ### "Astra is taking a long time to reply."
 
 - Your computer may be running a brain larger than your graphics card memory. Open **Settings →
-  Brain & Performance** and switch one tier smaller (for example, **Large → Standard**, or
+  Brain & speed** and switch one tier smaller (for example, **Large → Standard**, or
   **Standard → Small**).
 - If a game or video editor is open, Astra automatically yields graphics memory so your other app
   stays smooth.
@@ -244,15 +254,15 @@ For extra peace of mind, **Settings → Sovereign Recovery** also lets you:
 ### "My microphone isn't working."
 
 - Check that your microphone is selected in your operating system's Sound settings and not muted.
-- Open **Settings → Companion → Her voice and ears** and verify you allowed the voice-hearing
-  helper model to download.
+- Open **Settings → Voice → Microphone and sound check**, and under **Brain & speed → Helper
+  models** check that you allowed the models for hearing.
 - On macOS and Windows, confirm Astra Navi has Microphone permission in System Settings.
 
 ### "Does Astra work without the internet?"
 
 - **Yes!** Once your local brain (and any voice helpers you want) are downloaded, chat, voice,
   memory, reminders, file tools, and local workflows all work completely offline. You can also
-  toggle **Offline Mode** in Settings anytime.
+  switch on **Stay offline** under **Settings → Privacy & safety** anytime.
 
 ### "Will Astra ever use ChatGPT, Claude, or Gemini without telling me?"
 
@@ -262,10 +272,10 @@ For extra peace of mind, **Settings → Sovereign Recovery** also lets you:
 
 ### "How do I move Astra to a new computer?"
 
-1. On your old PC, open **Settings → Memory & Files** (or **Sovereign Recovery**) and export an
-   encrypted backup (`.anprof` or `.anlife`) with a passphrase you remember.
+1. On your old PC, open **Settings → Updates & backup** and press **Make a backup…**. Lock the
+   file with a password you remember.
 2. Copy that single backup file to your new PC (USB drive, local network, etc.).
-3. Install Astra Navi on your new PC and choose **Restore Backup** in Settings.
+3. Install Astra Navi on your new PC and press **Restore a backup…** on the same page.
 
 ### "How do I uninstall Astra Navi cleanly?"
 

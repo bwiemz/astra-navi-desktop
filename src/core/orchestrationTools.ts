@@ -1592,18 +1592,18 @@ export function createOrchestrationTools(
   return {
     [TOOLS.spawnScout]: defineChatSessionFunction({
       description:
-        "Dispatch up to 6 bounded read-only parallel scouts via MissionSubWorkerPool (max 2 concurrent, max 8 tool calls each, 0 write tools) to inspect workspace files, grep patterns, or git status/diff/log concurrently. Scout findings carry outside-text taint.",
+        "Dispatch up to 6 read-only parallel scouts (max 8 tool calls each) to inspect workspace files, grep patterns, or git status/diff/log. Scout findings carry outside-text taint.",
       params: {
         type: "object",
         properties: {
           parent_mission_id: {
             type: "string",
-            description: "Optional parent mission ID for scoped taint attribution and abort.",
+            description: "Mission the scouts belong to.",
           },
           tasks: {
             type: "array",
             description:
-              "List of read-only scout tasks (max 6). Each item needs title and either tool+input or steps:[{tool,input}].",
+              "Max 6. Each needs title and either tool+input or steps:[{tool,input}].",
             items: {
               type: "object",
               properties: {
@@ -1740,18 +1740,18 @@ export function createOrchestrationTools(
 
     [TOOLS.spawnIsolatedWorker]: defineChatSessionFunction({
       description:
-        "Run a mutating build/fix command inside an isolated git worktree (and Linux bwrap --unshare-net when available), guarded by MissionExecutorLeaseManager and AgentQueueManager. Never auto-merges; produces a diff preview requiring local-console pcOnly approval.",
+        "Run a mutating build/fix command inside an isolated git worktree (offline in bwrap when available). Never auto-merges; produces a diff preview that Captain must approve at this PC.",
       params: {
         type: "object",
         properties: {
-          title: { type: "string", description: "Short label for this isolated worktree worker." },
-          command: { type: "string", description: "Non-interactive shell command to run inside the isolated worktree." },
-          cwd: { type: "string", description: "Optional git repository path (defaults to workspace)." },
-          base_ref: { type: "string", description: "Optional base branch/ref for the worktree." },
-          mission_id: { type: "string", description: "Optional mission ID (for pre-acquired lease)." },
-          use_bubblewrap: { type: "boolean", description: "Wrap execution in Linux bwrap --unshare-net when available." },
-          require_bubblewrap: { type: "boolean", description: "Fail closed if bwrap is unavailable." },
-          timeout_ms: { type: "number", description: "Optional timeout in milliseconds." },
+          title: { type: "string", description: "Short label." },
+          command: { type: "string", description: "Non-interactive shell command." },
+          cwd: { type: "string", description: "Git repository path (default: workspace)." },
+          base_ref: { type: "string", description: "Base branch/ref." },
+          mission_id: { type: "string", description: "Mission whose lease to use." },
+          use_bubblewrap: { type: "boolean", description: "Use bwrap when available." },
+          require_bubblewrap: { type: "boolean", description: "Fail without bwrap." },
+          timeout_ms: { type: "number" },
         },
         required: ["title", "command"],
       },

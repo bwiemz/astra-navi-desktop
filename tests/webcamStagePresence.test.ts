@@ -369,7 +369,8 @@ describe("Webcam presence on the real stage — permission gating, renderer IPC 
     // Default-off on a new install.
     expect(settingsPage.config.value.webcamPresence).toBe(false);
     expect(settingsPage.input("webcamPresence").checked).toBe(false);
-    expect(settingsPage.text("webcamPresence-status")).toContain("Off");
+    // The switch itself says that it is off: nothing is written under it.
+    expect(settingsPage.text("webcamPresence-status")).toBe("");
     expect(settingsPage.byId("webcamPresence-status").dataset["state"]).toBe("off");
 
     // Enabling in Settings persists to config and updates UI.

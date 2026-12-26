@@ -13,9 +13,16 @@ import {
   type UrgencyTier,
 } from "./attention.ts";
 import { isHeldForLaterSetAside } from "./heldForLaterFiles.ts";
-import type { DigestMarks, HeldFor, HeldRecord, Initiative } from "./initiative.ts";
+import {
+  wordsHeld,
+  type DigestMarks,
+  type HeldFor,
+  type HeldRecord,
+  type Initiative,
+} from "./initiative.ts";
 import type { VisualCaptureSource, VisualCaptureTarget } from "./riskRules.ts";
 import type { SealedDocument } from "./sealedFile.ts";
+import { goes, type WordsKept } from "./wordsKept.ts";
 
 /**
  * What she holds back for later (the attention arbiter's digest and Initiative's held queue),
@@ -560,6 +567,41 @@ export class HeldForLater {
       if (this.forgets === 0 && this.dirty) this.kick();
     }
   }
+
+  readonly words: WordsKept = {
+    find: async (erased) => [
+      ...(this.initiative
+        ? this.initiative.findHeld((words, heldAt) => goes(erased, words, heldAt))
+        : this.arbiter
+            .heldState()
+            .items.filter((item) => goes(erased, wordsHeld(item), item.queuedAt))
+            .map(({ plain }) => plain)),
+      ...(this.pending?.held ?? [])
+        .filter((item) => goes(erased, wordsHeld(item, item.seenOnScreen), item.heldAt))
+        .map(({ plain }) => plain),
+    ],
+    drop: async (erased) => {
+      const dropped = this.initiative
+        ? this.initiative.dropHeld((words, heldAt) => goes(erased, words, heldAt))
+        : this.arbiter.dropHeld((item) => goes(erased, wordsHeld(item), item.queuedAt)).length;
+      if (this.pending) {
+        const held = this.pending.held.filter(
+          (item) => !goes(erased, wordsHeld(item, item.seenOnScreen), item.heldAt),
+        );
+        this.pending = { ...this.pending, held };
+      }
+      // Whatever an earlier try could not save is saved now.
+      this.changed();
+      while (this.running) await this.running;
+      if (this.lastWriteFailed) throw new Error("what is held for later can't be saved now");
+      await this.setAsideUnreadable();
+      const aside = await this.document.dropKeptAside(
+        (text) => erased.holds(text),
+        erased.everything,
+      );
+      return { dropped: dropped + aside.dropped, unopened: aside.unopened };
+    },
+  };
 
   /** The document as it would be written now (for tests). */
   currentDocument(): HeldDocument {

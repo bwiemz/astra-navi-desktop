@@ -30,6 +30,8 @@ public enum WatchRelayError: Error, Equatable, Sendable {
 /// - Strictly refuses `pcOnly` / `sensitive` approval & recovery actions BEFORE transmission and on receipt.
 /// - Enforces `maxPayloadBytes == 65_536` (`<= 64 KiB`) on both encode and decode.
 /// - Never carries device tokens or `X-Session` secrets (the iPhone reads its own Keychain/memory store).
+/// - Names the PC it is for. The iPhone may have been paired with another one a moment ago, and what
+///   was said or decided for one PC is never done at the next.
 public struct WatchRelayRequest: Codable, Equatable, Sendable {
     /// Hard 64 KiB cap for WatchConnectivity interactive messages.
     public static let maxPayloadBytes = 64 * 1024
@@ -38,8 +40,12 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
     /// Top-level `WCSession` reply dictionary key carrying encoded `WatchRelayResponse` bytes.
     public static let responseKey = "astraWatchRelayResponse"
 
+    /// For words it is their message id, so that the PC knows them again (`StationRequests.messageIdKey`).
     public let requestId: String
     public let action: WatchRelayAction
+    /// The certificate fingerprint of the PC this is for: public pairing metadata, never a secret.
+    /// Only a look at how things stand may leave it out, on a watch that knows no PC yet.
+    public let station: String?
     public let text: String?
     public let audioBase64: String?
     public let mimeType: String?
@@ -56,6 +62,7 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case requestId
         case action
+        case station
         case text
         case audioBase64
         case mimeType
@@ -73,6 +80,7 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
     public init(
         requestId: String = UUID().uuidString,
         action: WatchRelayAction,
+        station: String? = nil,
         text: String? = nil,
         audioBase64: String? = nil,
         mimeType: String? = nil,
@@ -88,6 +96,7 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
     ) {
         self.requestId = requestId
         self.action = action
+        self.station = station
         self.text = text
         self.audioBase64 = audioBase64
         self.mimeType = mimeType
@@ -106,6 +115,7 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         requestId = try c.decodeIfPresent(String.self, forKey: .requestId) ?? ""
         action = try c.decode(WatchRelayAction.self, forKey: .action)
+        station = try c.decodeIfPresent(String.self, forKey: .station)
         text = try c.decodeIfPresent(String.self, forKey: .text)
         audioBase64 = try c.decodeIfPresent(String.self, forKey: .audioBase64)
         mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
@@ -264,6 +274,12 @@ public enum WatchRelayCodec {
         if request.isPcOnlyBlocked {
             return .failure(.pcOnlyRefused(HybridRecoveryProposal.pcOnlyDefaultReason))
         }
+        let namesNone = request.action == .status && request.station == nil
+        guard namesNone || request.station.flatMap({ StationPin($0) }) != nil else {
+            return .failure(
+                .invalidRequest("The watch didn't say which PC this is for. Update Astra on the watch.")
+            )
+        }
         switch request.action {
         case .status:
             return .success(())
@@ -408,6 +424,10 @@ public enum WatchRelayCodec {
 /// (SHA-256 leaf-certificate pinning) so an Apple Watch without direct Wi-Fi or Tailscale can
 /// still poll status, send Push-to-Talk, claim handoffs, and act on non-`pcOnly` cards safely.
 public actor WatchRelayExecutor {
+    /// Answers a request that is for another PC than the one this iPhone is paired with now.
+    public static let otherStationErrorCode = "other-station"
+    static let otherStationNotice = "Your iPhone is paired with another PC now. Nothing was sent."
+
     private let approvalClient: WatchApprovalClient
     private let pttController: WatchPTTController
 
@@ -419,6 +439,8 @@ public actor WatchRelayExecutor {
         self.pttController = pttController
     }
 
+    /// `source` gives one pairing only (`PairedStation`): what is done here stays with the PC that
+    /// was looked at first.
     public func execute(
         _ request: WatchRelayRequest,
         using source: any StationSessionSource,
@@ -427,6 +449,17 @@ public actor WatchRelayExecutor {
     ) async -> WatchRelayResponse {
         if case let .failure(err) = WatchRelayCodec.validate(request) {
             return WatchRelayResponse.failure(requestId: request.requestId, error: err)
+        }
+        if let station = request.station,
+           let paired = await source.credentials()?.pin,
+           paired != StationPin(station)
+        {
+            return .failure(
+                requestId: request.requestId,
+                statusCode: 409,
+                errorCode: Self.otherStationErrorCode,
+                message: Self.otherStationNotice
+            )
         }
 
         switch request.action {
@@ -488,6 +521,7 @@ public actor WatchRelayExecutor {
 
         case .ptt:
             let waitMs = request.waitForReplyMs ?? WatchPTTController.defaultWaitForReplyMs
+            let id = UUID(uuidString: request.requestId) ?? UUID()
             let outcome: PTTOutcome
             if let audioB64 = request.audioBase64,
                !audioB64.isEmpty,
@@ -495,6 +529,7 @@ public actor WatchRelayExecutor {
             {
                 outcome = await pttController.sendAudio(
                     audioData,
+                    id: id,
                     mimeType: request.mimeType ?? "audio/wav",
                     mode: .binaryWav,
                     waitForReplyMs: waitMs,
@@ -504,6 +539,7 @@ public actor WatchRelayExecutor {
             } else if let text = request.text {
                 outcome = await pttController.sendText(
                     text,
+                    id: id,
                     waitForReplyMs: waitMs,
                     using: source,
                     transport: transport

@@ -6,6 +6,7 @@ import {
   type MissionRequest,
   type MissionWakeTrigger,
 } from "../missionPlan.ts";
+import { isReadOnlyCommand } from "../shell.ts";
 import type { OrderRequest, StandingOrder } from "../standingOrders.ts";
 import { ONLY_LOOKS, TOOLS_DEF } from "./toolsAndSets.ts";
 
@@ -195,4 +196,10 @@ export function changesSomething(toolName: string, input: unknown): boolean {
     default:
       return true;
   }
+}
+
+/** `changesSomething`, a command that only reads counting as no change. */
+export function onlyReads(toolName: string, input: unknown): boolean {
+  if (toolName !== TOOLS_DEF.runCommand) return !changesSomething(toolName, input);
+  return isReadOnlyCommand(stringField(input, "command") ?? "");
 }

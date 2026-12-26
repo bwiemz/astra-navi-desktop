@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { disclosedKindsForTool } from "../costAudit.ts";
 import {
@@ -20,17 +21,22 @@ import {
   TOOLS,
   toolVerdict,
   worksHisDesktop,
+  type ActionPreview,
   type PolicyContext,
+  type RequestSummary,
+  type Verdict,
 } from "../permissions.ts";
 import {
   type QuarantinedExtractResult,
 } from "../quarantinedReader.ts";
+import { requestFacts, toolQuestionFacts } from "../questionFacts.ts";
 import { describeRequest } from "../requestWords.ts";
 import {
   classifyApprovalRisk,
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isWindowAllowlisted,
   sanitizeVisualText,
+  SENSITIVE_REASON,
   type VisualCaptureTarget,
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
@@ -68,6 +74,55 @@ import {
   TOO_MANY_NOES,
 } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
+
+const WHOLE_SYSTEM = "It reaches beyond your files, to the whole system.";
+
+/** The plain facts beside a question. They only inform: failing to work them out stops nothing. */
+async function factsOf(
+  host: ToolHost,
+  toolName: string,
+  input: unknown,
+  summary: RequestSummary,
+  verdict: Extract<Verdict, { decision: "ask" }>,
+  preview: ActionPreview,
+  serviceHints: readonly string[],
+): Promise<QuestionFacts> {
+  const { note, noteIsHers } = summary;
+  const question = {
+    title: summary.title,
+    detail: String(summary.detail),
+    diff: summary.diff ?? null,
+    sensitive: verdict.sensitive,
+    ruleSays: verdict.reason,
+    toolName,
+    reasons: [
+      preview.irreversible && preview.blastRadius === "system_wide" ? WHOLE_SYSTEM : null,
+      ...serviceHints,
+      // The new text of a file stands whole on the card, so only its size is said here.
+      noteIsHers ? null : toolName === TOOLS.writeFile ? note?.replace(/ It starts:\n[^]*$/, "") : note,
+      // The card says it by itself of everything private.
+      verdict.reason.replace(SENSITIVE_REASON, ""),
+    ],
+  };
+  const policy = host.policy();
+  const thinksHere = host.thinksHere?.();
+  return toolQuestionFacts(
+    { ...question, input, preview, herWords: noteIsHers ? note : null },
+    {
+      policy: host.exclusionPolicy ? { ...policy, exclusionPolicy: host.exclusionPolicy } : policy,
+      ...(host.snapshotBeforeChange
+        ? {
+            copiesKept: async () => {
+              await host.snapshotsAvailable?.();
+              return true;
+            },
+          }
+        : {}),
+      ...(thinksHere === undefined ? {} : { thinksHere }),
+      boxed: host.microSandbox === true,
+    },
+  ).catch(() => requestFacts({ ...question, note, actionPreview: preview }));
+}
 
 /**
  * She has taken a picture of the screen, or of a window on it, and what it showed may
@@ -487,7 +542,9 @@ export function gate<Input>(
         // changes is how a tired user ends up allowing something.
         // Everything the user was shown: the same file with other contents is another question.
         const asking = `${summary.title}\u0000${String(summary.detail)}\u0000${summary.note ?? ""}\u0000${summary.diff ?? ""}`;
-        if (!host.nobodyToAsk && ledger.declined.has(asking)) {
+        const isRepeat = policySnapshot.alreadyRan !== undefined;
+        const declined = isRepeat ? ledger.declinedRepeats : ledger.declined;
+        if (!host.nobodyToAsk && declined.has(asking)) {
           audit("refused", "ask-declined", "already declined in this reply");
           return adapt(DECLINED_ALREADY);
         }
@@ -496,7 +553,7 @@ export function gate<Input>(
           audit("refused", "ask-declined", "similar action declined in this reply");
           return adapt(DECLINED_ANOTHER_WAY);
         }
-        if (!host.nobodyToAsk && ledger.declined.size >= MAX_DECLINES_PER_REPLY) {
+        if (!host.nobodyToAsk && declined.size >= MAX_DECLINES_PER_REPLY) {
           audit("refused", "refused", "too many declined prompts in this reply");
           return adapt(TOO_MANY_NOES);
         }
@@ -525,10 +582,9 @@ export function gate<Input>(
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
+        const serviceHints = carePreExec?.affectedServiceHints ?? [];
         const careHintsNote =
-          carePreExec && carePreExec.affectedServiceHints.length > 0
-            ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
-            : null;
+          serviceHints.length > 0 ? `[CARE SERVICE WARNING] ${serviceHints.join(" ")}` : null;
         const question = {
           ...summary,
           note:
@@ -553,6 +609,20 @@ export function gate<Input>(
               // Looking and reading the clipboard are the same question every time.
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
+          // With nobody to ask, the question is never seen.
+          ...(host.nobodyToAsk
+            ? {}
+            : {
+                facts: await factsOf(
+                  host,
+                  toolName,
+                  input,
+                  summary,
+                  verdict,
+                  actionPreview,
+                  serviceHints,
+                ),
+              }),
         };
         const allowed = await host.ask(question);
         if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
@@ -562,8 +632,8 @@ export function gate<Input>(
         }
         if (!allowed) {
           if (!host.nobodyToAsk) {
-            ledger.declined.add(asking);
-            if (MANY_WAYS.has(toolName)) ledger.declinedAWay = true;
+            declined.add(asking);
+            if (!isRepeat && MANY_WAYS.has(toolName)) ledger.declinedAWay = true;
           }
           // With nobody there to ask, it was refused, not declined by anyone.
           audit(

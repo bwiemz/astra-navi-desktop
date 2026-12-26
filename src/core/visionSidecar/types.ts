@@ -192,8 +192,23 @@ export interface LlamaVisionSidecarOptions {
   enableMtp?(): boolean;
   /** Optional granular MoE expert CPU offload count (`--n-cpu-moe N`, integer 1..256). */
   cpuMoeLayers?(): number | null;
+  /** What the server binary's `--help` lists; without it none of the memory flags is passed. */
+  probeServerFlags?: ProbeVisionServerFlags;
   fetchImpl?: typeof fetch;
 }
+
+/** The memory flags a `llama-server` binary's own `--help` lists. */
+export interface VisionServerFlags {
+  /** `-np N` / `--parallel N`. */
+  readonly parallel: boolean;
+  /** `--cache-ram N`. */
+  readonly cacheRam: boolean;
+  /** `--ctx-checkpoints N`. */
+  readonly ctxCheckpoints: boolean;
+}
+
+/** Null when the binary could not be asked: then no flag may be assumed. */
+export type ProbeVisionServerFlags = (binaryPath: string) => Promise<VisionServerFlags | null>;
 
 export interface LlamaVisionServerArgsInput {
   modelPath: string;
@@ -204,6 +219,8 @@ export interface LlamaVisionServerArgsInput {
   ctxSize?: number;
   enableMtp?: boolean;
   cpuMoeLayers?: number | null;
+  /** What the server's `--help` lists; without it none of the memory flags is passed. */
+  serverFlags?: VisionServerFlags | null;
 }
 
 export interface FindLlamaServerBinaryOptions {
@@ -232,6 +249,8 @@ export interface ReflexActionSidecarOptions {
   readonly resourceGovernor?: ResourceGovernor;
   readonly startupTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
+  /** What the server binary's `--help` lists; without it no memory flag is passed. */
+  readonly probeServerFlags?: ProbeVisionServerFlags;
   readonly fetchImpl?: typeof fetch;
 }
 

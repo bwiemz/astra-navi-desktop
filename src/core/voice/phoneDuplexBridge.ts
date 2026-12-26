@@ -81,13 +81,6 @@ class AsyncBufferQueue implements AsyncIterable<Buffer> {
   }
 }
 
-/** Splits a reply into incremental token chunks so the duplex coordinator emits clauses progressively. */
-function* incrementalWordTokens(text: string): Generator<string> {
-  const tokens = text.match(/\S+\s*/g);
-  if (!tokens) return;
-  for (const tok of tokens) yield tok;
-}
-
 export function createPhoneDuplexVoiceSynthesizer(deps: {
   readonly getCoordinator: () => ThinkerTalkerDuplexCoordinator | null;
   readonly getLanguage?: () => LanguageCode;
@@ -117,7 +110,8 @@ export function createPhoneDuplexVoiceSynthesizer(deps: {
     const execPromise = coordinator
       .streamThinkerToTalker({
         turnId,
-        tokenStream: incrementalWordTokens(clean),
+        // As she wrote it: what of it may be said, and where it is cut, is decided there.
+        tokenStream: [clean],
         language: deps.getLanguage?.() ?? "en",
         suppressDefaultPlaybackCallback: true,
         onPcmChunk: (chunk) => {

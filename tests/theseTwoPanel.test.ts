@@ -325,11 +325,13 @@ describe("his marks in a panel on her page", () => {
 
       // Avatar-only mode hides her balloon and the conversation, not the marks still going with
       // what he says; her window keeps the panel's room.
+      companion.click("tb-more");
       companion.click("tb-avatar-only");
       await companion.settle();
       expect(companion.document.body.dataset["avatarOnly"]).toBe("true");
       expect(cardShown(companion)).toBe(true);
       expect(layout(companion)).toBe("balloon");
+      companion.click("tb-more");
       companion.click("tb-avatar-only");
       await companion.settle();
 

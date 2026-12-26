@@ -1,31 +1,75 @@
 import type { HardwareFitAssessment } from "../../../core/hardwareFit.ts";
 import type { LocalServerDiscoveryResult } from "../../../core/localServerDiscovery.ts";
-import type { TwoStageOnboardingSnapshot } from "../../../core/twoStageOnboarding.ts";
-import {
-  planHonestVoicePreview,
-  type HardwareRecommendationView,
-  type HonestVoicePreviewPlan,
-  type ModelDownloadStatusView,
-  type SettingsPatch,
-  type SettingsView,
+import type {
+  DiskSpaceCheckView,
+  HardwareRecommendationView,
+  SettingsPatch,
+  SettingsView,
 } from "../../../shared/settings.ts";
+import { planHonestVoicePreview } from "../../../shared/voicePreview.ts";
+import { mountSlotsIn } from "../settingsPanels/index.ts";
+import { fetchBrain, gigabytes, onDownload, showTwoSteps, type BrainDownload } from "./downloads.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
+import { showHerPicture } from "./herPicture.ts";
+import { renderHelperModels } from "./helperModels.ts";
 
-export { planHonestVoicePreview, type HonestVoicePreviewPlan };
+/**
+ * Set-up: four steps with one thing to decide in each. It can be left at any time and goes on
+ * where it was left. Nothing is downloaded before a button that says how much is pressed.
+ */
+
+const STEPS = 4;
+/** Where he left off, so that opening it again does not start from the beginning. */
+const STEP_STORAGE_KEY = "astra.setup.step";
 
 const BUNDLED_VOICE_NAMES: readonly string[] = ["aria", "bright", "perky"];
 const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
 
+/** Things to say to her first. Each works with nothing but her brain. */
+const FIRST_TASKS: readonly string[] = [
+  "What can you do for me?",
+  "Remember that I like short answers.",
+  "Remind me in ten minutes to stretch.",
+];
+
 let latestView: SettingsView | null = null;
+let hardware: HardwareRecommendationView | null = null;
+/** From the first look at this PC until its answer: which brain suits it is not known yet. */
+let looking = false;
+let download: BrainDownload | null = null;
+/** The chosen brain, and the small one that can come before it, on this PC's disk. */
+let space: { readonly chosen: DiskSpaceCheckView; readonly small: DiskSpaceCheckView } | null =
+  null;
+/** Whether the brain she uses now is on this PC; `null` while that is not known. */
+let canAnswer: boolean | null = null;
+/** From the press on the download button until the app has answered. */
+let starting = false;
 let wizardStep = 1;
 let wizardOpenedOnce = false;
 let wizardDismissed = false;
+let built = false;
 let activePreviewAudio: HTMLAudioElement | null = null;
-let latestDownloadStatus: ModelDownloadStatusView | null = null;
-let latestTwoStageSnapshot: TwoStageOnboardingSnapshot | null = null;
 let previousWizardFocus: HTMLElement | null = null;
 let wizardTrapInstalled = false;
 const inertBackgroundState = new Map<HTMLElement, { ariaHidden: string | null; inert: boolean }>();
+
+function rememberedStep(): number {
+  try {
+    const step = Number(window.localStorage?.getItem(STEP_STORAGE_KEY));
+    return Number.isInteger(step) && step >= 1 && step <= STEPS ? step : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function rememberStep(step: number | null): void {
+  try {
+    if (step === null) window.localStorage?.removeItem(STEP_STORAGE_KEY);
+    else window.localStorage?.setItem(STEP_STORAGE_KEY, String(step));
+  } catch {
+    // Without storage it starts at the first step again.
+  }
+}
 
 function getWizardFocusable(dialog: HTMLElement): HTMLElement[] {
   if (typeof dialog.querySelectorAll !== "function") return [];
@@ -35,7 +79,10 @@ function getWizardFocusable(dialog: HTMLElement): HTMLElement[] {
     ),
   );
   return candidates.filter(
-    (el) => !el.hidden && (typeof el.closest !== "function" || el.closest("[hidden]") === null),
+    (el) =>
+      !el.hidden &&
+      (typeof el.closest !== "function" ||
+        (el.closest("[hidden]") === null && el.closest("details:not([open]) > .fold-in") === null)),
   );
 }
 
@@ -87,8 +134,7 @@ function installWizardFocusTrap(): void {
     if (!dialog || dialog.hidden) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      wizardDismissed = true;
-      closeWizardDialog();
+      leave();
       return;
     }
     if (event.key !== "Tab") return;
@@ -118,315 +164,284 @@ function installWizardFocusTrap(): void {
   });
 }
 
-function formatEtaHuman(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "a moment";
-  if (seconds < 90) return `~${Math.round(seconds)} sec`;
-  const mins = Math.max(1, Math.round(seconds / 60));
-  return `~${mins} min`;
+/** The brain chosen in "More options"; "auto" stands for the recommended one. */
+function chosenTier(): string {
+  return element<HTMLSelectElement>("wiz-brain-select").value || "auto";
 }
 
-function renderHardwareFitBadge(fit: HardwareFitAssessment): void {
-  const badge = document.getElementById("wiz-hw-fit-badge");
-  const detail = document.getElementById("wiz-hw-fit-detail");
-  if (badge) {
-    badge.textContent = fit.badgeLabel;
-    badge.dataset["fitTier"] = fit.tier;
-    badge.className =
-      fit.tone === "ok"
-        ? "mcp-badge mcp-badge-ok"
-        : fit.tone === "warn"
-          ? "mcp-badge mcp-badge-warn"
-          : "mcp-badge mcp-badge-off";
-  }
-  if (detail) {
-    const stage1Eta = formatEtaHuman(fit.estimatedStage1SecondsAt100Mbps);
-    const stage2Eta = formatEtaHuman(fit.estimatedStage2SecondsAt100Mbps);
-    const fitLine =
-      fit.tier === "fits-vram"
-        ? `${fit.modelLabel} fits cleanly on your graphics card.`
-        : fit.tier === "partial-ram-offload"
-          ? fit.estimatedGpuLayerPercent > 0
-            ? `${fit.modelLabel} shares your graphics card and system memory.`
-            : `${fit.modelLabel} runs on your processor using ${Math.round(fit.systemRamGb)} GB of system memory (no gaming graphics card needed).`
-          : `Your computer has limited memory for ${fit.modelLabel} — try Small or connect Ollama / LM Studio.`;
-    detail.textContent = `${fitLine} One-time download takes ${stage2Eta} on a typical 100 Mbps connection (or start chatting in ${stage1Eta} with Quick-Start while your full brain downloads in the background).`;
-  }
+function realTier(): string {
+  const tier = chosenTier();
+  return tier === "auto" ? (hardware?.recommendedTier ?? "small") : tier;
+}
+
+const bytesOf = (tier: string): number | null =>
+  latestView?.brains.find((brain) => brain.id === tier)?.bytes ?? null;
+
+/** Step 1: what is downloaded, how large it is, whether it fits, and what the button does. */
+function showOffer(): void {
+  const tier = realTier();
+  // The amount belongs to one brain: none is named, or fetched, before it is known which one.
+  const unknown = looking && chosenTier() === "auto";
+  const bytes = unknown ? null : bytesOf(tier);
+  const coming = download !== null && download.state !== "idle" && download.state !== "ready";
+  const here = space?.chosen.alreadyDownloaded === true;
+  const smallHere = space?.small.alreadyDownloaded === true;
+
+  const smallBytes = bytesOf("small");
+  element("wiz-early-row").hidden =
+    space === null ||
+    here ||
+    tier === "small" ||
+    coming ||
+    smallBytes === null ||
+    !bridge.onboardingShipping;
+  element("wiz-early-text").textContent = smallHere
+    ? "The small brain is here already. I answer with it while the better one downloads, and change over by myself."
+    : smallBytes === null
+      ? ""
+      : `A small brain comes first (${gigabytes(smallBytes)} more). I can answer with it while the better one downloads, and change over by myself.`;
+
+  const both = (coming ? download?.followedBy != null : wantsSmallFirst()) && !smallHere;
+  // One amount for everything the button downloads, in the line above it and on it.
+  const size = bytes === null ? "" : gigabytes(bytes + (both ? (smallBytes ?? 0) : 0));
+  element("wiz-size-line").textContent = here
+    ? "It is on this PC already"
+    : size
+      ? `${size}, downloaded once from Hugging Face`
+      : "Downloaded once from Hugging Face";
+  const fits = showSpace(both);
+  const button = element<HTMLButtonElement>("wiz-use-recommended");
+  button.hidden = coming;
+  button.disabled = starting || unknown || !fits;
+  button.textContent = here
+    ? "Use this brain"
+    : size
+      ? `Download her brain (${size})`
+      : "Download her brain";
+}
+
+/** Says whether there is room for what the button downloads: for both brains when it is both. */
+function showSpace(both: boolean): boolean {
+  if (space === null) return true;
+  const { chosen, small } = space;
+  const needs = chosen.requiredBytes + (both ? small.requiredBytes : 0);
+  const fits = chosen.enough && (!both || chosen.availableBytes >= needs);
+  const free = `${gigabytes(chosen.availableBytes)} free`;
+  const line = element("wiz-disk-status");
+  line.textContent = chosen.alreadyDownloaded
+    ? `Nothing to download, ${free}`
+    : fits
+      ? `Enough space: ${free}`
+      : both
+        ? `Not enough space for both: ${free}, they need ${gigabytes(needs)}`
+        : `Not enough space: ${free}, she needs ${gigabytes(needs)}`;
+  line.classList.toggle("disk-warn", !chosen.alreadyDownloaded && !fits);
+  return chosen.alreadyDownloaded || fits;
+}
+
+const wantsSmallFirst = (): boolean =>
+  !element("wiz-early-row").hidden && element<HTMLInputElement>("wiz-early").checked;
+
+function renderHardwareFit(fit: HardwareFitAssessment): void {
+  const badge = element("wiz-hw-fit-badge");
+  badge.dataset["fitTier"] = fit.tier;
+  badge.className = `mcp-badge ${fit.tone === "ok" ? "mcp-badge-ok" : fit.tone === "warn" ? "mcp-badge-warn" : "mcp-badge-off"}`;
+  badge.textContent =
+    fit.tier === "fits-vram"
+      ? "Fits well"
+      : fit.tier === "partial-ram-offload"
+        ? "Works, but slower"
+        : "Too big for this PC";
+  element("wiz-hw-fit-detail").textContent =
+    fit.tier === "fits-vram"
+      ? "All of it fits on your graphics card."
+      : fit.tier === "partial-ram-offload"
+        ? fit.estimatedGpuLayerPercent > 0
+          ? "It shares the graphics card and the main memory, which takes longer."
+          : "Your processor does the work, which takes longer."
+        : "Choose the small one, or use a program that runs a brain already.";
 }
 
 export function refreshHardwareFitWizard(): void {
-  const api = bridge.onboardingShipping;
-  if (!api) return;
-  const tierEl = document.getElementById("wiz-brain-select") as HTMLSelectElement | null;
-  const tier = tierEl?.value || "auto";
-  void api
-    .assessHardwareFit(tier)
-    .then(renderHardwareFitBadge)
+  void bridge.onboardingShipping
+    ?.assessHardwareFit(chosenTier())
+    .then(renderHardwareFit)
     .catch(() => {
-      const badge = document.getElementById("wiz-hw-fit-badge");
-      if (badge) badge.textContent = "Fit check unavailable";
+      element("wiz-hw-fit-badge").textContent = "Not known";
     });
-}
-
-function renderTwoStageProgress(snapshot: TwoStageOnboardingSnapshot): void {
-  latestTwoStageSnapshot = snapshot;
-  const s1Bar = document.getElementById("wiz-two-stage-stage1-bar") as HTMLProgressElement | null;
-  const s2Bar = document.getElementById("wiz-two-stage-stage2-bar") as HTMLProgressElement | null;
-  const statusEl = document.getElementById("wiz-two-stage-status");
-  const hotSwapBadge = document.getElementById("wiz-two-stage-hotswap-badge");
-  const startBtn = document.getElementById("wiz-two-stage-start-btn") as HTMLButtonElement | null;
-  const pauseBtn = document.getElementById("wiz-two-stage-pause-btn") as HTMLButtonElement | null;
-  const cancelBtn = document.getElementById("wiz-two-stage-cancel-btn") as HTMLButtonElement | null;
-
-  const pct = (received: number, total: number, phase?: string): number => {
-    if (phase === "ready") return 100;
-    if (total <= 0) return 0;
-    return Math.max(0, Math.min(100, Math.round((received / total) * 100)));
-  };
-
-  if (s1Bar) {
-    s1Bar.value = snapshot.stage1
-      ? pct(snapshot.stage1.receivedBytes, snapshot.stage1.totalBytes, snapshot.stage1.phase)
-      : 0;
-  }
-  if (s2Bar) {
-    s2Bar.value = snapshot.stage2
-      ? pct(snapshot.stage2.receivedBytes, snapshot.stage2.totalBytes, snapshot.stage2.phase)
-      : 0;
-  }
-
-  const running =
-    snapshot.state === "stage1-downloading" ||
-    snapshot.state === "stage1-ready-stage2-downloading";
-  const paused = snapshot.state === "paused";
-
-  if (startBtn) {
-    startBtn.disabled = running;
-    startBtn.textContent = paused
-      ? "Resume Two-Stage Warmup"
-      : snapshot.state === "complete"
-        ? "Two-Stage Ready"
-        : "Start Quick-Start Download";
-  }
-  if (pauseBtn) {
-    pauseBtn.disabled = !running && !paused;
-    pauseBtn.textContent = paused ? "Resume Warmup" : "Pause Warmup";
-  }
-  if (cancelBtn) {
-    cancelBtn.disabled = !running && !paused;
-  }
-
-  if (hotSwapBadge) {
-    if (snapshot.hotSwapState === "swapped") {
-      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
-      hotSwapBadge.textContent = `Hot-swap: ${snapshot.activeModel?.label ?? "Primary active"}`;
-    } else if (snapshot.hotSwapState === "queued-for-turn-boundary") {
-      hotSwapBadge.className = "mcp-badge mcp-badge-warn";
-      hotSwapBadge.textContent = "Hot-swap: queued for turn boundary";
-    } else if (snapshot.hotSwapState === "stage1-active") {
-      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
-      hotSwapBadge.textContent = "Stage 1 live · Stage 2 downloading";
-    } else if (snapshot.hotSwapState === "local-server-active") {
-      hotSwapBadge.className = "mcp-badge mcp-badge-ok";
-      hotSwapBadge.textContent = `Local server active (<15s)`;
-    } else {
-      hotSwapBadge.className = "mcp-badge mcp-badge-off";
-      hotSwapBadge.textContent = "Hot-swap: idle";
-    }
-  }
-
-  if (statusEl) {
-    if (snapshot.state === "error" && snapshot.error) {
-      statusEl.textContent = `Warmup error: ${snapshot.error}`;
-    } else if (snapshot.hotSwapState === "local-server-active" && snapshot.activeModel) {
-      statusEl.textContent = `Connected to local server: ${snapshot.activeModel.label} (${snapshot.activeModel.pathOrUrl}).`;
-    } else if (snapshot.state === "complete" && snapshot.activeModel) {
-      statusEl.textContent = `Active model: ${snapshot.activeModel.label} (SHA-256 verified, ${snapshot.hotSwapHistory.length} clean hot-swap(s)).`;
-    } else if (snapshot.state === "queued-hotswap") {
-      statusEl.textContent = `Stage 2 verified on disk; waiting for active turn to finish before hot-swapping cleanly.`;
-    } else if (snapshot.state === "stage1-ready-stage2-downloading") {
-      const s2Pct = snapshot.stage2
-        ? pct(snapshot.stage2.receivedBytes, snapshot.stage2.totalBytes, snapshot.stage2.phase)
-        : 0;
-      statusEl.textContent = `Stage 1 live for instant replies! Stage 2 (${snapshot.stage2?.artifact.label ?? "primary"}) downloading in background: ${s2Pct}%.`;
-    } else if (snapshot.state === "stage1-downloading") {
-      const s1Pct = snapshot.stage1
-        ? pct(snapshot.stage1.receivedBytes, snapshot.stage1.totalBytes, snapshot.stage1.phase)
-        : 0;
-      statusEl.textContent = `Downloading Stage 1 instant warmup (${snapshot.stage1?.artifact.fileName ?? "0.8B"}): ${s1Pct}%…`;
-    } else if (snapshot.state === "paused") {
-      statusEl.textContent = "Two-stage warmup paused (partial .part file kept for HTTP Range resume).";
-    } else if (snapshot.state === "cancelled") {
-      statusEl.textContent = "Two-stage warmup cancelled.";
-    }
-  }
 }
 
 function renderDiscoveredLocalServers(
   result: LocalServerDiscoveryResult,
   onView: (view: SettingsView) => void,
 ): void {
-  const statusEl = document.getElementById("wiz-discover-local-status");
-  const listEl = document.getElementById("wiz-local-servers-list");
-  if (statusEl) {
-    statusEl.textContent =
-      result.reachableCount > 0
-        ? `Found ${result.reachableCount} loopback server(s) on 127.0.0.1 in ${result.elapsedMs}ms. Click "Use This Local Server" to bind (never auto-bound).`
-        : `Scanned 127.0.0.1 (Ollama 11434, LM Studio 1234, llama-server 8080) in ${result.elapsedMs}ms: no local server detected.`;
-  }
-  if (!listEl) return;
-
-  listEl.replaceChildren(
-    ...result.servers.map((srv) => {
-      const li = document.createElement("li");
-      li.dataset["localServer"] = srv.id;
-      const info = document.createElement("div");
+  const status = element("wiz-discover-local-status");
+  status.textContent =
+    result.reachableCount > 0
+      ? `${result.reachableCount} found. Choose the one she should use.`
+      : "None is running on this PC.";
+  element("wiz-local-servers-list").replaceChildren(
+    ...result.servers.map((server) => {
+      const item = document.createElement("li");
+      item.dataset["localServer"] = server.id;
+      const about = document.createElement("div");
       const title = document.createElement("strong");
-      title.textContent = srv.label;
-      const meta = document.createElement("span");
-      meta.className = "why";
-      meta.textContent = srv.reachable
-        ? ` — Reachable (${srv.latencyMs}ms) · ${srv.models.length} model(s)${srv.recommendedModel ? ` (suggested: ${srv.recommendedModel})` : ""}`
-        : ` — Not running (${srv.error ?? "no response"})`;
-      info.append(title, meta);
-      li.append(info);
+      title.textContent = server.label;
+      const state = document.createElement("span");
+      state.className = "why";
+      state.textContent = server.reachable
+        ? ` is running, with ${server.models.length} ${server.models.length === 1 ? "model" : "models"}${server.recommendedModel ? ` (best: ${server.recommendedModel})` : ""}`
+        : " is not running";
+      about.append(title, state);
+      item.append(about);
+      if (!server.reachable) return item;
 
-      if (srv.reachable) {
-        const actions = document.createElement("div");
-        actions.className = "backup-actions";
-        const modelToBind = srv.recommendedModel ?? srv.models[0] ?? "default";
-        const bindBtn = document.createElement("button");
-        bindBtn.type = "button";
-        bindBtn.className = "quiet";
-        bindBtn.dataset["bindLocalServer"] = srv.id;
-        bindBtn.textContent = `Use ${srv.id} (${modelToBind})`;
-        bindBtn.addEventListener("click", () => {
-          const api = bridge.onboardingShipping;
-          if (!api) return;
-          bindBtn.disabled = true;
-          void api
-            .bindLocalServer({
-              serverKind: srv.id,
-              baseUrl: srv.baseUrl,
-              model: modelToBind,
-              explicitUserClick: true,
-            })
-            .then((res) => {
-              if (res.ok) {
-                onView(res.view);
-                renderTwoStageProgress(res.twoStage);
-                if (statusEl) {
-                  statusEl.textContent = `Bound ${res.boundServer.serverKind} at ${res.boundServer.baseUrl} (model: ${res.boundServer.model}). Ready in <15s!`;
-                }
-                stamp(`Bound local server ${res.boundServer.serverKind}`);
-              } else if (statusEl) {
-                statusEl.textContent = `Could not bind local server: ${res.error}`;
-              }
-            })
-            .catch((error: unknown) => {
-              if (statusEl) {
-                statusEl.textContent = ipcErrorText(error, "Could not bind local server.");
-              }
-            })
-            .finally(() => {
-              bindBtn.disabled = false;
-            });
-        });
-        actions.append(bindBtn);
-        li.append(actions);
-      }
-      return li;
+      const model = server.recommendedModel ?? server.models[0] ?? "default";
+      const use = document.createElement("button");
+      use.type = "button";
+      use.className = "quiet";
+      use.dataset["bindLocalServer"] = server.id;
+      use.textContent = `Use ${model}`;
+      use.addEventListener("click", () => {
+        use.disabled = true;
+        void bridge.onboardingShipping
+          ?.bindLocalServer({
+            serverKind: server.id,
+            baseUrl: server.baseUrl,
+            model,
+            explicitUserClick: true,
+          })
+          .then((res) => {
+            if (!res.ok) {
+              status.textContent = `Not connected: ${res.error}`;
+              return;
+            }
+            onView(res.view);
+            showTwoSteps(res.twoStage);
+            status.textContent = `She uses ${res.boundServer.model} from ${server.label} now.`;
+            stamp("Connected");
+          })
+          .catch((error: unknown) => {
+            status.textContent = ipcErrorText(error, "That did not work.");
+          })
+          .finally(() => {
+            use.disabled = false;
+          });
+      });
+      item.append(use);
+      return item;
     }),
   );
 }
 
-function formatGb(bytes: number): string {
-  return `${(bytes / 1e9).toFixed(2)} GB`;
-}
-
-function formatEta(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return "estimating…";
-  if (seconds < 60) return `${seconds}s left`;
-  const mins = Math.floor(seconds / 60);
-  const secs = seconds % 60;
-  return mins < 60 ? `${mins}m ${secs}s left` : `${Math.floor(mins / 60)}h ${mins % 60}m left`;
-}
-
 export function refreshDiskSpaceWizard(): void {
-  const diskEl = element("wiz-disk-status");
-  const tier = element<HTMLSelectElement>("wiz-brain-select").value || "auto";
-  diskEl.textContent = "Checking free disk space…";
-  void bridge
-    .checkDiskSpace(tier)
-    .then((info) => {
-      if (info.alreadyDownloaded) {
-        diskEl.textContent = `Model "${info.label}" is already downloaded on disk (${formatGb(info.availableBytes)} free).`;
-        diskEl.classList.remove("disk-warn");
-      } else if (info.enough) {
-        diskEl.textContent = `Disk space: ${formatGb(info.availableBytes)} free (need ${formatGb(info.requiredBytes)} including headroom — OK).`;
-        diskEl.classList.remove("disk-warn");
-      } else {
-        diskEl.textContent = `Low disk space: ${formatGb(info.availableBytes)} free, need ${formatGb(info.requiredBytes)} for "${info.label}".`;
-        diskEl.classList.add("disk-warn");
+  const line = element("wiz-disk-status");
+  const tier = chosenTier();
+  line.textContent = "Looking for space on the disk";
+  void Promise.all([bridge.checkDiskSpace(tier), bridge.checkDiskSpace("small")])
+    .then(([chosen, small]) => {
+      if (tier !== chosenTier()) return;
+      space = { chosen, small };
+      // Nothing more to download for it, and she can answer all the while.
+      if (small.alreadyDownloaded && !wizardDirtyFields.has("early")) {
+        element<HTMLInputElement>("wiz-early").checked = true;
       }
+      showOffer();
     })
     .catch(() => {
-      diskEl.textContent = "";
+      line.textContent = "The free space could not be read";
     });
 }
 
-export function renderDownloadProgress(status: ModelDownloadStatusView): void {
-  latestDownloadStatus = status;
-  const box = element("wiz-download-box");
-  const banner = element("download-banner");
-  const active =
-    status.state === "downloading" ||
-    status.state === "paused" ||
-    status.state === "verifying" ||
-    status.state === "error";
-  box.hidden = status.state === "idle";
-  banner.hidden = !active;
-
-  if (status.state === "idle") return;
-
-  const pct =
-    status.total > 0 ? Math.min(100, Math.round((status.received / status.total) * 100)) : 0;
-  const mbps = (status.bytesPerSec / 1e6).toFixed(1);
-  const eta = formatEta(status.etaSeconds);
-  const diskPart =
-    status.freeDiskBytes !== null ? ` · ${formatGb(status.freeDiskBytes)} disk free` : "";
-  const statsLine =
-    status.state === "ready"
-      ? `Ready on disk (${formatGb(status.total)}).`
-      : status.state === "verifying"
-        ? "Verifying SHA-256 checksum…"
-        : status.state === "paused"
-          ? `Paused at ${pct}% (${formatGb(status.received)} / ${formatGb(status.total)})${diskPart}`
-          : status.state === "error"
-            ? `Download interrupted: ${status.error ?? "unknown error"}`
-            : `${pct}% · ${formatGb(status.received)} / ${formatGb(status.total)} · ${mbps} MB/s · ${eta}${diskPart}`;
-
-  element("wiz-dl-label").textContent = status.label || "Local AI Brain";
-  element<HTMLProgressElement>("wiz-dl-bar").value = pct;
-  element("wiz-dl-stats").textContent = statsLine;
-  const wizToggle = element<HTMLButtonElement>("wiz-dl-toggle");
-  wizToggle.hidden = status.state === "ready" || status.state === "verifying";
-  wizToggle.textContent = status.state === "paused" || status.state === "error" ? "Resume" : "Pause";
-
-  element("banner-dl-title").textContent =
-    status.state === "paused"
-      ? `Paused: ${status.label}`
-      : status.state === "error"
-        ? `Download stalled: ${status.label}`
-        : `Downloading ${status.label}…`;
-  element<HTMLProgressElement>("banner-dl-bar").value = pct;
-  element("banner-dl-stats").textContent = statsLine;
-  const bannerToggle = element<HTMLButtonElement>("banner-dl-toggle");
-  bannerToggle.hidden = status.state === "verifying";
-  bannerToggle.textContent =
-    status.state === "paused" || status.state === "error" ? "Resume" : "Pause";
+/** Whether she can answer with what is on this PC, for the last step. */
+function lookForHerBrain(): void {
+  const brain = latestView?.brain ?? "auto";
+  // On "auto" she uses a brain that is here before she asks for another.
+  const any = brain === "auto" ? ["auto", "small", "standard"] : [brain];
+  void Promise.all(any.map((tier) => bridge.checkDiskSpace(tier)))
+    .then((checks) => {
+      canAnswer = checks.some((check) => check.alreadyDownloaded);
+    })
+    .catch(() => {
+      canAnswer = null;
+    })
+    .finally(showReady);
 }
 
-export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): void {
+const TIER_WORDS: Readonly<Record<string, string>> = {
+  small: "the small brain",
+  standard: "the middle brain",
+  large: "the large brain",
+  xl: "the extra large brain",
+};
+
+function hardwareLine(hw: HardwareRecommendationView): string {
+  const brain = TIER_WORDS[hw.recommendedTier] ?? "a brain";
+  return hw.gpuName && hw.totalVramGb > 0
+    ? `I looked at your PC. With its ${hw.gpuName}, ${brain} suits it best.`
+    : `I looked at your PC. It has no graphics card I can use, so I think on the processor and take longer. ${brain[0]?.toUpperCase() ?? ""}${brain.slice(1)} suits that best.`;
+}
+
+export function refreshHardwareWizard(): void {
+  const summary = element("wiz-hw-summary");
+  const details = element("wiz-hw-tech-details");
+  summary.textContent = "I am looking at your PC.";
+  looking = hardware === null;
+  showOffer();
+  element("wiz-hw-reason").textContent = "";
+  void bridge
+    .hardwareProfile()
+    .then((hw) => {
+      hardware = hw;
+      summary.textContent = hardwareLine(hw);
+      element("wiz-hw-found").textContent = [
+        hw.gpuName
+          ? `${hw.gpuName} with ${Math.round(hw.totalVramGb)} GB`
+          : "No separate graphics card",
+        `${Math.round(hw.systemRamGb)} GB of main memory`,
+      ].join(", ");
+      element("wiz-hw-tech-reason").textContent = [
+        hw.reason,
+        [
+          hw.gpuName ? `${hw.freeVramGb} of ${hw.totalVramGb} GB graphics memory free` : "",
+          `${hw.cpuThreads} threads`,
+          hw.memoryBandwidthGbps !== null ? `${hw.memoryBandwidthGbps} GB/s` : "",
+          hw.quantization ? `Quantization: ${hw.quantization}` : "",
+          hw.contextSize > 0 ? `Context: ${hw.contextSize.toLocaleString()} tokens` : "",
+          hw.leanMemory ? "Memory mode: lean" : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      ]
+        .filter(Boolean)
+        .join(" — ");
+      details.hidden = false;
+      const select = element<HTMLSelectElement>("wiz-brain-select");
+      if (
+        !wizardDirtyFields.has("brain") &&
+        [...select.options].some((option) => option.value === hw.recommendedTier)
+      ) {
+        select.value = hw.recommendedTier;
+        // A large one takes a while: being able to talk meanwhile is worth the small one's size.
+        if (!wizardDirtyFields.has("early")) {
+          element<HTMLInputElement>("wiz-early").checked =
+            hw.recommendedTier === "large" || hw.recommendedTier === "xl";
+        }
+      }
+    })
+    .catch(() => {
+      summary.textContent = "I could not look at your PC. The small brain works almost everywhere.";
+      details.hidden = true;
+    })
+    .finally(() => {
+      looking = false;
+      refreshDiskSpaceWizard();
+      refreshHardwareFitWizard();
+      showOffer();
+    });
+}
+
+function renderBootstrapList(status: SettingsView["bootstrapStatus"]): void {
   const container = element<HTMLDivElement>("wiz-bootstrap-list");
   const rows: {
     task: "ocr" | "launcher" | "browser-bridge" | "voice";
@@ -434,22 +449,22 @@ export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): vo
     ready?: boolean;
     detail?: string;
   }[] = [
-    { task: "ocr", label: "Fast ONNX OCR", ready: status?.ocr.ready, detail: status?.ocr.detail },
+    { task: "ocr", label: "Reading text on the screen, quickly", ready: status?.ocr.ready, detail: status?.ocr.detail },
     {
       task: "launcher",
-      label: "Desktop App Menu Shortcut",
+      label: "An entry in the menu of your desktop",
       ready: status?.launcher.ready,
       detail: status?.launcher.detail,
     },
     {
       task: "browser-bridge",
-      label: "Browser DOM Native Host",
+      label: "Working in your browser",
       ready: status?.browserBridge.ready,
       detail: status?.browserBridge.detail,
     },
     {
       task: "voice",
-      label: "Full Qwen-TTS Python Env",
+      label: "More voices",
       ready: status?.voice.ready,
       detail: status?.voice.detail,
     },
@@ -464,14 +479,14 @@ export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): vo
       const desc = document.createElement("div");
       desc.className = "why";
       desc.textContent =
-        entry.detail ?? (entry.ready ? "Ready" : "Optional — click Setup to install");
+        entry.detail ?? (entry.ready ? "Ready" : "Only if you want it");
       left.append(title, desc);
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.textContent = entry.ready ? "Re-run" : "Setup";
+      btn.textContent = entry.ready ? "Do it again" : "Set up";
       btn.addEventListener("click", () => {
         btn.disabled = true;
-        element("wiz-bootstrap-note").textContent = `Setting up ${entry.label}…`;
+        element("wiz-bootstrap-note").textContent = `${entry.label}: one moment.`;
         void bridge
           .runBootstrap(entry.task)
           .then((res) => {
@@ -480,11 +495,7 @@ export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): vo
             renderBootstrapList(res.status);
           })
           .catch((error: unknown) => {
-            const raw = error instanceof Error ? error.message : "Setup failed.";
-            element("wiz-bootstrap-note").textContent = raw.replace(
-              /^Error invoking remote method '[^']+': (?:Error: )?/,
-              "",
-            );
+            element("wiz-bootstrap-note").textContent = ipcErrorText(error, "That did not work.");
           })
           .finally(() => {
             btn.disabled = false;
@@ -496,95 +507,23 @@ export function renderBootstrapList(status: SettingsView["bootstrapStatus"]): vo
   );
 }
 
-function plainEnglishHardwareReason(hw: HardwareRecommendationView): string {
-  if (typeof hw.friendlyReason === "string" && hw.friendlyReason.trim().length > 0) {
-    return hw.friendlyReason.trim();
-  }
-  const tierLabel =
-    hw.recommendedTier === "small"
-      ? "Small"
-      : hw.recommendedTier === "standard"
-        ? "Standard"
-        : hw.recommendedTier === "large"
-          ? "Large"
-          : "Workstation";
-  if (hw.gpuName && hw.totalVramGb > 0) {
-    return `Recommended: ${tierLabel} — sized to run smoothly on your ${hw.gpuName} (${Math.round(hw.totalVramGb)} GB graphics memory).`;
-  }
-  return `Recommended: ${tierLabel} — tuned to run smoothly on your processor (${Math.round(hw.systemRamGb)} GB system memory).`;
-}
-
-export function refreshHardwareWizard(): void {
-  const summary = element("wiz-hw-summary");
-  const reason = element("wiz-hw-reason");
-  const techDetails = document.getElementById("wiz-hw-tech-details");
-  const techReason = document.getElementById("wiz-hw-tech-reason");
-  summary.textContent = "Probing GPU VRAM, memory bandwidth, and system RAM…";
-  reason.textContent = "";
-  if (techReason) techReason.textContent = "";
-  if (techDetails) techDetails.hidden = true;
-  void bridge
-    .hardwareProfile()
-    .then((hw) => {
-      const gpuLabel = hw.gpuName
-        ? `${hw.gpuName} (${hw.freeVramGb}/${hw.totalVramGb} GB VRAM free)`
-        : "CPU mode (no discrete NVIDIA GPU)";
-      const bwLabel = hw.memoryBandwidthGbps !== null ? `, ${hw.memoryBandwidthGbps} GB/s` : "";
-      summary.textContent = `Detected: ${gpuLabel}, ${hw.systemRamGb} GB RAM, ${hw.cpuThreads} threads${bwLabel}.`;
-      reason.textContent = plainEnglishHardwareReason(hw);
-      if (techReason && techDetails) {
-        const specParts: string[] = [];
-        if (hw.reason) specParts.push(hw.reason);
-        const meta: string[] = [];
-        if (typeof hw.quantization === "string" && hw.quantization) {
-          meta.push(`Quantization: ${hw.quantization}`);
-        }
-        if (typeof hw.contextSize === "number" && hw.contextSize > 0) {
-          meta.push(`Context: ${hw.contextSize.toLocaleString()} tokens`);
-        }
-        if (typeof hw.leanMemory === "boolean") {
-          meta.push(`Memory mode: ${hw.leanMemory ? "lean" : "standard"}`);
-        }
-        if (meta.length > 0) specParts.push(meta.join(" · "));
-        techReason.textContent = specParts.join(" — ");
-        techDetails.hidden = techReason.textContent.length === 0;
-      }
-      const tierSelect = element<HTMLSelectElement>("wiz-brain-select");
-      const hasCurrentOption = [...tierSelect.options].some(
-        (opt) => opt.value === tierSelect.value,
-      );
-      if (
-        (!wizardDirtyFields.has("brain") || !hasCurrentOption) &&
-        [...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)
-      ) {
-        tierSelect.value = hw.recommendedTier;
-      }
-      refreshDiskSpaceWizard();
-      refreshHardwareFitWizard();
-    })
-    .catch(() => {
-      summary.textContent = "Could not probe GPU; you can still select a brain tier below.";
-      refreshDiskSpaceWizard();
-      refreshHardwareFitWizard();
-    });
-}
-
-export function refreshPolicyAuditWizard(): void {
+function refreshPolicyAuditWizard(): void {
   const badge = element("wiz-audit-badge");
   const list = element("wiz-audit-findings");
   badge.className = "audit-badge";
-  badge.textContent = "Checking…";
+  badge.textContent = "Checking";
   list.replaceChildren();
   void bridge
     .runPolicyAudit()
     .then((audit) => {
       badge.className = `audit-badge ${audit.ok ? "pass" : "fail"}`;
       badge.textContent = audit.ok
-        ? `PASS (0 critical, ${audit.counts.warning} warnings)`
-        : `REVIEW (${audit.counts.critical} critical, ${audit.counts.warning} warnings)`;
+        ? "Checked"
+        : `Look at ${audit.counts.critical} ${audit.counts.critical === 1 ? "rule" : "rules"}`;
+      element<HTMLDetailsElement>("wiz-audit-more").open = !audit.ok;
       if (audit.findings.length === 0) {
         const li = document.createElement("li");
-        li.textContent = "No security conflicts or risky rules detected.";
+        li.textContent = "Her rules do not contradict each other, and none of them is risky.";
         list.append(li);
       } else {
         for (const f of audit.findings.slice(0, 5)) {
@@ -596,27 +535,88 @@ export function refreshPolicyAuditWizard(): void {
     })
     .catch(() => {
       badge.className = "audit-badge fail";
-      badge.textContent = "Could not run policy audit.";
+      badge.textContent = "Not checked";
     });
 }
 
-export function showWizardStep(step: number): void {
-  wizardStep = Math.max(1, Math.min(4, step));
-  element("wiz-step-indicator").textContent = `Step ${wizardStep} of 4`;
-  for (let i = 1; i <= 4; i += 1) {
-    element(`wiz-step-${i}`).hidden = i !== wizardStep;
+/** Step 4: whether she can answer yet, and a few things to try. */
+function showReady(): void {
+  const line = element("wiz-ready-line");
+  const local = latestView?.inference.provider !== "openai-compatible";
+  element("wiz-stays-here").textContent = local
+    ? "What you say stays on this PC unless you turn on an online service, and I ask before I change your files."
+    : "What you say goes to the server you chose, and I ask before I change your files.";
+  const state = download?.state ?? "idle";
+  if (download?.talksAlready) {
+    line.textContent = "You can talk to me already. My better brain is still on its way.";
+  } else if (!local || canAnswer) {
+    line.textContent = "I am ready. Try one of these, or just say hello.";
+  } else if (state === "downloading" || state === "verifying") {
+    line.textContent = "My brain is still on its way. As soon as it is here, try one of these.";
+  } else if (state === "paused" || state === "error") {
+    line.textContent = "My brain is not all here yet. Its download waits for you below.";
+  } else {
+    line.textContent =
+      canAnswer === null
+        ? ""
+        : "I have no brain yet, so I cannot answer. Go back to the first step for it, or choose one later in Settings.";
   }
-  element<HTMLButtonElement>("wiz-prev").disabled = wizardStep === 1;
-  element<HTMLButtonElement>("wiz-next").hidden = wizardStep === 4;
-  element<HTMLButtonElement>("wiz-finish").hidden = wizardStep !== 4;
-  if (wizardStep === 1) refreshHardwareWizard();
-  if (wizardStep === 3) renderBootstrapList(latestView?.bootstrapStatus);
-  if (wizardStep === 4) refreshPolicyAuditWizard();
 }
 
-const wizardDirtyFields = new Set<"brain" | "language" | "voice" | "alwaysListening">();
+function drawFirstTasks(): void {
+  element("wiz-first-tasks").replaceChildren(
+    ...FIRST_TASKS.map((words) => {
+      const item = document.createElement("li");
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "quiet first-task";
+      copy.textContent = words;
+      copy.title = "Copy it";
+      copy.addEventListener("click", () => {
+        void navigator.clipboard
+          ?.writeText(words)
+          .then(() => {
+            element("wiz-finish-note").textContent = "Copied. Paste it into her chat, or say it to her.";
+          })
+          .catch(() => {
+            element("wiz-finish-note").textContent = "Type it into her chat, or say it to her.";
+          });
+      });
+      item.append(copy);
+      return item;
+    }),
+  );
+}
 
-export function openWizard(step = 1): void {
+export function showWizardStep(step: number): void {
+  wizardStep = Math.max(1, Math.min(STEPS, step));
+  rememberStep(wizardStep);
+  element("wiz-step-indicator").textContent = `Step ${wizardStep} of ${STEPS}`;
+  document
+    .querySelectorAll("#onboarding-wizard .dots i")
+    .forEach((dot, index) => dot.classList.toggle("on", index < wizardStep));
+  for (let i = 1; i <= STEPS; i += 1) {
+    element(`wiz-step-${i}`).hidden = i !== wizardStep;
+  }
+  element<HTMLButtonElement>("wiz-prev").hidden = wizardStep === 1;
+  element<HTMLButtonElement>("wiz-next").hidden = wizardStep === STEPS;
+  element<HTMLButtonElement>("wiz-finish").hidden = wizardStep !== STEPS;
+  if (wizardStep === 1) refreshHardwareWizard();
+  if (wizardStep === 3) renderBootstrapList(latestView?.bootstrapStatus);
+  if (wizardStep === STEPS) {
+    drawFirstTasks();
+    showReady();
+    lookForHerBrain();
+    refreshPolicyAuditWizard();
+  }
+}
+
+const wizardDirtyFields = new Set<
+  "brain" | "early" | "language" | "voice" | "alwaysListening"
+>();
+
+/** Opens where it was left, or at the first step. */
+export function openWizard(step = rememberedStep()): void {
   wizardOpenedOnce = true;
   installWizardFocusTrap();
   wizardDirtyFields.clear();
@@ -629,24 +629,35 @@ export function openWizard(step = 1): void {
   }
   element("wiz-finish-note").textContent = "";
   dialog.hidden = false;
+  if (!built) {
+    built = true;
+    mountSlotsIn(dialog);
+    wireSteps();
+  }
+  if (latestView) fillWizard(latestView);
   setWizardBackgroundInert(dialog, true);
   showWizardStep(step);
-  const first = getWizardFocusable(dialog)[0] ?? dialog;
-  if (typeof first.focus === "function") first.focus();
+  // The step itself, so that a screen reader starts with what it asks.
+  dialog.focus();
 }
 
-export function showOnboarding(view: SettingsView): void {
-  latestView = view;
+function fillWizard(view: SettingsView): void {
   const wizardOpen = !element("onboarding-wizard").hidden;
+  renderHelperModels("wiz-helper-models", "wiz-helper-models-note", view, onFreshView);
+  showHerPicture(element<HTMLImageElement>("wiz-picture"), view, "full");
+  const address = element<HTMLInputElement>("wiz-user-address");
+  if (document.activeElement !== address) address.value = view.character.userAddress;
   const brainSelect = element<HTMLSelectElement>("wiz-brain-select");
   const prevBrain = brainSelect.value;
   fill(
     brainSelect,
     [
-      { value: "auto", label: "Auto (hardware recommended)" },
+      { value: "auto", label: "Choose for this computer" },
       ...view.brains.map((b) => ({ value: b.id, label: b.label })),
     ],
-    wizardOpen && wizardDirtyFields.has("brain") && prevBrain ? prevBrain : view.brain,
+    wizardOpen && wizardDirtyFields.has("brain") && prevBrain
+      ? prevBrain
+      : (view.brainOnItsWay ?? view.brain),
   );
   const langSelect = element<HTMLSelectElement>("wiz-language");
   const prevLang = langSelect.value;
@@ -669,9 +680,7 @@ export function showOnboarding(view: SettingsView): void {
     voiceList.map((name) => {
       const cap = `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
       if (view.designedVoicesReady) return { value: name, label: cap };
-      const tag = BUILTIN_ONNX_VOICE_NAMES.has(name.toLowerCase())
-        ? "built-in ONNX ready"
-        : "sample — needs Full Voice";
+      const tag = BUILTIN_ONNX_VOICE_NAMES.has(name.toLowerCase()) ? "ready" : "sample";
       return { value: name, label: `${cap} (${tag})` };
     }),
     desiredVoice,
@@ -679,179 +688,130 @@ export function showOnboarding(view: SettingsView): void {
   if (!(wizardOpen && wizardDirtyFields.has("alwaysListening"))) {
     element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
   }
-  if (!view.onboardingComplete && !wizardOpenedOnce && !wizardDismissed) {
-    openWizard(1);
-  }
+  showOffer();
+  // She may have changed over to another brain.
+  if (wizardOpen && wizardStep === STEPS) lookForHerBrain();
+}
+
+export function showOnboarding(view: SettingsView): void {
+  latestView = view;
+  if (built) fillWizard(view);
+  if (!view.onboardingComplete && !wizardOpenedOnce && !wizardDismissed) openWizard();
+}
+
+let onFreshView: (view: SettingsView) => void = () => undefined;
+let savePatch: (patch: SettingsPatch) => Promise<boolean> = () => Promise.resolve(false);
+
+function leave(): void {
+  wizardDismissed = true;
+  closeWizardDialog();
 }
 
 export function wireOnboarding(
   onView: (view: SettingsView) => void,
-  savePatch: (patch: SettingsPatch) => Promise<boolean>,
+  save: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
+  onFreshView = onView;
+  savePatch = save;
   element<HTMLButtonElement>("open-wizard").addEventListener("click", () => {
     wizardDismissed = false;
-    openWizard(1);
+    openWizard(latestView?.onboardingComplete ? 1 : rememberedStep());
   });
-  element<HTMLButtonElement>("wiz-skip").addEventListener("click", () => {
-    wizardDismissed = true;
-    closeWizardDialog();
+}
+
+/** Everything inside the set-up, wired when it is first opened. */
+function wireSteps(): void {
+  onDownload((now) => {
+    const arrived = now.arrived.length > (download?.arrived.length ?? 0);
+    download = now;
+    if (arrived && wizardStep === 1) refreshDiskSpaceWizard();
+    showOffer();
+    if (wizardStep === STEPS) showReady();
   });
-  element<HTMLButtonElement>("wiz-minimize").addEventListener("click", () => {
-    wizardDismissed = true;
-    closeWizardDialog();
-  });
+  element<HTMLButtonElement>("wiz-skip").addEventListener("click", leave);
   element<HTMLButtonElement>("wiz-prev").addEventListener("click", () =>
     showWizardStep(wizardStep - 1),
   );
   element<HTMLButtonElement>("wiz-next").addEventListener("click", () =>
     showWizardStep(wizardStep + 1),
   );
-  element<HTMLButtonElement>("wiz-hw-refresh").addEventListener("click", () =>
-    refreshHardwareWizard(),
-  );
+  element<HTMLButtonElement>("wiz-hw-refresh").addEventListener("click", refreshHardwareWizard);
   element<HTMLSelectElement>("wiz-brain-select").addEventListener("change", () => {
     wizardDirtyFields.add("brain");
+    space = null;
+    showOffer();
     refreshDiskSpaceWizard();
     refreshHardwareFitWizard();
   });
-  element<HTMLSelectElement>("wiz-voice").addEventListener("change", () => {
+  element<HTMLInputElement>("wiz-early").addEventListener("change", () => {
+    wizardDirtyFields.add("early");
+    showOffer();
+  });
+  element<HTMLSelectElement>("wiz-voice").addEventListener("change", (event) => {
     wizardDirtyFields.add("voice");
+    // A voice that needs nothing more is hers at once; for the others there is only a sample.
+    const { value } = event.currentTarget as HTMLSelectElement;
+    const { patch, statusText } = planHonestVoicePreview(
+      value,
+      latestView?.designedVoicesReady === true,
+    );
+    element("wiz-voice-status").textContent = patch ? "" : statusText;
+    if (patch) void savePatch(patch);
+  });
+  const address = element<HTMLInputElement>("wiz-user-address");
+  address.addEventListener("change", () => {
+    void savePatch({ character: { userAddress: address.value.trim() } });
   });
 
-  // Phase v6.1 Track 2: Loopback local server discovery (strictly explicit user click, zero cold-boot network)
-  const discoverBtn = document.getElementById("wiz-discover-local-btn") as HTMLButtonElement | null;
-  discoverBtn?.addEventListener("click", () => {
-    const api = bridge.onboardingShipping;
-    const statusEl = document.getElementById("wiz-discover-local-status");
-    if (!api) return;
-    discoverBtn.disabled = true;
-    if (statusEl) statusEl.textContent = "Scanning loopback 127.0.0.1 (11434, 1234, 8080)…";
-    void api
-      .discoverLocalServers()
+  const discover = element<HTMLButtonElement>("wiz-discover-local-btn");
+  discover.addEventListener("click", () => {
+    const status = element("wiz-discover-local-status");
+    discover.disabled = true;
+    status.textContent = "Looking.";
+    void bridge.onboardingShipping
+      ?.discoverLocalServers()
       .then((res) => {
-        renderDiscoveredLocalServers(res, onView);
+        renderDiscoveredLocalServers(res, onFreshView);
         refreshHardwareFitWizard();
       })
       .catch((error: unknown) => {
-        if (statusEl) {
-          statusEl.textContent = ipcErrorText(error, "Loopback local server scan failed.");
-        }
+        status.textContent = ipcErrorText(error, "That did not work.");
       })
       .finally(() => {
-        discoverBtn.disabled = false;
+        discover.disabled = false;
       });
   });
 
-  // Phase v6.1 Track 2: Two-Stage Instant Warmup controls
-  const twoStageStartBtn = document.getElementById(
-    "wiz-two-stage-start-btn",
-  ) as HTMLButtonElement | null;
-  const twoStagePauseBtn = document.getElementById(
-    "wiz-two-stage-pause-btn",
-  ) as HTMLButtonElement | null;
-  const twoStageCancelBtn = document.getElementById(
-    "wiz-two-stage-cancel-btn",
-  ) as HTMLButtonElement | null;
-
-  twoStageStartBtn?.addEventListener("click", () => {
-    const api = bridge.onboardingShipping;
-    if (!api) return;
-    const tier = element<HTMLSelectElement>("wiz-brain-select").value || "auto";
-    const call =
-      latestTwoStageSnapshot?.state === "paused"
-        ? api.twoStageResume()
-        : api.twoStageStart({ primaryTier: tier });
-    void call.then(renderTwoStageProgress).catch((error: unknown) => {
-      const st = document.getElementById("wiz-two-stage-status");
-      if (st) st.textContent = ipcErrorText(error, "Could not start two-stage warmup.");
-    });
-  });
-
-  twoStagePauseBtn?.addEventListener("click", () => {
-    const api = bridge.onboardingShipping;
-    if (!api) return;
-    const call =
-      latestTwoStageSnapshot?.state === "paused" ? api.twoStageResume() : api.twoStagePause();
-    void call.then(renderTwoStageProgress).catch((error: unknown) => {
-      const st = document.getElementById("wiz-two-stage-status");
-      if (st) st.textContent = ipcErrorText(error, "Could not toggle warmup pause.");
-    });
-  });
-
-  twoStageCancelBtn?.addEventListener("click", () => {
-    const api = bridge.onboardingShipping;
-    if (!api) return;
-    void api
-      .twoStageCancel()
-      .then(renderTwoStageProgress)
-      .catch((error: unknown) => {
-        const st = document.getElementById("wiz-two-stage-status");
-        if (st) st.textContent = ipcErrorText(error, "Could not cancel warmup.");
-      });
-  });
-
-  if (bridge.onboardingShipping) {
-    bridge.onboardingShipping.onTwoStageProgress(renderTwoStageProgress);
-    void bridge.onboardingShipping
-      .twoStageStatus()
-      .then(renderTwoStageProgress)
-      .catch(() => undefined);
-  }
-  element<HTMLButtonElement>("wiz-use-recommended").addEventListener("click", () => {
-    const tier = element<HTMLSelectElement>("wiz-brain-select").value;
-    void bridge
-      .downloadBrain(tier)
-      .then((view) => {
-        onView(view);
-        element("wiz-hw-reason").textContent =
-          `Downloading "${tier}" in the background — feel free to preview the avatar, test voices, or browse Settings while it finishes.`;
-        void bridge
-          .downloadStatus()
-          .then(renderDownloadProgress)
-          .catch((error: unknown) => {
-            element("wiz-hw-reason").textContent = ipcErrorText(
-              error,
-              "Could not read download status.",
-            );
-          });
+  const fetchButton = element<HTMLButtonElement>("wiz-use-recommended");
+  fetchButton.addEventListener("click", () => {
+    const note = element("wiz-hw-reason");
+    const here = space?.chosen.alreadyDownloaded === true;
+    starting = true;
+    fetchButton.disabled = true;
+    note.textContent = "";
+    void fetchBrain(chosenTier(), wantsSmallFirst())
+      .then(({ view }) => {
+        if (view) onFreshView(view);
+        if (here) showWizardStep(wizardStep + 1);
+        else note.textContent = "It goes on by itself. Let's do the rest meanwhile.";
       })
       .catch((error: unknown) => {
-        element("wiz-hw-reason").textContent = ipcErrorText(
-          error,
-          "The download could not be started.",
-        );
+        note.textContent = ipcErrorText(error, "The download could not be started.");
+      })
+      .finally(() => {
+        starting = false;
+        showOffer();
+        if (!fetchButton.hidden) return;
+        element<HTMLButtonElement>("wiz-next").focus();
       });
   });
-  const toggleDownload = (): void => {
-    const action =
-      latestDownloadStatus?.state === "paused" || latestDownloadStatus?.state === "error"
-        ? bridge.resumeBrainDownload()
-        : bridge.pauseBrainDownload();
-    void action.then(renderDownloadProgress).catch((error: unknown) => {
-      // Said beside both buttons: either may have been the one pressed.
-      const why = ipcErrorText(error, "The download did not answer.");
-      element("wiz-dl-stats").textContent = why;
-      element("banner-dl-stats").textContent = why;
-    });
-  };
-  element<HTMLButtonElement>("wiz-dl-toggle").addEventListener("click", toggleDownload);
-  element<HTMLButtonElement>("banner-dl-toggle").addEventListener("click", toggleDownload);
+
   element<HTMLButtonElement>("wiz-preview-avatar").addEventListener("click", () =>
-    bridge.previewAvatarWindow(),
-  );
-  element<HTMLButtonElement>("banner-dl-preview").addEventListener("click", () =>
     bridge.previewAvatarWindow(),
   );
   element<HTMLButtonElement>("wiz-import-avatar").addEventListener("click", () =>
     bridge.importAvatarModel(),
   );
-  bridge.onDownloadProgress(renderDownloadProgress);
-  void bridge
-    .downloadStatus()
-    .then(renderDownloadProgress)
-    .catch((error: unknown) => {
-      element("wiz-dl-stats").textContent = ipcErrorText(error, "Could not read download status.");
-    });
   element<HTMLSelectElement>("wiz-language").addEventListener("change", (event) => {
     wizardDirtyFields.add("language");
     void savePatch({
@@ -865,18 +825,18 @@ export function wireOnboarding(
   element<HTMLButtonElement>("wiz-voice-preview").addEventListener("click", () => {
     const voice = element<HTMLSelectElement>("wiz-voice").value;
     const note = element("wiz-voice-status");
-    note.textContent = `Loading "${voice}" sample…`;
+    note.textContent = "One moment.";
     void bridge
       .previewVoice(voice)
       .then((dataUri) => {
         if (!dataUri) {
-          note.textContent = "Preview file unavailable.";
+          note.textContent = "There is no sample of this voice.";
           return;
         }
         if (activePreviewAudio) activePreviewAudio.pause();
         activePreviewAudio = new Audio(dataUri);
         void activePreviewAudio.play().catch(() => {
-          note.textContent = "Could not play voice preview.";
+          note.textContent = "It could not be played.";
         });
         const plan = planHonestVoicePreview(voice, latestView?.designedVoicesReady === true);
         note.textContent = plan.statusText;
@@ -885,7 +845,7 @@ export function wireOnboarding(
         }
       })
       .catch(() => {
-        note.textContent = "Could not play voice preview.";
+        note.textContent = "It could not be played.";
       });
   });
   element<HTMLButtonElement>("wiz-audit-rerun").addEventListener("click", () =>
@@ -897,12 +857,13 @@ export function wireOnboarding(
     void savePatch({ onboardingComplete: true }).then((saved) => {
       if (saved) {
         wizardDirtyFields.clear();
+        rememberStep(null);
         closeWizardDialog();
         return;
       }
       // The reason is stamped on the page behind this window, where it cannot be seen:
       // closing here would look like finishing, and the wizard would be back at next start.
-      note.textContent = `Setup is not marked finished: ${stamped() || "the change could not be saved."}`;
+      note.textContent = `Set-up is not marked finished: ${stamped() || "the change could not be saved."}`;
     });
   });
 }

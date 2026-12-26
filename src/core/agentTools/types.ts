@@ -16,17 +16,23 @@ import type { Recall } from "../recall.ts";
 import type { PermissionRiskLevel, VisualCaptureTarget } from "../riskRules.ts";
 import type { RepairHint } from "../selfRepair/supervisor.ts";
 import type { SkillMdLoader } from "../skillMdLoader.ts";
-import type { SnapshotUndoManager, UndoResult } from "../snapshotUndo.ts";
+import type { LeftOut, SnapshotUndoManager, UndoResult } from "../snapshotUndo.ts";
 import type { TracedCall } from "../trace.ts";
 import type { TurnBudget } from "../turnBudget.ts";
 import type { TapProofTicketGate, VHarnessTurnHandle } from "../vharnessKernel.ts";
 import type { PageLink, SearchResult } from "../web.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { DetailItem } from "../../shared/ipc.ts";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 
 export interface ReplyLedger {
   /** The questions the user answered no to, as they were shown. */
   declined: Set<string>;
+  /**
+   * The same for questions about doing a thing a second time (`PolicyContext.alreadyRan`). Such
+   * a no is about that repeat only: what is still to be done is not refused with it.
+   */
+  declinedRepeats: Set<string>;
   /** A no was given to one of the tools that can do a thing in many ways; see MANY_WAYS. */
   declinedAWay: boolean;
   searches: number;
@@ -168,6 +174,8 @@ export interface ToolHost {
   snapshotBeforeChange?(req: {
     tool: string;
     paths: readonly string[];
+    /** What the change touches besides, which no copy is kept of: an undo says so. */
+    leftOut?: readonly LeftOut[];
     command?: string;
     workspace?: string;
     reason: string;
@@ -186,6 +194,8 @@ export interface ToolHost {
   nobodyToAskReply?: string;
   /** Whether this question was closed because the user spoke over it, not because they said no. */
   wasSpokenOver?(request: object): boolean;
+  /** Whether her brain runs on this PC, so that what a tool finds stays here; undefined when not known. */
+  thinksHere?(): boolean | undefined;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
   ask(
     request: RequestSummary & {
@@ -194,6 +204,7 @@ export interface ToolHost {
       risk?: PermissionRiskLevel;
       toolName?: string;
       actionPreview?: ActionPreview;
+      facts?: QuestionFacts;
     },
   ): Promise<boolean>;
   /** Called when the deterministic per-turn / per-episode approval budget trips so the loop halts cleanly. */

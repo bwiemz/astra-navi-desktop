@@ -2,6 +2,7 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
+import { APPEARANCES, DEFAULT_PAGE_LOOK, TEXT_SIZES } from "../shared/appearance.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
@@ -94,6 +95,15 @@ export const ConfigSchema = z.object({
    * "standard", "large", "xl", or the full path of any GGUF model file.
    */
   brain: z.string().default("auto"),
+  /**
+   * A better brain he asked for (`tier`) while she thinks with `meanwhile`, kept until it is
+   * here or given up, so that Settings can offer to go on after a restart. It counts only while
+   * `brain` is still `meanwhile`: any other choice of his since then stands. See `brainToCome`.
+   */
+  brainOnItsWay: z
+    .object({ tier: z.string().max(300), meanwhile: z.string().max(4096) })
+    .nullable()
+    .default(null),
   /** How much conversation she can hold in mind at once, in tokens. More uses more memory. */
   contextSize: z.number().int().min(4096).max(131072).default(16384),
   /** How long she may think to herself before answering, in tokens. 0 answers at once. */
@@ -227,6 +237,10 @@ export const ConfigSchema = z.object({
   importedPersona: ImportedPersonaConfigSchema,
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
+  /** Dark, light, or as the computer is set. Dark for everyone who has not chosen. */
+  appearance: z.enum(APPEARANCES).default(DEFAULT_PAGE_LOOK.appearance),
+  /** Size of the text in the desktop windows, in percent. */
+  textSize: z.literal(TEXT_SIZES).default(DEFAULT_PAGE_LOOK.textSize),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
   /**
@@ -255,6 +269,8 @@ export const ConfigSchema = z.object({
   goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: AvatarFramingConfigSchema,
+  /** The saved framings are measured from the ring she stands on. Absent: from an older version. */
+  avatarFramingFromRing: z.boolean().optional(),
   /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
   theseTwo: TheseTwoConfigSchema,
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
@@ -272,6 +288,8 @@ export const ConfigSchema = z.object({
   tier10: Tier10ConfigSchema,
   /** One-time migration marker for checking pre-existing `tier10.microSandbox` availability. */
   microSandboxChecked: z.boolean().default(false),
+  /** One-time migration marker for a single slot an older version saved on its own. */
+  singleSlotChecked: z.boolean().default(false),
   /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
   wave2: Wave2ConfigSchema,
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
@@ -375,16 +393,26 @@ export const ConfigSchema = z.object({
 
 export type Config = z.infer<typeof ConfigSchema>;
 
+/** The better brain he is waiting for, unless he has chosen another one since. */
+export function brainToCome({
+  brain,
+  brainOnItsWay,
+}: Pick<Config, "brain" | "brainOnItsWay">): Config["brainOnItsWay"] {
+  return brainOnItsWay?.meanwhile === brain ? brainOnItsWay : null;
+}
+
 /** The settings of a new install: those of this version, with nothing to migrate. */
 function newConfig(): Config {
   const defaults = ConfigSchema.parse({});
   return {
     ...defaults,
+    singleSlotChecked: true,
     offline: { ...defaults.offline, autoDetectDefaultOff: true },
     providers: {
       ...defaults.providers,
       anthropic: { ...defaults.providers.anthropic, claude45Migrated: true },
     },
+    avatarFramingFromRing: true,
   };
 }
 
@@ -602,6 +630,33 @@ export class ConfigStore {
       await this.update({
         microSandboxChecked: true,
         ...(bwrapOk ? {} : { tier10: { ...this.current.tier10, microSandbox: false } }),
+      });
+    }
+    // ONE-TIME: an older version wrote a single slot whenever the managed server was switched in
+    // Settings, which offers no slot count, while an unsaved setup ran two. It goes to two once;
+    // the marker is set without a one too, so that a one the owner writes later is kept.
+    if (this.current.singleSlotChecked !== true) {
+      const { inference } = this.current;
+      const managed = inference.managedLlamaServer;
+      await this.update({
+        singleSlotChecked: true,
+        ...(managed?.parallelSlots === 1
+          ? { inference: { ...inference, managedLlamaServer: { ...managed, parallelSlots: 2 } } }
+          : {}),
+      });
+    }
+    // ONE-TIME: an older version measured a character's size and place from the middle of its
+    // stage. Those numbers would put her beside the ring now, so she stands on it once; her light
+    // and outline stay, and what is saved later is kept.
+    if (this.current.avatarFramingFromRing !== true) {
+      await this.update({
+        avatarFramingFromRing: true,
+        avatarFraming: Object.fromEntries(
+          Object.entries(this.current.avatarFraming).map(([model, framing]) => [
+            model,
+            { ...framing, scale: 1, offsetX: 0, offsetY: 0 },
+          ]),
+        ),
       });
     }
     // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.

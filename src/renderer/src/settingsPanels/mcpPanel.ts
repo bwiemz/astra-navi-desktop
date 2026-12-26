@@ -221,7 +221,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
                 {
                   "id": "mcp-args",
                   "rows": "3",
-                  "placeholder": "-y&#10;@modelcontextprotocol/server-filesystem&#10;/home/you/notes"
+                  "placeholder": "-y\n@modelcontextprotocol/server-filesystem\n/home/you/notes"
                 }
               ]
             ]
@@ -539,7 +539,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
           "class": "note"
         },
         [
-          "Opt-in integration with Microsoft&rsquo;s ",
+          "Opt-in integration with Microsoft’s ",
           [
             "strong",
             null,
@@ -555,7 +555,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
               "odr.exe"
             ]
           ],
-          ", Windows 11 Build 26220+ with Experimental agentic features) and cross-OS Isolated Workspace backends. Register Astra&rsquo;s strictly read-only outbound MCP server (",
+          ", Windows 11 Build 26220+ with Experimental agentic features) and cross-OS Isolated Workspace backends. Register Astra’s strictly read-only outbound MCP server (",
           [
             "code",
             null,
@@ -579,7 +579,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
               "episodic_search"
             ]
           ],
-          " — zero secrets in manifests), discover and individually approve Windows built-in Agent Connectors (File Explorer, Windows Settings) routed through Astra&rsquo;s MCP10 dual-gate and lockfile pinning, and inspect real vs. preview Isolated Workspace isolation levels honestly across Linux, Windows, and macOS."
+          " — zero secrets in manifests), discover and individually approve Windows built-in Agent Connectors (File Explorer, Windows Settings) routed through Astra’s MCP10 dual-gate and lockfile pinning, and inspect real vs. preview Isolated Workspace isolation levels honestly across Linux, Windows, and macOS."
         ]
       ],
       " ",
@@ -726,7 +726,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
               "class": "what"
             },
             [
-              "Allow registering Astra&rsquo;s outbound MCP server in Windows ODR"
+              "Allow registering Astra’s outbound MCP server in Windows ODR"
             ]
           ],
           " ",
@@ -957,7 +957,7 @@ export const MCP_BODY_NODES: readonly PanelNode[] = [
               "class": "why"
             },
             [
-              "Off by default. Each discovered ODR connector requires explicit per-connector approval below and runs through Astra&rsquo;s MCP03 lockfile, MCP10 sequence guard, ExclusionPolicy, and Hands-Off."
+              "Off by default. Each discovered ODR connector requires explicit per-connector approval below and runs through Astra’s MCP03 lockfile, MCP10 sequence guard, ExclusionPolicy, and Hands-Off."
             ]
           ]
         ]

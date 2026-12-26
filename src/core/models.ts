@@ -17,6 +17,7 @@ import {
 import {
   listCatalogDownloadAssetsImpl,
   resolveSpeculativeDraftForModelImpl,
+  type SpeculativeDraftLaunchShape,
 } from "./models/speculativeDrafts.ts";
 import type {
   BrainChoice,
@@ -58,6 +59,10 @@ export {
   selectQuantizationForBudget,
   selectSpeculativeDraft,
 } from "./models/kvAndQuant.ts";
+export {
+  speculativeDraftVramGb,
+  type SpeculativeDraftLaunchShape,
+} from "./models/speculativeDrafts.ts";
 export {
   SignedRollingCatalogSchema,
   signRollingCatalog,
@@ -121,6 +126,8 @@ export const PINNED_SPECULATIVE_DRAFT_ASSETS: readonly PinnedSpeculativeDraftAss
     sha256: "83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f",
     spdxLicense: "Apache-2.0",
     vramGb: 2.6,
+    // Measured on the card beside this brain: 802 MiB more than without a draft.
+    smallUbatchVramGb: 1.1,
     minTotalVramGb: 10,
     recommendedDraftMax: 6,
     priority: 100,
@@ -140,6 +147,8 @@ export const PINNED_SPECULATIVE_DRAFT_ASSETS: readonly PinnedSpeculativeDraftAss
     sha256: "d9999163059b9ae0e87b0f503d76451d922b5483c981d9afae250d82804b5f0d",
     spdxLicense: "Apache-2.0",
     vramGb: 3.0,
+    // Measured on the card beside this brain: 1,458 MiB more than without a draft.
+    smallUbatchVramGb: 1.7,
     minTotalVramGb: 12,
     recommendedDraftMax: 6,
     priority: 100,
@@ -256,6 +265,8 @@ export function resolveSpeculativeDraftForModel(
     requireOnDisk?: boolean;
     allowedSpecTypes?: readonly SpeculativeDraftSpecType[];
     fileExists?: (path: string) => boolean;
+    /** How the launch would run a given draft; without it a draft counts at its larger size. */
+    launchShape?: (asset: PinnedSpeculativeDraftAsset) => SpeculativeDraftLaunchShape;
   },
 ): ResolvedSpeculativeDraftMatch | null {
   return resolveSpeculativeDraftForModelImpl(
@@ -996,6 +1007,23 @@ export function getVettedPresets(): RollingModelEntry[] {
 
 export function findCatalogEntry(presetId: string): RollingModelEntry | null {
   return ROLLING_MODEL_CATALOG.find((entry) => entry.presetId === presetId) ?? null;
+}
+
+/**
+ * The catalog model a server runs: the one `modelId` names, or the one whose file is loaded. A
+ * brain chosen by name reaches the server as a path alone, and its catalog id is not in the path.
+ */
+export function catalogModelForServer(
+  modelId: string | null | undefined,
+  modelPath: string | null | undefined,
+): BrainModel | null {
+  const named = modelId ? findCatalogEntry(modelId) : null;
+  if (named) return named.model;
+  const fileName = modelPath ? basename(modelPath).toLowerCase() : "";
+  return (
+    ROLLING_MODEL_CATALOG.find((entry) => entry.model.fileName.toLowerCase() === fileName)?.model ??
+    null
+  );
 }
 
 /** Resolves `"auto"`, a tier ID, a rolling catalog `presetId`, or an absolute `.gguf` path. */

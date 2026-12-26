@@ -1,3 +1,4 @@
+import { isBankPage } from "./bankingSites.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { matchWindows } from "./desktop.ts";
@@ -6,7 +7,6 @@ import type { PolicyContext, Verdict } from "./permissions.ts";
 import {
   CANONICAL_PASSWORD_MANAGER_APPS,
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
@@ -128,7 +128,7 @@ export function isCalmKey(keys: string): boolean {
 
 /** Why she may not work in this window, or null when she may. */
 export function forbidden(
-  window: Pick<WindowDetail, "app" | "title">,
+  window: Pick<WindowDetail, "app" | "title"> & { notABank?: boolean },
   action: OperateAction,
   ownApps: readonly string[],
   userAddress?: string,
@@ -188,10 +188,13 @@ export function pickTarget(
     ownApps.some((name) => name.toLowerCase() === window.app.toLowerCase());
   const words = (input.window ?? "").trim();
   if (words) {
-    const matches = matchWindows(
+    const fitting = matchWindows(
       windows.filter((window) => !own(window)),
       words,
     ) as WindowDetail[];
+    // Of windows that fit as well as each other, those on the screen are meant.
+    const onScreen = fitting.filter((window) => !window.minimized);
+    const matches = onScreen.length > 0 ? onScreen : fitting;
     const programs = new Set(matches.map((window) => window.app));
     if (matches.length === 0) {
       const open = [...new Set(windows.filter((w) => !own(w)).map((w) => w.app))].join(", ");
@@ -208,7 +211,6 @@ export function pickTarget(
     return (
       matches.find((window) => window.active) ??
       matches.find((window) => window.dialog && !window.minimized) ??
-      matches.find((window) => !window.minimized) ??
       (matches[0] as WindowDetail)
     );
   }
@@ -582,9 +584,9 @@ export function isSignInOrAuthUrl(rawUrl: string): boolean {
   return SIGNIN_OR_AUTH_PATH_RE.test(decodedPath) || SIGNIN_OR_AUTH_PATH_RE.test(parsed.pathname);
 }
 
-/** True when a URL points to a banking or financial origin (delegating to canonical `privacyDefaults`). */
+/** True for the address of a browser tab, or one to be opened in it, that is a bank's or financial. */
 export function isBankingOrFinancialOrigin(rawUrl: string): boolean {
-  if (isBankingUrl(rawUrl)) return true;
+  if (isBankPage(rawUrl)) return true;
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");

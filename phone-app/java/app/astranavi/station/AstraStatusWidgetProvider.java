@@ -7,16 +7,26 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.View;
 import android.widget.RemoteViews;
 
 /**
- * Pocket Astra Home-Screen Status Widget: renders Astra's live expressive face, current state
- * ("Mission running: ...", "Approval waiting (N)", "Ready", "Offline mode", "DND active"),
- * and quick tap actions (Open Station, Push-to-Talk, and one-tap Approve when an approval is pending).
+ * The home screen widget: her face, one line about what she is doing, one line about what waits,
+ * and two buttons. A question is looked at before it is answered, so the widget opens it and does
+ * not answer it.
  */
 public final class AstraStatusWidgetProvider extends AppWidgetProvider {
     static final String ACTION_WIDGET_REFRESH = "app.astranavi.station.WIDGET_REFRESH";
+    /** In dp, as in astra_status_widget.xml: what stands above and below the words, and beside them. */
+    private static final float ABOVE_AND_BELOW = 10f + 6f + 48f + 10f;
+    private static final float BESIDE = 16f + 52f + 14f + 16f;
+    /** How high a line is for its size of type. Japanese and Chinese signs need the most. */
+    private static final float LINE = 1.5f;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -33,15 +43,38 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
         CompanionStateStore.Snapshot snapshot = CompanionStateStore.read(context);
         int offlineQueued = OfflineTurnQueue.pendingCount(context);
         AstraFaceRenderer.Expression expr = AstraFaceRenderer.resolveExpression(snapshot);
-        Bitmap faceBitmap = AstraFaceRenderer.render(expr, 192);
-        String headline = AstraFaceRenderer.statusHeadline(snapshot, offlineQueued);
-        String moodBadge = AstraFaceRenderer.moodBadge(expr, snapshot);
+        Bitmap faceBitmap = AstraFaceRenderer.render(context, expr, 192);
+        String headline = AstraFaceRenderer.statusHeadline(context, snapshot, offlineQueued);
 
-        for (int appWidgetId : widgetIds) {
-            RemoteViews views = buildRemoteViews(
-                    context, appWidgetId, snapshot, faceBitmap, moodBadge, headline);
-            manager.updateAppWidget(appWidgetId, views);
+        for (int id : widgetIds) {
+            Bundle size = manager.getAppWidgetOptions(id);
+            // Turned, the phone gives it the other width and the other height.
+            RemoteViews wide =
+                    buildRemoteViews(
+                            context,
+                            id,
+                            snapshot,
+                            faceBitmap,
+                            headline,
+                            size.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH),
+                            size.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT));
+            RemoteViews high =
+                    buildRemoteViews(
+                            context,
+                            id,
+                            snapshot,
+                            faceBitmap,
+                            headline,
+                            size.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH),
+                            size.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT));
+            manager.updateAppWidget(id, new RemoteViews(wide, high));
         }
+    }
+
+    @Override
+    public void onAppWidgetOptionsChanged(
+            Context context, AppWidgetManager manager, int id, Bundle size) {
+        onUpdate(context, manager, new int[] {id});
     }
 
     static void refreshAll(Context context) {
@@ -60,23 +93,24 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
             int appWidgetId,
             CompanionStateStore.Snapshot snapshot,
             Bitmap faceBitmap,
-            String moodBadge,
-            String headline) {
+            String headline,
+            int width,
+            int height) {
         RemoteViews views =
                 new RemoteViews(context.getPackageName(), R.layout.astra_status_widget);
         views.setImageViewBitmap(R.id.widget_astra_face, faceBitmap);
-        views.setTextViewText(R.id.widget_mood_badge, moodBadge);
         views.setTextViewText(R.id.widget_status_line, headline);
 
-        String subline = buildSubline(snapshot);
+        String subline = buildSubline(context, snapshot);
         if (subline.isEmpty()) {
             views.setViewVisibility(R.id.widget_sub_line, View.GONE);
         } else {
             views.setViewVisibility(R.id.widget_sub_line, View.VISIBLE);
             views.setTextViewText(R.id.widget_sub_line, subline);
         }
+        fitWords(context, views, headline, !subline.isEmpty(), width, height);
 
-        // Open Station (or Offline Pocket Astra when unreachable)
+        // Her page, or the chat on this phone while the PC is away.
         Intent openIntent = new Intent(context, MainActivity.class);
         if (!snapshot.online) {
             openIntent.setAction(MainActivity.ACTION_OPEN_OFFLINE_CHAT);
@@ -91,7 +125,7 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
         views.setOnClickPendingIntent(R.id.widget_status_root, openPi);
         views.setOnClickPendingIntent(R.id.widget_btn_open, openPi);
 
-        // Push-to-Talk quick action
+        // Talking to her, with the microphone on.
         Intent talkIntent = new Intent(context, MainActivity.class);
         talkIntent.putExtra(MainActivity.EXTRA_START_VOICE, true);
         talkIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -103,63 +137,48 @@ public final class AstraStatusWidgetProvider extends AppWidgetProvider {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         views.setOnClickPendingIntent(R.id.widget_btn_talk, talkPi);
 
-        // Approve button (visible ONLY when a remote-approvable approval is waiting; disabled for pcOnly!)
-        boolean hasApproval =
+        // The full question is on her page; what needs the PC itself is said in the line below.
+        boolean hasQuestion =
                 snapshot.online
                         && snapshot.pendingApprovalsCount > 0
-                        && !snapshot.pendingApprovalPcOnly
-                        && snapshot.pendingApprovalId != null
-                        && snapshot.pendingApprovalId.matches("^[A-Za-z0-9_-]{16,40}$");
-        if (hasApproval) {
-            views.setViewVisibility(R.id.widget_btn_approve, View.VISIBLE);
-            views.setViewVisibility(R.id.widget_btn_refresh, View.GONE);
-            Intent approveIntent =
-                    new Intent(context, ApprovalActionReceiver.class)
-                            .setAction(ApprovalActionReceiver.ACTION_RESPOND)
-                            .putExtra(
-                                    ApprovalActionReceiver.EXTRA_APPROVAL_ID,
-                                    snapshot.pendingApprovalId)
-                            .putExtra(ApprovalActionReceiver.EXTRA_ALLOW, true)
-                            .putExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID, 0);
-            PendingIntent approvePi =
-                    PendingIntent.getBroadcast(
-                            context,
-                            appWidgetId * 10 + 3,
-                            approveIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            views.setOnClickPendingIntent(R.id.widget_btn_approve, approvePi);
-        } else {
-            views.setViewVisibility(R.id.widget_btn_approve, View.GONE);
-            views.setViewVisibility(R.id.widget_btn_refresh, View.VISIBLE);
-            Intent refreshIntent =
-                    new Intent(context, AstraStatusWidgetProvider.class)
-                            .setAction(ACTION_WIDGET_REFRESH);
-            PendingIntent refreshPi =
-                    PendingIntent.getBroadcast(
-                            context,
-                            appWidgetId * 10 + 4,
-                            refreshIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshPi);
-        }
+                        && !snapshot.pendingApprovalPcOnly;
+        views.setTextViewText(
+                R.id.widget_btn_open,
+                context.getString(hasQuestion ? R.string.action_look : R.string.widget_open_button));
         return views;
     }
 
-    private static String buildSubline(CompanionStateStore.Snapshot s) {
-        if (!s.online) {
-            return "Tap Open to chat with on-device Astra";
-        }
-        if (s.pendingApprovalsCount > 0 && s.pendingApprovalPcOnly) {
-            return s.pendingApprovalTitle.isEmpty()
-                    ? "Approve on PC only"
-                    : ("Approve on PC only · " + s.pendingApprovalTitle);
-        }
-        if (s.pendingApprovalsCount > 0 && !s.pendingApprovalTitle.isEmpty()) {
-            return s.pendingApprovalTitle;
-        }
-        if (!"unknown".equalsIgnoreCase(s.presenceState) && !s.presenceState.isEmpty()) {
-            return "Presence: " + s.presenceState;
-        }
-        return "";
+    /**
+     * Sets the words in the phone's size of type, or in the largest one in which every line is seen
+     * whole. A home screen that does not tell the size gets what fits the smallest.
+     */
+    private static void fitWords(
+            Context context, RemoteViews views, String headline, boolean two, int width, int height) {
+        // The size of type at which one line fills the height, and half of it for two lines.
+        float room = Math.max(18f, ((height > 0 ? height : 110) - ABOVE_AND_BELOW) / LINE);
+        Paint type = new Paint();
+        type.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        float wide = type.measureText(headline) / type.getTextSize();
+        float inOneLine = 0.97f * ((width > 0 ? width : 250) - BESIDE) / Math.max(wide, 1f);
+        float status = typeInDp(context, 16f);
+        float sub = Math.min(typeInDp(context, 14f), room / 2f);
+        if (two) status = Math.min(status, Math.min(Math.max(12f, inOneLine), room / 2f));
+        else status = Math.min(status, Math.max(Math.min(inOneLine, room), room / 2f));
+        boolean oneLine = two || status > room / 2f;
+        views.setInt(R.id.widget_status_line, "setMaxLines", oneLine ? 1 : 2);
+        views.setInt(R.id.widget_sub_line, "setMaxLines", status + 2f * sub <= room ? 2 : 1);
+        views.setTextViewTextSize(R.id.widget_status_line, TypedValue.COMPLEX_UNIT_DIP, status);
+        views.setTextViewTextSize(R.id.widget_sub_line, TypedValue.COMPLEX_UNIT_DIP, sub);
+    }
+
+    private static float typeInDp(Context context, float sp) {
+        DisplayMetrics display = context.getResources().getDisplayMetrics();
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, display) / display.density;
+    }
+
+    private static String buildSubline(Context context, CompanionStateStore.Snapshot s) {
+        if (!s.online || s.pendingApprovalsCount == 0) return "";
+        if (s.pendingApprovalPcOnly) return context.getString(R.string.approval_pc_only_badge);
+        return s.pendingApprovalTitle;
     }
 }

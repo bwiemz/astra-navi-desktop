@@ -11,6 +11,9 @@ import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
+import { kindOfState } from "./runtimeTruth/deviceStates.ts";
+import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
   NO_VERIFIED_MEMORY_SENTINEL as NO_VERIFIED_MEMORY_SENTINEL_IMPL,
   shouldAbstainMemoryRecall as shouldAbstainMemoryRecallImpl,
@@ -23,9 +26,12 @@ import {
 } from "./runtimeTruth/receiptEvidence.ts";
 import {
   GUARD_LINES,
+  backedByItsWords,
   formatClaimLabel,
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
+  onlyLooked,
+  unsettledFailures,
 } from "./runtimeTruth/receiptMatching.ts";
 import {
   ZERO_TOOL_EXECUTION_PREMISE as ZERO_TOOL_EXECUTION_PREMISE_IMPL,
@@ -36,6 +42,7 @@ import {
   isZeroToolActionCandidateSentence as isZeroToolActionCandidateSentenceImpl,
   selectRelevantEvidenceForClaim as selectRelevantEvidenceForClaimImpl,
 } from "./runtimeTruth/sentenceClassifier.ts";
+import { shownOtherwise, unbackedStateIn } from "./runtimeTruth/stateClaims.ts";
 import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
@@ -45,6 +52,7 @@ import type {
   GuardLines,
   OnnxSpanVerifierAdapter,
   PostConditionAssertion,
+  ReceiptActionKind,
   SpanVerificationResult,
   UngroundedSpan,
   VerifiedToolReceipt,
@@ -167,6 +175,12 @@ export async function verifyFileWritePostCondition(input: {
 
 // ─── 4. Zero-VRAM CPU Span Verifier ─────────────────────────────────────────────
 
+export interface SpanCheckOptions {
+  priorReadReceipts?: readonly VerifiedToolReceipt[];
+  /** What he asked for: "Wi-Fi is off" after "turn off the Wi-Fi" says that she did it. */
+  request?: string;
+}
+
 /**
  * Zero-VRAM CPU Span Verifier enforcing evidence-matched "No Receipt, No Claim" against turn
  * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-1`/`P0-2`).
@@ -188,7 +202,7 @@ export class CpuSpanVerifier {
   verifySync(
     reply: string,
     receipts: readonly VerifiedToolReceipt[],
-    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
+    options?: SpanCheckOptions,
   ): SpanVerificationResult {
     const started = performance.now();
     const priorReadReceipts = options?.priorReadReceipts;
@@ -208,20 +222,67 @@ export class CpuSpanVerifier {
       verifiedReceipts.length > 0 &&
       verifiedReceipts.every((r) => {
         const kinds = inferReceiptActionKinds(r);
-        return kinds.length > 0 && kinds.every((k) => k === "read_only" || k === "file_read");
+        // What was done to her own list of reminders is known, and is no change to anything else.
+        return kinds.includes("read_only") || r.tool === "reminders" || (kinds.length > 0 && kinds.every((k) => k === "file_read"));
       });
     const executedToolsSummary = [
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
     ].join(", ");
     let hasFailedSuccessClaim = false;
+    // How a thing is now is no claim, except right after the call that was to make it so failed.
+    const failedChanges = unsettledFailures(receipts);
+    const nothingElseDone = verifiedReceipts.every(onlyLooked);
+    const broughtAbout = verifiedReceipts.flatMap((r) => r.meantStates ?? []);
 
-    for (const item of sentences) {
+    for (const [index, item] of sentences.entries()) {
+      const falseState =
+        failedChanges
+          .map((failed) => falseStateAfter(item.sentence, failed, nothingElseDone, broughtAbout))
+          .find(Boolean) ?? falseNewsAfter(item.sentence, broughtAbout);
+      const unbacked = falseState
+        ? undefined
+        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts) ??
+          shownOtherwise(item.sentence, verifiedReceipts));
+      if (unbacked !== undefined) {
+        const claim: ExtractedCompletionClaim = { kind: kindOfState(unbacked) ?? "command", targets: [], states: [unbacked] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Reported ${unbacked} as done though no call brought it about or showed it.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
+      if (falseState) {
+        const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Reported ${falseState.label} as in effect though no call brought it about.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
       if (!item.verifiable) {
         banterSentenceCount += 1;
         continue;
       }
       if (item.kind === "action_claim") {
-        const { positiveClauses } = analyzeSentenceClauses(item.sentence);
+        const positiveClauses = analyzeSentenceClauses(item.sentence).positiveClauses.flatMap((entry) => {
+          const seen = (kinds: readonly ReceiptActionKind[], targets?: readonly string[]): boolean =>
+            reportsWhatWasSeen(entry.clause.text, kinds, receipts, targets);
+          if (entry.claims.length === 0) return seen([]) ? [] : [entry];
+          const claims = entry.claims.filter((c) => !seen([c.kind, ...(c.acceptableKinds ?? [])], c.targets));
+          return claims.length === 0 ? [] : [{ ...entry, claims }];
+        });
         if (positiveClauses.length > 0) {
           const sentenceRequiresSuccess = positiveClauses.some((entry) =>
             entry.claims.length === 0
@@ -249,7 +310,7 @@ export class CpuSpanVerifier {
                   claim.kind === "file_read" && priorReadReceipts && priorReadReceipts.length > 0
                     ? [...receipts, ...priorReadReceipts]
                     : receipts;
-                const match = matchClaimAgainstReceipts(candidateReceipts, claim);
+                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text);
                 if (!match.matched) {
                   const unverified = match.unverifiedClaim ?? claim;
                   unmatchedClaims.push(unverified);
@@ -269,7 +330,11 @@ export class CpuSpanVerifier {
                   receipts.length === 0
                     ? "Claimed completed action with zero executed tool receipts."
                     : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`;
-              } else if (allVerifiedReadOnly && MUTATION_VERB_RE.test(entry.clause.text)) {
+              } else if (
+                allVerifiedReadOnly &&
+                MUTATION_VERB_RE.test(entry.clause.text) &&
+                !backedByItsWords(entry.clause.text, verifiedReceipts)
+              ) {
                 genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
               }
             }
@@ -369,7 +434,7 @@ export class CpuSpanVerifier {
     reply: string,
     receipts: readonly VerifiedToolReceipt[],
     evidenceText?: string,
-    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
+    options?: SpanCheckOptions,
   ): Promise<SpanVerificationResult> {
     const base = this.verifySync(reply, receipts, options);
     const trimmedEvidence = evidenceText?.trim() ?? "";

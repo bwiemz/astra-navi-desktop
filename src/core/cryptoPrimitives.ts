@@ -27,6 +27,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { isDatabaseOpenHere } from "./databasesOpenHere.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurablySync } from "./durableFile.ts";
 import { openNoFollow, openNoFollowSync } from "./noFollowOpen.ts";
@@ -1185,8 +1186,9 @@ export const NON_ESSENTIAL_RECOVERABLE_SEALED_FILES: ReadonlySet<string> = new S
   "skill-dgm-archive.enc",
   "durable-execution.enc",
   "durable-htn-missions.enc",
+  "journal.enc",
   "worker-copies.enc",
-  "learner-journal.enc",
+  "forget-later.enc",
   "visual-episodic-thumbs.enc",
   "memory-os.enc",
   "project-knowledge-graph.enc",
@@ -1487,6 +1489,14 @@ export function hasSqliteWalHeader(walPath: string): boolean {
   }
 }
 
+/** How long a look at a database that is open here waits for whoever holds it for a moment. */
+const OPEN_HERE_WAIT_MS = 5_000;
+
+/**
+ * Lets `fn` read the database at `dbPath`, with what its write-ahead log holds, and changes
+ * neither it nor its side files. One that this process has open is read where it is, any other
+ * with a log from a copy.
+ */
 export function withSqliteProbeHandle<T>(
   dbPath: string,
   fn: (db: DatabaseSync) => T,
@@ -1614,6 +1624,23 @@ export function withSqliteProbeHandle<T>(
     } finally {
       try {
         db?.close();
+      } catch {
+        // ignore close errors during read-only probe
+      }
+    }
+  }
+
+  if (isDatabaseOpenHere(dbPath)) {
+    // The side files are this process's own: another connection reads all that is committed.
+    let live: DatabaseSync | null = null;
+    try {
+      live = new DatabaseSync(dbPath, { readOnly: true, timeout: OPEN_HERE_WAIT_MS });
+      return { ok: true, value: fn(live), hadWal: true, empty: false };
+    } catch (error) {
+      return { ok: false, error, hadWal: true, empty: false };
+    } finally {
+      try {
+        live?.close();
       } catch {
         // ignore close errors during read-only probe
       }

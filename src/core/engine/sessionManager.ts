@@ -290,6 +290,33 @@ export function setHistory(host: SessionManagerHost, items: ChatHistoryItem[]): 
   }
 }
 
+/** Adds `items` to this PC's conversation only; see `LocalEngine.appendLocalHistory`. */
+export function appendLocalHistory(
+  host: SessionManagerHost,
+  items: readonly ChatHistoryItem[],
+): number {
+  const isolated =
+    (host.getRoutedSession() !== null &&
+      !host.isRoutedStale() &&
+      host.isRoutedSessionWasIsolated()) ||
+    (host.getRemoteSession() !== null &&
+      !host.isRemoteStale() &&
+      host.isRemoteSessionWasIsolated());
+  if (!isolated) {
+    const before = getHistory(host);
+    setHistory(host, [...before, ...items]);
+    return before.length;
+  }
+  const before = host.getHistoryRef();
+  host.setHistoryRef([...before, ...items]);
+  const loaded = host.getLoaded();
+  if (loaded && !loaded.stale) {
+    const system = loaded.session.getChatHistory().filter((item) => item.type === "system");
+    loaded.session.setChatHistory([...system, ...host.getHistoryRef()]);
+  }
+  return before.length;
+}
+
 /**
  * Prepends recovered disk conversation history to the local history store ONLY, without
  * injecting unconsented earlier exchanges into an active isolated off-machine (cloud or
@@ -796,7 +823,10 @@ export async function openChatSession(
         return nextRouted.session;
       } else {
         const loaded = host.getLoaded();
-        if (loaded) {
+        // On her own model in this process the routed session talks through the loaded one.
+        const onLoaded =
+          route.adapter.id === "local-llama" && route.adapter.locality !== "local-loopback";
+        if (loaded && !onLoaded) {
           if (!loaded.stale) loaded.session.dispose?.();
           loaded.stale = true;
         }

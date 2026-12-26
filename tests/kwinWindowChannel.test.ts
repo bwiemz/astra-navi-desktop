@@ -280,6 +280,26 @@ describe.runIf(shouldRunPrivateBus())("reading windows from KWin over the sessio
     for (const script of kwin.scripts) expect(script).not.toMatch(/\bprint\s*\(|console\./);
   }, testLimit(30_000));
 
+  it("keeps windows of another virtual desktop in the list, marked as not showing", async () => {
+    // Above Kate in the pile and over the same spot, but on a desktop that is not showing.
+    const away: FakeWindow = {
+      ...KONSOLE,
+      frameGeometry: { x: 0, y: 0, width: 900, height: 700 },
+      onOtherDesktop: true,
+    };
+    kwin = await startKwinStandIn(bus.address, [KATE, away], { activeId: KATE.internalId });
+    const dir = await scriptDir();
+    const listed = await listWindows(dir, { env: kde() });
+    expect(listed.map((w) => [w.app, w.minimized, w.otherWorkspace])).toEqual([
+      ["org.kde.kate", false, undefined],
+      ["org.kde.konsole", true, true],
+    ]);
+    const layout = await desktopLayout(dir, { env: kde() });
+    expect(layout.windows.map((w) => w.otherWorkspace)).toEqual([undefined, true]);
+    expect((await windowAt(dir, 100, 100, { env: kde() }))?.app).toBe("org.kde.kate");
+    expect(kwin.printed).toEqual([]);
+  }, testLimit(30_000));
+
   it("carries each window's client-area origin, and drops a window whose origin is not a number", async () => {
     const framed: FakeWindow = {
       ...KATE,

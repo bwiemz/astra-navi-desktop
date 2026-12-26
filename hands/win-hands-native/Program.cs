@@ -141,7 +141,8 @@ internal sealed record WindowRectItem(
     int x,
     int y,
     int width,
-    int height);
+    int height,
+    bool seeThrough);
 
 internal sealed record DesktopLayoutResult(
     WindowRectItem[] windows,
@@ -1129,6 +1130,18 @@ internal static partial class Win32Bridge
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr hWnd, int index);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint colorKey, out byte alpha, out uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowRgnBox(IntPtr hWnd, out RECT box);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hWnd, uint attribute, out int value, int size);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, char[] text, int count);
 
@@ -1953,6 +1966,53 @@ internal static partial class Win32Bridge
         }
     }
 
+    /// <summary>
+    /// Whether a window is open but not drawn: a suspended store app, or one on another virtual
+    /// desktop. <c>IsWindowVisible</c> is true for these.
+    /// </summary>
+    private static bool IsCloaked(IntPtr hwnd)
+    {
+        try
+        {
+            const uint DwmwaCloaked = 14;
+            return DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether what lies beneath a window may be on show through it. Game and driver overlays are
+    /// listed like any window, often as big as the screen. Only a framed window that Windows itself
+    /// paints solid certainly hides what it covers; when that cannot be told, the answer is yes.
+    /// </summary>
+    private static bool MayBeSeenThrough(IntPtr hwnd)
+    {
+        const int GwlStyle = -16, GwlExStyle = -20;
+        const int WsCaption = 0x00C00000, WsThickFrame = 0x00040000;
+        const int WsExTransparent = 0x20, WsExLayered = 0x80000, WsExNoRedirectionBitmap = 0x200000;
+        const int ComplexRegion = 3;
+        const uint LwaAlpha = 2;
+        try
+        {
+            if ((GetWindowLong(hwnd, GwlStyle) & (WsCaption | WsThickFrame)) == 0) return true;
+            int style = GetWindowLong(hwnd, GwlExStyle);
+            if ((style & (WsExTransparent | WsExNoRedirectionBitmap)) != 0) return true;
+            if (GetWindowRgnBox(hwnd, out _) == ComplexRegion) return true;
+            if ((style & WsExLayered) == 0) return false;
+            bool solid = GetLayeredWindowAttributes(hwnd, out _, out byte alpha, out uint flags)
+                && flags == LwaAlpha
+                && alpha == 255;
+            return !solid;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private static string HandleLayout()
     {
         var fg = GetForegroundWindow();
@@ -1986,7 +2046,7 @@ internal static partial class Win32Bridge
                 new string(titleBuf, 0, len),
                 TryProcessName((int)pid),
                 hwnd == fg,
-                IsIconic(hwnd),
+                IsIconic(hwnd) || IsCloaked(hwnd),
                 (int)pid,
                 false,
                 false,
@@ -1994,7 +2054,8 @@ internal static partial class Win32Bridge
                 rect.Left,
                 rect.Top,
                 w,
-                h));
+                h,
+                MayBeSeenThrough(hwnd)));
             return true;
         }, IntPtr.Zero);
 

@@ -20,6 +20,7 @@ import type { HoldEnd } from "../shared/ipc.ts";
 import type { WhiteBoxTurnProbeEventView } from "../shared/v90WhiteBoxProbesIpc.ts";
 import type { TurnInferenceTelemetry } from "./ttcRouter.ts";
 import type { TurnBudgetKind } from "./turnBudget.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /** How a tool call ended, as the gate recorded it. */
 export type CallOutcome = "done" | "failed" | "declined" | "refused";
@@ -309,6 +310,27 @@ export class TraceKeeper {
   clear(): void {
     this.kept.length = 0;
   }
+
+  readonly words: WordsKept = listOfWords<TurnTrace>({
+    all: () => this.kept,
+    words: traceWords,
+    tools: traceTools,
+    at: (trace) => trace.at,
+    remove: (gone) => {
+      this.kept.splice(0, this.kept.length, ...this.kept.filter((trace) => !gone.has(trace)));
+    },
+  });
+}
+
+/** What was said in a reply, or given to a tool or back by one, as its record has it. */
+export function traceWords(trace: TurnTrace): string[] {
+  const { said = "", heardRaw = "", reply = "", calls = [] } = trace as Partial<TurnTrace>;
+  return [said, heardRaw, reply, ...calls.flatMap((call) => [call.input, call.result])];
+}
+
+/** The tools used in a reply, whose names can be ones he gave. */
+export function traceTools(trace: TurnTrace): string[] {
+  return ((trace as Partial<TurnTrace>).calls ?? []).map((call) => call.tool);
 }
 
 // ---------------------------------------------------------------- for the page that shows them
