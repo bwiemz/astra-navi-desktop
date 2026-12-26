@@ -192,6 +192,8 @@ export async function runUndo(
 
 type Verdict = "go" | "wait" | { because: KeptBecause };
 
+const CHANGED_AGAIN = "It was changed again right after it was put back.";
+
 const KEPT: Record<KeptBecause, string> = {
   taken: "Something else stands at its old place now, so it stays: it may be the only one left.",
   changed: "What it was before was changed since, so it stays: it may be the only one left.",
@@ -283,16 +285,9 @@ class UndoRun {
     const looks = await looksAt(back.map(([place]) => place.path));
     for (const [index, [{ path }, look]] of back.entries()) {
       const now = looks[index];
-      if (
-        now &&
-        !(now instanceof Error) &&
-        now.mtimeNs === look.mtimeNs &&
-        now.size === look.size
-      ) {
-        continue;
-      }
+      if (now && !(now instanceof Error) && sameText(now, look)) continue;
       this.restored.delete(path);
-      this.leave(path, "It was changed again right after it was put back.", "changed");
+      this.leave(path, CHANGED_AGAIN, "changed");
     }
     return {
       restored: [...this.restored],
@@ -516,10 +511,11 @@ class UndoRun {
       throw error;
     }
     this.ready.delete(put.was);
-    await this.isBack(put);
+    await this.isBack(put, seen.look);
   }
 
-  private async isBack(put: PutBack): Promise<void> {
+  /** Looks at what came back: `made` is how its file was before it took its place. */
+  private async isBack(put: PutBack, made: Look | null = null): Promise<void> {
     const { path, files, was, from, marks } = put;
     if (from && was.before?.kind === "file" && from.now && !sameMarks(from.now.look, marks)) {
       await this.marks(path, { mode: marks.mode, owner: marks.owner });
@@ -533,9 +529,15 @@ class UndoRun {
         this.leave(file, "It is not there after it was put back.", "unsafe");
         continue;
       }
+      this.done.add(file);
+      const moved = from && this.plan.places.get(from.path + file.slice(path.length))?.now?.look;
+      const came = moved ?? made;
+      if (came && !sameText(look, came)) {
+        this.leave(file, CHANGED_AGAIN, "changed");
+        continue;
+      }
       if (look.kind === "file") this.standing.set(place, look);
       this.restored.add(file);
-      this.done.add(file);
     }
     this.done.add(path);
     if (from) this.done.add(from.path);
@@ -820,6 +822,9 @@ function shaLeft({ after }: Place): string | undefined {
   const print = after?.print;
   return typeof print === "string" && !print.startsWith("disk ") ? print : undefined;
 }
+
+/** As far as size and date tell: a move from one name to another keeps both. */
+const sameText = (a: Look, b: Look): boolean => a.size === b.size && a.mtimeNs === b.mtimeNs;
 
 /** One file with one name, seen twice: on some disks `A` and `a` are the same entry. */
 const sameEntryAs = (a: Look, b: Look): boolean =>

@@ -369,6 +369,21 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       expect(names(result)).toEqual(["a.txt"]);
     });
 
+    it("and says so of what he wrote into a file on its way back in a folder", async () => {
+      for (const n of ["1", "2", "3"]) await put(`album/${n}.txt`, `text ${n}`);
+      const id = await hers(["album", "moved"], () => rename(at("album"), at("moved")));
+      const result = await meanwhile(id, () => appendFileSync(at("moved/2.txt"), " and HIS"));
+      expect(everything()).toEqual({
+        "album/": "",
+        "album/1.txt": "text 1",
+        "album/2.txt": "text 2 and HIS",
+        "album/3.txt": "text 3",
+      });
+      expect(result.skippedPaths).toMatchObject([{ path: at("album/2.txt"), why: "changed" }]);
+      expect(result.ok).toBe(false);
+      expect(result.restoredPaths).toHaveLength(2);
+    });
+
     it("and keeps a new folder that he saved something in", async () => {
       const id = await hers(["fresh"], () => put("fresh/hers.txt", "HERS"));
       const result = await meanwhile(id, () => writeFileSync(at("fresh/his.txt"), "HIS"));
