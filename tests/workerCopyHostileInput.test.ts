@@ -494,12 +494,14 @@ describe("git settings that a worker changed in the project", () => {
     const withoutHooks: string[] = [];
     let copy = "";
     const mgr = manager((args, options) => {
-      const name = ["worktree", "merge", "update-ref", "branch"].find((one) => args.includes(one));
+      const name = ["worktree", "reset", "merge", "update-ref", "branch"].find((one) =>
+        args.includes(one),
+      );
       if (name !== undefined && !args.includes("remove") && !args.includes("--no-ff")) {
         // A git folder of our own has settings of its own, and those name none.
         const { GIT_DIR: own, GIT_OBJECT_DIRECTORY: objects } = options.env ?? {};
         const off = own && objects
-          ? !/hook/i.test(readFileSync(join(own, "config"), "utf8"))
+          ? !/^\[hook /im.test(readFileSync(join(own, "config"), "utf8"))
           : Object.values(options.env ?? {}).includes("hook.of the = worker's.enabled");
         (off ? withoutHooks : callsWithHooks).push(name);
         // Written meanwhile, so the copy stays, and is told what was merged.
@@ -511,18 +513,47 @@ describe("git settings that a worker changed in the project", () => {
     copy = first.worktreePath;
     writeFileSync(join(copy, "app.txt"), "hello v2\n");
     expect(callsWithHooks.splice(0)).toEqual(["worktree"]);
-    // Git from 2.54 on starts these; the switch for a whole event came later.
+    expect(withoutHooks.splice(0)).toEqual(["reset"]);
+    // Git from 2.54 on starts these; the switch for a whole event came later, and counts no more
+    // once a hook has the event's name.
     const section = "hook.of the = worker's";
     git(repo, "config", `${section}.command`, trap.command("hook"));
     for (const event of ["reference-transaction", "post-checkout", "post-merge", "post-index-change"])
       git(repo, "config", "--add", `${section}.event`, event);
+    git(repo, "config", "hook.reference-transaction.command", trap.command("like the event"));
     expect(await approveAndMerge(mgr, "first")).toMatchObject({ merged: true, cleanedUp: false });
     expect((await mgr.inspectWorktreeDiff("first")).changedFiles).toEqual(["late.txt"]);
     expect(await mgr.cleanupWorktree("first")).toMatchObject({ deletedBranch: true });
     await mgr.createWorktree({ missionId: "second", repoPath: repo });
     expect(callsWithHooks).toEqual([]);
-    expect(withoutHooks).toEqual(["merge", "update-ref", "update-ref", "branch", "worktree"]);
+    expect(withoutHooks).toEqual([
+      "merge",
+      "update-ref",
+      "update-ref",
+      "branch",
+      "worktree",
+      "reset",
+    ]);
     expect(trap.ran()).toEqual([]);
+  }, testLimit(40_000));
+
+  it("moves no branch while one of them has a name that can't be switched off", async () => {
+    const { repo, manager } = await makeRig();
+    const trap = makeTrap(dirname(repo));
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "bytes", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
+    const config = join(repo, ".git", "config");
+    const before = readFileSync(config);
+    const lines = `"]\n\tcommand = ${JSON.stringify(trap.command("hook"))}\n\tevent = reference-transaction\n[hook "reference-transaction"]\n\tcommand = true\n`;
+    writeFileSync(config, Buffer.concat([before, Buffer.from('[hook "\xff', "latin1"), Buffer.from(lines)]));
+    const says = /hook whose name is not readable text.*Take its lines out of the file "\.git\/config"/s;
+    expect((await approveAndMerge(mgr, "bytes")).reason).toMatch(says);
+    await expect(mgr.createWorktree({ missionId: "next", repoPath: repo })).rejects.toThrow(says);
+    expect(trap.ran()).toEqual([]);
+    writeFileSync(config, before);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect((await approveAndMerge(mgr, "bytes")).merged).toBe(true);
   }, testLimit(40_000));
 
   it("merges two sides of a file as the project says, but with no program the worker named", async () => {

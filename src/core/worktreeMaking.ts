@@ -5,9 +5,12 @@ import { makeOwnRepository, sparseCheckoutOf, withViewDir } from "./worktreeOwnR
 import { recordOfCopy, type NewCopySettings } from "./worktreeRecords.ts";
 import { filtersInPlace, hooksOff } from "./worktreeSettings.ts";
 
-/** Settings that only make sense in the git folder they were set for. */
+/**
+ * Settings that only make sense in the git folder they were set for, and hooks: none is run here,
+ * and git stops at one that has an event left but no command.
+ */
 const OF_ITS_FOLDER =
-  /^(?:core\.(?:bare|worktree)|extensions\.worktreeconfig|include(?:if\..+)?\.path)$/is;
+  /^(?:core\.(?:bare|worktree)|extensions\.worktreeconfig|include(?:if\..+)?\.path|hook\..+)$/is;
 
 /**
  * Makes a worker's copy: a worktree of the project, on a branch of its own. An earlier worker may

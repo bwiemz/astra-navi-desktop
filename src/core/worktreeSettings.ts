@@ -255,14 +255,21 @@ export function asEnvironment(
 }
 
 /**
- * Each hook that settings name, switched off by its own name: some versions of git take hooks from
- * there, but don't know the switch for all hooks of an event that every call has (`runGit`).
+ * Each hook that settings name, switched off by its own name. Every call has the switch for all
+ * hooks of an event as well (`runGit`), but git before 2.56 doesn't know that one, and no version
+ * goes by it once a hook is named like the event.
  */
 function noHooks(now: readonly GitSetting[]): Array<[string, string]> {
   const names = now.map(({ key }) => key.match(/^hook\.(.+)\.(?:command|event)$/s)?.[1]);
-  return [...new Set(names)].flatMap((name): Array<[string, string]> =>
-    name === undefined ? [] : [[`hook.${name}.enabled`, "false"]],
-  );
+  return [...new Set(names)].flatMap((name): Array<[string, string]> => {
+    if (name === undefined) return [];
+    // Git compares names byte for byte, and those of this one are lost: it would not be switched off.
+    if (name.includes("\ufffd"))
+      throw new Error(
+        `The git settings of this project have a hook whose name is not readable text (hook "${name}"), so it can't be switched off here. If you did not set it, a worker may have. Take its lines out of the file ".git/config" of the project, then try again.`,
+      );
+    return [[`hook.${name}.enabled`, "false"]];
+  });
 }
 
 /** For a call that moves or deletes a branch, and does nothing else that starts a program. */
