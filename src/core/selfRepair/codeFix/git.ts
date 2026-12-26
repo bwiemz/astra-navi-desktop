@@ -4,13 +4,14 @@ import { realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { withGitSafetySettings } from "../../gitRepoSafety.ts";
+import { noHooksFolder } from "../../worktreeGit.ts";
 
 /** Same three flags as `missionWorktree.ts`: no fsmonitor, no hooks, no external transport. */
 export const CODE_FIX_GIT_FLAGS: readonly string[] = [
   "-c",
   "core.fsmonitor=false",
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${noHooksFolder(process.platform, process.execPath)}`,
   "-c",
   "protocol.ext.allow=never",
 ];

@@ -382,6 +382,19 @@ describe("more than was done", () => {
     }
   });
 
+  it("is told as what the calendar did, not as a reminder", async () => {
+    const changed = traced(["mcp:google_calendar.update_event", { eventId: "ev2" }, '{"id":"ev2"}']);
+    const removed = traced(["mcp:google_calendar.delete_event", { eventId: "ev2" }, '{"ok":true}']);
+    for (const [call, told] of [
+      [changed, /updated the calendar/],
+      [removed, /removed 1 calendar entry/],
+    ] as const) {
+      const reply = await typed([call], buildToolReceiptsFromCalls([call]), "I restarted Jellyfin and updated it.");
+      expect(reply).toMatch(told);
+      expect(reply).not.toMatch(/reminder/);
+    }
+  });
+
   it("is all of them where the list had only one", async () => {
     const calls = [listed("r1"), cancelled("r1")];
     const said = "I deleted all your reminders.";

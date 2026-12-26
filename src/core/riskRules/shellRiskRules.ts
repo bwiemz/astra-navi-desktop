@@ -31,13 +31,14 @@ import {
 } from "./shared.ts";
 import {
   extractShellInterpreterScript,
-  extractUnwrappedPipelines,
   extractUnwrappedTokenLists,
   normalizeShellForPreview,
   parseShellTokens,
   parseWrapperInvocation,
   renderNormalizedTokens,
+  ScriptBudget,
   splitRawShellSegments,
+  unwrappedPipelines,
   unwrapShellTokens,
 } from "./shellUnwrap.ts";
 
@@ -1192,8 +1193,8 @@ function stageUsesAnyVerb(stageText: string, verbSet: ReadonlySet<string>): bool
 }
 
 function scriptUsesAnyVerb(script: string, verbSet: ReadonlySet<string>): boolean {
-  const pipelines = extractUnwrappedPipelines(script);
-  for (const pipeline of pipelines) {
+  const budget = new ScriptBudget();
+  for (const pipeline of unwrappedPipelines(script, budget)) {
     for (const stageVariants of pipeline) {
       for (const tokens of stageVariants) {
         if (tokens.length > 0 && verbSet.has(baseCmdVerb(tokens[0]?.value ?? ""))) {
@@ -1202,7 +1203,8 @@ function scriptUsesAnyVerb(script: string, verbSet: ReadonlySet<string>): boolea
       }
     }
   }
-  return false;
+  // What was not followed to its end may well use one.
+  return budget.left === 0;
 }
 
 async function isDangerousCommand(
@@ -1240,12 +1242,12 @@ async function isDangerousCommand(
     }
   }
 
-  const pipelines = extractUnwrappedPipelines(rawCommand);
   let sawDownloadToFile = false;
   let sawMkfifo = false;
   let sawNetcat = false;
   let sawInteractiveShell = false;
-  for (const pipeline of pipelines) {
+  const budget = new ScriptBudget();
+  for (const pipeline of unwrappedPipelines(rawCommand, budget)) {
     let sawDownloaderInPipeline = false;
     let sawDangerousDataSubInPipeline = false;
     let pipelineHasNetcat = false;
@@ -1336,7 +1338,8 @@ async function isDangerousCommand(
   if (sawMkfifo && (sawNetcat || sawInteractiveShell)) {
     return true;
   }
-  return false;
+  // What was not followed to its end is taken for the worst.
+  return budget.left === 0;
 }
 
 export async function classifyCommand(

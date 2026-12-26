@@ -21,10 +21,73 @@ export interface NamedInScript {
 /** No name or line in a script is longer than what is looked at of it. */
 const MAX_TEXT = 320;
 const MAX_WORDS = 24;
-const QUOTED = /(["'`])((?:(?!\1)[^\\\r\n]|\\.){1,320})\1/g;
 /** What goes through the folder it is given, or through the one the script runs in. */
 const WALKING = /(?:walk|dir|glob|path|tree|find|files)\w*\(\s*$/i;
-const WALKING_HERE = /(?:walk|dir|glob|tree|find|files)\w*\(\s*\)/i;
+const WALKING_HERE = /walk|dir|glob|tree|find|files/i;
+/** A call without arguments, looked for from the first letter of its name alone. */
+const CALLS = /(?<!\w)(\w+)\(\s*\)/g;
+
+/** A text in quotes, by the places of these. */
+interface Quoted {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/** What cannot be reached from here: it is further than any text in quotes is long. */
+const TOO_FAR = MAX_TEXT + 1;
+const NOWHERE = new Int32Array(6).fill(TOO_FAR);
+/** With one of these behind it, or nothing, a backslash escapes no letter. */
+const LINE_END = /^[\n\r\u2028\u2029]?$/;
+
+/**
+ * The texts in quotes on one line each, none longer than `MAX_TEXT` letters: from its first quote
+ * to the next one of the same kind that has no backslash in front of it. It is gone through from
+ * its end, as only then each quote is known to have an end without looking for it again.
+ */
+export function quotedIn(script: string): Quoted[] {
+  // How far the next quote of each kind is, in letters, and behind these where it is: from here,
+  // and from one and two letters further on. An escaped letter counts as one with its backslash.
+  let here = new Int32Array(6).fill(TOO_FAR);
+  let next = new Int32Array(6).fill(TOO_FAR);
+  let second = new Int32Array(6).fill(TOO_FAR);
+  const from: number[] = [];
+  const to: number[] = [];
+  for (let at = script.length - 1; at >= 0; at -= 1) {
+    const char = script.charCodeAt(at);
+    const kind = char === 0x22 ? 0 : char === 0x27 ? 1 : char === 0x60 ? 2 : -1;
+    let after = next;
+    if (char === 0x5c) after = LINE_END.test(script[at + 1] ?? "") ? NOWHERE : second;
+    else if (char === 0x0a || char === 0x0d) after = NOWHERE;
+    for (let one = 0; one < 3; one += 1) {
+      const far = after[one] ?? TOO_FAR;
+      here[one] = far < TOO_FAR ? far + 1 : TOO_FAR;
+      here[one + 3] = after[one + 3] ?? 0;
+    }
+    if (kind !== -1) {
+      const far = next[kind] ?? TOO_FAR;
+      if (far > 0 && far < TOO_FAR) {
+        from.push(at);
+        to.push(next[kind + 3] ?? 0);
+      }
+      here[kind] = 0;
+      here[kind + 3] = at;
+    }
+    const last = second;
+    second = next;
+    next = here;
+    here = last;
+  }
+  const found: Quoted[] = [];
+  let past = -1;
+  for (let index = from.length - 1; index >= 0; index -= 1) {
+    const [start = 0, end = 0] = [from[index], to[index]];
+    if (start <= past) continue;
+    past = end;
+    found.push({ from: start, to: end, text: script.slice(start + 1, end) });
+  }
+  return found;
+}
 
 /** Programs whose arguments or input are a script. */
 export function runsScripts(verb: string): boolean {
@@ -36,7 +99,7 @@ export function mayAct(args: readonly string[]): boolean {
   return args.some(
     (arg) =>
       /^-(?:f|-file)/.test(arg) ||
-      /\bsystem\b|\bgetline\b|(?<!\|)\|(?!\|)|\bprint[^;}]*>/.test(arg) ||
+      /\bsystem\b|\bgetline\b|(?<!\|)\|(?!\|)|\bprint(?:(?!\bprint)[^;}])*>/.test(arg) ||
       /(?:^|[\s;{}!/$\d])[ewW](?:\s|$)|[/|,#:@][gpImM\d]*e[gpImM\d]*(?:[\s;}]|$)/.test(arg),
   );
 }
@@ -93,26 +156,29 @@ export function commandLinesIn(text: string): string[] {
 }
 
 /** The texts in quotes that read like that: what a program in another language may have run. */
-export function commandLinesQuotedIn(text: string): string[] {
-  const quoted = [...text.matchAll(QUOTED)].map((match) => match[2] ?? "");
-  return quoted.filter((one) => /\s/.test(one) && hasCall(one));
+export function commandLinesQuotedIn(text: string, quoted = quotedIn(text)): string[] {
+  return quoted.map((one) => one.text).filter((one) => /\s/.test(one) && hasCall(one));
 }
 
 export function namedInScript(verb: string, script: string): NamedInScript {
+  const quoted = quotedIn(script);
   const named: NamedInScript = {
     paths: [],
     folders: [],
-    lines: [...commandLinesIn(script), ...commandLinesQuotedIn(script)],
+    lines: [...commandLinesIn(script), ...commandLinesQuotedIn(script, quoted)],
     commands: [],
   };
-  if (WALKING_HERE.test(script)) named.folders.push(".");
+  for (const [, name = ""] of script.matchAll(CALLS)) {
+    if (!WALKING_HERE.test(name)) continue;
+    named.folders.push(".");
+    break;
+  }
   /** The words that follow the name of a program, up to the end of the call. */
   let command: string[] | null = null;
   let end = 0;
-  for (const match of script.matchAll(QUOTED)) {
-    const between = script.slice(end, match.index);
-    end = match.index + match[0].length;
-    const text = match[2] ?? "";
+  for (const { from, to, text } of quoted) {
+    const between = script.slice(end, from);
+    end = to + 1;
     if (command && (/[;)\n]/.test(between) || command.length >= MAX_WORDS)) command = null;
     command?.push(text);
     if (/^[^\\\s]/.test(text)) named.paths.push(text);
@@ -124,10 +190,7 @@ export function namedInScript(verb: string, script: string): NamedInScript {
       command = [path];
       named.commands.push(command);
     }
-    if (
-      /^[.*/\\]*$/.test(path) &&
-      !WALKING.test(script.slice(Math.max(0, match.index - 40), match.index))
-    )
+    if (/^[.*/\\]*$/.test(path) && !WALKING.test(script.slice(Math.max(0, from - 40), from)))
       continue;
     named.folders.push(path.replaceAll("**", ANY).replaceAll("*", STAR).replaceAll("?", ONE));
   }

@@ -44,6 +44,7 @@ import { verifyShellCommandPreExec } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { createPlanConsensusHook, type TurnHook, type TurnHookContext } from "./turnHooks.ts";
+import { noHooksFolder } from "./worktreeGit.ts";
 
 /**
  * H1.3a Parallel Sub-Workers (`spawn_scout`), Isolated Worktree/bwrap Write Workers
@@ -114,7 +115,7 @@ const SAFE_GIT_PREFIX_ARGS: readonly string[] = [
   "-c",
   "core.fsmonitor=false",
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${noHooksFolder(process.platform, process.execPath)}`,
   "-c",
   "protocol.ext.allow=never",
 ];
