@@ -216,7 +216,8 @@ process.on("unhandledRejection", (reason) => {
 });
 goOnAfterStrayErrors({
   listen: (heard) => process.on("uncaughtException", heard),
-  onFirstWindow: (made) => app.once("browser-window-created", made),
+  // Not "browser-window-created": her own window is none in the mode that crops a larger page.
+  onFirstPage: (made) => app.once("web-contents-created", made),
   showBox: (title, text) => dialog.showErrorBox(title, text),
   record: recordRecentError,
 });
