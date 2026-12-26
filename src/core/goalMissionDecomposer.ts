@@ -663,7 +663,15 @@ export function decomposeNaturalLanguageGoal(
   };
 
   const wholeGoal = goal.replace(/(?<![\s.!?])[\s.!?]+$/, "").toLowerCase();
-  const readEdit = (step: string): ClauseEditResult | null => parseSurgicalEditFromClause(step, goalSnippet, workspaceRoot, lastMentionedFiles);
+  const editsRead = new Map<string, ClauseEditResult | null>();
+  const readEdit = (step: string): ClauseEditResult | null => {
+    const key = [step, ...lastMentionedFiles].join("\n");
+    const known = editsRead.get(key);
+    if (known !== undefined) return known;
+    const read = parseSurgicalEditFromClause(step, goalSnippet, workspaceRoot, lastMentionedFiles);
+    editsRead.set(key, read);
+    return read;
+  };
   const asksQuestion = (clause: string): boolean =>
     WANTS_ANSWER_RE.test(clause) || ASKS_RE.test(clause) || (MAY_ASK_RE.test(clause) && goal.includes(`${clause}?`));
   const isUnderstood = (step: string): boolean => {

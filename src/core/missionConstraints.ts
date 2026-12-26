@@ -163,6 +163,7 @@ function maskGroups(text: string): string {
 
 /** Splits where `splitRe` matches outside quotes and brackets. It matches one run of blanks and looks at what follows. */
 function splitOutsideGroups(text: string, splitRe: RegExp): string[] {
+  if (!/\S\s+\S/.test(text)) return [text.trim()].filter(Boolean);
   const parts: string[] = [];
   let start = 0;
   for (const m of maskGroups(plainApostrophes(text)).matchAll(splitRe)) {

@@ -37,6 +37,10 @@ const REPEATED: readonly (readonly [what: string, start: string, again: string, 
   ["labels", "", "this : ", "in a.txt"],
   ["a list of things to write", "Write the ", "ab, ", " from a.json to b.md"],
   ["a list of things to extract", "Extract ", "ab, ", " from a.json into b.md"],
+  ["one long word", "", "a", ""],
+  ["a long word that is not to change", "I don't want ", "a", " to change"],
+  ["a long word to ask about", "Ask me about ", "a-", ""],
+  ["a long word that stays", "", "a_", " stays as it was"],
   ["rules about lines that say nothing", "Set port to ", "lines 1-3 do not =>", " in a.txt"],
 ];
 

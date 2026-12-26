@@ -241,6 +241,7 @@ interface Site {
 
 /** "Don\u2019t" is "don't": phones and word processors write the curly one. Same length, so offsets hold. */
 export function plainApostrophes(text: string): string {
+  if (!/['\u2019\u02bc\u00b4`]/.test(text)) return text;
   return text.replace(/(?<=\p{L})[\u2019\u02bc\u00b4`](?=\p{L})/gu, "'").replace(/\bdo'nt\b/gi, "don't");
 }
 
@@ -256,6 +257,7 @@ const QUOTED_TERM = /^(?:please\s+)?(?:(?:make\s+)?no\s+(?:changes|edits|writes|
  */
 function maskQuoted(text: string): string {
   const plain = plainApostrophes(text);
+  if (!/["'`\u201c\u2018]/.test(plain)) return plain;
   const hidden = plain.replace(QUOTED, (quoted) => "\u00a4".repeat(quoted.length));
   let out = hidden;
   let clause: Clause | null = null;
@@ -287,13 +289,18 @@ function usesQuotedTerm(site: Site): boolean {
   );
 }
 
-function tokenize(text: string, offset = 0): Token[] {
+/** Several readers ask for the words of one clause, one after the other. */
+let lastRead: { readonly text: string; readonly tokens: readonly Token[] } = { text: "", tokens: [] };
+
+function tokenize(text: string, offset = 0): readonly Token[] {
+  if (offset === 0 && text === lastRead.text) return lastRead.tokens;
   const out: Token[] = [];
   for (const m of text.matchAll(TOKEN)) {
     let word = m[0].toLowerCase();
     while (word.length > 1 && (word.endsWith(".") || word.endsWith("'"))) word = word.slice(0, -1);
     out.push({ word, start: offset + m.index, end: offset + m.index + word.length });
   }
+  if (offset === 0) lastRead = { text, tokens: out };
   return out;
 }
 
@@ -305,7 +312,7 @@ const isPath = (word: string): boolean => /[/\\]|\.[a-z0-9]{1,10}$|^\./.test(wor
 
 /** Its words are read only when something in the clause asks for them: most clauses hold nothing to judge. */
 function clauseOf(text: string, opening: string): Clause {
-  let tokens: Token[] | undefined;
+  let tokens: readonly Token[] | undefined;
   return {
     text,
     get tokens() {
@@ -1173,7 +1180,8 @@ const PASSIVE = new RegExp(
   "i",
 );
 const NOT_ALLOWED = /allowed|permitted|wanted|welcome|ok|acceptable|forbidden|prohibited|banned|limits/i;
-const PATH = "[\"'`]?(?:[\\w.-]+/)*[\\w-]*\\.?[\\w-]+(?:\\.\\w+|/)[\"'`]?";
+/** Starts only where a word does and can be split in one way: a pattern may look for it anywhere, in a very long word too. */
+const PATH = "(?<![\\w./-])[\"'`]?(?:[\\w.-]+/)*(?:[\\w-]*\\.)?[\\w-]+(?:\\.\\w+|/)[\"'`]?";
 /**
  * What each word adds to a rule about named files. A clause that holds any other word is not read
  * here, so nothing it says beside the names is passed over.
@@ -1469,7 +1477,8 @@ const LIMITS_THE_WORK = new RegExp(
     "keep\\s.*\\slocal$",
     ".*\\b(?:not|never|nothing|\\w+n't)\\b.*\\b(?:leaves?\\s+(?:this|my|the)\\s+(?:machine|computer|pc|device|laptop|network|house)|(?:go|goes|get|gets|sent|uploaded|end\\s+up|put)\\s+(?:\\w+\\s+)?(?:to|on|onto|in|into|over)\\s+(?:the\\s+|a\\s+)?(?:cloud|internet|web|network|servers?))\\b",
     ".*\\b(?:not|never|nothing|\\w+n't)\\b.*\\blos(?:e|es|ing|t)\\b.*\\b(?:files?|data|documents?|photos?|pictures?)\\b",
-    `(?=.*${PATH})(?:.*\\bask(?:ing)?\\s+me\\b|.*\\bmy\\s+(?:permission|approval|ok(?:ay)?|consent)\\b)`,
+    // A name is known by its dot or slash here: PATH behind ".*" costs the cube of a long word.
+    "(?=.*\\b(?:ask(?:ing)?\\s+me|my\\s+(?:permission|approval|ok(?:ay)?|consent))\\b).*\\w(?:/|\\.\\w)",
     ".*\\s(?:is|are)\\s+off[- ]limits$",
     `(?:keep\\s+${PATH}|${PATH}(?:\\s+(?:is|are)\\s+(?:protected|locked|frozen)|\\s*:\\s*hands\\s+off))$`,
   ].join("|") + ")",
