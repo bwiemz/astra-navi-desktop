@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,12 +10,15 @@ import { PlaceEraser, type WordStores } from "../src/core/erasurePlaces.ts";
 import { erasedHolding } from "../src/core/erasureLiveSurfaces.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import { PureStringMemo } from "../src/core/pathCheckMemo.ts";
-import { RetryWhenFree } from "../src/core/sealedFile.ts";
+import { RetryWhenFree, SealedDocument } from "../src/core/sealedFile.ts";
 import { EVERYTHING, listOfWords, type Erased, type WordsKept } from "../src/core/wordsKept.ts";
+import { WORKER_COPIES_SEALED_FILE, WorkerNotes } from "../src/core/worktreeNotes.ts";
+import type { StartSettings } from "../src/core/worktreeSettings.ts";
 import type { DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import { daemonWordStores } from "../src/daemon/runtime/wordStores.ts";
 import type { DaemonRuntimeHost } from "../src/daemon/runtime/types.ts";
+import { describeKeptPlaces } from "../src/shared/erasureSurfaceSummary.ts";
 import {
   placeOf,
   WORD_PLACE_IDS,
@@ -312,6 +315,48 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       const again = await start(rig);
       expect(Object.values(await countIn(again, GONE)).every((count) => count === 0)).toBe(true);
       expect((await countIn(again, STAYS))["reminders"]).toBe(stood["reminders"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "names the notes on workers' copies that mention it and why they stay, and leaves them whole",
+    async () => {
+      const { rig, daemon } = await rigged();
+      const store = present(daemon.getEncryptedStore());
+      const notes = (): WorkerNotes =>
+        new WorkerNotes(
+          () => new SealedDocument(join(rig.dataDir, "none.json"), store, WORKER_COPIES_SEALED_FILE),
+        );
+      const settings: StartSettings = {
+        config: [{ key: "filter.up.clean", value: "/home/Jörg Übel/bin/up" }],
+        programs: [],
+        attributes: "",
+        exclude: "",
+        userAttributes: "",
+      };
+      const copy = join(rig.dataDir, "copy");
+      mkdirSync(copy);
+      await notes().change(({ copies }) => {
+        copies.set(copy, { commonDir: "/projects/boat/.git", settings, index: null });
+      });
+      const kept = async (name: string): Promise<readonly string[]> => {
+        const asked = { matchTokens: [name] };
+        const preview = (await rpc(daemon, "memory.erasureCascadePreview", asked)) as {
+          kept: string[];
+        };
+        const { receipt } = await erase(daemon, name);
+        const report = present(receipt.surfaces.wordPlaces);
+        expect(report.kept).toEqual(preview.kept);
+        return report.kept;
+      };
+      expect(await kept(GONE)).not.toContain("workerCopies");
+      const named = await kept("Jörg Übel");
+      expect(named).toContain("workerCopies");
+      expect(describeKeptPlaces(named)).toContain(
+        "her notes on the copies of your projects that background workers have (they keep programs",
+      );
+      expect((await notes().read()).copies.get(copy)?.settings).toEqual(settings);
     },
     testLimit(60_000),
   );
