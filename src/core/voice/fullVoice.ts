@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { access, constants } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import { isVoiceEnvReady } from "../bootstrap.ts";
+import { endsWithTheApp } from "../helperLifeline.ts";
 import {
   HelperModelNotDownloadedError,
   helperModelOnDisk,
@@ -222,31 +223,34 @@ export class FullVoice implements VoiceBackend {
     // Not here and not allowed: the server, which would fetch it, is not started.
     const missing = this.modelsMissing();
     if (missing.length > 0) throw new HelperModelNotDownloadedError("The designed voice", missing);
-    const child = spawn(
-      options.python,
-      [
-        options.serverScript,
-        ...(options.modelDir && existsSync(options.modelDir)
-          ? ["--model", options.modelDir]
-          : []),
-        "--reference",
-        options.referenceAudio,
-        "--reference-text",
-        options.referenceText,
-      ],
-      {
-        // stdin: requests. stdout: discarded (libraries print there). stderr: kept for
-        // error messages. fd 3: the replies, where nothing else can write.
-        stdio: ["pipe", "ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          HF_HOME: options.modelCache,
-          TOKENIZERS_PARALLELISM: "false",
-          // Without the user's yes the Hugging Face libraries read the copy on disk and send
-          // nothing: no download, and no check for a newer version either.
-          ...(mayDownload ? {} : { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" }),
+    // It ends with its input, but reads that only once its model is loaded.
+    const child = endsWithTheApp(
+      spawn(
+        options.python,
+        [
+          options.serverScript,
+          ...(options.modelDir && existsSync(options.modelDir)
+            ? ["--model", options.modelDir]
+            : []),
+          "--reference",
+          options.referenceAudio,
+          "--reference-text",
+          options.referenceText,
+        ],
+        {
+          // stdin: requests. stdout: discarded (libraries print there). stderr: kept for
+          // error messages. fd 3: the replies, where nothing else can write.
+          stdio: ["pipe", "ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            HF_HOME: options.modelCache,
+            TOKENIZERS_PARALLELISM: "false",
+            // Without the user's yes the Hugging Face libraries read the copy on disk and send
+            // nothing: no download, and no check for a newer version either.
+            ...(mayDownload ? {} : { HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" }),
+          },
         },
-      },
+      ),
     );
 
     let settle: (error: Error | null) => void = () => undefined;

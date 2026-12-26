@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import { endsWithTheApp } from "./helperLifeline.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -591,16 +592,18 @@ export class NpuSentinelNdjsonClient implements NpuSentinelSidecarClientLike {
       }
     }
 
-    const proc = spawn(this.binaryPath, [...this.args], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      env: {
-        ...(this.env ?? process.env),
-        ASTRA_SENTINEL_BACKEND: this.backend,
-        ASTRA_SENTINEL_VRAM_LIMIT_BYTES: "0",
-        CUDA_VISIBLE_DEVICES: "",
-      },
-    });
+    const proc = endsWithTheApp(
+      spawn(this.binaryPath, [...this.args], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        env: {
+          ...(this.env ?? process.env),
+          ASTRA_SENTINEL_BACKEND: this.backend,
+          ASTRA_SENTINEL_VRAM_LIMIT_BYTES: "0",
+          CUDA_VISIBLE_DEVICES: "",
+        },
+      }),
+    );
     this.child = proc;
 
     const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
@@ -936,11 +939,13 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
     }
     const port = await allocateLoopbackPort();
     const args = this.buildCpuSpawnArgs(port);
-    const proc = spawn(this.llamaServerPath, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      env: this.buildCpuSpawnEnv(process.env),
-    });
+    const proc = endsWithTheApp(
+      spawn(this.llamaServerPath, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: this.buildCpuSpawnEnv(process.env),
+      }),
+    );
     this.child = proc;
     const baseUrl = `http://127.0.0.1:${port}`;
     const deadline = Date.now() + readyTimeoutMs;

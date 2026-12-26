@@ -29,6 +29,7 @@ import {
   memoryFile,
   searchCountFile,
 } from "../../core/paths.ts";
+import { endLeftHelpers } from "../../core/helperLifeline.ts";
 import { createPlatformAdapter } from "../../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../../core/platform/xdgPortal.ts";
 import {
@@ -744,6 +745,9 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
     await rm(Fleet.scratchFor(encryptedStore).path, { recursive: true, force: true }).catch(
       () => undefined,
     );
+
+    // A model server that a crash left gives the graphics card back, whatever brain she has now.
+    void endLeftHelpers();
 
     // Before anything new is said or written up. Here, as only one daemon has the folder by now.
     await self.brain?.finishForgetsLeft();

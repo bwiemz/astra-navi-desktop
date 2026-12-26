@@ -11,7 +11,8 @@ function runProgram(program: string, args: readonly string[]): Promise<string> {
       program,
       [...args],
       {
-        env: { ...process.env, LC_ALL: "C" },
+        // The same words for one moment, whatever language and time zone he changes to.
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC0" },
         timeout: ASK_TIMEOUT_MS,
         encoding: "utf8",
         windowsHide: true,
@@ -47,6 +48,33 @@ export async function processStartStamp(
           ])
         : await run("/bin/ps", ["-o", "lstart=", "-p", String(pid)]);
     return answer.trim().replace(/\s+/g, " ") || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The program file a process runs, as its own system names it; null when that is not known. */
+export async function processProgram(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  run: (program: string, args: readonly string[]) => Promise<string> = runProgram,
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    // Linux adds this to the name of a file that was replaced or removed while it runs.
+    if (platform === "linux") {
+      return (await readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, "");
+    }
+    const answer =
+      platform === "win32"
+        ? await run(windowsSystemProgram("powershell.exe"), [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `(Get-Process -Id ${pid} -ErrorAction Stop).Path`,
+          ])
+        : await run("/bin/ps", ["-o", "comm=", "-p", String(pid)]);
+    return answer.trim() || null;
   } catch {
     return null;
   }
