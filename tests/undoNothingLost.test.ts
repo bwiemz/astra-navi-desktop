@@ -250,6 +250,31 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       expect(everything()["photos/1.jpg"]).toBe("one");
     });
 
+    it("knows of each copy which file it is one of, among many of one size", async () => {
+      const many = Array.from({ length: 30 }, (_, n) => String(n).padStart(2, "0"));
+      for (const n of many) await put(`in/${n}/note.txt`, `the text ${n}`);
+      const id = await hers(
+        ["out"],
+        async () => {
+          for (const n of many) {
+            await mkdir(at(`out/${n}`), { recursive: true });
+            // Some under the name they had, and some under another.
+            const name = Number(n) % 2 === 0 ? "note.txt" : `${n}.txt`;
+            await copyFile(at(`in/${n}/note.txt`), at(`out/${n}/${name}`));
+          }
+        },
+        ["in"],
+      );
+      await rm(at("in/04/note.txt"));
+      await writeFile(at("in/07/note.txt"), "his new one");
+      const result = await undo.undo(id);
+      // Only what is left of the two that are gone stays.
+      const left = Object.values(everything(at("out"))).filter(Boolean);
+      expect(left).toEqual(["the text 04", "the text 07"]);
+      expect(names(result), undoTold(result)).toEqual(["out/04/note.txt", "out/07/07.txt"]);
+      expect(result.skippedPaths.map(({ because }) => because)).toEqual(["source", "source"]);
+    });
+
     it("puts a file back and keeps beside it what may be the only one of another", async () => {
       await put("a.txt", "text of a");
       await put("b.txt", "text of b");

@@ -525,6 +525,21 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     const again = await her.takeBack();
     expect(again).toMatchObject({ ok: false, restoredPaths: [], skippedPaths: result.skippedPaths });
   });
+
+  it("says that a file which had another name comes back as one of its own", async () => {
+    const her = await herTools();
+    const far = join(her.home, "notes", "far.txt");
+    const twin = join(her.workspace, "twin.txt");
+    await link(far, twin);
+    await her.run("rm twin.txt");
+    const result = await her.takeBack();
+    expect(await readFile(twin, "utf8")).toBe("ORIGINAL far\n");
+    expect((await lstat(far)).nlink).toBe(1);
+    expect(result).toMatchObject({ ok: false, skippedPaths: [{ path: twin, why: "ownFile" }] });
+    expect(undoWords([result])).toContain(
+      '"twin.txt" (it is a file of its own now, no longer one with its other name)',
+    );
+  });
 });
 
 describe.runIf(process.platform === "linux")("what changed since is his", () => {

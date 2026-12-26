@@ -305,17 +305,19 @@ class AfterLook {
     });
   }
 
-  /** The files the change may have copied, as they stand now, by their size. */
-  private async sources(written: ReadonlySet<string>): Promise<Map<bigint, Source[]>> {
-    const bySize = new Map<bigint, Source[]>();
-    if (written.size === 0) return bySize;
+  /** The files the change may have copied, as they stand now, by size and by size and name. */
+  private async sources(written: ReadonlySet<string>): Promise<Map<string, Alike>> {
+    const found = new Map<string, Alike>();
+    if (written.size === 0) return found;
     const paths = this.record.sources ?? [];
     const add = (path: string, look: Look | null | undefined): void => {
       if (look?.kind !== "file" || look.size === 0n || written.has(path)) return;
-      const some = bySize.get(look.size);
       const source = { path, id: idOf(look), size: Number(look.size) };
-      if (some) some.push(source);
-      else bySize.set(look.size, [source]);
+      for (const key of [String(look.size), `${look.size} ${basename(path)}`]) {
+        const some = found.get(key);
+        if (some) some.all.push(source);
+        else found.set(key, { all: [source] });
+      }
     };
     for (const [index, look] of (await looksAt(paths)).entries()) {
       const path = paths[index] ?? "";
@@ -330,37 +332,53 @@ class AfterLook {
       );
       inside.allRelPaths.forEach((rel, at) => add(join(path, rel), inside.allLooks[at]));
     }
-    return bySize;
+    return found;
   }
 
   private async copiedFrom(
     { path, look }: Unread,
     print: string,
-    sources: ReadonlyMap<bigint, readonly Source[]>,
+    sources: ReadonlyMap<string, Alike>,
   ): Promise<CopiedFrom | null> {
-    const name = basename(path);
-    const alike = [...(sources.get(look.size) ?? [])];
-    alike.sort((a, b) => Number(basename(b.path) === name) - Number(basename(a.path) === name));
-    for (const source of alike) {
-      const { size, id } = source;
-      if (print.startsWith("disk ") || (source.sha256 === undefined && size > this.leftToRead)) {
-        if (basename(source.path) !== name) continue;
-        return { path: source.path, id };
-      }
-      if (source.sha256 === undefined) {
-        this.leftToRead -= size;
-        source.sha256 = sha256File(source.path).catch(() => null);
-      }
-      if ((await source.sha256) === print) return { path: source.path, id };
-    }
-    return null;
+    const named = sources.get(`${look.size} ${basename(path)}`);
+    const any = sources.get(String(look.size));
+    const read = !print.startsWith("disk ");
+    const prints = named && read ? await this.printsOf(named) : null;
+    // Of one that is too large to be read, its size and its name say it.
+    const source =
+      (read ? (prints?.get(print) ?? prints?.get(null)) : named?.all[0]) ??
+      (any && read ? (await this.printsOf(any)).get(print) : undefined);
+    return source ? { path: source.path, id: source.id } : null;
   }
+
+  /** The files by their content, each read once; one that is not read any more is under null. */
+  private printsOf(alike: Alike): Promise<ReadonlyMap<string | null, Source>> {
+    return (alike.prints ??= (async () => {
+      const prints = new Map<string | null, Source>();
+      await inTurns(alike.all, async (source) => {
+        if (source.sha256 === undefined && source.size <= this.leftToRead) {
+          this.leftToRead -= source.size;
+          source.sha256 = sha256File(source.path).catch(() => undefined);
+        }
+        const print = source.sha256 === undefined ? null : await source.sha256;
+        if (print !== undefined && !prints.has(print)) prints.set(print, source);
+      });
+      return prints;
+    })());
+  }
+}
+
+/** Files that one may have been copied from. */
+interface Alike {
+  all: Source[];
+  prints?: Promise<ReadonlyMap<string | null, Source>>;
 }
 
 interface Source {
   path: string;
   id: string;
   size: number;
-  sha256?: Promise<string | null>;
+  /** Undefined where it could not be read. */
+  sha256?: Promise<string | undefined>;
 }
 
