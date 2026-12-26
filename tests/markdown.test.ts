@@ -588,10 +588,17 @@ describe("renderMarkdown", () => {
         expect(name, element.outerHTML).not.toMatch(/^(?:on|style$|src)/i);
       }
     }
-    // And as it is written: what is not a whole tag of hers holds neither "<" nor ">".
-    const between = html.split(/<\/?[a-z][a-z0-9]*(?: [a-z-]+(?:="[^"<>]*")?)*>/);
-    expect(between.length).toBeGreaterThan(20);
-    for (const words of between) expect(words).not.toMatch(/[<>]/);
+    // And as it is written: each "<" begins a whole tag of hers, whose end is the only ">" before
+    // the next one. So no other "<" or ">" is left in the words.
+    const [first, ...tags] = html.split("<");
+    expect(first).not.toContain(">");
+    expect(tags.length).toBeGreaterThan(20);
+    for (const tag of tags) {
+      const [inside = "", ...behind] = tag.split(">");
+      expect(behind, tag).toHaveLength(1);
+      expect(inside, tag).toMatch(/^\/?[a-z][a-z0-9]*(?: [a-z-]+(?:="[^"]*")?)*$/);
+      expect(own.split(" ")).toContain(inside.replace("/", "").split(" ")[0]);
+    }
   });
 
   it("takes no long time over text made to be slow", () => {

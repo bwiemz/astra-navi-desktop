@@ -32,6 +32,7 @@ import {
 } from "../src/core/tailscaleMesh.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createSyncConnectorsHandlers } from "../src/daemon/handlers/syncConnectorsHandlers.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 const cleanupCallbacks: Array<() => Promise<void>> = [];
 
@@ -130,7 +131,7 @@ function stationRequest(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         ...(opts.cert ? { cert: opts.cert } : {}),
         ...(opts.key ? { key: opts.key } : {}),
@@ -185,6 +186,7 @@ describe("Phase 4.0 H-1: Station real mTLS & strict IPv6/Tailscale client gating
     });
     await station.start();
     cleanupCallbacks.push(() => station.stop());
+    await trustStation(station);
 
     const port = Number(new URL(station.addresses()[0] ?? "").port);
     await station.setAccount("captain", "correct horse battery staple");
