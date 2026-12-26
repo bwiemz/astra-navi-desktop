@@ -11,13 +11,16 @@ import {
 import { deedOfTool, isSameDeed } from "./deeds.ts";
 import { isCodeRunTestsToolName } from "./ideBridge.ts";
 import {
-  CLOCK_LAG_MS,
   LookLeft,
   madeSince,
   MOST_NAMED,
   namedIn,
+  Picture,
+  seeMade,
   Written,
   type Since,
+  type Span,
+  type Turn,
   type TurnPlace,
 } from "./madeSince.ts";
 import type { RepeatedCallRules } from "./openaiBackend.ts";
@@ -268,6 +271,9 @@ interface LedgerEntry {
   /** What it was given, cut to what is shown again. */
   readonly shownArgs: string;
   readonly steps: readonly CommandStep[];
+  /** Which call of the turn it is, counted from 1. */
+  readonly no: number;
+  readonly makes: Makes;
   /** For each step, whether nothing from before the last cut was that same step. */
   readonly isNew: readonly boolean[];
   /** The part of the turn it was made in: they are counted, and each cut begins the next. */
@@ -374,16 +380,24 @@ const MAKES_ANY: ReadonlySet<string> = new Set([
   TOOLS_DEF.startMission,
 ]);
 
-/** True for a call that may have made files which cannot be told from it. */
-function mayHaveMade({ toolName, steps }: LedgerEntry): boolean {
-  if (OWN_TOOLS.has(toolName) && !MAKES_ANY.has(toolName)) return false;
+/** From when to when a call ran; one that has not come back runs on. */
+function spanOf({ beganAt, endedAt, resultText }: LedgerEntry): Span {
+  return { from: beganAt, to: resultText === STILL_RUNNING ? Infinity : endedAt };
+}
+
+/** What files a call may make that it does not name: "again" such as can be made again. */
+type Makes = "any" | "again" | null;
+
+function whatMakes(toolName: string, steps: readonly CommandStep[]): Makes {
+  if (OWN_TOOLS.has(toolName) && !MAKES_ANY.has(toolName)) return null;
   const isCommand = toolName === TOOLS_DEF.runCommand;
-  return steps.some(({ kind, remakes, shown, writes }) => {
+  const makesAny = steps.some(({ kind, remakes, shown, writes }) => {
     if (remakes || !(kind === "work" || (kind === "deed" && isCommand))) return false;
     const isNamed = !isCommand || NAMES_ALL.test(shown);
     const isTold = MAKES_NONE.test(shown) || (isNamed && writes.length > 0);
     return !isTold || writes.some((path) => /[$%]/.test(path));
   });
+  return makesAny ? "any" : steps.some(({ remakes }) => remakes) ? "again" : null;
 }
 
 export class ClusterTurnLedger {
@@ -394,9 +408,14 @@ export class ClusterTurnLedger {
   /** What the user said no to when he was asked about a second run. */
   private readonly refused: CommandStep[] = [];
   private answeredBy: "cluster" | "local" | null = null;
-  /** How often the turn was cut off with something done in it, and when that was last. */
+  /** How often the turn was cut off with something done in it. */
   private part = 0;
-  private cutAt = 0;
+  /** How many calls there were so far, up to the last cut, and up to the last look at all places. */
+  private count = 0;
+  private countAtCut = 0;
+  private countSeen = 0;
+  /** What was seen of the places that were cleared away or filled so far. */
+  private readonly picture = new Picture();
   /** What came after each call that was looked at since. */
   private readonly sinceCalls = new Map<LedgerEntry, Since>();
   /** What each step was found to take away. */
@@ -447,7 +466,7 @@ export class ClusterTurnLedger {
   /** Begins the next part of the turn, with the calls in it that the model still sees. */
   private cut(stays: readonly LedgerEntry[]): void {
     this.part += 1;
-    this.cutAt = Date.now();
+    this.countAtCut = this.count;
     this.sinceCalls.clear();
     this.lost.clear();
     this.isReplaying = null;
@@ -488,12 +507,13 @@ export class ClusterTurnLedger {
     beganAt = Date.now(),
   ): LedgerEntry | null {
     if (steps.every((step) => step.kind === "look")) return null;
-    // What it makes from now on is known to come from after the cut.
-    this.cutAt = Math.min(this.cutAt, beganAt - CLOCK_LAG_MS);
+    this.count += 1;
     const entry: LedgerEntry = {
       toolName: call.toolName,
       shownArgs: shownArguments(call),
       steps,
+      no: this.count,
+      makes: whatMakes(call.toolName, steps),
       isNew: steps.map((step) => !this.isRepeat(call.toolName, step)),
       part: this.part,
       resultText: STILL_RUNNING,
@@ -605,22 +625,58 @@ export class ClusterTurnLedger {
     return this.isReplaying || !this.after(last).some(hasChanged);
   }
 
+  /** The turn so far, for a look at the disk; null where nothing is looked up there. */
+  private get turn(): Turn | null {
+    if (this.place === null) return null;
+    const calls = this.entries
+      .filter(({ makes }) => makes !== null)
+      .map((entry) => ({ ...spanOf(entry), ...entry, isAgain: entry.makes === "again" }));
+    return { place: this.place, picture: this.picture, count: this.count, calls };
+  }
+
+  /**
+   * Looks at all places before a call that would mix with what others have made there: one that
+   * makes some of it again, and the first one after a cut.
+   */
+  private async seeBefore(makes: Makes, look: LookLeft): Promise<void> {
+    const isFirst = this.part > 0 && this.count === this.countAtCut;
+    const isMixed =
+      makes === "again" &&
+      this.entries.some((entry) => entry.no > this.countSeen && entry.makes === "any");
+    const turn = this.turn;
+    if (turn === null || !(isFirst || isMixed)) return;
+    await this.picture.look(this.picture.kept, turn, look.files);
+    this.countSeen = this.count;
+  }
+
+  /** Looks at what a call has cleared away or filled, before anything else can get in there. */
+  private async seeAfter(entry: LedgerEntry | null): Promise<void> {
+    const turn = this.turn;
+    if (turn === null || entry === null || !this.entries.includes(entry)) return;
+    const { steps, makes } = entry;
+    const isAgain = makes === "again";
+    await seeMade(turn, {
+      clears: steps.flatMap(({ clears }) => (clears.isWide ? [] : clears.paths)),
+      writes: steps.flatMap(({ writes, writesAnew }) => (writesAnew ? writes : [])),
+      isAgain,
+    });
+    if (isAgain) this.countSeen = this.count;
+  }
+
   /** What came after a call, up to the last cut. */
   private sinceCall(last: LedgerEntry): Since {
     const known = this.sinceCalls.get(last);
-    if (known) return { ...known, until: this.cutAt };
+    if (known) return known;
     const after = this.after(last).filter(({ part }) => part < this.part);
     const since = {
-      call: { from: last.beganAt, to: last.endedAt },
-      until: this.cutAt,
-      remakers: after
-        .filter((entry) => !hasChanged(entry))
-        .map(({ beganAt, endedAt }) => ({ from: beganAt, to: endedAt })),
+      call: spanOf(last),
+      after: last.no,
+      until: this.countAtCut,
       written: new Written(
         after.flatMap(({ steps }) => steps.flatMap(({ writes }) => writes)),
         this.place,
       ),
-      isUnclear: after.some(mayHaveMade),
+      isUnclear: after.some(({ makes }) => makes === "any"),
     };
     this.sinceCalls.set(last, since);
     return since;
@@ -639,10 +695,11 @@ export class ClusterTurnLedger {
     const told = this.lost.get(key) ?? look.told.get(key);
     if (told) return told;
     const since = this.sinceCall(last);
+    const turn = this.turn;
     const own = { paths: step.writesAnew ? step.writes : [], isCertain: true, isWide: false };
     const names = [
-      ...(await madeSince(own, since, this.place, look)),
-      ...(await madeSince(step.clears, since, this.place, look)),
+      ...(await madeSince(own, since, turn, look)),
+      ...(await madeSince(step.clears, since, turn, look)),
     ];
     // What neither a build nor its own words tell may stand in the program that is run.
     if (names.length === 0 && step.kind === "work" && !step.remakes && step.goesBy.length > 0) {
@@ -702,9 +759,9 @@ export class ClusterTurnLedger {
     call: Call,
     steps: readonly CommandStep[],
     rules?: RepeatedCallRules,
+    look = new LookLeft(),
   ): Promise<Repeat | null> {
     if (this.part === 0) return null;
-    const look = new LookLeft();
     // The same step ten times over in one line is looked at once.
     const looked = new Map<string, Again | null>();
     for (const [at, step] of steps.entries()) {
@@ -782,7 +839,8 @@ export class ClusterTurnLedger {
       return run();
     }
     const steps = stepsOf(call, this.place);
-    const repeat = await this.compared(call, steps, rules);
+    const look = new LookLeft();
+    const repeat = await this.compared(call, steps, rules, look);
     if (repeat) {
       const held = this.heldBack(repeat, rules !== undefined && rules.canAsk?.() !== false);
       if (held !== null) {
@@ -805,6 +863,7 @@ export class ClusterTurnLedger {
     const wasStopped = rules?.watchCall() ?? (() => false);
     // What he is asked has to be told before this call counts as one of the earlier ones.
     const reason = repeat ? this.reasonFor(repeat) : "";
+    await this.seeBefore(whatMakes(call.toolName, steps), look);
     const entry = this.begin(call, steps);
     let result: unknown;
     try {
@@ -812,10 +871,12 @@ export class ClusterTurnLedger {
     } catch (error) {
       // It may have done part of its work before it failed.
       this.finish(entry, formatToolError(error), wasStopped());
+      await this.seeAfter(entry);
       throw error;
     }
     const resultText = asText(result);
     this.finish(entry, resultText, wasStopped());
+    await this.seeAfter(entry);
     if (!repeat || !SAID_NO.test(resultText)) return result;
     // However it is written the next time: he is not asked about it again in this reply.
     this.refused.push(...repeat.again.map(({ step }) => step));
