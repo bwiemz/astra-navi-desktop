@@ -143,7 +143,7 @@ const SUB_CLAUSE_RE = new RegExp(
       `(?:and|but|while)\\s+(?:${NOT_TO}|avoid|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)|(?:protect(?:ing)?|spar(?:e|ing)|skip(?:ping)?)(?=\\s+(?:[\\w.-]+/)*[\\w.-]*\\.\\w))\\b`,
       "(?:but\\s+not|(?<=\\.\\w{1,5}\\s)but)\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
       `(?<!\\b(?:change|edit|touch|modify|delete|do)\\s+(?:anything|(?:any\\s+)?files?|nothing)\\s)${EXCEPT}\\s+(?=(?:the\\s+)?["'\`]?(?:[\\w.-]+/)*[\\w.-]*\\.\\w)`,
-      "and\\s+(?:(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)|(?:change|touch|edit|fix)\\s+nothing)\\b",
+      "and\\s+(?:(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+(?:else|more)|no\\s+other)|(?:change|touch|edit|fix)\\s+nothing)\\b",
       `but\\s+(?:(?:do\\s+)?(?:${CHANGES})|please)\\b`,
       "and\\s+(?:(?:also|please)\\s+)*(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summari[sz]e|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\\b",
     ].join("|") +
@@ -290,7 +290,7 @@ function extractForbiddenCommandPhrases(said: string): { commands: string[]; kin
       others = true;
       continue;
     }
-    if (/^(?:anything|(?:(?:local|shell|external|npm)\s+)?(?:scripts?|commands?|tasks?))\b/i.test(clean)) {
+    if (/^(?:anything|(?:(?:local|shell|external|npm)\s+)?(?:scripts?|commands?|programs?|tasks?))\b/i.test(clean)) {
       forbidAll = true;
       addUnique(kinds, "scripts");
       continue;

@@ -32,6 +32,8 @@ describe("a sentence beside a step that is understood", () => {
     "Violets are purple, not blue.",
     "This is really urgent!",
     "The printer hates long words.",
+    "My son set it to bread.",
+    "My brother ran npm test yesterday.",
   ])("is a remark, and does not stop it: %s", (said) => {
     for (const goal of [`Replace milk with bread in notes.txt. ${said}`, `${said} Replace milk with bread in notes.txt.`]) {
       expect(goalOnFile(goal, "notes.txt", NOTES), goal).toBe("Buy bread\nCall Ben\n");
@@ -58,7 +60,7 @@ describe("a sentence beside a step that is understood", () => {
     expect(goalOnFile(`Replace milk with bread in notes.txt. ${said}`, "notes.txt", NOTES)).toMatch(/^REFUSED \S/);
   });
 
-  it.each(["Only the drinks.", "At most two changes.", "It has to be in uppercase.", "This is only about letter.txt.", "Ben must not be changed.", "The word milk has to stay.", "No need to test it."])("is asked about on the card when it may limit the step: %s", (said) => {
+  it.each(["Only the drinks.", "Only this one line.", "Ask me first.", "My sister changed milk to water in notes.txt.", "At most two changes.", "It has to be in uppercase.", "This is only about letter.txt.", "Ben must not be changed.", "The word milk has to stay.", "No need to test it."])("is asked about on the card when it may limit the step: %s", (said) => {
     const goal = `Replace milk with bread in notes.txt. ${said}`;
     expect(goalOnFile(goal, "notes.txt", NOTES)).toBe("Buy bread\nCall Ben\n");
     expect([...((inputsOf(goal, "limits") ?? []) as string[]), ...decomposeNaturalLanguageGoal({ goal }).negativeConstraints.unparsedNegativeClauses]).toEqual([said.replace(/\.$/, "")]);
@@ -76,7 +78,7 @@ describe("a sentence beside a step that is understood", () => {
 describe("a remark next to an old text that stands in more than one place", () => {
   const CITIES = "name,city\nAnna,Berlin\nBen,Bonn\nClara,Berlin\n";
 
-  it.each(["My sister Anna has moved.", "This is for now.", "It's about Anna."])("asks which one is meant: %s", (said) => {
+  it.each(["My sister Anna has moved.", "This is for now.", "Only this one line.", "It's about Anna."])("asks which one is meant: %s", (said) => {
     for (const goal of [`Replace Berlin with Potsdam in c.csv. ${said}`, `${said} Replace Berlin with Potsdam in c.csv.`]) {
       expect(goalOnFile(goal, "c.csv", CITIES)).toMatch(/^REFUSED "Berlin" stands on lines 2 and 4 of "c\.csv".* Which one do you mean\?/);
     }
@@ -95,10 +97,14 @@ describe("a remark next to an old text that stands in more than one place", () =
 describe("the rest of the files", () => {
   const files = { "a.txt": "foo\n", "b.txt": "foo\n", "docs/c.txt": "foo\n" };
 
-  it.each(["Nothing else.", "Leave the other files alone.", "The rest stays as it is.", "No other files in docs.", "Don't touch anything else in docs.", "Everything else is off limits.", "The other files are not to be changed."])("is what no step of the goal names: %s", (said) => {
+  it.each(["Nothing else.", "Nothing more.", "Leave the other files alone.", "The rest stays as it is.", "No other files in docs.", "Don't touch anything else in docs.", "Everything else is off limits.", "The other files are not to be changed."])("is what no step of the goal names: %s", (said) => {
     for (const goal of [`Replace foo with bar in a.txt. Replace foo with baz in docs/c.txt. ${said}`, `${said} Replace foo with bar in a.txt. Replace foo with baz in docs/c.txt.`]) {
       expect(goalResult(goal, files), goal).toEqual({ "a.txt": "bar\n", "b.txt": "foo\n", "docs/c.txt": "baz\n" });
     }
+  });
+
+  it("may follow in the same sentence", () => {
+    for (const said of ["nothing else", "nothing more"]) expect(goalResult(`Replace foo with bar in a.txt and ${said}`, files), said).toEqual({ "a.txt": "bar\n", "b.txt": "foo\n", "docs/c.txt": "foo\n" });
   });
 
   it("is no word for one file", () => {

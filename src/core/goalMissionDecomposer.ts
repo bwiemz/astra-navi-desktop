@@ -435,6 +435,8 @@ const TIME_LEAD_RE =
   /^(?:(?:and|but|then)\s+)*(?:tomorrow|tonight|later|(?:next|this)\s+(?:week|month|morning|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|every\s+(?:\w+\s+)?(?:day|night|hour|week|month|morning|evening|minute|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:at|by)\s+(?:\d{1,2}(?::\d\d|\s*(?:am|pm|o['\u2019]clock))|noon|midnight)|in\s+\d+\s+(?:minutes?|hours?|days?)|daily|hourly|weekly)\b/i;
 
 /** "Tomorrow we open": tells what is to happen then. */
+/** "My son set bass to 5": somebody did it already, so it is no step. */
+const TELLS_WHAT_WAS_DONE_RE = /^(?:(?:yesterday|today|earlier|last\s+\w+)\s+)?(?:i|he|she|they|somebody|someone|(?:my|our|his|her|their)\s+\w+)\s+(?:(?:has|have|had|already|once|just)\s+)*(?:set|put|cut|ran|wrote|(?!need\b|(?:want|need|ask)ed\b)\w+ed)\b/i;
 const TELLS_WHEN_RE = new RegExp(`${TIME_LEAD_RE.source}\\s+(?:i|we|it|he|she|they|there|the|my|our)\\b`, "i");
 
 /** "Don't touch the last line": a rule about lines that names none. */
@@ -722,6 +724,10 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
 
+    if (TELLS_WHAT_WAS_DONE_RE.test(clause) && !asksForWork(clause)) {
+      leftOver.push(clause);
+      continue;
+    }
     const behindCommand = nodes.at(-1)?.scopedInputs?.["command"] !== undefined;
     if (behindCommand && SAVES_OUTPUT_RE.test(clause)) {
       refuse(`I can't put what a command prints into a file. Leave "${clause.slice(0, 120)}" out: the mission itself shows how the command ended.`, clause, filesInClause[0]);

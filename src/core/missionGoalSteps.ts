@@ -65,10 +65,12 @@ function onlyLines(part: string): string | null {
 /** "Only the color", "one change only", "at most two", "just that": how much is to change, in words that name no place. */
 export const limitsTheWhole = (clause: string): boolean => {
   const said = maskQuotedText(clause).replace(ONLY_CHANGE_RE, "only ");
-  return HOW_MUCH_RE.test(said) && !WHERE_RE.test(said.replace(HOW_MUCH_RE, " ")) && !NAMES_A_FILE_RE.test(said) && !isOrder(said.replace(/^only\s+/i, ""));
+  return HOW_MUCH_RE.test(said) && !WHERE_RE.test(said.replace(HOW_MUCH_RE, " ").replace(THIS_ONE_RE, " ")) && !NAMES_A_FILE_RE.test(said) && !isOrder(said.replace(/^only\s+/i, ""));
 };
 const HOW_MUCH_RE = /\b(?:only|solely|exactly|nothing\s+but|single|max(?:imum)?|min(?:imum)?|at\s+(?:most|least)|up\s+to|(?:no\s+)?(?:more|less|fewer)\s+than)\b/i;
 const WHERE_RE = /\b(?:lines?|first|once|whole|words?|if|when|in|on|at)\b|\uE000/i;
+/** "This one line" is the one that the step changes. */
+const THIS_ONE_RE = /\b(?:this|that)\s+(?:(?:one|single)\s+)?(?:line|word)\b/i;
 const ONLY_CHANGE_RE = has(`^${FILLER}(?:only\\s+(?:change|edit|touch|modify|update|replace|do)|(?:change|edit|touch|modify|update|replace|do)\\s+(?:only|just|exactly))\\s+`);
 
 /** "Only change the word blue": says nothing new behind a step that changes that word. */

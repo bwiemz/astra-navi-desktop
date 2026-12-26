@@ -1183,7 +1183,7 @@ const FILE_RULE_WORDS: ReadonlyMap<string, string> = new Map(
   Object.entries({
     write: `${allForms("change edit modify touch alter update")} modification modifications`,
     delete: `${allForms("delete remove")} deletion deletions`,
-    not: "not never no none nothing neither nobody cannot can't don't dont doesn't didn't won't mustn't shouldn't shan't avoid avoiding refrain stop forbid forbids forbidden prohibited banned hands limits scope bounds",
+    not: "not never no none nothing neither nobody cannot can't don't dont doesn't didn't won't mustn't shouldn't shan't avoid avoiding refrain stop forbid forbids forbidden prohibited banned hands fingers limits scope bounds",
     only: "only just solely exclusively limit limited restrict restricted confine confined stick",
     except: "except excepting but than besides apart aside outside beyond minus exception",
     all: "anything everything file files all any other others",
@@ -1247,7 +1247,7 @@ export function plainFileRule(written: string, ordered: boolean): string | null 
   // "a.ts is not changed" tells what is; "make sure a.ts is not changed" and "a.ts is not to be changed" order it.
   const told = says("is are was were has") && !ordered && !has("may") && !says("to forbidden prohibited banned limits scope bounds read-only excluded");
   if (has("only") || told || (isAll && !/\b(?:anything|nothing|any)\s.*\b(?:in|of|to)\s/i.test(clause.slice(0, said[first]?.start)))) return null;
-  const orders = nots === 1 ? has("write") || has("delete") || says("hands limits scope bounds") || (roles[0] === "not" && roles.every((role) => role === "not" || role === "")) : keeps || has("apart") || (ordered && has("state"));
+  const orders = nots === 1 ? has("write") || has("delete") || says("hands fingers limits scope bounds") || (roles[0] === "not" && roles.every((role) => role === "not" || role === "")) : keeps || has("apart") || (ordered && has("state"));
   return orders ? `do not ${act} ${names}` : null;
 }
 
@@ -1265,7 +1265,7 @@ const nameFolders = (text: string): string =>
 
 /** What sets a file apart: "b.ts is taboo", "keep b.ts for Anna". */
 const APART_RE =
-  /\b(?:none of (?:your|my)|exception|reference|untouchable|sacred|taboo|no-go|final|frozen|locked|protected|off[- ]limits|read[- ]only|forbidden|prohibited|banned|hands|leave|leaving|keep|spare|ignore|exclude|omit|skip|freeze)\b(?! from\b)/;
+  /\b(?:none of (?:your|my)|exception|reference|untouchable|sacred|taboo|no-go|final|frozen|locked|protected|off[- ]limits|read[- ]only|forbidden|prohibited|banned|hands|fingers|leave|leaving|keep|spare|ignore|exclude|omit|skip|freeze)\b(?! from\b)/;
 /** "Fix only a.ts", "fix a.ts and that's it"; "just fix a.ts" says no more than "fix a.ts", and "replace only with just" names two texts. */
 const ENDS_THERE_RE = /(?<!\b(?:with|by|to|into) )\b(?:only(?! (?:with|by|to|into)\b)|(?<!^)just|alone|exclusively|solely|nothing (?:more|else)|that(?:'s| is) (?:it|all))\b/;
 const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+(?:it|them|that|this))?(?:\s+(?:alone|be|out))?\W*$/i;
@@ -1317,7 +1317,7 @@ const LEFT_STATE = "(?:untouched|unchanged|unmodified|alone|intact|the\\s+same|a
 /** "a.ts must stay unchanged", "off limits: a.ts", "change nothing else": prohibitions without a "not". */
 const MUST_STAY = new RegExp(`^(.+?)\\s+(?:(?:must|should|shall|(?:has|have|needs?|is|are)\\s+to)\\s+(?:stay|remain|be\\s+(?:left|kept))|stays?|remains?)\\s+(?:completely\\s+|exactly\\s+)?${LEFT_STATE}\\W*$`, "i");
 const HANDS_OFF = new RegExp(
-  `^(?:(?:off[- ]limits|read[- ]only(?=\\s*:)|hands\\s+off|(?:stay|keep)\\s+(?:away\\s+from|out\\s+of|off))\\s*:?\\s+(?=(.+))|(?:protect|preserve|not(?:\\s+(?:in|on|to))?)\\s+(?=(${PATH}(?:\\s*(?:,|and|or|&)\\s*${PATH})*)\\W*$))`,
+  `^(?:(?:off[- ]limits|read[- ]only(?=\\s*:)|(?:hands|fingers)\\s+off|(?:stay|keep)\\s+(?:away\\s+from|out\\s+of|off))\\s*:?\\s+(?=(.+))|(?:protect|preserve|not(?:\\s+(?:in|on|to))?)\\s+(?=(${PATH}(?:\\s*(?:,|and|or|&)\\s*${PATH})*)\\W*$))`,
   "i",
 );
 const NOTHING_ELSE = /^(?:and\s+)?(?:(?:only\s+)?(?:chang|touch|edit|modify|alter|updat|fix|mak|do)(?:e|ing)?\s+|just\s+|with\s+)?(?:nothing\s+else|no\s+other\s+files?|no\s+(?:other|further|more|additional|extra)\s+(?:changes?|edits?|modifications?))\W*$|^(?:and\s+)?(?:nothing\s+else\s+(?:changes|(?:is|gets|may|must|should|can|has\s+to)\s+(?:(?:be|get)\s+)?(?:chang(?:ed?|ing)|touched|edited|modified))|(?:everything\s+else|(?:all\s+)?the\s+rest)\s+(?:(?:must|should|has\s+to)\s+)?(?:stays?|remains?))\W*$/i;
@@ -1369,7 +1369,7 @@ function plainProhibition(clause: string): string {
 
 /** "Change nothing", "delete nothing in docs/" */
 const NOTHING = /^(\w+)\s+nothing\b(?!\s+(?:else|to|into|with|by|as)\b)(.*)$/is;
-const SUBJECT_MUST = /^((?:[\w./'-]+\s+){0,6}?[\w./'-]+)\s+(?:must|should|shall|may)(?:(?:\s+(?:not|never)|n't)\s+|(?<=^(?:nobody|no\s+one)\s+\w+)\s+)(?:be\s+(?:able|allowed)\s+to\s+)?(\S.*)$/is;
+const SUBJECT_MUST = /^((?:[\w./'-]+\s+){0,6}?[\w./'-]+)\s+(?:must|should|shall|may|is)(?:(?:\s+(?:not|never)|n't)\s+|(?<=^(?:nobody|no\s+one)\s+\w+)\s+)(?:(?:be\s+)?(?:able|allowed)\s+to\s+)?(\S.*)$/is;
 const DONE_OR_CHANGE = new RegExp(`^(?:${DONE_TO}|change(?=\\W*$|\\s+(?:in|during|for|when|if)\\b))(.*)$`, "is");
 const WORKERS = new Set([...TASK_THINGS, ...SESSION_NOUNS, ...WORK_AFTER_NOUN, ...words("change changes edit edits nobody one astra agent assistant ai")]);
 
@@ -1460,7 +1460,7 @@ const LIMITS_THE_WORK = new RegExp(
   "^(?!.*\\blines?\\b)(?:" + [
     "(?:(?:just|only|this\\s+is)\\s+)*(?:a\\s+)?dry[\\s-]run(?:\\s+only)?$",
     "stay\\s+(?:on|with|local)\\b",
-    "(?:always\\s+)?(?:ask|check\\s+with|confirm\\s+with|consult)\\s+(?:me\\s+)?(?:first\\s+)?before\\b",
+    "(?:always\\s+)?(?:ask|check\\s+with|confirm\\s+with|consult)\\s+(?:(?:me\\s+)?(?:first\\s+)?before\\b|me(?:\\s+first)?$)",
     `(?:i|we)\\s+(?:(?:do\\s+not|don't)\\s+want\\s.*${PATH}\\s|(?:need|want)\\s.*\\s${LEFT_STATE}$)`,
     `(?:nothing|only|nobody|no\\s+\\w+)\\s.*\\b(?:may|must|should|shall)\\s+(?:change|${DONE_TO})`,
     "(?:change|edit|touch|modify|update)\\s+(?:at\\s+most|no\\s+more\\s+than|only)\\s+(?:one|two|three|\\d+)\\s+(?:files?|things?)$",
