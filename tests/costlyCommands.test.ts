@@ -8,6 +8,7 @@ import { MOST_LOOKED_UP, type PrivacyDoubt } from "../src/core/permissions/reach
 import { checkToolCallExclusions } from "../src/core/permissions/exclusionCheck.ts";
 import { commandReach } from "../src/core/permissions/reach/commandReach.ts";
 import { takingOf } from "../src/core/permissions/reach/operands.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Lines that would take very long to look into, or a lot of memory: each is given up on in time,
@@ -167,7 +168,7 @@ describe("a line that takes too much to look into", () => {
     await expect(check(`cat ${names} taxes/2026.txt`)).rejects.toMatchObject({
       code: "EXCLUSION_BLOCKED",
     });
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("does not keep anything else from having its turn", async () => {
     let turns = 0;
