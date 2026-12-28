@@ -787,13 +787,12 @@ describe("words with nothing behind them, when her own second look would let the
 
     expect(await play("Skip 5 songs.", 5)).toEqual(Array(5).fill("Skipped to the next track."));
     expect(skipped).toBe(5);
-    // Without a number three alike are the most, and the fourth is a loop.
-    const [, , third, fourth] = await play("Next song please.", 4);
-    expect(skipped).toBe(3);
-    expect(third).toBe("Skipped to the next track.");
+    const [first, second] = await play("Next song please.", 4);
+    expect(skipped).toBe(1);
+    expect(first).toBe("Skipped to the next track.");
     // Told how often it really ran, she can say so.
-    expect(fourth).toContain("already succeeded 3 time(s), and was not asked for more often");
-    expect(fourth).toContain("tell the user how often it really ran, no more");
+    expect(second).toContain("already succeeded 1 time(s), and was not asked for more often");
+    expect(second).toContain("tell the user how often it really ran, no more");
     for (const [request, times] of [["Skip 2 songs.", 2], ["Skip just one song.", 1]] as const) {
       const answers = await play(request, 3);
       expect(skipped, request).toBe(times);

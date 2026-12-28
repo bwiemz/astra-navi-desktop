@@ -82,8 +82,12 @@ function harmlessBecause(call: Call, isDeclaredToChange: (toolName: string) => b
 const COMMITS_RE =
   /\b(?:send|submit|post|publish|pay|buy|order|purchase|book|checkout|check out|donate|transfer|senden|absenden|kaufen|bestellen|bezahlen|buchen|überweisen|envoyer|acheter|payer|commander|enviar|comprar|pagar)\b|送信|投稿|購入|注文|支払|发送|發送|提交|购买|購買|支付|下单/iu;
 
-/** A click or a key, by which a longer job goes on: "Next" is pressed on every page of a set-up. */
-export function isByHand(tool: string, params: Record<string, unknown>): boolean {
+/**
+ * A click or a key, by which a longer job goes on ("Next" is pressed on every page of a set-up), or
+ * a note, which is there once however often it is saved.
+ */
+export function mayGoAgain(tool: string, params: Record<string, unknown>): boolean {
+  if (tool === TOOLS_DEF.remember) return true;
   if (tool !== TOOLS_DEF.operate && tool !== "workspace_action" && !HANDS_RE.test(plainName(tool))) return false;
   return !Object.values(params).some((value) => typeof value === "string" && COMMITS_RE.test(value));
 }
