@@ -39,6 +39,22 @@ export function speakingVoice(state: VoiceState): string {
 export const voiceSetting = (voice: string): { engine: "full" | "light"; design: string } =>
   voice === LIGHT_VOICE ? { engine: "light", design: "" } : { engine: "full", design: voice };
 
+/** Said where a designed voice is chosen that her graphics card is too small for. */
+const TOO_LARGE_VOICE_NOTE =
+  "This voice needs a graphics card with 16 GB, so she speaks with the light one instead.";
+
+/** What he has to know about the voice he chose, for the language she speaks; empty when nothing. */
+export const voiceNotes = (
+  state: VoiceState & Pick<SettingsView, "designedVoiceTooLarge">,
+  language: { readonly code: string; readonly label: string } | undefined,
+): string[] => {
+  const tooLarge = state.designedVoiceTooLarge === true;
+  return [
+    tooLarge ? TOO_LARGE_VOICE_NOTE : "",
+    language ? voiceLanguageNote(tooLarge ? LIGHT_VOICE : speakingVoice(state), language) : "",
+  ].filter(Boolean);
+};
+
 /** What he has to know when a voice cannot speak her language; empty when it can. */
 export const voiceLanguageNote = (
   voice: string,

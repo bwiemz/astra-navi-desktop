@@ -11,7 +11,7 @@ import {
   speakingVoice,
   voiceChoices,
   voiceLabel,
-  voiceLanguageNote,
+  voiceNotes,
   voiceSetting,
 } from "../../../shared/voiceNames.ts";
 import { mountSlotsIn } from "../settingsPanels/index.ts";
@@ -714,7 +714,7 @@ function fillWizard(view: SettingsView): void {
   element("wiz-voice-preview").hidden = voice === LIGHT_VOICE;
   const language = view.languages.find(({ code }) => code === langSelect.value);
   element("wiz-voice-status").textContent = [
-    language ? voiceLanguageNote(voice, language) : "",
+    ...voiceNotes(view, language),
     view.designedVoicesReady
       ? ""
       : 'More voices are an extra download, under "Helper models and extras" below.',

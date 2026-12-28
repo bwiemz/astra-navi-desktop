@@ -253,6 +253,10 @@ export function buildSettingsViewSnapshot(
     voiceDesign: voice.design,
     voices: designedVoices,
     designedVoicesReady: fullVoiceReady,
+    designedVoiceTooLarge:
+      voice.engine === "full" &&
+      fullVoiceReady &&
+      deps.expressiveTtsStatus?.()?.lastFallbackReason === "vram-tier-below-16gb",
     expressiveGpuTts: buildExpressiveGpuTtsSettingsView(voice.expressiveGpuTts),
     speed: voice.speed,
     speak: voice.speak,
