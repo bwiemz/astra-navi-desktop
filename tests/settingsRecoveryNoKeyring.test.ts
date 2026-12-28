@@ -70,13 +70,14 @@ describe("Settings: recovery on a computer with no usable keyring", () => {
     });
     const settings = page;
     const form = settings.byId("enc-recovery-form");
+    settings.query("#enc-more").setAttribute("open", "");
     settings.choose("enc-recovery-kind", "key");
 
     // The recovery key alone: refused, saying a passphrase is needed, and nothing changed.
     settings.fill("enc-recovery-secret", recoveryKey);
     settings.click(submitButton(form));
     await settings.until(
-      () => settings.text("enc-recovery-status").startsWith("Recovery failed:"),
+      () => settings.text("enc-recovery-status").startsWith("Still locked:"),
       "the refusal",
     );
     expect(settings.text("enc-recovery-status")).toMatch(/no usable OS keyring/);
@@ -89,7 +90,7 @@ describe("Settings: recovery on a computer with no usable keyring", () => {
     settings.fill("enc-recovery-new-passphrase", "settings-new-passphrase");
     settings.click(submitButton(form));
     await settings.until(
-      () => settings.text("enc-recovery-status").startsWith("Encryption unlocked"),
+      () => settings.text("enc-recovery-status").startsWith("Open again."),
       "the recovery",
     );
     expect(settings.text("enc-recovery-status")).toMatch(/ASTRA_NAVI_PASSPHRASE/);

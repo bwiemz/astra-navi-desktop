@@ -398,6 +398,13 @@ export function gateSessionSteps(
     setChatHistory: (items) => session.setChatHistory(items),
     dispose: () => session.dispose(),
     ...(session.meter ? { meter: () => session.meter?.() ?? null } : {}),
+    ...(session.readAhead
+      ? { readAhead: async (signal, tools) => (await session.readAhead?.(signal, tools)) ?? false }
+      : {}),
+    ...(session.startOfNext ? { startOfNext: (tools) => session.startOfNext?.(tools) ?? null } : {}),
+    ...(session.thinkingLeadsPrompt
+      ? { thinkingLeadsPrompt: () => session.thinkingLeadsPrompt?.() ?? false }
+      : {}),
     prompt: (text: string, options: ChatSessionPromptOptions = {}) =>
       run(options.beforeModelStep, options.signal, (hook) =>
         session.prompt(text, { ...options, ...(hook ? { beforeModelStep: hook } : {}) }),

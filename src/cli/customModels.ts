@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
+import { brainFileForServer } from "../core/brainFile.ts";
 import type { ConfigStore } from "../core/config.ts";
 import {
   createConfigStoreCustomBrainAdapter,
@@ -9,6 +10,7 @@ import {
   safeHuggingFaceFetch,
   type DnsLookupFn,
 } from "../core/customBrainModel.ts";
+import { deleteDraftFile, draftLeftBy, draftUses } from "../core/fasterReplies.ts";
 import type { HardwareProfile } from "../core/hardwareTuner.ts";
 import { dataDir as defaultDataDir } from "../core/paths.ts";
 import { GIB, ResourceGovernor } from "../core/resourceGovernor.ts";
@@ -212,6 +214,29 @@ export interface StandaloneCustomBrainDispatcher {
   ): Promise<CustomBrainRpcMap[M]["response"]>;
 }
 
+/** Deletes the helper model of a brain whose files are gone, unless something else still uses it. */
+async function removeHelperOf(
+  brainPath: string,
+  { config, modelsDir }: { config: ConfigStore; modelsDir: string },
+): Promise<void> {
+  const cfg = config.value;
+  const chosen = brainFileForServer({
+    choice: cfg.brain,
+    modelsDir,
+    // "auto" is only ever a brain that is on the disk, and `draftLeftBy` counts all of those.
+    hardware: null,
+    vramBudget: cfg.hardware.vramBudgetProfile,
+    gameRunning: false,
+  });
+  const helper = draftLeftBy(brainPath, modelsDir, draftUses(cfg, chosen));
+  if (!helper) return;
+  try {
+    await deleteDraftFile(join(modelsDir, helper.fileName));
+  } catch (error) {
+    console.warn(`[models] kept ${helper.fileName}:`, error instanceof Error ? error.message : error);
+  }
+}
+
 /**
  * In-process implementation of all 8 custom-brain & ResourceGovernor RPCs backed directly by
  * REAL `CustomBrainModelManager`, `ResourceGovernor`, and `ConfigStore`. Used both by standalone
@@ -314,7 +339,10 @@ export function createStandaloneCustomBrainDispatcher(opts: {
         }
         case CUSTOM_BRAIN_RPC_METHODS.remove: {
           const req = params as CustomBrainRemoveRequest;
+          const { models } = opts.config.value.customBrain;
+          const brainPath = models.find((model) => model.id === req.id)?.localPath;
           const res = await manager.remove(req.id, { deleteFiles: req.deleteFiles });
+          if (res.deletedFiles && brainPath) await removeHelperOf(brainPath, opts);
           return res as CustomBrainRpcMap[M]["response"];
         }
         case CUSTOM_BRAIN_RPC_METHODS.bindLocal: {

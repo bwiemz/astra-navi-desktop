@@ -9,6 +9,7 @@
  */
 
 import type { ProvenanceClass } from "./memory.ts";
+import { mayDisagree, negationCount } from "./polarity.ts";
 import { withoutUnseen } from "./unseen.ts";
 
 /**
@@ -416,7 +417,9 @@ const STOP_WORDS = new Set(
     "a an the is are was were be been being am to of in on at for and or but it its that this these those " +
     "with as by from do does did not no can will would could should just so if then than too very really " +
     "about also has have had get got what who which when where how why there here he she him they them we us " +
-    "up out into over some any all more most one please remember note keep mind forget user"
+    "up out into over some any all more most one please remember note keep mind forget user " +
+    // As typed in a hurry; with its apostrophe each goes as a contraction.
+    "im ive dont doesnt didnt isnt arent wasnt werent havent hasnt hadnt cant wont couldnt wouldnt shouldnt"
   ).split(" "),
 );
 /** Pronoun pairs folded into one token each, so "my dog" and "your dog" agree. */
@@ -949,6 +952,18 @@ function keyDetailsHeard(
   return true;
 }
 
+/** What tells that something has become another; "went" and "gone" do so only with "from". */
+const CHANGED_OVER = String.raw`(?:switch|chang|mov|migrat|upgrad|transferr|convert)ed|went|gone`;
+/** The same in German, where it ends the sentence. */
+const GEWECHSELT = String.raw`gewechselt|umgestiegen|umgestellt|(?:um)?gezogen`;
+const TELLS_CHANGE = new RegExp(String.raw`\b(?:${CHANGED_OVER}|${GEWECHSELT})\b`, "iu");
+
+/** Whether something goes over from one to another here: "went from Allianz to HUK". */
+function tellsFromTo(text: string): boolean {
+  const from = text.search(/\b(?:from|von)\s/iu);
+  return from >= 0 && /\s(?:to|zu[mr]?|nach|auf)\s/iu.test(text.slice(from)) && TELLS_CHANGE.test(text);
+}
+
 /** His latest messages that count: the last few, without pastes he did not ask her to remember. */
 function countedMessages(ownerMessages: readonly string[]): string[] {
   return ownerMessages
@@ -1044,6 +1059,47 @@ export function sharedWordShare(
   return wordsA.size <= wordsB.size ? shareFound(wordsA, wordsB) : shareFound(wordsB, wordsA);
 }
 
+const LEAD_IN = /^\W*(?:(?:no|actually|sorry|oh|wait|hey|well|and|but|so|i\s+meant)\b\W*)*/iu;
+/** Quoted, asked, or announced as another's: not plainly his own statement. */
+const NOT_PLAINLY_HIS = /["“”„«»?:\n]/u;
+
+const HEDGE = /^(?:anymor|longer|now|current|still|real|actual)/;
+const saysOne = (text: string): boolean => /\bone\b/iu.test(text);
+
+/**
+ * True when he says the whole note in one clause of his own, though it brings no word that the
+ * old note lacks: "Actually I don't like jazz". A dropped "not" or "one" must not pass for his.
+ */
+function deniesItHimself(
+  note: string,
+  old: string,
+  message: string,
+  addressTerms: readonly string[],
+): boolean {
+  if (!mayDisagree(note, old) && saysOne(note) === saysOne(old)) return false;
+  if (NOT_PLAINLY_HIS.test(message)) return false;
+  const told = (text: string): string =>
+    [...contentWords(text, addressTerms)]
+      .filter((word) => !word.startsWith("_") && !HEDGE.test(word))
+      .sort()
+      .join(" ");
+  const opening = /^[\p{L}\p{N}]+/u.exec(note)?.[0].toLowerCase() ?? "";
+  const isAboutHim = addressTerms.some((term) => term.toLowerCase() === opening);
+  return message.split(/[,;.!]\s|\sand\s|\sbut\s/iu).some((part) => {
+    const clause = part.replace(LEAD_IN, "");
+    const opens = isAboutHim
+      ? /^(?:i|my|we|our)\b/iu
+      : new RegExp(`^${opening}(?![\\p{L}\\p{N}])`, "iu");
+    return (
+      opening !== "" &&
+      opens.test(clause) &&
+      told(clause) === told(note) &&
+      saysOne(clause) === saysOne(note) &&
+      negationCount(clause) % 2 === negationCount(note) % 2
+    );
+  });
+}
+
 export interface NoteProvenanceInput {
   noteText: string;
   /** His messages, oldest first. */
@@ -1067,6 +1123,8 @@ export function classifyNoteProvenance(
   const addressTerms = input.addressTerms ?? [];
   const counted = countedMessages(ownerMessages.map((m) => normalizeProvenanceText(m, { keepBreaks: true })));
   const heard = wordsOfAll(counted, addressTerms);
+  // Beside "from A to B", "switched" says no more than his "went" or "moved" did.
+  if (tellsFromTo(noteText) && counted.some(tellsFromTo)) heard.add("switch").add("chang");
   const noteWords = contentWords(noteText, addressTerms);
   const detailsOk = keyDetailsHeard(noteText, counted, heard, addressTerms);
 
@@ -1076,8 +1134,15 @@ export function classifyNoteProvenance(
     const oldNorm = normalizeProvenanceText(replacing.text, { keepBreaks: true });
     const oldWords = contentWords(oldNorm, addressTerms);
     const newWords = [...noteWords].filter((word) => !oldWords.has(word));
-    const fromHim = newWords.length > 0 && newWords.every((word) => heard.has(word));
+    // "The 13th" says 13, and "his" beside a word of his own tells nothing more.
+    const saidNumbers = digitRuns(counted.join("\n"));
+    const telling = newWords.filter((word) => !word.startsWith("_"));
+    const isHis = (word: string): boolean => heard.has(word) || saidNumbers.has(word);
+    const fromHim = newWords.length > 0 && (telling.length > 0 ? telling : newWords).every(isHis);
     if (fromHim) return "owner_direct";
+    if (detailsOk && deniesItHimself(noteText, oldNorm, counted.at(-1) ?? "", addressTerms)) {
+      return "owner_direct";
+    }
     const crossScriptCorrection =
       CJK_ANY.test(oldNorm) !== CJK_ANY.test(noteText) &&
       detailsOk &&

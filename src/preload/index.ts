@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { ModelDownloadStatusView } from "../shared/brainDownload.ts";
 import type {
   ActiveWindowDirection,
   AiReportResult,
@@ -10,6 +11,7 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  ForgotLastTurn,
   IdeCanOpenAnswer,
   IdeOpenAnswer,
   LiveSubtitlesTelemetry,
@@ -67,10 +69,14 @@ import type {
 const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
+  messageComing: () => ipcRenderer.send("chat:soon"),
+  goOnWithBrainDownload: () =>
+    ipcRenderer.invoke("brain:go-on-with-download") as Promise<ModelDownloadStatusView>,
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
-  history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
+  history: (limit, before) =>
+    ipcRenderer.invoke("chat:history", limit, before) as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
   importModel: () => ipcRenderer.send("model:import"),
@@ -81,12 +87,7 @@ const bridge: AichanBridge = {
   setHandsOff: (off: boolean) => ipcRenderer.send("hands:off", off),
   handleDroppedFiles: (paths: string[]) =>
     ipcRenderer.invoke("files:drop", paths) as Promise<DropFilesResult>,
-  forgetLastTurn: () =>
-    ipcRenderer.invoke("chat:forget-last") as Promise<{
-      removed: boolean;
-      userText: string | null;
-      forgottenMemories: number;
-    }>,
+  forgetLastTurn: () => ipcRenderer.invoke("chat:forget-last") as Promise<ForgotLastTurn>,
   reportAiOutput: (input: AiReportSubmission) =>
     ipcRenderer.invoke("ai:report-output", input) as Promise<AiReportResult>,
   pathForFile: (file) => {
@@ -108,6 +109,7 @@ const bridge: AichanBridge = {
   setQuietForOneHour: (active: boolean) => ipcRenderer.send("stage:quiet-1h", active),
   clearContextTaint: () =>
     ipcRenderer.invoke("chat:clear-context-taint") as Promise<{ cleared: boolean }>,
+  newConversation: () => ipcRenderer.invoke("chat:new") as Promise<void>,
   onContextTaintChange: (listener) => {
     ipcRenderer.on("chat:context-taint", (_event, tainted: boolean) => listener(tainted));
   },
@@ -271,6 +273,7 @@ const bridge: AichanBridge = {
     ipcRenderer.invoke("stage:undo-snapshot", { snapshotId }) as Promise<{
       ok: boolean;
       restoredCount?: number;
+      nothing?: boolean;
       message?: string;
     }>,
   revokeAllGrants: () =>

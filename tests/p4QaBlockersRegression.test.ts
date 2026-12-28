@@ -30,6 +30,7 @@ import {
 } from "../src/core/stationVoiceStream.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
+import { DEFAULT_MODEL_FRAMING, overHerPx } from "../src/shared/spatialStage.ts";
 import {
   decodeOpusFramesTo16kMono,
   wrapRawOpusPacketsInOgg,
@@ -43,6 +44,8 @@ import { AutoUpdaterController } from "../src/main/signedUpdater.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
 import type { SettingsBridge, SettingsView } from "../src/shared/settings.ts";
 import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
+import { openSettingsPage } from "./helpers/rendererHarness.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -71,6 +74,12 @@ function makeEd25519Keypair(): { publicKeyPem: string; privateKeyPem: string } {
     publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
     privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
   };
+}
+
+/** A name that was not there before is taken away again: a page opened later puts its own. */
+function restoreDocument(before: unknown): void {
+  if (before === undefined) Reflect.deleteProperty(globalThis, "document");
+  else (globalThis as { document?: unknown }).document = before;
 }
 
 function makeDomWindow(html: string): Window {
@@ -102,7 +111,7 @@ function httpsCall(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -157,7 +166,7 @@ function connectVoiceWs(opts: {
     const socket = tlsConnect({
       host: "127.0.0.1",
       port: opts.port,
-      rejectUnauthorized: false,
+      ...trustedOn(opts.port),
     });
     let upgraded = false;
     let headBuf = Buffer.alloc(0);
@@ -284,7 +293,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       "src/core/household.ts",
       "src/core/helperModelDownload.ts",
       "src/core/voice/daemonVoice.ts",
-      "src/core/voice/lightVoice.ts",
+      "src/core/voice/onnxVoice.ts",
       "src/core/voice/listener.ts",
       "src/core/crossDevice.ts",
       "src/core/ocr.ts",
@@ -353,7 +362,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
   });
 
   // ---------- BLOCKER-2 ----------
-  it("[BLOCKER-2] lifts .controls-island above #mission-hud-pill via body[data-mission-hud-visible='true'] cleanly", async () => {
+  it("[BLOCKER-2] keeps .controls-island clear of #mission-hud-pill, which leaves nothing behind when it goes", async () => {
     const win = makeDomWindow(`<body>
       <div id="mission-hud-pill" hidden>
         <button id="mission-hud-toggle" type="button"></button>
@@ -380,7 +389,8 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       pauseResumeBtn: doc.getElementById("mission-hud-pause"),
       cancelBtn: doc.getElementById("mission-hud-cancel"),
     });
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    const root = doc.getElementById("mission-hud-pill") as { hidden: boolean } | null;
+    expect(root?.hidden).toBe(true);
 
     ctrl.update({
       missionId: "m-hud-1",
@@ -389,19 +399,23 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       stepIndex: 0,
       totalSteps: 2,
     });
-    expect(doc.body.dataset["missionHudVisible"]).toBe("true");
+    expect(root?.hidden).toBe(false);
 
     ctrl.update({ missionId: "m-hud-1", status: "cancelled" });
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    expect(root?.hidden).toBe(true);
 
     ctrl.update({ missionId: "m-hud-2", status: "paused", activeStepTitle: "Paused step" });
-    expect(doc.body.dataset["missionHudVisible"]).toBe("true");
+    expect(root?.hidden).toBe(false);
     ctrl.unmount();
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    expect(root?.hidden).toBe(true);
 
+    // The buttons stand above her head, whatever her size; the pill stands at her feet.
     const css = readFileSync(join(REPO_ROOT, "src/renderer/src/style.css"), "utf8");
-    expect(css).toContain('body[data-mission-hud-visible="true"] .controls-island');
-    expect(css).toMatch(/body\[data-mission-hud-visible="true"\]\s+\.controls-island\s*\{[^}]*bottom:\s*clamp\(92px/);
+    const above = /\n\.controls-island \{[^}]*bottom: calc\(var\(--over-her\) - (\d+)px\)/.exec(css);
+    const pill = /\n\.mission-hud-pill \{[^}]*bottom: (\d+)px/.exec(css);
+    const smallest = overHerPx({ ...DEFAULT_MODEL_FRAMING, scale: 0.45 });
+    const room = smallest - Number(above?.[1]) - Number(pill?.[1]);
+    expect(room).toBeGreaterThanOrEqual(120);
   });
 
   // ---------- BLOCKER-3 ----------
@@ -596,7 +610,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       });
       expect(token.value).toBe("");
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
 
     const settingsIpcSrc = readFileSync(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");
@@ -699,6 +713,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       passwordCost: 1 << 14,
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
     const port = Number(new URL(station.addresses()[0] ?? "").port);
     expect(port).toBeGreaterThan(0);
@@ -722,9 +737,12 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
 
   // ---------- BLOCKER-6 ----------
   it("[BLOCKER-6] populates #tailscale-mesh-wizard-root Trust Ledger from SettingsView devices & sync peers", async () => {
-    const settingsSrc = readFileSync(join(REPO_ROOT, "src/renderer/src/settings.ts"), "utf8");
-    expect(settingsSrc).toContain("meshWizardHandle = mountTailscaleMeshWizardById(");
-    expect(settingsSrc).toContain("meshWizardHandle?.setTrustLedgerDevices(buildTrustLedgerDevices(view))");
+    const pageSrc = readFileSync(
+      join(REPO_ROOT, "src/renderer/src/settings/pageAdvanced.ts"),
+      "utf8",
+    );
+    expect(pageSrc).toContain("mountTailscaleMeshWizardById(bridge.tailscaleMesh");
+    expect(pageSrc).toContain("mesh?.setTrustLedgerDevices(buildTrustLedgerDevices(view))");
 
     const win = makeDomWindow(`<body><div id="tailscale-mesh-wizard-root"></div></body>`);
     const prevDoc = (globalThis as { document?: unknown }).document;
@@ -798,7 +816,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       revokeBtn?.click();
       expect(revoked).toEqual(["dev-pixel-9"]);
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
   });
 
@@ -975,6 +993,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       synthesizeVoiceReply: async () => [Buffer.from([0xaa, 0xbb, 0xcc, 0xdd])],
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
     const port = Number(new URL(station.addresses()[0] ?? "").port);
     expect(port).toBeGreaterThan(0);
@@ -989,7 +1008,15 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
     const session = String(signed.json["session"]);
 
     const ws = await connectVoiceWs({ port, token, session });
-    ws.sendText({ type: "start", codec: "opus", sampleRate: 48_000, frameMs: 20 });
+    // Reply audio is sent to a raw Opus client only when it asks what it will be (the PC sends PCM16).
+    ws.sendText({
+      type: "start",
+      codec: "opus",
+      sampleRate: 48_000,
+      frameMs: 20,
+      replyCodec: "pcm16",
+      replySampleRate: 24_000,
+    });
     await ws.waitForFrame((f) => f.opcode === 0x1 && f.payload.toString("utf8").includes('"started"'));
     ws.sendBinary(encodeVoiceAudioFrame("opus", 1, silentOpusPacket));
     ws.sendBinary(encodeVoiceAudioFrame("opus", 2, silentOpusPacket));
@@ -1006,17 +1033,19 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
     expect(decodedFrameCount).toBe(2);
     ws.socket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
 
-    // Static checks on Android MainActivity.java & Reach forwarding
-    const mainJava = readFileSync(
-      join(REPO_ROOT, "phone-app/java/app/astranavi/station/MainActivity.java"),
+    // Static checks on the Android talk screen & Reach forwarding
+    const talkJava = readFileSync(
+      join(REPO_ROOT, "phone-app/java/app/astranavi/station/TalkScreen.java"),
       "utf8",
     );
-    const clickStart = mainJava.indexOf("opusStreamBtn.setOnClickListener(");
-    const clickBlock = mainJava.slice(clickStart, clickStart + 1800);
+    const clickStart = talkJava.indexOf("private void talkLive()");
+    expect(clickStart).toBeGreaterThan(-1);
+    const clickBlock = talkJava.slice(clickStart, talkJava.indexOf("\n    }\n", clickStart));
     expect(clickBlock).toContain("existing.isCapturing()");
     expect(clickBlock).toContain("existing.sendEndOfSpeech()");
-    expect(clickBlock).toContain("ptt_stream_disconnect_button");
-    expect(clickBlock).not.toMatch(/sendEndOfSpeech\(\);\s*existing\.close\(\);/);
+    expect(clickBlock).not.toMatch(/existing\.(?:close|disconnect)\(/);
+    // Hanging up is a button of its own next to the round one.
+    expect(talkJava).toContain("R.string.ptt_stream_disconnect_button");
 
     const reachSrc = readFileSync(join(REPO_ROOT, "src/core/reach.ts"), "utf8");
     expect(reachSrc).toContain("onVoiceStreamTurn");
@@ -1174,54 +1203,30 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
   });
 
   // ---------- MINOR-4 ----------
-  it("[MINOR-4] keeps Quick Jump Esc button compact in CSS and suppresses Ctrl+K while #onboarding-wizard is visible", async () => {
-    const css = readFileSync(join(REPO_ROOT, "src/renderer/src/settings.css"), "utf8");
-    expect(css).toMatch(/\.cc-quick-jump-head\s+button\s*\{[^}]*width:\s*auto/);
-
-    const win = makeDomWindow(`<body>
-      <div id="onboarding-wizard"></div>
-      <div id="cc-quick-jump-overlay" hidden>
-        <input id="cc-quick-jump-input" type="search" />
-        <button id="cc-quick-jump-close" type="button">Esc</button>
-        <div id="cc-quick-jump-list"></div>
-        <div id="cc-quick-jump-empty"></div>
-      </div>
-      <nav class="cc-tabs">
-        <button data-cc-tab="companion" aria-selected="true"></button>
-      </nav>
-      <section id="sec-voice" data-cc-panel="companion"></section>
-    </body>`);
-    const prevDoc = (globalThis as { document?: unknown }).document;
-    const prevWin = (globalThis as { window?: unknown }).window;
-    (globalThis as { document?: unknown }).document = win.document;
-    (globalThis as { window?: unknown }).window = win;
+  it("[MINOR-4] goes to the search with Ctrl+K, but not while #onboarding-wizard is in front of the page", async () => {
+    const settings = await openSettingsPage({ install: "new" });
     try {
-      const { wireControlCenterTabs } = await importRendererModule<{
-        wireControlCenterTabs: () => unknown;
-      }>("src/renderer/src/settings/controlCenterTabs.ts");
-      wireControlCenterTabs();
-
-      const wizard = win.document.getElementById("onboarding-wizard") as unknown as {
-        hidden: boolean;
+      const search = settings.input("settings-search");
+      const pressCtrlK = (): void => {
+        settings.document.dispatchEvent(
+          new settings.window.KeyboardEvent("keydown", {
+            key: "k",
+            ctrlKey: true,
+            bubbles: true,
+          }),
+        );
       };
-      const quickJump = win.document.getElementById("cc-quick-jump-overlay") as unknown as {
-        hidden: boolean;
-      };
+      expect(settings.isShown("onboarding-wizard")).toBe(true);
+      pressCtrlK();
+      expect(settings.document.activeElement).not.toBe(search);
 
-      wizard.hidden = false;
-      win.document.dispatchEvent(
-        new win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(quickJump.hidden).toBe(true);
-
-      wizard.hidden = true;
-      win.document.dispatchEvent(
-        new win.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
-      );
-      expect(quickJump.hidden).toBe(false);
+      settings.click("wiz-skip");
+      await settings.settle();
+      expect(settings.isShown("onboarding-wizard")).toBe(false);
+      pressCtrlK();
+      expect(settings.document.activeElement).toBe(search);
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
-      (globalThis as { window?: unknown }).window = prevWin;
+      await settings.close();
     }
   });
 
@@ -1248,6 +1253,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       },
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
 
     const res = await station.revokeDeviceEverywhere("phone-1", { reason: "lost" });

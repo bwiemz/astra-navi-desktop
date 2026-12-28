@@ -11,8 +11,14 @@ import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
-import type { ProsodyHints, VoiceBackend } from "./backend.ts";
+import {
+  HEARD_WHOLE,
+  type ProsodyHints,
+  type SpeechContext,
+  type VoiceBackend,
+} from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
+import { sayable, SettledReply, settledText } from "./settledReply.ts";
 import {
   cleanForSpeech,
   DualLanguageSegmenter,
@@ -22,78 +28,6 @@ import {
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
 } from "./speechText.ts";
-
-/**
- * Streaming stripper for reasoning `<think>...</think>` blocks (Invariant §3).
- * Applied BEFORE `SentenceSplitter` / `DualLanguageSegmenter` so internal thoughts are
- * never spoken aloud even when tags split across arbitrary token deltas or remain unclosed.
- */
-export class ThinkBlockStripper {
-  private insideThink = false;
-  private carry = "";
-
-  push(delta: string): string {
-    if (!delta) return "";
-    let buf = this.carry + delta;
-    this.carry = "";
-    let out = "";
-
-    while (buf.length > 0) {
-      if (this.insideThink) {
-        const closeMatch = /<\/think\s*>/i.exec(buf);
-        if (closeMatch) {
-          this.insideThink = false;
-          buf = buf.slice(closeMatch.index + closeMatch[0].length);
-          continue;
-        }
-        // Keep a short tail in case `</think>` is split across deltas.
-        const keep = Math.min(buf.length, 10);
-        this.carry = buf.slice(buf.length - keep);
-        return out;
-      }
-
-      const openMatch = /<think(?:\s[^>]*)?>/i.exec(buf);
-      if (openMatch) {
-        out += buf.slice(0, openMatch.index);
-        this.insideThink = true;
-        buf = buf.slice(openMatch.index + openMatch[0].length);
-        continue;
-      }
-
-      // Check for a partial `<think` prefix at the end of `buf` so we don't emit it prematurely.
-      const lastLt = buf.lastIndexOf("<");
-      if (lastLt !== -1) {
-        const tail = buf.slice(lastLt).toLowerCase();
-        if ("<think".startsWith(tail) || (tail.startsWith("<think") && !tail.includes(">"))) {
-          out += buf.slice(0, lastLt);
-          this.carry = buf.slice(lastLt);
-          return out;
-        }
-      }
-
-      out += buf;
-      return out;
-    }
-
-    return out;
-  }
-
-  flush(): string {
-    const rest = this.insideThink ? "" : this.carry;
-    this.reset();
-    return rest;
-  }
-
-  reset(): void {
-    this.insideThink = false;
-    this.carry = "";
-  }
-
-  /** Whether text a flush would hand on is held back, in case a tag was split. */
-  get holdsText(): boolean {
-    return !this.insideThink && this.carry !== "";
-  }
-}
 
 export interface DualLanguageSpeakerOptions extends DualLanguageConfig {
   /**
@@ -231,6 +165,10 @@ interface QueuedSpeechItem {
   turnId?: string;
   /** Per-utterance deduplication key for first-audible-frame callbacks. */
   utteranceKey: string;
+  /** Its sentence goes on in the next item: it was cut off to be heard sooner. */
+  continues?: true;
+  /** The rest of the sentence the item before it began, so it follows without a pause. */
+  follows?: true;
 }
 
 interface PlaybackTimelineEntry {
@@ -286,13 +224,17 @@ function mergeProsodyCues(
 }
 
 /**
- * The assistant's voice. Reply text is streamed in; `<think>` reasoning is stripped before
- * sentence splitting, and clauses stream out immediately as each chunk finishes synthesis.
+ * The assistant's voice. Reply text is streamed in; reasoning, tool calls and control text are
+ * taken out before it is cut into sentences (settledReply.ts), and clauses stream out immediately
+ * as each chunk finishes synthesis.
  */
 export class Speaker {
   private readonly options: SpeakerOptions;
-  private readonly thinkStripper = new ThinkBlockStripper();
+  /** The splitter below knows code blocks, and the tags for her delivery are read further on. */
+  private readonly reply: SettledReply;
   private splitter: SentenceSplitter;
+  /** The last sentence queued was cut early, and its rest has not come yet. */
+  private sentenceOpen = false;
   private dualSegmenter: DualLanguageSegmenter | null;
   private queue: QueuedSpeechItem[] = [];
   private working = false;
@@ -329,6 +271,8 @@ export class Speaker {
   private activeUtteranceKey = "utt-0";
   private readonly reportedFirstAudioKeys = new Set<string>();
   private readonly reportedPlaybackAckKeys = new Set<string>();
+  /** What was told of each utterance, so that one trouble is told once and not for every sentence. */
+  private readonly toldErrorKeys = new Set<string>();
 
   private audioOnsetNowMs(): number {
     return this.options.audioOnsetNowMs ? this.options.audioOnsetNowMs() : performance.now();
@@ -345,6 +289,10 @@ export class Speaker {
 
   constructor(options: SpeakerOptions) {
     this.options = options;
+    this.reply = new SettledReply({
+      keepsOwnTags: true,
+      inTwoLanguages: options.dualLanguage?.enabled === true,
+    });
     this.splitter = this.createSplitter();
     this.dualSegmenter = options.dualLanguage?.enabled
       ? new DualLanguageSegmenter(options.dualLanguage)
@@ -375,6 +323,11 @@ export class Speaker {
    */
   get quiet(): boolean {
     return !this.working && this.queue.length === 0 && this.kept === null;
+  }
+
+  /** Whether more of her speech is on its way: a sentence waits or is being made, and no pause holds it. */
+  get moreComing(): boolean {
+    return this.kept === null && (this.queue.length > 0 || this.synthesising !== null);
   }
 
   /** True from `pauseForBargeIn` until `resume`, `discardRest` or `stop`. */
@@ -461,9 +414,9 @@ export class Speaker {
   /** Whether the reply was only a block, so nothing of it is read aloud and a fixed line is due. */
   writtenLineDue(): boolean {
     if (this.currentReply === null) return false;
-    const { outside, blocks } = splitCodeBlocks(this.replyText);
-    // Judged as the splitter speaks it: a lone "[sigh]" or mood tag outside the block says nothing.
-    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(outside));
+    const { blocks } = splitCodeBlocks(this.replyText);
+    // Judged as it is spoken: a lone "[sigh]", a mood tag or a tool call beside it says nothing.
+    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(sayable(this.replyText)));
   }
 
   /**
@@ -481,14 +434,14 @@ export class Speaker {
     this.options.onUnspoken?.(this.markId);
   }
 
-  /** Adds streamed reply text (stripping `<think>...</think>` blocks before sentence splitting). */
+  /** Adds streamed reply text. What is not to be said is taken out before it is cut to sentences. */
   push(delta: string, options?: { turnId?: string }): void {
     const prevOverride = this.queuedTurnIdOverride;
     if (options?.turnId) {
       this.queuedTurnIdOverride = options.turnId.trim() || null;
     }
     try {
-      const cleanDelta = this.thinkStripper.push(delta);
+      const cleanDelta = settledText(this.reply.push(delta));
       if (!cleanDelta) return;
       if (this.currentReply !== null && !this.replyTextNoted) this.replyText += cleanDelta;
       if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
@@ -496,7 +449,8 @@ export class Speaker {
         this.enqueueDualPairs(pairs, false);
         return;
       }
-      this.enqueue(this.splitter.push(cleanDelta));
+      const sentences = this.splitter.push(cleanDelta);
+      this.enqueue(sentences, this.splitter.cutFirstPieceEarly);
     } finally {
       this.queuedTurnIdOverride = prevOverride;
     }
@@ -504,7 +458,7 @@ export class Speaker {
 
   /** The reply is complete: speak whatever is left. */
   end(): void {
-    const tail = this.thinkStripper.flush();
+    const tail = settledText(this.reply.end());
     if (this.dualSegmenter && this.options.dualLanguage?.enabled) {
       if (tail) {
         const tailPairs = this.dualSegmenter.push(tail);
@@ -518,6 +472,7 @@ export class Speaker {
     }
     if (tail) this.enqueue(this.splitter.push(tail));
     this.enqueue(this.splitter.flush());
+    this.sentenceOpen = false;
   }
 
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
@@ -551,8 +506,9 @@ export class Speaker {
     this.synthesising = null;
     this.kept = null;
     this.cutShort = false;
-    this.thinkStripper.reset();
+    this.reply.reset();
     this.splitter = this.createSplitter();
+    this.sentenceOpen = false;
     this.dualSegmenter?.reset();
     this.activeUtterance = null;
     this.playbackTimeline = [];
@@ -673,7 +629,7 @@ export class Speaker {
       (this.kept !== null && this.kept.length > 0) ||
       this.queue.length > 0 ||
       this.synthesising !== null ||
-      this.thinkStripper.holdsText ||
+      this.reply.holdsText ||
       this.splitter.holdsText ||
       this.dualSegmenter?.holdsText === true ||
       this.playbackTimeline.length > 0
@@ -720,14 +676,18 @@ export class Speaker {
     await this.options.backend.restIfIdle?.();
   }
 
-  /** Queues sentences to speak; while paused they join the kept ones instead. */
-  private enqueue(sentences: string[]): void {
+  /**
+   * Queues sentences to speak; while paused they join the kept ones instead. `firstGoesOn`: the
+   * first of them is only the start of its sentence.
+   */
+  private enqueue(sentences: string[], firstGoesOn = false): void {
     if (sentences.length === 0 || !this.canSpeak) return;
     const lang = this.options.language;
     const into = this.kept ?? this.queue;
     const turnId = this.queuedTurnIdOverride ?? this.currentTurnId ?? undefined;
     const utteranceKey = turnId ? `turn:${turnId}` : this.activeUtteranceKey;
-    for (const sentence of sentences) {
+    for (const [i, sentence] of sentences.entries()) {
+      const continues = firstGoesOn && i === 0;
       into.push({
         spokenText: sentence,
         spokenLanguage: lang,
@@ -735,7 +695,10 @@ export class Speaker {
         ...(this.tagQueued ? { outsideText: true as const } : {}),
         ...(turnId ? { turnId } : {}),
         utteranceKey,
+        ...(continues ? { continues: true as const } : {}),
+        ...(this.sentenceOpen ? { follows: true as const } : {}),
       });
+      this.sentenceOpen = continues;
     }
     this.startWork();
   }
@@ -763,6 +726,12 @@ export class Speaker {
       });
     }
     this.startWork();
+  }
+
+  /** How much of what is made has not been heard yet. */
+  private soundAheadMs(): number {
+    const last = this.playbackTimeline[this.playbackTimeline.length - 1];
+    return last ? Math.max(0, last.startedAtMs + last.durationMs - Date.now()) : 0;
   }
 
   /** Starts working through the queue, unless that is under way or her speech is paused. */
@@ -896,6 +865,14 @@ export class Speaker {
     }
   }
 
+  private tellError(item: QueuedSpeechItem, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const key = `${item.utteranceKey}\n${message}`;
+    if (this.toldErrorKeys.has(key)) return;
+    this.rememberBoundedKey(this.toldErrorKeys, key);
+    this.options.onError(message, error);
+  }
+
   private async work(): Promise<void> {
     this.working = true;
     try {
@@ -920,10 +897,12 @@ export class Speaker {
             this.options.dualLanguage?.translateToSpoken &&
             item.subtitleLanguage
           ) {
-            const translated = await this.options.dualLanguage.translateToSpoken(
-              spokenText,
-              item.subtitleLanguage,
-              item.spokenLanguage,
+            const translated = sayable(
+              await this.options.dualLanguage.translateToSpoken(
+                spokenText,
+                item.subtitleLanguage,
+                item.spokenLanguage,
+              ),
             );
             if (generation !== this.generation) continue;
             if (translated.trim()) spokenText = translated.trim();
@@ -1000,6 +979,10 @@ export class Speaker {
             }
           };
 
+          const context: SpeechContext = {
+            continues: item.continues === true,
+            ...(prosodyPlan.hints.length > 0 ? { hints: prosodyPlan.hints } : {}),
+          };
           const began = Date.now();
           if (
             voiceText === spokenText &&
@@ -1011,6 +994,7 @@ export class Speaker {
               spokenText,
               item.spokenLanguage,
               prosody,
+              { ...context, soundAheadMs: () => this.soundAheadMs() },
             )) {
               if (generation !== this.generation) break;
               if (chunk.samples.length === 0) continue;
@@ -1021,6 +1005,7 @@ export class Speaker {
               }
               const chunkText = chunk.text?.trim() || spokenText;
               const isFirst = chunkCount === 0;
+              const joined = !isFirst || item.follows === true;
               this.emitAudioChunk({
                 item,
                 samples: chunk.samples,
@@ -1033,8 +1018,8 @@ export class Speaker {
                 leadingPauseMs: isFirst ? effectiveLeadingPause : 0,
                 trailingPauseMs: isFirst ? effectiveTrailingPause : 0,
                 partialPcm: chunk.partialPcm,
-                isStreamingChunk: chunkCount > 0 || chunk.partialPcm === true,
-                gapMs: chunkCount > 0 ? 15 : 120,
+                isStreamingChunk: joined || chunk.partialPcm === true,
+                gapMs: joined ? 15 : 120,
                 gainScale: prosody.gainScale,
                 speedScale: prosody.speedScale,
                 subtitleMeta,
@@ -1052,18 +1037,25 @@ export class Speaker {
               // respelled sentence is gathered from it, not made by `synthesize` without them.
               const pieces: Float32Array[] = [];
               let pieceRate = 0;
-              for await (const chunk of this.options.backend.synthesizeStream(
-                voiceText,
-                item.spokenLanguage,
-                prosody,
-              )) {
-                if (generation !== this.generation) break;
-                if (chunk.samples.length === 0) continue;
-                if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
-                  throw new Error("The voice changed its sample rate within one sentence.");
+              try {
+                for await (const chunk of this.options.backend.synthesizeStream(
+                  voiceText,
+                  item.spokenLanguage,
+                  prosody,
+                  { ...context, ...HEARD_WHOLE },
+                )) {
+                  if (generation !== this.generation) break;
+                  if (chunk.samples.length === 0) continue;
+                  if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
+                    throw new Error("The voice changed its sample rate within one sentence.");
+                  }
+                  pieceRate = chunk.sampleRate;
+                  pieces.push(chunk.samples);
                 }
-                pieceRate = chunk.sampleRate;
-                pieces.push(chunk.samples);
+              } catch (error) {
+                // What was made is still spoken, as it is where it is spoken piece by piece.
+                if (pieces.length === 0) throw error;
+                if (generation === this.generation) this.tellError(item, error);
               }
               const whole = new Float32Array(pieces.reduce((sum, p) => sum + p.length, 0));
               let at = 0;
@@ -1090,8 +1082,8 @@ export class Speaker {
               gestureHints: prosodyPlan.gestureHints,
               leadingPauseMs: effectiveLeadingPause,
               trailingPauseMs: effectiveTrailingPause,
-              isStreamingChunk: false,
-              gapMs: 120,
+              isStreamingChunk: item.follows === true,
+              gapMs: item.follows === true ? 15 : 120,
               gainScale: prosody.gainScale,
               speedScale: prosody.speedScale,
               subtitleMeta,
@@ -1100,7 +1092,7 @@ export class Speaker {
         } catch (error) {
           // A failure while being stopped or swapped out is expected, not something to show.
           if (generation !== this.generation) continue;
-          this.options.onError(error instanceof Error ? error.message : String(error), error);
+          this.tellError(item, error);
           // Missing model files affect every remaining sentence; abort the queue once cleanly.
           // Transient per-sentence/chunk failures skip ONLY the failed item so the turn continues!
           if (isHelperModelNotDownloaded(error)) {

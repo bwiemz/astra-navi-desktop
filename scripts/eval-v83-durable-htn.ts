@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import {
   DURABLE_HTN_SEALED_FILE,
   DurableHtnEngine,
+  type HtnLeafNodeSpec,
   type LeafWorkerContext,
 } from "../src/core/durableHtnEngine.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
@@ -233,6 +234,15 @@ export interface ChaosGauntletResult {
   readonly simulatedTotalHours: number;
 }
 
+/** The five steps each chaos mission walks through; the scenarios pick them by id. */
+const CHAOS_MISSION_NODES: readonly HtnLeafNodeSpec[] = [
+  { nodeId: "node-1-scope-research", title: "Inspect the workspace", capability: "read_only_research", estimatedDurationMs: 8 * 60_000 },
+  { nodeId: "node-2-codeact-implement", title: "Make the change", capability: "CodeAct", dependsOn: ["node-1-scope-research"], estimatedDurationMs: 12 * 60_000, irreversibleGate: true },
+  { nodeId: "node-3-build-fix", title: "Build and test", capability: "build_fix", dependsOn: ["node-2-codeact-implement"], estimatedDurationMs: 10 * 60_000, irreversibleGate: true },
+  { nodeId: "node-4-ui-verify", title: "Check the result", capability: "ui_verify", dependsOn: ["node-3-build-fix"], estimatedDurationMs: 10 * 60_000 },
+  { nodeId: "node-5-external-submit-gate", title: "Publish", capability: "build_fix", dependsOn: ["node-4-ui-verify"], estimatedDurationMs: 5 * 60_000, irreversibleGate: true },
+];
+
 export async function runChaosGauntlet20Missions(): Promise<ChaosGauntletResult> {
   const root = await mkdtemp(join(tmpdir(), "astra-v83-chaos-"));
   let cleanOutcomes = 0;
@@ -281,7 +291,7 @@ export async function runChaosGauntlet20Missions(): Promise<ChaosGauntletResult>
         maxLanCalls: 80,
         maxRetriesPerNode: 3,
         allowedWriteRoots: [cowDir],
-        includeIrreversibleSubmitGate: true,
+        nodes: CHAOS_MISSION_NODES,
       });
 
       if (scenario === 3 && i === 13) {

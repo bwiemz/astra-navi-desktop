@@ -105,6 +105,8 @@ import type {
   CoWorkingWindowCaptureTarget,
   CoWorkingWindowMeta,
   Described,
+  CloseUp,
+  ReadPictureOptions,
   Seen,
   SightCaptureHost,
   SightOptions,
@@ -129,6 +131,7 @@ import {
   normalizePositivePixelRect,
   validateCaptureProviderMetadata as validateCaptureProviderMetadataImpl,
 } from "./sight/windowCapture.ts";
+import { listOfWords, takeOut, textsIn, type WordsKept } from "./wordsKept.ts";
 
 export {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
@@ -353,7 +356,7 @@ export class CoWorkingSessionController {
       policy.isExcluded({
         app: meta.app,
         title: meta.title,
-        ...(meta.url ? { url: meta.url } : {}),
+        ...(meta.url ? { browserAt: meta.url } : {}),
         ...(meta.path ? { path: meta.path } : {}),
       })
     ) {
@@ -365,7 +368,7 @@ export class CoWorkingSessionController {
         policy.isExcluded({
           app,
           title: meta.title,
-          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.url ? { browserAt: meta.url } : {}),
           ...(meta.path ? { path: meta.path } : {}),
         })
       ) {
@@ -378,7 +381,7 @@ export class CoWorkingSessionController {
         policy.isExcluded({
           app: meta.app,
           title,
-          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.url ? { browserAt: meta.url } : {}),
           ...(meta.path ? { path: meta.path } : {}),
         })
       ) {
@@ -761,7 +764,7 @@ export class CoWorkingSessionController {
         ...(event.app ? { app: event.app } : {}),
         ...(event.title ? { title: event.title } : {}),
         ...(event.path ? { path: event.path } : {}),
-        ...(event.url ? { url: event.url } : {}),
+        ...(event.url ? { browserAt: event.url } : {}),
       });
     if (isExcluded) {
       this.capturesSuppressedByPrivacy += 1;
@@ -892,6 +895,8 @@ export class Sight {
   private lastAuthoritativeWindowDetail: WindowDetail | null = null;
   private authoritativeWindowSeq = 0;
   private coWorkingController: CoWorkingSessionController | null = null;
+  /** The newest things seen in the co-working session, for the page that shows them. */
+  readonly coWorkingSeen: CoWorkingObservation[] = [];
   private visualTaint: VisualTaintState = {
     tainted: false,
     trippedAtMs: null,
@@ -1006,6 +1011,19 @@ export class Sight {
       },
     });
   }
+
+  readonly words: WordsKept = listOfWords<CoWorkingObservation>({
+    all: () => this.coWorkingSeen,
+    words: ({ app, title, text, controls = [], externalEvent }) => [
+      app,
+      title,
+      text,
+      ...controls.flatMap(({ name, value }) => [name, value]),
+      ...textsIn(externalEvent),
+    ],
+    at: ({ atMs }) => atMs,
+    remove: (gone) => takeOut(this.coWorkingSeen, gone),
+  });
 
   /** Lazily initializes and returns the primary `CoWorkingSessionController` on this `Sight`. */
   getCoWorkingController(
@@ -1347,6 +1365,8 @@ export class Sight {
       windowTitle?: string;
       desktop?: { width: number; height: number; originX?: number; originY?: number };
       maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+      /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+      closeUps?: readonly CloseUp[];
     },
   ): Promise<Seen> {
     return sightLookAtScreen(this.visionHost(), signal, options);
@@ -1360,6 +1380,8 @@ export class Sight {
     excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
     /** Private or excluded windows overlapping this window (in window-local layout units): blacked out before OCR/vision. */
     maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+    /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+    closeUps?: readonly CloseUp[];
     question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {
@@ -1401,7 +1423,7 @@ export class Sight {
   async read(
     file: string,
     signal?: AbortSignal,
-    options?: { question?: string; windowTitle?: string },
+    options?: ReadPictureOptions,
   ): Promise<Seen> {
     return sightRead(this.visionHost(), file, signal, options);
   }

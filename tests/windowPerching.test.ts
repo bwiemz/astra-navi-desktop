@@ -111,8 +111,8 @@ describe("WindowPerchEngine — geometry, clamping, multi-monitor, carry & curso
     expect(compact.anchor).toBe("titlebar-top");
     expect(compact.display.id).toBe("DP-1");
     expect(compact.dodging).toBe(false);
-    // Feet sit cleanly on the title bar (y + height = win.y + seatOverlapPx=32) and stay left of right window controls.
-    expect(compact.targetRect.y).toBe(500 - 430 + 32);
+    // Feet sit cleanly on the title bar (y + height = win.y + seatOverlapPx=49) and stay left of right window controls.
+    expect(compact.targetRect.y).toBe(500 - 430 + 49);
     expect(compact.characterRect.x + compact.characterRect.width).toBeLessThanOrEqual(
       300 + 1200 - 148 + 1,
     );
@@ -490,7 +490,7 @@ describe("WindowPerchController — safety gates, privacy exclusions, click-thro
     expect(layoutCalls).toBeGreaterThanOrEqual(1);
     expect(controller.getStatus().state).toBe("perched");
     expect(controller.getTelemetry().hasSavedPosition).toBe(true);
-    expect(stageBounds.y).toBe(520 - 430 + 32);
+    expect(stageBounds.y).toBe(520 - 430 + 49);
     expect(stageBounds.x).toBeGreaterThan(300);
     expect(stageBounds.x + stageBounds.width).toBeLessThanOrEqual(300 + 1400 - 148 + 1);
 
@@ -827,10 +827,10 @@ describe.skipIf(!shouldRunPrivateBus())(
         ].join("; ");
       };
 
-      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142),
+      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 49 = 159),
       // and until she has finished getting there. When perching turns on she may jump straight there or glide
       // (she glides when the start-up events reach her in different milliseconds, as on a busy runner). Her glide
-      // moves x and y on one spring, and x has farther to go (2260 -> 868 against 960 -> 142), so y reaches the
+      // moves x and y on one spring, and x has farther to go (2260 -> 868 against 960 -> 159), so y reaches the
       // bar while x is still 3-4 px short. Step 3 measures the drag from the x read here.
       await waitFor(
         () => {
@@ -838,7 +838,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           const stage = stageWin();
           return (
             controller.getStatus().state === "perched" &&
-            Math.abs(stage.y - (540 - 430 + 32)) <= 2 &&
+            Math.abs(stage.y - (540 - 430 + 49)) <= 2 &&
             target !== null &&
             stage.x === target.x &&
             stage.y === target.y
@@ -879,7 +879,7 @@ describe.skipIf(!shouldRunPrivateBus())(
       await waitFor(
         () =>
           Math.abs(stageWin().x - (beforeDragX + 300)) <= 3 &&
-          Math.abs(stageWin().y - (600 - 430 + 32)) <= 3,
+          Math.abs(stageWin().y - (600 - 430 + 49)) <= 3,
         4000,
         "KWin Wayland drag carry",
         kwinState,
@@ -904,7 +904,7 @@ describe.skipIf(!shouldRunPrivateBus())(
           stageWin().width === 280 &&
           stageWin().height === 430 &&
           controller.getTelemetry().anchor === "titlebar-top" &&
-          Math.abs(stageWin().y - (600 - 430 + 32)) <= 3,
+          Math.abs(stageWin().y - (600 - 430 + 49)) <= 3,
         4000,
         "KWin Wayland compact shrink re-anchor to titlebar-top",
         kwinState,
@@ -1105,7 +1105,7 @@ describe("Window Perching — Settings UI, posture preset & Companion debug tele
     settingsPage = await openSettingsPage();
     expect(settingsPage.input("windowPerching").checked).toBe(false);
     expect(settingsPage.config.value.windowPerching).toBe(false);
-    expect(settingsPage.byId("windowPerching-status").textContent).toContain("Off");
+    expect(settingsPage.byId("windowPerching-status").textContent).toBe("");
 
     // Toggle Window Perching on in Settings -> persisted through real preload & settings:save IPC.
     settingsPage.click("windowPerching");
@@ -1453,7 +1453,7 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     await h.controller.pollLayoutOnce();
     await vi.advanceTimersByTimeAsync(2000);
     const perched = h.bounds();
-    expect(perched.y).toBe(520 - 430 + 32);
+    expect(perched.y).toBe(520 - 430 + 49);
 
     expect(h.controller.visit(SPOT)).toBe(true);
     await vi.advanceTimersByTimeAsync(4000);

@@ -173,6 +173,65 @@ describe("Wave 4: shared waitFor timeout helper & release CI gate", () => {
     expect(timedOut.status).toBe("fail");
     expect(timedOut.failed).toHaveLength(3);
 
+    // 4b. Anything that goes wrong on the way to GitHub is asked again, and the gate then passes.
+    const green = { check_runs: req.map((name, id) => ({ id, name, status: "completed", conclusion: "success" })) };
+    const gate = async (
+      answers: readonly (() => Response)[],
+    ): Promise<{ outcome: string; calls: number; summary: string }> => {
+      let calls = 0;
+      let clock = 0;
+      try {
+        const verdict = await waitForCommitCiGate({
+          repo: "bwiemz/astra-navi-desktop",
+          sha: "c".repeat(40),
+          requiredChecks: req,
+          timeoutMs: 60_000,
+          pollIntervalMs: 1_000,
+          nowMs: () => clock,
+          sleepImpl: async (ms) => {
+            clock += ms;
+          },
+          fetchImpl: async (_url, init) => {
+            expect(init?.signal).toBeInstanceOf(AbortSignal);
+            const answer = answers[Math.min(calls, answers.length - 1)];
+            calls += 1;
+            if (!answer) throw new Error("no answer scripted");
+            return answer();
+          },
+        });
+        return { outcome: verdict.status, calls, summary: verdict.summary };
+      } catch (error) {
+        return { outcome: "threw", calls, summary: String(error) };
+      }
+    };
+    const ok = (): Response => Response.json(green);
+    const status = (code: number) => (): Response => new Response("", { status: code });
+    const broken = (error: Error) => (): Response => {
+      throw error;
+    };
+    for (const hiccup of [
+      status(500),
+      status(503),
+      status(429),
+      status(408),
+      status(403),
+      broken(new TypeError("terminated")),
+      broken(new TypeError("fetch failed")),
+      broken(new Error("getaddrinfo EAI_AGAIN api.github.com")),
+      broken(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
+      (): Response => new Response('{"check_ru', { status: 200 }),
+    ]) {
+      expect(await gate([hiccup, ok])).toMatchObject({ outcome: "pass", calls: 2 });
+    }
+
+    // 4c. A final answer stops it at once, and trouble that does not end never passes.
+    for (const code of [400, 401, 404, 422]) {
+      expect(await gate([status(code), ok])).toMatchObject({ outcome: "threw", calls: 1 });
+    }
+    expect(await gate([status(500)])).toMatchObject({ outcome: "threw", calls: 16 });
+    const oneFailed = { check_runs: green.check_runs.map((run, i) => (i === 0 ? { ...run, conclusion: "failure" } : run)) };
+    expect(await gate([status(500), (): Response => Response.json(oneFailed)])).toMatchObject({ outcome: "fail", calls: 2 });
+
     // 5. Default required list covers Linux + Windows unit shards + CodeQL + Android + plugins,
     // and release.yml wires verify-ci-gate into draft-github-release needs.
     expect(DEFAULT_REQUIRED_CI_CHECKS).toContain("verify-windows-unit (1/3)");

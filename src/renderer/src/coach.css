@@ -1,8 +1,9 @@
 @import "./theme.css";
 
 /*
-  The "show me how" overlay: a cyan targeting ring around the control to use, and a
-  deep-space glass card with the step, readable over any program underneath.
+  "Show me how", drawn over other programs: everything but the control to use is dimmed, a ring
+  stands around that control, and a card next to it says what to do. The page lets every click
+  through, so it holds nothing to press and says in words how to go on and how to stop.
 */
 
 *,
@@ -21,8 +22,23 @@ body {
   height: 100%;
   overflow: hidden;
   background: transparent;
+  color: var(--text);
   font-family: var(--font-body), "Segoe UI", sans-serif;
-  -webkit-font-smoothing: antialiased;
+  line-height: var(--lh-body);
+}
+
+/* Not on html: every size here is a share of its size, which is the text size he chose. */
+body {
+  font-size: var(--t-body);
+}
+
+h2,
+p {
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 .coach-overlay-root {
@@ -30,7 +46,7 @@ body {
   width: 100%;
   height: 100%;
   opacity: 0;
-  transition: opacity 160ms ease;
+  transition: opacity var(--calm) ease;
 }
 
 .coach-overlay-root[data-active="true"] {
@@ -41,196 +57,141 @@ body {
 .coach-opaque-fallback-canvas {
   position: fixed;
   inset: 0;
+  z-index: 0;
   width: 100vw;
   height: 100vh;
-  z-index: 0;
 }
 
 .coach-overlay-root[data-fallback-mode="opaque-canvas"] {
-  background: var(--void);
+  background: var(--bg);
+}
+
+/* He does the clicking: the rest of his window stays readable under it. */
+.coach-dimmer {
+  fill: var(--scrim);
+  opacity: 0.75;
+}
+
+/* No control to point at: his window stays easy to see while he looks for it. */
+.coach-dimmer.is-light {
+  opacity: 0.4;
+}
+
+/* The arrow and the ring carry a dark or light edge of their own, so they show on any window. */
+#coach-directional-arrow-path {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+#coach-directional-arrow-head {
+  fill: var(--accent-fill);
+}
+
+#coach-directional-arrow {
+  filter: drop-shadow(0 0 1.5px var(--bg)) drop-shadow(0 0 1.5px var(--bg));
 }
 
 .coach-highlight-ring {
-  z-index: 2;
   position: fixed;
-  border-radius: 8px;
-  border: 2px solid var(--holo);
-  background: rgb(98 227 255 / 8%);
-  box-shadow:
-    0 0 0 2px rgb(3 19 31 / 65%),
-    0 0 22px rgb(98 227 255 / 65%);
-  animation: coach-ring-pulse 1.8s ease-in-out infinite;
+  z-index: 2;
 }
 
-.coach-highlight-ring[hidden] {
-  display: none;
-}
-
-.coach-highlight-label {
+.coach-highlight-ring::before {
+  content: "";
   position: absolute;
-  left: 0;
-  top: -26px;
-  max-width: 280px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: var(--void-glass);
-  border: 1px solid var(--edge-strong);
-  color: var(--starlight);
-  font-family: var(--font-display);
-  font-size: 11.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  inset: -9px;
+  border: 3px solid var(--accent-fill);
+  border-radius: var(--r-m);
+  box-shadow:
+    0 0 0 2px var(--bg),
+    inset 0 0 0 2px var(--bg);
 }
 
 .coach-step-card {
   position: fixed;
   z-index: 3;
-  width: 380px;
+  display: grid;
+  /* A long window title or word gets the card's width and no more. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-2);
+  width: 25rem;
   max-width: calc(100vw - 32px);
-  padding: 13px 16px 12px;
-  border-radius: 6px;
-  background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
-  border: 1px solid var(--edge);
-  border-left: 3px solid var(--holo);
-  box-shadow:
-    var(--lift),
-    inset 0 1px 0 rgb(234 246 255 / 6%);
-  backdrop-filter: blur(10px);
-  color: var(--starlight);
-}
-
-.coach-step-card[hidden] {
-  display: none;
+  padding: 16px 20px 18px;
+  border-radius: var(--r-xl);
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--line-strong), var(--lift);
 }
 
 .coach-card-header {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: var(--s-3);
+  color: var(--text-2);
+  font-size: var(--t-meta);
 }
 
 .coach-step-badge {
-  display: inline-block;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: var(--holo-soft);
-  border: 1px solid var(--edge-strong);
-  color: var(--holo);
-  font-family: var(--font-display);
-  font-size: 11.5px;
-  font-weight: 600;
+  flex: none;
+  color: var(--accent);
+  font-weight: var(--w-strong);
   font-variant-numeric: tabular-nums;
 }
 
 .coach-window-badge {
-  display: inline-block;
-  max-width: 170px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--hull-hi);
-  border: 1px solid var(--hull-line);
-  color: var(--nebula);
-  font-family: var(--font-display);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.coach-window-badge[hidden] {
-  display: none;
+  white-space: nowrap;
 }
 
 .coach-step-title {
-  margin: 0 0 4px;
   font-family: var(--font-display);
-  font-size: 15.5px;
-  line-height: 1.3;
-  font-weight: 700;
-  color: var(--starlight);
-}
-
-.coach-step-instruction {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
-  font-weight: 500;
-  color: var(--starlight);
+  font-size: 1.25rem;
+  font-weight: var(--w-title);
+  line-height: var(--lh-tight);
   overflow-wrap: anywhere;
 }
 
-.coach-reanchor-note {
-  margin: 8px 0 0;
-  padding: 6px 9px;
-  border-radius: 6px;
-  background: var(--beacon-soft);
-  border: 1px solid rgb(255 194 102 / 45%);
-  border-left: 3px solid var(--beacon);
-  color: var(--starlight);
-  font-size: 11.5px;
-  font-weight: 800;
-}
-
-.coach-reanchor-note[hidden] {
-  display: none;
+.coach-step-instruction,
+.coach-practice-say {
+  font-size: 1rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .coach-practice-say {
-  margin: 8px 0 0;
-  font-size: 13px;
-  line-height: 1.45;
-  font-weight: 600;
-  color: var(--holo);
-  overflow-wrap: anywhere;
+  color: var(--hers);
 }
 
-.coach-practice-say[hidden],
-.coach-voice-hints[hidden] {
-  display: none;
+.coach-reanchor-note {
+  padding: 9px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
 }
 
 .coach-voice-hints {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--hull-line);
-  font-size: 11px;
-  color: var(--nebula);
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.coach-voice-hints + .coach-voice-hints {
+  margin-top: -6px;
 }
 
 .sr-only {
   position: absolute;
   width: 1px;
   height: 1px;
-  padding: 0;
-  margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
-  border: 0;
-}
-
-@keyframes coach-ring-pulse {
-  0%,
-  100% {
-    box-shadow:
-      0 0 0 2px rgb(3 19 31 / 65%),
-      0 0 18px rgb(98 227 255 / 55%);
-  }
-  50% {
-    box-shadow:
-      0 0 0 3px rgb(3 19 31 / 70%),
-      0 0 28px rgb(142 235 255 / 90%);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .coach-highlight-ring {
-    animation: none;
+  .coach-overlay-root {
+    transition: none;
   }
 }

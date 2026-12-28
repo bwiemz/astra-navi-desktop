@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { containsCredentialOrSecret, guardA2aTaskPayload } from "./a2aAgentCard.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
+import { answerWithCheckedAddress } from "./checkedAddress.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import { MAX_FEDERATION_SKEW_MS } from "./federation.ts";
@@ -32,6 +33,7 @@ import {
   validateListenerBindHost,
   type ListenerTokenInput,
 } from "./listenerSecurity.ts";
+import { INTERNAL_FAILURE_CODE, outwardFailure } from "./outwardFailure.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
@@ -1294,7 +1296,8 @@ export class A2aTransport {
         void requestHandler(req, res).catch((err: unknown) => {
           sendJson(res, 500, {
             ok: false,
-            error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+            code: INTERNAL_FAILURE_CODE,
+            error: outwardFailure("a2a", err),
           });
         });
       },
@@ -1563,17 +1566,7 @@ export class A2aTransport {
           rejectUnauthorized: true,
           ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
           ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
-          ...(pinned
-            ? {
-                lookup: (_host, opts, cb) => {
-                  if (typeof opts === "object" && opts !== null && opts.all) {
-                    cb(null, [pinned]);
-                  } else {
-                    cb(null, pinned.address, pinned.family);
-                  }
-                },
-              }
-            : {}),
+          ...(pinned ? { lookup: answerWithCheckedAddress(pinned) } : {}),
           ...buildPqcTlsClientOptions(),
         },
         (res) => {
@@ -1635,17 +1628,7 @@ export class A2aTransport {
           rejectUnauthorized: Boolean(this.tls?.caPem),
           ...(this.tls?.caPem ? { ca: this.tls.caPem } : {}),
           ...(this.tls?.certPem ? { cert: this.tls.certPem, key: this.tls.keyPem } : {}),
-          ...(pinned
-            ? {
-                lookup: (_host, opts, cb) => {
-                  if (typeof opts === "object" && opts !== null && opts.all) {
-                    cb(null, [pinned]);
-                  } else {
-                    cb(null, pinned.address, pinned.family);
-                  }
-                },
-              }
-            : {}),
+          ...(pinned ? { lookup: answerWithCheckedAddress(pinned) } : {}),
           ...buildPqcTlsClientOptions(),
         },
         (res) => {

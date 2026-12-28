@@ -354,7 +354,7 @@ export function wireStageTelemetryAndHud(deps: StageTelemetryHudDeps): StageTele
     if (!pill) return;
     if (state.active) {
       pill.dataset["callHushing"] = "true";
-      pill.title = state.appName ? `Call-hushing active (${state.appName})` : "Call-hushing active";
+      pill.title = state.appName ? `You are in a call (${state.appName}), so I stay quiet` : "You are in a call, so I stay quiet";
     } else {
       delete pill.dataset["callHushing"];
       pill.title = "";

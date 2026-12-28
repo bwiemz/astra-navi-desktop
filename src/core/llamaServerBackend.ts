@@ -10,6 +10,7 @@ import {
   isExecutionEngineProfileId,
   type ExecutionEngineProfileId,
 } from "./executionEngineProfile.ts";
+import { endLeftHelpers, endsWithTheApp } from "./helperLifeline.ts";
 import {
   HostRamKvTierManager,
   resolveVramTierBudget,
@@ -47,7 +48,6 @@ import {
   type ProviderResponse,
 } from "./providers/types.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
-import { tryComputeVerifiedBaseModelSha256 } from "./sdftEpochManager.ts";
 import type { SharedModelStepResult } from "./sharedToolLoop.ts";
 import {
   Slot0ThinkingFlushGuard,
@@ -59,6 +59,7 @@ import {
   type VisionDescribeOptions,
   type VisionDescriber,
 } from "./visionSidecar.ts";
+import { terminateSidecarChild } from "./visionSidecar/sidecarLifecycle.ts";
 import {
   allocateLoopbackPort,
   buildManagedLlamaServerArgs as buildManagedLlamaServerArgsImpl,
@@ -72,6 +73,7 @@ import {
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
+import { chatSlotOf } from "./llamaServerBackend/chatSlot.ts";
 import {
   executeManagedLlamaChatStep,
   postChatCompletionRequest,
@@ -88,6 +90,7 @@ import {
   type CompletionsAndSlotsHost,
 } from "./llamaServerBackend/completionsAndSlots.ts";
 import {
+  baseModelForLora,
   hotSwapLlamaServerLoraAdapter,
   hotUnloadLlamaServerLoraAdapters,
   type LoraHotSwapResult,
@@ -102,6 +105,7 @@ import {
 import {
   estimateManagedLlamaResourceFootprint,
   resolveDefaultCacheRamMb,
+  resolveLaunchVram,
   resolveQwen3OmniThinkerLaunchPlan as resolveQwen3OmniThinkerLaunchPlanImpl,
 } from "./llamaServerBackend/resourceFootprint.ts";
 import {
@@ -110,9 +114,15 @@ import {
   executeSlot0PrefixPrewarm,
   SharedBootCoordinator,
   waitForManagedLlamaHealth,
+  readAheadIfIdle,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
-import { resolveAndVerifyPreSpawnDraft } from "./llamaServerBackend/speculativeAndBatch.ts";
+import {
+  draftLeftOut,
+  resolveAndVerifyPreSpawnDraft,
+  resolveParallelSlots,
+  unusedDraft,
+} from "./llamaServerBackend/speculativeAndBatch.ts";
 import {
   evaluateUnifiedEnginePromotionGate as evaluateUnifiedEnginePromotionGateImpl,
   extractExtendedManagedLlamaConfig as extractExtendedManagedLlamaConfigImpl,
@@ -146,6 +156,7 @@ import {
   type Slot0PrewarmProvider,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
+  type UnusedDraft,
   type WordLogitBias,
 } from "./llamaServerBackend/types.ts";
 import { redactToken } from "./llamaServerBackend/wireAndThinking.ts";
@@ -214,7 +225,6 @@ export {
   type Qwen3OmniThinkerLaunchPlanResult,
 } from "./llamaServerBackend/resourceFootprint.ts";
 export {
-  buildSlot0PrewarmPayload,
   computeSlot0PrewarmFingerprint,
 } from "./llamaServerBackend/slotPrewarm.ts";
 export {
@@ -250,6 +260,7 @@ export {
   DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
   DEFAULT_MID_CHAT_YIELD_GRACE_MS,
+  DEFAULT_PARALLEL_SLOTS,
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   DEFAULT_YIELD_COOLDOWN_MS,
@@ -300,12 +311,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   readonly locality = "local-loopback" as const;
 
   private readonly opts: ManagedLlamaServerBackendOptions;
-  private readonly fetchImpl: typeof fetch;
+  /** @internal */ readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: ManagedLlamaSpawnFn;
   private readonly portAllocator: () => Promise<number>;
   private readonly now: () => number;
 
   private child: ChildProcess | null = null;
+  /** Servers told to end that still hold their memory. */
+  private readonly ending = new Set<Promise<void>>();
   private conn: RunningConnection | null = null;
   private runningKey: string | null = null;
   private runningGpuLayers = "99";
@@ -350,7 +363,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0PrewarmAbort: AbortController | null = null;
   private lastPrewarmedPrefixFingerprint: string | null = null;
   private readonly hostRamKvTierManager: HostRamKvTierManager;
-  private slot0FlushGuard: Slot0ThinkingFlushGuard;
+  /** @internal */ slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
   private runningActiveDraftModelPath: string | null = null;
@@ -371,6 +384,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private executionEngineProfileOverride: ExecutionEngineProfileId | null = null;
   private runningBaseKey: string | null = null;
   private specAutoDisabledBaseKey: string | null = null;
+  private unusedDraft: UnusedDraft | null = null;
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -379,7 +393,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.spawnImpl =
       options.spawnImpl ??
-      ((command, args, spawnOpts) => spawn(command, [...args], spawnOpts));
+      ((command, args, spawnOpts) => endsWithTheApp(spawn(command, [...args], spawnOpts)));
     this.portAllocator = options.allocatePort ?? allocateLoopbackPort;
     this.now = options.now ?? (() => Date.now());
     this.hostRamKvTierManager =
@@ -568,6 +582,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       eagle3Enabled: this.runningEagle3Enabled,
       activeSpecType: this.conn?.activeSpecType ?? this.runningActiveSpecType,
       activeDraftModelPath: this.conn?.activeDraftModelPath ?? this.runningActiveDraftModelPath,
+      unusedDraft: this.unusedDraft,
       batchSize: this.conn?.batchSize ?? this.runningBatchSize,
       ubatchSize: this.conn?.ubatchSize ?? this.runningUbatchSize,
       cacheReuseTokens: this.conn?.cacheReuseTokens ?? this.runningCacheReuseTokens,
@@ -835,42 +850,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   private terminateChild(child: ChildProcess): Promise<void> {
-    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-    const killTimeoutMs = Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
-    return new Promise<void>((resolveTerminate) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(escalateTimer);
-        clearTimeout(hardTimer);
-        child.off("exit", done);
-        child.off("close", done);
-        resolveTerminate();
-      };
-      child.once("exit", done);
-      child.once("close", done);
-
-      const escalateTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            done();
-          }
-        }
-      }, killTimeoutMs);
-      escalateTimer.unref?.();
-
-      const hardTimer = setTimeout(done, killTimeoutMs + 1_000);
-      hardTimer.unref?.();
-
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    });
+    const limitMs = Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
+    const ended = terminateSidecarChild(child, limitMs).finally(() => this.ending.delete(ended));
+    this.ending.add(ended);
+    return ended;
   }
 
   /** Starts (or reuses) the managed loopback `llama-server` process with random bearer auth. */
@@ -907,8 +890,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error(`Configured mmproj file does not exist: ${mmprojPath}`);
     }
 
-    // Compute verified content SHA-256 of the active base model GGUF (cached sub-ms by stat key).
-    const activeBaseModelSha256 = await tryComputeVerifiedBaseModelSha256(modelPath);
+    const { modelFile, activeBaseModelSha256, resolveActiveLora } = await baseModelForLora(cfg, this.opts);
 
     // Resolve and cryptographically verify any active SDFT LoRA GGUF adapter before computing desiredKey.
     let resolvedLoraPath: string | null = null;
@@ -920,9 +902,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let candidateBaseModelSha256 = cfg.loraBaseModelSha256?.trim().toLowerCase() || null;
     let candidateBaseModelId: string | null = null;
     let candidateRequiresBaseBinding = Boolean(candidateBaseModelSha256);
-    if (!candidateLoraPath && this.opts.resolveActiveLora) {
+    if (!candidateLoraPath && resolveActiveLora) {
       try {
-        const resolved = await this.opts.resolveActiveLora({
+        const resolved = await resolveActiveLora({
           modelPath,
           ...(cfg.modelId?.trim() ? { modelId: cfg.modelId.trim() } : {}),
           baseModelSha256: activeBaseModelSha256,
@@ -1000,7 +982,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const baseDesiredKey = JSON.stringify({
       binaryPath,
       modelPath,
-      modelSha256: activeBaseModelSha256,
+      modelFile,
       mmprojPath,
       loraPath: resolvedLoraPath,
       loraSha256: resolvedLoraSha256,
@@ -1034,7 +1016,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
       cacheRamMb: cfg.cacheRamMb ?? resolveDefaultCacheRamMb(hostRamBytes),
-      parallelSlots: cfg.parallelSlots ?? 2,
+      parallelSlots: resolveParallelSlots(cfg.parallelSlots),
       enableJinja: cfg.enableJinja !== false,
       reasoningBudget: cfg.reasoningBudget ?? "auto",
       reasoningBudgetMessage: cfg.reasoningBudgetMessage ?? "auto",
@@ -1084,6 +1066,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       return this.starting.wait(signal);
     }
 
+    if (signal?.aborted) throw new Error("Managed llama-server startup cancelled.");
     const gen = this.disposeGeneration;
     if (ownActiveDepth > 0) {
       this.reentrantStartDepth += ownActiveDepth;
@@ -1111,6 +1094,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       if (this.disposeGeneration !== gen || bootSignal.aborted) {
         throw new Error("Managed llama-server startup cancelled.");
       }
+      await this.opts.checkModelFile?.(modelPath);
+      // One that ends, or that a crash left, still holds the card's memory this one is measured by.
+      await Promise.all(this.ending);
+      await endLeftHelpers();
 
       // Evict stale static base-prefix slot cache files immediately when switching models.
       if (this.lastStaticSlotModelPath && this.lastStaticSlotModelPath !== modelPath) {
@@ -1183,22 +1170,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           : await probeLlamaServerBuildNumber(binaryPath);
       }
 
-      if (this.specAutoDisabledBaseKey !== baseDesiredKey) {
-        this.specAutoDisabledBaseKey = null;
-      }
+      if (this.specAutoDisabledBaseKey !== baseDesiredKey) this.specAutoDisabledBaseKey = null;
       const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
-      const govSnap = this.opts.resourceGovernor?.getSnapshot() ?? null;
-      const totalVramBytes =
-        cfg.totalVramBytes ??
-        (govSnap && govSnap.totalVramBytes > 0 ? govSnap.totalVramBytes : null);
-      const nonLlmVram = govSnap
-        ? govSnap.slots.filter((s) => s.id !== "llm").reduce((sum, s) => sum + s.vramBytes, 0)
-        : 0;
-      const freeVramBytes =
-        cfg.freeVramBytes ??
-        (govSnap && govSnap.totalVramBytes > 0
-          ? Math.max(0, govSnap.totalVramBytes - nonLlmVram)
-          : null);
+      const { totalVramBytes, freeVramBytes } = resolveLaunchVram(cfg, this.opts.resourceGovernor);
       const modelsDir = cfg.modelsDir?.trim() || dirname(modelPath);
       const catalogMeta =
         (cfg.modelId ? findCatalogEntry(cfg.modelId)?.model : null) ??
@@ -1219,11 +1193,12 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         modelsDir,
         totalVramBytes,
         freeVramBytes,
+        capabilities,
+        parallelSlots: resolveParallelSlots(cfg.parallelSlots),
+        ...(cfg.mtpDraftTokens !== undefined ? { draftTokens: cfg.mtpDraftTokens } : {}),
       });
       const draftRejectReason = draftCheck.rejectReason;
-      if (draftRejectReason) {
-        this.lastError = draftRejectReason;
-      }
+      if (draftRejectReason) this.lastError = draftRejectReason;
 
       if (cfg.controlVectorPath?.trim()) {
         const cvPath = cfg.controlVectorPath.trim();
@@ -1282,7 +1257,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         rpcTunnelManager: this.opts.rpcTunnelManager ?? null,
         handsOff: this.isEffectiveHandsOff(),
       });
+      // Off because it did not help, it stays off, and so does that reason.
+      if (!specDisabledForConfig) this.unusedDraft = draftLeftOut(draftCheck, built.activeDraftModelPath);
 
+      await Promise.all(this.ending);
+      // Whoever came after an abort has looked for a server to stop, and found none yet.
+      if (this.disposeGeneration !== gen || bootSignal.aborted) {
+        throw new Error("Managed llama-server startup cancelled.");
+      }
       let stderrTail = "";
       let spawnError: Error | null = null;
       const child = this.spawnImpl(binaryPath, built.args, {
@@ -1387,6 +1369,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
+          cacheRamMb: built.cacheRamMb,
           jinjaEnabled: built.jinjaEnabled,
           reasoningBudget: built.reasoningBudget,
           modelSupportsThinking: built.modelSupportsThinking,
@@ -1432,6 +1415,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           mtpEnabled: built.mtpEnabled,
           draftModelPath: built.activeDraftModelPath,
           draftGpuLayers: cfg.draftGpuLayers ?? 99,
+          draftUbatchSize: built.draftUbatchSize,
+          ctxCheckpoints: built.ctxCheckpoints,
           specType: built.activeSpecType,
           cpuMoeLayers: built.cpuMoeLayers,
           moeTensorOverride: built.moeOffloadBlockedByHostRam ? null : (cfg.moeTensorOverride ?? null),
@@ -1453,11 +1438,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     });
 
     this.starting = coordinator;
-    try {
-      return await coordinator.wait(signal);
-    } finally {
+    // Until it is over, or nobody waits for it any more: when the caller that began it gives up,
+    // others may still wait, and one that comes then must not start a second server.
+    const over = (): void => {
       if (this.starting === coordinator) this.starting = null;
-    }
+    };
+    coordinator.promise.then(over, over);
+    coordinator.controller.signal.addEventListener("abort", over, { once: true });
+    return coordinator.wait(signal);
   }
 
   getLastCapabilities(): LlamaServerCapabilities | null {
@@ -1496,6 +1484,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     mtpEnabled: boolean;
     draftModelPath?: string | null;
     draftGpuLayers?: number | "all" | "auto" | "0" | null;
+    draftUbatchSize?: number | null;
+    ctxCheckpoints?: number | null;
     specType?: string | null;
     cpuMoeLayers: number | null;
     moeTensorOverride: string | null;
@@ -1598,7 +1588,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       now: this.now,
       getRunningBaseKey: () => this.runningBaseKey,
       setSpecAutoDisabledBaseKey: (key: string) => {
+        if (this.specAutoDisabledBaseKey === key) return;
         this.specAutoDisabledBaseKey = key;
+        this.unusedDraft = unusedDraft(this.runningActiveDraftModelPath, "no-help");
       },
       currentConfig: () => this.currentConfig(),
       newStreamDeadline: () => this.newStreamDeadline(),
@@ -1761,7 +1753,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     );
   }
 
-  /** Attaches or clears the provider supplying the immutable static prompt + core tools for slot-0 KV prewarm. */
+  /** Attaches or clears the provider supplying what his next message goes on from. */
   setSlot0PrewarmProvider(provider: Slot0PrewarmProvider | null): void {
     this.slot0PrewarmProvider = provider;
   }
@@ -1787,42 +1779,47 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       setLastPrewarmedPrefixFingerprint: (fp) => {
         this.lastPrewarmedPrefixFingerprint = fp;
       },
-      postChatCompletion: (conn, baseBody, signal, acceptHeader, requestOpts) =>
-        this.postChatCompletion(conn, baseBody, signal, acceptHeader, requestOpts),
+      fetchImpl: this.fetchImpl,
+      runChatStep: (conn, step) => this.runChatStep(conn, step),
       resolveWordLogitBias: (conn, words, signal) =>
         this.resolveWordLogitBias(conn, words, signal),
     };
   }
 
-  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
-    const provider = this.slot0PrewarmProvider;
-    if (!provider || this.isEffectiveHandsOff() || this.opts.gpuBusy?.() === true || this.activeTurns > 0) {
-      return;
-    }
+  /** Runs one reading ahead, in place of the one before. His message ends it, and so does `signal`. */
+  private async reading<T>(read: (stop: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     this.cancelPendingSlot0Prewarm();
     const ctrl = new AbortController();
     this.slot0PrewarmAbort = ctrl;
-    void Promise.resolve()
-      .then(async () => {
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        const spec = await provider();
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, {
-          signal: ctrl.signal,
-        });
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.slot0PrewarmAbort === ctrl) {
-          this.slot0PrewarmAbort = null;
-        }
-      });
+    try {
+      return await read(signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal);
+    } finally {
+      if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
+    }
+  }
+
+  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
+    const provider = this.slot0PrewarmProvider;
+    if (!provider || this.isEffectiveHandsOff() || this.activeTurns > 0) return;
+    void this.reading(async (signal) => {
+      await Promise.resolve();
+      const free = (): boolean => !signal.aborted && this.conn === conn && this.activeTurns === 0;
+      const spec = free() ? await provider() : null;
+      if (free()) await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, { signal });
+    }).catch(() => undefined);
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean> {
+    const { conn } = this;
+    if (!conn || this.activeTurns > 0) return false;
+    return this.reading((stop) => readAheadIfIdle(this.slot0PrewarmHost(), conn, start, stop), signal);
   }
 
   /**
-   * Explicitly prewarms slot 0's in-RAM KV prefix (and per-model `FIRST_PERSON_WORDS` `/tokenize`
-   * cache) with the immutable static system prompt + canonical core tool schemas so the user's
-   * very first turn hits warm KV cache immediately. Strictly abort-safe and zero-disk-write.
+   * For a sign that he is about to write: starts the server if need be and has it read what his
+   * message will go on from, so that only the message itself is left to read. In mid-conversation
+   * the server has all that already, and nothing is done. Abort-safe and zero-disk-write.
    */
   async prewarmSlot0Prefix(
     spec?: Slot0PrewarmSpec | null,
@@ -1841,28 +1838,20 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     if (!cfg.enabled) {
       return { warmed: false, skippedReason: "disabled", elapsedMs: 0 };
     }
+    if (options.force !== true && this.conn && chatSlotOf(this.conn).holdsConversation()) {
+      this.scheduleIdleUnload();
+      return { warmed: true, skippedReason: "holds-conversation", elapsedMs: 0 };
+    }
     const resolvedSpec = spec !== undefined ? spec : await this.slot0PrewarmProvider?.();
     if (!resolvedSpec || !resolvedSpec.systemPrompt.trim()) {
       return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
     }
     const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
-    this.cancelPendingSlot0Prewarm();
-    const ctrl = new AbortController();
-    this.slot0PrewarmAbort = ctrl;
-    const combinedSignal = options.signal
-      ? AbortSignal.any([options.signal, ctrl.signal])
-      : ctrl.signal;
-    try {
-      return await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, {
-        signal: combinedSignal,
-        force: options.force,
-        warmTokenize: options.warmTokenize,
-      });
-    } finally {
-      if (this.slot0PrewarmAbort === ctrl) {
-        this.slot0PrewarmAbort = null;
-      }
-    }
+    // A server that ran already is about to be used: its idle time begins anew.
+    this.scheduleIdleUnload();
+    const read = (signal: AbortSignal): Promise<Slot0PrewarmResult> =>
+      executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, { ...options, signal });
+    return this.reading(read, options.signal);
   }
 
   /**

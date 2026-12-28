@@ -1,6 +1,8 @@
 package app.astranavi.station;
 
 import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -92,6 +94,19 @@ public final class AstraNotificationListenerService extends NotificationListener
 
     static boolean isListenerConnected() {
         return listenerConnected;
+    }
+
+    /** Whether the person has let this app read notifications, in Android's own settings. */
+    static boolean isAllowed(Context context) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        return nm != null
+                && nm.isNotificationListenerAccessGranted(
+                        new ComponentName(context, AstraNotificationListenerService.class));
+    }
+
+    /** Apps that keep passwords and codes: what they say never leaves this phone. */
+    static boolean isAlwaysPrivate(String pkg) {
+        return DEFAULT_SENSITIVE_PACKAGES.contains(pkg);
     }
 
     @Override
@@ -293,7 +308,7 @@ public final class AstraNotificationListenerService extends NotificationListener
         return OTP_OR_SECRET_PATTERN.matcher(combined).find();
     }
 
-    private static Set<String> parseCsv(String raw) {
+    static Set<String> parseCsv(String raw) {
         if (raw == null || raw.trim().isEmpty()) return Collections.emptySet();
         Set<String> out = new HashSet<>();
         for (String part : raw.split("[,\\s]+")) {

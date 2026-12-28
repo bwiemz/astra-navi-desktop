@@ -39,6 +39,8 @@ import {
   type HardwareRecommendProfileResponse,
 } from "../shared/customBrainIpc.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
+import { DEFAULT_PAGE_LOOK, pageGroundColour } from "../shared/appearance.ts";
+import { SAVED_BUT } from "../shared/plainWords.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type {
@@ -248,7 +250,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ? ""
       : `, paired ${paired.toLocaleDateString(undefined, { day: "numeric", month: "long" })}`;
     resetAsked = { device: `${name}${since}`, at: new Date().toISOString() };
-    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under Your other devices. If it was not, remove that device there.`;
+    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under "Phone & devices". If it was not, remove that device there.`;
   }
 
   function describeBraveUse(): string {
@@ -295,9 +297,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   const encryptionStatusNow = () => buildEncryptionStatusView(deps);
 
   function settingsView(): SettingsView {
+    // Started from a file without its package.json, Electron names its own version for the app's.
+    const version = app.getVersion();
+    const isElectrons = !app.isPackaged && version === process.versions["electron"];
     return buildSettingsViewSnapshot(
       {
         deps,
+        version: isElectrons ? null : version,
         startAtLogin,
         handsAbilities,
         firewall,
@@ -325,16 +331,31 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   const syncStatusViewNow = (): SyncSettingsSummaryView => buildSyncStatusView(deps);
 
-  async function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+  let hardwareLook: Promise<HardwareRecommendationView> | null = null;
+
+  /** One look at the PC at a time: the settings page asks from several places as it opens. */
+  function probeHardwareView(force: boolean): Promise<HardwareRecommendationView> {
+    if (force) return lookAtHardware(true);
+    hardwareLook ??= lookAtHardware(false).finally(() => {
+      hardwareLook = null;
+    });
+    return hardwareLook;
+  }
+
+  async function lookAtHardware(force: boolean): Promise<HardwareRecommendationView> {
     const GIB = 1024 ** 3;
-    const { profile, recommendation } = await benchmarkFirstLaunchHardware(
+    const { profile, recommendation, fromCache } = await benchmarkFirstLaunchHardware(
       // A cache, kept in the user's cache folder: never readable under the data folder.
       hardwareProfileFile(),
       { force },
     );
-    deps.resourceGovernor?.()?.setHardwareProfile(profile);
-    if (deps.getStageEmbodimentConfig) {
-      deps.sendToWindow("stage:embodiment-config", deps.getStageEmbodimentConfig());
+    const governor = deps.resourceGovernor?.();
+    const stageBefore = JSON.stringify(deps.getStageEmbodimentConfig?.());
+    // How much graphics memory was free on an earlier day says nothing about now.
+    if (!fromCache || !governor?.currentHardware()) governor?.setHardwareProfile(profile);
+    const stageNow = deps.getStageEmbodimentConfig?.();
+    if (stageNow && (force || JSON.stringify(stageNow) !== stageBefore)) {
+      deps.sendToWindow("stage:embodiment-config", stageNow);
     }
     return {
       gpuName: profile.gpuName,
@@ -549,6 +570,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.advancedSettings !== undefined
         ? { advancedSettings: patch.advancedSettings }
         : {}),
+      ...(patch.appearance !== undefined ? { appearance: patch.appearance } : {}),
+      ...(patch.textSize !== undefined ? { textSize: patch.textSize } : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
       ...(patch.stageFullFrameRate !== undefined
@@ -730,13 +753,23 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       await attempt(() => setReadingNotices(patch.readNotices === true));
     }
     if (patch.station !== undefined) await attempt(() => setStationOpen(patch.station === true));
+    // What follows is about settings that are stored by now, whatever becomes of it.
+    const follow = (change: () => Promise<void>): Promise<void> =>
+      attempt(async () => {
+        try {
+          await change();
+        } catch (error) {
+          const why = error instanceof Error ? error.message : String(error);
+          throw new Error(SAVED_BUT + why, { cause: error });
+        }
+      });
     if (patch.listeners !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onListenersChanged?.();
       });
     }
     if (patch.connectors !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onConnectorsChanged?.();
       });
     }
@@ -747,12 +780,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       deps.onOfflineChanged?.();
     }
     if (patch.ambientPresence !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onAmbientPresenceChanged?.();
       });
     }
     if (patch.selfRepair !== undefined) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onSelfRepairChanged?.();
       });
     }
@@ -766,6 +799,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
     if (patch.brain !== undefined && patch.brain !== config.value.brain) {
       deps.chooseBrain(patch.brain);
+    }
+    if (patch.appearance !== undefined || patch.textSize !== undefined) {
+      deps.pageLook?.apply();
     }
     if (
       patch.windowMode !== undefined ||
@@ -803,7 +839,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.handsOff !== undefined ||
       patch.doNotDisturb !== undefined
     ) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onTacticalOfficerChanged?.();
       });
     }
@@ -812,7 +848,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.handsOff !== undefined ||
       patch.listeners !== undefined
     ) {
-      await attempt(async () => {
+      await follow(async () => {
         await deps.onWindowsAgentPlatformChanged?.();
       });
     }
@@ -820,7 +856,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       const hotkeyResult = deps.applyHotkeys?.();
       if (hotkeyResult && hotkeyResult.failed.length > 0) {
         failure ??= new Error(
-          `Could not register shortcut: ${hotkeyResult.failed.join(", ")}. Another app may already be using it.`,
+          `${SAVED_BUT}Could not register shortcut: ${hotkeyResult.failed.join(", ")}. Another app may already be using it.`,
         );
       }
     }
@@ -868,8 +904,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       minHeight: 420,
       show: false,
       autoHideMenuBar: true,
-      // The page's own deep-space colour (theme.css --void), so opening it does not flash.
-      backgroundColor: "#071225",
+      // The page's own ground, so opening it does not flash.
+      backgroundColor: deps.pageLook?.ground() ?? pageGroundColour(DEFAULT_PAGE_LOOK, true),
       title: "Astra Navi Desktop settings",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/settings.cjs"),

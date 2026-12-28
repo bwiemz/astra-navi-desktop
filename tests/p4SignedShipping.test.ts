@@ -409,18 +409,29 @@ describe("P4-6b: Unified SignedRuntimeManifest, Sealed TUF Anti-Rollback Floor &
     expect(rollbackSeq.ok).toBe(false);
     if (!rollbackSeq.ok) expect(rollbackSeq.code).toBe("SEQUENCE_ROLLBACK");
 
-    // Validly signed higher sequenceNumber but older appVersion (1.1.0 < 1.2.0) MUST be rejected!
+    // 1.2.0 was only looked at, so the installed version on record is still the running one.
+    expect((await floorStore.load())?.minInstalledVersion).toBe("1.0.0");
+
+    // Validly signed higher sequenceNumber but older than the installed version MUST be rejected!
     const olderVerManifest = signRuntimeManifest(
       makeBaseManifest({ sequenceNumber: 13, appVersion: "1.1.0", tag: "v1.1.0" }),
       privateKeyPem,
     );
     const rollbackVer = await floorStore.verifyAndRecordManifest(olderVerManifest, {
       trustedPublicKeysPem: [publicKeyPem],
-      currentVersion: "1.0.0",
+      currentVersion: "1.2.0",
       nowMs: () => NOW_VALID,
     });
     expect(rollbackVer.ok).toBe(false);
     if (!rollbackVer.ok) expect(rollbackVer.code).toBe("VERSION_ROLLBACK");
+
+    // The same release is an update for someone who still runs 1.0.0 (1.2.0 was withdrawn).
+    const afterWithdrawal = await floorStore.verifyAndRecordManifest(olderVerManifest, {
+      trustedPublicKeysPem: [publicKeyPem],
+      currentVersion: "1.0.0",
+      nowMs: () => NOW_VALID,
+    });
+    expect(afterWithdrawal.ok).toBe(true);
 
     // Tampered update-floor.enc fails closed (throws rather than resetting floor to 0!)
     await writeFile(join(dataDir, UPDATE_FLOOR_SEALED_FILE), "TAMPERED-FLOOR", "utf8");
@@ -879,6 +890,8 @@ describe("P4-6b: Dual-Verified Delta Auto-Updater, UpdateInhibitors & 2-Crash Ro
       expect(staged.staged.blockmapVerified).toBe(true);
       expect(staged.staged.osSignature.ok).toBe(true);
       expect(staged.floor?.sequenceNumber).toBe(20);
+      // Staged is not installed yet.
+      expect(staged.floor?.minInstalledVersion).toBe("1.0.0");
     }
 
     // Acquire ALL 4 inhibitor types and verify restart is strictly deferred!

@@ -1,6 +1,6 @@
 import {
   KNOWN_SERVICE_NAMES_PATTERN,
-  NEGATED_FAILURE_RE,
+  saysItFailed,
   SERVICE_NOUN_PATTERN,
   straightApostrophes,
 } from "./claimPatterns.ts";
@@ -20,12 +20,12 @@ const CLAUSE_CONJ_FOLLOW_SUBJECT =
 const CLAUSE_ADDITIVE_CLAUSE_FOLLOW =
   String.raw`(?:i(?:'ve|'m|'d|'ll|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|we(?:'ve|'m|'d|\s)|they(?:'ve|'re|\s)|it(?:'s|\s)|that(?:'s|\s)|not\b|never\b|no\b|did\s+not\b|didn't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|${CLAUSE_PAST_ACTION_VERBS}\b|(?:the|your|my|our)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|build|tests?|command|${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN})${CLAUSE_NOUN_PREDICATE_FOLLOW})`;
 
-const CLAUSE_CONTRASTIVE_AFTER_COMMA_RE = new RegExp(
+export const CLAUSE_CONTRASTIVE_AFTER_COMMA_RE = new RegExp(
   String.raw`^(?:but|however|even\s+though|though|although|yet|so|while|whereas|except|instead|otherwise|unfortunately|sadly|regrettably|alas|actually|anyway|meanwhile|also|still|only|next|afterwards|nevertheless|nonetheless|not|never|no|none|nothing|unable|without|failed|failing|refused|declined|error)\b|^(?:besides|plus)\s+${CLAUSE_ADDITIVE_CLAUSE_FOLLOW}`,
   "i",
 );
 
-const CLAUSE_CONTRASTIVE_NO_COMMA_RE = new RegExp(
+export const CLAUSE_CONTRASTIVE_NO_COMMA_RE = new RegExp(
   String.raw`^(?:but|however|even\s+though|although|whereas)\b|^(?:so|yet|while|though)\s+${CLAUSE_CONJ_FOLLOW_SUBJECT}`,
   "i",
 );
@@ -43,12 +43,12 @@ const CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE =
 const QUESTION_LIST_CONTINUATION_RE =
   /^(?:and\s+(?![a-z]+\s+(?:i\b|you\b|we\b|they\b|it\b|the\b|a\b|an\b|to\b))["'`([<]*[@#]?[\w./\\@%+-]+["'`)\]>]*(?:\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|note|file)\b)?(?=$|[?？,.\s])|["'`([<]*[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}["'`)\]>]*|["'`([<]*[@#]?[A-Za-z0-9._\\/-]+["'`)\]>]*\s*,\s*(?:and\s+)?)/i;
 
-const CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE = new RegExp(
+export const CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE = new RegExp(
   String.raw`^(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|(?:it|that|this|all|everything)'s\b|(?:${KNOWN_SERVICE_NAMES_PATTERN}|note|file|email|mail|message|reply|sms|reminder|timer|alarm|build|${SERVICE_NOUN_PATTERN})(?:'s\b|\s+(?:is|are|was|were|has\s+been|have\s+been)\b)|(?:the|your|my|that|this|all)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN})${CLAUSE_NOUN_PREDICATE_FOLLOW}|\d+\s+(?:(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:passed|failed|failing|failures?)\b)|(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+${CLAUSE_PAST_ACTION_VERBS}\b|${CLAUSE_PAST_ACTION_VERBS}\b)`,
   "i",
 );
 
-const CLAUSE_AFTER_COORD_RE = new RegExp(
+export const CLAUSE_AFTER_COORD_RE = new RegExp(
   String.raw`^(?:and\s+then|then)\s+${CLAUSE_CONJ_FOLLOW_SUBJECT}|^and\s+(?:(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+)?(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|we(?:'ve|'m|'d|\s)|(?:it|that|this|all|everything)(?:'s\b|\s+(?:is|was|has|failed|passed|succeeded)\b)|they\s+(?:failed|passed|succeeded|were|are|have)\b|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|unable\b|refused\b|declined\b|all\s+\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?\b|passed\b)|\d+\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:passed|failed|failing|failures?)\b)|(?:the|your|my|that|this)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|${SERVICE_NOUN_PATTERN}|${KNOWN_SERVICE_NAMES_PATTERN})${CLAUSE_NOUN_PREDICATE_FOLLOW}|(?:${KNOWN_SERVICE_NAMES_PATTERN}|note|file|email|mail|message|reply|sms|reminder|timer|alarm|build|${SERVICE_NOUN_PATTERN})${CLAUSE_NOUN_PREDICATE_FOLLOW}|${CLAUSE_PAST_ACTION_VERBS}\b|(?:read|set|added)\b|should\b|would\b|could\b|can\b|shall\b|want\s+me\s+to\b)`,
   "i",
 );
@@ -56,7 +56,7 @@ const CLAUSE_AFTER_COORD_RE = new RegExp(
 const CLAUSE_OR_QUESTION_AFTER_COMMA_RE =
   /^or\s+(?:should|would|could|can|shall|will|do|does|did|want|have|has|is|are|was|were|i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b)/i;
 
-const COORD_NEW_SUBJECT_RE = new RegExp(
+export const COORD_NEW_SUBJECT_RE = new RegExp(
   String.raw`^(?:and(?:\s+then)?|then)\s+(?:i(?:'ve|'m|'d|\s)|we(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|your\b|my\b|that(?:'s|\b)|this(?:'s|\b)|it(?:'s|\b)|all(?:'s|\b)|everything(?:'s|\b)|they\b|${KNOWN_SERVICE_NAMES_PATTERN}(?:'s|\b)|\d|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|should\b|would\b|could\b|can\b|shall\b)`,
   "i",
 );
@@ -164,14 +164,14 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
       const isRecipientParen =
         /\bto\s+$/i.test(beforeParen) &&
         closeAt !== undefined &&
-        !NEGATED_FAILURE_RE.test(inner) &&
+        !saysItFailed(inner) &&
         !/[?？]$/.test(inner);
       const isClauseParen =
         inner.length > 0 &&
         !isRecipientParen &&
         (/\s/.test(inner) ||
           /[\u3000-\u9fff\u3040-\u30ff]{3,}/.test(inner) ||
-          NEGATED_FAILURE_RE.test(inner) ||
+          saysItFailed(inner) ||
           /[?？]$/.test(inner));
       if (isClauseParen) {
         pushClause(i, i + 1);

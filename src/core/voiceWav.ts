@@ -287,7 +287,9 @@ function transcodeViaFfmpeg(
   });
 }
 
-const OGG_CRC_TABLE = (() => {
+let oggCrcTable: Uint32Array | null = null;
+
+function makeOggCrcTable(): Uint32Array {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
     let r = i << 24;
@@ -297,12 +299,13 @@ const OGG_CRC_TABLE = (() => {
     table[i] = r >>> 0;
   }
   return table;
-})();
+}
 
 function oggCrc32(buf: Buffer): number {
+  const table = (oggCrcTable ??= makeOggCrcTable());
   let crc = 0;
   for (let i = 0; i < buf.length; i += 1) {
-    crc = ((crc << 8) ^ (OGG_CRC_TABLE[((crc >>> 24) ^ (buf[i] ?? 0)) & 0xff] ?? 0)) >>> 0;
+    crc = ((crc << 8) ^ (table[((crc >>> 24) ^ (buf[i] ?? 0)) & 0xff] ?? 0)) >>> 0;
   }
   return crc >>> 0;
 }

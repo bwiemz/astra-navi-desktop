@@ -3,8 +3,9 @@ import { isIP } from "node:net";
 import { basename, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
-import { tryComputeVerifiedBaseModelSha256 } from "../sdftEpochManager.ts";
+import { baseModelFileIdentity, tryComputeVerifiedBaseModelSha256 } from "../sdftEpochManager.ts";
 import { verifyManagedLoraFile } from "./capabilitiesAndArgs.ts";
+import type { ManagedLlamaServerBackendOptions } from "./types.ts";
 
 /**
  * Live Loopback `llama-server` LoRA Hot-Swap & Unload Client (`src/core/llamaServerBackend/loraHotSwap.ts`).
@@ -21,6 +22,33 @@ import { verifyManagedLoraFile } from "./capabilitiesAndArgs.ts";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 export const PROJECT_LORA_HOTSWAP_TARGET_MS = 200 as const;
+
+/**
+ * What a start of the server needs to know of the base model: which file it is, and, only when an
+ * adapter is active that is bound to one, its content's SHA-256. Hashing reads the whole file on
+ * the app's main thread, seconds for a large model, so it is left out when nothing asks for it.
+ */
+export async function baseModelForLora(
+  config: { readonly modelPath: string; readonly loraPath?: string | null },
+  options: Pick<ManagedLlamaServerBackendOptions, "resolveActiveLora" | "hasActiveLora">,
+): Promise<{
+  modelFile: string | null;
+  activeBaseModelSha256: string | null;
+  resolveActiveLora: ManagedLlamaServerBackendOptions["resolveActiveLora"];
+}> {
+  const modelPath = config.modelPath.trim();
+  const resolveActiveLora =
+    (await options.hasActiveLora?.()) === false ? undefined : options.resolveActiveLora;
+  const file = await baseModelFileIdentity(modelPath).catch(() => null);
+  return {
+    modelFile: file?.key ?? null,
+    activeBaseModelSha256:
+      resolveActiveLora || config.loraPath?.trim()
+        ? await tryComputeVerifiedBaseModelSha256(modelPath)
+        : null,
+    resolveActiveLora,
+  };
+}
 
 export interface LlamaServerLoraAdapterEntry {
   readonly id: number;

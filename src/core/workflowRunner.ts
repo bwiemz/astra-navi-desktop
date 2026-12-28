@@ -862,11 +862,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         : {}),
       ...(snapshotUndo
         ? {
-            snapshotsAvailable: () => snapshotUndo.assertCanKeepCopies(),
+            snapshotsAvailable: (bytes) => snapshotUndo.assertCanKeepCopies(bytes),
             snapshotBeforeChange: async (req) => {
               const snap = await snapshotUndo.capturePreChange({
                 tool: req.tool,
                 paths: req.paths,
+                ...(req.leftOut ? { leftOut: req.leftOut } : {}),
+                ...(req.sources ? { sources: req.sources } : {}),
                 ...(req.command ? { command: req.command } : {}),
                 ...(req.workspace ? { workspace: req.workspace } : {}),
                 reason: req.reason,

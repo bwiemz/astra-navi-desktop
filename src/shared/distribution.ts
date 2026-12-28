@@ -7,6 +7,8 @@ export interface UpdateCheckResult {
   latestVersion?: string;
   releaseUrl?: string;
   reason?: string;
+  /** Plain sentences to show next to the result, such as a newer release that was passed over. */
+  notices?: string[];
 }
 
 /**

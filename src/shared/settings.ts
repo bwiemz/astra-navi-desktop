@@ -1,4 +1,6 @@
 import type { HelperModelStatus } from "../core/helperModels.ts";
+import type { Appearance, TextSize } from "./appearance.ts";
+import type { ModelDownloadStatusView } from "./brainDownload.ts";
 import type { AgencyMode } from "./v91CausalGroundIpc.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type {
@@ -33,6 +35,7 @@ import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "./fasterReplies.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   AnlifeBundleBridge,
@@ -244,7 +247,10 @@ export type HelperModelView = HelperModelStatus;
 
 export interface SettingsView {
   brain: string;
-  brains: { id: string; label: string }[];
+  /** The brain she changes over to by herself as soon as its download is here, or null. */
+  brainOnItsWay: string | null;
+  /** `bytes` is what a download of it fetches; a page made without the app may leave it out. */
+  brains: { id: string; label: string; bytes?: number; vramGb?: number }[];
   language: LanguageCode;
   languages: { code: LanguageCode; label: string }[];
   voiceEngine: "full" | "light";
@@ -351,6 +357,9 @@ export interface SettingsView {
   } | null;
   /** Whether Advanced power-user controls are shown in Settings. */
   advancedSettings: boolean;
+  /** Appearance of every desktop window, and the size of its text in percent. */
+  appearance: Appearance;
+  textSize: TextSize;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
   /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
@@ -394,7 +403,7 @@ export interface SettingsView {
    */
   theseTwo?: { keepAccessibilityOn: boolean; readsSelections: boolean };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
-  updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
+  updatePolicy?: { standaloneChecksEnabled: boolean; channel: string; version: string | null };
   /** Optional desktop session / compositor compatibility note (e.g. non-KDE Wayland or Flatpak). */
   desktopSessionNotice?: string | null;
   /** Optional local service availability reported by the cross-platform bootstrapper. */
@@ -793,6 +802,8 @@ export interface CharacterSettingsView {
   source: "default" | "custom" | "bundle" | "card";
   sourceName: string;
   untrusted?: boolean;
+  /** The model that came with the app is the one shown: only she has pictures here. */
+  bundledLook?: boolean;
   characterBundle: string | null;
   /**
    * A persona read from another agent's SOUL.md, shown for the owner to read. None of it is
@@ -882,7 +893,14 @@ export interface StationView {
   addresses: string[];
   /** The certificate's fingerprint, to compare with what the other device shows. */
   fingerprint: string | null;
-  devices: { id: string; name: string; pairedAt: string; lastSeenAt: string | null }[];
+  devices: {
+    id: string;
+    name: string;
+    pairedAt: string;
+    lastSeenAt: string | null;
+    /** Since when it may talk to her without signing in: a watch that was allowed on a phone. */
+    talksSince: number | null;
+  }[];
   /**
    * A firewall running on this PC ("ufw", "firewalld", "windows-defender"), or null.
    * With one on, other devices cannot reach her until her port is allowed through it.
@@ -993,6 +1011,8 @@ export interface SettingsPatch {
   pingPhone?: boolean;
   onboardingComplete?: boolean;
   advancedSettings?: boolean;
+  appearance?: Appearance;
+  textSize?: TextSize;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
   stageFullFrameRate?: boolean;
@@ -1129,17 +1149,14 @@ export interface SettingsBridge {
   forgetConversations(): Promise<SettingsView>;
   /** The records of her last replies, newest first, worded for showing. */
   traces(): Promise<ShownTrace[]>;
-  /** Starts pairing a device: a six-digit code to type on it, plus QR pairing payload, good for five minutes. */
-  pairDevice(): Promise<{
-    code: string;
-    expiresAt: number;
-    pairingUri: string;
-    qrMatrix: QrMatrix;
-  }>;
+  /** Starts pairing a device: a six-digit code to type on it and the QR codes that carry it, good for five minutes. */
+  pairDevice(): Promise<PairingView>;
   /** Pins one mission (or null to unpin) to paired devices from the PC. */
   pinMission(id: string | null): Promise<SettingsView>;
   /** Takes a paired device's access away. */
   forgetDevice(id: string): Promise<SettingsView>;
+  /** Ends what a watch was allowed on a phone: talking to her. It stays paired. */
+  endDeviceTalk(id: string): Promise<SettingsView>;
   /**
    * Sets the name and password the other devices sign in with. Every device is signed
    * out. Resolves with why not, in plain words, when the name or password will not do.
@@ -1315,6 +1332,8 @@ export interface SettingsBridge {
   allowRecallModel(): Promise<SettingsView>;
   /** The user's yes to fetching one helper model from Hugging Face; starts the download. */
   allowHelperModel(key: string): Promise<SettingsView>;
+  /** Where "Faster replies" stands, after `change` when one is given; null while she is not running. */
+  fasterReplies(change?: FasterRepliesChange): Promise<FasterRepliesView | null>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",
@@ -1371,6 +1390,8 @@ export interface SettingsBridge {
   downloadStatus(): Promise<ModelDownloadStatusView>;
   pauseBrainDownload(): Promise<ModelDownloadStatusView>;
   resumeBrainDownload(): Promise<ModelDownloadStatusView>;
+  /** Gives the download up. What is here of it is kept, and nothing goes on by itself. */
+  cancelBrainDownload(): Promise<ModelDownloadStatusView>;
   previewAvatarWindow(): void;
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
@@ -1804,7 +1825,7 @@ export interface PosturePresetDefinition {
 export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   {
     id: "companion",
-    label: "Companion",
+    label: "Just with you",
     summary: "Chat, voice, reminders & 3D avatar — asks before acting, no screen or desktop watchers.",
     patch: {
       handsOff: false,
@@ -1841,7 +1862,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   },
   {
     id: "desktop-helper",
-    label: "Desktop Helper",
+    label: "Beside you",
     summary: "Sees active window context, hears PC audio & agenda, while still asking before acting.",
     patch: {
       handsOff: false,
@@ -1857,7 +1878,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   },
   {
     id: "full-ship-ai",
-    label: "Full Ship AI",
+    label: "At the controls",
     summary: "Enables UI automation, notification awareness & advanced controls.",
     patch: {
       handsOff: false,
@@ -1904,18 +1925,19 @@ export interface DiskSpaceCheckView {
   alreadyDownloaded: boolean;
 }
 
-export interface ModelDownloadStatusView {
-  state: "idle" | "downloading" | "paused" | "verifying" | "ready" | "error";
-  tier: string;
-  label: string;
-  received: number;
-  total: number;
-  bytesPerSec: number;
-  etaSeconds: number | null;
-  freeDiskBytes: number | null;
-  requiredBytes: number;
-  error: string | null;
+/** One pairing code, as it is typed and as the two QR codes that carry it. */
+export interface PairingView {
+  code: string;
+  expiresAt: number;
+  /** For the Android app: it pins this PC's certificate, which stands in the code. */
+  pairingUri: string;
+  qrMatrix: QrMatrix;
+  /** For an iPhone or any browser: her page, with the code behind the `#`. */
+  browserUrl: string;
+  browserQrMatrix: QrMatrix;
 }
+
+export type { ModelDownloadStatusView };
 
 export type ProfileBackupActionResult =
   | { ok: true; canceled: false; path: string; summary: ProfileBackupSummary }
@@ -1951,43 +1973,4 @@ export interface SupportBundleResultView {
   path: string;
   bytes: number;
   redactions: number;
-}
-
-/** Built-in ONNX (Kokoro) voice presets available immediately without installing Full Qwen-TTS. */
-const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
-
-export interface HonestVoicePreviewPlan {
-  statusText: string;
-  patch: SettingsPatch | null;
-  requiresFullVoice: boolean;
-}
-
-/**
- * Ensures onboarding voice preview is 100% honest (`R-4a` / `V-4a`): never plays a designed
- * `.wav` sample and silently switches the user to an unrelated Kokoro voice behind the scenes.
- */
-export function planHonestVoicePreview(
-  voice: string,
-  designedVoicesReady: boolean,
-): HonestVoicePreviewPlan {
-  const key = voice.trim().toLowerCase();
-  if (designedVoicesReady) {
-    return {
-      statusText: `Playing designed voice "${voice}" (active).`,
-      patch: { voice: { engine: "full", design: voice } },
-      requiresFullVoice: false,
-    };
-  }
-  if (BUILTIN_ONNX_VOICE_NAMES.has(key)) {
-    return {
-      statusText: `Playing "${voice}" sample. Saved for built-in ONNX voice ("${voice}"); install Full Qwen-TTS in Step 3 for the designed clone.`,
-      patch: { voice: { engine: "light", design: voice } },
-      requiresFullVoice: false,
-    };
-  }
-  return {
-    statusText: `Previewing "${voice}" sample (requires Full Qwen-TTS in Step 3 — not saved as active; built-in ONNX voice remains selected unless you install Full Voice).`,
-    patch: null,
-    requiresFullVoice: true,
-  };
 }

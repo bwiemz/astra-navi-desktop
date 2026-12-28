@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { lstat, readlink, realpath } from "node:fs/promises";
 import nodePath from "node:path";
+import { memoInPathCheckScope } from "./pathCheckMemo.ts";
 
 /**
  * One place can have several names. A link is the plain case; the rest only the system
@@ -164,8 +165,9 @@ function linkAnswer(candidate: string, host: PathHost): LinkAnswer {
       return { link: true, target: null };
     }
   };
-  const memo = host === NODE_PATH_HOST ? linkMemo.getStore()?.links : undefined;
-  if (memo === undefined) return ask();
+  if (host !== NODE_PATH_HOST) return ask();
+  const memo = linkMemo.getStore()?.links;
+  if (memo === undefined) return memoInPathCheckScope("link", candidate, ask);
   const known = memo.get(candidate);
   if (known !== undefined) return known;
   const answer = ask();
@@ -458,6 +460,25 @@ export function leadsToAnotherMachineSync(path: string, host: PathHost = NODE_PA
     absolute = `${toSlashes(process.cwd()).replace(/(?<!\/)\/+$/, "")}/${absolute}`;
   }
   return isNetworkPath(followLinksSync(absolute, host), "win32");
+}
+
+/**
+ * "Network path: do not look", for everything that is worked out for a question while the user
+ * has not said yes: what is touched, the undo, whether anything is sent, the preview and its
+ * comparison, whether a step stays in its folder. Each entrance to such work asks this before
+ * the disk is asked about `path`, and then says that it can't tell. She may have been talked
+ * into the path, and looking it up offers the account's sign-in to whoever answers there.
+ * Once the user has said yes, the tool itself looks where it has to.
+ *
+ * `platform`: the system `path` is a name of. The drive the home share is mapped to counts as
+ * well (see `isNetworkPath`); any other mapped drive looks like a local one, and only asking
+ * for it would tell.
+ */
+export function networkPathDoNotLook(
+  path: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isNetworkPath(path, platform) || leadsToAnotherMachineSync(path);
 }
 
 /**

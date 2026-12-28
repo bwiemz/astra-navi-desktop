@@ -10,6 +10,7 @@ import type { UniformBuffer } from "@babylonjs/core/Materials/uniformBuffer";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import type { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 import type { Scene } from "@babylonjs/core/scene";
+import { modelHeight } from "../../shared/spatialStage.ts";
 import type { GltfMaterial } from "../../shared/vrm.ts";
 import {
   CORTANA_MOTE_COUNT,
@@ -1161,7 +1162,7 @@ export class CortanaHologramController {
     this.bounds = {
       centerX: finiteOr(bounds.centerX, 0),
       centerY: finiteOr(bounds.centerY, 10),
-      height: Math.max(1, finiteOr(bounds.height, 20)),
+      height: modelHeight(bounds.height),
     };
     this.pushFxUniforms();
     this.footRing?.update(this.timeSec, this.bounds, this.options);

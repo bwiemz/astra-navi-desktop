@@ -1,31 +1,77 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The colours of her page (src/core/stationPage.ts), so the app and the page are one thing. -->
-    <color name="sky">#59C8F5</color>
-    <color name="ink">#1B1F3B</color>
-    <color name="paper">#FFFDF6</color>
-    <color name="blush">#FF6FA3</color>
-    <color name="sun">#FFE27A</color>
+    <!--
+      The colours of her page (src/core/stationPageStyle.ts) under the names the native parts
+      use, so the app and the page are one thing. Every pair of text and ground used here
+      reaches 4.5:1, and every outline of a control 3:1.
+    -->
+    <color name="page">#EAF1F9</color>
+    <color name="card">#FFFFFF</color>
+    <color name="card_2">#DFEAF6</color>
+    <color name="field">#F3F8FD</color>
+    <color name="field_line">#7488A3</color>
+    <color name="line">#21123A6C</color>
+    <color name="text">#0C1F38</color>
+    <color name="soft">#3C5472</color>
+    <color name="quietest">#506885</color>
+    <color name="sky">#0A79A6</color>
+    <color name="sky_text">#076A93</color>
+    <color name="on_sky">#FFFFFF</color>
+    <color name="sky_soft">#1F0984A8</color>
+    <color name="quiet_button">#1C1E5AA0</color>
+    <color name="blush">#C2417F</color>
+    <color name="blush_text">#AD2F6C</color>
+    <color name="sun">#7D4C00</color>
+    <color name="sun_soft">#33F0A528</color>
+    <color name="danger">#B0281A</color>
+    <color name="danger_soft">#1CD73C28</color>
+    <color name="ok">#0A6E4C</color>
+    <color name="mine">#CBE2F7</color>
+    <color name="top">#EAF1F9</color>
+    <color name="top_text">#0C1F38</color>
+    <color name="disc_hi">#86BFE4</color>
+    <color name="disc_lo">#3F7FAE</color>
+    <color name="mood_calm">#0A8CB4</color>
+    <color name="mood_warm">#CE4A8A</color>
+    <color name="mood_think">#3A70CD</color>
+    <color name="mood_low">#6474B2</color>
+    <color name="ripple">#1F0C1F38</color>
+    <color name="scrim">#6B102646</color>
 
-    <!-- What each is used for. values-night swaps these for the ones her page uses in the dark. -->
-    <color name="page">#59C8F5</color>
-    <color name="card">#FFFDF6</color>
-    <color name="text">#1B1F3B</color>
-    <color name="soft">#4D5279</color>
-    <color name="top">#1B1F3B</color>
-    <color name="top_text">#FFFDF6</color>
     <bool name="night">false</bool>
 
-    <!--
-      The bar at the top of the phone takes the colour of her page's header and the one at
-      the bottom the colour of its composer, so the page runs edge to edge.
-    -->
+    <!-- One name for the darkest text and one for the lightest ground, for the widget. -->
+    <color name="ink">@color/text</color>
+    <color name="paper">@color/card</color>
+
+    <!-- Both of the phone's bars take the page's colour, so the page runs edge to edge. -->
     <style name="Station" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/page</item>
-        <item name="android:statusBarColor">@color/top</item>
-        <item name="android:navigationBarColor">@color/card</item>
+        <item name="android:colorBackground">@color/page</item>
+        <item name="android:statusBarColor">@color/page</item>
+        <item name="android:navigationBarColor">@color/page</item>
+        <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:colorAccent">@color/blush</item>
+        <item name="android:colorAccent">@color/sky_text</item>
+        <item name="android:colorControlHighlight">@color/ripple</item>
         <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/soft</item>
+        <item name="android:textColorHint">@color/quietest</item>
+        <item name="android:textCursorDrawable">@drawable/cursor</item>
+        <item name="android:alertDialogTheme">@style/StationDialog</item>
+    </style>
+
+    <!-- The system's own dialogs, used where a store rule asks for one, in the app's colours. -->
+    <style name="StationDialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:colorAccent">@color/sky_text</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/soft</item>
+        <item name="android:buttonBarButtonStyle">@style/StationDialogButton</item>
+    </style>
+
+    <style name="StationDialogButton" parent="@android:style/Widget.Material.Button.Borderless.Colored">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">16sp</item>
     </style>
 </resources>

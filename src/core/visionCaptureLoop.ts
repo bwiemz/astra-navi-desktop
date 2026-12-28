@@ -6,12 +6,12 @@ import type {
   DeltaVisionFrameInput,
   DeltaVisionTickResult,
 } from "./deltaVisionEngine.ts";
+import { isBankPage } from "./bankingSites.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
   detectSensitiveModalWindow,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateAppName,
   isPrivateWindowTitle,
@@ -170,7 +170,7 @@ export function evaluateVisionCapturePrivacyGate(
   if (title && CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(title)) {
     return { allowed: false, reason: "sensitive_title" };
   }
-  if (url && isBankingUrl(url)) {
+  if (url && isBankPage(url)) {
     return { allowed: false, reason: "banking_url" };
   }
   if (detectSensitiveModalWindow({ app, title }).detected) {

@@ -125,6 +125,8 @@ export interface VoiceAudioController {
   beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> };
   getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[];
   getUtteranceBus(): ReceiptBoundUtteranceBus;
+  /** Lets go of what was said and is over. */
+  forgetSpoken(): void;
   getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
   getVoiceMuteState(): { mic: boolean; voice: boolean };
   setVoiceMuteState(patch: { mic?: boolean; voice?: boolean }): { mic: boolean; voice: boolean };
@@ -204,6 +206,20 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           const spoken = await liveVoice.speak({ text: sentence, language });
           return { samples: spoken.samples, sampleRate: spoken.sampleRate };
         },
+        synthesizeStream: async function* (sentence, language, _prosody, context) {
+          let chunkIndex = 0;
+          const parts = liveVoice.speakInParts({
+            text: sentence,
+            language,
+            ...(context?.soundAheadMs ? { soundAheadMs: context.soundAheadMs } : {}),
+            ...(context?.continues ? { continues: true } : {}),
+            ...(context?.signal ? { signal: context.signal } : {}),
+          });
+          for await (const part of parts) {
+            yield { chunkIndex, ...part };
+            chunkIndex += 1;
+          }
+        },
         rest: () => Promise.resolve(),
         dispose: () => Promise.resolve(),
       };
@@ -232,7 +248,9 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     },
     getShmemControlPlane: deps.getShmemControlPlane,
   });
-  let hearingTurn: Promise<unknown> = Promise.resolve();
+  /** Ends without what was heard: his words are not kept beyond their turn. */
+  let hearingTurn: Promise<void> = Promise.resolve();
+  const over = (): void => undefined;
   let waitingToBeHeard = 0;
   const voiceMuteState: { mic: boolean; voice: boolean } = { mic: false, voice: false };
   const fastVoiceTelemetry: FastVoiceLatencyTelemetry[] = [];
@@ -486,15 +504,31 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: request.voice ?? deps.config.value.voice.name,
         };
       }
-      const spoken = await built.speak({ ...request, text: decision.text });
-      if (!voiceMuteState.voice && hasAudiblePcmSamples(spoken.samples)) {
+      let heard = false;
+      const noteFirstAudio = (samples: Float32Array, sampleRate: number): void => {
+        if (heard || voiceMuteState.voice || !hasAudiblePcmSamples(samples)) return;
+        heard = true;
         bus.recordFirstAudioOut(turnId, performance.now(), {
-          sampleRate: spoken.sampleRate,
-          sampleCount: spoken.samples.length,
+          sampleRate,
+          sampleCount: samples.length,
           hasAudibleAudio: true,
           source: "pcm_synthesized",
         });
-      }
+      };
+      const { onPart } = request;
+      const spoken = await built.speak({
+        ...request,
+        text: decision.text,
+        ...(onPart
+          ? {
+              onPart: (samples: Float32Array, sampleRate: number) => {
+                noteFirstAudio(samples, sampleRate);
+                onPart(samples, sampleRate);
+              },
+            }
+          : {}),
+      });
+      noteFirstAudio(spoken.samples, spoken.sampleRate);
       noteVoiceOk(built);
       return spoken;
     } catch (error) {
@@ -636,7 +670,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
       return transcribeNoting(builtEars, samples);
     });
-    hearingTurn = heard.catch(() => undefined);
+    hearingTurn = heard.then(over, over);
     try {
       return { text: await heard };
     } finally {
@@ -669,7 +703,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       if (!voiceOpen) throw new Error("The daemon is not running, so she cannot listen.");
       return transcribeNoting(builtEars, samples16k);
     });
-    hearingTurn = heard.catch(() => undefined);
+    hearingTurn = heard.then(over, over);
     return heard;
   }
 
@@ -883,18 +917,20 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: voiceName,
           language,
           maxAudioBytes: VOICE_SAY_MAX_AUDIO_BYTES,
+          onPart: (samples) => {
+            const pcm = floatToPcm16le(samples);
+            for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
+              ctx.emitEvent("voice.audio", {
+                pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
+              });
+            }
+          },
         });
-        const pcm = floatToPcm16le(spoken.samples);
-        for (let from = 0; from < pcm.length; from += VOICE_SAY_PIECE_BYTES) {
-          ctx.emitEvent("voice.audio", {
-            pcm16le: pcm.subarray(from, from + VOICE_SAY_PIECE_BYTES).toString("base64"),
-          });
-        }
         return {
           sampleRate: spoken.sampleRate,
           channels: 1,
           width: 2,
-          bytes: pcm.length,
+          bytes: spoken.samples.length * 2,
           durationMs: Math.round((spoken.samples.length / spoken.sampleRate) * 1000),
           voice: spoken.voice,
         };
@@ -996,6 +1032,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     beginClose,
     getFastVoiceTelemetry: () => [...fastVoiceTelemetry],
     getUtteranceBus,
+    forgetSpoken: () => utteranceBus?.forgetTurns(),
     getUtteranceBusTelemetry: () => getUtteranceBus().getTelemetry(),
     getVoiceMuteState: () => ({ ...voiceMuteState }),
     setVoiceMuteState,

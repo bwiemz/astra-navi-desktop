@@ -13,6 +13,7 @@ import type { Reach } from "../../core/reach.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
 import type { BootStartStatus, StartupGuard } from "../../core/safeMode.ts";
 import type { StandingOrders } from "../../core/standingOrders.ts";
+import { getTruthChecksReady } from "../../core/truthCheckWarmUp.ts";
 import type { CallHushingMonitor } from "../../core/voice/callHushing.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
 import type { AgencyMissionController } from "../handlers/agencyMissionHandlers.ts";
@@ -22,6 +23,7 @@ import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts
 import type { CompanionController } from "../handlers/companionHandlers.ts";
 import type { ConfigRecoveryController } from "../handlers/configRecoveryHandlers.ts";
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import { createLessonsHandlers } from "../handlers/lessonsHandlers.ts";
 import { buildMarksRpcHandlers } from "../handlers/marksHandlers.ts";
 import type { PluginLifecycleController } from "../handlers/pluginLifecycleHandlers.ts";
@@ -102,6 +104,7 @@ export function scheduleDaemonBackgroundServices(deps: BackgroundSchedulerDeps):
   }
   addTimer(() => void deps.morningBriefing().catch(() => undefined), 8000);
   addTimer(() => void deps.getBoard()?.load().catch(() => undefined), 5000);
+  addTimer(() => void getTruthChecksReady(), 12_000);
   deps.getOsEventBus()?.start();
   deps.getCallHushingMonitor()?.start();
   const runRitualAndOpenLoopTick = (): void => {
@@ -156,6 +159,7 @@ export interface CoreRpcHandlerDeps {
   getPracticeRuns: () => PracticeRuns | null;
   companion: CompanionController;
   chatHold: ChatHoldController;
+  brainWarmUp: BrainWarmUp;
   watchSupervisor: WatchSupervisorHandlers;
   cloudCascade: CloudCascadeController;
   agencyMission: AgencyMissionController;
@@ -224,6 +228,7 @@ export function buildDaemonCoreRpcHandlers(
     ...(deps.extraHandlers ?? {}),
     ...deps.companion.buildRpcHandlers(),
     ...deps.chatHold.buildRpcHandlers(),
+    ...deps.brainWarmUp.buildRpcHandlers(),
     ...deps.watchSupervisor.buildRpcHandlers(),
     ...deps.cloudCascade.buildRpcHandlers(),
     ...deps.agencyMission.buildRpcHandlers(),

@@ -370,27 +370,30 @@ async function main(): Promise<void> {
     const wsUrl = await waitForWorkbenchCdpUrl(9229, 25_000);
     cdp = await CdpClient.connect(wsUrl);
 
-    // 1. Missions tab: wait for seeded DAG & click Approve Step
+    // 1. Tasks: the seeded task asks. Read its question to the end, then allow the step once.
     const approveSeen = await cdp.waitFor<boolean>(
       `(() => {
         const panel = document.getElementById('panel-missions');
         if (!panel) return false;
-        const hasSvg = Boolean(panel.querySelector('svg'));
-        const approveBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Approve Step');
-        if (!hasSvg || !approveBtn) return false;
-        approveBtn.click();
-        return true;
+        const ask = panel.querySelector('.ask');
+        if (!ask) return panel.dataset.allowed === 'yes';
+        ask.querySelector('.exact-end')?.scrollIntoView({ block: 'end' });
+        const allow = Array.from(ask.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Allow once');
+        if (!allow || allow.getAttribute('aria-disabled') === 'true') return false;
+        panel.dataset.allowed = 'yes';
+        allow.click();
+        return false;
       })()`,
       15_000,
-      "Missions DAG + Approve Step button",
+      "The question of the seeded task + Allow once",
     );
-    assert(approveSeen, "Approve Step button not clicked");
+    assert(approveSeen, "Allow once was not taken");
 
     await cdp.waitFor<boolean>(
       `(() => {
         const panel = document.getElementById('panel-missions');
         const text = panel?.textContent ?? '';
-        return text.includes('completed') || text.includes('done');
+        return text.includes('Done');
       })()`,
       10_000,
       "Mission transition to completed/done",
@@ -402,17 +405,18 @@ async function main(): Promise<void> {
     // 2. Memory Graph tab: Add -> Edit -> Save -> Delete
     await cdp.exec(`document.querySelector('button.wb-nav-btn[data-tab="memory"]').click()`);
     await cdp.waitFor<boolean>(
-      `document.querySelectorAll('#panel-memory .list-row').length >= 2`,
+      `document.querySelectorAll('#panel-memory .note').length >= 2`,
       8_000,
       "Memory Graph populated rows",
     );
     await cdp.exec(`(() => {
       const panel = document.getElementById('panel-memory');
-      const input = panel.querySelector('input[type="text"]');
+      const press = (words) => Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === words).click();
+      press('Add a note');
+      const input = panel.querySelector('.add-note textarea');
       input.value = 'Packaged dogfood note alpha.';
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      const addBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Add Memory');
-      addBtn.click();
+      press('Remember this');
     })()`);
     await cdp.waitFor<boolean>(
       `document.getElementById('panel-memory').textContent.includes('Packaged dogfood note alpha.')`,
@@ -420,14 +424,14 @@ async function main(): Promise<void> {
       "Added memory rendered",
     );
     await cdp.exec(`(() => {
-      const rows = Array.from(document.querySelectorAll('#panel-memory .list-row'));
+      const rows = Array.from(document.querySelectorAll('#panel-memory .note'));
       const target = rows.find((r) => r.textContent.includes('Packaged dogfood note alpha.'));
-      const editBtn = Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Edit');
+      const editBtn = Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Correct');
       editBtn.click();
     })()`);
     await cdp.waitFor<boolean>(
       `(() => {
-        const ta = document.querySelector('#panel-memory textarea');
+        const ta = document.querySelector('#panel-memory .edit-note textarea');
         if (!ta) return false;
         ta.value = 'Packaged dogfood note beta.';
         ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -444,10 +448,11 @@ async function main(): Promise<void> {
       "Edited memory rendered",
     );
     await cdp.exec(`(() => {
-      const rows = Array.from(document.querySelectorAll('#panel-memory .list-row'));
+      const rows = Array.from(document.querySelectorAll('#panel-memory .note'));
       const target = rows.find((r) => r.textContent.includes('Packaged dogfood note beta.'));
-      const delBtn = Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Delete');
-      delBtn.click();
+      const press = (words) => Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === words).click();
+      press('Forget');
+      press('Forget it');
     })()`);
     await cdp.waitFor<boolean>(
       `!document.getElementById('panel-memory').textContent.includes('Packaged dogfood note beta.')`,
@@ -464,33 +469,33 @@ async function main(): Promise<void> {
     );
     await cdp.exec(`(() => {
       const panel = document.getElementById('panel-policy');
-      const titleInput = panel.querySelector('input[placeholder*="NAS pool"]');
+      const titleInput = panel.querySelector('input[placeholder*="nearly full"]');
       const cmdInput = panel.querySelector('input[placeholder*="df -h"]');
       titleInput.value = 'Check Workspace';
       titleInput.dispatchEvent(new Event('input', { bubbles: true }));
       cmdInput.value = 'df -h';
       cmdInput.dispatchEvent(new Event('input', { bubbles: true }));
-      const previewBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Validate Preview');
+      const previewBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Check it first');
       previewBtn.click();
     })()`);
     await cdp.waitFor<boolean>(
-      `document.getElementById('panel-policy').textContent.includes('Valid Read-Only Rule')`,
+      `document.getElementById('panel-policy').textContent.includes('This works, and it only reads')`,
       8_000,
-      "Validate Preview output",
+      "The answer to Check it first",
     );
     await cdp.exec(`(() => {
       const panel = document.getElementById('panel-policy');
-      const verifyBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Re-Verify Rules');
+      const verifyBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Check again');
       verifyBtn.click();
     })()`);
     await cdp.waitFor<boolean>(
-      `document.getElementById('wb-status')?.textContent?.includes('Policy check') || document.getElementById('wb-status')?.textContent?.includes('critical policy')`,
+      `document.getElementById('wb-status')?.textContent?.includes('rules')`,
       6_000,
-      "Re-Verify Rules completion",
+      "The answer to Check again",
     );
     await cdp.exec(`(() => {
       const panel = document.getElementById('panel-policy');
-      const replayBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Re-Evaluate Live Turns Against Policy');
+      const replayBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Check them against the rules');
       replayBtn.click();
     })()`);
     const replaySummary = await cdp.waitFor<string>(

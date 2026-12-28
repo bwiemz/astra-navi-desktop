@@ -4,6 +4,7 @@ import type { ReplayReport } from "../core/replay.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
 import type { MissionInboxSnapshot } from "./missionInbox.ts";
+import type { QuestionFacts } from "./questionFacts.ts";
 import type { RepairLogView } from "./repairEvents.ts";
 
 /**
@@ -32,6 +33,16 @@ export interface MissionDagEdge {
   relation: "depends" | "retry-gate" | "wake-gate";
 }
 
+/** Why a task stands still, and the one thing to do about it. */
+export interface TaskStopView {
+  /** `paused`: he stopped it, nothing went wrong. */
+  readonly kind: "paused" | "trouble";
+  readonly name: string;
+  readonly sentence: string;
+  readonly suggestion: string;
+  readonly button: string;
+}
+
 export interface MissionDagView {
   id: string;
   title: string;
@@ -47,6 +58,13 @@ export interface MissionDagView {
   edges: MissionDagEdge[];
   thread: MissionThreadEntry[];
   pendingApprovalId: string | null;
+  /** The plain facts of that question, for its card. */
+  pendingApprovalFacts: QuestionFacts | null;
+  /** The number of the step it is about, from 1. */
+  pendingApprovalStep: number | null;
+  /** High-impact: only the PC may answer, and a yes needs the mouse. */
+  pendingApprovalSensitive: boolean;
+  stop: TaskStopView | null;
   canApprove: boolean;
   canPauseOrCancel: boolean;
   canResume: boolean;
@@ -143,6 +161,8 @@ export interface ReplayTurnView {
 
 export interface MissionControlSnapshot {
   generatedAt: string;
+  /** Lists her background service did not answer for: they are empty here, and may not be there. */
+  unread?: readonly ("missions" | "memories")[];
   missionInbox?: MissionInboxSnapshot;
   missions: MissionDagView[];
   memories: MemoryInspectorItem[];

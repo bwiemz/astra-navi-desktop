@@ -27,6 +27,7 @@ import {
   type MtoonLightingUniforms,
   type VrmMtoonMaterialHandle,
 } from "./hologramShader.ts";
+import { shareOneMorphShader } from "./stage/morphShader.ts";
 
 export interface LoadedVrmRig {
   readonly doc: ParsedVrmDocument;
@@ -434,6 +435,8 @@ export async function loadVrmIntoScene(
           if (prim.targets && prim.targets.length > 0) {
             const targetList = prim.targets.slice(0, MAX_MORPH_TARGETS_PER_PRIM);
             const manager = new MorphTargetManager(scene);
+            // All shapes are stored once at the end, instead of all so far again with each one.
+            manager.areUpdatesFrozen = true;
             mesh.morphTargetManager = manager;
             morphManagers.push(manager);
             for (let tIdx = 0; tIdx < targetList.length; tIdx += 1) {
@@ -461,6 +464,8 @@ export async function loadVrmIntoScene(
               bucket.push(target);
               collectedTargets[tIdx] = bucket;
             }
+            shareOneMorphShader(manager, scene.getEngine().getCaps().maxVertexUniformVectors);
+            manager.areUpdatesFrozen = false;
           }
 
           meshes.push(mesh);

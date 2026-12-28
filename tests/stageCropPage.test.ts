@@ -112,6 +112,8 @@ async function brain(companion: CompanionPage, event: BrainEvent): Promise<void>
 }
 
 const THINKING: BrainEvent = { type: "status", state: "thinking", spoken: false, initiated: false };
+/** What opens her balloon: that she thinks is said by the plate at her feet. */
+const STEP: BrainEvent = { type: "activity", label: "Opening the folder" };
 
 function windowBox(companion: CompanionPage): HTMLElement {
   return companion.byId("window-box");
@@ -194,6 +196,7 @@ describe("her page in a window that shows a crop of it", () => {
 
       // Her balloon grows her window at home; then it closes and her window shrinks again.
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       expect(lastAsked(companion)).toEqual(["balloon", "bottom", "bottom"]);
       expect(bodyAt(companion)).toEqual(BODY_PLACE);
       await main.answer();
@@ -271,6 +274,7 @@ describe("her page in a window that shows a crop of it", () => {
       const main = stageWindow(companion, home);
 
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       expect(lastAsked(companion)).toEqual(["balloon", "bottom", "bottom"]);
       await main.answer();
       companion.click("balloon-close");
@@ -280,6 +284,7 @@ describe("her page in a window that shows a crop of it", () => {
 
       await presence(companion, cue("travel", BELOW));
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       await presence(companion, cue("done"));
       // Grown with her body drawn at the top of her window.
       expect(lastAsked(companion)).toEqual(["balloon", "top", "top"]);
@@ -294,6 +299,7 @@ describe("her page in a window that shows a crop of it", () => {
       await viewport(companion, STAGE_PAGE);
       await ack(companion, crop(440, 800, "bottom"));
       expect(boxOf(companion)).toEqual({ x: 320, y: 20, width: 440, height: 800 });
+      expect(windowBox(companion).style.getPropertyValue("--window-width")).toBe("440px");
       expect(windowBox(companion).style.getPropertyValue("--window-height")).toBe("800px");
       expect(bodyAt(companion)).toEqual(BODY_PLACE);
     },
@@ -392,7 +398,7 @@ describe("her page in a window that is the page (fill mode)", () => {
     async () => {
       const companion = await open();
       const { style } = windowBox(companion);
-      for (const name of ["left", "top", "width", "height", "--window-height"]) {
+      for (const name of ["left", "top", "width", "height", "--window-width", "--window-height"]) {
         expect(style.getPropertyValue(name), name).toBe("");
       }
       const win = companion.window;
@@ -418,7 +424,7 @@ describe("her page in a window that is the page (fill mode)", () => {
       expect(boxOf(companion)).toEqual({ x: 320, y: 0, width: 440, height: 820 });
       await ack(companion, { mode: "fill", width: 760, height: 800, drawn: "bottom" });
       const { style } = windowBox(companion);
-      for (const name of ["left", "top", "width", "height", "--window-height"]) {
+      for (const name of ["left", "top", "width", "height", "--window-width", "--window-height"]) {
         expect(style.getPropertyValue(name), name).toBe("");
       }
     },
@@ -426,7 +432,7 @@ describe("her page in a window that is the page (fill mode)", () => {
   );
 });
 
-describe("a short window, where the log's message box steps aside for a question", () => {
+describe("a short window, and the log's message box that steps aside for a question", () => {
   const QUESTION: PermissionRequest = {
     id: "perm-short-1",
     title: "Delete the build folder?",
@@ -459,6 +465,9 @@ describe("a short window, where the log's message box steps aside for a question
 
       await ack(companion, crop(760, 820, "bottom"));
       expect(short(companion)).toBe(false);
+      // Above her head the command needs that room in a tall window too, until he has answered.
+      expect(companion.isShown("log-ask")).toBe(false);
+      await brain(companion, { type: "permission-resolved", id: QUESTION.id, allowed: false });
       expect(companion.isShown("log-ask")).toBe(true);
     },
     testLimit(30_000),
@@ -478,6 +487,9 @@ describe("a short window, where the log's message box steps aside for a question
 
       await viewport(companion, { width: 760, height: 820 });
       expect(short(companion)).toBe(false);
+      // Above her head the command needs that room in a tall window too, until he has answered.
+      expect(companion.isShown("log-ask")).toBe(false);
+      await brain(companion, { type: "permission-resolved", id: QUESTION.id, allowed: false });
       expect(companion.isShown("log-ask")).toBe(true);
       await viewport(companion, { width: 760, height: 760 });
       expect(short(companion)).toBe(true);
@@ -490,10 +502,10 @@ describe("what her page places against the window", () => {
   const css = readFileSync(join(import.meta.dirname, "../src/renderer/src/style.css"), "utf8");
   const html = readFileSync(join(import.meta.dirname, "../src/renderer/index.html"), "utf8");
 
-  it("measures heights by the window box, never the viewport", () => {
+  it("measures heights and widths by the window box, never the viewport", () => {
     const viewportUnits = css.match(/[\d.]+(?:vh|vw|vmin|vmax|dvh|svh|lvh)\b/g) ?? [];
     expect(viewportUnits.length).toBeGreaterThan(0);
-    const boxed = css.match(/var\(--window-height, 100vh\)/g) ?? [];
+    const boxed = css.match(/var\(--window-(?:height, 100vh|width, 100vw)\)/g) ?? [];
     expect(boxed).toHaveLength(viewportUnits.length);
   });
 

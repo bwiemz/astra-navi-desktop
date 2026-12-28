@@ -293,10 +293,11 @@ describe("P0 content-aware mission verification, expected-diff validation, and e
     });
 
     await h.step(created.missionId);
-    await h.step(created.missionId);
-    await approvePendingNode(h.engine, created.missionId);
+    // Nothing was found to write, so there is nothing to approve.
     const failWrite = await h.step(created.missionId);
-    expect(failWrite.state).not.toBe("COMPLETED");
+    expect(failWrite.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(failWrite.message).toContain("nonexistentKey");
+    expect(failWrite.mission.pendingApprovalNodeId).toBeNull();
     expect(existsSync(join(h.wsDir, "report.md"))).toBe(false);
 
     // Also verify ui_verify directly rejects a placeholder report written on disk.

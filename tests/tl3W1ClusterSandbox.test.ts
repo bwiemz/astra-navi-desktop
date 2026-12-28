@@ -804,7 +804,7 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     await rm(wt3, { recursive: true, force: true });
     execFileSync("git", ["worktree", "add", "--detach", wt3, "HEAD"], { cwd: repo3, stdio: "ignore" });
     execFileSync("git", ["mv", "a.txt", "b.txt"], { cwd: wt3, stdio: "ignore" });
-    const mvDiff = await computeCowUnifiedDiff(wt3);
+    const mvDiff = await computeCowUnifiedDiff(wt3, repo3);
     expect(mvDiff.changedFiles).toEqual(["a.txt", "b.txt"]);
     expect(mvDiff.textPatch).toContain("deleted file mode");
     expect(mvDiff.textPatch).toContain("new file mode");

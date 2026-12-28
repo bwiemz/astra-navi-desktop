@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import { TalkPermissions } from "./station/talkPermissions.ts";
 
 /**
  * Who may use her station once a device is paired: one name and password, set by the
@@ -28,6 +29,8 @@ import { SealedDocument } from "./sealedFile.ts";
  *   asks the person at the PC and does nothing else. Changing the password ends every
  *   session and throws away every such key.
  * - Wrong tries are counted per device; after a few, that device waits.
+ * - A watch does not sign in. It can be allowed to talk, and only that, on a signed-in phone
+ *   (`talk`); whatever ends the sign-ins here ends that too.
  */
 
 /** What a name may be: letters, digits, dot, dash, underscore; 3 to 32 of them. */
@@ -165,6 +168,8 @@ export class StationAccount {
   private saveChain: Promise<void> = Promise.resolve();
 
   private readonly document: SealedDocument;
+  /** The devices that may talk to her without a session. */
+  readonly talk = new TalkPermissions(() => this.now());
 
   constructor(deps: AccountDeps) {
     // Refused rather than quietly replaced by the full cost: a caller asking for a cheap
@@ -303,6 +308,7 @@ export class StationAccount {
       unlock: {},
     };
     this.sessions.clear();
+    this.talk.endAll();
     this.wrong.clear();
     await this.save();
   }
@@ -503,6 +509,7 @@ export class StationAccount {
 
   signOut(token: string | undefined): void {
     if (token) this.sessions.delete(quickHash(token).toString("hex"));
+    this.talk.signOut(token);
   }
 
   /** Ends whatever session a device has, and forgets its key: for a device that is unpaired. */
@@ -518,6 +525,7 @@ export class StationAccount {
    * app), who signs in with the password like anyone else.
    */
   async endAccess(device: string): Promise<void> {
+    this.talk.forget(device);
     for (const [key, session] of this.sessions) {
       if (session.deviceId === device) this.sessions.delete(key);
     }
@@ -532,6 +540,7 @@ export class StationAccount {
   /** Ends every session: for when the station is switched off. */
   signEveryoneOut(): void {
     this.sessions.clear();
+    this.talk.endAll();
   }
 
   // ---------- the device's own check (fingerprint, face) ----------

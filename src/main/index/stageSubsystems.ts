@@ -32,6 +32,7 @@ import {
   type MainStageEmbodimentConfig,
   type StageGpuTelemetryState,
 } from "../bootstrap/stageRuntimeHelpers.ts";
+import { canBeSeen } from "../stageWindow.ts";
 import { resolveWebcamPauseReason } from "../windowSecurity.ts";
 import type { StageSubsystems, StageSubsystemsContext } from "./types.ts";
 
@@ -53,7 +54,7 @@ export function createStageSubsystems(ctx: StageSubsystemsContext): StageSubsyst
   function currentWebcamPauseReason(): WebcamPauseReason {
     const mainWindow = ctx.getMainWindow();
     return resolveWebcamPauseReason({
-      windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+      windowVisible: mainWindow !== null && canBeSeen(mainWindow),
       gameActive: ctx.isFullscreenGameActive() || Boolean(ctx.getGameWatch()?.current()),
       handsOff: ctx.config.value.handsOff,
       screenLocked: ctx.isScreenLocked(),
@@ -95,9 +96,7 @@ export function createStageSubsystems(ctx: StageSubsystemsContext): StageSubsyst
       !ctx.config.value.lowPowerStage &&
       !ctx.aux.stageYieldLowPower &&
       mainWindow !== null &&
-      !mainWindow.isDestroyed() &&
-      mainWindow.isVisible() &&
-      !mainWindow.isMinimized();
+      canBeSeen(mainWindow);
     syncDesktopCursorGazeTimerHelper({
       shouldRun,
       getTimer: () => ctx.aux.desktopCursorGazeTimer,

@@ -443,7 +443,9 @@ export class DaemonIpcServer {
   private readonly connectionSignals = new WeakMap<Socket, AbortSignal>();
 
   constructor(options: DaemonIpcServerOptions) {
-    this.socketPath = normalizeIpcSocketPath(options.socketPath ?? resolveDaemonSocketPath());
+    this.socketPath = normalizeIpcSocketPath(
+      options.socketPath ?? resolveDaemonSocketPath(options.dataDir ?? dataDir()),
+    );
     this.tokenDir = options.tokenFile ? null : daemonTokenRuntimeDir(options.dataDir);
     this.tokenFile = options.tokenFile ?? join(this.tokenDir?.path ?? "", DAEMON_TOKEN_NAME);
     this.token = options.token ?? randomBytes(32).toString("hex");
@@ -1205,7 +1207,9 @@ export class DaemonIpcClient {
 
   constructor(options: DaemonIpcClientOptions = {}) {
     this.socketPath = normalizeIpcSocketPath(
-      options.socketPath ?? resolveDaemonSocketPath(options.dataDir),
+      // Her daemon always names the folder it works on, the usual one too, and listens where that
+      // says; without the name here, `resolveDaemonSocketPath` gives another place.
+      options.socketPath ?? resolveDaemonSocketPath(options.dataDir ?? dataDir()),
     );
     this.tokenFiles = options.tokenFile
       ? [options.tokenFile]

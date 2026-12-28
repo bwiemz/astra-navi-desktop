@@ -193,11 +193,11 @@ export function mountAvatarStudioPanel(
   root.id = "avatar-studio-workbench";
 
   const header = makeEl("div", "avatar-studio-header");
-  const title = makeEl("h3", "cc-phase1-title", "Avatar Studio & 1-Click .anpack Workbench (MIT Free)");
+  const title = makeEl("h3", "cc-phase1-title", "Avatar studio");
   const yieldBadge = makeEl(
     "span",
     "mcp-badge mcp-badge-off",
-    "Studio Standby · Main Stage 3D Active",
+    "Closed",
   );
   yieldBadge.id = "avatar-studio-yield-badge";
   header.append(title, yieldBadge);
@@ -205,29 +205,29 @@ export function mountAvatarStudioPanel(
   const note = makeEl(
     "p",
     "cc-phase1-note",
-    "Inspect .vrm / .pmx / .glb / 2D rig.json, customize expressions, outfits, Cortana hologram presets, emotes & ARKit-52 mappings, and export 100% MIT data-only .anpack bundles (raster .png/.webp only, zero .svg, zero code). Opening 3D Studio automatically yields the main Stage 3D context.",
+    "For people who build characters: look into a .vrm, .pmx or .glb file or a 2D rig.json, try its expressions, outfits and gestures, and save it as an .anpack to share. An .anpack holds only data and .png or .webp pictures, never code. While the 3D preview is open, she rests in her own window.",
   );
 
   // --- Studio Lifecycle & Mode Controls ---
   const toolbar = makeEl("div", "cc-phase1-actions avatar-studio-toolbar");
-  const openBtn = makeEl("button", undefined, "Open Live Studio Preview");
+  const openBtn = makeEl("button", undefined, "Open preview");
   openBtn.type = "button";
   openBtn.id = "avatar-studio-open-btn";
-  const closeBtn = makeEl("button", "quiet", "Close Studio & Restore Stage 3D");
+  const closeBtn = makeEl("button", "quiet", "Close preview");
   closeBtn.type = "button";
   closeBtn.id = "avatar-studio-close-btn";
   closeBtn.disabled = true;
 
   const modeSelect = makeEl("select");
   modeSelect.id = "avatar-studio-mode-select";
-  modeSelect.setAttribute("aria-label", "Avatar Studio preview mode");
+  modeSelect.setAttribute("aria-label", "Kind of preview");
   const opt3d = makeEl("option", undefined, "3D Avatar (.vrm / .pmx / .glb)");
   opt3d.value = "3d";
   const opt2d = makeEl("option", undefined, "2D Layered Rig (rig.json -> .png)");
   opt2d.value = "2d";
   modeSelect.append(opt3d, opt2d);
 
-  const loadSample2dBtn = makeEl("button", "quiet", "Load Bundled MIT 2D Rig");
+  const loadSample2dBtn = makeEl("button", "quiet", "Use the 2D example");
   loadSample2dBtn.type = "button";
   loadSample2dBtn.id = "avatar-studio-load-sample-2d";
 
@@ -264,7 +264,7 @@ export function mountAvatarStudioPanel(
   const statusLine = makeEl(
     "p",
     "cc-phase1-status",
-    "Avatar Studio ready (MIT Community Free). Open preview or inspect a local avatar.",
+    "Open the preview, or look into a file of yours.",
   );
   statusLine.id = "avatar-studio-status";
   statusLine.setAttribute("role", "status");
@@ -299,7 +299,7 @@ export function mountAvatarStudioPanel(
           createEngine: options.createEngine,
           ctx2d: options.ctx2d,
           onError: (err) => {
-            statusLine.textContent = `Studio viewport error (Main Stage 3D restored): ${err.message}`;
+            statusLine.textContent = `The preview stopped, and she is back in her window: ${err.message}`;
             syncYieldBadge();
           },
         });
@@ -315,13 +315,13 @@ export function mountAvatarStudioPanel(
     openBtn.disabled = snap.open;
     closeBtn.disabled = !snap.open;
     if (snap.stageYieldHeld) {
-      yieldBadge.textContent = "Main Stage 3D Yielded · Single-Context VRAM Safe";
+      yieldBadge.textContent = "3D preview open";
       yieldBadge.className = "mcp-badge mcp-badge-ok";
     } else if (snap.open && snap.mode === "2d") {
-      yieldBadge.textContent = "2D Studio Active · Zero Extra 3D Contexts";
+      yieldBadge.textContent = "2D preview open";
       yieldBadge.className = "mcp-badge mcp-badge-ok";
     } else {
-      yieldBadge.textContent = "Studio Standby · Main Stage 3D Active";
+      yieldBadge.textContent = "Closed";
       yieldBadge.className = "mcp-badge mcp-badge-off";
     }
   };
@@ -331,9 +331,10 @@ export function mountAvatarStudioPanel(
   const sourceInput = makeEl("input");
   sourceInput.type = "text";
   sourceInput.id = "avatar-studio-source-path";
+  sourceInput.setAttribute("aria-label", "Avatar file to look at");
   sourceInput.placeholder = "/path/to/avatar.vrm | .pmx | .glb | rig.json";
   sourceInput.autocomplete = "off";
-  const inspectBtn = makeEl("button", "quiet", "Inspect & Auto-Map");
+  const inspectBtn = makeEl("button", "quiet", "Look into it");
   inspectBtn.type = "button";
   inspectBtn.id = "avatar-studio-inspect-btn";
   sourceInput.addEventListener("keydown", (event) => {
@@ -355,7 +356,7 @@ export function mountAvatarStudioPanel(
 
   // --- Expressions & Visemes Editor ---
   const exprSection = makeEl("div", "avatar-studio-section");
-  const exprHeading = makeEl("h4", "avatar-studio-subheading", "Expressions & Visemes");
+  const exprHeading = makeEl("h4", "avatar-studio-subheading", "Expressions and mouth shapes");
   const exprRow = makeEl("div", "cc-phase1-actions");
   exprRow.id = "avatar-studio-expression-buttons";
   for (const expr of AVATAR_STUDIO_EXPRESSIONS) {
@@ -377,7 +378,7 @@ export function mountAvatarStudioPanel(
     btn.id = `avatar-studio-viseme-${vis}`;
     btn.addEventListener("click", () => {
       viewport?.setViseme(vis, 1);
-      statusLine.textContent = `Previewing mouth viseme "${vis}".`;
+      statusLine.textContent = `Previewing mouth shape "${vis}".`;
     });
     visemeRow.append(btn);
   }
@@ -385,7 +386,7 @@ export function mountAvatarStudioPanel(
 
   // --- Emote Trigger Preview ---
   const emoteSection = makeEl("div", "avatar-studio-section");
-  const emoteHeading = makeEl("h4", "avatar-studio-subheading", "Emote Preview Triggers");
+  const emoteHeading = makeEl("h4", "avatar-studio-subheading", "Gestures");
   const emoteRow = makeEl("div", "cc-phase1-actions");
   emoteRow.id = "avatar-studio-emote-buttons";
   for (const emote of AVATAR_STUDIO_EMOTES) {
@@ -394,7 +395,7 @@ export function mountAvatarStudioPanel(
     btn.id = `avatar-studio-emote-${emote}`;
     btn.addEventListener("click", () => {
       viewport?.triggerEmote(emote);
-      statusLine.textContent = `Triggered emote preview "${emote}".`;
+      statusLine.textContent = `Previewing gesture "${emote}".`;
     });
     emoteRow.append(btn);
   }
@@ -402,14 +403,14 @@ export function mountAvatarStudioPanel(
 
   // --- Outfit Mesh / Material / Layer Toggles ---
   const outfitSection = makeEl("div", "avatar-studio-section");
-  const outfitHeading = makeEl("h4", "avatar-studio-subheading", "Outfit Meshes / Materials / Layers");
+  const outfitHeading = makeEl("h4", "avatar-studio-subheading", "Outfits and parts");
   const outfitList = makeEl("div", "cc-phase1-toggles");
   outfitList.id = "avatar-studio-outfit-list";
   outfitSection.append(outfitHeading, outfitList);
 
   // --- Cortana Hologram Preset Editor ---
   const holoSection = makeEl("div", "avatar-studio-section");
-  const holoHeading = makeEl("h4", "avatar-studio-subheading", "Cortana Hologram Preset");
+  const holoHeading = makeEl("h4", "avatar-studio-subheading", "Hologram look");
   const holoControls = makeEl("div", "cc-phase1-toggles");
 
   const makeCheck = (id: string, labelText: string, checked: boolean): HTMLInputElement => {
@@ -425,22 +426,22 @@ export function mountAvatarStudioPanel(
 
   const holoEnabledBox = makeCheck(
     "avatar-studio-holo-enabled",
-    "Enable Cortana Hologram Shader",
+    "Show her as a hologram",
     DEFAULT_AVATAR_STUDIO_CORTANA_PRESET.enabled,
   );
   const holoPedestalBox = makeCheck(
     "avatar-studio-holo-pedestal",
-    "Project Holographic Foot-Ring Pedestal",
+    "Show the ring at her feet",
     DEFAULT_AVATAR_STUDIO_CORTANA_PRESET.showFootRing,
   );
   const holoMotesBox = makeCheck(
     "avatar-studio-holo-motes",
-    "Show Rising Holographic Data-Motes (48)",
+    "Show rising sparks",
     DEFAULT_AVATAR_STUDIO_CORTANA_PRESET.showDataMotes,
   );
 
   const tintLabel = makeEl("label", "cc-phase1-toggle");
-  tintLabel.append(makeEl("span", undefined, "Hologram Tint Hex: "));
+  tintLabel.append(makeEl("span", undefined, "Colour of the hologram (hex): "));
   const tintInput = makeEl("input");
   tintInput.type = "text";
   tintInput.id = "avatar-studio-holo-tint";
@@ -449,7 +450,7 @@ export function mountAvatarStudioPanel(
   tintLabel.append(tintInput);
 
   const glowLabel = makeEl("label", "cc-phase1-toggle");
-  glowLabel.append(makeEl("span", undefined, "Rim Glow Intensity: "));
+  glowLabel.append(makeEl("span", undefined, "Strength of the glow: "));
   const glowInput = makeEl("input");
   glowInput.type = "range";
   glowInput.id = "avatar-studio-holo-glow";
@@ -460,7 +461,7 @@ export function mountAvatarStudioPanel(
   glowLabel.append(glowInput);
 
   const scanlineLabel = makeEl("label", "cc-phase1-toggle");
-  scanlineLabel.append(makeEl("span", undefined, "Scanline Density: "));
+  scanlineLabel.append(makeEl("span", undefined, "Number of scan lines: "));
   const scanlineInput = makeEl("input");
   scanlineInput.type = "range";
   scanlineInput.id = "avatar-studio-holo-scanlines";
@@ -494,7 +495,7 @@ export function mountAvatarStudioPanel(
 
   // --- Bone / Morph / ARKit-52 Auto-Mapping Overrides ---
   const mappingSection = makeEl("div", "avatar-studio-section");
-  const mappingHeading = makeEl("h4", "avatar-studio-subheading", "Bone / Morph / ARKit-52 Auto-Mapping");
+  const mappingHeading = makeEl("h4", "avatar-studio-subheading", "How bones and face shapes were matched");
   const mappingSummary = makeEl("p", "cc-phase1-status");
   mappingSummary.id = "avatar-studio-mapping-summary";
   const mappingList = makeEl("div", "avatar-studio-mapping-list");
@@ -527,7 +528,7 @@ export function mountAvatarStudioPanel(
 
   const outDirInput = makeExportField(
     "avatar-studio-export-dir",
-    "Output folder (outside dataDir): ",
+    "Save it in (not in her own data folder): ",
     "/path/to/my-avatar.anpack",
   );
   const packIdInput = makeExportField(
@@ -556,7 +557,7 @@ export function mountAvatarStudioPanel(
   );
 
   const exportActions = makeEl("div", "cc-phase1-actions");
-  const exportBtn = makeEl("button", undefined, "Export Data-Only .anpack");
+  const exportBtn = makeEl("button", undefined, "Save as .anpack");
   exportBtn.type = "button";
   exportBtn.id = "avatar-studio-export-btn";
   for (const field of [outDirInput, packIdInput, packNameInput, packAuthorInput, packLicenseInput]) {
@@ -567,7 +568,7 @@ export function mountAvatarStudioPanel(
       }
     });
   }
-  const validateBtn = makeEl("button", "quiet", "Audit Exported .anpack");
+  const validateBtn = makeEl("button", "quiet", "Check a saved .anpack");
   validateBtn.type = "button";
   validateBtn.id = "avatar-studio-validate-btn";
   exportActions.append(exportBtn, validateBtn);
@@ -651,7 +652,7 @@ export function mountAvatarStudioPanel(
         ? currentMapping.outfitTargets
         : Object.keys(getViewportSnapshotNow().outfitToggles);
     if (targets.length === 0) {
-      outfitList.append(makeEl("span", "cc-phase1-note", "No toggleable outfit meshes/layers detected."));
+      outfitList.append(makeEl("span", "cc-phase1-note", "No parts that can be shown or hidden."));
     } else {
       const currentToggles = getViewportSnapshotNow().outfitToggles;
       for (const target of targets.slice(0, 24)) {
@@ -680,15 +681,15 @@ export function mountAvatarStudioPanel(
     renderDiagnosticsAndMappings();
     statusLine.textContent =
       mode === "3d"
-        ? "Avatar Studio 3D live preview active (Main Stage 3D context yielded)."
-        : "Avatar Studio 2D layered preview active.";
+        ? "The 3D preview is open. She rests in her own window meanwhile."
+        : "The 2D preview is open.";
     return snap;
   };
 
   const closeStudio = async (reason = "avatar-studio-user-close"): Promise<AvatarStudioViewportSnapshot> => {
     const snap = viewport ? await viewport.close(reason) : idleViewportSnapshot();
     syncYieldBadge();
-    statusLine.textContent = "Avatar Studio closed — Main Stage 3D context restored.";
+    statusLine.textContent = "The preview is closed, and she is back in her window.";
     return snap;
   };
 
@@ -706,7 +707,7 @@ export function mountAvatarStudioPanel(
     openBtn.disabled = true;
     void openStudio(currentMode)
       .catch((err: unknown) => {
-        statusLine.textContent = `Could not open Avatar Studio: ${err instanceof Error ? err.message : String(err)}`;
+        statusLine.textContent = `The preview could not be opened: ${err instanceof Error ? err.message : String(err)}`;
       })
       .finally(() => {
         openBtn.disabled = false;
@@ -717,7 +718,7 @@ export function mountAvatarStudioPanel(
     closeBtn.disabled = true;
     void closeStudio("avatar-studio-close-btn")
       .catch((err: unknown) => {
-        statusLine.textContent = `Could not close Avatar Studio: ${err instanceof Error ? err.message : String(err)}`;
+        statusLine.textContent = `The preview could not be closed: ${err instanceof Error ? err.message : String(err)}`;
       })
       .finally(() => {
         closeBtn.disabled = false;

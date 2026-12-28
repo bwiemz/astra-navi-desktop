@@ -9,12 +9,22 @@ import {
 } from "./types.ts";
 
 export interface LocalLlamaBridge {
-  /** `taskId` is the task the session is for: the model is only fetched for work bound to it. */
+  /**
+   * `taskId` is the task the session is for: the model is only fetched for work bound to it. The
+   * session is her conversation's own, or with `apart` one that shares nothing with it, which the
+   * caller disposes of.
+   */
   createNativeSession(
     systemPrompt: string,
-    options?: { taskId?: string },
+    options?: { taskId?: string; apart?: { contextMax?: number } },
   ): Promise<ChatSessionLike>;
-  sideQuestion(instructions: string, text: string, signal?: AbortSignal): Promise<string | null>;
+  /** One question outside every conversation, or null when it could not be answered now. */
+  sideQuestion(
+    instructions: string,
+    text: string,
+    signal?: AbortSignal,
+    taskId?: string,
+  ): Promise<string | null>;
   isAvailable(): Promise<{ ok: boolean; reason?: string }>;
   /** Whether the model is in memory or on disk now, so using it starts no download. */
   hasModelReady?(): boolean;
@@ -130,8 +140,9 @@ export class LocalLlamaAdapter implements ProviderAdapter {
     const lastTurn = turns.at(-1);
     const trailingIsUser = lastTurn?.role === "user";
 
-    if (!req.tools && !req.onTextChunk && turns.length <= 1 && trailingIsUser) {
-      const side = await this.bridge.sideQuestion(system, lastTurn.content, req.signal);
+    const single = !req.tools && !req.onTextChunk && turns.length <= 1 && trailingIsUser;
+    if (single) {
+      const side = await this.bridge.sideQuestion(system, lastTurn.content, req.signal, req.taskId);
       if (side !== null) {
         return {
           text: side,
@@ -170,23 +181,33 @@ export class LocalLlamaAdapter implements ProviderAdapter {
       }
     }
 
-    const session = await this.bridge.createNativeSession(system, { taskId: req.taskId });
-    if (prior.length > 0) {
-      session.setChatHistory([{ type: "system", text: system }, ...prior]);
-    }
-    const text = await session.prompt(promptText, {
-      ...(req.tools ? { functions: req.tools } : {}),
-      ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
-      ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-      ...(req.signal ? { signal: req.signal } : {}),
-      ...(req.onTextChunk ? { onTextChunk: req.onTextChunk } : {}),
+    req.signal?.throwIfAborted();
+    // Never her conversation's session: what this call says, text from outside above all, would
+    // stay in it, and a session that is open already keeps the instructions it has.
+    const session = await this.bridge.createNativeSession(system, {
+      taskId: req.taskId,
+      apart: single ? {} : { contextMax: this.bridge.getContextWindow() },
     });
-    return {
-      text,
-      provider: "local-llama",
-      modelId,
-      locality: "local-gguf",
-    };
+    try {
+      if (prior.length > 0) {
+        session.setChatHistory([{ type: "system", text: system }, ...prior]);
+      }
+      const text = await session.prompt(promptText, {
+        ...(req.tools ? { functions: req.tools } : {}),
+        ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
+        ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.onTextChunk ? { onTextChunk: req.onTextChunk } : {}),
+      });
+      return {
+        text,
+        provider: "local-llama",
+        modelId,
+        locality: "local-gguf",
+      };
+    } finally {
+      session.dispose();
+    }
   }
 
   createSession(options: {

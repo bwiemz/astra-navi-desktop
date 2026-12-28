@@ -11,6 +11,7 @@ import { openNoFollow } from "./noFollowOpen.ts";
 import { plainText } from "./notices.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { allWords, listOfWords, takeOut, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Conversationally Tunable Proactivity Engine.
@@ -94,6 +95,12 @@ export interface HeldProactiveItem {
   heldAt: string;
   metadata?: Record<string, unknown>;
 }
+
+const wordsOfHeld = ({ title, summary, metadata }: HeldProactiveItem): string[] => [
+  title,
+  summary,
+  ...textsIn(metadata),
+];
 
 export interface ProactiveEmission {
   id: string;
@@ -468,6 +475,27 @@ export class ProactiveTuningEngine {
   getHeldItems(): HeldProactiveItem[] {
     return this.held.map((item) => ({ ...item }));
   }
+
+  /** What she holds for the recap, and what she told of late: neither is part of a turn of his. */
+  readonly words: WordsKept = allWords(
+    listOfWords<HeldProactiveItem>({
+      all: () => this.held,
+      words: wordsOfHeld,
+      at: () => null,
+      remove: (gone) => takeOut(this.held, gone),
+    }),
+    listOfWords<ProactiveEmission>({
+      all: () => this.history,
+      words: ({ title, summary, items = [], metadata }) => [
+        title,
+        summary,
+        ...items.flatMap(wordsOfHeld),
+        ...textsIn(metadata),
+      ],
+      at: () => null,
+      remove: (gone) => takeOut(this.history, gone),
+    }),
+  );
 
   getHistory(): ProactiveEmission[] {
     return this.history.map((item) => ({

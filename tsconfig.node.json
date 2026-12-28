@@ -3,6 +3,7 @@
   "compilerOptions": { "lib": ["ES2023"], "types": ["node"] },
   "include": [
     "src/core",
+    "src/entry",
     "src/main",
     "src/preload",
     "src/shared",

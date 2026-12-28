@@ -10,7 +10,7 @@ import {
   type AiReportCategory,
 } from "../core/aiReport.ts";
 import { type Agenda, MAX_CALENDARS, readCalendar, whyNotThisCalendar } from "../core/agenda.ts";
-import type { ConversationArchive } from "../core/archive.ts";
+import { historyBefore, type ConversationArchive } from "../core/archive.ts";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
@@ -27,6 +27,7 @@ import type {
   AiReportResult,
   AppState,
   DropFilesResult,
+  ForgotLastTurn,
   PastExchange,
   PermissionDecision,
   PickedMotionClip,
@@ -48,6 +49,7 @@ import {
   type StageUiOpenState,
 } from "../shared/workPresence.ts";
 import { registerApprovalPreviewIpc } from "./approvalPreviewIpc.ts";
+import type { BrainDownloadDoor } from "./brainDownloadDoor.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
@@ -65,6 +67,9 @@ export interface DesktopIpcDeps {
   isLocked?(): boolean;
   resetTyped(): void;
   noteTyped(): void;
+  /** A message seems to be coming: her brain may be got ready for it. */
+  messageComing?(): void;
+  askBrainDownload?: BrainDownloadDoor;
   brain(): Brain | null;
   archive(): ConversationArchive | null;
   agenda?(): Agenda | null;
@@ -94,6 +99,7 @@ export interface DesktopIpcDeps {
   setHologramShaderEnabled?(enabled: boolean): Promise<void> | void;
   setLiveSubtitlesEnabled?(enabled: boolean): Promise<void> | void;
   clearContextTaint?(): Promise<{ cleared: boolean }>;
+  startNewConversation?(): Promise<void>;
   setHandsOff?(off: boolean): Promise<void>;
   onWebcamStatus?(status: WebcamPresenceStatus): void;
   onNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
@@ -101,6 +107,7 @@ export interface DesktopIpcDeps {
   undoSnapshot?(snapshotId: string): Promise<{
     ok: boolean;
     restoredCount?: number;
+    nothing?: boolean;
     message?: string;
   }>;
   revokeAllGrants?():
@@ -180,6 +187,13 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         console.warn("[attached-daemon] chat.send failed:", error);
       });
     }
+  });
+  ipcMain.on("chat:soon", (event) => {
+    if (fromMainWindow(event)) deps.messageComing?.();
+  });
+  ipcMain.handle("brain:go-on-with-download", async (event) => {
+    if (!fromMainWindow(event) || !deps.askBrainDownload) throw new Error("Not allowed from here.");
+    return deps.askBrainDownload("resume");
   });
   ipcMain.on("chat:interrupt", (event) => {
     if (!fromMainWindow(event)) return;
@@ -282,15 +296,18 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.
-  ipcMain.handle("chat:history", (event): PastExchange[] | Promise<PastExchange[]> => {
+  type Past = PastExchange[] | Promise<PastExchange[]>;
+  ipcMain.handle("chat:history", (event, asked: unknown, until: unknown): Past => {
     if (!fromMainWindow(event) || !config.value.keepConversations) return [];
+    const count = Number.isInteger(asked) ? Math.min(Math.max(Number(asked), 1), 200) : 40;
+    const before = historyBefore(until);
     const archive = deps.archive();
     if (archive) {
-      return archive.latest(40).map(({ at, said, reply }) => ({ at, said, reply }));
+      return archive.latest(count, before).map(({ at, said, reply }) => ({ at, said, reply }));
     }
     const remote = deps.attachedClient?.();
     if (remote) {
-      return remote.chatHistory(40).catch(() => []);
+      return remote.chatHistory(count, before).catch(() => []);
     }
     return [];
   });
@@ -530,6 +547,10 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
     return { cleared: false };
   });
+  ipcMain.handle("chat:new", async (event): Promise<void> => {
+    if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
+    await deps.startNewConversation?.();
+  });
   ipcMain.on("hands:off", (event, off: unknown) => {
     if (!fromMainWindow(event) || typeof off !== "boolean") return;
     void deps.setHandsOff?.(off).catch((error: unknown) => console.error(error));
@@ -713,9 +734,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   let forgetInFlight = false;
   ipcMain.handle(
     "chat:forget-last",
-    async (
-      event,
-    ): Promise<{ removed: boolean; userText: string | null; forgottenMemories: number }> => {
+    async (event): Promise<ForgotLastTurn> => {
       if (!fromMainWindow(event)) throw new Error("Not allowed from here.");
       if (forgetInFlight) {
         throw new Error("Already forgetting the last turn.");
@@ -737,6 +756,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         };
       } finally {
         forgetInFlight = false;
+        deps.voice.forgetReply();
       }
     },
   );
@@ -915,6 +935,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
             },
           });
           deps.agenda?.()?.forgetWhatWasRead();
+          deps.sendPresence();
           result.calendarAdded.push(candidateName);
         }
       } else {
@@ -932,7 +953,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     async (
       event,
       raw: unknown,
-    ): Promise<{ ok: boolean; restoredCount?: number; message?: string }> => {
+    ): Promise<{ ok: boolean; restoredCount?: number; nothing?: boolean; message?: string }> => {
       if (!fromMainWindow(event)) return { ok: false, message: "Not allowed from here." };
       const obj =
         typeof raw === "object" && raw !== null && !Array.isArray(raw)

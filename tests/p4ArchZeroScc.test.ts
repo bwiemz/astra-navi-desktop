@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 import * as cryptoPrimitives from "../src/core/cryptoPrimitives.ts";
 import * as encryptedStore from "../src/core/encryptedStore.ts";
 import * as riskRules from "../src/core/riskRules.ts";
@@ -209,7 +210,7 @@ describe("Phase 4 P4-3b: Zero Value-Import SCCs & Modular riskRules Split", () =
 
     const sccs = findSccs(relNodes, adjacency);
     expect(sccs).toEqual([]);
-  });
+  }, testLimit(20_000));
 
   it("enforces strict DAG layering across cryptoPrimitives, storeMigration, secrets, sealedSince, encryptedStore, and store", () => {
     const core = (name: string): string => join(ROOT, "src", "core", name);

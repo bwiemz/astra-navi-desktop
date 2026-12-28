@@ -10,6 +10,7 @@
  *   geometric coordinates and state enums — never window titles, app names, PIDs, or IDs.
  */
 
+import { STAGE_FRAME } from "./spatialStage.ts";
 import type { StageAnchor } from "./workPresence.ts";
 
 export interface PerchRect {
@@ -475,7 +476,8 @@ export class WindowPerchEngine {
   constructor(options: WindowPerchEngineOptions = {}) {
     this.charWidth = Math.max(120, Math.round(options.characterSize?.width ?? 280));
     this.charHeight = Math.max(160, Math.round(options.characterSize?.height ?? 430));
-    this.seatOverlapPx = clamp(options.seatOverlapPx ?? 32, 0, 96);
+    // Her soles a little below the upper edge of the title bar.
+    this.seatOverlapPx = clamp(options.seatOverlapPx ?? STAGE_FRAME.feet - 7, 0, 96);
     this.rightControlsKeepoutPx = clamp(options.rightControlsKeepoutPx ?? 148, 0, 320);
     this.leftControlsKeepoutPx = clamp(options.leftControlsKeepoutPx ?? 72, 0, 320);
     this.maximizedTopInsetPx = clamp(options.maximizedTopInsetPx ?? 44, 0, 120);

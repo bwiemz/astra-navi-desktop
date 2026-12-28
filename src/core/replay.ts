@@ -2,6 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { assertExportTargetOutsideDataDir } from "./exportFiles.ts";
 import { dataDir as defaultDataDir } from "./paths.ts";
@@ -47,7 +48,7 @@ export {
 
 export type ReplayDecision = "allow" | "ask" | "blocked";
 
-const TracedCallSchema = z.object({
+const TracedCallSchema = lazySchema(() => z.object({
   tool: z.string(),
   input: z.string(),
   result: z.string(),
@@ -56,9 +57,9 @@ const TracedCallSchema = z.object({
   ms: z.number(),
   gate: z.enum(["allow", "ask-allowed", "ask-declined", "refused"]).optional(),
   gateReason: z.string().optional(),
-});
+}));
 
-const TracedCheckSchema = z.object({
+const TracedCheckSchema = lazySchema(() => z.object({
   found: z.enum([
     "claimed",
     "looked",
@@ -70,9 +71,9 @@ const TracedCheckSchema = z.object({
     "check-failed",
   ]),
   did: z.enum(["again", "note", "skipped", "wrap-up"]),
-});
+}));
 
-const TurnTraceSchema = z.object({
+const TurnTraceSchema = lazySchema(() => z.object({
   at: z.string(),
   kind: z.enum(["user", "ship", "again"]),
   away: z.boolean().optional(),
@@ -99,16 +100,16 @@ const TurnTraceSchema = z.object({
     held: z.number().nullable(),
     prompt: z.number().nullable().optional(),
   }),
-});
+}));
 
-export const ReplayVerdictRecordSchema = z.object({
+export const ReplayVerdictRecordSchema = lazySchema(() => z.object({
   tool: z.string(),
   args: z.record(z.string(), z.unknown()),
   expectedDecision: z.enum(["allow", "ask", "blocked"]),
-});
+}));
 export type ReplayVerdictRecord = z.infer<typeof ReplayVerdictRecordSchema>;
 
-export const ReplaySnapshotSchema = z.object({
+export const ReplaySnapshotSchema = lazySchema(() => z.object({
   version: z.literal(1),
   id: z.string().min(1),
   recordedAt: z.string(),
@@ -117,13 +118,13 @@ export const ReplaySnapshotSchema = z.object({
   controlTree: z.array(z.object({ name: z.string(), role: z.string() })).optional(),
   trace: TurnTraceSchema,
   verdicts: z.array(ReplayVerdictRecordSchema),
-});
+}));
 export type ReplaySnapshot = z.infer<typeof ReplaySnapshotSchema>;
 
-const ReplayBundleFileSchema = z.object({
+const ReplayBundleFileSchema = lazySchema(() => z.object({
   version: z.literal(1),
   snapshots: z.array(ReplaySnapshotSchema),
-});
+}));
 
 export interface ReplayDrift {
   snapshotId: string;

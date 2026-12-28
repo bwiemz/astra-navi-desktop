@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -894,47 +894,24 @@ describe("Phase v6.3 Track 1: CAM++ CPU Attribution, 4-Partition Cryptographic I
     await mgr.dispose();
   });
 
-  it("verifies Android HouseholdEnrollmentHelper.java, CompanionSettingsScreen.java wiring, and strings.xml resource parity", () => {
-    const helperPath = join(
-      ROOT,
-      "phone-app/java/app/astranavi/station/HouseholdEnrollmentHelper.java",
-    );
-    const screenPath = join(
-      ROOT,
-      "phone-app/java/app/astranavi/station/CompanionSettingsScreen.java",
-    );
-    const stringsPath = join(ROOT, "phone-app/res/values/strings.xml");
-
-    const helperSrc = readFileSync(helperPath, "utf8");
-    const screenSrc = readFileSync(screenPath, "utf8");
-    const stringsSrc = readFileSync(stringsPath, "utf8");
-
-    expect(screenSrc).toContain("HouseholdEnrollmentHelper.appendSection(activity, panel);");
-    expect(helperSrc).toContain("package app.astranavi.station;");
-    expect(helperSrc).toContain("KEY_HOUSEHOLD_GUEST_MODE");
-    expect(helperSrc).toContain("validateMemberId");
-    expect(helperSrc).toContain('"owner_vault"');
-    expect(helperSrc).toContain('obj.put("role", "member")');
-
-    // Verify every R.string.* referenced by HouseholdEnrollmentHelper exists in EN, JA, and ZH strings.xml.
-    const jaStringsSrc = readFileSync(join(ROOT, "phone-app/res/values-ja/strings.xml"), "utf8");
-    const zhStringsSrc = readFileSync(join(ROOT, "phone-app/res/values-zh/strings.xml"), "utf8");
-    const referencedStrings = [...helperSrc.matchAll(/R\.string\.([a-z0-9_]+)/g)].map((m) => m[1]);
-    expect(referencedStrings.length).toBeGreaterThanOrEqual(7);
-    for (const key of referencedStrings) {
-      expect(stringsSrc, `Missing EN Android string resource "${key}"`).toContain(`name="${key}"`);
-      expect(jaStringsSrc, `Missing JA Android string resource "${key}"`).toContain(`name="${key}"`);
-      expect(zhStringsSrc, `Missing ZH Android string resource "${key}"`).toContain(`name="${key}"`);
+  it("the phone names no household switch of its own: it says in every language that members and guest mode are set on the PC", () => {
+    const javaDir = join(ROOT, "phone-app/java/app/astranavi/station");
+    const screenSrc = readFileSync(join(javaDir, "CompanionSettingsScreen.java"), "utf8");
+    for (const key of ["household_section_title", "household_on_pc", "household_voice_notice"]) {
+      expect(screenSrc).toContain(`R.string.${key}`);
+      for (const dir of ["values", "values-ja", "values-zh"]) {
+        const xml = readFileSync(join(ROOT, `phone-app/res/${dir}/strings.xml`), "utf8");
+        expect(xml, `${dir} ${key}`).toMatch(new RegExp(`<string name="${key}">[^<]{4,}</string>`));
+      }
     }
-
-    // Verify balanced braces/parens in HouseholdEnrollmentHelper.java.
-    let braces = 0;
-    for (const ch of helperSrc) {
-      if (ch === "{") braces += 1;
-      else if (ch === "}") braces -= 1;
-      expect(braces).toBeGreaterThanOrEqual(0);
+    // A guest mode kept only on the phone changed nothing on the PC. None may come back unless the
+    // PC is asked for it over the pinned connection.
+    for (const file of readdirSync(javaDir).filter((name) => name.endsWith(".java"))) {
+      const src = readFileSync(join(javaDir, file), "utf8").replace(/\.remove\("[^"]*"\)/g, "");
+      if (/guest[_-]?mode|household[_-](?:member|guest)/i.test(src)) {
+        expect(src, file).toMatch(/PinnedTls\.openPinned\([^)]*"\/api\/[^"]*household/);
+      }
     }
-    expect(braces).toBe(0);
   });
 
   it("enforces persisted RoomPrivacyRule fail-closed in HouseholdMemoryVault & authorizeAction, blocks destructive tools in Guest Mode, and zeroizes RAM on daemon vault lock", async () => {

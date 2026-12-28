@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { daysAboard } from "../../core/clock.ts";
+import { brainToCome } from "../../core/config.ts";
 import { detectExistingCiphertextSync } from "../../core/encryptedStore.ts";
 import {
   describeHelperModel,
@@ -15,7 +17,7 @@ import {
 } from "../../core/memoryConnectors/index.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../../core/models.ts";
 import { describeInferenceLocality } from "../../core/openaiBackend.ts";
-import { dataDir, modelsDir } from "../../core/paths.ts";
+import { dataDir, modelBundleFile, modelsDir } from "../../core/paths.ts";
 import { getLastMixedRestoreWarning } from "../../core/profileBackup.ts";
 import type { StationAccount } from "../../core/stationAccount.ts";
 import { wakeAliasWarnings } from "../../core/wakeName.ts";
@@ -47,6 +49,8 @@ import { buildExpressiveGpuTtsSettingsView } from "./voiceHardwareIpc.ts";
 
 export interface SettingsViewState {
   deps: SettingsIpcDeps;
+  /** Of this copy of the app; `null` when it cannot be known. */
+  version: string | null;
   startAtLogin: boolean;
   handsAbilities: SettingsView["hands"];
   firewall: SettingsView["station"]["firewall"];
@@ -224,6 +228,7 @@ export function buildSettingsViewSnapshot(
   const fullVoiceReady = deps.fullVoiceReady();
   return {
     brain: config.value.brain,
+    brainOnItsWay: brainToCome(config.value)?.tier ?? null,
     brains: [
       BRAIN_MODELS.small,
       BRAIN_MODELS.standard,
@@ -239,10 +244,12 @@ export function buildSettingsViewSnapshot(
     ].map((model) => ({
       id: model.id,
       label: `${model.label}, about ${model.vramGb} GB of graphics memory`,
+      bytes: model.sizeBytes,
+      vramGb: model.vramGb,
     })),
     language: config.value.language,
     languages: LANGUAGE_CODES.map((code) => ({ code, label: LANGUAGES[code].label })),
-    voiceEngine: voice.engine === "light" || !fullVoiceReady ? "light" : "full",
+    voiceEngine: voice.engine === "full" && fullVoiceReady ? "full" : "light",
     voiceDesign: voice.design,
     voices: designedVoices,
     designedVoicesReady: fullVoiceReady,
@@ -287,6 +294,7 @@ export function buildSettingsViewSnapshot(
     station: (() => {
       const board = deps.board?.() ?? null;
       const pinned = board?.pinned() ?? null;
+      const talking = reach?.station?.talkAllowed() ?? [];
       const openMissions = (board?.list() ?? [])
         .filter((mission) => mission.state !== "cancelled")
         .map((mission) => ({
@@ -307,6 +315,7 @@ export function buildSettingsViewSnapshot(
           name,
           pairedAt,
           lastSeenAt,
+          talksSince: talking.find(({ deviceId }) => deviceId === id)?.since ?? null,
         })),
         pinnedMission: pinned
           ? {
@@ -349,6 +358,8 @@ export function buildSettingsViewSnapshot(
       source: config.value.character.source,
       sourceName: config.value.character.sourceName,
       untrusted: config.value.character.untrusted === true,
+      // An imported model that cannot be opened right now still counts as his choice.
+      bundledLook: config.value.characterBundle === null && !existsSync(modelBundleFile()),
       characterBundle: config.value.characterBundle,
       importedPersona: config.value.importedPersona
         ? {
@@ -434,6 +445,8 @@ export function buildSettingsViewSnapshot(
     canAskPassword: state.canAskPassword,
     onboardingComplete: config.value.onboardingComplete,
     advancedSettings: config.value.advancedSettings,
+    appearance: config.value.appearance,
+    textSize: config.value.textSize,
     windowMode: config.value.windowMode,
     lowPowerStage: config.value.lowPowerStage,
     stageFullFrameRate: config.value.stageFullFrameRate,
@@ -518,6 +531,7 @@ export function buildSettingsViewSnapshot(
     updatePolicy: {
       standaloneChecksEnabled: shouldCheckGithubUpdates(),
       channel: detectDistributionChannel(),
+      version: state.version,
     },
     desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
     ...(state.lastBootstrapStatus ? { bootstrapStatus: state.lastBootstrapStatus } : {}),

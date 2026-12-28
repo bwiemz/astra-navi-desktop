@@ -8,223 +8,26 @@ import SwiftUI
 import WidgetKit
 #endif
 
-/// Expressive vector Astra mood face for iOS Home-Screen Widgets, AR Desk cards, and companion sheets.
-/// Palette matches desktop `STATION_STYLE` (`--sky`, `--paper`, `--ink`, `--blush`, `--lemon`, `--haze`).
-public struct AstraMoodFaceView: View {
-    public let mood: AstraMood
-    public let status: CompanionDisplayStatus
-    public let size: CGFloat
-
-    public init(mood: AstraMood, status: CompanionDisplayStatus = .ready, size: CGFloat = 64) {
-        self.mood = mood
-        self.status = status
-        self.size = size
-    }
-
-    public var body: some View {
-        ZStack {
-            Circle()
-                .fill(accentColor.opacity(status == .offline ? 0.30 : 0.96))
-                .overlay(
-                    Circle()
-                        .stroke(inkColor, lineWidth: max(2.0, size * 0.048))
-                )
-                .shadow(color: inkColor.opacity(0.28), radius: 0, x: 2, y: 2)
-
-            Canvas { context, canvasSize in
-                let w = canvasSize.width
-                let h = canvasSize.height
-                let strokeW = max(1.6, w * 0.048)
-
-                // Hair silhouette fringe
-                var hair = Path()
-                hair.addArc(
-                    center: CGPoint(x: w * 0.5, y: h * 0.48),
-                    radius: w * 0.44,
-                    startAngle: .degrees(195),
-                    endAngle: .degrees(345),
-                    clockwise: false
-                )
-                hair.addLine(to: CGPoint(x: w * 0.78, y: h * 0.34))
-                hair.addQuadCurve(
-                    to: CGPoint(x: w * 0.50, y: h * 0.27),
-                    control: CGPoint(x: w * 0.64, y: h * 0.21)
-                )
-                hair.addQuadCurve(
-                    to: CGPoint(x: w * 0.22, y: h * 0.34),
-                    control: CGPoint(x: w * 0.36, y: h * 0.21)
-                )
-                hair.closeSubpath()
-                context.fill(hair, with: .color(inkColor.opacity(0.92)))
-
-                // Cheek blush for happy / excited / smug
-                if mood == .happy || mood == .excited || mood == .smug {
-                    let blush = Color(red: 1.0, green: 0.435, blue: 0.639).opacity(0.45)
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: w * 0.18, y: h * 0.56, width: w * 0.14, height: h * 0.08)),
-                        with: .color(blush)
-                    )
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: w * 0.68, y: h * 0.56, width: w * 0.14, height: h * 0.08)),
-                        with: .color(blush)
-                    )
-                }
-
-                drawEyes(in: context, w: w, h: h, strokeW: strokeW)
-                drawBrows(in: context, w: w, h: h, strokeW: strokeW * 0.85)
-                drawMouth(in: context, w: w, h: h, strokeW: strokeW)
-            }
-            .clipShape(Circle())
-            .opacity(status == .offline ? 0.55 : 1.0)
-        }
-        .frame(width: size, height: size)
-        .accessibilityLabel("Astra is \(mood.displayLabel), \(status.rawValue)")
-    }
-
-    private var accentColor: Color {
-        let hex = mood.accentHex
-        return Color(
-            red: Double((hex >> 16) & 0xFF) / 255.0,
-            green: Double((hex >> 8) & 0xFF) / 255.0,
-            blue: Double(hex & 0xFF) / 255.0
-        )
-    }
-
-    private var inkColor: Color {
-        Color(red: 0.106, green: 0.122, blue: 0.231) // #1b1f3b
-    }
-
-    private func drawEyes(in context: GraphicsContext, w: CGFloat, h: CGFloat, strokeW: CGFloat) {
-        let leftX = w * 0.35
-        let rightX = w * 0.65
-        let eyeY = h * 0.49
-        let eyeR = w * 0.068
-
-        switch mood {
-        case .happy, .excited:
-            for cx in [leftX, rightX] {
-                var arc = Path()
-                arc.move(to: CGPoint(x: cx - eyeR, y: eyeY + eyeR * 0.25))
-                arc.addQuadCurve(
-                    to: CGPoint(x: cx + eyeR, y: eyeY + eyeR * 0.25),
-                    control: CGPoint(x: cx, y: eyeY - eyeR * 1.1)
-                )
-                context.stroke(arc, with: .color(inkColor), style: StrokeStyle(lineWidth: strokeW, lineCap: .round))
-            }
-        case .smug:
-            for cx in [leftX, rightX] {
-                context.fill(
-                    Path(ellipseIn: CGRect(x: cx - eyeR, y: eyeY - eyeR * 0.45, width: eyeR * 2, height: eyeR * 1.1)),
-                    with: .color(inkColor)
-                )
-                var lid = Path()
-                lid.move(to: CGPoint(x: cx - eyeR * 1.25, y: eyeY - eyeR * 0.45))
-                lid.addLine(to: CGPoint(x: cx + eyeR * 1.25, y: eyeY - eyeR * 0.2))
-                context.stroke(lid, with: .color(inkColor), style: StrokeStyle(lineWidth: strokeW, lineCap: .round))
-            }
-        case .surprised:
-            for cx in [leftX, rightX] {
-                let r = eyeR * 1.2
-                context.fill(Path(ellipseIn: CGRect(x: cx - r, y: eyeY - r, width: r * 2, height: r * 2)), with: .color(inkColor))
-                let hi = r * 0.38
-                context.fill(Path(ellipseIn: CGRect(x: cx - r * 0.45, y: eyeY - r * 0.45, width: hi, height: hi)), with: .color(.white))
-            }
-        case .neutral, .thinking, .worried, .sad:
-            for cx in [leftX, rightX] {
-                let offsetY = mood == .thinking ? -eyeR * 0.35 : (mood == .sad ? eyeR * 0.2 : 0)
-                context.fill(
-                    Path(ellipseIn: CGRect(x: cx - eyeR, y: eyeY + offsetY - eyeR, width: eyeR * 2, height: eyeR * 2)),
-                    with: .color(inkColor)
-                )
-                let hi = eyeR * 0.48
-                context.fill(
-                    Path(ellipseIn: CGRect(x: cx - eyeR * 0.45, y: eyeY + offsetY - eyeR * 0.5, width: hi, height: hi)),
-                    with: .color(.white)
-                )
-            }
-        }
-    }
-
-    private func drawBrows(in context: GraphicsContext, w: CGFloat, h: CGFloat, strokeW: CGFloat) {
-        let browY = h * 0.36
-        let style = StrokeStyle(lineWidth: strokeW, lineCap: .round)
-        var left = Path()
-        var right = Path()
-
-        switch mood {
-        case .worried, .sad:
-            left.move(to: CGPoint(x: w * 0.26, y: browY + h * 0.03))
-            left.addLine(to: CGPoint(x: w * 0.41, y: browY - h * 0.02))
-            right.move(to: CGPoint(x: w * 0.59, y: browY - h * 0.02))
-            right.addLine(to: CGPoint(x: w * 0.74, y: browY + h * 0.03))
-        case .thinking:
-            left.move(to: CGPoint(x: w * 0.26, y: browY))
-            left.addLine(to: CGPoint(x: w * 0.41, y: browY))
-            right.move(to: CGPoint(x: w * 0.59, y: browY - h * 0.04))
-            right.addLine(to: CGPoint(x: w * 0.74, y: browY - h * 0.01))
-        case .surprised, .excited:
-            left.move(to: CGPoint(x: w * 0.27, y: browY - h * 0.02))
-            left.addQuadCurve(to: CGPoint(x: w * 0.41, y: browY - h * 0.02), control: CGPoint(x: w * 0.34, y: browY - h * 0.06))
-            right.move(to: CGPoint(x: w * 0.59, y: browY - h * 0.02))
-            right.addQuadCurve(to: CGPoint(x: w * 0.73, y: browY - h * 0.02), control: CGPoint(x: w * 0.66, y: browY - h * 0.06))
-        default:
-            return
-        }
-        context.stroke(left, with: .color(inkColor), style: style)
-        context.stroke(right, with: .color(inkColor), style: style)
-    }
-
-    private func drawMouth(in context: GraphicsContext, w: CGFloat, h: CGFloat, strokeW: CGFloat) {
-        let mouthY = h * 0.67
-        let style = StrokeStyle(lineWidth: strokeW, lineCap: .round)
-        var mouth = Path()
-
-        switch mood {
-        case .happy:
-            mouth.move(to: CGPoint(x: w * 0.38, y: mouthY - h * 0.02))
-            mouth.addQuadCurve(to: CGPoint(x: w * 0.62, y: mouthY - h * 0.02), control: CGPoint(x: w * 0.50, y: mouthY + h * 0.11))
-            context.stroke(mouth, with: .color(inkColor), style: style)
-        case .excited:
-            mouth.move(to: CGPoint(x: w * 0.37, y: mouthY - h * 0.03))
-            mouth.addLine(to: CGPoint(x: w * 0.63, y: mouthY - h * 0.03))
-            mouth.addQuadCurve(to: CGPoint(x: w * 0.37, y: mouthY - h * 0.03), control: CGPoint(x: w * 0.50, y: mouthY + h * 0.15))
-            context.fill(mouth, with: .color(inkColor))
-        case .smug:
-            mouth.move(to: CGPoint(x: w * 0.40, y: mouthY + h * 0.01))
-            mouth.addQuadCurve(to: CGPoint(x: w * 0.63, y: mouthY - h * 0.04), control: CGPoint(x: w * 0.53, y: mouthY + h * 0.04))
-            context.stroke(mouth, with: .color(inkColor), style: style)
-        case .surprised:
-            let r = w * 0.065
-            context.stroke(
-                Path(ellipseIn: CGRect(x: w * 0.50 - r, y: mouthY - r * 0.8, width: r * 2, height: r * 2.1)),
-                with: .color(inkColor),
-                style: style
-            )
-        case .worried, .sad:
-            mouth.move(to: CGPoint(x: w * 0.40, y: mouthY + h * 0.05))
-            mouth.addQuadCurve(to: CGPoint(x: w * 0.60, y: mouthY + h * 0.05), control: CGPoint(x: w * 0.50, y: mouthY - h * 0.05))
-            context.stroke(mouth, with: .color(inkColor), style: style)
-        case .thinking:
-            mouth.move(to: CGPoint(x: w * 0.43, y: mouthY + h * 0.01))
-            mouth.addLine(to: CGPoint(x: w * 0.57, y: mouthY - h * 0.01))
-            context.stroke(mouth, with: .color(inkColor), style: style)
-        case .neutral:
-            mouth.move(to: CGPoint(x: w * 0.42, y: mouthY))
-            mouth.addQuadCurve(to: CGPoint(x: w * 0.58, y: mouthY), control: CGPoint(x: w * 0.50, y: mouthY + h * 0.05))
-            context.stroke(mouth, with: .color(inkColor), style: style)
-        }
-    }
-}
-
 #if canImport(WidgetKit)
 /// Timeline entry backing the iOS Home-Screen and Lock-Screen WidgetKit widget.
 public struct AstraStatusWidgetEntry: TimelineEntry {
     public let date: Date
     public let snapshot: CompanionWidgetSnapshot
 
-    public init(date: Date = Date(), snapshot: CompanionWidgetSnapshot) {
+    /// False: there is no PC yet that could have news.
+    public let isPaired: Bool
+
+    /// Half an hour without an answer from the PC: what the widget knows is no longer news.
+    static let staleAfter: TimeInterval = 1800
+
+    public init(date: Date = Date(), snapshot: CompanionWidgetSnapshot, isPaired: Bool = true) {
         self.date = date
         self.snapshot = snapshot
+        self.isPaired = isPaired
+    }
+
+    var isStale: Bool {
+        isPaired && date.timeIntervalSince(snapshot.updatedAt) > Self.staleAfter
     }
 }
 
@@ -255,37 +58,43 @@ public struct AstraStatusWidgetProvider: TimelineProvider {
                 await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
             }
 
+            let station = await StationCredentialStore.shared.paired
             let client = WatchApprovalClient()
-            let outcome = await client.fetchCompanionState(
-                requireSession: false,
-                using: StationCredentialStore.shared
-            )
+            let outcome = await client.fetchCompanionState(requireSession: false, using: station)
             let pendingHandoff: PendingHandoffCard?
-            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: StationCredentialStore.shared) {
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: station) {
                 pendingHandoff = handoffResp.pending
             } else {
                 pendingHandoff = nil
             }
 
             let snapshot: CompanionWidgetSnapshot
-            if case let .ok(state) = outcome {
+            // The app may have another PC by now. This runs beside it and learns it from here only.
+            let isStill = (defaults.string(forKey: "astra_station_cert_sha256") ?? "") == pinHex
+            if case let .ok(state) = outcome, isStill {
                 snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
                 snapshot.save()
             } else {
-                let cached = CompanionWidgetSnapshot.load()
-                let isStale = Date().timeIntervalSince(cached.updatedAt) > 1800
-                snapshot = isStale
-                    ? CompanionWidgetSnapshot(mood: cached.mood, displayStatus: .offline, updatedAt: cached.updatedAt)
-                    : cached
+                // The last thing known, with its own time: the view says how old it is.
+                snapshot = CompanionWidgetSnapshot.load()
             }
 
             let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-            completion(Timeline(entries: [AstraStatusWidgetEntry(date: Date(), snapshot: snapshot)], policy: .after(nextRefresh)))
+            let now = Date()
+            let isPaired = !address.isEmpty && !pinHex.isEmpty
+            var entries = [AstraStatusWidgetEntry(date: now, snapshot: snapshot, isPaired: isPaired)]
+            // iOS may refresh much later than asked: from here on the same news is old news.
+            let turnsOld = snapshot.updatedAt.addingTimeInterval(AstraStatusWidgetEntry.staleAfter + 1)
+            if isPaired, turnsOld > now {
+                entries.append(AstraStatusWidgetEntry(date: turnsOld, snapshot: snapshot))
+            }
+            completion(Timeline(entries: entries, policy: .after(nextRefresh)))
         }
     }
 }
 
-/// Home-Screen & Lock-Screen widget view rendering Astra's mood face and live status.
+/// Her ring and face, and one line that says what matters most. Never the words of a
+/// question or a command: anybody can see a Lock Screen.
 public struct AstraStatusWidgetEntryView: View {
     @Environment(\.widgetFamily) private var family
     public let entry: AstraStatusWidgetEntry
@@ -296,170 +105,157 @@ public struct AstraStatusWidgetEntryView: View {
 
     public var body: some View {
         switch family {
-        case .systemSmall:
-            smallCard
         case .systemMedium:
             mediumCard
+                .astraWidgetGround(Color.astraCard)
         case .accessoryRectangular:
             HStack(spacing: 8) {
-                AstraMoodFaceView(mood: entry.snapshot.mood, status: entry.snapshot.displayStatus, size: 34)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.snapshot.displayStatus.rawValue)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                face(34)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Astra")
+                        .font(AstraType.metaStrong)
+                    Text(line)
+                        .font(AstraType.meta)
+                        .lineLimit(2)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .astraWidgetGround(Color.clear)
         case .accessoryCircular:
-            AstraMoodFaceView(mood: entry.snapshot.mood, status: entry.snapshot.displayStatus, size: 42)
+            face(44)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Astra. \(line)")
+                .astraWidgetGround(Color.clear)
         default:
             smallCard
+                .astraWidgetGround(Color.astraCard)
         }
     }
 
+    private func face(_ size: CGFloat) -> some View {
+        AstraMoodFaceView(
+            mood: entry.snapshot.mood,
+            status: entry.isStale ? .offline : entry.snapshot.displayStatus,
+            size: size
+        )
+    }
+
     private var smallCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                AstraMoodFaceView(mood: entry.snapshot.mood, status: entry.snapshot.displayStatus, size: 48)
-                Spacer()
-                if entry.snapshot.dndActive {
-                    Image(systemName: "moon.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
+        VStack(alignment: .leading, spacing: 4) {
+            face(56)
             Spacer(minLength: 0)
-            Text("Pocket Astra")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(entry.snapshot.displayStatus.rawValue)
-                .font(.subheadline.bold())
-                .lineLimit(1)
-            Text(subtitle)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            Text(line)
+                .font(AstraType.bodyStrong)
+                .foregroundStyle(asks ? Color.astraAsk : Color.astraText)
+                .lineLimit(3)
+                .minimumScaleFactor(0.8)
+            if entry.isStale { age }
         }
-        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
         .widgetURL(URL(string: "astrastation://open"))
     }
 
     private var mediumCard: some View {
-        HStack(spacing: 14) {
-            AstraMoodFaceView(mood: entry.snapshot.mood, status: entry.snapshot.displayStatus, size: 68)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(entry.snapshot.displayStatus.rawValue)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer()
-                    if entry.snapshot.dndActive {
-                        Label(entry.snapshot.gameName ?? "DND", systemImage: "moon.fill")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.2), in: Capsule())
+        HStack(spacing: 16) {
+            face(72)
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(line)
+                        .font(AstraType.bodyStrong)
+                        .foregroundStyle(asks ? Color.astraAsk : Color.astraText)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                    if entry.isStale {
+                        age
+                    } else if entry.snapshot.activeMissionTotalSteps > 0 {
+                        ProgressView(
+                            value: Double(entry.snapshot.activeMissionDoneSteps),
+                            total: Double(entry.snapshot.activeMissionTotalSteps)
+                        )
+                        .tint(Color.astraFill)
+                        .accessibilityHidden(true)
                     }
                 }
-
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-
-                if let mission = entry.snapshot.activeMissionTitle, entry.snapshot.activeMissionTotalSteps > 0 {
-                    ProgressView(
-                        value: Double(entry.snapshot.activeMissionDoneSteps),
-                        total: Double(entry.snapshot.activeMissionTotalSteps)
-                    )
-                    .tint(Color(red: 0.349, green: 0.784, blue: 0.961))
-                }
-
-                HStack(spacing: 8) {
-                    #if canImport(AppIntents)
-                    if #available(iOS 17.0, *) {
-                        Button(intent: StartVoicePttIntent()) {
-                            Label("Talk", systemImage: "mic.fill")
-                                .font(.caption2.bold())
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.pink)
-
-                        Button(intent: QuickMissionStatusIntent()) {
-                            Label("Status", systemImage: "arrow.clockwise")
-                                .font(.caption2.bold())
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button(intent: ToggleHandsOffPauseIntent()) {
-                            Label(
-                                entry.snapshot.dndActive ? "Resume" : "Pause",
-                                systemImage: entry.snapshot.dndActive ? "play.fill" : "pause.fill"
-                            )
-                            .font(.caption2.bold())
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        if let openURL = URL(string: "astrastation://open") {
-                            Link(destination: openURL) {
-                                Label("Open", systemImage: "bubble.left.fill")
-                                    .font(.caption2.bold())
-                            }
-                        }
-                    }
-                    #else
-                    if let openURL = URL(string: "astrastation://open") {
-                        Link(destination: openURL) {
-                            Label("Open", systemImage: "bubble.left.fill")
-                                .font(.caption2.bold())
-                        }
-                    }
-                    #endif
-                    Spacer()
-                    if entry.snapshot.queuedNotifications > 0 {
-                        Text("\(entry.snapshot.queuedNotifications) held")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                buttons
             }
         }
-        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .widgetURL(URL(string: "astrastation://open"))
     }
 
-    private var subtitle: String {
-        if entry.snapshot.displayStatus == .offline {
-            return "PC Station unreachable"
+    /// When the news is from. An hour alone, "14:30", would read as today's.
+    private var age: some View {
+        HStack(spacing: 4) {
+            Text("Last heard from:")
+            Text(entry.snapshot.updatedAt, style: .relative)
         }
-        if entry.snapshot.pendingApprovalsCount > 0 {
-            return "\(entry.snapshot.pendingApprovalsCount) mission step(s) waiting"
-        }
-        if entry.snapshot.pendingRecoveryCount > 0 {
-            if entry.snapshot.pendingRecoveryPcOnly {
-                return "Step \(entry.snapshot.pendingRecoveryStepNumber ?? 1) recovery \u{2014} Approve on PC only"
+        .font(AstraType.meta)
+        .foregroundStyle(Color.astraSoft)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+
+    @ViewBuilder
+    private var buttons: some View {
+        #if canImport(AppIntents)
+        if #available(iOS 17.0, *) {
+            HStack(spacing: 8) {
+                Button(intent: StartVoicePttIntent()) {
+                    Label("Talk", systemImage: "mic.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.astraFill)
+                .foregroundStyle(Color.astraOnFill)
+
+                Button(intent: QuickMissionStatusIntent()) {
+                    Label("Look again", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.astraAccent)
+
+                Button(intent: ToggleHandsOffPauseIntent()) {
+                    Label(
+                        entry.snapshot.dndActive ? "Let her speak up again" : "Quiet, please",
+                        systemImage: entry.snapshot.dndActive ? "bell.fill" : "moon.fill"
+                    )
+                    .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.astraAccent)
             }
-            if let step = entry.snapshot.pendingRecoveryStepNumber,
-               let attempt = entry.snapshot.pendingRecoveryAttempt
-            {
-                return "Step \(step) failed (Attempt \(attempt)/\(entry.snapshot.pendingRecoveryMaxAttempts))"
-            }
-            return "\(entry.snapshot.pendingRecoveryCount) recovery proposal(s) waiting"
+            .font(AstraType.metaStrong)
         }
-        if let handoffTitle = entry.snapshot.pendingHandoffTitle, !handoffTitle.isEmpty {
-            return "Continue: \(handoffTitle)"
+        #endif
+    }
+
+    private var asks: Bool {
+        entry.isPaired && !entry.isStale && entry.snapshot.pendingApprovalsCount > 0
+    }
+
+    private var line: String {
+        let news = entry.snapshot
+        if !entry.isPaired { return "Open Astra to find your PC" }
+        if entry.isStale { return "Open Astra to hear the latest" }
+        if news.displayStatus == .offline { return "Can't reach your PC" }
+        if news.pendingApprovalsCount > 0 { return "Astra needs your OK" }
+        if news.pendingRecoveryCount > 0 {
+            return news.pendingRecoveryPcOnly ? "She found a way on. Answer this at your PC" : "She found a way on"
         }
-        if let title = entry.snapshot.activeMissionTitle {
-            return "\(title) (\(entry.snapshot.activeMissionDoneSteps)/\(entry.snapshot.activeMissionTotalSteps))"
+        if let title = news.pendingHandoffTitle, !title.isEmpty { return "Go on where you left your PC" }
+        if let title = news.activeMissionTitle {
+            return "\(title): \(news.activeMissionDoneSteps) of \(news.activeMissionTotalSteps)"
         }
-        return "Mood: \(entry.snapshot.mood.displayLabel)"
+        if news.dndActive { return "She keeps quiet for now" }
+        return "She's here"
     }
 }
 
-/// iOS Home-Screen & Lock-Screen WidgetKit Widget for Pocket Astra.
+/// The widget for the Home Screen and the Lock Screen.
 public struct AstraStatusWidget: Widget {
     public let kind = "app.astranavi.ios.status"
 
@@ -469,8 +265,8 @@ public struct AstraStatusWidget: Widget {
         StaticConfiguration(kind: kind, provider: AstraStatusWidgetProvider()) { entry in
             AstraStatusWidgetEntryView(entry: entry)
         }
-        .configurationDisplayName("Pocket Astra Status")
-        .description("Shows Astra's live mood, active mission, and pending approvals from your paired PC.")
+        .configurationDisplayName("Astra")
+        .description("How she is, what she is working on, and whether she needs your OK.")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
@@ -481,7 +277,7 @@ public struct AstraStatusWidget: Widget {
 }
 
 #if canImport(AppIntents)
-/// iOS 18 Control Center, Lock Screen, and Action Button control launching local voice Push-to-Talk.
+/// iOS 18 Control Center, Lock Screen, and Action Button control that opens the app to talk to her.
 /// Never performs `pcOnly` approvals from the Lock Screen.
 @available(iOS 18.0, *)
 public struct AstraQuickVoiceControl: ControlWidget {
@@ -496,7 +292,7 @@ public struct AstraQuickVoiceControl: ControlWidget {
             }
         }
         .displayName("Talk to Astra")
-        .description("Open Astra Station for local voice Push-to-Talk.")
+        .description("Opens Astra, where you can talk to her once you are signed in.")
     }
 }
 
@@ -511,11 +307,11 @@ public struct AstraHandsOffPauseControl: ControlWidget {
     public var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: ToggleHandsOffPauseIntent()) {
-                Label("Hands-Off Pause", systemImage: "pause.circle.fill")
+                Label("Quiet, please", systemImage: "moon.fill")
             }
         }
-        .displayName("Astra Hands-Off Pause")
-        .description("Pause or resume Astra companion alerts on your paired PC.")
+        .displayName("Quiet, please")
+        .description("Astra doesn't speak up by herself until you switch this off again.")
     }
 }
 #endif

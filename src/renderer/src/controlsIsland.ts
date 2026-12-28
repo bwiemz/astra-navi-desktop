@@ -28,45 +28,6 @@ export const CI_PILL_LIGHTING_ID = "ci-pill-lighting";
 export const CI_PILL_SUBTITLES_ID = "ci-pill-subtitles";
 export const CONTROLS_ISLAND_IDLE_HIDE_MS = 1500;
 
-export interface ControlsIslandRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-/**
- * Computes the stage-local bounding rect of the bottom-edge slim hover Controls Island rail.
- * Guaranteed clear of `DEFAULT_TOUCH_HITBOXES.head` (`y = 21..120 px` on a 280x430 stage)
- * with `0px` horizontal overflow (`x >= 0` and `x + width <= stageWidth`).
- */
-export function computeControlsIslandDockRect(
-  stageWidth = 280,
-  stageHeight = 430,
-  askClearPx = 0,
-): ControlsIslandRect {
-  const safeW = Math.max(120, Number.isFinite(stageWidth) ? stageWidth : 280);
-  const safeH = Math.max(260, Number.isFinite(stageHeight) ? stageHeight : 430);
-  const safeAsk = Math.max(0, Number.isFinite(askClearPx) ? askClearPx : 0);
-  const width = Math.min(safeW - 8, 272);
-  const height = 62;
-  const maxBottom = Math.max(58, safeH - 210);
-  const bottom = Math.min(maxBottom, Math.max(58, safeAsk + 44));
-  const y = Math.max(140, safeH - bottom - height);
-  const x = Math.max(0, Math.round((safeW - width) / 2));
-  return { x, y, width, height };
-}
-
-/** Axis-aligned rectangle intersection test (strict overlap, touching edges do not overlap). */
-export function rectsOverlap(a: ControlsIslandRect, b: ControlsIslandRect): boolean {
-  return (
-    a.x < b.x + b.width &&
-    a.x + a.width > b.x &&
-    a.y < b.y + b.height &&
-    a.y + a.height > b.y
-  );
-}
-
 export interface ControlsIslandState {
   hologramShader: boolean;
   lightingMood: StageLightingMood;
@@ -148,14 +109,15 @@ export function mountControlsIslandQuickPills(
   row.className = "controls-island-pills";
   row.dataset["controlsIslandPills"] = "1";
   row.setAttribute("role", "group");
-  row.setAttribute("aria-label", "Stage visual and caption quick toggles");
+  row.setAttribute("aria-label", "Her looks, and subtitles");
 
   const hologramBtn = makeButton(CI_PILL_HOLOGRAM_ID, "hologram-shader", "Hologram");
   const lightingBtn = makeButton(CI_PILL_LIGHTING_ID, "lighting-mood", "Light: Studio");
   const subtitlesBtn = makeButton(CI_PILL_SUBTITLES_ID, "live-subtitles", "Subtitles");
 
   row.append(hologramBtn, lightingBtn, subtitlesBtn);
-  container.append(row);
+  // Behind "More" where the page has a place for them.
+  (container.querySelector<HTMLElement>("[data-quick-pills-slot]") ?? container).append(row);
 
   const idleHideMs = Math.max(
     100,
@@ -165,6 +127,7 @@ export function mountControlsIslandQuickPills(
   let dockVisible = false;
   let popoverPinned = false;
   let focusInside = false;
+  let pointedAt = false;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   container.dataset["dockEdge"] = "bottom-edge";
@@ -184,10 +147,10 @@ export function mountControlsIslandQuickPills(
 
   const scheduleIdleHide = (): void => {
     clearIdleTimer();
-    if (popoverPinned || focusInside || !dockVisible) return;
+    if (popoverPinned || focusInside || pointedAt || !dockVisible) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (popoverPinned || focusInside) return;
+      if (popoverPinned || focusInside || pointedAt) return;
       setDockVisible(false);
     }, idleHideMs);
   };
@@ -225,6 +188,15 @@ export function mountControlsIslandQuickPills(
       scheduleIdleHide();
     }
   };
+  // While he points at the buttons themselves they stay: he may be reading them.
+  const onPointedAt = (): void => {
+    pointedAt = true;
+    clearIdleTimer();
+  };
+  const onPointerGone = (): void => {
+    pointedAt = false;
+    scheduleIdleHide();
+  };
   const onFocusIn = (): void => {
     focusInside = true;
     clearIdleTimer();
@@ -243,6 +215,8 @@ export function mountControlsIslandQuickPills(
   hoverTarget.addEventListener("mousemove", onHoverActivity);
   hoverTarget.addEventListener("pointerleave", onHoverLeave);
   hoverTarget.addEventListener("mouseleave", onHoverLeave);
+  container.addEventListener("pointerenter", onPointedAt);
+  container.addEventListener("pointerleave", onPointerGone);
   container.addEventListener("focusin", onFocusIn);
   container.addEventListener("focusout", onFocusOut);
 
@@ -260,16 +234,18 @@ export function mountControlsIslandQuickPills(
     row.dataset["yielded"] = String(gpuPaused);
     row.dataset["handsOff"] = String(state.handsOff);
 
-    // 1. Cortana Hologram Shader (A-5)
+    // Where she stands still to spare the graphics card, a new look waits until she moves again.
+    const seenLater = gpuPaused ? " You will see it when she moves again." : "";
+    const letThrough = "Not while clicks go through her";
+
+    // 1. See-through like a hologram (A-5)
     hologramBtn.setAttribute("aria-pressed", String(state.hologramShader));
     hologramBtn.dataset["active"] = String(state.hologramShader);
     hologramBtn.disabled = state.clickThrough;
     hologramBtn.textContent = state.hologramShader ? "Hologram: On" : "Hologram";
     hologramBtn.title = state.clickThrough
-      ? "Click-Through Lock active"
-      : gpuPaused
-        ? `Cortana Hologram Shader (${state.hologramShader ? "queued On" : "Off"} — 0-FPS / 2D yield preserved)`
-        : `Toggle Cortana Hologram Shader (${state.hologramShader ? "On" : "Off"})`;
+      ? letThrough
+      : `See-through like a hologram: ${state.hologramShader ? "on" : "off"}.${seenLater}`;
     hologramBtn.setAttribute("aria-label", hologramBtn.title);
 
     // 2. Stage Lighting Mood (Studio / Warm / Hologram / Focus)
@@ -278,10 +254,8 @@ export function mountControlsIslandQuickPills(
     lightingBtn.disabled = state.clickThrough;
     lightingBtn.textContent = `Light: ${moodLabel}`;
     lightingBtn.title = state.clickThrough
-      ? "Click-Through Lock active"
-      : gpuPaused
-        ? `Stage Lighting Mood: ${moodLabel} (0-FPS / 2D yield preserved; click to cycle)`
-        : `Stage Lighting Mood: ${moodLabel} (click or Arrow keys to cycle Studio / Warm / Hologram / Focus)`;
+      ? letThrough
+      : `The light on her: ${moodLabel}. Press for the next one.${seenLater}`;
     lightingBtn.setAttribute("aria-label", lightingBtn.title);
 
     // 3. Live Subtitles (V-6b)
@@ -302,15 +276,15 @@ export function mountControlsIslandQuickPills(
       subtitlesBtn.textContent = "Subtitles";
     }
     if (state.clickThrough) {
-      subtitlesBtn.title = "Click-Through Lock active";
+      subtitlesBtn.title = letThrough;
     } else if (state.antiCheatActive && !state.liveSubtitles) {
-      subtitlesBtn.title = "Live Subtitles paused during Anti-Cheat protected game";
+      subtitlesBtn.title = "No subtitles while a protected game runs";
     } else if (state.handsOff && !state.liveSubtitles) {
-      subtitlesBtn.title = "Live Subtitles blocked while Hands-Off kill switch is active";
+      subtitlesBtn.title = "No subtitles while she keeps her hands off";
     } else if (subErr) {
-      subtitlesBtn.title = `Live Subtitles unavailable: ${subErr}`;
+      subtitlesBtn.title = `Subtitles don't work right now: ${subErr}`;
     } else {
-      subtitlesBtn.title = `Toggle RAM-only Live Subtitles (${state.liveSubtitles ? "On" : "Off"})`;
+      subtitlesBtn.title = `Subtitles for what your PC plays: ${state.liveSubtitles ? "on" : "off"}. Nothing of it is saved.`;
     }
     subtitlesBtn.setAttribute("aria-label", subtitlesBtn.title);
   };
@@ -406,6 +380,8 @@ export function mountControlsIslandQuickPills(
       hoverTarget.removeEventListener("mousemove", onHoverActivity);
       hoverTarget.removeEventListener("pointerleave", onHoverLeave);
       hoverTarget.removeEventListener("mouseleave", onHoverLeave);
+      container.removeEventListener("pointerenter", onPointedAt);
+      container.removeEventListener("pointerleave", onPointerGone);
       container.removeEventListener("focusin", onFocusIn);
       container.removeEventListener("focusout", onFocusOut);
       row.remove();

@@ -9,14 +9,13 @@ import type {
   LlamaModelOptions,
   Token,
 } from "node-llama-cpp";
+import { autoBrainStandIns } from "../brainFile.ts";
 import { BrainNeedsGraphicsCardError } from "../cpuWeightGuard.ts";
-import type { CustomBrainModelEntry } from "../customBrainModel.ts";
 import { detectVulkanFlashAttentionDrop, type ComputeBackend } from "../hardwareTuner.ts";
 import { scrubTextForCloud } from "../hybridPipeline.ts";
 import {
   buildLlamaCpp10Args,
   isDownloaded,
-  resolveBrain,
   resolveMtpLaunchConfig,
   type BrainModel,
   type ReasoningHistoryRule,
@@ -477,20 +476,11 @@ export async function pickOnDiskAutoBrainFallback(opts: {
   chosen: ResolvedModel;
   modelsDir: string;
   totalVramBytes: number | null;
-  customBrains?: readonly CustomBrainModelEntry[];
   isDownloadedFn?: (model: ResolvedModel) => Promise<boolean>;
 }): Promise<ResolvedModel | null> {
   const checkDownloaded = opts.isDownloadedFn ?? isDownloaded;
-  const cardVramGb = (opts.totalVramBytes ?? 0) / GIB;
-  const autoFallbackTiers: readonly BrainModel["id"][] = ["large", "standard", "small"];
-  for (const tier of autoFallbackTiers) {
-    const cand = resolveBrain(tier, opts.modelsDir, opts.totalVramBytes, opts.customBrains);
-    if (cand.path === opts.chosen.path) continue;
-    const requiredGb = cand.download?.vramGb ?? 0;
-    if (cardVramGb > 0 && tier !== "small" && requiredGb > cardVramGb) continue;
-    if (await checkDownloaded(cand)) {
-      return cand;
-    }
+  for (const brain of autoBrainStandIns(opts.modelsDir, opts.totalVramBytes)) {
+    if (brain.path !== opts.chosen.path && (await checkDownloaded(brain))) return brain;
   }
   return null;
 }

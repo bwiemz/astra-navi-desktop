@@ -401,11 +401,12 @@ describe("her window's page, for someone using a screen reader", () => {
     }
   });
 
-  it("lets the command and the reason be scrolled from the keyboard, and says when there is more", async () => {
+  it("lets the whole command be scrolled from the keyboard, and offers the rest while there is more", async () => {
     expect(await tag("permission-detail")).toContain('tabindex="0"');
     expect(await tag("permission-detail")).toContain('aria-describedby="permission-detail-more"');
-    expect(await tag("permission-note")).toContain('tabindex="0"');
-    expect(await tag("permission-note-more")).toContain("hidden");
+    expect(await tag("permission-detail-more")).toMatch(/^<button\b/);
+    // Until its end was on show the page says so itself; the script opens the lock.
+    expect(await tag("permission")).toContain('data-read="no"');
   });
 });
 

@@ -6,6 +6,10 @@ import {
   type EvaluatedSpriteLayer,
   type LayeredSpriteRigManifest,
 } from "../../shared/avatar2d.ts";
+import { STAGE_FRAME } from "../../shared/spatialStage.ts";
+
+/** Where her feet are, from the top of the canvas (0 to 1). */
+const FEET_LINE = 1 - STAGE_FRAME.feet / STAGE_FRAME.height;
 
 /**
  * Zero-WebGL 2D Canvas Layered-Sprite / PNGTuber Renderer (`Avatar2DRenderer`).
@@ -192,8 +196,8 @@ export function drawProcedural2DCompanion(
   if (!ctx.beginPath || !ctx.arc || !ctx.fill || !ctx.stroke) return;
 
   const cx = w * 0.5 + (state.parallax?.offsetX ?? 0) * w * 0.14;
-  const cy = h * 0.62 - (state.parallax?.offsetY ?? 0) * h * 0.1 + (state.cue?.nodDrive ?? 0) * 5;
   const r = Math.min(w * 0.3, h * 0.19);
+  const cy = h * FEET_LINE - r - (state.parallax?.offsetY ?? 0) * h * 0.1 + (state.cue?.nodDrive ?? 0) * 5;
   const tiltRad = (((state.cue?.headTiltDeg ?? 0) * 0.6) * Math.PI) / 180;
   const openMouth = Math.max(
     state.visemes.A,
@@ -324,16 +328,15 @@ export class Canvas2DAvatarRenderer implements Avatar2DRenderer {
     const ch = this.ctx.canvas?.height || mh;
     this.ctx.clearRect(0, 0, cw, ch);
 
-    // Fit manifest aspect ratio cleanly within the dedicated 2D canvas without clipping.
-    const fitScale = cw > 0 && ch > 0 ? Math.min(cw / mw, ch / mh) : 1;
+    // The picture stands where the 3D character stands: her height, her feet on the ring.
+    const bodyHeight = (ch * STAGE_FRAME.bodyHeight) / STAGE_FRAME.height;
+    const fitScale = cw > 0 && ch > 0 ? Math.min(cw / mw, bodyHeight / mh) : 1;
     const offsetX = (cw - mw * fitScale) * 0.5;
-    const offsetY = Math.max(0, ch - mh * fitScale);
+    const offsetY = ch * FEET_LINE - mh * fitScale;
 
     this.ctx.save();
-    if (cw !== mw || ch !== mh) {
-      this.ctx.translate(offsetX, offsetY);
-      this.ctx.scale(fitScale, fitScale);
-    }
+    this.ctx.translate(offsetX, offsetY);
+    this.ctx.scale(fitScale, fitScale);
 
     for (const layer of layers) {
       const spec = this.manifest.layers.find((l) => l.id === layer.id);

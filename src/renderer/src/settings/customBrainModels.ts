@@ -1,5 +1,5 @@
 /**
- * Settings -> Mind UI controller for:
+ * Settings -> Models & engines UI controller for:
  * 1. `ResourceGovernor` VRAM Budget Profile selector & live recommendation / CPU RAM cap display.
  * 2. Enterprise BYO Custom & HuggingFace GGUF Model Importer (strict Inspect-before-Download
  *    consent gate, split-GGUF shard preview, local `.gguf` bind, enterprise OpenAI-compatible
@@ -537,7 +537,7 @@ export function showCustomBrainModels(
   renderEndpointLocalityPreview();
 }
 
-/** Wires all event listeners for the VRAM Budget Profile and Custom Models cards under `Settings -> Mind`. */
+/** Wires all event listeners for the VRAM Budget Profile and Custom Models cards under `Settings -> Models & engines`. */
 export function wireCustomBrainModels(
   onView: (fresh: SettingsView) => void,
   save: (patch: SettingsPatch) => Promise<boolean>,

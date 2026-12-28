@@ -4,6 +4,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type {
   FastWeightProvenance,
   FastWeightShadowRollbackEventView,
@@ -131,7 +132,7 @@ export interface FastWeightShadowCommitResult {
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
-const RollbackEventDiskSchema = z.object({
+const RollbackEventDiskSchema = lazySchema(() => z.object({
   eventId: z.string().min(1).max(80),
   turnId: z.string().min(1).max(160),
   provenance: z.enum([
@@ -159,9 +160,9 @@ const RollbackEventDiskSchema = z.object({
   byteIdenticalVerified: z.boolean(),
   rollbackLatencyMs: z.number().min(0),
   timestampMs: z.number().int().min(0),
-});
+}));
 
-const PersistedShadowDocSchema = z.object({
+const PersistedShadowDocSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   tensorByteLength: z.number().int().min(64).max(MAX_FAST_WEIGHT_TENSOR_BYTES),
   baseSha256: z.string().regex(SHA256_RE),
@@ -177,7 +178,7 @@ const PersistedShadowDocSchema = z.object({
   lastZeroizedBytes: z.number().int().min(0),
   rollbackHistory: z.array(RollbackEventDiskSchema).max(MAX_ROLLBACK_HISTORY),
   updatedAtMs: z.number().int().min(0),
-});
+}));
 
 type PersistedShadowDoc = z.infer<typeof PersistedShadowDocSchema>;
 

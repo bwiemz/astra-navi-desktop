@@ -12,6 +12,7 @@ import {
   positionsUntrustworthy,
   withoutPositions,
 } from "../a11yScreenRects.ts";
+import { unlessAbsent } from "../absentPrograms.ts";
 import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import { loadSharp } from "../lazySharp.ts";
 import {
@@ -633,7 +634,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
-    controls: async (target, words): Promise<ControlList> => {
+    controls: async (target, words, withinMs): Promise<ControlList> => {
       if (
         this.antiCheatGuard?.isVirtualHidLocked() ||
         findProtectedGameTarget(target.app, target.title)
@@ -672,7 +673,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
           // Native helper unavailable / AT-SPI2 bus unreachable / BARE -> clean fallback to Python AT-SPI2.
         }
       }
-      return this.toScreenSpace(await this.requireHands().controls(target, words), target);
+      return this.toScreenSpace(await this.requireHands().controls(target, words, withinMs), target);
     },
     press: async (target, control) => {
       this.assertHidAllowed("press", target.app, target.title);
@@ -954,7 +955,11 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
             ? { width: layout.width, height: layout.height }
             : null;
         const { left, top, width, height } = scaleLinuxWindowCrop(
-          window,
+          {
+            ...window,
+            x: window.x - (layout?.originX ?? 0),
+            y: window.y - (layout?.originY ?? 0),
+          },
           { width: imgW, height: imgH },
           desktopSize,
         );
@@ -976,7 +981,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     },
     listStreams: async () => {
       try {
-        const { stdout } = await this.runner("pw-dump", [], 5_000);
+        const { stdout } = await unlessAbsent("pw-dump", () => this.runner("pw-dump", [], 5_000));
         return parsePipeWireStreams(stdout);
       } catch {
         return [];

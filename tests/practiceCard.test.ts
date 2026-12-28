@@ -434,7 +434,7 @@ describe("the screen-wide overlay card (display only)", () => {
 
     render();
     expect(el("coach-voice-hints").hidden).toBe(false);
-    expect(el("coach-voice-hints").textContent).toContain("stop coaching");
+    expect(el("coach-stop-hint").textContent).toContain("stop coaching");
     expect(el("coach-practice-say").hidden).toBe(true);
 
     render({ ...LESSON });

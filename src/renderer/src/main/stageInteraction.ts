@@ -5,12 +5,14 @@ import type { ControlsIslandController } from "../controlsIsland.ts";
 import { computeComposedIgnoreMouseEvents, type Stage } from "../stage.ts";
 import type { WindowBoxTracker } from "../windowBox.ts";
 
+/** The parts of the page he can point at and press; everything else lets a click through. */
 const INTERACTIVE_UI_IDS = [
   "marks-panel",
   "balloon",
   "log",
   "ask",
   "controls-island",
+  "controls-more",
   "framing-popover",
   "emote-popover",
   "mission-hud-pill",
@@ -19,9 +21,13 @@ const INTERACTIVE_UI_IDS = [
   "log-toggle",
   "grip",
   "badges",
+  "whats-on",
   "coach-overlay",
   "first-run",
+  "stand-in-body",
   "remote-inference-badge",
+  "reflex-hud-overlay",
+  "mcp-elicitation-modal",
 ] as const;
 
 export interface StageInteractionDeps {
@@ -31,11 +37,13 @@ export interface StageInteractionDeps {
   canvas2d: HTMLCanvasElement | null;
   askForm: HTMLFormElement;
   askInput: HTMLTextAreaElement;
-  tbPtt: HTMLButtonElement;
   tbAvatarOnly: HTMLButtonElement;
   tbQuietTuck: HTMLButtonElement | null;
   tbClickThrough: HTMLButtonElement;
   tbHandsOff: HTMLButtonElement;
+  tbSettings: HTMLButtonElement;
+  tbMore: HTMLButtonElement;
+  controlsMore: HTMLElement;
   statusStop: HTMLButtonElement;
   autoFrameBtn: HTMLButtonElement;
   framingTuneToggle: HTMLButtonElement;
@@ -53,14 +61,17 @@ export interface StageInteractionDeps {
   isLogOpen: () => boolean;
   isQuietMode: () => boolean;
   isAvatarOnly: () => boolean;
+  /** Ends the modes that hide what she says; false when none was on. */
+  comeOut: () => boolean;
+  /** A question of hers waits for his answer. */
+  isAsking: () => boolean;
   setAvatarOnly: (on: boolean) => void;
   setQuietOneHour: (active: boolean) => void;
-  toggleVoice: () => Promise<void>;
   setVoice: (on: boolean) => Promise<void>;
   openAsk: () => void;
   closeAsk: () => void;
-  updateLayout: () => void;
-  updateStatusPill: () => void;
+  /** She has another size or place now: what stands over her head follows. */
+  onFramed: () => void;
   getLoadedModelHash: () => string | null;
   getLastSilhouettePassThrough: () => boolean | null;
   setLastSilhouettePassThrough: (val: boolean | null) => void;
@@ -82,6 +93,9 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 }
 
 function isPointOverInteractiveUi(clientX: number, clientY: number): boolean {
+  // A menu may reach past the edge of the panel it belongs to.
+  const under = document.elementFromPoint?.(clientX, clientY);
+  if (under?.closest('[role="menu"]')) return true;
   for (const id of INTERACTIVE_UI_IDS) {
     const el = document.getElementById(id);
     if (!el || el.hidden) continue;
@@ -114,11 +128,13 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
     canvas2d,
     askForm,
     askInput,
-    tbPtt,
     tbAvatarOnly,
     tbQuietTuck,
     tbClickThrough,
     tbHandsOff,
+    tbSettings,
+    tbMore,
+    controlsMore,
     statusStop,
     autoFrameBtn,
     framingTuneToggle,
@@ -165,6 +181,7 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
 
   function scheduleFramingSave(framing: ModelFraming): void {
     queueReachGeometryReport();
+    deps.onFramed();
     const loadedModelHash = deps.getLoadedModelHash();
     if (!loadedModelHash) return;
     const targetHash = loadedModelHash;
@@ -175,11 +192,8 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
     }, 350);
   }
 
-  tbPtt.addEventListener("click", () => void deps.toggleVoice());
   tbAvatarOnly.addEventListener("click", () => {
     deps.setAvatarOnly(!deps.isAvatarOnly());
-    deps.updateLayout();
-    deps.updateStatusPill();
   });
   tbQuietTuck?.addEventListener("click", () => {
     deps.setQuietOneHour(!deps.isQuietMode());
@@ -188,6 +202,7 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
   tbHandsOff.addEventListener("click", () =>
     bridge.setHandsOff(!(deps.getSenses()?.handsOff ?? false)),
   );
+  tbSettings.addEventListener("click", () => bridge.openSettings());
   statusStop.addEventListener("click", () => {
     bridge.interrupt();
     if (deps.getVoiceState() !== "off") void deps.setVoice(false);
@@ -207,53 +222,54 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
     syncFramingInputs(reset);
     scheduleFramingSave(reset);
   });
+  const emotePopover = document.getElementById("emote-popover");
+  const emoteToggle = document.getElementById("emote-popover-toggle");
+  /** The panels that open over her: "More", and what it leads to. One at a time. */
+  const stagePanels: readonly (readonly [panel: HTMLElement | null, button: HTMLElement | null])[] = [
+    [controlsMore, tbMore],
+    [framingPopover, framingTuneToggle],
+    [emotePopover, emoteToggle],
+  ];
+
+  /** Shows one of them, or none; the buttons above her head stay while one is open. */
+  function openStagePanel(wanted: HTMLElement | null): void {
+    for (const [panel, button] of stagePanels) {
+      if (panel) panel.hidden = panel !== wanted;
+      button?.setAttribute("aria-expanded", String(panel !== null && panel === wanted));
+    }
+    document.body.dataset["framingOpen"] = String(wanted !== null);
+    deps.getControlsIsland()?.setPopoverPinned(wanted !== null);
+  }
   const closeStagePopovers = (): void => {
-    const emotePop = document.getElementById("emote-popover");
-    const emoteBtn = document.getElementById("emote-popover-toggle");
-    let closedAny = false;
-    if (!framingPopover.hidden) {
-      framingPopover.hidden = true;
-      framingTuneToggle.setAttribute("aria-expanded", "false");
-      closedAny = true;
-    }
-    if (emotePop && !emotePop.hidden) {
-      emotePop.hidden = true;
-      emoteBtn?.setAttribute("aria-expanded", "false");
-      closedAny = true;
-    }
-    if (closedAny) {
-      document.body.dataset["framingOpen"] = "false";
-      deps.getControlsIsland()?.setPopoverPinned(false);
-    }
+    if (stagePanels.some(([panel]) => panel?.hidden === false)) openStagePanel(null);
   };
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeStagePopovers();
+    if (event.key !== "Escape" || !stagePanels.some(([panel]) => panel?.hidden === false)) return;
+    // One press, one step back: it closes the panel and nothing behind it.
+    event.stopPropagation();
+    const wasInside = stagePanels.some(([panel]) => panel?.contains(document.activeElement));
+    closeStagePopovers();
+    if (wasInside) tbMore.focus();
   });
   document.addEventListener("click", (event) => {
     const target = event.target as Node | null;
-    if (!target) return;
-    const emotePop = document.getElementById("emote-popover");
-    const emoteBtn = document.getElementById("emote-popover-toggle");
-    if (
-      framingPopover.contains(target) ||
-      framingTuneToggle.contains(target) ||
-      emotePop?.contains(target) ||
-      emoteBtn?.contains(target)
-    ) {
-      return;
-    }
+    if (!target || stagePanels.some((each) => each.some((part) => part?.contains(target)))) return;
     closeStagePopovers();
   });
+  // Both take away what he pressed them on.
+  for (const button of [tbAvatarOnly, tbClickThrough]) {
+    button.addEventListener("click", closeStagePopovers);
+  }
+  for (const [panel, button] of stagePanels) {
+    if (!panel) continue;
+    button?.addEventListener("click", (event) => {
+      const opens = panel.hidden !== false;
+      openStagePanel(opens ? panel : null);
+      // With the keyboard he goes on inside it.
+      if (opens && event.detail === 0) panel.querySelector<HTMLElement>("button, input, select")?.focus();
+    });
+  }
 
-  framingTuneToggle.addEventListener("click", () => {
-    const open = Boolean(framingPopover.hidden);
-    const emotePop = document.getElementById("emote-popover");
-    if (open && emotePop) emotePop.hidden = true;
-    framingPopover.hidden = !open;
-    document.body.dataset["framingOpen"] = String(open);
-    deps.getControlsIsland()?.setPopoverPinned(open);
-    framingTuneToggle.setAttribute("aria-expanded", String(open));
-  });
   framingRim.addEventListener("input", () => {
     const stage = deps.getStage();
     if (!stage) return;
@@ -413,7 +429,8 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
       suppressNextStageClick = false;
       return;
     }
-    if (deps.isQuietMode()) deps.setQuietOneHour(false);
+    // What waited while she kept it to herself is what he came for.
+    if (deps.comeOut() && deps.isAsking()) return;
     if (deps.isLogOpen()) askInput.focus();
     else if (askForm.hidden) deps.openAsk();
     else deps.closeAsk();
@@ -424,32 +441,20 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
   importModelBtn.addEventListener("click", () => bridge.importModel());
 
   function wireEmotePopover(): void {
-    const toggleBtn = document.getElementById("emote-popover-toggle");
-    const popover = document.getElementById("emote-popover");
     const idleSelect = document.getElementById("emote-idle-preset") as HTMLSelectElement | null;
     const grid = document.getElementById("emote-grid");
     const loadClipBtn = document.getElementById("emote-load-clip") as HTMLButtonElement | null;
     const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
     const loopClipBox = document.getElementById("emote-loop-clip") as HTMLInputElement | null;
     const statusEl = document.getElementById("emote-status");
-    if (!toggleBtn || !popover || !grid) return;
-
-    toggleBtn.addEventListener("click", () => {
-      const opening = Boolean(popover.hidden);
-      const framingPop = document.getElementById("framing-popover");
-      if (opening && framingPop) framingPop.hidden = true;
-      popover.hidden = !opening;
-      document.body.dataset["framingOpen"] = String(opening);
-      deps.getControlsIsland()?.setPopoverPinned(opening);
-      toggleBtn.setAttribute("aria-expanded", String(opening));
-    });
+    if (!grid) return;
 
     if (idleSelect) {
       idleSelect.addEventListener("change", () => {
         const preset = idleSelect.value as IdleLoopPreset;
         deps.getStage()?.setIdleLoopPreset(preset);
         if (statusEl) {
-          statusEl.textContent = `Idle loop: ${idleSelect.selectedOptions[0]?.textContent ?? preset}`;
+          statusEl.textContent = `At rest: ${idleSelect.selectedOptions[0]?.textContent ?? preset}`;
         }
       });
     }
@@ -465,11 +470,11 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
           btn.addEventListener("click", () => {
             const stage = deps.getStage();
             if (!stage) {
-              if (statusEl) statusEl.textContent = "3D stage is not active.";
+              if (statusEl) statusEl.textContent = "She can't move right now: there is no 3D picture of her.";
               return;
             }
             stage.playEmote(emote);
-            if (statusEl) statusEl.textContent = `Playing emote: ${emote.label}`;
+            if (statusEl) statusEl.textContent = emote.label;
           });
           return btn;
         }),
@@ -479,19 +484,19 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
     if (loadClipBtn) {
       loadClipBtn.addEventListener("click", () => {
         loadClipBtn.disabled = true;
-        if (statusEl) statusEl.textContent = "Choose a .vrma (VRM) or .vmd (MMD) motion clip…";
+        if (statusEl) statusEl.textContent = "Choose a motion file (.vrma or .vmd)…";
         void bridge
           .pickMotionClip()
           .then(async (picked) => {
             if (!picked.ok) {
               if (statusEl) {
-                statusEl.textContent = picked.canceled ? "" : (picked.error ?? "Could not open clip.");
+                statusEl.textContent = picked.canceled ? "" : (picked.error ?? "That file could not be opened.");
               }
               return;
             }
             const stage = deps.getStage();
             if (!stage) {
-              if (statusEl) statusEl.textContent = "3D stage is not active.";
+              if (statusEl) statusEl.textContent = "She can't move right now: there is no 3D picture of her.";
               return;
             }
             const bytes = decodeBase64Bytes(picked.bytesBase64);
@@ -503,7 +508,7 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
             if (result.ok) {
               if (stopClipBtn) stopClipBtn.hidden = false;
               if (statusEl) {
-                statusEl.textContent = `Playing ${result.kind.toUpperCase()}: ${result.name}`;
+                statusEl.textContent = `Playing ${result.name}`;
               }
             } else if (statusEl) {
               statusEl.textContent = result.reason;
@@ -524,7 +529,7 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
       stopClipBtn.addEventListener("click", () => {
         deps.getStage()?.stopMotionClip();
         stopClipBtn.hidden = true;
-        if (statusEl) statusEl.textContent = "Returned to idle loop.";
+        if (statusEl) statusEl.textContent = "";
       });
     }
   }

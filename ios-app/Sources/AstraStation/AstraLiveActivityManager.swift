@@ -183,13 +183,13 @@ public final class AstraLiveActivityManager: ObservableObject {
 
         let headline: String
         if isVoiceSessionActive {
-            headline = "Voice session active"
+            headline = "You are talking to Astra"
         } else if let mission = activeMission, isMissionRunning {
-            headline = "\(mission.title) (\(mission.doneSteps)/\(mission.totalSteps))"
+            headline = "\(mission.title): \(mission.doneSteps) of \(mission.totalSteps) steps done"
         } else if isDockedMonitoring {
-            headline = "Docked Station monitor"
+            headline = "She's here"
         } else {
-            headline = currentState?.headline ?? "Astra Station"
+            headline = currentState?.headline ?? "She's here"
         }
 
         await syncLifecycle(
@@ -239,7 +239,7 @@ public final class AstraLiveActivityManager: ObservableObject {
             let finalSnapshot = AstraLiveActivitySnapshotState(
                 phase: .snapshotSuspended,
                 mood: currentState?.mood ?? .neutral,
-                headline: "Session ended",
+                headline: "That was all",
                 progress: currentState?.progress ?? 0.0,
                 snapshotTimestamp: Date(),
                 isLiveStreamActive: false
@@ -266,7 +266,7 @@ public final class AstraLiveActivityManager: ObservableObject {
 
         guard areActivitiesEnabled else {
             isActivityRunning = false
-            lastNotice = "Live Activities are disabled in iOS Settings."
+            lastNotice = "Live Activities are switched off in the iPhone's Settings."
             return
         }
 
@@ -313,80 +313,120 @@ public final class AstraLiveActivityManager: ObservableObject {
 }
 
 #if canImport(WidgetKit)
-/// Lock Screen & StandBy Live Activity view displaying honest live vs suspended snapshot state.
+/// Her ring and one line. When the app is no longer looking, it says since when; it never
+/// carries a question or an answer to one.
 @available(iOS 16.2, *)
 public struct AstraLiveActivityLockScreenView: View {
     public let state: AstraLiveActivityAttributes.ContentState
-    public let stationName: String
 
-    public init(state: AstraLiveActivityAttributes.ContentState, stationName: String) {
+    public init(state: AstraLiveActivityAttributes.ContentState) {
         self.state = state
-        self.stationName = stationName
     }
 
     public var body: some View {
         HStack(spacing: 12) {
-            AstraMoodFaceView(
-                mood: state.mood,
-                status: state.isLiveStreamActive ? .missionRunning : .ready,
-                size: 46
-            )
+            AstraActivityFace(state: state, size: 48)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(stationName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Label(
-                        state.snapshotState.badgeTitle,
-                        systemImage: badgeIconName
-                    )
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeTint.opacity(0.22), in: Capsule())
-                    .foregroundStyle(badgeTint)
-                }
-
                 Text(state.headline)
-                    .font(.subheadline.bold())
+                    .font(AstraType.bodyStrong)
+                    .foregroundStyle(Color.astraText)
                     .lineLimit(2)
-
-                if state.progress > 0 {
+                if state.isLiveStreamActive, state.progress > 0 {
                     ProgressView(value: state.progress, total: 1.0)
-                        .tint(Color(red: 0.349, green: 0.784, blue: 0.961))
+                        .tint(Color.astraFill)
+                        .accessibilityHidden(true)
                 }
-
-                if state.phase == .snapshotSuspended || !state.isLiveStreamActive {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                        Text("Snapshot at")
-                        Text(state.snapshotTimestamp, style: .time)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if !state.isLiveStreamActive {
+                    AstraActivityAge(state: state)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(14)
+        .padding(16)
+        .accessibilityElement(children: .combine)
+        .activityBackgroundTint(Color.astraCard)
+        .activitySystemActionForegroundColor(Color.astraText)
+    }
+}
+
+@available(iOS 16.2, *)
+private struct AstraActivityFace: View {
+    let state: AstraLiveActivityAttributes.ContentState
+    let size: CGFloat
+
+    var body: some View {
+        AstraMoodFaceView(
+            mood: state.phase == .voiceCall ? .happy : state.mood,
+            status: state.isLiveStreamActive ? .missionRunning : .ready,
+            size: size
+        )
+    }
+}
+
+/// "Stopped looking at 14:30": iOS shows an activity on after the app has left the screen.
+@available(iOS 16.2, *)
+private struct AstraActivityAge: View {
+    let state: AstraLiveActivityAttributes.ContentState
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("As of")
+            Text(state.snapshotTimestamp, style: .time)
+        }
+        .font(AstraType.meta)
+        .foregroundStyle(Color.astraSoft)
+    }
+}
+
+@available(iOS 16.2, *)
+private struct AstraActivitySymbol: View {
+    let state: AstraLiveActivityAttributes.ContentState
+
+    var body: some View {
+        Image(systemName: name)
+            .foregroundStyle(state.isLiveStreamActive ? Color.astraFill : Color.astraSoft)
+            .accessibilityLabel(state.headline)
     }
 
-    private var badgeIconName: String {
+    private var name: String {
         switch state.phase {
         case .voiceCall: return "waveform"
-        case .missionActive: return "bolt.fill"
-        case .dockedMonitoring: return "desktopcomputer"
-        case .snapshotSuspended: return "pause.circle.fill"
+        case .missionActive, .dockedMonitoring: return "circle.dotted"
+        case .snapshotSuspended: return "clock"
         }
     }
+}
 
-    private var badgeTint: Color {
-        switch state.phase {
-        case .voiceCall: return .pink
-        case .missionActive: return .cyan
-        case .dockedMonitoring: return .green
-        case .snapshotSuspended: return .orange
+/// The line and how far she is, below her in the opened Dynamic Island.
+@available(iOS 16.2, *)
+private struct AstraActivityLine: View {
+    let state: AstraLiveActivityAttributes.ContentState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(state.headline)
+                .font(AstraType.small)
+                .lineLimit(2)
+            if state.isLiveStreamActive, state.progress > 0 {
+                ProgressView(value: state.progress, total: 1.0)
+                    .tint(Color.astraFill)
+                    .accessibilityHidden(true)
+            }
+            if !state.isLiveStreamActive {
+                AstraActivityAge(state: state)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+@available(iOS 16.2, *)
+private struct AstraActivityWord: View {
+    let state: AstraLiveActivityAttributes.ContentState
+
+    var body: some View {
+        Text(state.isLiveStreamActive ? "Astra" : "Paused")
+            .font(AstraType.meta)
     }
 }
 
@@ -397,42 +437,21 @@ public struct AstraLiveActivityWidget: Widget {
 
     public var body: some WidgetConfiguration {
         ActivityConfiguration(for: AstraLiveActivityAttributes.self) { context in
-            AstraLiveActivityLockScreenView(
-                state: context.state,
-                stationName: context.attributes.stationName
-            )
+            AstraLiveActivityLockScreenView(state: context.state)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    AstraMoodFaceView(
-                        mood: context.state.mood,
-                        status: context.state.isLiveStreamActive ? .missionRunning : .ready,
-                        size: 38
-                    )
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.snapshotState.badgeTitle)
-                        .font(.caption2.bold())
-                        .foregroundStyle(context.state.isLiveStreamActive ? .cyan : .orange)
+                    AstraActivityFace(state: context.state, size: 40)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(context.state.headline)
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                        if context.state.progress > 0 {
-                            ProgressView(value: context.state.progress, total: 1.0)
-                        }
-                    }
+                    AstraActivityLine(state: context.state)
                 }
             } compactLeading: {
-                Image(systemName: context.state.phase == .voiceCall ? "waveform" : "sparkles")
-                    .foregroundStyle(context.state.isLiveStreamActive ? .cyan : .orange)
+                AstraActivitySymbol(state: context.state)
             } compactTrailing: {
-                Text(context.state.phase == .snapshotSuspended ? "Paused" : context.state.mood.displayLabel)
-                    .font(.caption2.bold())
+                AstraActivityWord(state: context.state)
             } minimal: {
-                Image(systemName: context.state.phase == .voiceCall ? "waveform" : "sparkles")
+                AstraActivitySymbol(state: context.state)
             }
         }
     }
@@ -444,36 +463,30 @@ public struct AstraLiveActivityWidget: Widget {
 public struct AstraSmartStackAdaptiveLiveActivityView: View {
     @Environment(\.activityFamily) private var activityFamily
     public let state: AstraLiveActivityAttributes.ContentState
-    public let stationName: String
 
-    public init(state: AstraLiveActivityAttributes.ContentState, stationName: String) {
+    public init(state: AstraLiveActivityAttributes.ContentState) {
         self.state = state
-        self.stationName = stationName
     }
 
     public var body: some View {
         switch activityFamily {
         case .small:
-            // Compact layout tailored for watchOS 11 Smart Stack Live Activity mirroring.
             HStack(spacing: 8) {
-                AstraMoodFaceView(
-                    mood: state.mood,
-                    status: state.isLiveStreamActive ? .missionRunning : .ready,
-                    size: 32
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.snapshotState.badgeTitle)
-                        .font(.caption2.bold())
-                        .foregroundStyle(state.isLiveStreamActive ? .cyan : .orange)
+                AstraActivityFace(state: state, size: 32)
+                VStack(alignment: .leading, spacing: 0) {
                     Text(state.headline)
-                        .font(.caption)
-                        .lineLimit(1)
+                        .font(AstraType.meta)
+                        .lineLimit(2)
+                    if !state.isLiveStreamActive {
+                        AstraActivityAge(state: state)
+                    }
                 }
                 Spacer(minLength: 0)
             }
             .padding(8)
+            .accessibilityElement(children: .combine)
         default:
-            AstraLiveActivityLockScreenView(state: state, stationName: stationName)
+            AstraLiveActivityLockScreenView(state: state)
         }
     }
 }
@@ -486,42 +499,21 @@ public struct AstraSmartStackLiveActivityWidget: Widget {
 
     public var body: some WidgetConfiguration {
         ActivityConfiguration(for: AstraLiveActivityAttributes.self) { context in
-            AstraSmartStackAdaptiveLiveActivityView(
-                state: context.state,
-                stationName: context.attributes.stationName
-            )
+            AstraSmartStackAdaptiveLiveActivityView(state: context.state)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    AstraMoodFaceView(
-                        mood: context.state.mood,
-                        status: context.state.isLiveStreamActive ? .missionRunning : .ready,
-                        size: 38
-                    )
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.snapshotState.badgeTitle)
-                        .font(.caption2.bold())
-                        .foregroundStyle(context.state.isLiveStreamActive ? .cyan : .orange)
+                    AstraActivityFace(state: context.state, size: 40)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(context.state.headline)
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                        if context.state.progress > 0 {
-                            ProgressView(value: context.state.progress, total: 1.0)
-                        }
-                    }
+                    AstraActivityLine(state: context.state)
                 }
             } compactLeading: {
-                Image(systemName: context.state.phase == .voiceCall ? "waveform" : "sparkles")
-                    .foregroundStyle(context.state.isLiveStreamActive ? .cyan : .orange)
+                AstraActivitySymbol(state: context.state)
             } compactTrailing: {
-                Text(context.state.phase == .snapshotSuspended ? "Paused" : context.state.mood.displayLabel)
-                    .font(.caption2.bold())
+                AstraActivityWord(state: context.state)
             } minimal: {
-                Image(systemName: context.state.phase == .voiceCall ? "waveform" : "sparkles")
+                AstraActivitySymbol(state: context.state)
             }
         }
         .supplementalActivityFamilies([.small])

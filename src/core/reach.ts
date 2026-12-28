@@ -37,6 +37,7 @@ import {
 } from "./helperModels.ts";
 import { ClipTranscriber } from "./transcriber.ts";
 import { programName, ScreenWatch, type WatchNotice } from "./watch.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Her reach beyond her own window: her hands in other programs, her standing watch on
@@ -79,12 +80,14 @@ export interface ReachDeps {
   /** Where the built phone app is, if it has been built: phone-app/build/astra-navi.apk. */
   phoneAppFile?: string;
   /**
-   * Something she saw while watching is worth telling. `seen` names the window when the
-   * text was read off a picture of it.
+   * Something she saw while watching is worth telling; `plain` is the same for his own eyes.
+   * `seen` names the window when the text was read off a picture of it.
    */
-  onNotice(text: string, seen?: VisualCaptureTarget): void;
+  onNotice(text: string, plain: string, seen?: VisualCaptureTarget): void;
   /** A message typed or spoken on another device. False when it could not be taken. */
   onAwayMessage(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
+  /** A message is being written, or said, on another device. */
+  onAwayTyping?(): void;
   onAwayStop(): void;
   /** A problem the user should hear about, in plain words. */
   onProblem(message: string): void;
@@ -92,6 +95,8 @@ export interface ReachDeps {
   onStationChanged?(): void;
   /** Whoever holds a paired device asked for the sign-in password to be reset. Nothing was changed. */
   onResetAsked?(device: PairedDevice): void;
+  /** A watch may talk to her from now on; the owner said so on the phone `by`. */
+  onTalkAllowed?(watch: PairedDevice, by: PairedDevice): void;
   /** Questions about mission steps that a signed-in device may answer; see the station. */
   approvals?: StationDeps["approvals"];
   /** Single mission explicitly pinned at the PC for signed-in devices to follow and steer. */
@@ -135,6 +140,10 @@ export interface ReachDeps {
   synthesizeVoiceReply?: StationDeps["synthesizeVoiceReply"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
+  /** Where the still pictures of the bundled character are, while she is the one shown. */
+  characterPictures?: StationDeps["characterPictures"];
+  /** What she calls the owner, for the greeting on the owner's own devices. */
+  callsUser?: StationDeps["callsUser"];
   /** Optional Phase v9.3 Track 1 Room Digital Twin & Stereo AR endpoints forwarded into Station. */
   roomTwinAr?: StationDeps["roomTwinAr"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
@@ -198,6 +207,8 @@ export class Reach {
   /** Standing-order alerts kept for background polling by paired mobile clients. */
   private readonly alertsList: StationAlert[] = [];
   private said = "";
+  /** Which message her reply answers: null when nobody's, undefined when that is not known. */
+  private answersTo: string | null | undefined = null;
   private reply = "";
 
   constructor(deps: ReachDeps) {
@@ -386,6 +397,7 @@ export class Reach {
       onNotice: (notice) =>
         deps.onNotice(
           describeNotice(notice, deps.config.value.character.userAddress),
+          `A small window in ${programName(notice.app)} looks like trouble. It reads: "${notice.line}"`,
           notice.readOffScreen
             ? { source: "front_window", app: notice.app, title: notice.title }
             : undefined,
@@ -491,10 +503,13 @@ export class Reach {
       encryptedStore: this.deps.encryptedStore ?? null,
       ...this.deps.stationOptions,
       onSay: (text, device, options) => {
+        // Noted before she gets it: she may begin with it before this returns.
+        this.awaySaid.push(text);
         const taken = this.deps.onAwayMessage(text, device, options);
-        if (taken) this.awaySaid.push(text);
+        if (!taken) this.awaySaid.pop();
         return taken;
       },
+      onTyping: () => this.deps.onAwayTyping?.(),
       onStop: () => this.deps.onAwayStop(),
       phoneApp: () => builtPhoneApp(this.deps.phoneAppFile),
       recent: () => [...this.exchanges],
@@ -502,6 +517,7 @@ export class Reach {
       onVoice: (samples) => this.transcribe(samples),
       onDevicesChanged: () => this.deps.onStationChanged?.(),
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
+      onTalkAllowed: (watch, by) => this.deps.onTalkAllowed?.(watch, by),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),
       ...(this.deps.pinnedMission ? { pinnedMission: this.deps.pinnedMission } : {}),
       ...(this.deps.missionInbox ? { missionInbox: this.deps.missionInbox } : {}),
@@ -530,6 +546,8 @@ export class Reach {
         ? { synthesizeVoiceReply: this.deps.synthesizeVoiceReply }
         : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
+      ...(this.deps.characterPictures ? { characterPictures: this.deps.characterPictures } : {}),
+      ...(this.deps.callsUser ? { callsUser: this.deps.callsUser } : {}),
       ...(this.deps.roomTwinAr ? { roomTwinAr: this.deps.roomTwinAr } : {}),
       handsOff: this.deps.config.value.handsOff,
       isHandsOff: () => this.deps.config.value.handsOff,
@@ -611,8 +629,14 @@ export class Reach {
       // when the message it answered came from one.
       this.forwarding = event.away === true || (event.initiated && event.correction !== true);
       // Messages from devices are answered in the order they were taken.
-      this.said = event.away === true && !event.initiated ? (this.awaySaid.shift() ?? "") : "";
+      const own = event.away === true && !event.initiated;
+      const next = own ? this.awaySaid.shift() : undefined;
+      this.said = next ?? "";
+      // Going on with an answer, or putting it right, answers the same message still.
+      if (event.correction !== true) this.answersTo = own ? next : null;
     }
+    // Nothing waits any more: a message still noted here was dropped when a reply was stopped.
+    if (event.type === "status" && event.state === "idle") this.awaySaid.length = 0;
     if (!this.forwarding) return;
     switch (event.type) {
       case "reply-start":
@@ -631,12 +655,13 @@ export class Reach {
           if (this.exchanges.length > KEPT_EXCHANGES) this.exchanges.shift();
         }
         this.said = "";
+        this.reply = "";
         break;
       default:
         break;
     }
     const forward = toStationEvent(event);
-    if (forward) this.stationServer?.broadcast(forward);
+    if (forward) this.stationServer?.broadcast(forward, this.answersTo);
   }
 
   /** A reminder came due: it is also sent to the phone, when the user asked for that. */
@@ -666,10 +691,38 @@ export class Reach {
     };
   }
 
+  /** The exchanges kept for connecting devices, and the alerts kept for them. */
+  readonly words: WordsKept = listOfWords<Exchange | StationAlert | { away: string }>({
+    all: () => [
+      ...this.exchanges,
+      ...this.alertsList,
+      ...[...this.awaySaid, this.said, this.reply].map((away) => ({ away })),
+    ],
+    words: (kept) => {
+      if ("away" in kept) return [kept.away];
+      return "body" in kept ? [kept.title, kept.body] : [kept.said, kept.reply];
+    },
+    // What waits for an answer, and an alert, is no part of the last exchange.
+    at: (kept) => ("reply" in kept ? kept.at : null),
+    remove: (gone) => {
+      const going = new Set([...gone].flatMap((kept) => ("away" in kept ? [kept.away] : [])));
+      const left = <T>(list: T[], stays: (entry: T) => boolean): void => {
+        list.splice(0, list.length, ...list.filter(stays));
+      };
+      left(this.exchanges, (exchange) => !gone.has(exchange));
+      left(this.alertsList, (alert) => !gone.has(alert));
+      left(this.awaySaid, (said) => !going.has(said));
+      if (going.has(this.said)) this.said = "";
+      if (going.has(this.reply)) this.reply = "";
+    },
+  });
+
   /** Forgets the conversation kept for connecting devices (a new conversation was started). */
   forgetExchanges(): void {
     this.exchanges.length = 0;
     this.awaySaid.length = 0;
+    this.said = "";
+    this.reply = "";
   }
 
   async dispose(): Promise<void> {

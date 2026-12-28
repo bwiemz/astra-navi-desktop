@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import { parseRuntimeSemver } from "../signedRuntimeManifest.ts";
 
 export const MAX_EXTERNAL_BOOT_HEALTH_BYTES = 16 * 1024;
@@ -11,7 +12,7 @@ export const SHA256_HEX64_RE = /^[0-9a-f]{64}$/i;
 export const BINARY_DELTA_MAGIC = Buffer.from("ANDELTA1", "ascii");
 export const MAX_BINARY_DELTA_TARGET_BYTES = 512 * 1024 * 1024;
 
-export const MacDeltaEntrySchema = z.object({
+export const MacDeltaEntrySchema = lazySchema(() => z.object({
   fromVersion: z
     .string()
     .refine((v) => parseRuntimeSemver(v) !== null, "fromVersion must be valid SemVer"),
@@ -22,9 +23,9 @@ export const MacDeltaEntrySchema = z.object({
     .transform((v) => v.toLowerCase()),
   deltaSizeBytes: z.number().int().positive(),
   deltaSignature: z.string().min(1).max(512).optional(),
-});
+}));
 
-export const UnsignedMacDeltaFeedSchema = z.object({
+export const UnsignedMacDeltaFeedSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   format: z.literal("squirrel-mac-binary-delta"),
   appId: z.literal("app.astranavi.Desktop"),
@@ -61,13 +62,13 @@ export const UnsignedMacDeltaFeedSchema = z.object({
       )
       .min(1),
   }),
-});
+}));
 
-export const SignedMacDeltaFeedSchema = UnsignedMacDeltaFeedSchema.extend({
+export const SignedMacDeltaFeedSchema = lazySchema(() => UnsignedMacDeltaFeedSchema.extend({
   signature: z.string().min(1).max(512),
-});
+}));
 
-export const DeltaFallbackAuditEventSchema = z.object({
+export const DeltaFallbackAuditEventSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(64),
   at: z.string().min(1).max(64),
   version: z.string().min(1).max(64),
@@ -85,9 +86,9 @@ export const DeltaFallbackAuditEventSchema = z.object({
   fallbackUrl: z.string().min(1).max(2048),
   fallbackSucceeded: z.boolean(),
   fallbackSha256: z.string().regex(SHA256_HEX64_RE).nullable(),
-});
+}));
 
-export const SafeModeRollbackNoticeSchema = z.object({
+export const SafeModeRollbackNoticeSchema = lazySchema(() => z.object({
   active: z.boolean(),
   failedVersion: z.string().min(1).max(64),
   rolledBackToVersion: z.string().min(1).max(64),
@@ -96,9 +97,9 @@ export const SafeModeRollbackNoticeSchema = z.object({
   windowMs: z.number().int().min(1_000),
   triggeredAtIso: z.string().min(1).max(64),
   reason: z.string().min(1).max(400),
-});
+}));
 
-export const ExternalBootHealthStateSchema = z.object({
+export const ExternalBootHealthStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   previousStableVersion: z.string().max(64).nullable(),
   previousArtifactPath: z.string().max(1024).nullable(),
@@ -121,9 +122,9 @@ export const ExternalBootHealthStateSchema = z.object({
   rapidCrashTimestampsMs: z.array(z.number().finite()).max(32),
   safeModeNotice: SafeModeRollbackNoticeSchema.nullable(),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
-export const StagedUpdateRecordSchema = z.object({
+export const StagedUpdateRecordSchema = lazySchema(() => z.object({
   version: z.string().min(1).max(64),
   channel: z.enum(["stable", "beta"]),
   sequenceNumber: z.number().int().min(1),
@@ -136,9 +137,9 @@ export const StagedUpdateRecordSchema = z.object({
   previousArtifactPath: z.string().max(1024).nullable(),
   stagedAt: z.string().min(1).max(64),
   appliedAt: z.string().min(1).max(64).nullable(),
-});
+}));
 
-export const RollbackEventSchema = z.object({
+export const RollbackEventSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(64),
   at: z.string().min(1).max(64),
   failedVersion: z.string().min(1).max(64),
@@ -148,9 +149,9 @@ export const RollbackEventSchema = z.object({
   attempts: z.number().int().min(0),
   maxBootFailures: z.number().int().min(1),
   reason: z.string().min(1).max(400),
-});
+}));
 
-export const SignedUpdaterStateSchema = z.object({
+export const SignedUpdaterStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   channel: z.enum(["stable", "beta"]),
   currentVersion: z.string().min(1).max(64),
@@ -169,4 +170,4 @@ export const SignedUpdaterStateSchema = z.object({
   deltaFallbackHistory: z.array(DeltaFallbackAuditEventSchema).max(MAX_DELTA_FALLBACK_HISTORY).optional(),
   lastCheckedAt: z.string().max(64).nullable(),
   updatedAt: z.string().min(1).max(64),
-});
+}));

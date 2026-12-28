@@ -181,7 +181,7 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
         asleep: true,
         asleepFor: "Elden Ring",
       }),
-    ).toEqual({ kind: "hands-off", label: "Hands Off", showStop: true });
+    ).toEqual({ kind: "hands-off", label: "Hands off", showStop: true });
 
     expect(
       computeStatusPill({
@@ -205,7 +205,7 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
         asleep: false,
         asleepFor: null,
       }),
-    ).toEqual({ kind: "job", label: "Background job", showStop: false });
+    ).toEqual({ kind: "job", label: "1 task running", showStop: false });
 
     expect(
       computeStatusPill({
@@ -217,7 +217,7 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
         asleep: false,
         asleepFor: null,
       }),
-    ).toEqual({ kind: "job", label: "3 background jobs", showStop: false });
+    ).toEqual({ kind: "job", label: "3 tasks running", showStop: false });
 
     expect(
       computeStatusPill({
@@ -231,7 +231,8 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
       }),
     ).toEqual({
       kind: "vram-yielded",
-      label: "Resting while you play (Cyberpunk 2077)",
+      label: "Resting while you play",
+      more: "Resting while you play (Cyberpunk 2077)",
       showStop: false,
     });
 
@@ -248,7 +249,7 @@ describe("Status pill, approval risk classification & keyboard guardrails", () =
       }),
     ).toEqual({
       kind: "quiet",
-      label: "Quiet for 1h",
+      label: "Quiet for 1 hour",
       showStop: false,
     });
   });

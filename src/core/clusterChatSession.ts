@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
-import { clusterToolDedupeKey, isReadOnlyClusterToolCall } from "./clusterFailoverRouter.ts";
+import { ClusterTurnLedger } from "./clusterTurnLedger.ts";
 import { fitWireMessagesToContext } from "./contextFit.ts";
 import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
@@ -191,46 +191,14 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     let completedNormally = false;
     let promptError: unknown = null;
     let currentStepStreamedText = "";
-    const priorCompletedToolCalls: { toolName: string; args: Record<string, unknown>; resultText: string }[] = [];
-    const priorCompletedByKey = new Map<string, string>();
-    const SKIPPED_DUP_PREFIX = "[Already executed earlier in this turn — skipped duplicate call]";
-    const dedupedFunctions: ChatSessionModelFunctions | undefined = options?.functions
-      ? (() => {
-          const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
-          for (const [toolName, fn] of Object.entries(options.functions)) {
-            if (!fn) continue;
-            wrapped[toolName] = {
-              ...fn,
-              handler: async (params: unknown) => {
-                const argsObj =
-                  params && typeof params === "object" && !Array.isArray(params)
-                    ? (params as Record<string, unknown>)
-                    : {};
-                const mutating = !isReadOnlyClusterToolCall(toolName, argsObj);
-                const key = mutating ? clusterToolDedupeKey(toolName, argsObj) : "";
-                if (anyFailedOver && mutating) {
-                  const prev = priorCompletedByKey.get(key);
-                  if (prev !== undefined) {
-                    return `${SKIPPED_DUP_PREFIX} ${prev}`;
-                  }
-                }
-                const result = await fn.handler(params as never);
-                if (anyFailedOver && mutating) {
-                  // A new mutating tool ran in between: clear older pre-drop side effects so
-                  // subsequent verification runs (e.g. re-running tests after a fix) execute cleanly.
-                  priorCompletedByKey.clear();
-                  priorCompletedByKey.set(
-                    key,
-                    typeof result === "string" ? result : JSON.stringify(result ?? ""),
-                  );
-                }
-                return result;
-              },
-            } as ChatSessionModelFunctions[string];
-          }
-          return wrapped as ChatSessionModelFunctions;
-        })()
-      : undefined;
+    // One for the whole turn: what ran in any step, on either computer, is held here. A caller
+    // that spreads the turn over several prompts keeps it, and its functions go through it already.
+    const kept = options?.repeatedCalls?.ledger;
+    const turnLedger = kept ?? new ClusterTurnLedger();
+    const guardedFunctions =
+      options?.functions && !kept
+        ? turnLedger.guard(options.functions, options.repeatedCalls)
+        : options?.functions;
     const wrappedOnTextChunk = (delta: string): void => {
       if (delta) currentStepStreamedText += delta;
       options?.onTextChunk?.(delta);
@@ -248,7 +216,8 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
 
     try {
       const loopResult = await runSharedToolLoop({
-        functions: dedupedFunctions,
+        functions: guardedFunctions,
+        userPrompt: options?.requestWords ?? text,
         maxTokens: options?.maxTokens,
         signal: options?.signal,
         modelResponseParts,
@@ -297,7 +266,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               stepMessages.push({ role: "user", content: stripNotesForCloud(stepHook.userTurnTail) });
             }
           }
-          const activeFunctions = allowTools ? dedupedFunctions : undefined;
+          const activeFunctions = allowTools ? guardedFunctions : undefined;
           const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
           let messagesForDispatch: SimpleProviderMessage[] = stepMessages;
           if (this.learnedContextWindow !== null) {
@@ -341,9 +310,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
             messages: messagesForDispatch,
             ...(wireTools.length > 0 ? { tools: wireTools } : {}),
             ...(activeFunctions ? { providerTools: activeFunctions } : {}),
-            ...(priorCompletedToolCalls.length > 0
-              ? { priorCompletedToolCalls: [...priorCompletedToolCalls] }
-              : {}),
+            turnLedger,
             ...(typeof maxTokens === "number" ? { maxTokens } : {}),
             ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
             ...(options?.signal ? { signal: options.signal } : {}),
@@ -385,45 +352,12 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               ? `${stepResult.text}\n[tool_calls: ${callSummary}]`
               : `[tool_calls: ${callSummary}]`,
           });
-          const stepRealMutating: Array<{
-            key: string;
-            toolName: string;
-            args: Record<string, unknown>;
-            resultText: string;
-          }> = [];
           for (const exec of executions) {
-            const argsObj =
-              exec.params && typeof exec.params === "object" && !Array.isArray(exec.params)
-                ? (exec.params as Record<string, unknown>)
-                : {};
-            const skippedDup = exec.resultText.startsWith(SKIPPED_DUP_PREFIX);
-            if (!skippedDup && !isReadOnlyClusterToolCall(exec.realName, argsObj)) {
-              stepRealMutating.push({
-                key: clusterToolDedupeKey(exec.realName, argsObj),
-                toolName: exec.realName,
-                args: argsObj,
-                resultText: exec.resultText,
-              });
-            }
             workingMessages.push({
               role: "tool",
               toolCallId: exec.call.id,
               content: exec.resultText,
             });
-          }
-          if (stepRealMutating.length > 0) {
-            // Retain only this step's mutating calls for post-drop dedupe: any earlier step's
-            // side-effect (e.g. a prior `npm test` before a `write_file` fix) is now superseded.
-            priorCompletedByKey.clear();
-            priorCompletedToolCalls.length = 0;
-            for (const entry of stepRealMutating) {
-              priorCompletedByKey.set(entry.key, entry.resultText);
-              priorCompletedToolCalls.push({
-                toolName: entry.toolName,
-                args: entry.args,
-                resultText: entry.resultText,
-              });
-            }
           }
         },
         appendWrapUpPrompt: (wrapUpText) => {

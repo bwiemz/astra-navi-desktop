@@ -11,6 +11,8 @@ import {
   type CallHushingSource,
   type CallHushingState,
 } from "../../shared/nativeVoiceIpc.ts";
+import { unlessAbsent } from "../absentPrograms.ts";
+import type { AudioChanges } from "../platform/audioChanges.ts";
 
 /**
  * `A-3b`: OS-Mic Call-Hushing Monitor.
@@ -318,6 +320,8 @@ export function parsePactlSourceOutputs(
 /** Cross-platform probe contract for Linux PipeWire/PulseAudio, Windows WASAPI, or macOS CoreAudio. */
 export interface CallHushingProbe {
   readonly source: Exclude<CallHushingSource, "none">;
+  /** Whether the last look got no answer: its empty list then says nothing. */
+  readonly failed?: boolean;
   probe(): Promise<readonly ActiveMicCaptureClient[]>;
 }
 
@@ -336,6 +340,7 @@ export interface LinuxPactlProbeOptions {
 /** Safe `execFile`-only Linux PipeWire/PulseAudio microphone stream probe (zero shell interpolation). */
 export class LinuxPactlCallProbe implements CallHushingProbe {
   readonly source = "pipewire" as const;
+  failed = false;
   private readonly options: LinuxPactlProbeOptions;
   private readonly timeoutMs: number;
 
@@ -350,15 +355,19 @@ export class LinuxPactlCallProbe implements CallHushingProbe {
       if (this.options.runPactl) {
         stdout = await this.options.runPactl();
       } else {
-        const res = await execFileAsync("pactl", ["list", "source-outputs"], {
-          encoding: "utf8",
-          timeout: this.timeoutMs,
-          maxBuffer: 1024 * 1024,
-        });
+        const res = await unlessAbsent("pactl", () =>
+          execFileAsync("pactl", ["list", "source-outputs"], {
+            encoding: "utf8",
+            timeout: this.timeoutMs,
+            maxBuffer: 1024 * 1024,
+          }),
+        );
         stdout = res.stdout ?? "";
       }
+      this.failed = false;
     } catch {
       // Missing pactl / headless container without audio daemon: fail open to clear (no false hush).
+      this.failed = true;
       return [];
     }
 
@@ -597,6 +606,12 @@ export interface CallHushingMonitorOptions {
   config?: Partial<CallHushingConfig>;
   /** Optional active probe polled periodically (e.g. `LinuxPactlCallProbe` or `NativeSubstrateCallProbe`). */
   probe?: CallHushingProbe;
+  /**
+   * Tells when a recording starts, changes or ends. While it does, the probe is asked on that and
+   * otherwise only every `PROBE_ANYWAY_MS`; whenever it does not, at every poll. Started and
+   * stopped with the polling.
+   */
+  audioChanges?: AudioChanges;
   /** Optional exclusion options used when ingesting push frames via `ingestNativeFrame()`. */
   nativeFilter?: ParsePactlOptions;
   /** Injectable monotonic wall clock for deterministic hysteresis testing. */
@@ -604,6 +619,9 @@ export interface CallHushingMonitorOptions {
   /** Optional initial subscriber notified whenever the effective `CallHushingSignal` changes. */
   onSignal?: (signal: CallHushingSignal, state: CallHushingState) => void;
 }
+
+/** The longest the probe is left unasked while `audioChanges` reports no recording changing. */
+const PROBE_ANYWAY_MS = 30_000;
 
 function signalsEqual(a: CallHushingSignal, b: CallHushingSignal): boolean {
   return (
@@ -625,6 +643,7 @@ function signalsEqual(a: CallHushingSignal, b: CallHushingSignal): boolean {
 export class CallHushingMonitor {
   private config: CallHushingConfig;
   private readonly probe?: CallHushingProbe;
+  private readonly audioChanges?: AudioChanges;
   private readonly nativeFilter: ParsePactlOptions;
   private readonly now: () => number;
   private readonly listeners = new Set<(signal: CallHushingSignal, state: CallHushingState) => void>();
@@ -646,6 +665,10 @@ export class CallHushingMonitor {
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollingInFlight = false;
+  /** Whether a recording changed since the probe was last asked. */
+  private recordingChanged = true;
+  private probedAtMs = Number.NEGATIVE_INFINITY;
+  private stopListening: (() => void) | null = null;
   private disposed = false;
 
   constructor(options: CallHushingMonitorOptions = {}) {
@@ -666,6 +689,7 @@ export class CallHushingMonitor {
       ),
     };
     this.probe = options.probe;
+    this.audioChanges = options.audioChanges;
     this.nativeFilter = options.nativeFilter ?? {};
     this.now = options.now ?? (() => Date.now());
     const initTs = this.now();
@@ -728,9 +752,27 @@ export class CallHushingMonitor {
     if (this.pollTimer !== null) return;
     void this.pollNow();
     this.pollTimer = setInterval(() => {
-      void this.pollNow();
+      if (this.mustProbe()) void this.pollNow();
     }, this.config.pollIntervalMs);
     this.pollTimer.unref?.();
+    this.stopListening =
+      this.audioChanges?.onChange((change) => {
+        if (change === "playing") return;
+        this.recordingChanged = true;
+        // Never oftener than the polls: a program that changes its recording all the time waits
+        // for the next one.
+        if (this.sinceProbeMs() >= this.config.pollIntervalMs) void this.pollNow();
+      }) ?? null;
+    this.audioChanges?.start();
+  }
+
+  private sinceProbeMs(): number {
+    return performance.now() - this.probedAtMs;
+  }
+
+  private mustProbe(): boolean {
+    if (this.audioChanges?.live !== true || this.recordingChanged) return true;
+    return this.sinceProbeMs() >= PROBE_ANYWAY_MS;
   }
 
   /** Stops periodic polling and pending hysteresis timers. */
@@ -755,8 +797,11 @@ export class CallHushingMonitor {
       return this.getSignal();
     }
     this.pollingInFlight = true;
+    this.recordingChanged = false;
+    this.probedAtMs = performance.now();
     try {
       const clients = await this.probe.probe();
+      if (this.probe.failed === true) this.recordingChanged = true;
       if (this.disposed || !this.config.enabled) return this.getSignal();
       return this.observeClients(clients, this.probe.source, this.now());
     } finally {
@@ -980,5 +1025,8 @@ export class CallHushingMonitor {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.stopListening?.();
+    this.stopListening = null;
+    this.audioChanges?.stop();
   }
 }

@@ -2,13 +2,17 @@ package app.astranavi.station;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
+import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraAccessException;
@@ -21,12 +25,12 @@ import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Base64;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
@@ -68,12 +72,22 @@ public final class QrScannerActivity extends Activity {
     private static final int ANALYZE_WIDTH = 640;
     private static final int ANALYZE_HEIGHT = 480;
     private static final long MIN_DECODE_INTERVAL_MS = 140L;
+    /** The person would rather type what the code says. */
+    static final int RESULT_TYPE = RESULT_FIRST_USER;
+    /** Set when the code is for a PC outside the home network, which a VPN has to reach. */
+    static final String EXTRA_AWAY = "app.astranavi.station.QR_AWAY";
+    private static final int PLATE = 0xC20C1424;
+    private static final int SOFT_WHITE = 0xFFDCE6F2;
+    private static final int CORNER = 0xFF7CC4F0;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private TextureView previewView;
     private TextView statusLabel;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
+    private CaptureRequest.Builder previewRequest;
+    private Button torchButton;
+    private boolean torchOn;
     private ImageReader imageReader;
     private Surface previewSurface;
     private HandlerThread cameraThread;
@@ -145,89 +159,154 @@ public final class QrScannerActivity extends Activity {
         }
     }
 
+    /**
+     * The camera fills the display, whatever the phone's mode, with a frame to aim with. All words
+     * and buttons sit on dark plates of their own, so they can be read over any picture.
+     */
+    @SuppressWarnings("deprecation")
     private void buildScannerUi() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-
+        root.setFilterTouchesWhenObscured(true);
         previewView = new TextureView(this);
-        root.addView(
-                previewView,
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        previewView.addOnLayoutChangeListener(
+                (view, l, t, r, b, ol, ot, or, ob) -> fillWithoutStretching(r - l, b - t));
+        root.addView(previewView, everywhere());
 
-        LinearLayout overlay = new LinearLayout(this);
-        overlay.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout overlay = Ui.column(this);
         overlay.setGravity(Gravity.CENTER_HORIZONTAL);
-        overlay.setPadding(dp(20), dp(36), dp(20), dp(28));
-
-        TextView title = new TextView(this);
-        title.setText(R.string.qr_scanner_title);
+        overlay.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 16));
+        LinearLayout top = Ui.column(this);
+        top.setBackground(plate());
+        top.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 14));
+        TextView title = Ui.title(this, getString(R.string.qr_scanner_title));
         title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
-        title.setGravity(Gravity.CENTER);
-        overlay.addView(title);
+        top.addView(title);
+        statusLabel = Ui.live(Ui.small(this, getString(R.string.qr_scanner_hint)));
+        statusLabel.setTextColor(SOFT_WHITE);
+        Ui.add(top, statusLabel, 4f);
+        // Whether a private network is on is read off this phone; nothing is sent to find out.
+        if (getIntent().getBooleanExtra(EXTRA_AWAY, false)
+                && !PrivateMeshValidator.isActiveVpnTransport(this)) {
+            Ui.add(top, Ui.notice(this, Ui.Tone.WARN, getString(R.string.mesh_vpn_hint)), 12f);
+        }
+        overlay.addView(top, Ui.wide());
 
-        statusLabel = new TextView(this);
-        statusLabel.setText(R.string.qr_scanner_hint);
-        statusLabel.setTextColor(0xFFE5E9FF);
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        statusLabel.setGravity(Gravity.CENTER);
-        statusLabel.setPadding(0, dp(8), 0, dp(12));
-        overlay.addView(statusLabel);
+        FrameLayout middle = new FrameLayout(this);
+        middle.addView(
+                new Finder(this),
+                new FrameLayout.LayoutParams(Ui.dp(this, 248), Ui.dp(this, 248), Gravity.CENTER));
+        overlay.addView(
+                middle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Passive, zero-packet local VPN hint when Tailscale/WireGuard VPN is not active.
-        if (!PrivateMeshValidator.isActiveVpnTransport(this)) {
-            TextView vpnHint = new TextView(this);
-            vpnHint.setText(R.string.mesh_vpn_hint);
-            vpnHint.setTextColor(0xFF1B1F3B);
-            vpnHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            vpnHint.setGravity(Gravity.CENTER);
-            GradientDrawable pill = new GradientDrawable();
-            pill.setColor(0xFFFFE27A);
-            pill.setCornerRadius(dp(10));
-            vpnHint.setBackground(pill);
-            vpnHint.setPadding(dp(12), dp(8), dp(12), dp(8));
-            LinearLayout.LayoutParams hintLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            hintLp.setMargins(0, 0, 0, dp(16));
-            overlay.addView(vpnHint, hintLp);
+        torchButton =
+                Ui.button(this, R.string.qr_torch_on, Ui.Level.TEXT, view -> torch(!torchOn));
+        torchButton.setBackground(plate());
+        torchButton.setTextColor(Color.WHITE);
+        torchButton.setVisibility(View.GONE);
+        overlay.addView(
+                torchButton,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        Button typed =
+                Ui.button(this, R.string.qr_type_instead, Ui.Level.TEXT, view -> leave(RESULT_TYPE));
+        typed.setBackground(plate());
+        typed.setTextColor(Color.WHITE);
+        Button cancel =
+                Ui.button(this, R.string.cancel, Ui.Level.TEXT, view -> leave(RESULT_CANCELED));
+        cancel.setBackground(plate());
+        cancel.setTextColor(Color.WHITE);
+        Ui.add(overlay, Ui.pair(this, cancel, typed), 12f);
+        root.addView(overlay, everywhere());
+        overlay.setOnApplyWindowInsetsListener(
+                (view, insets) -> {
+                    int side = Ui.dp(this, 16);
+                    int left = insets.getSystemWindowInsetLeft();
+                    int above = insets.getSystemWindowInsetTop();
+                    int right = insets.getSystemWindowInsetRight();
+                    int below = insets.getSystemWindowInsetBottom();
+                    view.setPadding(side + left, side + above, side + right, side + below);
+                    return insets;
+                });
+        setContentView(root);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) getWindow().setDecorFitsSystemWindows(false);
+        Ui.barSigns(getWindow(), false);
+    }
+
+    private static FrameLayout.LayoutParams everywhere() {
+        return new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    /** The picture is 3:4 and is stretched over the view: this scales it back and lets it run over. */
+    private void fillWithoutStretching(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        float shape = (float) ANALYZE_HEIGHT / ANALYZE_WIDTH;
+        Matrix fill = new Matrix();
+        fill.setScale(
+                Math.max(1f, height * shape / width),
+                Math.max(1f, width / shape / height),
+                width / 2f,
+                height / 2f);
+        previewView.setTransform(fill);
+    }
+
+    private GradientDrawable plate() {
+        GradientDrawable plate = new GradientDrawable();
+        plate.setColor(PLATE);
+        plate.setCornerRadius(Ui.dp(this, 16));
+        return plate;
+    }
+
+    private void leave(int how) {
+        setResult(how);
+        finish();
+    }
+
+    private void torch(boolean on) {
+        CaptureRequest.Builder request = previewRequest;
+        CameraCaptureSession session = captureSession;
+        if (request == null || session == null) return;
+        try {
+            request.set(
+                    CaptureRequest.FLASH_MODE,
+                    on ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            session.setRepeatingRequest(request.build(), null, cameraHandler);
+            torchOn = on;
+            torchButton.setText(on ? R.string.qr_torch_off : R.string.qr_torch_on);
+        } catch (CameraAccessException | IllegalStateException err) {
+            Log.w(TAG, "Torch failed err=" + err.getClass().getSimpleName());
+        }
+    }
+
+    /** Four corners to hold the code between. */
+    private static final class Finder extends View {
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        Finder(Context context) {
+            super(context);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setStrokeWidth(Ui.dp(context, 4));
+            line.setColor(CORNER);
         }
 
-        // Centered QR finder reticle
-        View spacerTop = new View(this);
-        overlay.addView(spacerTop, new LinearLayout.LayoutParams(1, 0, 1f));
-
-        View reticle = new View(this);
-        GradientDrawable frame = new GradientDrawable();
-        frame.setColor(Color.TRANSPARENT);
-        frame.setStroke(dp(3), 0xFF59C8F5);
-        frame.setCornerRadius(dp(16));
-        reticle.setBackground(frame);
-        overlay.addView(reticle, new LinearLayout.LayoutParams(dp(240), dp(240)));
-
-        View spacerBottom = new View(this);
-        overlay.addView(spacerBottom, new LinearLayout.LayoutParams(1, 0, 1f));
-
-        Button cancelBtn = new Button(this);
-        cancelBtn.setText(R.string.trust_no);
-        cancelBtn.setAllCaps(false);
-        cancelBtn.setOnClickListener(
-                (View v) -> {
-                    setResult(RESULT_CANCELED);
-                    finish();
-                });
-        overlay.addView(
-                cancelBtn,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        root.addView(
-                overlay,
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(root);
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float in = line.getStrokeWidth();
+            float round = getWidth() * 0.2f;
+            float arm = getWidth() * 0.1f;
+            for (int i = 0; i < 4; i++) {
+                canvas.save();
+                canvas.rotate(90f * i, getWidth() / 2f, getHeight() / 2f);
+                canvas.drawArc(in, in, in + round, in + round, 180f, 90f, false, line);
+                canvas.drawLine(in, in + round / 2f, in, in + round / 2f + arm, line);
+                canvas.drawLine(in + round / 2f, in, in + round / 2f + arm, in, line);
+                canvas.restore();
+            }
+        }
     }
 
     @Override
@@ -332,6 +411,10 @@ public final class QrScannerActivity extends Activity {
                 if (statusLabel != null) statusLabel.setText(R.string.qr_scanner_no_camera);
                 return;
             }
+            Boolean light =
+                    mgr.getCameraCharacteristics(chosenId)
+                            .get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            torchButton.setVisibility(Boolean.TRUE.equals(light) ? View.VISIBLE : View.GONE);
             mgr.openCamera(
                     chosenId,
                     new CameraDevice.StateCallback() {
@@ -408,6 +491,7 @@ public final class QrScannerActivity extends Activity {
                                         return;
                                     }
                                     captureSession = session;
+                                    previewRequest = reqBuilder;
                                     try {
                                         session.setRepeatingRequest(
                                                 reqBuilder.build(), null, cameraHandler);
@@ -519,6 +603,9 @@ public final class QrScannerActivity extends Activity {
     private void closeCamera() {
         CameraCaptureSession session = captureSession;
         captureSession = null;
+        previewRequest = null;
+        torchOn = false;
+        if (torchButton != null) torchButton.setText(R.string.qr_torch_on);
         if (session != null) {
             try {
                 session.close();
@@ -555,9 +642,4 @@ public final class QrScannerActivity extends Activity {
         }
     }
 
-    private int dp(int value) {
-        return Math.round(
-                TypedValue.applyDimension(
-                        TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
-    }
 }

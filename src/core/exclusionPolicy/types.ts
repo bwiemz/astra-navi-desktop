@@ -1,4 +1,5 @@
 import type { EncryptedStore } from "../encryptedStore.ts";
+import type { PrivateFolderOptions } from "./privateFolders.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -22,9 +23,20 @@ export interface ExclusionRuleInput {
 
 export interface ExclusionTarget {
   app?: string;
+  /** A link, or an address named in a text: banks are those of `isBankingUrl`. */
   url?: string;
+  /**
+   * Where a browser is, told by its address field, its tab or its toolbar: banks are those of
+   * `isBankPage`. Never for an address that is only written somewhere.
+   */
+  browserAt?: string;
   path?: string;
   title?: string;
+  /**
+   * The browser's address is known and is no bank's, so words such as "bank account" in the title
+   * of its page say nothing. They count wherever this is not given.
+   */
+  notABank?: boolean;
 }
 
 export interface ExclusionPolicyOptions {
@@ -41,6 +53,8 @@ export interface ExclusionPolicyOptions {
    */
   encryptedStore?: EncryptedStore | null;
   caseInsensitivePaths?: boolean;
+  /** Limits on looking up on disk what a rule with a wildcard names. */
+  folderSearch?: PrivateFolderOptions;
 }
 
 export interface DomainCandidateMatch {

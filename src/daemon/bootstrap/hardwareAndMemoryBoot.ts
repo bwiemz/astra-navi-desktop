@@ -52,11 +52,13 @@ import { StoriesStore } from "../../core/storiesStore.ts";
 import { StoryOffers, type Stories } from "../../core/storyOffers.ts";
 import { hardwareProfileFile } from "../../core/transientDirs.ts";
 import { createSemanticCacheHook, type TurnHookPipeline } from "../../core/turnHooks.ts";
+import { BRAIN_DOWNLOAD_EVENT } from "../../shared/brainDownload.ts";
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
 import type { SyncConnectorsController } from "../handlers/syncConnectorsHandlers.ts";
 import type { V5RuntimeHandlers } from "../handlers/v5RuntimeWiring.ts";
 import type { DaemonIpcServer } from "../ipcServer.ts";
 import type { AstraDaemonOptions, DaemonUiBridge } from "../runtimeTypes.ts";
+import { brainWishInSettings } from "./brainWish.ts";
 
 export interface BootHardwareAndEngineContext {
   dataPath: string;
@@ -78,10 +80,13 @@ export interface BootHardwareAndEngineContext {
   getResourceGovernor: () => ResourceGovernor | null;
   getEncryptedStore: () => EncryptedStore | null;
   getBrain: () => Brain | null;
+  getVisionSidecar: () => { dispose(): Promise<void> } | null;
   getCostAudit: () => CostAuditLog | null;
   getIpcServer: () => DaemonIpcServer | null;
   getHardwareHydrationPromise: () => Promise<void> | null;
   setHardwareHydrationPromise: (p: Promise<void> | null) => void;
+  /** This PC has been measured for the first time. */
+  onHardwareMeasured: () => void;
 }
 
 export interface BootHardwareAndEngineResult {
@@ -170,6 +175,7 @@ export async function bootHardwareAndEngine(
     const hydrate = benchmarkFirstLaunchHardware(hwProfilePath)
       .then((res) => {
         ctx.getResourceGovernor()?.setHardwareProfile(res.profile);
+        ctx.onHardwareMeasured();
         ctx.getIpcServer()?.broadcastEvent("presence:changed", {});
       })
       .catch(() => undefined)
@@ -211,7 +217,7 @@ export async function bootHardwareAndEngine(
   modelRouter.setCloudProfileCard(cloudProfileCard);
   modelRouter.setCostAudit(ctx.getCostAudit);
 
-  const engine = new LocalEngine({
+  const engine: LocalEngine = new LocalEngine({
     modelsDir: modelsDir(dataPath),
     choice:
       process.env["ASTRA_NAVI_BRAIN"] ??
@@ -248,14 +254,28 @@ export async function bootHardwareAndEngine(
     userName: environment.userName,
     fetchImpl: options.fetchImpl,
     onStatus: (status) => uiBridge.onEngineStatus?.(status),
-    onDownloadUpdate: (dl) => uiBridge.onDownloadUpdate?.(dl),
+    onDownloadUpdate: (download) => {
+      uiBridge.onDownloadUpdate?.(download);
+      ctx.getIpcServer()?.broadcastEvent(BRAIN_DOWNLOAD_EVENT, download);
+    },
+    brainWish: brainWishInSettings({
+      ...ctx,
+      useBrain: (choice) => engine.setChoice(choice),
+      onSettingsChanged: () =>
+        ctx.getIpcServer()?.broadcastEvent("config:changed", { keys: ["brain", "brainOnItsWay"] }),
+    }),
   });
+  // What he waited for when the app was closed is offered again, paused.
+  void engine.brainDownloads
+    .restore()
+    .catch((error: unknown) => console.error("[engine] A download could not be shown again:", error));
 
   const customBrainManager = new CustomBrainModelManager({
     modelsDir: modelsDir(dataPath),
     config: createConfigStoreCustomBrainAdapter(config),
     resourceGovernor,
     fetchImpl: options.fetchImpl,
+    turn: (signal, run) => engine.brainDownloads.whileOwnModelIsFetched(signal, run),
   });
 
   return {
@@ -294,6 +314,7 @@ export interface BootCompanionMemoryStoresResult {
   openLoops: OpenLoopTracker;
   dailyRituals: DailyRitualsManager;
   stories: Stories;
+  semanticCache: SemanticCommandCache;
   embedder: LocalEmbedder;
   recall: Recall;
   learner: Learner;
@@ -389,6 +410,7 @@ export async function bootCompanionMemoryStores(
         : thinker.sideQuestion(instructions, text, signal),
     journalFile: journalFile(dataPath),
     encryptedStore,
+    keepsTalk: () => config.value.keepConversations,
     quietMs: quietTimeFor(config.value.idleUnloadMinutes * 60_000),
     userAddress: () => config.value.character.userAddress,
     onLearned: ctx.onLearned,
@@ -431,6 +453,7 @@ export async function bootCompanionMemoryStores(
     openLoops,
     dailyRituals,
     stories,
+    semanticCache,
     embedder,
     recall,
     learner,

@@ -13,12 +13,12 @@ import type { LocalEngine } from "../../core/engine.ts";
 import { isHelperModelKey, type HelperModelKey } from "../../core/helperModels.ts";
 import {
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+  DEFAULT_PARALLEL_SLOTS,
   LOOPBACK_LLAMA_HOST,
   type ManagedLlamaServerBackend,
   type ManagedLlamaServerStatus,
 } from "../../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../../core/modelRouter.ts";
-import { BRAIN_MODELS, findCatalogEntry } from "../../core/models.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import { probeOpenAiModels, type OpenAiProbeResult } from "../../core/openaiBackend.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -57,12 +57,14 @@ import {
   type HardwareRecommendProfileRequest,
   type HardwareRecommendProfileResponse,
 } from "../../shared/customBrainIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DiskSpaceCheckView,
   ModelDownloadStatusView,
   OfflineSettingsView,
   SettingsView,
 } from "../../shared/settings.ts";
+import { brainDownloadDoor } from "../brainDownloadDoor.ts";
 
 /**
  * Resolves the API key to send for `settings:test-inference`: uses the typed key if given,
@@ -94,8 +96,8 @@ export interface CloudCascadeIpcDeps {
   isDataLocked: () => boolean;
   settingsView: () => SettingsView;
   engine: () => LocalEngine | null;
-  chooseBrain: (choice: string) => void;
   allowHelperModel?: (key: HelperModelKey) => Promise<void>;
+  fasterReplies?: (change?: FasterRepliesChange) => Promise<FasterRepliesView | null>;
   allowRecallModel?: () => Promise<void>;
   visionSidecar?: () => LlamaVisionSidecar | null;
   probeFetch?: typeof fetch;
@@ -135,24 +137,15 @@ export interface CloudCascadeIpcDeps {
 
 export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
   const { config, assertSettingsWindow, assertDataUnlocked, settingsView } = deps;
+  const askDownload = brainDownloadDoor(deps);
 
   ipcMain.handle(
     "settings:download-brain",
     async (event, tier: unknown): Promise<SettingsView> => {
       assertSettingsWindow(event);
-      if (
-        typeof tier !== "string" ||
-        (tier !== "auto" && !Object.hasOwn(BRAIN_MODELS, tier) && findCatalogEntry(tier) === null)
-      ) {
-        throw new Error("Choose a valid brain tier.");
-      }
-      deps.chooseBrain(tier);
-      await config.update({ brain: tier });
-      void deps
-        .engine()
-        ?.startBackgroundDownload(tier)
-        .then(deps.sendDownloadProgress)
-        .catch(() => undefined);
+      if (typeof tier !== "string") throw new Error("Choose a valid brain tier.");
+      // She keeps the brain she has until this one is here, and then changes over by herself.
+      deps.sendDownloadProgress(await askDownload("download", { tier }));
       return settingsView();
     },
   );
@@ -170,6 +163,21 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         });
       }
       return settingsView();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:faster-replies",
+    async (event, raw: unknown): Promise<FasterRepliesView | null> => {
+      assertSettingsWindow(event);
+      if (raw === undefined || raw === null) return (await deps.fasterReplies?.()) ?? null;
+      const change = raw as Partial<Record<keyof FasterRepliesChange, unknown>>;
+      const { id } = change;
+      if ((change.do !== "allow" && change.do !== "remove") || typeof id !== "string" || !id) {
+        throw new Error("That is not something faster replies can do.");
+      }
+      if (!deps.fasterReplies) throw new Error("She is not running yet.");
+      return deps.fasterReplies({ do: change.do, id });
     },
   );
 
@@ -199,63 +207,14 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
     },
   );
 
-  ipcMain.handle("settings:download-status", (event): ModelDownloadStatusView => {
-    assertSettingsWindow(event);
-    return (
-      deps.engine()?.downloadState() ?? {
-        state: "idle",
-        tier: config.value.brain,
-        label: config.value.brain,
-        received: 0,
-        total: 0,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        freeDiskBytes: null,
-        requiredBytes: 0,
-        error: null,
-      }
-    );
-  });
-
-  ipcMain.handle("settings:download-pause", (event): ModelDownloadStatusView => {
-    assertSettingsWindow(event);
-    const st = deps.engine()?.pauseDownload() ?? {
-      state: "idle",
-      tier: config.value.brain,
-      label: config.value.brain,
-      received: 0,
-      total: 0,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: null,
-      requiredBytes: 0,
-      error: null,
-    };
-    deps.sendDownloadProgress(st);
-    return st;
-  });
-
-  ipcMain.handle("settings:download-resume", async (event): Promise<ModelDownloadStatusView> => {
-    assertSettingsWindow(event);
-    const engine = deps.engine();
-    if (!engine) {
-      return {
-        state: "idle",
-        tier: config.value.brain,
-        label: config.value.brain,
-        received: 0,
-        total: 0,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        freeDiskBytes: null,
-        requiredBytes: 0,
-        error: null,
-      };
-    }
-    const st = await engine.resumeDownload();
-    deps.sendDownloadProgress(st);
-    return st;
-  });
+  for (const action of ["status", "pause", "resume", "cancel"] as const) {
+    ipcMain.handle(`settings:download-${action}`, async (event): Promise<ModelDownloadStatusView> => {
+      assertSettingsWindow(event);
+      const now = await askDownload(action);
+      if (action !== "status") deps.sendDownloadProgress(now);
+      return now;
+    });
+  }
 
   ipcMain.handle(
     "settings:download-mmproj",
@@ -1014,6 +973,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         inference: {
           ...config.value.inference,
           managedLlamaServer: {
+            // Everything this switch does not show stays as it was saved.
+            ...prev,
             enabled,
             modelPath: prev?.modelPath ?? "",
             modelId: prev?.modelId ?? "",
@@ -1022,7 +983,7 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
             port: prev?.port ?? 0,
             enableMtp: typeof rec["enableMtp"] === "boolean" ? rec["enableMtp"] : (prev?.enableMtp ?? false),
             cpuMoeLayers: prev?.cpuMoeLayers ?? null,
-            parallelSlots: prev?.parallelSlots ?? 1,
+            parallelSlots: prev?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
           },
         },
       });

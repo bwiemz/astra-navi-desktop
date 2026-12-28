@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { desktopIdle } from "../src/core/idleCheck.ts";
 import { OsContextEventBus } from "../src/core/osEventBus.ts";
 import {
   BusError,
@@ -13,7 +13,6 @@ import {
 } from "../src/core/sessionBus.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
-import { announceHostSkip, hiddenForTest, hostToolRequired } from "./helpers/hostTools.ts";
 import { shouldRunPrivateBus, startPrivateBus } from "./helpers/privateBus.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -23,29 +22,10 @@ import { testLimit } from "./helpers/testLimit.ts";
  * itself, from the screen saver service, as KDE Plasma answers it. A pushed "unlocked" used to
  * override that reading for good: after one sleep and wake, a lock went unseen, and the PC's
  * commands ran behind the lock screen. Here a stand-in for KDE's screen saver, on a private
- * bus, answers the real `gdbus` calls her reading makes.
+ * bus, answers the calls her reading makes over her own connection to the bus.
  */
 
-/** `gdbus` (libglib2.0-bin), on PATH or in the usual folders, or null. */
-function findGdbus(): string | null {
-  if (hiddenForTest("gdbus")) return null;
-  const pathDirs = (process.env["PATH"] ?? "").split(delimiter).filter((dir) => isAbsolute(dir));
-  for (const dir of new Set([...pathDirs, "/usr/bin", "/bin", "/usr/local/bin"])) {
-    if (existsSync(join(dir, "gdbus"))) return join(dir, "gdbus");
-  }
-  return null;
-}
-
-const GDBUS = process.platform === "linux" ? findGdbus() : null;
-
-/** Runs where a private bus and gdbus are here; in Linux CI a missing gdbus fails instead. */
-function runsHere(): boolean {
-  if (!shouldRunPrivateBus()) return false;
-  if (GDBUS !== null || hostToolRequired()) return true;
-  announceHostSkip("gdbus", "gdbus not installed (libglib2.0-bin gives it)");
-  return false;
-}
-const RUNS = runsHere();
+const RUNS = shouldRunPrivateBus();
 
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 
@@ -59,8 +39,7 @@ afterEach(async () => {
  */
 async function kdeScreenSaver(
   options: { idleTime?: boolean } = {},
-): Promise<{ setLocked: (locked: boolean) => void }> {
-  if (!GDBUS) throw new Error("gdbus is missing: Linux CI installs libglib2.0-bin for it.");
+): Promise<{ setLocked: (locked: boolean) => void; stopBus: () => Promise<void> }> {
   const bus = await startPrivateBus();
   cleanups.push(() => bus.stop());
   const before = process.env["DBUS_SESSION_BUS_ADDRESS"];
@@ -94,6 +73,7 @@ async function kdeScreenSaver(
     setLocked: (next) => {
       locked = next;
     },
+    stopBus: () => bus.stop(),
   };
 }
 
@@ -117,6 +97,32 @@ describe.runIf(RUNS)("the lock on Linux, as the OS bus reads it", () => {
 
       saver.setLocked(false);
       expect((await polled()).screenLocked).toBe(false);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no program for it, and goes on over a new connection after the bus was restarted",
+    async () => {
+      const path = process.env["PATH"];
+      cleanups.push(() => {
+        process.env["PATH"] = path;
+      });
+      process.env["PATH"] = join(import.meta.dirname, "no-programs-here");
+      const first = await kdeScreenSaver({ idleTime: true });
+      expect(await desktopIdle()).toEqual({ idleMs: 4000, signal: "desktop", locked: false });
+      first.setLocked(true);
+      expect(await desktopIdle()).toEqual({ idleMs: 4000, signal: "desktop", locked: true });
+
+      await first.stopBus();
+      expect(await desktopIdle()).toEqual({ idleMs: null, signal: "none" });
+
+      process.env["PATH"] = path;
+      const second = await kdeScreenSaver();
+      process.env["PATH"] = join(import.meta.dirname, "no-programs-here");
+      expect(await desktopIdle()).toEqual({ idleMs: 0, signal: "screen-lock", locked: false });
+      second.setLocked(true);
+      expect(await desktopIdle()).toEqual({ idleMs: 30_000, signal: "screen-lock", locked: true });
     },
     testLimit(30_000),
   );

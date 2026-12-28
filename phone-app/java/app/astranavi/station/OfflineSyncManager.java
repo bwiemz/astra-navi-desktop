@@ -81,6 +81,12 @@ final class OfflineSyncManager {
             String fingerprint = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
             String token = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
             String sessionToken = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
+            // Read only now, and only good if the phone still belongs to the PC they go to.
+            pending = OfflineTurnQueue.pending(context);
+            if (fingerprint != null
+                    && !fingerprint.equals(prefs.getString(MainActivity.KEY_FINGERPRINT, null))) {
+                return new SyncOutcome(false, 0, pending.size(), "Paired with another PC meanwhile.");
+            }
             if (address == null
                     || fingerprint == null
                     || token == null

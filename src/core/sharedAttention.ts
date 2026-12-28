@@ -14,6 +14,7 @@ import {
   type SharedAttentionState,
 } from "../shared/sharedAttention.ts";
 import { computeActiveWindowDirection, type ScreenRect } from "../shared/hologramCamera.ts";
+import { isBankPage } from "./bankingSites.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -27,7 +28,6 @@ import {
 import { plainText } from "./notices.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateAppName,
   isPrivateWindowTitle,
@@ -42,6 +42,7 @@ import {
   type UnifiedTargetStateSnapshot,
 } from "./unifiedTargetBinding.ts";
 import { isPrivate } from "./watch.ts";
+import { allWords, listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Shared View of What Astra Is Looking At (`"this"` Grounding + Pin/Correct Before Acting).
@@ -567,6 +568,36 @@ export class SharedAttention {
   private readonly unifiedBindings: UnifiedTargetBindingRegistry;
   private taskRevision = 0;
 
+  /** What the windows, files and pages he looked at are called. */
+  readonly words: WordsKept = allWords(
+    listOfWords<AttentionTarget>({
+      all: () =>
+        [this.pinnedTarget, this.liveTarget, this.latestIdeTarget, ...this.candidates].filter(
+          (target) => target !== null,
+        ),
+      words: (at) => [
+        ...[at.label, at.windowTitle, at.windowId, at.url, at.selectionPreview, at.symbol],
+        ...[at.file, at.relativeFile, at.projectPath, at.projectName],
+      ],
+      at: (target) => target.capturedAt,
+      remove: (gone) => {
+        const left = (target: AttentionTarget | null): AttentionTarget | null =>
+          target !== null && gone.has(target) ? null : target;
+        this.pinnedTarget = left(this.pinnedTarget);
+        this.liveTarget = left(this.liveTarget);
+        this.latestIdeTarget = left(this.latestIdeTarget);
+        this.candidates = this.candidates.filter((target) => !gone.has(target));
+        this.ambiguity = null;
+        this.emitChange();
+      },
+      save: () => this.save(),
+    }),
+    {
+      find: (erased) => this.unifiedBindings.words.find(erased),
+      drop: (erased) => this.unifiedBindings.words.drop(erased),
+    },
+  );
+
   constructor(options: SharedAttentionOptions = {}) {
     this.options = options;
     this.ownPid = options.ownPid ?? process.pid;
@@ -632,7 +663,7 @@ export class SharedAttention {
     if (input.app || input.title) {
       if (isPrivate({ app: input.app ?? "", title: input.title ?? "" }, skip)) return true;
     }
-    if (input.url && isBankingUrl(input.url)) return true;
+    if (input.url && isBankPage(input.url)) return true;
     return false;
   }
 

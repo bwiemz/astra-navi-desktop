@@ -88,9 +88,15 @@ export function orderReader(
 
 /**
  * Makes the test every check is put to before it runs: a command on this PC must be
- * one she could run directly without a question (see `runsWithoutAsking`).
+ * one she could run directly without a question (see `runsWithoutAsking`, which throws when
+ * that could not be told in time: the check is then not made, but not given up either).
  */
-export function orderGuard(context: PolicyContext): (check: OrderCheck) => Promise<boolean> {
+export function orderGuard(
+  context: PolicyContext,
+  patienceMs?: number,
+): (check: OrderCheck) => Promise<boolean> {
   return async (check) =>
-    check.kind !== "command" || check.where !== "here" || runsWithoutAsking(check.command, context);
+    check.kind !== "command" ||
+    check.where !== "here" ||
+    runsWithoutAsking(check.command, context, patienceMs);
 }

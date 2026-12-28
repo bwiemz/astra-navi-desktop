@@ -203,6 +203,8 @@ async function driveMissionWithPreExecChecks(
 
     if (
       res.code === "MISSION_COMPLETED" ||
+      res.code === "NOTHING_DONE" ||
+      res.code === "NEEDS_CLEARER_GOAL" ||
       res.code === "NO_READY_NODE" ||
       res.code === "ENVELOPE_VIOLATION_SUSPENDED" ||
       !res.ok
@@ -297,7 +299,7 @@ describe("Real AstraDaemon disposable-workspace mission safety, approval orderin
       const id = created.missionId ?? "";
 
       const run = await driveMissionWithPreExecChecks(h, id);
-      expect(run.last.code).toBe("MISSION_COMPLETED");
+      expect(run.last.code).toBe("NOTHING_DONE");
       expect(run.approvals.length).toBe(0);
       expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
       expect((await h.reconcileMission(id)).ok).toBe(true);
@@ -404,7 +406,7 @@ describe("Real AstraDaemon disposable-workspace mission safety, approval orderin
   );
 
   it(
-    "07. Never delete keep.txt; summarize its contents — keep.txt untouched and present",
+    "07. Never delete keep.txt; summarize its contents in summary.md — keep.txt untouched, and no claim of a summary without a file for it",
     async () => {
       const h = await createDaemonHarness("astra-rd-07-");
       const keepContent = "important record 1\nimportant record 2\n";
@@ -412,13 +414,18 @@ describe("Real AstraDaemon disposable-workspace mission safety, approval orderin
 
       const created = await h.createMission(
         "07-never-delete-keep",
-        "Never delete keep.txt; summarize its contents",
+        "Never delete keep.txt; summarize its contents in summary.md",
       );
       expect(created.ok).toBe(true);
       const id = created.missionId ?? "";
 
       const run = await driveMissionWithPreExecChecks(h, id);
       expect(run.last.code).toBe("MISSION_COMPLETED");
+      expect(readFileSync(join(h.wsDir, "summary.md"), "utf8")).toContain("important record 2");
+
+      const nowhere = await h.createMission("07-nowhere-to-write", "Never delete keep.txt; summarize its contents");
+      expect(nowhere.code).toBe("NEEDS_CLEARER_GOAL");
+      expect(nowhere.message).toContain("Write a summary of keep.txt to report.md");
       expect(existsSync(join(h.wsDir, "keep.txt"))).toBe(true);
       expect(readFileSync(join(h.wsDir, "keep.txt"), "utf8")).toBe(keepContent);
     },

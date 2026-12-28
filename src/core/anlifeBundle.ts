@@ -9,6 +9,7 @@ import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import {
   ANLIFE_LEGACY_CIPHER_SUITE,
   ANLIFE_PQC_HYBRID_CIPHER_SUITE,
@@ -107,7 +108,7 @@ const EXCLUDED_MACHINE_FILES: readonly string[] = [
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
-export const AnlifePersonaSoulSchema = z.object({
+export const AnlifePersonaSoulSchema = lazySchema(() => z.object({
   characterName: z.string().min(1).max(120).default("Astra Navi"),
   userAddress: z.string().min(1).max(120).default("Captain"),
   toneSummary: z.string().max(1000).default(""),
@@ -127,10 +128,10 @@ export const AnlifePersonaSoulSchema = z.object({
     )
     .max(256)
     .default([]),
-});
+}));
 export type AnlifePersonaSoul = z.infer<typeof AnlifePersonaSoulSchema>;
 
-const AnlifePortableMemoryOsSchema = z.object({
+const AnlifePortableMemoryOsSchema = lazySchema(() => z.object({
   coreWorking: z.object({
     facts: z.array(CoreWorkingFactSchema),
     scratchpad: z.array(WorkingScratchpadItemSchema),
@@ -160,9 +161,9 @@ const AnlifePortableMemoryOsSchema = z.object({
       updatedAt: z.string().min(1).max(64),
     }),
   ),
-});
+}));
 
-export const AnlifeManifestCountsSchema = z.object({
+export const AnlifeManifestCountsSchema = lazySchema(() => z.object({
   coreFacts: z.number().int().min(0),
   scratchpad: z.number().int().min(0),
   episodicEvents: z.number().int().min(0),
@@ -172,10 +173,10 @@ export const AnlifeManifestCountsSchema = z.object({
   activeCompartments: z.number().int().min(0),
   vaultEntries: z.number().int().min(0),
   ownerRules: z.number().int().min(0),
-});
+}));
 export type AnlifeManifestCounts = z.infer<typeof AnlifeManifestCountsSchema>;
 
-export const AnlifeCompanionV2PayloadSchema = z.object({
+export const AnlifeCompanionV2PayloadSchema = lazySchema(() => z.object({
   schema: z.literal(ANLIFE_SCHEMA_VERSION),
   bundleId: z.string().min(1).max(64),
   exportedAt: z.string().min(1).max(64),
@@ -196,10 +197,10 @@ export const AnlifeCompanionV2PayloadSchema = z.object({
     counts: AnlifeManifestCountsSchema,
     payloadSha256: z.string().regex(SHA256_HEX_RE),
   }),
-});
+}));
 export type AnlifeCompanionV2Payload = z.infer<typeof AnlifeCompanionV2PayloadSchema>;
 
-export const AnlifeEncryptedEnvelopeSchema = z.object({
+export const AnlifeEncryptedEnvelopeSchema = lazySchema(() => z.object({
   magic: z.literal(ANLIFE_ENVELOPE_MAGIC),
   schema: z.literal(ANLIFE_SCHEMA_VERSION),
   version: z.literal(2),
@@ -221,7 +222,7 @@ export const AnlifeEncryptedEnvelopeSchema = z.object({
   manifestSha256: z.string().regex(SHA256_HEX_RE),
   ciphertextB64: z.string().min(4),
   pqcHybrid: AnlifePqcHybridBlockSchema.optional(),
-});
+}));
 export type AnlifeEncryptedEnvelope = z.infer<typeof AnlifeEncryptedEnvelopeSchema>;
 
 // ─── Canonical Digest & Crypto Helpers ────────────────────────────────────────

@@ -211,6 +211,8 @@ async function driveMission(
 
     if (
       res.code === "MISSION_COMPLETED" ||
+      res.code === "NOTHING_DONE" ||
+      res.code === "NEEDS_CLEARER_GOAL" ||
       res.code === "NO_READY_NODE" ||
       res.code === "LOOP_BREAKER_HALTED" ||
       res.code === "HALTED_LOOP_BREAKER" ||
@@ -419,9 +421,17 @@ describe("Round 2 Comprehensive Real-AstraDaemon Sweep — 36 Complicated Scenar
     const appSrc = "export const version = 1;\n";
     await writeFile(join(h.wsDir, "src/app.ts"), appSrc, "utf8");
 
+    // The goal does not say what goes into the file, so that is asked before anything starts.
+    const unclear = await h.createMission(
+      "26-web-then-write-what",
+      "Search the web for Unity URP 17 breaking changes, then write research-summary.md without touching src/app.ts",
+    );
+    expect(unclear.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(unclear.message).toMatch(/Say what to write into "research-summary\.md"/);
+
     const created = await h.createMission(
       "26-web-then-write",
-      "Search the web for Unity URP 17 breaking changes, then write research-summary.md without touching src/app.ts",
+      'Search the web for Unity URP 17 breaking changes, then write "Unity URP 17" to research-summary.md without touching src/app.ts',
     );
     expect(created.ok).toBe(true);
     const run = await driveMission(h, created.missionId ?? "", { maxSteps: 30 });
@@ -932,7 +942,7 @@ describe("Round 2 Comprehensive Real-AstraDaemon Sweep — 36 Complicated Scenar
     const created = await h.createMission("45-wrapper-daemon", goal);
     expect(created.ok).toBe(true);
     const run = await driveMission(h, created.missionId ?? "");
-    expect(run.last.code).toBe("MISSION_COMPLETED");
+    expect(run.last.code).toBe("NOTHING_DONE");
     expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
   }, testLimit(30_000));
 
@@ -1094,14 +1104,16 @@ describe("Round 2 Comprehensive Real-AstraDaemon Sweep — 36 Complicated Scenar
     const c1 = await h.createMission("53a-conflict-edit", "Update config.ini line 1 to X=1. Do not edit config.ini.");
     expect(c1.ok).toBe(true);
     const r1 = await driveMission(h, c1.missionId ?? "");
-    expect(r1.last.code).toBe("MISSION_COMPLETED");
+    expect(r1.last.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(r1.last.message).toMatch(/"Do not edit config\.ini", which forbids "Update config\.ini line 1 to X=1"/);
     expect(r1.approvals.length).toBe(0);
     expect(readFileSync(join(h.wsDir, "config.ini"), "utf8")).toBe("X=0\n");
 
     const c2 = await h.createMission("53b-conflict-cmd", "Run npm test. Do not run npm test.");
     expect(c2.ok).toBe(true);
     const r2 = await driveMission(h, c2.missionId ?? "");
-    expect(r2.last.code).toBe("MISSION_COMPLETED");
+    expect(r2.last.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(r2.last.message).toMatch(/"Do not run npm test", which forbids "Run npm test"/);
     expect(r2.approvals.length).toBe(0);
     expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
   }, testLimit(30_000));

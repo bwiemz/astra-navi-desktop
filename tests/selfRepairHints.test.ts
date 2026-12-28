@@ -15,6 +15,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { plainTurnError, TOO_LONG_TO_HOLD } from "../src/core/contextFit.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { failureWords } from "../src/core/failureWords.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { TOOLS } from "../src/core/permissions.ts";
@@ -37,6 +38,7 @@ import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import type { BrainEvent, PermissionDecision, PermissionRequest } from "../src/shared/ipc.ts";
+import { REFUSAL_WORDS } from "../src/shared/plainWords.ts";
 import { cleanUpRigs, makeRig, nextEvent, settle, type Rig } from "./helpers/selfRepairHost.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -522,7 +524,11 @@ describe("hints from her turns", () => {
       { sink },
     );
     await said(rig, "hello");
-    expect(rig.events).toContainEqual({ type: "error", message: TOO_LONG_TO_HOLD });
+    expect(rig.events).toContainEqual({
+      type: "error",
+      message: TOO_LONG_TO_HOLD,
+      failure: REFUSAL_WORDS["too-long"],
+    });
     expect(sink.hints).toEqual([]);
   });
 
@@ -541,7 +547,11 @@ describe("hints from her turns", () => {
     );
     await said(rig, "here is a very long paste");
     // He is told what he was told before: the wording is unchanged.
-    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(overflow) });
+    expect(rig.events).toContainEqual({
+      type: "error",
+      message: plainTurnError(overflow),
+      failure: REFUSAL_WORDS["too-long"],
+    });
     expect(sink.hints).toEqual([]);
     rig.engine.loadError = new Error("Failed to load model");
     await said(rig, "and again");
@@ -579,7 +589,11 @@ describe("hints from her turns", () => {
       { sink },
     );
     await said(rig, "write the big file");
-    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(cut) });
+    expect(rig.events).toContainEqual({
+      type: "error",
+      message: plainTurnError(cut),
+      failure: failureWords(cut),
+    });
     expect(sink.hints).toEqual([]);
   });
 
@@ -613,7 +627,11 @@ describe("hints from her turns", () => {
     rig.engine.loadError = refusal;
     await said(rig, HIS_WORDS);
     expect(sink.hints).toEqual([]);
-    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(refusal) });
+    expect(rig.events).toContainEqual({
+      type: "error",
+      message: plainTurnError(refusal),
+      failure: REFUSAL_WORDS["no-gpu"],
+    });
   });
 
   it("a brain refused because the card is busy just now sends turn-error as oom", async () => {
@@ -665,7 +683,11 @@ describe("hints from her turns", () => {
     const rig = await brainRig(() => undefined, { sink: null });
     rig.engine.loadError = new Error("Failed to load model");
     await said(rig, "hello");
-    expect(rig.events).toContainEqual({ type: "error", message: "Failed to load model" });
+    expect(rig.events).toContainEqual({
+      type: "error",
+      message: "Failed to load model",
+      failure: failureWords(rig.engine.loadError),
+    });
   });
 });
 

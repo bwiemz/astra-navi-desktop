@@ -8,6 +8,7 @@ import {
 } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   GUEST_SAFE_ROOM_UTILITIES,
@@ -73,7 +74,7 @@ const IV_BYTES = 12;
 const KEY_BYTES = 32;
 const SALT_BYTES = 32;
 
-const SealedVaultEntrySchema = z.object({
+const SealedVaultEntrySchema = lazySchema(() => z.object({
   id: z.string().min(1).max(128),
   partition: z.string().min(1).max(96),
   epoch: z.number().int().min(1),
@@ -84,19 +85,19 @@ const SealedVaultEntrySchema = z.object({
   ciphertextB64: z.string().min(1).max(131_072),
   createdAt: z.string().min(1).max(64),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 type SealedVaultEntry = z.infer<typeof SealedVaultEntrySchema>;
 
-const PartitionKeyMetaSchema = z.object({
+const PartitionKeyMetaSchema = lazySchema(() => z.object({
   partition: z.string().min(1).max(96),
   saltB64: z.string().min(1).max(128),
   epoch: z.number().int().min(1),
   createdAt: z.string().min(1).max(64),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 type PartitionKeyMeta = z.infer<typeof PartitionKeyMetaSchema>;
 
-const PersistedMemberProfileSchema = z.object({
+const PersistedMemberProfileSchema = lazySchema(() => z.object({
   userId: z.string().min(1).max(48),
   displayName: z.string().min(1).max(80),
   role: z.enum(["owner", "member"]),
@@ -104,18 +105,18 @@ const PersistedMemberProfileSchema = z.object({
   calendarIds: z.array(z.string().max(128)).max(32).default([]),
   camppEmbedding: z.array(z.number()).max(1024).optional(),
   enrolledAt: z.string().min(1).max(64),
-});
+}));
 export type PersistedHouseholdMemberMeta = z.infer<typeof PersistedMemberProfileSchema>;
 
-const PersistedRoomRuleSchema = z.object({
+const PersistedRoomRuleSchema = lazySchema(() => z.object({
   roomId: z.string().min(1).max(64),
   label: z.string().max(80).optional(),
   guestModeOnly: z.boolean().default(false),
   allowMemberMemories: z.boolean().default(true),
   satelliteId: z.string().max(64).optional(),
-});
+}));
 
-const WipeReceiptSchema = z.object({
+const WipeReceiptSchema = lazySchema(() => z.object({
   receiptId: z.string().min(1).max(64),
   memberIdDigestSha256: z.string().regex(/^[0-9a-f]{64}$/),
   partitionLabel: z.string().min(1).max(96),
@@ -126,10 +127,10 @@ const WipeReceiptSchema = z.object({
   wipedAt: z.string().min(1).max(64),
   reason: z.string().min(1).max(240),
   receiptSha256: z.string().regex(/^[0-9a-f]{64}$/),
-});
+}));
 export type MemberPartitionWipeReceipt = z.infer<typeof WipeReceiptSchema>;
 
-const HouseholdVaultDiskStateSchema = z.object({
+const HouseholdVaultDiskStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   householdEnabled: z.boolean().default(false),
   guestMode: z.boolean().default(false),
@@ -148,7 +149,7 @@ const HouseholdVaultDiskStateSchema = z.object({
   partitions: z.record(z.string(), PartitionKeyMetaSchema).default({}),
   entries: z.array(SealedVaultEntrySchema).max(8192).default([]),
   wipeReceipts: z.array(WipeReceiptSchema).max(256).default([]),
-});
+}));
 type HouseholdVaultDiskState = z.infer<typeof HouseholdVaultDiskStateSchema>;
 
 /** Validates and canonicalizes a household member ID, strictly rejecting traversal/injection/reserved names. */

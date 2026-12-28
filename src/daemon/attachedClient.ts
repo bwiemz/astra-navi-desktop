@@ -22,6 +22,7 @@ import type {
   PastExchange,
   PermissionDecision,
   VoiceHoldRelease,
+  ForgotLastTurn,
 } from "../shared/ipc.ts";
 import {
   BinaryAudioPlaneClient,
@@ -811,6 +812,11 @@ export class AttachedDaemonClient {
     return this.call("chat.send", payload, onEvent);
   }
 
+  /** A message seems to be coming: her daemon may get her brain ready. */
+  messageComing(): Promise<{ ok: boolean }> {
+    return this.call("chat.soon");
+  }
+
   interruptChat(): Promise<{ ok: boolean }> {
     return this.call("chat.interrupt");
   }
@@ -856,20 +862,19 @@ export class AttachedDaemonClient {
     return this.call("chat.new");
   }
 
-  async chatHistory(limit = 40): Promise<PastExchange[]> {
-    const res = await this.call<{ exchanges?: PastExchange[] }>("chat.history", { limit });
+  async chatHistory(limit = 40, before?: string): Promise<PastExchange[]> {
+    const res = await this.call<{ exchanges?: PastExchange[] }>("chat.history", {
+      limit,
+      ...(before === undefined ? {} : { before }),
+    });
     return Array.isArray(res?.exchanges) ? res.exchanges : [];
   }
 
-  forgetLastTurn(): Promise<{
-    removed: boolean;
-    userText: string | null;
-    forgottenMemories: number;
-  }> {
+  forgetLastTurn(): Promise<ForgotLastTurn> {
     return this.call("chat.forgetLast");
   }
 
-  forgetConversations(): Promise<{ ok: boolean }> {
+  forgetConversations(): Promise<{ ok: boolean; damagedNotes?: number }> {
     return this.call("chat.forgetAll");
   }
 

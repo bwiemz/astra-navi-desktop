@@ -22,7 +22,14 @@ import {
   type ModelQuantization,
   type SpeculativeDraftModel,
 } from "./models.ts";
-import { resolveSpeculativeDecodingArgs, type KvAndSpeculativeCapabilities } from "./kvCompression.ts";
+import {
+  pinnedDraftLaunchShape,
+  resolveSpeculativeDecodingArgs,
+  type KvAndSpeculativeCapabilities,
+} from "./kvCompression.ts";
+import { estimateManagedLlamaResourceFootprint } from "./llamaServerBackend/resourceFootprint.ts";
+import { resolveGpuUbatchSize } from "./llamaServerBackend/speculativeAndBatch.ts";
+import { DEFAULT_PARALLEL_SLOTS } from "./llamaServerBackend/types.ts";
 import { parseMacOsSysctlMemory } from "./platform/macos.ts";
 import {
   resolveVramBudgetTierId,
@@ -730,6 +737,7 @@ export function recommendModelRunPlan(
   });
 
   const caps = options?.capabilities ?? null;
+  const parallelSlots = DEFAULT_PARALLEL_SLOTS;
   const activeKvBytesForSpare = isQwen4F16Kv ? qwen4F16KvBytes : hybridKvBreakdown.totalBytes;
   const spareFreeBytes = Math.max(
     0,
@@ -741,6 +749,7 @@ export function recommendModelRunPlan(
       ? resolveSpeculativeDraftForModel(model, options.modelsDir, spareFreeBytes, {
           totalVramBytes: profile.totalVramBytes > 0 ? profile.totalVramBytes : null,
           requireOnDisk: true,
+          launchShape: (asset) => pinnedDraftLaunchShape(asset, { capabilities: caps, parallelSlots }),
         })
       : null;
 
@@ -760,6 +769,7 @@ export function recommendModelRunPlan(
           draftPMin: matchedDraft.recommendedDraftPMin ?? null,
           draftGpuLayers: 99,
           draftSampling: "probabilistic",
+          parallelSlots,
           capabilities: caps,
         })
       : null;
@@ -818,7 +828,12 @@ export function recommendModelRunPlan(
   }
 
   let activeSpecType = "none";
-  if (useMatchedDflash && matchedDflashSpec) {
+  let activeDraft: { path: string; ubatchSize: number | null } | null = null;
+  if (useMatchedDflash && matchedDflashSpec && matchedDraft) {
+    activeDraft = {
+      path: matchedDraft.draftPath,
+      ubatchSize: matchedDflashSpec.draftUbatchSize ?? null,
+    };
     cliArgs.push(...matchedDflashSpec.cliArgs);
     activeSpecType = matchedDflashSpec.specTypeString ?? matchedDflashSpec.activeMode;
   } else if (standaloneMtpDraft) {
@@ -848,10 +863,15 @@ export function recommendModelRunPlan(
       draftPMin: matchedDraft.recommendedDraftPMin ?? null,
       draftGpuLayers: 99,
       draftSampling: "probabilistic",
+      parallelSlots,
       capabilities: caps,
     });
     if (specRes.activeMode !== "none" && specRes.cliArgs.length > 0) {
       cliArgs.push(...specRes.cliArgs);
+      activeDraft = {
+        path: matchedDraft.draftPath,
+        ubatchSize: specRes.draftUbatchSize ?? null,
+      };
       activeSpecType = specRes.specTypeString ?? specRes.activeMode;
     }
   }
@@ -863,7 +883,29 @@ export function recommendModelRunPlan(
     cliArgs.push("-b", String(batchSize));
   }
   if (backend.selectedBackend !== "cpu" && caps?.supportsUbatchSize === true) {
-    ubatchSize = tightEightGbCard ? 512 : 1024;
+    ubatchSize = resolveGpuUbatchSize({
+      totalVramBytes: profile.totalVramBytes,
+      freeVramBytes: profile.freeVramBytes,
+      brainVramBytes: estimateManagedLlamaResourceFootprint({
+        modelPath: options?.modelPath ?? model.fileName,
+        modelBytesOverride: model.sizeBytes,
+        gpuLayers: "99",
+        contextSize,
+        kvKeyPrecision: effectiveKvKey,
+        kvValuePrecision: effectiveKvVal,
+        parallelSlots,
+        kvUnified: true,
+        mtpEnabled: effectiveMtp.enabled,
+        draftModelPath: activeDraft?.path ?? null,
+        draftUbatchSize: activeDraft?.ubatchSize ?? null,
+        cpuMoeLayers: moeCpuOffload.enabled ? moeCpuOffload.nCpuMoeLayers : null,
+        moeTensorOverride:
+          moeCpuOffload.enabled && moeCpuOffload.strategy === "all-experts-cpu"
+            ? moeCpuOffload.tensorOverridePattern
+            : null,
+        cacheRamMb: 0,
+      }).vramBytes,
+    });
     cliArgs.push("-ub", String(ubatchSize));
   }
 

@@ -6,6 +6,7 @@ import type {
 } from "../../core/characterState.ts";
 import {
   resolveSubtitleCharacterHud,
+  subtitleHudWords,
   type LiveSubtitlesMode,
   type LiveSubtitlesOverlayPayload,
   type LiveSubtitlesState,
@@ -88,49 +89,102 @@ function getOrCreateCharacterPill(stage: HTMLElement, stack: HTMLElement): HTMLE
   return pill;
 }
 
-function createCaptionCard(item: SubtitleCaptionItem, showDualLine: boolean): HTMLElement {
-  const card = document.createElement("div");
-  card.className = "subtitle-card";
-  if (!item.isFinal) card.classList.add("interim");
-  if (item.speaker === "remote") card.classList.add("speaker-remote");
-  if (item.speaker === "local") card.classList.add("speaker-local");
-  card.dataset["captionId"] = String(item.id);
-  card.dataset["speaker"] = item.speaker;
-  card.dataset["final"] = item.isFinal ? "true" : "false";
+interface CaptionCard {
+  readonly root: HTMLElement;
+  update(item: SubtitleCaptionItem, showDualLine: boolean, above: string): void;
+}
 
-  const showSpeaker = item.speakerLabel.length > 0;
-  const showLang = item.translated && item.language && item.language !== "en";
-  if (showSpeaker || showLang) {
-    const meta = document.createElement("div");
-    meta.className = "subtitle-meta";
-    if (showSpeaker) {
-      const badge = document.createElement("span");
-      badge.className = `subtitle-speaker-badge ${item.speaker === "local" ? "local" : "remote"}`;
-      badge.textContent = item.speakerLabel;
-      meta.appendChild(badge);
-    }
-    if (showLang && item.language) {
-      const langTag = document.createElement("span");
-      langTag.className = "subtitle-lang-tag";
-      langTag.textContent = `${item.language.toUpperCase()} → EN`;
-      meta.appendChild(langTag);
-    }
-    card.appendChild(meta);
+const languages =
+  typeof Intl.DisplayNames === "function"
+    ? new Intl.DisplayNames(["en"], { type: "language", fallback: "none" })
+    : null;
+
+function languageName(code: string): string {
+  try {
+    return languages?.of(code) ?? code.toUpperCase();
+  } catch {
+    return code.toUpperCase();
   }
+}
 
-  if (showDualLine && item.originalText) {
-    const original = document.createElement("p");
-    original.className = "subtitle-original";
-    original.textContent = item.originalText;
-    card.appendChild(original);
-  }
+const setText = (el: HTMLElement, words: string): void => {
+  if (el.textContent !== words) el.textContent = words;
+};
 
+/** Who speaks, and from which language it was translated. */
+function captionAbout(item: SubtitleCaptionItem): string {
+  const from = item.translated && item.language && item.language !== "en" ? item.language : "";
+  return [item.speakerLabel, from && `from ${languageName(from)}`].filter(Boolean).join(", ");
+}
+
+/**
+ * One caption. It keeps its element while its words still change, so that a line grows in place
+ * instead of blinking, and a screen reader reads it once, when it is final.
+ */
+function createCaptionCard(): CaptionCard {
+  const root = document.createElement("div");
+  const meta = document.createElement("p");
+  meta.className = "subtitle-meta";
+  const original = document.createElement("p");
+  original.className = "subtitle-original";
   const primary = document.createElement("p");
   primary.className = "subtitle-primary";
-  primary.textContent = item.text;
-  card.appendChild(primary);
+  root.replaceChildren(meta, original, primary);
+  return {
+    root,
+    update(item, showDualLine, above) {
+      root.className = `subtitle-card${item.isFinal ? "" : " interim"}${item.speaker === "media" ? "" : ` speaker-${item.speaker}`}`;
+      root.dataset["captionId"] = String(item.id);
+      root.dataset["speaker"] = item.speaker;
+      root.dataset["final"] = item.isFinal ? "true" : "false";
+      root.setAttribute("aria-busy", item.isFinal ? "false" : "true");
+      // Said once: the caption right above says the same of the same speaker.
+      const about = captionAbout(item);
+      setText(meta, about);
+      meta.hidden = about === "" || about === above;
+      const source = showDualLine ? (item.originalText ?? "") : "";
+      setText(original, source);
+      if (item.language) original.setAttribute("lang", item.language);
+      original.hidden = source === "";
+      setText(primary, item.text);
+    },
+  };
+}
 
-  return card;
+/** Every caption brings her state along: words that stay the same are not read out again. */
+function drawPill(pill: HTMLElement, parts: readonly (readonly [cls: string, words: string])[]): void {
+  const shown = Array.from(pill.children, (part) => part.textContent ?? "");
+  if (shown.length === parts.length && parts.every(([, words], at) => shown[at] === words)) return;
+  pill.replaceChildren(
+    ...parts.map(([cls, words]) => {
+      const part = document.createElement("span");
+      part.className = cls;
+      part.textContent = words;
+      return part;
+    }),
+  );
+}
+
+let shownCards = new Map<number, CaptionCard>();
+
+function drawCaptions(stack: HTMLElement, items: readonly SubtitleCaptionItem[], dual: boolean): void {
+  const next = new Map(items.map((item) => [item.id, shownCards.get(item.id) ?? createCaptionCard()]));
+  const same = next.size === shownCards.size && [...next.keys()].every((id) => shownCards.has(id));
+  shownCards = next;
+  items.forEach((item, at) => {
+    const before = items[at - 1];
+    next.get(item.id)?.update(item, dual, before ? captionAbout(before) : "");
+  });
+  const cards = [...next.values()].map((card) => card.root);
+  if (!same || stack.childElementCount !== next.size) stack.replaceChildren(...cards);
+  // At a large text size not all of them fit: an older one is left out whole, never cut in two.
+  const newest = cards.pop();
+  if (!newest || cards.length === 0) return;
+  delete newest.dataset["noRoom"];
+  for (const card of cards) {
+    if (card.getBoundingClientRect().top < 0) card.dataset["noRoom"] = "true";
+    else delete card.dataset["noRoom"];
+  }
 }
 
 /**
@@ -197,34 +251,20 @@ export function renderSubtitlesOverlay(payload: LiveSubtitlesOverlayPayload): vo
     pill.dataset["voiceCue"] = hud.voiceCue;
     pill.dataset["prosody"] = hud.prosody ?? "";
 
-    const badgeEl = document.createElement("span");
-    badgeEl.className = "subtitle-state-badge";
-    badgeEl.textContent = hud.badge;
-
-    const textEl = document.createElement("span");
-    textEl.className = "subtitle-state-text";
-    textEl.textContent = hud.text;
-
-    const pillChildren: HTMLElement[] = [badgeEl, textEl];
-    if (hud.detail && !hud.text.includes(hud.detail)) {
-      const detailEl = document.createElement("span");
-      detailEl.className = "subtitle-state-detail";
-      detailEl.textContent = hud.detail;
-      pillChildren.push(detailEl);
-    }
-    pill.replaceChildren(...pillChildren);
+    const { label, words } = subtitleHudWords(hud);
+    drawPill(pill, [
+      ["subtitle-state-badge", label],
+      ["subtitle-state-text", words],
+      ...(hud.detail && !hud.text.includes(hud.detail)
+        ? ([["subtitle-state-detail", hud.detail]] as const)
+        : []),
+    ]);
   } else {
     pill.hidden = true;
-    pill.replaceChildren();
+    drawPill(pill, []);
   }
 
-  if (!showCaptions) {
-    stack.replaceChildren();
-    return;
-  }
-
-  const nodes = payload.captions.map((item) => createCaptionCard(item, payload.dualLine));
-  stack.replaceChildren(...nodes);
+  drawCaptions(stack, showCaptions ? payload.captions : [], payload.dualLine);
 }
 
 export function getSubtitlesDebugSnapshot(): SubtitlesDebugSnapshot {

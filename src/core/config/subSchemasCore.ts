@@ -120,7 +120,8 @@ export const InferenceConfigSchema = z
         kvCacheValuePrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
         enableHiddenStateProbe: z.boolean().optional(),
         cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
-        parallelSlots: z.number().int().min(1).max(8).default(1),
+        /** The same as with nothing saved (`DEFAULT_PARALLEL_SLOTS`). */
+        parallelSlots: z.number().int().min(1).max(8).default(2),
         rpcTunnels: z
           .array(
             z.discriminatedUnion("mode", [
@@ -163,7 +164,7 @@ export const VoiceConfigSchema = z
     /**
      * "full": the designed voice (every language; needs a graphics card and a one-time
      * set-up). "light": a small built-in voice (English only; runs anywhere).
-     * "auto": full when it has been set up, light otherwise.
+     * "auto": nothing chosen yet, which is the light one: "full" starts only when chosen.
      */
     engine: z.enum(["auto", "full", "light"]).default("auto"),
     /** Which designed voice the full engine uses: a file name in assets/voice, without ".wav". */

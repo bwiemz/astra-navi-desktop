@@ -18,14 +18,13 @@ public final class PushToTalkTileService extends TileService {
             CompanionStateStore.OfflineContextSummary offline =
                     CompanionStateStore.readOfflineContextSummary(this);
             tile.setLabel(getString(R.string.tile_ptt_label));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (!snap.online) {
-                    tile.setSubtitle(
-                            offline.modelReady ? "Offline Astra Ready" : "Offline");
-                } else {
-                    tile.setSubtitle(getString(R.string.ptt_state_ready));
-                }
-            }
+            tile.setSubtitle(
+                    getString(
+                            snap.online
+                                    ? R.string.ptt_state_ready
+                                    : offline.modelReady
+                                            ? R.string.tile_on_this_phone
+                                            : R.string.status_away));
             tile.setState(snap.online ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
             tile.updateTile();
         }

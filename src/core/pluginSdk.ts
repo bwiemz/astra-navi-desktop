@@ -1,5 +1,6 @@
 import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import {
   checkMonotonicPolicyConfinement,
   DeclarativePolicyIrSchema,
@@ -98,7 +99,7 @@ function isSafeRelativeEntryPath(entry: string): boolean {
   return parts.every((part) => part.length > 0 && part !== "." && part !== "..");
 }
 
-export const PluginMcpServerSchema = z
+export const PluginMcpServerSchema = lazySchema(() => z
   .object({
     transport: z.enum(["stdio", "http"]),
     command: z.string().min(1).max(260).optional(),
@@ -122,28 +123,28 @@ export const PluginMcpServerSchema = z
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.reason });
       }
     }
-  });
+  }));
 
-export const PluginToolSpecSchema = z.object({
+export const PluginToolSpecSchema = lazySchema(() => z.object({
   name: z.string().regex(/^plugin:[a-z0-9][a-z0-9:._-]{1,56}$/),
   description: z.string().min(1).max(240),
   requiredScope: z.enum(PLUGIN_PERMISSION_SCOPES),
   readOnly: z.boolean().default(false),
   endpointHost: z.string().max(120).optional(),
-});
+}));
 export type PluginToolSpec = z.infer<typeof PluginToolSpecSchema>;
 
-export const PluginEvalCaseSchema = z.object({
+export const PluginEvalCaseSchema = lazySchema(() => z.object({
   name: z.string().min(1).max(80),
   tool: z.string().min(1).max(80),
   args: z.record(z.string(), z.unknown()).default({}),
   expectDecision: z.enum(["allow", "ask", "blocked"]),
   readOutsideText: z.boolean().optional(),
   handsOff: z.boolean().optional(),
-});
+}));
 export type PluginEvalCase = z.infer<typeof PluginEvalCaseSchema>;
 
-export const PluginManifestSchema = z
+export const PluginManifestSchema = lazySchema(() => z
   .object({
     id: z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
     name: z.string().min(1).max(80),
@@ -226,7 +227,7 @@ export const PluginManifestSchema = z
         });
       }
     }
-  });
+  }));
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
 
 /** Resolves a manifest's runtime, defaulting legacy manifests without `runtime` to `"node"`. */

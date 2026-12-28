@@ -211,6 +211,7 @@
         },
         "body": {
           "text": "Status check on my build?",
+          "id": "5AD0C0DE-0000-4000-8000-0000000A0001",
           "waitForReplyMs": 12000
         }
       },
@@ -232,7 +233,7 @@
           "ok": true,
           "status": "accepted",
           "transcript": "Status check on my build?",
-          "reply": null,
+          "reply": "",
           "mood": "thinking",
           "expression": "thinking",
           "at": "2026-12-06T18:01:00.000Z"
@@ -247,6 +248,7 @@
           "Authorization": "Bearer {deviceToken}",
           "X-Session": "{session}",
           "Content-Type": "audio/wav",
+          "X-Message-Id": "5AD0C0DE-0000-4000-8000-0000000A0002",
           "X-Wait-Reply-Ms": "12000"
         }
       },
@@ -266,7 +268,6 @@
           "state": "away",
           "source": "wifi",
           "deviceName": "Captain iPhone",
-          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
           "timestamp": 1765044060000,
           "immediate": true
         }
@@ -298,7 +299,6 @@
           "state": "home",
           "source": "combined",
           "deviceName": "Captain iPhone",
-          "bssidHash": "44887ae3ae778719853d7473e5cc2d5dbf3f7fca1c942ff36f0e92791bf9eae7",
           "timestamp": 1765044120000,
           "immediate": true
         }

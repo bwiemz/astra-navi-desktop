@@ -7,6 +7,7 @@ import {
 } from "../contextFolding.ts";
 import { StreamingJsonParamGuard } from "../grammarGuard.ts";
 import type { SpeculativeAcceptanceTracker } from "../kvCompression.ts";
+import { estimateWireTokens } from "../contextFit.ts";
 import { readPromptProgress, type StreamDeadline } from "../llamaStreamDeadline.ts";
 import { fetchLoopbackWithRetry } from "../openaiBackend.ts";
 import {
@@ -16,7 +17,9 @@ import {
 } from "../sharedToolLoop.ts";
 import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
 import { parseCbEvalResidualTelemetry } from "../whiteBoxProbes.ts";
+import { chatSlotOf } from "./chatSlot.ts";
 import {
+  CHAT_SLOT_ID,
   DEFAULT_LLAMA_REPEAT_LAST_N,
   DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -27,6 +30,8 @@ import {
   type PostChatCompletionOptions,
   type RunningConnection,
   type WordLogitBias,
+  type StepMetricsCapture,
+  type StepThinking,
 } from "./types.ts";
 import {
   buildThinkingChatTemplateKwargs,
@@ -359,6 +364,69 @@ export async function postChatCompletionRequest(
   return res;
 }
 
+/** To be filled in by the step it is given to. */
+export function newStepMetrics(conn: RunningConnection): StepMetricsCapture {
+  return {
+    slotId: CHAT_SLOT_ID,
+    enableThinking: false,
+    ttftMs: null,
+    timings: null,
+    specType: conn.activeSpecType,
+    specAcceptanceRate: null,
+    specAutoDisabled: false,
+    slot0Flushed: false,
+  };
+}
+
+function stepThinks(
+  conn: RunningConnection,
+  step: Pick<ManagedLlamaChatStepInput, "options" | "forceDisableThinking">,
+): boolean {
+  return (
+    step.forceDisableThinking !== true &&
+    (extractThoughtTokensBudget(step.options.budgets) ?? 0) > 0 &&
+    conn.modelSupportsThinking
+  );
+}
+
+/** What to send another step with for it to go on from this one. */
+export function thinkingOf({
+  options,
+  forceDisableThinking,
+}: Pick<ManagedLlamaChatStepInput, "options" | "forceDisableThinking">): StepThinking {
+  const { budgets, ttcTier, preferredSlotId } = options;
+  return {
+    budgets: forceDisableThinking === true ? { thoughtTokens: 0 } : budgets,
+    ttcTier,
+    preferredSlotId,
+  };
+}
+
+/**
+ * The slot a step of a conversation goes to: slot 0, except where thinking changes the start of
+ * the prompt, which would make every change of it read the whole prompt again.
+ */
+export function chatStepSlot(
+  guard: Slot0ThinkingFlushGuard,
+  conn: RunningConnection,
+  step: Pick<ManagedLlamaChatStepInput, "model" | "options" | "forceDisableThinking">,
+): number {
+  const modelHint = `${conn.modelId} ${conn.modelPath}${step.model ? ` ${step.model}` : ""}`;
+  const enableThinking = stepThinks(conn, step);
+  if (isEffortInSystemPrefixModel(modelHint)) guard.preArmEffortPrefixIsolation();
+  if (conn.parallelSlots >= 2) {
+    if (step.options.preferredSlotId === 1) return 1;
+    const shiftsSystemPrefix = doesThinkingStepShiftSystemPrefix({
+      modelHint,
+      enableThinking,
+      thoughtTokens: extractThoughtTokensBudget(step.options.budgets),
+      ttcTier: step.options.ttcTier,
+    });
+    if (shiftsSystemPrefix && guard.snapshot().policy !== "shared-slot0") return 1;
+  }
+  return guard.selectSlotForStep(enableThinking, conn.parallelSlots);
+}
+
 /**
  * Executes a single streaming or JSON chat step on slot 0 (`id_slot: 0`, `cache_prompt: true`),
  * honoring `budgets.thoughtTokens` when the model supports thinking, translating `tokenBias` /
@@ -371,30 +439,11 @@ export async function executeManagedLlamaChatStep(
   input: ManagedLlamaChatStepInput,
 ): Promise<SharedModelStepResult> {
   const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
-  const enableThinking =
-    input.forceDisableThinking !== true &&
-    requestedThoughtTokens !== null &&
-    requestedThoughtTokens > 0 &&
-    conn.modelSupportsThinking;
+  const enableThinking = stepThinks(conn, input);
   const modelHint = `${conn.modelId} ${conn.modelPath}${input.model ? ` ${input.model}` : ""}`;
   const modelEmitsThinking = enableThinking || isAlwaysThinkingTemplateModel(modelHint);
-  if (isEffortInSystemPrefixModel(modelHint)) {
-    host.slot0FlushGuard.preArmEffortPrefixIsolation();
-  }
-  const shiftsSystemPrefix = doesThinkingStepShiftSystemPrefix({
-    modelHint,
-    enableThinking,
-    thoughtTokens: requestedThoughtTokens,
-    ttcTier: input.options.ttcTier,
-  });
-  const stepSlotId =
-    input.options.preferredSlotId === 1 && conn.parallelSlots >= 2
-      ? 1
-      : shiftsSystemPrefix &&
-          conn.parallelSlots >= 2 &&
-          host.slot0FlushGuard.snapshot().policy !== "shared-slot0"
-        ? 1
-        : host.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
+  const noToolAllowed = input.tools.length === 0 || input.toolChoice === "none";
+  const stepSlotId = chatStepSlot(host.slot0FlushGuard, conn, input);
   const stepStartedAt = performance.now();
   if (input.captureStepMetrics) {
     input.captureStepMetrics.slotId = stepSlotId;
@@ -412,6 +461,18 @@ export async function executeManagedLlamaChatStep(
       cacheN: timings?.cacheN ?? null,
       promptN: timings?.promptN ?? null,
       prefixFingerprint: input.prefixFingerprint ?? null,
+    });
+    const { cacheN = null, promptN = null, predictedN = null } = timings ?? {};
+    chatSlotOf(conn).noteStep({
+      slotId: stepSlotId,
+      messages: input.messages,
+      tools: input.tools,
+      tokens:
+        cacheN !== null && promptN !== null
+          ? cacheN + promptN + (predictedN ?? 0)
+          : estimateWireTokens(input.messages, input.tools),
+      thinking: thinkingOf(input),
+      ahead: input.beforeFirstMessage === true,
     });
     let specAcceptanceRate: number | null = null;
     if (
@@ -509,7 +570,10 @@ export async function executeManagedLlamaChatStep(
     } else if (input.options.maxParallelFunctionCalls === 1) {
       bodyPayload["parallel_tool_calls"] = false;
     }
-  } else if (
+  }
+  // The server takes a grammar beside tools only when none of them may be called.
+  if (
+    noToolAllowed &&
     !modelEmitsThinking &&
     typeof input.options.grammar === "string" &&
     input.options.grammar.trim().length > 0
@@ -696,7 +760,7 @@ export async function executeManagedLlamaChatStep(
     const nonStreamFinishReason =
       typeof data.choices?.[0]?.finish_reason === "string" ? data.choices[0].finish_reason : null;
     const attemptedToolWithoutTools =
-      input.tools.length === 0 &&
+      noToolAllowed &&
       (calls.length > 0 ||
         nonStreamFinishReason === "tool_calls" ||
         containsInlineToolCallMarkup(text));
@@ -983,14 +1047,14 @@ export async function executeManagedLlamaChatStep(
 
   const isPhantomToolErrorWithoutTools =
     streamErrorMessage !== null &&
-    input.tools.length === 0 &&
+    noToolAllowed &&
     /tool.?call|function|json\.exception/i.test(streamErrorMessage);
   if (streamErrorMessage !== null && !isPhantomToolErrorWithoutTools) {
     throw new Error(`llama-server stream error: ${streamErrorMessage}`);
   }
 
   const attemptedToolWithoutTools =
-    input.tools.length === 0 &&
+    noToolAllowed &&
     (toolCalls.length > 0 ||
       streamFinishReason === "tool_calls" ||
       isPhantomToolErrorWithoutTools ||

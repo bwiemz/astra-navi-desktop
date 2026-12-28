@@ -58,6 +58,8 @@ export interface KvAndSpeculativeCapabilities {
   supportsSpecDraftNMin?: boolean;
   /** True when `--spec-draft-p-min` / `--draft-p-min` is advertised. */
   supportsSpecDraftPMin?: boolean;
+  /** True when `--spec-draft-n-ubatch` (the draft's own micro-batch) is advertised. */
+  supportsSpecDraftNUbatch?: boolean;
   /** True when `--spec-draft-ngl` / `-ngld` / `--gpu-layers-draft` is advertised. */
   supportsSpecDraftNgl?: boolean;
   /** True when `--spec-draft-sampling {greedy,probabilistic}` lossless rejection sampling is advertised. */
@@ -110,6 +112,8 @@ export interface SpeculativeDecodingArgsInput {
   /** When true (b13559+ with `--kv-unified`), MTP keeps caller's `-np` instead of forcing `-np 1`. */
   allowParallelSlots?: boolean;
   draftModelPath?: string | null;
+  /** `-np` of the launch: every slot drafts in one batch, so it sizes the draft's micro-batch. */
+  parallelSlots?: number;
   capabilities?: Partial<KvAndSpeculativeCapabilities> | null;
   mtpDraftKvPrecision?: "f16" | "q8_0";
 }
@@ -118,6 +122,8 @@ export interface SpeculativeDecodingArgsResult {
   activeMode: SpeculativeDecodingMode;
   /** Effective upstream `--spec-type` token/chain (or `"none"` when disabled). */
   specTypeString?: string;
+  /** `--spec-draft-n-ubatch` among `cliArgs`; absent when the draft inherits the main `-ub`. */
+  draftUbatchSize?: number | null;
   cliArgs: string[];
   reason: string;
 }
@@ -337,6 +343,7 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
   const supportsSpecDraftNMin = hasCliHelpFlag(helpText, "--spec-draft-n-min");
   const supportsSpecDraftPMin =
     hasCliHelpFlag(helpText, "--spec-draft-p-min") || hasCliHelpFlag(helpText, "--draft-p-min");
+  const supportsSpecDraftNUbatch = hasCliHelpFlag(helpText, "--spec-draft-n-ubatch");
   const supportsSpecDraftNgl =
     hasCliHelpFlag(helpText, "--spec-draft-ngl") ||
     hasCliHelpFlag(helpText, "-ngld") ||
@@ -375,6 +382,7 @@ export function probeKvAndSpeculativeCapabilities(helpText: string): KvAndSpecul
     supportsSpecDraftNMax,
     supportsSpecDraftNMin,
     supportsSpecDraftPMin,
+    supportsSpecDraftNUbatch,
     supportsSpecDraftNgl,
     supportsSpecDraftSampling,
     supportsBatchSize,
@@ -511,6 +519,62 @@ export function isSafeDraftModelGgufPath(rawPath: string | null | undefined): ra
   return true;
 }
 
+/** The smallest micro-batch a DFlash draft is given; the size its VRAM was measured with. */
+export const DFLASH_DRAFT_MIN_UBATCH = 128;
+/** The draft lengths `resolveSpeculativeDecodingArgs` allows. */
+const MAX_DRAFT_TOKENS = 16;
+
+function clampDraftTokens(draftTokens: number | undefined): number {
+  return Math.min(MAX_DRAFT_TOKENS, Math.max(1, Math.trunc(draftTokens ?? 3)));
+}
+
+/**
+ * The micro-batch (`--spec-draft-n-ubatch`) a DFlash draft gets, or null when it keeps the main
+ * model's. Left alone, the draft's compute buffer grows with the main `-ub`, some 1.6 GiB at 1024
+ * for nothing. llama-server aborts when one draft step of all slots, `slots * (length + 1)`
+ * tokens, does not fit in it, so it is never below that; and never passed to a server whose
+ * `--help` does not list the flag, which would refuse to start.
+ */
+export function resolveDflashDraftUbatchSize(input: {
+  readonly specType: string | null | undefined;
+  readonly draftTokens: number | undefined;
+  readonly parallelSlots: number | undefined;
+  readonly capabilities: Partial<KvAndSpeculativeCapabilities> | null | undefined;
+}): number | null {
+  if (input.specType !== "draft-dflash" && input.specType !== "draft-dflash2") return null;
+  if (input.capabilities?.supportsSpecDraftNUbatch !== true) return null;
+  // Without the length flag the server keeps a length of its own: size for the longest.
+  const length =
+    input.capabilities.supportsSpecDraftNMax === false
+      ? MAX_DRAFT_TOKENS
+      : clampDraftTokens(input.draftTokens);
+  const slots = Math.max(1, Math.trunc(input.parallelSlots ?? 8));
+  return Math.max(DFLASH_DRAFT_MIN_UBATCH, slots * (length + 1));
+}
+
+/**
+ * How a launch would run a pinned draft, for `speculativeDraftVramGb`. Shared by the launcher and
+ * the hardware tuner, so that both admit the same drafts.
+ */
+export function pinnedDraftLaunchShape(
+  asset: { readonly specType: string; readonly recommendedDraftMax: number },
+  launch: {
+    readonly capabilities: Partial<KvAndSpeculativeCapabilities> | null | undefined;
+    readonly parallelSlots: number;
+    readonly draftTokens?: number;
+  },
+): { readonly draftUbatchSize: number | null; readonly parallelSlots: number } {
+  return {
+    draftUbatchSize: resolveDflashDraftUbatchSize({
+      specType: asset.specType,
+      draftTokens: launch.draftTokens ?? asset.recommendedDraftMax,
+      parallelSlots: launch.parallelSlots,
+      capabilities: launch.capabilities,
+    }),
+    parallelSlots: launch.parallelSlots,
+  };
+}
+
 /**
  * Synthesizes verified speculative decoding CLI flags for `llama-server`:
  * - EAGLE-3: `--spec-type draft-eagle3 --spec-draft-n-max N -md <draftModelPath>`
@@ -523,7 +587,7 @@ export function resolveSpeculativeDecodingArgs(
   input: SpeculativeDecodingArgsInput,
 ): SpeculativeDecodingArgsResult {
   const caps = input.capabilities ?? null;
-  const nMax = Math.min(16, Math.max(1, Math.trunc(input.draftTokens ?? 3)));
+  const nMax = clampDraftTokens(input.draftTokens);
   const nMin =
     typeof input.draftTokensMin === "number" &&
     Number.isFinite(input.draftTokensMin) &&
@@ -676,9 +740,17 @@ export function resolveSpeculativeDecodingArgs(
         : requestedType;
     const args = ["--spec-type", effectiveType, "-md", rawDraftPath];
     appendOptionalDraftTuningArgs(args);
+    const draftUbatch = resolveDflashDraftUbatchSize({
+      specType: effectiveType,
+      draftTokens: nMax,
+      parallelSlots: input.parallelSlots,
+      capabilities: caps,
+    });
+    if (draftUbatch !== null) args.push("--spec-draft-n-ubatch", String(draftUbatch));
     return {
       activeMode: effectiveType,
       specTypeString: effectiveType,
+      draftUbatchSize: draftUbatch,
       cliArgs: args,
       reason: `DFlash block-diffusion speculative decoding enabled (--spec-type ${effectiveType}, n_max=${nMax}).`,
     };

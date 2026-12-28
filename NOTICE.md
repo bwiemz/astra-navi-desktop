@@ -3,7 +3,7 @@
 ## Codebase & Bundled Character License
 
 - **Core Codebase & Evaluation Suite:** Licensed under the **MIT License** ([LICENSE](LICENSE)). Open-core, local-first, and independent.
-- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
+- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), and still pictures rendered from it in `assets/models/ai-navigator-pictures/` under the same license file, excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
 
 ## Bring-Your-Own VRM, MMD & 2D Sprite Models
 
@@ -79,11 +79,11 @@ All direct production npm packages, native helpers, and optional runtimes redist
 
 ## System Integrations & Companion Apps
 
-Working inside other programs uses the desktop's own accessibility service (AT-SPI2 / `hands.py` / `linux-hands` on Linux, Win32 / UI Automation via `hands/win-hands-native/` on Windows, and JXA / `AXUIElement` on macOS). The phone link uses KDE Connect or Astra's local LAN Station. The Station page served to paired home devices contains no character art and never serves the 3D character model: the model stays in its local bundle on the PC, and its self-signed ECDSA P-256 TLS certificate is generated locally with OpenSSL or Astra Navi's built-in pure-Node RFC 5280 fallback (`src/core/selfSignedCert.ts`) when OpenSSL is not installed.
+Working inside other programs uses the desktop's own accessibility service (AT-SPI2 / `hands.py` / `linux-hands` on Linux, Win32 / UI Automation via `hands/win-hands-native/` on Windows, and JXA / `AXUIElement` on macOS). The phone link uses KDE Connect or Astra's local LAN Station. The Station page itself contains no character art. Still pictures (WebP) of the bundled Astra Navi, rendered from her model, are served by the Station only to a device that is paired and signed in, with the same checks as its other private data: never on the pairing or sign-in page, never to an unknown device on the network, and at no public address. While the user runs an imported character, no picture of it, and none of the bundled one, is sent, and the phone shows a drawn portrait. The phone may keep the pictures in the page's memory; they are removed when the pairing is forgotten. The model file, its textures and its animations are never sent: they stay in their local bundle on the PC. The Station's self-signed ECDSA P-256 TLS certificate is generated locally with OpenSSL or Astra Navi's built-in pure-Node RFC 5280 fallback (`src/core/selfSignedCert.ts`) when OpenSSL is not installed.
 
 Reaching the user's other machines uses OpenSSH as installed on the computer. Per-host ED25519 keys are generated on the user's computer and never leave it.
 
-The Android app (`app.astranavi.station`, built by `scripts/build-android.sh`) is compiled with OpenJDK (Eclipse Temurin) and Google's Android build tools (`scripts/setup-android.sh`, subject to the Android SDK License), contains no character art or LLM weights, and communicates only with the user's paired Station over HTTPS pinned to its full SHA-256 certificate fingerprint.
+The Android app (`app.astranavi.station`, built by `scripts/build-android.sh`) is compiled with OpenJDK (Eclipse Temurin) and Google's Android build tools (`scripts/setup-android.sh`, subject to the Android SDK License), contains no pictures of the character and no LLM weights (its web view shows the Station page, with the pictures described above, once it is paired and signed in), and communicates only with the user's paired Station over HTTPS pinned to its full SHA-256 certificate fingerprint.
 
 ## Public Knowledge Lookups
 

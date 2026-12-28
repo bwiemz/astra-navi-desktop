@@ -13,12 +13,9 @@ import {
   type LocalServerDiscoveryResult,
   type LocalServerKind,
 } from "../../core/localServerDiscovery.ts";
-import { dataDir, modelsDir, supportBundlesDir } from "../../core/paths.ts";
+import { dataDir, supportBundlesDir } from "../../core/paths.ts";
 import { collectConfigRedactionLists } from "../../core/supportBundle.ts";
-import {
-  TwoStageOnboardingManager,
-  type TwoStageOnboardingSnapshot,
-} from "../../core/twoStageOnboarding.ts";
+import type { TwoStageOnboardingSnapshot } from "../../core/twoStageOnboarding.ts";
 import type { AiReportCategory } from "../../core/aiReport.ts";
 import type { HardwareRecommendationView, SettingsView } from "../../shared/settings.ts";
 import type {
@@ -29,6 +26,8 @@ import type {
   BindLocalServerResult,
   TwoStageWarmupStartRequest,
 } from "../../shared/v61OnboardingShippingIpc.ts";
+import type { BrainDownloadAction } from "../../shared/brainDownload.ts";
+import { brainDownloadDoor } from "../brainDownloadDoor.ts";
 import { openSanitizedExternalUrl } from "../desktopIpc.ts";
 import type { SettingsIpcDeps } from "../settingsIpc.ts";
 
@@ -37,7 +36,8 @@ import type { SettingsIpcDeps } from "../settingsIpc.ts";
  *   - Hardware-Fit Badge (`onboarding:hardware-fit`)
  *   - Strictly Loopback (`127.0.0.1`) Local Server Auto-Discovery (`onboarding:discover-local-servers`)
  *     & explicit user-click bind (`onboarding:bind-local-server`)
- *   - Two-Stage `< 90s` Instant-Warmup Pipeline (`onboarding:two-stage-*`)
+ *   - A small brain first and the better one after it (`onboarding:two-stage-*`), fetched by the
+ *     one owner of her brain's download (`core/engine/brainDownloads.ts`)
  *   - Unified "Review & Share Beta Report" Drawer (`beta-report:preview` / `save` / `open-github-issue`)
  *
  * Security & Cold-Boot Invariants:
@@ -55,7 +55,6 @@ export const ONBOARDING_SHIPPING_IPC_CHANNELS = {
   twoStagePause: "onboarding:two-stage-pause",
   twoStageResume: "onboarding:two-stage-resume",
   twoStageCancel: "onboarding:two-stage-cancel",
-  twoStageProgress: "onboarding:two-stage-progress",
   betaReportPreview: "beta-report:preview",
   betaReportSave: "beta-report:save",
   betaReportOpenGithub: "beta-report:open-github-issue",
@@ -70,9 +69,7 @@ export interface OnboardingShippingIpcDeps {
   readonly settingsView: () => SettingsView;
   readonly probeHardware: (force: boolean) => Promise<HardwareRecommendationView>;
   readonly stationUsername: () => string | null;
-  readonly sendToSettingsWindow: (channel: string, payload: unknown) => void;
   readonly discoverFetch?: typeof fetch;
-  readonly twoStageManager?: TwoStageOnboardingManager;
 }
 
 const VALID_SERVER_KINDS = new Set<LocalServerKind>(["ollama", "lm-studio", "llama-server"]);
@@ -94,25 +91,15 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
     settingsView,
     probeHardware,
     stationUsername,
-    sendToSettingsWindow,
   } = ctx;
+  const askDownload = brainDownloadDoor(deps);
 
   let latestDiscoveryReachable = false;
   let latestBetaReportPreview: UnifiedBetaReportPreview | null = null;
 
-  const twoStageManager =
-    ctx.twoStageManager ??
-    new TwoStageOnboardingManager({
-      modelsDir: modelsDir(),
-      onProgress: (snapshot) => {
-        sendToSettingsWindow(ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageProgress, snapshot);
-      },
-      onActivateModel: async (model) => {
-        if (model.stage === 2 && model.id) {
-          deps.chooseBrain(model.id);
-        }
-      },
-    });
+  /** The two parts of the download; null while her engine runs in the daemon. */
+  const bothParts = (): TwoStageOnboardingSnapshot | null =>
+    deps.engine()?.brainDownloads.snapshot() ?? null;
 
   // 1. Visual Hardware-Fit Badge (strictly local math, zero network)
   ipcMain.handle(
@@ -181,14 +168,11 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
             baseUrl: patch.inference.baseUrl,
             model: patch.inference.model,
           },
+          brainOnItsWay: null,
         });
         await deps.onInferenceChanged?.();
-        const twoStage = twoStageManager.markLocalServerBound({
-          serverId: patch.inference.preset,
-          label: patch.inference.preset,
-          baseUrl: patch.inference.baseUrl,
-          model: patch.inference.model,
-        });
+        // She answers from there now: no brain is fetched for her any more.
+        await askDownload("cancel").catch(() => undefined);
         return {
           ok: true,
           boundServer: {
@@ -197,7 +181,6 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
             model: patch.inference.model,
           },
           view: settingsView(),
-          twoStage,
         };
       } catch (error) {
         return {
@@ -208,66 +191,34 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): v
     },
   );
 
-  // 4. Two-Stage Instant-Warmup Pipeline Controls (zero cold-boot network; explicit start ONLY)
-  ipcMain.handle(
-    ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageStatus,
-    (event): TwoStageOnboardingSnapshot => {
-      assertSettingsWindow(event);
-      return twoStageManager.getSnapshot();
-    },
-  );
-
+  // 4. A small brain first, so that he can talk to her sooner (network only after his press)
   ipcMain.handle(
     ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageStart,
-    async (event, rawReq?: unknown): Promise<TwoStageOnboardingSnapshot> => {
+    async (event, rawReq?: unknown): Promise<TwoStageOnboardingSnapshot | null> => {
       assertSettingsWindow(event);
       assertDataUnlocked("start two-stage model warmup");
       const req = (rawReq && typeof rawReq === "object"
         ? rawReq
         : {}) as Partial<TwoStageWarmupStartRequest>;
-      let totalVramBytes: number | null = null;
-      try {
-        const hw = await probeHardware(false);
-        totalVramBytes = Math.round(hw.totalVramGb * GIB);
-      } catch {
-        // Fallback to auto tier when hardware probe fails.
-      }
-      // Fire background pipeline without blocking IPC response forever; emit live snapshots.
-      void twoStageManager
-        .start({
-          primaryTier: typeof req.primaryTier === "string" ? req.primaryTier : "auto",
-          totalVramBytes,
-        })
-        .catch(() => undefined);
-      return twoStageManager.getSnapshot();
+      const tier = typeof req.primaryTier === "string" ? req.primaryTier : "auto";
+      await askDownload("download", { tier, sooner: true });
+      return bothParts();
     },
   );
-
-  ipcMain.handle(
-    ONBOARDING_SHIPPING_IPC_CHANNELS.twoStagePause,
-    (event): TwoStageOnboardingSnapshot => {
+  const same: readonly (readonly [channel: string, action: BrainDownloadAction])[] = [
+    [ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageStatus, "status"],
+    [ONBOARDING_SHIPPING_IPC_CHANNELS.twoStagePause, "pause"],
+    [ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageResume, "resume"],
+    [ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageCancel, "cancel"],
+  ];
+  for (const [channel, action] of same) {
+    ipcMain.handle(channel, async (event): Promise<TwoStageOnboardingSnapshot | null> => {
       assertSettingsWindow(event);
-      return twoStageManager.pause();
-    },
-  );
-
-  ipcMain.handle(
-    ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageResume,
-    (event): TwoStageOnboardingSnapshot => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("resume two-stage model warmup");
-      void twoStageManager.resume().catch(() => undefined);
-      return twoStageManager.getSnapshot();
-    },
-  );
-
-  ipcMain.handle(
-    ONBOARDING_SHIPPING_IPC_CHANNELS.twoStageCancel,
-    (event): TwoStageOnboardingSnapshot => {
-      assertSettingsWindow(event);
-      return twoStageManager.cancel();
-    },
-  );
+      if (action === "resume") assertDataUnlocked("resume two-stage model warmup");
+      await askDownload(action);
+      return bothParts();
+    });
+  }
 
   // 5. Unified "Review & Share Beta Report" Drawer (read-only preview -> explicit save / GitHub link)
   ipcMain.handle(

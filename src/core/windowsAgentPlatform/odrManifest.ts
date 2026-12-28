@@ -22,6 +22,7 @@
 import { lstat, mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import {
   DEFAULT_ODR_OUTBOUND_SERVER_ID,
   ODR_APP_EXTENSION_NAME,
@@ -133,7 +134,7 @@ const FORBIDDEN_SHELL_COMMANDS = new Set([
 const SECRET_PATTERN_RE =
   /(?:astra_tok_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{12,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,})/;
 
-const OdrStaticToolSchema = z.object({
+const OdrStaticToolSchema = lazySchema(() => z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
   description: z.string().min(1).max(300),
   inputSchema: z.record(z.string(), z.unknown()),
@@ -141,9 +142,9 @@ const OdrStaticToolSchema = z.object({
     readOnlyHint: z.literal(true),
     destructiveHint: z.literal(false),
   }),
-});
+}));
 
-export const OdrServerManifestSchema = z
+export const OdrServerManifestSchema = lazySchema(() => z
   .object({
     $schema: z.string().url().optional(),
     manifest_version: z.enum(["0.1", "0.2", "0.3"]),
@@ -271,7 +272,7 @@ export const OdrServerManifestSchema = z
         }
       }
     }
-  });
+  }));
 
 export type OdrServerManifest = z.infer<typeof OdrServerManifestSchema>;
 
@@ -436,8 +437,8 @@ export function buildAstraOdrManifest(
   const note = useLocal
     ? "Local manifest mode ready. Register with `odr.exe mcp add <manifest-path>` or bundle in MSIX under com.microsoft.windows.ai.mcpServer."
     : outboundMcpReady
-      ? `Loopback outbound MCP HTTP server is ready at ${endpoint}. Bearer tokens are never written to ODR manifests; configure client auth separately in Settings -> Listeners.`
-      : `Enable Settings -> Listeners -> Outbound MCP Server with a 32+ character bearer token before registering ${endpoint} in Windows ODR. Bearer tokens are never embedded in this manifest.`;
+      ? `Loopback outbound MCP HTTP server is ready at ${endpoint}. Bearer tokens are never written to ODR manifests; configure client auth separately in Settings -> Add-ons & connections -> Local & LAN Listeners.`
+      : `Turn on the outbound MCP server in Settings -> Add-ons & connections -> Local & LAN Listeners with a 32+ character bearer token before registering ${endpoint} in Windows ODR. Bearer tokens are never embedded in this manifest.`;
 
   return {
     ok: true,
@@ -650,7 +651,7 @@ export async function registerAstraInOdr(
         serverId,
         packagedMsix: probe.packagedMsix,
         detail:
-          "Enable Astra's outbound MCP HTTP listener (with a 32+ char bearer token) in Settings -> Listeners before registering its loopback URI in Windows ODR.",
+          "Enable Astra's outbound MCP HTTP listener (with a 32+ char bearer token) in Settings -> Add-ons & connections -> Local & LAN Listeners before registering its loopback URI in Windows ODR.",
       };
     }
     const endpoint = formatLoopbackMcpEndpoint(options.mcpHost ?? "127.0.0.1", options.mcpPort ?? 47823);
@@ -682,7 +683,7 @@ export async function registerAstraInOdr(
       packagedMsix: probe.packagedMsix,
       commandPreview,
       detail: isOdrFeatureDisabledError(msg)
-        ? "Windows Experimental agentic features are disabled. Turn them on in Settings -> System -> AI components."
+        ? "Windows Experimental agentic features are disabled. Turn them on in Windows Settings -> System -> AI components."
         : `odr.exe mcp add failed: ${msg.slice(0, 260)}`,
     };
   }

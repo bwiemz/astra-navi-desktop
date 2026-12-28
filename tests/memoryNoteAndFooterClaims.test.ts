@@ -131,15 +131,15 @@ describe("CLM-46: the Settings memory note and footer", () => {
 
   it("tells the user her notes are stored on this computer and withheld from cloud prompts by default", () => {
     const memorySection = page.querySelector("#sec-memory");
-    expect(memorySection?.querySelector("h2")?.shownText).toBe("Her memory (local & editable)");
+    expect(memorySection?.querySelector("h2")?.shownText).toBe("What she remembers");
     expect(memorySection?.querySelector("p.note")?.shownText).toBe(
-      "You own every note she remembers — stored locally on this computer and withheld from cloud prompts by default. Pin key facts to keep them at the top of her prompt, correct any mistake inline, forget anything, or click Why? to see where a memory came from.",
+      "Her notes are stored on this computer and withheld from online services by default. Pin, correct or forget any of them. Why? shows where one came from.",
     );
   });
 
   it("says in the footer that inference stays on the computer unless a LAN or cloud provider is opted into", () => {
     // The page footer (the setup wizard has a footer of its own, for its buttons).
-    const footers = page.querySelectorAll("body > footer");
+    const footers = page.querySelectorAll("main > footer");
     expect(footers).toHaveLength(1);
     expect(footers[0]?.shownText).toBe(
       "Astra Navi Desktop — Open-source, local-first AI companion. Inference stays on your computer unless you opt into a LAN or cloud provider.",

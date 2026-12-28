@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Layers, not insets: a switch takes the insets of its thumb for room the thumb may leave. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true">
+        <layer-list>
+            <item android:bottom="4dp" android:left="4dp" android:right="4dp" android:top="4dp">
+                <shape android:shape="oval">
+                    <solid android:color="@color/on_sky" />
+                    <size android:width="20dp" android:height="20dp" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item>
+        <layer-list>
+            <item android:bottom="7dp" android:left="7dp" android:right="7dp" android:top="7dp">
+                <shape android:shape="oval">
+                    <solid android:color="@color/field_line" />
+                    <size android:width="14dp" android:height="14dp" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+</selector>

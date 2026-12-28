@@ -16,6 +16,9 @@ import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSec
 
 export const SUBTITLES_WINDOW_TITLE = "Astra Navi Subtitles";
 
+/** Hidden this long, the window is closed: it keeps a process of its own, and is soon made again. */
+const IDLE_TEARDOWN_MS = 60_000;
+
 export interface SubtitlesOverlayTarget {
   readonly backend: LiveSubtitlesOverlayBackend;
   readonly visible: boolean;
@@ -31,6 +34,8 @@ export interface SubtitlesOverlayWindowOptions {
   appOrigin: string;
   linuxDesktopEnv: LinuxDesktopEnvironment | null;
   onVisibilityChanged?(visible: boolean, rect: LiveSubtitlesRect | null): void;
+  /** How long the hidden window is kept for the next subtitles (tests shorten it). */
+  idleTeardownMs?: number;
 }
 
 const EMPTY_OFF_PAYLOAD: LiveSubtitlesOverlayPayload = {
@@ -48,7 +53,8 @@ const EMPTY_OFF_PAYLOAD: LiveSubtitlesOverlayPayload = {
  * (`setIgnoreMouseEvents(true, { forward: true })`) Electron overlay window for live subtitles.
  *
  * Security & desktop invariants:
- * - Lazy-created ONLY when live subtitles are actively enabled (zero windows on default boot).
+ * - Lazy-created ONLY when live subtitles are actively enabled (zero windows on default boot),
+ *   and closed again once they have been off for a minute.
  * - Uses `buildHardenedWebPreferences`, strict CSP (`subtitles.html`), read-only preload, and
  *   `attachNavigationGuards` locked to `["/subtitles.html"]`.
  * - Never calls `.show()` or `.focus()` — strictly `.showInactive()` for zero focus theft.
@@ -66,6 +72,7 @@ export class SubtitlesOverlayWindow implements SubtitlesOverlayTarget {
   private disposed = false;
   private shown = false;
   private lastRect: LiveSubtitlesRect | null = null;
+  private closeTimer: NodeJS.Timeout | null = null;
   private latestPayload: LiveSubtitlesOverlayPayload = { ...EMPTY_OFF_PAYLOAD };
 
   readonly backend: LiveSubtitlesOverlayBackend;
@@ -106,6 +113,7 @@ export class SubtitlesOverlayWindow implements SubtitlesOverlayTarget {
 
   async ensureVisible(payload: LiveSubtitlesOverlayPayload): Promise<void> {
     if (this.disposed) return;
+    this.keepWindow();
     this.registerIpc();
     this.latestPayload = this.clonePayload(payload);
 
@@ -154,6 +162,12 @@ export class SubtitlesOverlayWindow implements SubtitlesOverlayTarget {
     if (this.window && !this.window.isDestroyed()) {
       this.sendPayload(this.window, this.latestPayload);
       this.window.hide();
+      this.keepWindow();
+      this.closeTimer = setTimeout(
+        () => this.destroyWindow(),
+        this.options.idleTeardownMs ?? IDLE_TEARDOWN_MS,
+      );
+      this.closeTimer.unref();
     }
     await this.uninstallKwinAnchor();
     if (wasShown) {
@@ -166,6 +180,17 @@ export class SubtitlesOverlayWindow implements SubtitlesOverlayTarget {
     this.disposed = true;
     this.shown = false;
     this.latestPayload = { ...EMPTY_OFF_PAYLOAD };
+    this.keepWindow();
+    this.destroyWindow();
+    await this.uninstallKwinAnchor();
+  }
+
+  private keepWindow(): void {
+    if (this.closeTimer) clearTimeout(this.closeTimer);
+    this.closeTimer = null;
+  }
+
+  private destroyWindow(): void {
     const win = this.window;
     this.window = null;
     this.windowReady = false;
@@ -176,7 +201,6 @@ export class SubtitlesOverlayWindow implements SubtitlesOverlayTarget {
         // already destroyed
       }
     }
-    await this.uninstallKwinAnchor();
   }
 
   private clonePayload(payload: LiveSubtitlesOverlayPayload): LiveSubtitlesOverlayPayload {

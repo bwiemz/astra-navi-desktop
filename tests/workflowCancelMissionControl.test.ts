@@ -162,7 +162,7 @@ describe("Mission Control's Stop for a workflow run", () => {
         [...container.querySelectorAll("button")].find((b) => b.textContent === label),
         label,
       );
-    const run = button("Run Script");
+    const run = button("Run it now");
     const stop = button("Stop");
     expect(stop.disabled).toBe(true);
     run.click();

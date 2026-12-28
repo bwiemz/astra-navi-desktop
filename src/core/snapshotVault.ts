@@ -10,6 +10,7 @@ import {
   readFileNoFollowSync,
 } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
+import { textInTurns } from "./snapshotUndo/turns.ts";
 
 /**
  * The undo copies she keeps of the user's files (`snapshots/`), sealed.
@@ -421,14 +422,19 @@ export class SnapshotVault {
     let sizeBytes = 0;
     let pieces = 0;
     try {
-      if (!(await handle.stat()).isFile()) {
+      const info = await handle.stat();
+      if (!info.isFile()) {
         throw new Error("Snapshot refused: the target is not a regular file.");
       }
-      const buffer = Buffer.allocUnsafe(PIECE_BYTES);
+      // One byte more than it holds shows its end; it takes a whole piece's room if it grew.
+      let buffer = Buffer.allocUnsafe(Math.min(info.size + 1, PIECE_BYTES));
       for (;;) {
         let filled = 0;
         while (filled < PIECE_BYTES) {
-          const { bytesRead } = await handle.read(buffer, filled, PIECE_BYTES - filled, null);
+          if (filled === buffer.length) {
+            buffer = Buffer.concat([buffer], PIECE_BYTES);
+          }
+          const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, null);
           if (bytesRead === 0) break;
           filled += bytesRead;
         }
@@ -445,6 +451,14 @@ export class SnapshotVault {
         pieces += 1;
         if (filled < PIECE_BYTES) break;
       }
+    } catch (error) {
+      // Half a copy is of no use, and what it takes is missing for the next one on a full disk.
+      for (let index = 0; index <= pieces; index += 1) {
+        await rm(this.piecePath(snapshotDir, backupRelPath, index), { force: true }).catch(
+          () => undefined,
+        );
+      }
+      throw error;
     } finally {
       await handle.close().catch(() => undefined);
     }
@@ -521,7 +535,8 @@ export class SnapshotVault {
   }
 
   async writeManifest(snapshotDir: string, dirName: string, record: unknown): Promise<void> {
-    const envelope = this.sealer.seal(JSON.stringify(record), `snapshot:${dirName}:manifest`);
+    const text = (await textInTurns(record)) ?? "";
+    const envelope = this.sealer.seal(text, `snapshot:${dirName}:manifest`);
     await writePrivateAtomic(
       join(snapshotDir, SNAPSHOT_MANIFEST_FILE),
       Buffer.from(JSON.stringify(envelope), "utf8"),

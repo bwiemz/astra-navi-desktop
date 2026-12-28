@@ -13,13 +13,18 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
     @Published public private(set) var isRecording = false
     @Published public private(set) var isSpeaking = false
     @Published public private(set) var lastError: String?
+    /// Called when a recording reached its longest time and ended by itself.
+    public var onTimeUp: (@MainActor () -> Void)?
 
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
     private let synthesizer = AVSpeechSynthesizer()
+    /// What she is saying at the moment.
+    private var utterance: AVSpeechUtterance?
 
     public override init() {
         super.init()
+        synthesizer.delegate = self
     }
 
     public func requestMicrophonePermission() async -> Bool {
@@ -33,9 +38,10 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
     /// Starts recording 16 kHz mono 16-bit PCM WAV to a temporary file.
     public func startRecording() async -> Bool {
         guard !isRecording else { return true }
+        stopSpeaking()
         let allowed = await requestMicrophonePermission()
         guard allowed else {
-            lastError = "Microphone permission denied on Apple Watch."
+            lastError = "Astra may not use the microphone. Allow it in the watch's Settings."
             return false
         }
 
@@ -55,10 +61,12 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
                 AVLinearPCMIsFloatKey: false,
             ]
             let rec = try AVAudioRecorder(url: fileURL, settings: settings)
+            rec.delegate = self
             rec.prepareToRecord()
             // Cap recording duration at 60 seconds (~1.92 MiB at 16 kHz mono 16-bit PCM).
             guard rec.record(forDuration: 60.0) else {
-                lastError = "Could not start Apple Watch microphone."
+                lastError = "The microphone didn't start. Try again."
+                giveSoundBack()
                 return false
             }
             recorder = rec
@@ -67,7 +75,8 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
             lastError = nil
             return true
         } catch {
-            lastError = error.localizedDescription
+            lastError = "The microphone didn't start. Try again."
+            giveSoundBack()
             return false
         }
     }
@@ -81,6 +90,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
         rec.stop()
         recorder = nil
         isRecording = false
+        giveSoundBack()
 
         guard let url = recordingURL else { return nil }
         recordingURL = nil
@@ -90,7 +100,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
               !data.isEmpty,
               data.count <= StationRequests.maxVoiceBytes
         else {
-            lastError = "Recording empty or exceeded 2 MiB limit."
+            lastError = "Nothing was heard. Try again."
             return nil
         }
         return data
@@ -99,19 +109,60 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
     /// Reads Astra's short Push-to-Talk reply aloud through the Apple Watch speaker/AirPods.
     public func speakReply(_ text: String) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        guard !clean.isEmpty, !isRecording else { return }
+        stopSpeaking()
+        // The category of a recording is heard in Silent Mode too. This one is not.
+        try? AVAudioSession.sharedInstance().setCategory(.soloAmbient)
         let utterance = AVSpeechUtterance(string: String(clean.prefix(400)))
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        self.utterance = utterance
         isSpeaking = true
         synthesizer.speak(utterance)
     }
 
     public func stopSpeaking() {
+        guard utterance != nil else { return }
         synthesizer.stopSpeaking(at: .immediate)
+        speakingEnded()
+    }
+
+    private func speakingEnded() {
+        utterance = nil
         isSpeaking = false
+        giveSoundBack()
+    }
+
+    /// The end of an earlier answer says nothing about the one that is being read now.
+    private func speakingEnded(_ which: ObjectIdentifier) {
+        guard let utterance, ObjectIdentifier(utterance) == which else { return }
+        speakingEnded()
+    }
+
+    /// Music that was turned down or stopped for the two of them comes back.
+    private func giveSoundBack() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func recordingEnded(_ which: ObjectIdentifier) {
+        guard isRecording, let recorder, ObjectIdentifier(recorder) == which else { return }
+        onTimeUp?()
+    }
+}
+
+extension WatchAudioBridge: AVAudioRecorderDelegate {
+    nonisolated public func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        let which = ObjectIdentifier(recorder)
+        Task { @MainActor [weak self] in self?.recordingEnded(which) }
+    }
+}
+
+extension WatchAudioBridge: AVSpeechSynthesizerDelegate {
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance
+    ) {
+        let which = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in self?.speakingEnded(which) }
     }
 }
 #endif

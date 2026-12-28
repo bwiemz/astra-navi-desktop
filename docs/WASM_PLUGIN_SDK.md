@@ -112,7 +112,7 @@ Astra enforces three fail-closed trust tiers for WASM plugins (`src/core/communi
    ```bash
    sha256sum plugin.wasm manifest.json
    ```
-2. Pin `pluginId`, `entrySha256`, and `manifestSha256` from your PC-local Settings -> Plugins UI (or daemon RPC `plugins.devUnsigned.pin` with `callerOrigin: "pc-local"`).
+2. Pin `pluginId`, `entrySha256`, and `manifestSha256` from your PC-local Settings -> Advanced -> Add-ons & connections UI (or daemon RPC `plugins.devUnsigned.pin` with `callerOrigin: "pc-local"`).
 3. Any 1-byte modification to `plugin.wasm` or `manifest.json` immediately invalidates the pin until explicitly re-pinned. Attempting to declare `read_web`, `connect_mcp`, `mcpServer`, `endpointHost`, `network`, `hosts`, `secrets`, `env`, `http`, or `ws` fails closed with `DEV_UNSIGNED_CAPABILITY_LOCKED`.
 
 ### Community Publisher Ed25519 Enrollment & Revocation

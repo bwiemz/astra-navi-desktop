@@ -71,8 +71,12 @@ final class StationCredentialStoreTests: XCTestCase {
         XCTAssertEqual(after.session, fixture.session)
         XCTAssertEqual(after.pin.hex, fixture.certificateSha256)
         XCTAssertEqual(after.address, StationAddress(fixture.address))
-        // The token is kept in the secret store; the session is not kept anywhere.
-        XCTAssertEqual(secrets.read(StationCredentialStore.deviceTokenName), fixture.deviceToken)
+        // The token is kept in the secret store, with the PC it is for; the session is not kept
+        // anywhere.
+        XCTAssertEqual(
+            secrets.read(StationCredentialStore.deviceTokenName),
+            "\(fixture.certificateSha256) \(fixture.deviceToken)"
+        )
 
         // Signing out drops the session and keeps the pairing.
         await store.take(StationPageBridge.HandOver.signedOut)
@@ -89,7 +93,9 @@ final class StationCredentialStoreTests: XCTestCase {
 
     func testNothingIsSentWithUnlessThereIsAnAddressAPinAndAToken() async throws {
         let fixture = try ProtocolFixture.load()
-        let secrets = InMemorySecretStore([StationCredentialStore.deviceTokenName: fixture.deviceToken])
+        let secrets = InMemorySecretStore([
+            StationCredentialStore.deviceTokenName: "\(fixture.certificateSha256) \(fixture.deviceToken)",
+        ])
         let store = StationCredentialStore(secrets: secrets, backoff: Waits().backoff())
         let unset = await store.credentials()
         XCTAssertNil(unset)
@@ -127,11 +133,12 @@ final class StationCredentialStoreTests: XCTestCase {
         let same = await store.credentials()
         XCTAssertEqual(same?.session, fixture.session)
 
-        // Another certificate, or another address, is another Station: signed out.
+        // Another certificate is another PC: neither the session nor the token is for it.
         await store.setStation(address: fixture.address, pinHex: fixture.anotherSha256)
         let otherPin = await store.credentials()
-        XCTAssertNotNil(otherPin)
-        XCTAssertNil(otherPin?.session)
+        XCTAssertNil(otherPin)
+
+        // Another address is the same PC somewhere else: signed out, still paired.
 
         await store.take(signedIn(fixture, fixture.session))
         await store.setStation(address: "https://127.0.0.1:47822/", pinHex: fixture.anotherSha256)
@@ -146,6 +153,143 @@ final class StationCredentialStoreTests: XCTestCase {
         let pairedAgain = await store.credentials()
         XCTAssertNotNil(pairedAgain)
         XCTAssertNil(pairedAgain?.session)
+    }
+
+    // MARK: - a token belongs to one PC
+
+    func testATokenIsGivenOutForThePCItCameFromOnly() async throws {
+        let fixture = try ProtocolFixture.load()
+        let own = try XCTUnwrap(StationPin(fixture.certificateSha256))
+        let other = try XCTUnwrap(StationPin(fixture.anotherSha256))
+        let secrets = InMemorySecretStore()
+        let store = await pairedStore(fixture, secrets: secrets)
+        await store.takeDeviceToken(fixture.deviceToken)
+        XCTAssertEqual(StationCredentialStore.deviceToken(for: own, in: secrets), fixture.deviceToken)
+        XCTAssertNil(StationCredentialStore.deviceToken(for: other, in: secrets))
+
+        // The app was deleted and set up with another PC: the Keychain still has the token.
+        let reinstalled = StationCredentialStore(secrets: secrets, backoff: Waits().backoff())
+        await reinstalled.setStation(address: "https://192.168.1.77:47821/", pinHex: other.hex)
+        let forOther = await reinstalled.credentials()
+        XCTAssertNil(forOther)
+
+        // The other PC's own token takes its place, and the first PC does not get that one.
+        await reinstalled.takeDeviceToken(String(repeating: "o", count: 43))
+        XCTAssertEqual(
+            StationCredentialStore.deviceToken(for: other, in: secrets),
+            String(repeating: "o", count: 43)
+        )
+        XCTAssertNil(StationCredentialStore.deviceToken(for: own, in: secrets))
+    }
+
+    func testAPageOfThePCBeforeChangesNothing() async throws {
+        let fixture = try ProtocolFixture.load()
+        let before = try XCTUnwrap(StationPin(fixture.certificateSha256))
+        let now = try XCTUnwrap(StationPin(fixture.anotherSha256))
+        let address = try XCTUnwrap(StationAddress("https://192.168.1.77:47821/"))
+        let token = String(repeating: "o", count: 43)
+        let secrets = InMemorySecretStore()
+        let store = await pairedStore(fixture, secrets: secrets)
+        let adopted = await store.adopt(address: address, pin: now, deviceToken: token)
+        XCTAssertTrue(adopted)
+
+        // Each says so, for whoever would go on from it.
+        let number = await store.pairingNumber
+        let isIn = await store.take(signedIn(fixture, fixture.session), from: before)
+        let kept = await store.takeDeviceToken(fixture.deviceToken, from: before)
+        let forgotten = await store.forget(from: before)
+        let sameNumber = await store.pairingNumber
+        XCTAssertFalse(isIn)
+        XCTAssertFalse(kept)
+        XCTAssertFalse(forgotten)
+        XCTAssertEqual(sameNumber, number)
+        let still = await store.credentials()
+        XCTAssertEqual(still?.deviceToken, token)
+        XCTAssertNil(still?.session)
+
+        // The paired PC's own page is heard.
+        let own = StationPageBridge.HandOver(session: fixture.session, deviceToken: token)
+        let isInNow = await store.take(own, from: now)
+        XCTAssertTrue(isInNow)
+        let signedInNow = await store.credentials()
+        XCTAssertEqual(signedInNow?.session, fixture.session)
+        let isForgotten = await store.forget(from: now)
+        XCTAssertTrue(isForgotten)
+        let gone = await store.credentials()
+        XCTAssertNil(gone)
+    }
+
+    func testThePairingNumberChangesWhenAPairingEndsAndOnlyThen() async throws {
+        let fixture = try ProtocolFixture.load()
+        let other = try XCTUnwrap(StationPin(fixture.anotherSha256))
+        let elsewhere = try XCTUnwrap(StationAddress("https://10.0.0.7:47821/"))
+        let store = await pairedStore(fixture)
+        let start = await store.pairingNumber
+
+        // Signing in and out, a new token of the same PC and the same PC elsewhere: it goes on.
+        await store.take(signedIn(fixture, fixture.session))
+        await store.take(StationPageBridge.HandOver.signedOut)
+        await store.takeDeviceToken(String(repeating: "n", count: 43))
+        await store.setStation(address: "https://10.0.0.7:47821/", pinHex: fixture.certificateSha256)
+        let still = await store.pairingNumber
+        XCTAssertEqual(still, start)
+
+        // Another PC by its code, unpaired by its page, and another one typed in.
+        let adopted = await store.adopt(
+            address: elsewhere,
+            pin: other,
+            deviceToken: String(repeating: "o", count: 43)
+        )
+        XCTAssertTrue(adopted)
+        let replaced = await store.pairingNumber
+        XCTAssertGreaterThan(replaced, still)
+        await store.forget(from: other)
+        let unpaired = await store.pairingNumber
+        XCTAssertGreaterThan(unpaired, replaced)
+        await store.setStation(address: fixture.address, pinHex: fixture.certificateSha256)
+        let typed = await store.pairingNumber
+        XCTAssertGreaterThan(typed, unpaired)
+    }
+
+    func testTheWatchDropsWhatItKeptForAnotherPC() async throws {
+        let fixture = try ProtocolFixture.load()
+        let secrets = InMemorySecretStore()
+        let first = await pairedStore(fixture, secrets: secrets)
+        await first.take(signedIn(fixture, fixture.session))
+
+        // The same PC, said again or at another address: nothing is over.
+        let same = await first.follow(address: fixture.address, pinHex: fixture.certificateSha256)
+        let moved = await first.follow(address: "https://10.0.0.7:47821/", pinHex: fixture.certificateSha256)
+        XCTAssertFalse(same)
+        XCTAssertFalse(moved)
+        XCTAssertNotNil(secrets.read(StationCredentialStore.deviceTokenName))
+
+        // The app was started anew in between: only the Keychain says whose the token is.
+        let store = StationCredentialStore(secrets: secrets, backoff: Waits().backoff())
+        let isOver = await store.follow(address: "https://192.168.1.77:47821/", pinHex: fixture.anotherSha256)
+        XCTAssertTrue(isOver)
+        XCTAssertNil(secrets.read(StationCredentialStore.deviceTokenName))
+        let nothing = await store.credentials()
+        XCTAssertNil(nothing)
+
+        // What is handed over for the new PC stays when the phone says it once more.
+        await store.take(signedIn(fixture, fixture.session))
+        let again = await store.follow(address: "https://192.168.1.77:47821/", pinHex: fixture.anotherSha256)
+        XCTAssertFalse(again)
+        let handedOver = await store.credentials()
+        XCTAssertEqual(handedOver?.session, fixture.session)
+
+        // The phone was unpaired.
+        let unpaired = await store.follow(address: "", pinHex: "")
+        XCTAssertTrue(unpaired)
+        XCTAssertNil(secrets.read(StationCredentialStore.deviceTokenName))
+
+        // A watch that was never given a token has kept words for a PC all the same.
+        let bare = await pairedStore(fixture)
+        let sameBare = await bare.follow(address: fixture.address, pinHex: fixture.certificateSha256)
+        let otherBare = await bare.follow(address: "https://192.168.1.77:47821/", pinHex: fixture.anotherSha256)
+        XCTAssertFalse(sameBare)
+        XCTAssertTrue(otherBare)
     }
 
     func testAHandOverThatIsNotOneSignsNobodyIn() async throws {
@@ -286,6 +430,32 @@ final class StationCredentialStoreTests: XCTestCase {
         XCTAssertEqual(query[kSecValueData as String] as? Data, Data("made-up-value".utf8))
         // Not synced to iCloud Keychain.
         XCTAssertNil(query[kSecAttrSynchronizable as String])
+        // An item that is there already is changed in place, and gets the same protection.
+        let content = KeychainSecretStore.content("made-up-value")
+        XCTAssertEqual(Set(content.keys), [kSecValueData as String, kSecAttrAccessible as String])
+        XCTAssertEqual(
+            content[kSecAttrAccessible as String] as? String,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
+        )
+    }
+
+    func testWhatIsKeptIsReadStrictly() throws {
+        let fixture = try ProtocolFixture.load()
+        let pin = try XCTUnwrap(StationPin(fixture.certificateSha256))
+        let kept = KeptDeviceToken(token: fixture.deviceToken, owner: pin)
+        XCTAssertEqual(KeptDeviceToken(kept.text), kept)
+        XCTAssertNil(try XCTUnwrap(KeptDeviceToken(fixture.deviceToken)).owner)
+        let odd: [String?] = [
+            nil,
+            "",
+            pin.hex + " ",
+            "\(pin.hex) short",
+            "\(pin.hex.dropLast()) \(fixture.deviceToken)",
+            "\(pin.hex) \(fixture.deviceToken) \(fixture.deviceToken)",
+        ]
+        for text in odd {
+            XCTAssertNil(KeptDeviceToken(text), text ?? "nothing")
+        }
     }
 
     func testATokenLeftInUserDefaultsIsMovedToTheSecretStoreAndRemoved() throws {
@@ -315,6 +485,32 @@ final class StationCredentialStoreTests: XCTestCase {
         LegacyStationToken.moveOut(of: defaults, into: holding)
         XCTAssertNil(defaults.string(forKey: LegacyStationToken.defaultsKey))
         XCTAssertEqual(holding.read(StationCredentialStore.deviceTokenName), newer)
+    }
+
+    func testATokenOfAnEarlierBuildIsThePairedPCsOrNobodys() throws {
+        let fixture = try ProtocolFixture.load()
+        let pin = try XCTUnwrap(StationPin(fixture.certificateSha256))
+        let other = try XCTUnwrap(StationPin(fixture.anotherSha256))
+        let suite = "astra-station-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // The app was deleted in between: nothing says whose the token is.
+        let left = InMemorySecretStore([StationCredentialStore.deviceTokenName: fixture.deviceToken])
+        LegacyStationToken.moveOut(of: defaults, into: left)
+        XCTAssertNil(StationCredentialStore.deviceToken(for: pin, in: left))
+        XCTAssertNil(StationCredentialStore.deviceToken(for: other, in: left))
+
+        // The app was updated: it is the token of the PC it is paired with.
+        defaults.set(pin.hex, forKey: LegacyStationToken.pairedPinKey)
+        LegacyStationToken.moveOut(of: defaults, into: left)
+        XCTAssertEqual(StationCredentialStore.deviceToken(for: pin, in: left), fixture.deviceToken)
+        XCTAssertNil(StationCredentialStore.deviceToken(for: other, in: left))
+
+        // One whose PC is known is never given to the next one.
+        defaults.set(other.hex, forKey: LegacyStationToken.pairedPinKey)
+        LegacyStationToken.moveOut(of: defaults, into: left)
+        XCTAssertNil(StationCredentialStore.deviceToken(for: other, in: left))
     }
 }
 

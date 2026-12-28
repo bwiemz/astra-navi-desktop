@@ -223,6 +223,8 @@ async function runStaticChecks(outboxFixture, watchFixture) {
       "Sources/AstraStationCore/WatchApprovalClient.swift",
       "Sources/AstraStationCore/WatchPTTController.swift",
       "Sources/AstraStationCore/PresenceClient.swift",
+      "Sources/AstraStationCore/PairedStation.swift",
+      "Sources/AstraStationCore/WatchPairing.swift",
       "Sources/AstraStationCore/OfflineOutboxQueue.swift",
       "Sources/AstraStationCore/StationRequests.swift",
       "Sources/AstraStationCore/HandoffContinuityClient.swift",
@@ -271,6 +273,9 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.ok(voiceClientSwift.includes("maxFrameBytes = 65_536"), "VoiceStreamClient must enforce 64 KiB frame cap");
     assert.ok(voiceClientSwift.includes("func sendInterrupt()"), "VoiceStreamClient must support barge-in sendInterrupt()");
     assert.ok(voiceClientSwift.includes("supportsOpusWss"), "VoiceStreamClient must support capability negotiation");
+    assert.ok(voiceClientSwift.includes('case audioChunk(Data, VoiceReplyFormat)'), "Reply audio must carry the format the Station named");
+    assert.ok(voiceClientSwift.includes(String.raw`\"replyCodec\":`), "start must ask for the reply's codec");
+    assert.ok(opusEngineSwift.includes("func enqueuePlayback(_ audio: Data, format: VoiceReplyFormat)"), "OpusAudioEngine must play a reply by its format");
     assert.ok(opusEngineSwift.startsWith("#if os(iOS)"), "OpusAudioEngine.swift must start with #if os(iOS)");
     assert.ok(opusEngineSwift.includes("setVoiceProcessingEnabled(true)"), "OpusAudioEngine must enable VoiceProcessingIO AEC");
     assert.ok(opusEngineSwift.includes("kAudioFormatOpus"), "OpusAudioEngine must use kAudioFormatOpus");
@@ -357,7 +362,8 @@ async function runStaticChecks(outboxFixture, watchFixture) {
     assert.ok(watchViewSwift.includes("func sendRelayRequest("));
     assert.ok(watchViewSwift.includes(".handGestureShortcut(.primaryAction)"));
     assert.ok(watchViewSwift.includes("#available(watchOS 11.0, *)"));
-    assert.ok(watchCompSwift.includes(".supplementalActivityFamilies([.small])"));
+    // The phone's Live Activity reaches the Smart Stack by itself; the watch declares none.
+    assert.ok(!/ActivityKit|ActivityConfiguration|DynamicIsland/.test(watchCompSwift));
     assert.ok(!watchCompSwift.includes("@main"));
     assert.ok(!watchViewSwift.includes("@main"));
 
@@ -618,10 +624,13 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
         : {}),
       ...(household ? { household } : {}),
       onVoice: async () => "Status check via watch audio",
-      onPtt: async ({ transcript }) => ({
-        reply: `Acknowledged: ${transcript}`,
-        mood: "happy",
-      }),
+      onPtt: async ({ transcript }) => {
+        heardTexts.push(transcript);
+        return {
+          reply: `Acknowledged: ${transcript}`,
+          mood: "happy",
+        };
+      },
       ...(companionSenses ? { companionSenses } : {}),
     };
 
@@ -917,8 +926,73 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(audioPtt.json.reply, "Acknowledged: Status check via watch audio");
     });
 
+    await check("what is sent again because its answer got lost is heard once, on whichever way it comes", async () => {
+      const { textTurn, binaryWavTurn } = watchFixture.ptt;
+      const signedIn = { Authorization: `Bearer ${deviceToken}`, "X-Session": session };
+      const json = { ...signedIn, "Content-Type": "application/json" };
+      const post = (path, headers, body) => sendPinned({ port, pin, method: "POST", path, headers, body });
+      const before = heardTexts.length;
+      const { text, id } = textTurn.request.body;
+      const ptt = watchFixture.endpoints.companionPtt;
+      const other = { ...json, Authorization: `Bearer ${memberToken}`, "X-Session": memberSession };
+      const written = [];
+      for (const [path, headers] of [[ptt, json], [ptt, json], [ptt, other], ["/say", json]]) {
+        written.push(await post(path, headers, { text, id, waitForReplyMs: 0 }));
+      }
+      assert.deepEqual(written.map(({ status }) => status), [200, 200, 202, 202]);
+      // The device whose answer got lost is given it again.
+      assert.equal(written[1].json.reply, written[0].json.reply);
+      assert.notEqual(written[0].json.reply, "");
+      // Another one is only told that she has it, as the apps read "she has not answered yet".
+      const accepted = textTurn.acceptedResponse;
+      assert.equal(written[2].status, accepted.status);
+      assert.equal(written[2].json.status, accepted.body.status);
+      assert.equal(written[2].json.reply, accepted.body.reply);
+      assert.deepEqual(heardTexts.slice(before), [text]);
+
+      const clip = { ...signedIn, "Content-Type": "audio/wav", "X-Wait-Reply-Ms": "0" };
+      clip["X-Message-Id"] = binaryWavTurn.request.headers["X-Message-Id"];
+      const spoken = [];
+      for (let i = 0; i < 2; i += 1) {
+        spoken.push((await post(ptt, clip, buildMinimal16kMonoWav(120))).status);
+      }
+      assert.deepEqual(spoken, [200, 200]);
+      assert.equal(heardTexts.length, before + 2);
+      // Said again by the person, it is another message.
+      await post("/say", json, { text, id: "5AD0C0DE-0000-4000-8000-0000000A0003" });
+      assert.equal(heardTexts.length, before + 3);
+    });
+
     // 5. POST /api/phone/presence (Bearer-only Away & Home + WelcomeBack schema match)
-    await check("POST /api/phone/presence round-trips Bearer-only Away and Home with SHA-256 bssidHash", async () => {
+    await check("POST /api/phone/presence round-trips Bearer-only Away and Home, and the PC keeps no router's hash", async () => {
+      for (const { request } of [watchFixture.presence.away, watchFixture.presence.home]) {
+        assert.deepEqual(Object.keys(request.body).sort(), ["deviceName", "immediate", "source", "state", "timestamp"]);
+      }
+      // An older app still names the router it is connected to.
+      const olderApp = await sendPinned({
+        port,
+        pin,
+        method: "POST",
+        path: watchFixture.endpoints.phonePresence,
+        headers: {
+          Authorization: `Bearer ${deviceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: { ...watchFixture.presence.home.request.body, bssidHash: watchFixture.sample.bssidSha256 },
+      });
+      assert.equal(olderApp.status, 200);
+      assert.equal(olderApp.json.state, "home");
+      const kept = await sendPinned({
+        port,
+        pin,
+        method: "GET",
+        path: watchFixture.endpoints.phonePresence,
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      });
+      assert.equal(kept.status, 200);
+      assert.equal(kept.json.state, "home");
+      assert.ok(!JSON.stringify(kept.json).includes(watchFixture.sample.bssidSha256));
+
       const awayResp = await sendPinned({
         port,
         pin,

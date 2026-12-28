@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpistemicDecisionRecord } from "./epistemicPolicySeam.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
@@ -460,7 +461,7 @@ const SUPPRESSED_REASON_VALUES = [
   "post_farewell",
 ] as const;
 
-const InterruptionEventRecordV1Schema = z.object({
+const InterruptionEventRecordV1Schema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   id: z.string().min(1).max(64),
   at: z.string().min(1).max(64),
@@ -477,15 +478,15 @@ const InterruptionEventRecordV1Schema = z.object({
   userReaction: z.enum(INTERRUPTION_USER_REACTION_VALUES),
   reactionLatencyMs: z.number().int().min(0).nullable(),
   netUtilityEstimate: z.number().finite(),
-});
+}));
 
-const InterruptionLogFileV1Schema = z.object({
+const InterruptionLogFileV1Schema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   events: z.array(InterruptionEventRecordV1Schema).max(MAX_INTERRUPTION_EVENTS),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
-export const InterruptionEventRecordSchema = z
+export const InterruptionEventRecordSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(INTERRUPTION_LOG_SCHEMA_VERSION),
     id: z.string().regex(INTERRUPTION_ID_RE),
@@ -549,17 +550,17 @@ export const InterruptionEventRecordSchema = z
         message: "channelOptionsMask must contain unique closed-enum channel entries.",
       });
     }
-  });
+  }));
 
 export type InterruptionEventRecord = z.infer<typeof InterruptionEventRecordSchema>;
 
-const InterruptionLogFileSchema = z
+const InterruptionLogFileSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(INTERRUPTION_LOG_SCHEMA_VERSION),
     events: z.array(InterruptionEventRecordSchema).max(MAX_INTERRUPTION_EVENTS),
     updatedAt: z.string().regex(ISO_UTC_TIMESTAMP_RE),
   })
-  .strict();
+  .strict());
 
 export type InterruptionLogFileState = z.infer<typeof InterruptionLogFileSchema>;
 

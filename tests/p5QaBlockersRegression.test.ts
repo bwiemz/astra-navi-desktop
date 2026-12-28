@@ -37,6 +37,7 @@ import {
   resetElectronBus,
   type StandInWebContents,
 } from "./helpers/electronStandIn.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -161,8 +162,11 @@ function httpsRequestRaw(
         port,
         path,
         method,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         headers,
+        // A connection of its own for each request: she closes one that was idle for 5 s, and on a
+        // busy machine signing in takes longer than that.
+        agent: false,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -291,6 +295,7 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
       onVoice: async () => "my favorite editor is neovim",
     });
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     cleanups.push(() => station.stop());
 
@@ -432,6 +437,7 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
       onStop: () => undefined,
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(() => station.stop());
 
     const res = await httpsRequestRaw(station.port, "GET", "/assets/sample-2d-rig/rig.json");
@@ -970,10 +976,10 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
 
     const settingsCss = await readFile(join(ROOT, "src", "renderer", "src", "settings.css"), "utf8");
     expect(settingsCss).toContain(".voice-studio-field");
-    expect(settingsCss).toContain("#inf-provider");
-    expect(settingsCss).toContain("#wiz-brain-select");
+    // One rule styles every list to choose from, `#inf-provider` and `#wiz-brain-select` too.
+    expect(settingsCss).toMatch(/^:is\(select, [^{]+\{[^}]*background-color: var\(--field\);/m);
 
     const styleCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
-    expect(styleCss).toContain("bottom: calc(var(--stage-height) - 10px);");
+    expect(styleCss).toContain("bottom: calc(var(--over-her) + var(--ask-room));");
   });
 });

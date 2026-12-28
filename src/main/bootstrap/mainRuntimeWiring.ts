@@ -37,10 +37,13 @@ import { registerMcpElicitationIpc } from "../mcpElicitationIpc.ts";
 import type { ModelFiles } from "../modelFiles.ts";
 import { createReports } from "../reports.ts";
 import { resolveUnifiedDesktopKeyring } from "../safeStorageKeyring.ts";
+import type { ModelDownloadStatusView } from "../../shared/brainDownload.ts";
+import { brainDownloadDoor, pickBrain } from "../brainDownloadDoor.ts";
 import type { DesktopSelfRepair } from "../selfRepairDesktop.ts";
 import type { SettingsController } from "../settingsIpc.ts";
 import type { RegisteredAutoUpdaterHandle } from "../signedUpdater.ts";
 import type { StageWindow } from "../stageWindow.ts";
+import { voiceLabel } from "../../shared/voiceNames.ts";
 import { registerStoriesIpc, type StoriesAccess } from "../storiesIpc.ts";
 import { registerMarksIpc, type TheseTwoDesktop } from "../theseTwoDesktop.ts";
 import { createTrayMenu } from "../tray.ts";
@@ -68,8 +71,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
   theseTwo: TheseTwoDesktop;
   aux: MainAuxState;
   getMainWindow: () => BaseWindow | null;
-  getBrainDownloading: () => { label: string; progress: number | null } | null;
-  setBrainDownloading: (dl: { label: string; progress: number | null } | null) => void;
+  noteBrainDownload: (now: ModelDownloadStatusView) => void;
   isScreenLocked: () => boolean;
   getTtsMsThisTurn: () => number;
   sendToWindow: (channel: string, payload?: unknown) => void;
@@ -78,6 +80,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
   showNotice: (text: string) => void;
   syncDesktopCursorGazeTimer: () => void;
   sendStageMissionUpdate: (pinned: PinnedMissionView | null) => void;
+  workChanged: () => void;
   askAboutStep: (
     card: {
       mission: string;
@@ -110,20 +113,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
         ctx.rebuildTrayMenu();
       });
     },
-    onDownloadUpdate: (dl) => {
-      ctx.settings.sendDownloadProgress(dl);
-      const wasDownloading = ctx.getBrainDownloading() !== null;
-      if (dl.state === "downloading") {
-        ctx.setBrainDownloading({
-          label: dl.label,
-          progress: dl.total > 0 ? dl.received / dl.total : null,
-        });
-        ctx.sendToWindow("app:state", ctx.appState(false));
-      } else if (wasDownloading) {
-        ctx.setBrainDownloading(null);
-        ctx.sendToWindow("app:state", ctx.appState(false));
-      }
-    },
+    onDownloadUpdate: ctx.noteBrainDownload,
     onShowNotice: ctx.showNotice,
     onStageReaction: (event, detail) => ctx.sendToWindow("stage:reaction", { event, detail }),
     onFocusCompanyMode: (active) => {
@@ -140,6 +130,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
     onMissionChanged: (pinned) => {
       ctx.sendStageMissionUpdate(pinned);
     },
+    onWorkChanged: ctx.workChanged,
     onAskUserStep: (card, sensitive, signal) => ctx.askAboutStep(card, sensitive, signal),
     onError: (source, err) => ctx.recordRecentError(source, err),
     onVoiceSpeak: (text, from) => ctx.voice.sendVoice({ type: "heard", text, from }),
@@ -338,7 +329,7 @@ export function createDesktopReportsController(ctx: {
     gameWatch: () => ctx.getDaemon()?.getGameWatch() ?? null,
     initiative: () => ctx.getDaemon()?.getInitiative() ?? null,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
-    voiceBackend: () => ctx.voice.voiceBackend(),
+    voiceName: () => (ctx.voice.voiceBackend() ? voiceLabel(ctx.voice.speakingVoice()) : null),
     speaker: () => ctx.voice.speaker(),
     listening: () => ctx.voice.listening(),
     brainAsleepFor: ctx.getBrainAsleepFor,
@@ -384,7 +375,7 @@ export function createDesktopTrayController(ctx: {
   restartInSafeMode: () => Promise<void>;
   exportSupportBundle: () => Promise<void>;
 }) {
-  return createTrayMenu({
+  const menu = createTrayMenu({
     config: ctx.config,
     windowTitle: ctx.windowTitle,
     mainWindow: ctx.getMainWindow,
@@ -392,7 +383,7 @@ export function createDesktopTrayController(ctx: {
     newConversation: ctx.newConversation,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
     initiative: () => ctx.getDaemon()?.getInitiative() ?? null,
-    voiceBackend: () => ctx.voice.voiceBackend(),
+    speakingVoice: () => ctx.voice.speakingVoice(),
     designedVoices: () => ctx.voice.designedVoices(),
     fullVoiceReady: () => ctx.voice.fullVoiceReady(),
     startAtLogin: () => ctx.settings.startAtLogin(),
@@ -402,7 +393,12 @@ export function createDesktopTrayController(ctx: {
     openSettings: () => ctx.settings.openSettings(),
     openWorkbench: (tab) => ctx.workbench.open(tab),
     sendToWindow: ctx.sendToWindow,
-    chooseBrain: ctx.chooseBrain,
+    chooseBrain: (choice) =>
+      void pickBrain(choice, {
+        engine: () => ctx.getDaemon()?.getEngine() ?? null,
+        chooseBrain: ctx.chooseBrain,
+        rebuildTrayMenu: () => menu.rebuildTrayMenu(),
+      }).catch((error: unknown) => console.error("[tray] The brain was not changed:", error)),
     chooseLanguage: ctx.chooseLanguage,
     chooseVoice: (voiceEngine, design) => ctx.voice.chooseVoice(voiceEngine, design),
     setWatching: (on) => ctx.settings.setWatching(on),
@@ -429,6 +425,7 @@ export function createDesktopTrayController(ctx: {
     restartInSafeMode: ctx.restartInSafeMode,
     exportSupportBundle: ctx.exportSupportBundle,
   });
+  return menu;
 }
 
 export async function registerSupplementalIpcAndKwin(ctx: {
@@ -724,6 +721,7 @@ export function buildVoiceExtraDeps(ctx: {
     }),
     getActiveBrainModelId: () =>
       ctx.config.value.inference.managedLlamaServer?.modelId || ctx.config.value.brain,
+    onSpeechForHer: () => tellMessageComing(ctx.getDaemon(), ctx.getAttachedClient()),
     fastFollowUps: () => ctx.getDaemon()?.getFastFollowUps() ?? null,
     clearAttachedFollowUps: () => {
       void ctx.getAttachedClient()?.clearFollowUps().catch(() => undefined);
@@ -750,6 +748,16 @@ export function buildVoiceExtraDeps(ctx: {
   };
 }
 
+/** He is about to say something to her: whichever daemon answers may get her brain ready. */
+export function tellMessageComing(
+  daemon: Pick<AstraDaemon, "getBrainWarmUp"> | null,
+  attached: Pick<AttachedDaemonClient, "messageComing"> | null,
+): void {
+  // An older daemon does not know the call, and one gone away is told of elsewhere.
+  if (attached) void attached.messageComing().catch(() => undefined);
+  else daemon?.getBrainWarmUp().soon();
+}
+
 export function buildDesktopIpcCoreAccessors(ctx: {
   getDaemon: () => AstraDaemon | null;
   getAttachedClient: () => AttachedDaemonClient | null;
@@ -762,6 +770,11 @@ export function buildDesktopIpcCoreAccessors(ctx: {
   return {
     resetTyped: ctx.resetTyped,
     noteTyped: ctx.noteTyped,
+    messageComing: () => tellMessageComing(ctx.getDaemon(), ctx.getAttachedClient()),
+    askBrainDownload: brainDownloadDoor({
+      engine: () => ctx.getDaemon()?.getEngine() ?? null,
+      attachedClient: ctx.getAttachedClient,
+    }),
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
     clearFastFollowUps: () => ctx.getDaemon()?.getFastFollowUps()?.clear(),
     archive: () => ctx.getDaemon()?.getArchive() ?? null,

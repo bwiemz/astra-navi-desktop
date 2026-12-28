@@ -41,204 +41,144 @@ private final class PassiveVpnHintMonitor: ObservableObject {
     }
 }
 
-/// Guided Tailscale / WireGuard Private Mesh setup view with strict pre-transmit 64-hex
-/// DER SHA-256 certificate pinning validation, native QR camera scanning, passive VPN hint,
-/// and explicit confirmation before saving (never silently overwriting an existing Station pairing).
-public struct PrivateMeshSetupView: View {
-    public let existingAddress: String
-    public let existingPinHex: String
-    public let onConfirmTarget: (PrivateMeshTarget) -> Void
-    public let onClose: () -> Void
+/// "Use her away from home": pairing over Tailscale or WireGuard.
+///
+/// Being in a private network is never enough: the PC's whole certificate fingerprint is
+/// required, and what is scanned, pasted or typed is only handed on to be asked about.
+struct PrivateMeshSetupView: View {
+    @ObservedObject var pairing: StationPairingModel
+    let onClose: () -> Void
 
     @StateObject private var vpnMonitor = PassiveVpnHintMonitor()
     @State private var selectedMesh: PrivateMeshKind = .tailscale
     @State private var endpointInput = ""
     @State private var fingerprintInput = ""
-    @State private var deepLinkInput = ""
-    @State private var validationError: String?
-    @State private var pendingConfirmation: PrivateMeshTarget?
-    @State private var showingQrScanner = false
+    @State private var linkInput = ""
+    @State private var problem: String?
+    @State private var showsScanner = false
+    /// Read once the scanner has gone: a question can't be shown over a sheet that is leaving.
+    @State private var scanned: String?
+    @State private var showsTyping = false
 
-    public init(
-        existingAddress: String = "",
-        existingPinHex: String = "",
-        initialTarget: PrivateMeshTarget? = nil,
-        onConfirmTarget: @escaping (PrivateMeshTarget) -> Void,
-        onClose: @escaping () -> Void
-    ) {
-        self.existingAddress = existingAddress
-        self.existingPinHex = existingPinHex
-        self.onConfirmTarget = onConfirmTarget
+    init(pairing: StationPairingModel, onClose: @escaping () -> Void) {
+        self.pairing = pairing
         self.onClose = onClose
-        _pendingConfirmation = State(initialValue: initialTarget)
-        if let initialTarget {
-            _selectedMesh = State(initialValue: initialTarget.mesh)
-            _endpointInput = State(initialValue: initialTarget.normalizedAddr)
-            _fingerprintInput = State(initialValue: initialTarget.certFingerprintSha256)
+    }
+
+    var body: some View {
+        AstraSheet(title: "Away from home", closeTitle: "Close", onClose: onClose) {
+            steps
+            if let problem {
+                AstraCard { AstraNote(text: problem, tone: .trouble) }
+            } else if let notice = pairing.notice {
+                AstraCard { AstraNote(text: notice.text, tone: notice.tone) }
+            }
+            typing
+        }
+        .onAppear { vpnMonitor.start() }
+        .onDisappear { vpnMonitor.stop() }
+        .sheet(isPresented: $showsScanner, onDismiss: { readScanned() }) {
+            QrMeshScannerView(
+                onScannedPayload: { payload in
+                    scanned = payload
+                    showsScanner = false
+                },
+                onCancel: { showsScanner = false }
+            )
         }
     }
 
-    private var hasExistingPairing: Bool {
-        !existingAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !existingPinHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var steps: some View {
+        AstraCard {
+            Text("Put your PC and this iPhone into the same private network, with Tailscale or WireGuard. Then show the code for away from home on your PC and scan it here.")
+                .font(AstraType.body)
+                .foregroundStyle(Color.astraText)
+                .fixedSize(horizontal: false, vertical: true)
+            if !vpnMonitor.isVpnActive {
+                AstraNote(text: "Connect Tailscale on this iPhone before scanning", tone: .care)
+            }
+            Button {
+                showsScanner = true
+            } label: {
+                Label("Scan Desktop QR", systemImage: "qrcode.viewfinder")
+            }
+            .buttonStyle(.astraMain)
+            .disabled(pairing.isBusy)
+        }
     }
 
-    public var body: some View {
-        NavigationView {
-            Form {
-                Section("Zero Raw-Subnet Trust") {
-                    Label(
-                        "Tailscale (100.64.0.0/10, *.ts.net) and WireGuard endpoints strictly require a full 64-hex SHA-256 TLS certificate fingerprint before any token is sent.",
-                        systemImage: "lock.shield"
+    private var typing: some View {
+        AstraCard {
+            DisclosureGroup(isExpanded: $showsTyping) {
+                VStack(alignment: .leading, spacing: 12) {
+                    AstraField(
+                        label: "Link from your PC",
+                        example: "astranavi://pair-mesh?…",
+                        problem: nil,
+                        isCode: true,
+                        text: $linkInput
                     )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                    if selectedMesh == .tailscale && !vpnMonitor.isVpnActive {
-                        Label(
-                            "Connect Tailscale on this iPhone before scanning",
-                            systemImage: "exclamationmark.shield"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.orange)
-                    }
-                }
-
-                Section("Scan or Paste astranavi://pair-mesh Link") {
-                    Button {
-                        showingQrScanner = true
-                    } label: {
-                        Label("Scan Desktop QR", systemImage: "qrcode.viewfinder")
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    TextField("astranavi://pair-mesh?addr=...&fp=...&token=...&mesh=tailscale", text: $deepLinkInput)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-
-                    Button("Validate & Review Mesh Link") {
-                        validateDeepLink()
-                    }
-                    .disabled(deepLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                Section("Manual Private Mesh Setup") {
-                    Picker("Mesh Network", selection: $selectedMesh) {
+                    .keyboardType(.URL)
+                    Button("Use this link") { use(link: linkInput) }
+                        .buttonStyle(.astraQuiet)
+                        .disabled(linkInput.isEmpty || pairing.isBusy)
+                    AstraDivider()
+                    Picker("Private network", selection: $selectedMesh) {
                         ForEach(PrivateMeshKind.allCases, id: \.self) { kind in
                             Text(kind.displayName).tag(kind)
                         }
                     }
                     .pickerStyle(.segmented)
-
-                    TextField(
-                        selectedMesh == .tailscale
-                            ? "https://100.64.0.10:47821 or https://pc.tailnet.ts.net:47821"
-                            : "https://10.8.0.2:47821",
+                    AstraField(
+                        label: "Address of your PC in that network",
+                        example: selectedMesh == .tailscale ? "https://100.64.0.10:47821" : "https://10.8.0.2:47821",
+                        problem: nil,
                         text: $endpointInput
                     )
                     .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-
-                    TextField("64-hex SHA-256 TLS certificate fingerprint", text: $fingerprintInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .font(.system(.footnote, design: .monospaced))
-
-                    Button("Verify & Pin Endpoint") {
-                        validateManualConfig()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        endpointInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || fingerprintInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    AstraField(
+                        label: "Fingerprint",
+                        example: "64 characters, as your PC shows them",
+                        problem: nil,
+                        isCode: true,
+                        text: $fingerprintInput
                     )
+                    .keyboardType(.asciiCapable)
+                    Button("Connect") { useTyped() }
+                        .buttonStyle(.astraQuiet)
+                        .disabled(endpointInput.isEmpty || fingerprintInput.isEmpty || pairing.isBusy)
                 }
-
-                if let validationError {
-                    Section("Validation Rejected") {
-                        Label(validationError, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                Section("Checklist") {
-                    Text("1. Connect both your PC and iPhone to the same Tailscale tailnet or WireGuard peer mesh.")
-                        .font(.caption)
-                    Text("2. Allow your Station port only on the private mesh interface — never public WAN.")
-                        .font(.caption)
-                    Text("3. Compare the 64-hex SHA-256 certificate fingerprint shown on your PC before confirming.")
-                        .font(.caption)
-                }
-            }
-            .navigationTitle("Private Mesh Setup")
-            .onAppear {
-                vpnMonitor.start()
-            }
-            .onDisappear {
-                vpnMonitor.stop()
-            }
-            .sheet(isPresented: $showingQrScanner) {
-                QrMeshScannerView(
-                    onScannedPayload: { payload in
-                        showingQrScanner = false
-                        deepLinkInput = payload
-                        validateDeepLink()
-                    },
-                    onCancel: {
-                        showingQrScanner = false
-                    }
-                )
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", action: onClose)
-                }
-            }
-            .alert(
-                hasExistingPairing ? "Replace Paired Station?" : "Confirm Private Mesh Pairing",
-                isPresented: Binding(
-                    get: { pendingConfirmation != nil },
-                    set: { shown in if !shown { pendingConfirmation = nil } }
-                ),
-                presenting: pendingConfirmation
-            ) { target in
-                Button("Cancel", role: .cancel) {
-                    pendingConfirmation = nil
-                }
-                Button(hasExistingPairing ? "Replace & Pin" : "Confirm & Pin") {
-                    let confirmed = target
-                    pendingConfirmation = nil
-                    onConfirmTarget(confirmed)
-                }
-            } message: { target in
-                let replaceWarning = hasExistingPairing
-                    ? "\n\nThis will replace your current pairing (\(existingAddress)) and require signing in again."
-                    : ""
-                Text(
-                    "Endpoint: \(target.normalizedAddr)\nMesh: \(target.mesh.displayName)\nTLS Pin: \(target.truncatedFingerprint)\(replaceWarning)"
-                )
+                .padding(.top, 12)
+            } label: {
+                Text("Paste or type it instead")
+                    .font(AstraType.bodyStrong)
+                    .foregroundStyle(Color.astraText)
+                    .frame(minHeight: AstraShape.target)
             }
         }
     }
 
-    private func validateDeepLink() {
-        switch PrivateMeshValidator.parsePairMeshDeepLink(deepLinkInput) {
-        case let .success(target):
-            validationError = nil
-            selectedMesh = target.mesh
-            endpointInput = target.normalizedAddr
-            fingerprintInput = target.certFingerprintSha256
-            pendingConfirmation = target
-        case let .failure(err):
-            pendingConfirmation = nil
-            validationError = err.reason
-        }
+    private func readScanned() {
+        guard let text = scanned else { return }
+        scanned = nil
+        use(link: text)
     }
 
-    private func validateManualConfig() {
+    /// Both of the PC's codes are taken here. The one for a private network goes through its
+    /// strict validator, so its own reason can be shown.
+    private func use(link: String) {
+        problem = nil
+        if link.lowercased().contains("://pair-mesh"),
+           case let .failure(error) = PrivateMeshValidator.parsePairMeshDeepLink(link)
+        {
+            problem = error.reason
+            return
+        }
+        pairing.read(link)
+    }
+
+    private func useTyped() {
+        problem = nil
         switch PrivateMeshValidator.validateEndpoint(
             addr: endpointInput,
             certFingerprintSha256: fingerprintInput,
@@ -247,11 +187,9 @@ public struct PrivateMeshSetupView: View {
             requireToken: false
         ) {
         case let .success(target):
-            validationError = nil
-            pendingConfirmation = target
-        case let .failure(err):
-            pendingConfirmation = nil
-            validationError = err.reason
+            pairing.ask(aboutMesh: target)
+        case let .failure(error):
+            problem = error.reason
         }
     }
 }

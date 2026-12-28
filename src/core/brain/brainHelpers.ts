@@ -8,6 +8,7 @@ import { replaceInternalCaptain } from "../characterLayer.ts";
 import type { ConformalModelTier } from "../conformalCalibration.ts";
 import { isContextOverflow } from "../contextFit.ts";
 import { DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
+import { brainNotHere } from "../engine/shared.ts";
 import { OffMachineRefusedError } from "../modelCallGate.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../permissions.ts";
 import { brainNeedsGraphicsCard } from "../selfRepair/signature.ts";
@@ -112,6 +113,8 @@ export function mayBeHerBrain(error: unknown): boolean {
     error instanceof EscalationRefusedError ||
     error instanceof OffMachineRefusedError ||
     isStreamingToolParamGuardError(error) ||
+    // Her brain is on its way, or waits for him: a repair must not fetch it.
+    brainNotHere(error) !== null ||
     // No usable graphics card, and the app can't run her on the processor: nothing to repair.
     brainNeedsGraphicsCard(error) === "no-gpu"
   );
@@ -377,9 +380,11 @@ export function offersNoTools(message: QueuedMessage): boolean {
  * What a message the brain queues to follow this one (a correction, the wrap-up, an empty
  * reply's retry, a continuation) keeps of it: its task and ticket, one-off model, consent and
  * dry-run choice, and words heard over her read-out, so the follow-up offers no tools either.
+ * `ran` are the calls of the turn it follows.
  */
 export function keptForFollowUp(
   message: QueuedMessage,
+  ran: readonly TracedCall[],
 ): Pick<
   QueuedMessage,
   | "taskId"
@@ -391,8 +396,11 @@ export function keptForFollowUp(
   | "dryRun"
   | "overReadOut"
   | "showsCards"
+  | "earlierCalls"
 > {
+  const earlierCalls = [...(message.earlierCalls ?? []), ...ran];
   return {
+    ...(earlierCalls.length > 0 ? { earlierCalls } : {}),
     ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
     ...(message.ticket ? { ticket: message.ticket } : {}),
     ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
@@ -441,7 +449,9 @@ export function isTurnTaintProvenance(value: unknown): value is TurnTaintProvena
     (rec["externalOutsideText"] === undefined || typeof rec["externalOutsideText"] === "boolean") &&
     typeof rec["visualTaint"] === "boolean" &&
     (rec["visualTaintSource"] === undefined || typeof rec["visualTaintSource"] === "string") &&
-    (rec["compactedSummary"] === undefined || typeof rec["compactedSummary"] === "boolean")
+    (rec["compactedSummary"] === undefined || typeof rec["compactedSummary"] === "boolean") &&
+    (rec["ownChars"] === undefined || typeof rec["ownChars"] === "number") &&
+    (rec["began"] === undefined || typeof rec["began"] === "string")
   );
 }
 

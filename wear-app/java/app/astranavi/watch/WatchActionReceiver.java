@@ -7,8 +7,8 @@ import android.util.Log;
 import org.json.JSONObject;
 
 /**
- * Non-exported receiver executing one-tap Watch Tile Approve / Deny and PTT dispatches
- * over certificate-pinned TLS with Wear OS haptic feedback.
+ * Sends one answer, message or sign of life over pinned TLS on behalf of this app. Not exported:
+ * no other app can reach it.
  */
 public final class WatchActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraWatchAction";
@@ -134,20 +134,22 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                     }
                                 } else if (ACTION_PTT.equals(action)) {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
+                                    String pc = WatchStationClient.pairedPc(context);
+                                    String id = WatchStationClient.newMessageId();
                                     WatchStationClient.PttResult res =
-                                            WatchStationClient.sendPushToTalkText(context, text);
-                                    if (!res.ok
-                                            && WatchStationClient.shouldFallbackToPhoneRelay(
-                                                    res.httpStatus)) {
+                                            WatchStationClient.sendPushToTalkText(
+                                                    context, text, pc, id);
+                                    if (WatchStationClient.mayGoOverPhone(res)) {
                                         WearPhoneRelayClient.RelayAttempt relay =
-                                                WearPhoneRelayClient.relayPttText(context, text);
+                                                WearPhoneRelayClient.relayPttText(
+                                                        context, text, pc, id);
                                         if (relay.ok) {
                                             res =
                                                     new WatchStationClient.PttResult(
                                                             true,
                                                             200,
                                                             text,
-                                                            relay.detail,
+                                                            "",
                                                             "happy",
                                                             null);
                                         }
@@ -177,9 +179,12 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                 intent.getStringExtra(EXTRA_APPROVAL_ID),
                                                 "approve".equals(op),
                                                 pcOnly);
-                                    } else if ("ptt".equals(op)) {
+                                    } else if ("ptt".equals(op) && WatchTalk.allowed(context)) {
                                         WearPhoneRelayClient.relayPttText(
-                                                context, intent.getStringExtra(EXTRA_TEXT));
+                                                context,
+                                                intent.getStringExtra(EXTRA_TEXT),
+                                                WatchStationClient.pairedPc(context),
+                                                WatchStationClient.newMessageId());
                                     } else if ("dismiss".equals(op)) {
                                         WearPhoneRelayClient.relayDismiss(
                                                 context,

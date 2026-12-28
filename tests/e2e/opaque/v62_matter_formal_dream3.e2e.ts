@@ -14,6 +14,7 @@ import { DaemonIpcClient } from "../../../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v6.2 Track 2 Dual-Mode Live Electron E2E Proof
@@ -566,6 +567,7 @@ describe("Phase v6.2 Track 2 Dual-Mode E2E: Smart Home (Matter 1.4), Formal Veri
       const settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
 
       try {
+        await openSettingsPages(settingsCdp, "tools", "stores", "home");
         await settingsCdp.waitFor<boolean>(
           `Boolean(
             window.aichanSettings &&

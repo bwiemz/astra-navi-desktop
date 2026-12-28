@@ -100,10 +100,7 @@ export interface SessionManagerHost {
   activeRemoteConfig(): InferenceBackendConfig | null;
   requireRemoteConfigIfSelected(): InferenceBackendConfig | null;
   inferenceLocality(): ReturnType<typeof describeInferenceLocality>;
-  nativeLocalSession(
-    systemPrompt: string,
-    sessionOptions?: { download?: boolean },
-  ): Promise<LlamaChatSession>;
+  nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession>;
   filterHistoryForCloud(
     history: readonly ChatHistoryItem[],
     targetProvider: ProviderKind,
@@ -288,6 +285,33 @@ export function setHistory(host: SessionManagerHost, items: ChatHistoryItem[]): 
     const system = loaded.session.getChatHistory().filter((item) => item.type === "system");
     loaded.session.setChatHistory([...system, ...host.getHistoryRef()]);
   }
+}
+
+/** Adds `items` to this PC's conversation only; see `LocalEngine.appendLocalHistory`. */
+export function appendLocalHistory(
+  host: SessionManagerHost,
+  items: readonly ChatHistoryItem[],
+): number {
+  const isolated =
+    (host.getRoutedSession() !== null &&
+      !host.isRoutedStale() &&
+      host.isRoutedSessionWasIsolated()) ||
+    (host.getRemoteSession() !== null &&
+      !host.isRemoteStale() &&
+      host.isRemoteSessionWasIsolated());
+  if (!isolated) {
+    const before = getHistory(host);
+    setHistory(host, [...before, ...items]);
+    return before.length;
+  }
+  const before = host.getHistoryRef();
+  host.setHistoryRef([...before, ...items]);
+  const loaded = host.getLoaded();
+  if (loaded && !loaded.stale) {
+    const system = loaded.session.getChatHistory().filter((item) => item.type === "system");
+    loaded.session.setChatHistory([...system, ...host.getHistoryRef()]);
+  }
+  return before.length;
 }
 
 /**
@@ -678,7 +702,7 @@ export async function filterHistoryForCloud(
 }
 
 /**
- * Returns a chat session, loading (and if necessary downloading) the model first,
+ * Returns a chat session, loading the model first,
  * or routing through the configured OpenAI-compatible server when selected.
  */
 export async function openChatSession(
@@ -693,7 +717,7 @@ export async function openChatSession(
   const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
   const explicitBinding = host.explicitBindingFor(activeTaskId);
   // A turn the router set aside from where it is bound (local-only data, offline) runs on
-  // the local model only if it is already here: it never starts a download.
+  // the local model.
   let heldBackHere = false;
   if (
     modelRouter &&
@@ -796,7 +820,10 @@ export async function openChatSession(
         return nextRouted.session;
       } else {
         const loaded = host.getLoaded();
-        if (loaded) {
+        // On her own model in this process the routed session talks through the loaded one.
+        const onLoaded =
+          route.adapter.id === "local-llama" && route.adapter.locality !== "local-loopback";
+        if (loaded && !onLoaded) {
           if (!loaded.stale) loaded.session.dispose?.();
           loaded.stale = true;
         }
@@ -833,7 +860,7 @@ export async function openChatSession(
         loaded.stale = true;
       }
     }
-    return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
+    return host.nativeLocalSession(systemPrompt);
   }
   const remote = host.requireRemoteConfigIfSelected();
   if (remote) {
@@ -1060,7 +1087,7 @@ export async function openChatSession(
     }
   }
   clearRoutedSession(true);
-  return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
+  return host.nativeLocalSession(systemPrompt);
 }
 
 /** Started over with the model kept in memory: same working space, new instructions. */

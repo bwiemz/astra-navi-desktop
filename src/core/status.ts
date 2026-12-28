@@ -92,7 +92,8 @@ async function disk(mount: string): Promise<ShipStatus["disks"][number] | null> 
   }
 }
 
-async function gpu(): Promise<ShipStatus["gpu"]> {
+/** The first graphics card's load and memory, or null when it cannot be asked. */
+export async function readGpu(): Promise<ShipStatus["gpu"]> {
   // No nvidia-smi that can be named by its full path: fall back to Linux DRM sysfs (AMD/Intel).
   const smi = nvidiaSmiProgram();
   if (smi === null) {
@@ -205,7 +206,7 @@ export async function readShipStatus(): Promise<ShipStatus> {
   const [mem, temperatureC, graphics, power, programs] = await Promise.all([
     memory(),
     cpuTemperature(),
-    gpu(),
+    readGpu(),
     battery(),
     busiest(),
   ]);

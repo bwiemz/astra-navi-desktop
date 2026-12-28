@@ -104,13 +104,13 @@ describe("the two switches, from the settings page to the engine", () => {
   it("are on the settings page as switches, each with its words", async () => {
     const page = await source("src/renderer/settings.html");
     for (const [id, words] of [
-      ["yieldToGames", "Give the graphics card back while a game is running"],
+      ["yieldToGames", "Make room for the game"],
       ["leanMemory", "Use less graphics memory (experimental)"],
     ] as const) {
       expect(page).toContain(`<input id="${id}" type="checkbox" />`);
       expect(page).toContain(words);
     }
-    const script = await source("src/renderer/src/settings.ts");
+    const script = await source("src/renderer/src/settings/pageBrain.ts");
     const toggles = script.slice(script.indexOf("const toggles"), script.indexOf("] as const"));
     expect(toggles).toContain('"yieldToGames"');
     expect(toggles).toContain('"leanMemory"');
@@ -131,7 +131,7 @@ describe("the two switches, from the settings page to the engine", () => {
     // never the kind of rest that cuts her off
     expect(handler).not.toMatch(/speaker\(\)\?\.rest\(\)|speaker\(\)\?\.stop\(\)/);
     expect(main).toContain("{ asleepFor: brainAsleepFor }");
-    const page = await source("src/renderer/src/main.ts");
+    const page = await source("src/renderer/src/main/whatsOn.ts");
     expect(page).toContain("Resting: she gave the graphics card back to ${forGame}.");
   });
 });

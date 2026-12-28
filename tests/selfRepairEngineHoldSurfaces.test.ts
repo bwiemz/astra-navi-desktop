@@ -338,7 +338,6 @@ describe("the settings page's engine line", () => {
       isDataLocked: () => false,
       settingsView: () => ({}) as never,
       engine: () => null,
-      chooseBrain: () => undefined,
       builtInEngineHold: hold,
       ...(clock === undefined ? {} : { repairClock: clock }),
       sendDownloadProgress: () => undefined,

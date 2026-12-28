@@ -11,6 +11,7 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import {
   verifyPluginEnvelopeConfinement,
   type PluginVerificationEnvelope,
@@ -68,7 +69,7 @@ const STRICT_SPKI_PUBLIC_PEM_RE =
 const PRIVATE_KEY_MARKER_RE = /PRIVATE\s+KEY/i;
 const ED25519_SPKI_DER_BYTES = 44;
 
-export const ProofCarryingFormalProofSchema = z
+export const ProofCarryingFormalProofSchema = lazySchema(() => z
   .object({
     proofTool: z.enum(PROOF_CARRYING_FORMAL_TOOLS),
     toolVersion: z.string().trim().min(1).max(64),
@@ -78,10 +79,10 @@ export const ProofCarryingFormalProofSchema = z
       .transform((v) => v.toLowerCase()),
     verifiedProperties: z.array(z.string().trim().min(1).max(160)).min(1).max(64),
   })
-  .strict();
+  .strict());
 export type ProofCarryingFormalProof = z.infer<typeof ProofCarryingFormalProofSchema>;
 
-export const ProofCarryingQuintProofSchema = z
+export const ProofCarryingQuintProofSchema = lazySchema(() => z
   .object({
     quintVersion: z.string().trim().min(1).max(64),
     quintSpecSha256: z
@@ -94,10 +95,10 @@ export const ProofCarryingQuintProofSchema = z
       .transform((v) => v.toLowerCase()),
     checkedInvariants: z.array(z.string().trim().min(1).max(160)).min(1).max(64),
   })
-  .strict();
+  .strict());
 export type ProofCarryingQuintProof = z.infer<typeof ProofCarryingQuintProofSchema>;
 
-export const ProofCarryingAuthorityCertSchema = z
+export const ProofCarryingAuthorityCertSchema = lazySchema(() => z
   .object({
     certId: z.string().regex(SAFE_ID_RE, "Invalid proof certificate ID"),
     authorityKeyId: z.string().regex(SAFE_ID_RE, "Invalid proof authority key ID"),
@@ -108,10 +109,10 @@ export const ProofCarryingAuthorityCertSchema = z
     issuedAt: z.string().min(1).max(64),
     expiresAt: z.string().min(1).max(64),
   })
-  .strict();
+  .strict());
 export type ProofCarryingAuthorityCert = z.infer<typeof ProofCarryingAuthorityCertSchema>;
 
-export const ProofCarryingWasiBundleUnsignedSchema = z
+export const ProofCarryingWasiBundleUnsignedSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(1),
     trustTier: z.literal(PROOF_CARRYING_WASI_TRUST_TIER),
@@ -130,14 +131,14 @@ export const ProofCarryingWasiBundleUnsignedSchema = z
     quintProof: ProofCarryingQuintProofSchema,
     certificate: ProofCarryingAuthorityCertSchema,
   })
-  .strict();
+  .strict());
 export type ProofCarryingWasiBundleUnsigned = z.infer<
   typeof ProofCarryingWasiBundleUnsignedSchema
 >;
 
-export const ProofCarryingWasiBundleSchema = ProofCarryingWasiBundleUnsignedSchema.extend({
+export const ProofCarryingWasiBundleSchema = lazySchema(() => ProofCarryingWasiBundleUnsignedSchema.extend({
   authoritySignatureBase64: z.string().min(16).max(512),
-}).strict();
+}).strict());
 export type ProofCarryingWasiBundle = z.infer<typeof ProofCarryingWasiBundleSchema>;
 
 export type ProofCarryingWasiFailureCode =
@@ -950,7 +951,7 @@ export interface FormalVerificationStatusSummary {
   readonly failures: readonly string[];
 }
 
-const CommittedFormalAttestationSchema = z.object({
+const CommittedFormalAttestationSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   scope: z.literal("pure_rust_functional_core_only"),
   z3PolicySeamScript: z.string().min(1),
@@ -1012,7 +1013,7 @@ const CommittedFormalAttestationSchema = z.object({
       proofCommitmentSha256: z.string().regex(SHA256_HEX_RE),
     }),
   ),
-});
+}));
 
 const SAFE_FORMAL_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;

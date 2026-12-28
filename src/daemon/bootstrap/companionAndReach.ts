@@ -26,6 +26,7 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
 import type { MayDownloadHelper, HelperModelKey } from "../../core/helperModels.ts";
 import type { Initiative } from "../../core/initiative.ts";
+import { probeVisionServerFlags } from "../../core/llamaServerBackend/visionServerFlags.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { ApprovalDesk } from "../../core/missionApproval.ts";
 import {
@@ -51,6 +52,7 @@ import type { BootStartStatus } from "../../core/safeMode.ts";
 import { SemanticResolver } from "../../core/semanticBridge.ts";
 import { SharedAttention } from "../../core/sharedAttention.ts";
 import { Sight } from "../../core/sight.ts";
+import { bundledCharacterPictures } from "../../core/station/characterPictures.ts";
 import { tidyDeviceName } from "../../core/station.ts";
 import type { MemorySyncBridge } from "../../core/sync/memorySyncBridge.ts";
 import { forShow, type TraceKeeper } from "../../core/trace.ts";
@@ -66,6 +68,7 @@ import {
   deriveSharedAttentionGazeSignal,
   type AmbientContinuityController,
 } from "../handlers/ambientContinuityHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { BuildWatchHandlers } from "../handlers/buildWatchHandlers.ts";
 import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
 import type { RoomTwinController } from "../handlers/roomTwinHandlers.ts";
@@ -97,6 +100,7 @@ export interface CompanionAndReachDeps {
   buildWatch: BuildWatchHandlers;
   watchSupervisor: WatchSupervisorHandlers;
   voiceAudio: VoiceAudioController;
+  brainWarmUp: Pick<BrainWarmUp, "soon">;
   roomTwin?: RoomTwinController;
   getBrain: () => Brain | null;
   getEngine: () => LocalEngine | null;
@@ -189,6 +193,7 @@ export async function initializeCompanionAndReach(
     localModelLoaded: () => deps.getEngine()?.isLocalModelLoaded() ?? false,
     freeVramBytes: () => deps.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
     resourceGovernor: deps.getResourceGovernor() ?? undefined,
+    probeServerFlags: probeVisionServerFlags,
     beforeSpawn: async () => {
       if (!deps.getBrain()?.isTurnActive()) {
         await deps.getEngine()?.unload();
@@ -381,6 +386,7 @@ export async function initializeCompanionAndReach(
       deps.getInitiative()?.raise({
         kind: "briefing",
         requested: true,
+        plainWhileAsleep: true,
         outsideText: true,
         text: briefing.summary,
         plain: briefing.summary,
@@ -595,17 +601,25 @@ export async function initializeCompanionAndReach(
     encryptedStore,
     ...(options.stationOptions ? { stationOptions: options.stationOptions } : {}),
     phoneAppFile: join(bundledRoot, "phone-app", "build", "astra-navi.apk"),
+    callsUser: () => config.value.character.userAddress,
+    characterPictures: () =>
+      bundledCharacterPictures({
+        bundledRoot,
+        dataDir: dataPath,
+        characterBundle: config.value.characterBundle,
+      }),
     semanticResolver,
     ...(osEventBus ? { osEventBus } : {}),
     visualGrounder,
     actionTransactionRunner,
-    onNotice: (text, seen) =>
+    onNotice: (text, plain, seen) =>
       deps.getInitiative()?.raise({
         kind: "alert",
         requested: false,
         outsideText: true,
         ...(seen ? { seenOnScreen: [seen] } : {}),
         text,
+        plain,
       }),
     onAwayMessage: (text, device, awayOpts) => {
       const brain = deps.getBrain();
@@ -619,6 +633,7 @@ export async function initializeCompanionAndReach(
       if (taken && brain?.isDryRunMode() !== true) fastFollowUps.clear();
       return taken;
     },
+    onAwayTyping: () => deps.brainWarmUp.soon(),
     onAwayStop: () => {
       uiBridge.onAwayStop?.();
       deps.getBrain()?.interrupt();
@@ -749,6 +764,11 @@ export async function initializeCompanionAndReach(
         uiBridge.noteResetAsked?.(device) ?? `Device "${device.name}" asked to reset pairing.`;
       deps.showNotice(notice);
       uiBridge.onResetAsked?.(notice);
+    },
+    onTalkAllowed: (watch, by) => {
+      deps.showNotice(
+        `"${tidyDeviceName(watch.name)}" may talk to me now: that was allowed on "${tidyDeviceName(by.name)}". You can end it in Settings, under Phone & devices.`,
+      );
     },
     onProblem: (message) => {
       uiBridge.onError?.("reach", message);

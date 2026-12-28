@@ -40,6 +40,10 @@ let latestVisuals: {
   hasDirectionalArrow: false,
 };
 
+/** Used where nothing is laid out, so there is nothing to measure. */
+const CARD_WIDTH = 400;
+const CARD_HEIGHT = 170;
+
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
@@ -51,8 +55,8 @@ function clamp(val: number, min: number, max: number): number {
 export function computeCoachCardPosition(
   targetRect: { x: number; y: number; width: number; height: number } | null,
   viewport: { width: number; height: number },
-  cardWidth = 380,
-  cardHeight = 148,
+  cardWidth = CARD_WIDTH,
+  cardHeight = CARD_HEIGHT,
 ): { left: number; top: number } {
   const vw = Math.max(320, viewport.width);
   const vh = Math.max(240, viewport.height);
@@ -96,7 +100,6 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
   if (typeof document === "undefined") return;
   const root = document.getElementById("coach-overlay-root");
   const ring = document.getElementById("coach-highlight-ring");
-  const ringLabel = document.getElementById("coach-highlight-label");
   const card = document.getElementById("coach-step-card");
   const stepBadge = document.getElementById("coach-step-badge");
   const windowBadge = document.getElementById("coach-window-badge");
@@ -104,10 +107,11 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
   const stepInstruction = document.getElementById("coach-step-instruction");
   const reanchorNote = document.getElementById("coach-reanchor-note");
   const voiceHints = document.getElementById("coach-voice-hints");
+  const stopHint = document.getElementById("coach-stop-hint");
   const practiceSay = document.getElementById("coach-practice-say");
   const ariaLive = document.getElementById("coach-aria-live");
 
-  if (!root || !ring || !ringLabel || !card || !stepBadge || !stepTitle || !stepInstruction) {
+  if (!root || !ring || !card || !stepBadge || !stepTitle || !stepInstruction) {
     return;
   }
 
@@ -115,7 +119,6 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     root.dataset["active"] = "false";
     ring.hidden = true;
     card.hidden = true;
-    ringLabel.textContent = "";
     stepBadge.textContent = "";
     stepTitle.textContent = "";
     stepInstruction.textContent = "";
@@ -158,7 +161,7 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
 
   const stepNum = Math.max(1, payload.stepIndex + 1);
   const total = Math.max(stepNum, payload.totalSteps);
-  stepBadge.textContent = `Step ${stepNum} of ${total} · Read-Only Guide`;
+  stepBadge.textContent = `Step ${stepNum} of ${total}`;
   stepTitle.textContent = payload.label || payload.title;
   stepInstruction.textContent = payload.instruction;
 
@@ -176,7 +179,7 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     if (payload.reanchorRequired) {
       reanchorNote.hidden = false;
       reanchorNote.textContent =
-        "Target window moved or closed. Bring it back into view and say “repeat” or “next”.";
+        "I cannot see the window any more. Bring it back to the front, then say “repeat”.";
     } else {
       reanchorNote.hidden = true;
       reanchorNote.textContent = "";
@@ -189,7 +192,11 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     voiceHints.hidden = practice !== undefined;
     voiceHints.textContent = practice
       ? ""
-      : 'Voice: "next" · "previous" · "repeat" · "stop coaching"';
+      : "You do the clicking. Say “next”, “back” or “repeat”.";
+  }
+  if (stopHint) {
+    stopHint.hidden = false;
+    stopHint.textContent = `To stop, say “${practice ? "stop" : "stop coaching"}” or press Stop next to Astra.`;
   }
   if (practiceSay) {
     const line = practice?.say ?? "";
@@ -207,21 +214,20 @@ export function renderCoachOverlay(payload: CoachOverlayRenderPayload | null): v
     ring.style.top = `${Math.round(payload.targetRect.y)}px`;
     ring.style.width = `${Math.round(payload.targetRect.width)}px`;
     ring.style.height = `${Math.round(payload.targetRect.height)}px`;
-    ringLabel.textContent = payload.label || payload.title;
   } else {
     ring.hidden = true;
-    ringLabel.textContent = "";
   }
 
-  const cardWidth = 380;
-  const cardHeight = 148;
+  // The card is as big as its words at the chosen text size, so it is measured, not assumed.
+  card.hidden = false;
+  const cardWidth = card.offsetWidth || CARD_WIDTH;
+  const cardHeight = card.offsetHeight || CARD_HEIGHT;
   const pos = computeCoachCardPosition(
     payload.targetVerified && !payload.reanchorRequired ? payload.targetRect : null,
     payload.viewport,
     cardWidth,
     cardHeight,
   );
-  card.hidden = false;
   card.style.left = `${pos.left}px`;
   card.style.top = `${pos.top}px`;
 

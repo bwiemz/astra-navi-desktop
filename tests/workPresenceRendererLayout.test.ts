@@ -125,7 +125,10 @@ describe("her window while she works away from home", () => {
   it("stays compact on a visit, holds her reply, and opens it where she is at 'done'", async () => {
     const companion = await open();
     await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
-    // "Thinking" is up in her balloon before she sets off.
+    // That she thinks is on the plate at her feet; her first step opens the balloon.
+    expect(balloonShown(companion)).toBe(false);
+    expect(layout(companion)).not.toBe("balloon");
+    await brain(companion, { type: "activity", label: "Opening the folder" });
     expect(balloonShown(companion)).toBe(true);
     expect(layout(companion)).toBe("balloon");
 
@@ -250,6 +253,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
   it("moves her body up only once her window is compact, and grows downward at 'done'", async () => {
     const companion = await open();
     await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "activity", label: "Opening the folder" });
     expect(layout(companion)).toBe("balloon");
     expect(drawn(companion)).toBe("bottom");
     await windowIs(companion, GROWN);
@@ -269,7 +273,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     expect(stageWrap.bottom).toBe("auto");
     const panel = companion.window.getComputedStyle(companion.byId("balloon"));
     expect(panel.bottom).toBe("auto");
-    expect(panel.transformOrigin).toBe("70% 0%");
+    expect(panel.transformOrigin).toBe("66% 0%");
 
     await brain(companion, { type: "text", delta: "I pressed it." });
     for (const phase of ["arrive", "reach", "work"] as const) {
@@ -321,6 +325,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     await windowIs(companion, COMPACT);
     await presence(companion, cue("travel", BELOW));
     await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "activity", label: "Opening the folder" });
     await presence(companion, cue("done"));
     await presence(companion, cue("return"));
     expect(balloonShown(companion)).toBe(false);
@@ -342,6 +347,7 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
     await presence(companion, cue("travel", { targetId: "t-low", kind: "type" }));
     expect(drawnAtTop(companion)).toBe(false);
     await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "activity", label: "Opening the folder" });
     await presence(companion, cue("done"));
     expect(anchor(companion)).toBe("bottom");
     const asked = companion.calls("window:layout").length;

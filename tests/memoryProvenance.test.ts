@@ -312,6 +312,35 @@ const rows: Row[] = [
     undefined,
     AI,
   ],
+  // From one to another, in other words than his.
+  [
+    "Captain switched his bank from Sparkasse to N26",
+    ["changed my bank from sparkasse to n26"],
+    { text: "Captain's bank is Sparkasse", told: true },
+    undefined,
+    OD,
+  ],
+  [
+    "Captain switched his bank from Sparkasse to DKB",
+    ["changed my bank from sparkasse to n26"],
+    { text: "Captain's bank is Sparkasse", told: true },
+    undefined,
+    AI,
+  ],
+  [
+    "Captain switched his bank from Sparkasse to N26",
+    ["is n26 any good? im still with sparkasse"],
+    { text: "Captain's bank is Sparkasse", told: true },
+    undefined,
+    AI,
+  ],
+  [
+    "Captain switched from Windows to Linux",
+    ["the bus goes from windows street to linux avenue"],
+    { text: "Captain uses Windows", told: true },
+    undefined,
+    AI,
+  ],
   // Only the last six messages count.
   [WORK_NOTE, [WORK_FACT, ...FILLERS], undefined, undefined, AI],
   [WORK_NOTE, [...FILLERS.slice(0, 1), WORK_FACT, ...FILLERS.slice(1)], undefined, undefined, OD],

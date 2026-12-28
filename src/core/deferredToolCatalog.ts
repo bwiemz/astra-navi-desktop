@@ -14,6 +14,7 @@ import { normalizeMcpParamsSchema } from "./mcpTools.ts";
 import { TOOLS } from "./permissions.ts";
 import type { ToolSequenceGuard } from "./riskRules.ts";
 import type { ShadowIfcContextSnapshot, ShadowIfcTracker } from "./shadowIfc.ts";
+import { isFailedToolResult } from "./toolFailureWords.ts";
 
 /**
  * Phase v7.0 — 2-Tier Immutable Deferred Tool Scaling (`45 -> 200+` Tools in `< 2,200` Prefix Tokens).
@@ -932,6 +933,14 @@ export class DeferredToolCatalog {
     return { changed, mcpCount: prefixed.length, fingerprint };
   }
 
+  /** Lets go of every tool, and with it of the turn each was made for. The next turn brings its own. */
+  forgetTools(): void {
+    this.records.clear();
+    this.mcpSyncFingerprint = "";
+    this.idfDirty = true;
+    this.revision += 1;
+  }
+
   /** Optional dense neural TDWA embedding upgrade when a local `Embedder` is already loaded. */
   async syncNeuralTdwaEmbeddings(embedder: Embedder): Promise<number> {
     let updated = 0;
@@ -1254,8 +1263,7 @@ export class DeferredToolCatalog {
         seqGuard.record(name, parsedArgs);
       }
       result = await guardedRunner(parsedArgs);
-      const failed = result.startsWith("That failed:") || result.startsWith("Not done");
-      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !failed });
+      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !isFailedToolResult(result), result });
       return result;
     } catch (error) {
       sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: false });

@@ -16,6 +16,7 @@ import {
 } from "./executionEngineProfile.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { HardwareProfile } from "./hardwareTuner.ts";
+import { autoBrainStandIns } from "./brainFile.ts";
 import type { ExecutionEngineCapabilities } from "./llamaServerBackend/executionEngineProbe.ts";
 import type { ModelCallGate } from "./modelCallGate.ts";
 import type { ModelBinding, ModelRouter, TaskRoutingContext } from "./modelRouter.ts";
@@ -60,14 +61,12 @@ import {
 } from "./sharedToolLoop.ts";
 import type { TurnHookPipeline } from "./turnHooks.ts";
 import {
+  BrainDownloads,
   checkDiskSpaceFor,
-  createProgressTracker,
-  pauseDownload,
   resolveModelForSetup,
-  resumeDownload,
-  startBackgroundDownload,
-  type DownloadManagerHost,
-} from "./engine/downloadManager.ts";
+  wishForThisRun,
+  type BrainSetupHost,
+} from "./engine/brainDownloads.ts";
 import {
   afterLookingForGame as afterLookingForGameImpl,
   applyReasoningHistoryPolicy,
@@ -81,12 +80,14 @@ import {
 } from "./engine/helpers.ts";
 import {
   brainForRepair,
+  brainToLoad,
   loadLocalModel,
   repairReload,
   repairVerify,
   smallerOnDisk,
   unloadNow,
   watchForGame,
+  type CardMemory,
   type ModelLoaderHost,
 } from "./engine/modelLoader.ts";
 import {
@@ -99,6 +100,7 @@ import {
   instructStaleSession,
   openChatSession,
   prepareHistoryForNextUserTurn,
+  appendLocalHistory,
   prependRecoveredLocalHistory,
   reasoningHistoryRule,
   setHistory,
@@ -106,8 +108,8 @@ import {
   type SessionManagerHost,
 } from "./engine/sessionManager.ts";
 import {
+  BrainNotHereError,
   GIB,
-  LOCAL_MODEL_NOT_HERE,
   REPAIR_REPLY_RUNNING,
   type DiskSpaceCheck,
   type EngineOptions,
@@ -127,7 +129,10 @@ import {
   assertOffMachinePayloadAllowed,
   localModelSideQuestion,
   openEngineWorker,
+  openLocalWorker,
+  sessionOfWorker,
   sideQuestionRoute,
+  sideQuestionServer,
   type SideWorkHost,
 } from "./engine/sideQuestionAndWorker.ts";
 
@@ -166,9 +171,9 @@ export type {
 };
 
 /**
- * Runs the language model on this computer. The model is downloaded once, loaded when
- * first needed, and unloaded again after a while idle so its memory goes back to games
- * and other programs. The conversation survives unloading.
+ * Runs the language model on this computer. The model is downloaded once, when he asks for it
+ * (`brainDownloads`), loaded when first needed, and unloaded again after a while idle so its
+ * memory goes back to games and other programs. The conversation survives unloading.
  */
 export class LocalEngine {
   private options: EngineOptions;
@@ -215,25 +220,8 @@ export class LocalEngine {
   private unloading: Promise<void> | null = null;
   /** When the current rest began, for giving the card back to a game. */
   private restingSince = 0;
-  /** Lets a download in progress be cancelled. */
-  private download: AbortController | null = null;
-  private bgDownloadPromise: Promise<ModelDownloadState> | null = null;
-  private bgDownloadAbort: AbortController | null = null;
-  private downloadPausedByUser = false;
-  private lastDownloadChoice: BrainChoice | undefined;
-  private dlState: ModelDownloadState = {
-    state: "idle",
-    tier: "",
-    label: "",
-    received: 0,
-    total: 0,
-    bytesPerSec: 0,
-    etaSeconds: null,
-    freeDiskBytes: null,
-    requiredBytes: 0,
-    error: null,
-  };
-  private downloadListener: ((state: ModelDownloadState) => void) | null = null;
+  /** The one owner of fetching a brain: nothing else in the app does. */
+  readonly brainDownloads: BrainDownloads;
   /** Work going on beside the conversation. It must have ended before the model is let go. */
   private readonly sideWorks = new Set<SideWorkEntry>();
   /** One write-up at a time; see `sideQuestion`. */
@@ -274,35 +262,26 @@ export class LocalEngine {
     this.dataRoutingPolicy = options.dataRoutingPolicy ?? options.modelRouter?.getDataRoutingPolicy();
     this.offlineCoordinator = options.offlineCoordinator;
     this.activeTaskId = options.activeTaskId ?? "default";
+    this.brainDownloads = new BrainDownloads({
+      ...this.setupHost(),
+      canAnswer: () => this.hasLocalModelSync(),
+      keeper:
+        options.brainWish ??
+        wishForThisRun({
+          choice: () => this.options.choice,
+          use: (choice) => this.setChoice(choice),
+        }),
+      tell: (state) => options.onDownloadUpdate?.(state),
+    });
   }
 
-  private downloadHost(): DownloadManagerHost {
+  private setupHost(): BrainSetupHost {
     return {
       getOptions: () => this.options,
       getLlama: () => this.llama,
       getLastTotalVramBytes: () => this.lastTotalVramBytes,
       setLastTotalVramBytes: (value) => {
         this.lastTotalVramBytes = value;
-      },
-      getDlState: () => this.dlState,
-      downloadState: () => this.downloadState(),
-      emitDownloadState: (next) => this.emitDownloadState(next),
-      getBgDownloadPromise: () => this.bgDownloadPromise,
-      setBgDownloadPromise: (promise) => {
-        this.bgDownloadPromise = promise;
-      },
-      getBgDownloadAbort: () => this.bgDownloadAbort,
-      setBgDownloadAbort: (controller) => {
-        this.bgDownloadAbort = controller;
-      },
-      getDownloadAbort: () => this.download,
-      getDownloadPausedByUser: () => this.downloadPausedByUser,
-      setDownloadPausedByUser: (paused) => {
-        this.downloadPausedByUser = paused;
-      },
-      getLastDownloadChoice: () => this.lastDownloadChoice,
-      setLastDownloadChoice: (choice) => {
-        this.lastDownloadChoice = choice;
       },
     };
   }
@@ -367,8 +346,7 @@ export class LocalEngine {
       activeRemoteConfig: () => this.activeRemoteConfig(),
       requireRemoteConfigIfSelected: () => this.requireRemoteConfigIfSelected(),
       inferenceLocality: () => this.inferenceLocality(),
-      nativeLocalSession: (systemPrompt, sessionOptions) =>
-        this.nativeLocalSession(systemPrompt, sessionOptions),
+      nativeLocalSession: (systemPrompt) => this.nativeLocalSession(systemPrompt),
       filterHistoryForCloud: (history, targetProvider, targetLocality) =>
         this.filterHistoryForCloud(history, targetProvider, targetLocality),
     };
@@ -482,39 +460,17 @@ export class LocalEngine {
         this.restedForGame = rested;
       },
       getSideWorks: () => this.sideWorks,
-      getDownloadAbort: () => this.download,
-      setDownloadAbort: (controller) => {
-        this.download = controller;
-      },
-      getBgDownloadPromise: () => this.bgDownloadPromise,
-      getBgDownloadAbort: () => this.bgDownloadAbort,
-      getDownloadPausedByUser: () => this.downloadPausedByUser,
-      setDownloadPausedByUser: (paused) => {
-        this.downloadPausedByUser = paused;
-      },
-      setLastDownloadChoice: (choice) => {
-        this.lastDownloadChoice = choice;
-      },
-      getDlState: () => this.dlState,
-      isDownloadPaused: () => this.downloadPaused,
-      emitDownloadState: (next) => this.emitDownloadState(next),
-      createProgressTracker: (tier, label, totalFallback, freeDiskBytes, requiredBytes) =>
-        createProgressTracker(
-          this.downloadHost(),
-          tier,
-          label,
-          totalFallback,
-          freeDiskBytes,
-          requiredBytes,
-        ),
-      resolveModelForSetup: (choice) => resolveModelForSetup(this.downloadHost(), choice),
+      isDownloadStoppedByHim: () => this.downloadPaused,
+      fetchForRepair: (brain, signal) => this.brainDownloads.fetchForRepair(brain, signal),
+      whyNoBrain: () => this.whyNoBrain(),
+      resolveModelForSetup: (choice) => resolveModelForSetup(this.setupHost(), choice),
       onDiskBrainCandidates: () => this.onDiskBrainCandidates(),
       cancelIdleUnload: () => this.cancelIdleUnload(),
       armTimers: () => this.armTimers(),
       stopSideWorks: () => this.stopSideWorks(),
       syncHistoryFromActiveSession: () => this.syncHistoryFromActiveSession(),
       unload: (forGame) => this.unload(forGame),
-      loadNoting: (systemPrompt, mayDownload) => this.loadNoting(systemPrompt, mayDownload),
+      loadNoting: (systemPrompt) => this.loadNoting(systemPrompt),
       localModelSideQuestion: (instructions, text, signal, maxTokens) =>
         localModelSideQuestion(this.sideWorkHost(), instructions, text, signal, maxTokens),
     };
@@ -671,6 +627,24 @@ export class LocalEngine {
     this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
+  /**
+   * Takes the paths, addresses and titles `holds` says yes to out of the last task's context, and
+   * the requests with such words out of what the next one is counted by.
+   */
+  eraseFromTaskContext(holds: (text: string) => boolean): void {
+    const { paths, urls, titles, ...rest } = this.activeTaskBaseContext;
+    const without = (texts: readonly string[]): string[] => texts.filter((text) => !holds(text));
+    this.activeTaskBaseContext = {
+      ...rest,
+      ...(paths ? { paths: without(paths) } : {}),
+      ...(urls ? { urls: without(urls) } : {}),
+      ...(titles ? { titles: without(titles) } : {}),
+    };
+    this.refreshActiveTaskContext();
+    const session = this.loaded?.session as Pick<ChatSessionLike, "forgetRequests"> | undefined;
+    session?.forgetRequests?.(holds);
+  }
+
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
     this.activeTaskBaseContext = context;
@@ -742,16 +716,25 @@ export class LocalEngine {
 
   createLocalLlamaBridge(): LocalLlamaBridge {
     return {
-      createNativeSession: (systemPrompt: string, sessionOptions?: { taskId?: string }) =>
-        this.nativeLocalSession(systemPrompt, {
-          download: this.boundToLocalModel(sessionOptions?.taskId),
-        }) as unknown as Promise<ChatSessionLike>,
+      createNativeSession: (systemPrompt, sessionOptions) =>
+        sessionOptions?.apart
+          ? this.apartLocalSession(systemPrompt, sessionOptions.apart)
+          : (this.nativeLocalSession(systemPrompt) as unknown as Promise<ChatSessionLike>),
       // This adapter is "on this machine": what it is given (local-only work included) goes to
       // her own model, or to an inference server on this computer, never to one elsewhere.
-      sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
-        this.activeRemoteConfig() && !this.inferenceServerIsHere()
-          ? localModelSideQuestion(this.sideWorkHost(), instructions, text, signal)
-          : this.sideQuestion(instructions, text, signal, { recordedByCaller: true }),
+      sideQuestion: async (instructions, text, signal) => {
+        const host = this.sideWorkHost();
+        const serverElsewhere = this.activeRemoteConfig() !== null && !this.inferenceServerIsHere();
+        const ask = (): Promise<string | null> =>
+          serverElsewhere
+            ? localModelSideQuestion(host, instructions, text, signal)
+            : this.sideQuestion(instructions, text, signal, { recordedByCaller: true });
+        const answer = await ask();
+        const asleep = !this.loaded && (serverElsewhere || sideQuestionServer(host) === null);
+        if (answer !== null || !asleep || signal?.aborted) return answer;
+        await this.inMemory(null);
+        return ask();
+      },
       isAvailable: () => {
         const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
         return Promise.resolve(
@@ -801,42 +784,31 @@ export class LocalEngine {
     return this.options.turnHooks ?? null;
   }
 
-  /** Registers or replaces an observer for background model download progress. */
-  setDownloadListener(listener: ((state: ModelDownloadState) => void) | null): void {
-    this.downloadListener = listener;
-  }
-
+  /** How the download of her brain stands. */
   downloadState(): ModelDownloadState {
-    return { ...this.dlState };
-  }
-
-  private emitDownloadState(next: ModelDownloadState): void {
-    this.dlState = next;
-    this.options.onDownloadUpdate?.({ ...next });
-    this.downloadListener?.({ ...next });
+    return this.brainDownloads.state();
   }
 
   /** Checks free disk space vs required download size (including 10% headroom). */
   async checkDiskSpaceFor(choice?: BrainChoice): Promise<DiskSpaceCheck> {
-    return checkDiskSpaceFor(this.downloadHost(), choice);
+    return checkDiskSpaceFor(this.setupHost(), choice);
   }
 
-  /**
-   * Starts (or attaches to) a non-blocking resumable model download in the background so the
-   * user can continue onboarding, preview voices, or inspect their 3D avatar while weights fetch.
-   */
-  async startBackgroundDownload(choice?: BrainChoice): Promise<ModelDownloadState> {
-    return startBackgroundDownload(this.downloadHost(), choice);
+  /** His press on Download; `sooner` fetches the small brain first. See `BrainDownloads`. */
+  startBackgroundDownload(choice?: BrainChoice, sooner?: boolean): Promise<ModelDownloadState> {
+    return this.brainDownloads.download(choice, sooner);
   }
 
-  /** Pauses an in-progress background or active model download while preserving `.part` bytes. */
   pauseDownload(): ModelDownloadState {
-    return pauseDownload(this.downloadHost());
+    return this.brainDownloads.pause();
   }
 
-  /** Resumes a paused download from where `.part` stopped via HTTP Range requests. */
-  async resumeDownload(): Promise<ModelDownloadState> {
-    return resumeDownload(this.downloadHost());
+  resumeDownload(): Promise<ModelDownloadState> {
+    return this.brainDownloads.goOn();
+  }
+
+  cancelDownload(): Promise<ModelDownloadState> {
+    return this.brainDownloads.cancel();
   }
 
   /** Returns a validated OpenAI-compatible backend config, or null when local GGUF is active or remote is incomplete. */
@@ -852,7 +824,7 @@ export class LocalEngine {
   /**
    * When the user explicitly selected `provider: "openai-compatible"`, validates that
    * `baseUrl` and `model` are configured and throws a clear error if not — NEVER silently
-   * falling back to downloading multi-gigabyte local GGUF weights.
+   * answering with another model than the one he chose.
    */
   private requireRemoteConfigIfSelected(): InferenceBackendConfig | null {
     const inf = this.options.inference;
@@ -860,12 +832,12 @@ export class LocalEngine {
     const checked = classifyInferenceEndpoint(inf.baseUrl);
     if (!checked.ok) {
       throw new Error(
-        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Update Settings → Mind or switch back to Built-in local model.`,
+        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Correct it in Settings → Brain & speed or switch back to Built-in local model.`,
       );
     }
     if (!inf.model.trim()) {
       throw new Error(
-        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Mind or switch back to Built-in local model.",
+        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Brain & speed or switch back to Built-in local model.",
       );
     }
     return inf;
@@ -1061,8 +1033,7 @@ export class LocalEngine {
   }
 
   /**
-   * True when the chosen model is already on disk, so using it will not start a
-   * download of several gigabytes. Things she brings up by herself must never do that.
+   * True when a brain that can answer is here. Things she brings up by herself wait for one.
    */
   async isDownloaded(): Promise<boolean> {
     const explicitBinding = this.explicitBindingFor(this.activeTaskId);
@@ -1085,10 +1056,7 @@ export class LocalEngine {
     }
   }
 
-  /**
-   * Whether `taskId` is bound to her own local model, so using it may fetch the model. Work
-   * bound elsewhere and moved here by the router is only run if the model is already here.
-   */
+  /** Whether `taskId` is bound to her own local model. */
   private boundToLocalModel(taskId?: string): boolean {
     if (!this.modelRouter) return true;
     const id = taskId?.trim() || this.activeTaskId;
@@ -1100,6 +1068,39 @@ export class LocalEngine {
     return this.conversationBinding(id)?.provider === "local-llama";
   }
 
+  /** Whether his next message is answered by her own model on this PC, and none from elsewhere. */
+  answersWithOwnModel(): boolean {
+    return this.boundToLocalModel() && !this.effectiveLocality().leavesMachine;
+  }
+
+  /**
+   * The file `warm` would load, or null when none is on disk. `card` is the graphics card's memory
+   * as read just now, or null when it cannot be asked: under "auto" it decides between two.
+   */
+  async localModelFile(card: CardMemory | null): Promise<string | null> {
+    if (!this.hasLocalModelSync()) return null;
+    const { brain } = await brainToLoad(this.modelLoaderHost(), {
+      options: this.options,
+      override: this.repairOverride,
+      card,
+      backend: "cpu",
+    });
+    return brain.path;
+  }
+
+  /**
+   * Loads her model in this process ahead of a message that seems to be coming, and lets it rest
+   * at once, so it is put away again if none comes. False: it was not loaded;
+   * one at rest already begins its rest anew.
+   */
+  async warm(): Promise<boolean> {
+    if (this.loaded && this.resting) this.restingNow();
+    if (this.loaded || this.loading || this.unloading) return false;
+    if (this.disposed || this.refusedForCard || !this.hasLocalModelSync()) return false;
+    await this.inMemory(null);
+    return true;
+  }
+
   /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
   private inferenceServerIsHere(): boolean {
     const remote = this.activeRemoteConfig();
@@ -1108,11 +1109,18 @@ export class LocalEngine {
     return checked.ok && !checked.leavesMachine;
   }
 
-  /** The files `choice` may name, across hardware VRAM tiers ("auto" differs by VRAM). */
+  /**
+   * The files that may answer: for "auto" every one a card could name, else his choice first and
+   * then those that stand in for it while it is not here, in the order a load tries them.
+   */
   private onDiskBrainCandidates(): ResolvedModel[] {
+    const { choice, modelsDir } = this.options;
     const customBrains = this.options.customBrains?.();
-    if (this.options.choice !== "auto") {
-      return [resolveBrain(this.options.choice, this.options.modelsDir, null, customBrains)];
+    if (choice !== "auto") {
+      const chosen = resolveBrain(choice, modelsDir, null, customBrains);
+      if (!chosen.download) return [chosen];
+      const others = autoBrainStandIns(modelsDir, this.lastTotalVramBytes);
+      return [chosen, ...others.filter(({ path }) => path !== chosen.path)];
     }
     const probes: (number | null)[] = [
       ...(this.lastTotalVramBytes !== null ? [this.lastTotalVramBytes] : []),
@@ -1125,7 +1133,7 @@ export class LocalEngine {
     const seen = new Set<string>();
     const out: ResolvedModel[] = [];
     for (const vram of probes) {
-      const resolved = resolveBrain("auto", this.options.modelsDir, vram, customBrains);
+      const resolved = resolveBrain("auto", modelsDir, vram, customBrains);
       if (!seen.has(resolved.path)) {
         seen.add(resolved.path);
         out.push(resolved);
@@ -1197,7 +1205,7 @@ export class LocalEngine {
           label: first.label,
           // With two on disk, which one loads depends on the graphics card, which has not
           // been asked yet. Naming neither keeps both from being called "not in use".
-          fileName: second ? null : basename(first.path),
+          fileName: second && this.options.choice === "auto" ? null : basename(first.path),
           onDisk: true,
           loaded: false,
         };
@@ -1240,6 +1248,14 @@ export class LocalEngine {
     }
     this.setHistory([...cleanSaved, ...this.getHistory()]);
     return true;
+  }
+
+  /**
+   * Adds to the end of the conversation kept on this PC, never to an isolated off-machine session.
+   * Returns how many items of `getHistory()` come before what was added.
+   */
+  appendLocalHistory(items: readonly ChatHistoryItem[]): number {
+    return appendLocalHistory(this.sessionHost(), items);
   }
 
   /**
@@ -1297,7 +1313,7 @@ export class LocalEngine {
   }
 
   /**
-   * Returns a chat session, loading (and if necessary downloading) the model first,
+   * Returns a chat session, loading the model first,
    * or routing through the configured OpenAI-compatible server when selected.
    * @param systemPrompt Used when a session has to be created; an existing one keeps its own.
    */
@@ -1308,22 +1324,42 @@ export class LocalEngine {
     return openChatSession(this.sessionHost(), systemPrompt, sessionOptions);
   }
 
-  /**
-   * The local model's session, loading the model if need be. With `download: false` (a turn
-   * kept here rather than sent where it is bound) a model not on disk is an error, before
-   * the graphics card is asked for anything, instead of a download of several gigabytes.
-   */
-  private async nativeLocalSession(
-    systemPrompt: string,
-    sessionOptions: { download?: boolean } = {},
-  ): Promise<LlamaChatSession> {
-    if (this.disposed) throw new Error("The engine has been shut down.");
-    const mayDownload = sessionOptions.download !== false;
-    if (!mayDownload && !this.loaded && !this.loading && !this.hasLocalModelSync()) {
-      throw new Error(LOCAL_MODEL_NOT_HERE);
+  /** The local model's session, loading the model if need be. */
+  private async nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession> {
+    const loaded = await this.inMemory(systemPrompt);
+    // Begun over, or loaded for something else than a turn: this turn gives the instructions.
+    if (loaded.stale && this.loaded === loaded) {
+      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
     }
-    this.cancelIdleUnload();
-    this.resting = false;
+    return loaded.session;
+  }
+
+  /**
+   * A session with her own model for a call that brings all it is to know: it neither sees her
+   * conversation nor leaves anything in it. Disposing of it frees its memory.
+   */
+  private async apartLocalSession(
+    instructions: string,
+    { contextMax }: { contextMax?: number },
+  ): Promise<ChatSessionLike> {
+    const loaded = await this.inMemory(null);
+    const worker = await openLocalWorker(this.sideWorkHost(), loaded, instructions, { contextMax });
+    return sessionOfWorker(worker);
+  }
+
+  /**
+   * Her own model in memory, loaded first if it is not. Without `instructions` it is not for a
+   * turn of hers: a model loaded so has no conversation open yet, and rests at once. With no brain
+   * here it throws at once, before the graphics card is asked for anything.
+   */
+  private async inMemory(instructions: string | null): Promise<Loaded> {
+    if (this.disposed) throw new Error("The engine has been shut down.");
+    if (!this.loading && !this.hasLocalModelSync()) throw this.whyNoBrain();
+    const forTurn = instructions !== null;
+    if (forTurn) {
+      this.cancelIdleUnload();
+      this.resting = false;
+    }
     // Being put away right now: wait, then load afresh, instead of taking a session
     // that is about to be thrown out.
     while (this.unloading) await this.unloading.catch(() => undefined);
@@ -1332,21 +1368,25 @@ export class LocalEngine {
       await this.loading.catch(() => undefined);
     }
     if (this.disposed) throw new Error("The engine has been shut down.");
-    if (this.loaded) {
-      if (this.loaded.stale) instructStaleSession(this.sessionHost(), this.loaded, systemPrompt);
-      return this.loaded.session;
-    }
+    if (this.loaded) return this.loaded;
     // A reply waiting on a repair's load makes it a load the reply needs: it is never stopped.
     if (this.loading) this.loadingForRepairOnly = false;
-    this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
+    else if (!forTurn) this.resting = true;
+    this.loading ??= this.loadNoting(instructions).finally(() => {
       this.loading = null;
     });
     const loaded = await this.loading;
-    // A load begun by a repair brings no instructions of its own: this turn gives them.
-    if (loaded.stale && this.loaded === loaded) {
-      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
-    }
-    return loaded.session;
+    // A message that came meanwhile has taken it over, and its own end starts the countdown.
+    if (!forTurn && this.resting) this.restingNow();
+    return loaded;
+  }
+
+  /** Why none of the files here can answer: hers is on its way, waits for him, or is gone. */
+  private whyNoBrain(): Error {
+    const [chosen] = this.onDiskBrainCandidates();
+    return chosen && !chosen.download
+      ? new Error(`The model file ${chosen.path} does not exist.`)
+      : new BrainNotHereError(this.downloadState());
   }
 
   /**
@@ -1407,7 +1447,7 @@ export class LocalEngine {
    * it holds in mind now and how much it can hold, in tokens. Null while the model is
    * not in memory.
    */
-  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+  meter(): ReturnType<NonNullable<ChatSessionLike["meter"]>> {
     if (this.routedSession && !this.routedStale) {
       const routedMeter = this.routedSession.session.meter?.() ?? null;
       if (routedMeter) return routedMeter;
@@ -1423,6 +1463,26 @@ export class LocalEngine {
       // Ordinary memory taken by the copies of the model's state kept to come back to.
       kept: checkpointsMemoryUsage,
     };
+  }
+
+  /** The conversation open with a model served beside the app, unless it is to be opened anew. */
+  private servedSession(): ChatSessionLike | null {
+    if (this.routedSession) return this.routedStale ? null : this.routedSession.session;
+    return this.remoteStale ? null : this.remoteSession;
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(
+    ...asked: Parameters<NonNullable<ChatSessionLike["readAhead"]>>
+  ): Promise<boolean> {
+    return (await this.servedSession()?.readAhead?.(...asked)) ?? false;
+  }
+
+  /** See `ChatSessionLike.startOfNext`. */
+  startOfNext(
+    toolsOfNext?: ChatSessionModelFunctions,
+  ): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.servedSession()?.startOfNext?.(toolsOfNext) ?? null;
   }
 
   /** How many tokens a text comes to for the model in memory, or null when there is none. */
@@ -1470,7 +1530,7 @@ export class LocalEngine {
    * Asks the model one question outside the conversation and returns its answer. Used
    * for her after-conversation note-taking. The conversation never sees it.
    *
-   * Never loads or downloads the model: returns null when it is not already in memory,
+   * Never loads the model: returns null when it is not already in memory,
    * or when the work is stopped or fails.
    */
   async sideQuestion(
@@ -1544,7 +1604,7 @@ export class LocalEngine {
   }
 
   /**
-   * Frees the model. A load or download in progress is stopped and whatever it produced is freed too.
+   * Frees the model. A load in progress ends first, and whatever it produced is freed too.
    * @param forGame The game the memory is being given back to, when that is why.
    */
   async unload(forGame?: string): Promise<void> {
@@ -1581,19 +1641,14 @@ export class LocalEngine {
   }
 
   /**
-   * True while he has paused the chosen brain's download, until he resumes it or starts another.
-   * A repair never resumes it for him (an unload clears the mark, so the state counts too). A
-   * download paused for another brain does not count: a repair of this one never touches it.
+   * True while he has paused the chosen brain's download or given it up, until he goes on with it:
+   * a repair never does that for him. One paused for another brain does not count.
    */
   get downloadPaused(): boolean {
-    const paused = this.downloadPausedByUser || this.dlState.state === "paused";
-    return paused && this.dlState.tier === String(this.options.choice);
+    return this.brainDownloads.isStoppedByHim();
   }
 
-  /**
-   * For a repair: puts the model away and loads it again, downloading it if it is missing, and
-   * starts no turn.
-   */
+  /** For a repair: puts the model away and loads it again, and starts no turn. */
   async repairReload(signal?: AbortSignal): Promise<void> {
     await repairReload(this.modelLoaderHost(), signal);
   }
@@ -1605,8 +1660,7 @@ export class LocalEngine {
 
   /**
    * For a repair: hashes the brain file against its pinned digest, whatever its `.verified`
-   * marker says. A mismatch removes the file and its marker, so the next load downloads the
-   * pinned one. A file of his own has no pin and is never touched. Throws, removing nothing,
+   * marker says. A mismatch removes the file and its marker. A file of his own has no pin and is never touched. Throws, removing nothing,
    * when `turnInFlight` says a reply began during the hash.
    */
   async rehashBrainFile(
@@ -1649,9 +1703,8 @@ export class LocalEngine {
   async endRepairOverride(): Promise<void> {
     this.repairOverride = null;
     await this.inUnloadLine(async () => {
-      // Only a load through the override ends as a work-around, and that one never downloads
-      // (`smallerOnDisk` names downloaded brains only). His own brain's load, which may be a
-      // whole download, is never waited for: it is no work-around.
+      // Only a load through the override ends as a work-around. His own brain's load is never
+      // waited for: it is no work-around.
       if (this.loading && this.loadingWorkAround) await this.loading.catch(() => undefined);
       if (this.loaded?.workAround === true) await unloadNow(this.modelLoaderHost());
     });
@@ -1664,6 +1717,7 @@ export class LocalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    await this.brainDownloads.dispose();
     await this.unload();
     await this.llama?.dispose();
     this.llama = null;
@@ -1680,16 +1734,11 @@ export class LocalEngine {
 
   /** With `systemPrompt` null (a repair's reload) it comes back with no session of its own. */
   /** `load`, keeping `needsGraphicsCard` up to date with how it ended, and stoppable by a repair. */
-  private async loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded> {
+  private async loadNoting(systemPrompt: string | null): Promise<Loaded> {
     const loadAbort = new AbortController();
     this.loadAbort = loadAbort;
     try {
-      const loaded = await loadLocalModel(
-        this.modelLoaderHost(),
-        systemPrompt,
-        mayDownload,
-        loadAbort.signal,
-      );
+      const loaded = await loadLocalModel(this.modelLoaderHost(), systemPrompt, loadAbort.signal);
       this.refusedForCard = false;
       return loaded;
     } catch (error) {

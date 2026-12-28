@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PersistentWinWorker } from "../src/core/platform/windows.ts";
 
 /**
@@ -110,5 +110,151 @@ describe("her hands' worker on Windows", () => {
     await vi.waitFor(() => {
       expect(killCalled).toBe(true);
     });
+  });
+});
+
+/**
+ * The helper reads a request, answers it and only then reads the next. Six slow browser windows
+ * asked at once kept the look's own picture waiting past its limit, and the look failed.
+ */
+describe("requests that wait for the worker's turn", () => {
+  /** A worker that takes one request at a time and, by `ms`, so long for each verb. */
+  function serialWorker(ms: Readonly<Record<string, number>>, asked: string[]): FakeWorker {
+    const worker = new EventEmitter() as FakeWorker;
+    worker.stdin = new PassThrough();
+    worker.stdout = new PassThrough();
+    worker.stderr = new PassThrough();
+    worker.killed = false;
+    worker.exitCode = null;
+    worker.kill = () => {
+      if (worker.killed) return false;
+      worker.killed = true;
+      worker.exitCode = 1;
+      worker.emit("exit", null, "SIGTERM");
+      return true;
+    };
+    let turn = Promise.resolve();
+    worker.stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+        const { id, verb } = JSON.parse(line) as { id: string; verb: string };
+        turn = turn.then(async () => {
+          if (worker.killed) return;
+          asked.push(verb);
+          await new Promise((resolve) => setTimeout(resolve, ms[verb] ?? 0));
+          if (!worker.killed)
+            worker.stdout.write(`${JSON.stringify({ id, ok: true, data: verb })}\n`);
+        });
+      }
+    });
+    return worker;
+  }
+  function start(
+    ms: Readonly<Record<string, number>>,
+    requestTimeoutMs = 5_000,
+    startAllowanceMs = 0,
+  ) {
+    const asked: string[] = [];
+    let spawned = 0;
+    const worker = new PersistentWinWorker({
+      command: "win-hands.exe",
+      args: ["--serve"],
+      requestTimeoutMs,
+      startAllowanceMs,
+      spawnProcess: () => {
+        spawned += 1;
+        return serialWorker(ms, asked) as never;
+      },
+    });
+    return { worker, asked, spawned: () => spawned };
+  }
+
+  it("are dropped once their answer is of no use, so the next is not kept waiting", async () => {
+    const { worker, asked, spawned } = start({ controls: 150 });
+    try {
+      const reads = Array.from({ length: 6 }, () => worker.call("controls", {}, 100));
+      const settled = Promise.allSettled(reads);
+      expect(await worker.call("capture", {})).toBe("capture");
+      const answers = await settled;
+      // The first had its turn at once and is waited for; the others never reached the helper.
+      expect(answers.map((answer) => answer.status)).toEqual([
+        "fulfilled",
+        ...Array.from({ length: 5 }, () => "rejected"),
+      ]);
+      expect(asked).toEqual(["controls", "capture"]);
+      expect(spawned()).toBe(1);
+    } finally {
+      worker.dispose();
+    }
+  });
+
+  it("are all answered in turn when nothing limits them", async () => {
+    const { worker, asked } = start({ controls: 20 });
+    try {
+      const verbs = ["controls", "controls", "click", "capture"];
+      expect(await Promise.all(verbs.map((verb) => worker.call(verb, {})))).toEqual(verbs);
+      expect(asked).toEqual(verbs);
+    } finally {
+      worker.dispose();
+    }
+  });
+
+  it("outlive a request that hung if they only read; a click does not come late", async () => {
+    const { worker, asked, spawned } = start({ controls: 60_000 }, 150);
+    try {
+      const answers = await Promise.allSettled([
+        worker.call("controls", {}),
+        worker.call("click", {}),
+        worker.call("capture", {}),
+      ]);
+      expect(answers.map((answer) => answer.status)).toEqual(["rejected", "rejected", "fulfilled"]);
+      expect(asked).toEqual(["controls", "capture"]);
+      expect(spawned()).toBe(2);
+    } finally {
+      worker.dispose();
+    }
+  });
+
+  describe("with the real limits", () => {
+    beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
+    afterEach(() => void vi.useRealTimers());
+    /** When each of these requests, asked at once, was answered or failed, in seconds. */
+    async function settledAt(worker: PersistentWinWorker, verbs: readonly string[]) {
+      const start = Date.now();
+      const all = Promise.all(
+        verbs.map((verb) =>
+          worker.call(verb, {}).then(
+            () => ({ ok: true, at: (Date.now() - start) / 1_000 }),
+            () => ({ ok: false, at: (Date.now() - start) / 1_000 }),
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(400_000);
+      return await all;
+    }
+
+    it("fail together when each new worker hangs as well", async () => {
+      const { worker, spawned } = start({ controls: 1e9 }, 10_000, 20_000);
+      const settled = await settledAt(worker, Array.from({ length: 8 }, () => "controls"));
+      worker.dispose();
+      // The first has had all the time a starting worker gets; the others share the next one's.
+      expect(settled.map(({ at }) => at)).toEqual([30, ...Array.from({ length: 7 }, () => 40)]);
+      expect(settled.some(({ ok }) => ok)).toBe(false);
+      expect(spawned()).toBe(2);
+    });
+
+    it("are not cut short behind others that are answered in time", async () => {
+      const { worker, spawned } = start({ controls: 9_000 }, 10_000, 20_000);
+      const settled = await settledAt(worker, Array.from({ length: 5 }, () => "controls"));
+      worker.dispose();
+      expect(settled).toEqual([9, 18, 27, 36, 45].map((at) => ({ ok: true, at })));
+      expect(spawned()).toBe(1);
+    });
+  });
+
+  it("all fail when the worker is disposed", async () => {
+    const { worker } = start({ controls: 60_000 });
+    const answers = Promise.allSettled([worker.call("controls", {}), worker.call("capture", {})]);
+    worker.dispose();
+    expect((await answers).map((answer) => answer.status)).toEqual(["rejected", "rejected"]);
   });
 });

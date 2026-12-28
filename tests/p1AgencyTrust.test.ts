@@ -541,6 +541,25 @@ describe("Phase 1 O-7: Drop-to-Vision, A-7 Avatar Extensions, arrange_windows, b
     expect(tiled.ok).toBe(true);
     expect(tiled.placements.map((p) => p.windowId)).toEqual(["w-code", "w-term"]);
 
+    // Of more windows than fit, the one in use and those highest in the pile are arranged.
+    const own = windows[0];
+    const base = windows[1];
+    if (!own || !base) throw new Error("no windows");
+    const pile = [own, { ...base, order: 3 }].concat(
+      [6, 1, 5, 2, 4].map((order) => ({ ...base, id: `w-${order}`, active: false, order })),
+    );
+    const many = await arrangeWindows({
+      preset: "tile",
+      adapter: {
+        ...adapter,
+        windowManager: {
+          ...adapter.windowManager,
+          layout: async () => ({ width: 1920, height: 1080, windows: pile }),
+        },
+      },
+    });
+    expect(many.placements.map((p) => p.windowId)).toEqual(["w-code", "w-6", "w-5", "w-4"]);
+
     // AntiCheatBoundaryGuard refuses arrangement while virtual HID is locked
     const antiCheatGuard = new AntiCheatBoundaryGuard();
     antiCheatGuard.enterGame("Valorant");

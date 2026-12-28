@@ -49,6 +49,7 @@ vi.mock("electron", () => ({
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { createModelFiles } from "../src/main/modelFiles.ts";
 import { buildAppPageCspHeader } from "../src/main/windowSecurity.ts";
+import type { PageLook } from "../src/shared/appearance.ts";
 import type { AppState } from "../src/shared/ipc.ts";
 
 const APP_ORIGIN = "astranavi://app";
@@ -99,7 +100,7 @@ function memoryStore(dataDir: string): EncryptedStore {
   });
 }
 
-async function setUp(options: { dataOpen?: boolean } = {}): Promise<{
+async function setUp(options: { dataOpen?: boolean; look?: PageLook } = {}): Promise<{
   dataDir: string;
   rendererDir: string;
   files: ReturnType<typeof createModelFiles>;
@@ -122,6 +123,7 @@ async function setUp(options: { dataOpen?: boolean } = {}): Promise<{
     sendToWindow: () => undefined,
     appState: () => ({}) as AppState,
     encryptedStore: () => store,
+    ...(options.look === undefined ? {} : { pageLook: () => options.look as PageLook }),
   });
   files.registerProtocol();
   const handler = electronFake.handlers.get("astranavi");
@@ -239,6 +241,10 @@ describe("astranavi:// protocol handler (CLM-45)", () => {
       expect(res.headers.get("referrer-policy"), path).toBe("no-referrer");
     }
 
+    // The page itself goes out unchanged when it has no <html> tag to write in.
+    const plain = await handler(request(`${APP_ORIGIN}/index.html`));
+    expect(await plain.text()).toBe("<!doctype html><title>index.html</title>");
+
     const script = await handler(request(`${APP_ORIGIN}/assets/app.js`));
     expect(script.status).toBe(200);
     expect(script.headers.get("x-content-type-options")).toBe("nosniff");
@@ -256,5 +262,21 @@ describe("astranavi:// protocol handler (CLM-45)", () => {
     for (const res of [refused, folded]) {
       expect(Buffer.from(await res.arrayBuffer()).toString()).not.toContain(secret);
     }
+  });
+
+  it("writes the chosen appearance and text size into the page's <html>, and into nothing else", async () => {
+    const { rendererDir, handler } = await setUp({ look: { appearance: "light", textSize: 130 } });
+    const page = (theme: string, text: string): string =>
+      `<!doctype html>\n<html lang="en" data-platform="desktop" data-theme="${theme}" data-text="${text}">\n<p>ü &lt;html data-theme="dark"></p></html>`;
+    await writeFile(join(rendererDir, "settings.html"), page("dark", "100"));
+    const script = 'const page = `<html data-theme="dark">`;';
+    await writeFile(join(rendererDir, "assets", "app.js"), script);
+
+    const served = await handler(request(`${APP_ORIGIN}/settings.html`));
+    expect(await served.text()).toBe(page("light", "130"));
+    expect(served.headers.get("content-security-policy")).toBe(buildAppPageCspHeader("settings"));
+    expect(served.headers.get("content-length")).toBeNull();
+    const code = await handler(request(`${APP_ORIGIN}/assets/app.js`));
+    expect(await code.text()).toBe(script);
   });
 });

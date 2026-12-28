@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -114,25 +115,25 @@ export interface Commitment {
   endedAt?: string;
 }
 
-const FirstErrorSchema = z.object({
+const FirstErrorSchema = lazySchema(() => z.object({
   file: z.string().optional(),
   line: z.number().optional(),
   phase: z.string().optional(),
   message: z.string(),
-});
+}));
 
-const BranchAttributionSchema = z.enum([
+const BranchAttributionSchema = lazySchema(() => z.enum([
   "explicit",
   "log_metadata",
   "git_reflog",
   "current_head",
   "historical_mismatch",
   "unknown",
-]);
+]));
 
-const DeliveryStatusSchema = z.enum(["delivered", "rejected", "suppressed", "not_attempted"]);
+const DeliveryStatusSchema = lazySchema(() => z.enum(["delivered", "rejected", "suppressed", "not_attempted"]));
 
-const NotificationDeliveryRecordSchema = z.object({
+const NotificationDeliveryRecordSchema = lazySchema(() => z.object({
   status: DeliveryStatusSchema,
   delivered: z.boolean(),
   channel: z.enum(["desktop", "notice", "phone", "digest", "callback", "none"]),
@@ -141,25 +142,25 @@ const NotificationDeliveryRecordSchema = z.object({
   tellReason: z.enum(["failure", "green_again", "end", "source_lost"]).optional(),
   storyId: z.string().optional(),
   recordedAt: z.string(),
-});
+}));
 
-const TargetWatermarkSchema = z.object({
+const TargetWatermarkSchema = lazySchema(() => z.object({
   at: z.number(),
   buildRevision: z.number().optional(),
   outcome: z.enum(["failed", "passed"]),
   run: z.string(),
-});
+}));
 
-const UnresolvedTargetFailureSchema = z.object({
+const UnresolvedTargetFailureSchema = lazySchema(() => z.object({
   target: z.string(),
   branch: z.string(),
   chain: z.string(),
   at: z.string(),
   firstError: FirstErrorSchema.optional(),
   fileLine: z.string().optional(),
-});
+}));
 
-const ResultSchema = z.object({
+const ResultSchema = lazySchema(() => z.object({
   at: z.string(),
   outcome: z.enum(["failed", "passed"]),
   branch: z.string(),
@@ -171,9 +172,9 @@ const ResultSchema = z.object({
   completedAtMs: z.number().optional(),
   branchAttribution: BranchAttributionSchema.optional(),
   firstError: FirstErrorSchema.optional(),
-});
+}));
 
-const CommitmentSchema = z.object({
+const CommitmentSchema = lazySchema(() => z.object({
   id: z.string(),
   kind: z.literal("build_watch"),
   status: z.enum(["watching", "needs_you", "ended"]),
@@ -199,7 +200,7 @@ const CommitmentSchema = z.object({
   notificationDelivered: z.boolean().optional(),
   notificationDeliveryReason: z.string().optional(),
   endedAt: z.string().optional(),
-});
+}));
 
 export function targetWatermarkKey(branch: string, target: string): string {
   return `${branch}\u0000${target}`;
@@ -300,12 +301,12 @@ function normalizeLoadedCommitment(c: Commitment): Commitment {
   return c;
 }
 
-const LedgerFileSchema = z.object({
+const LedgerFileSchema = lazySchema(() => z.object({
   version: z.literal(1),
   commitments: z.array(CommitmentSchema),
   approvedWatchRoots: z.array(z.string()),
   ubtLogApproved: z.boolean(),
-});
+}));
 
 export interface CommitmentLedgerOptions {
   file: string;

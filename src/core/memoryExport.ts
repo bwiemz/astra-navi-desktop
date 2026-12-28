@@ -117,7 +117,7 @@ function isValidIsoTimestamp(raw: unknown): boolean {
 }
 
 function sanitizeMemoryForExport(memory: Memory): Memory {
-  return {
+  const exported: Memory = {
     ...memory,
     text: withoutSecrets(memory.text),
     points: memory.points.map((p) => withoutSecrets(p)),
@@ -128,6 +128,10 @@ function sanitizeMemoryForExport(memory: Memory): Memory {
     ...(memory.field ? { field: withoutSecrets(memory.field) } : {}),
     ...(memory.value ? { value: withoutSecrets(memory.value) } : {}),
   };
+  // Times of messages that are kept here only.
+  delete exported.madeOf;
+  delete exported.under;
+  return exported;
 }
 
 function sanitizeEdgeForExport(edge: BiTemporalEdge): BiTemporalEdge {
@@ -1218,6 +1222,7 @@ export function registerMemorySubsystem(
           if (!res) throw new Error(`Memory "${id}" not found.`);
           updated = res;
         }
+        daemon.getBrain()?.markInstructionsDirty();
         return inspectMemoryItem(updated, reviewVisibleTo(memory, updated));
       },
 
@@ -1232,6 +1237,8 @@ export function registerMemorySubsystem(
         const removed = await memory.forget(id);
         if (removed) {
           (ctxRef?.recall ?? daemon.getRecall())?.drop([id]);
+          // What she has in mind for this talk may hold the note: she reads it anew.
+          daemon.getBrain()?.markInstructionsDirty();
           const projectScopes = new Set<string>();
           if (typeof params["projectScopeId"] === "string" && params["projectScopeId"].trim()) {
             projectScopes.add(params["projectScopeId"].trim());

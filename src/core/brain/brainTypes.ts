@@ -35,6 +35,7 @@ import type { WhiteBoxProbeMonitor } from "../whiteBoxProbes.ts";
 import type { McpHub } from "../mcpClient.ts";
 import type { MemoryStore } from "../memory.ts";
 import type { MemoryConnectorManager } from "../memoryConnectors/index.ts";
+import type { MemoryDreamer } from "../memoryDreamer.ts";
 import type { NoticeWatch } from "../notices.ts";
 import type { OfflineCoordinator } from "../offlineCoordinator.ts";
 import type { OpenLoopTracker } from "../openLoops.ts";
@@ -56,12 +57,14 @@ import type { OnnxSpanVerifierAdapter } from "../runtimeTruth.ts";
 import type { SavedTaskFailure } from "../savedTaskRun.ts";
 import type { SemanticResolver } from "../semanticBridge.ts";
 import type { SemanticCommandCache } from "../semanticCache.ts";
+import type { PlaceEraser } from "../erasurePlaces.ts";
 import type { ShipServices } from "../shipTools.ts";
 import type { CompiledSkillStore } from "../skillCompiler.ts";
 import type { SkillMdLoader } from "../skillMdLoader.ts";
 import type { SnapshotUndoManager } from "../snapshotUndo.ts";
 import type { HoldTimers } from "../talkOverHold.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 import type { TracedCall, TurnTrace } from "../trace.ts";
 import type { CarryOnQueue, TurnBudgetLimits } from "../turnBudget.ts";
 import type { UserVocalTone } from "../voice/expressiveAudio.ts";
@@ -108,6 +111,10 @@ export interface BrainDeps {
   openLoops?: OpenLoopTracker;
   /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
   semanticCache?: SemanticCommandCache;
+  /** The places that keep words of a turn beside the conversation, and take them out again. */
+  wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince" | "stopWork">;
+  /** What tidies her memory at night: it rests while a message is forgotten. */
+  memoryDreamer?: () => Pick<MemoryDreamer, "whileStill"> | null;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
@@ -386,6 +393,11 @@ export interface QueuedMessage {
   lookup?: boolean;
   /** A second attempt at something she said she had kept for him, with no `remember` behind it. */
   keep?: boolean;
+  /**
+   * What already ran for this request, before this second go at it. Her claims are held to these
+   * calls too: a message sent then is sent, and a switch that failed then has not moved.
+   */
+  earlierCalls?: readonly TracedCall[];
   /** When follow-through already identified the exact tool to call on a correction retry. */
   hintTool?: string;
   /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */
@@ -405,6 +417,11 @@ export interface QueuedMessage {
   continuationIndex?: number;
   /** Announcement carrying untrusted external text (e.g. email/notice) requiring quarantine (F6.2). */
   outsideText?: boolean;
+  /**
+   * An event that reports on work he asked for in the talk, at this time (ms): it goes with the
+   * message that asked, and with the conversation.
+   */
+  askedAtMs?: number;
   /** Announcement carrying text read off pictures of these windows (her screen watch). */
   seenOnScreen?: readonly VisualCaptureTarget[];
   taskId?: string;
@@ -429,6 +446,8 @@ export interface QueuedMessage {
    * items a segment of the same message noted, carried to this follow-up told after it.
    */
   detail?: readonly DetailItem[];
+  /** `text` is told as it is written, with no model asked (`tellWrittenWords`): what it tells. */
+  told?: readonly ToldInWords[];
   /**
    * His words that a background job "carry on" started is finishing. Set only by the brain,
    * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.
@@ -446,6 +465,38 @@ export interface QueuedMessage {
    * none. Only one sent after her offer to carry on was made can answer it.
    */
   seq?: number;
+}
+
+/** A message of his as it waits for its turn, the `seq`th he sent. */
+export function messageOf(text: string, options: SendOptions, seq: number): QueuedMessage {
+  return {
+    text,
+    spoken: options.spoken === true,
+    ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
+    ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
+    ...(options.vocalToneConfidence === undefined
+      ? {}
+      : { vocalToneConfidence: options.vocalToneConfidence }),
+    event: false,
+    away: options.away === true,
+    ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
+    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+    ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+    ...(options.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: options.cloudConsentTarget }
+      : {}),
+    ...(options.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: options.allowHistoryTransfer }
+      : {}),
+    ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+    ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
+    ...(options.audioTaint === true ? { audioTaint: true } : {}),
+    ...(options.overReadOut === true ? { overReadOut: true } : {}),
+    ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
+    ...(options.showsCards === true ? { showsCards: true } : {}),
+    ...(options.ticket ? { ticket: options.ticket } : {}),
+    seq,
+  };
 }
 
 /** A message whose call on this PC carried his marks (8A), and whether its line was logged. */
@@ -535,6 +586,15 @@ export interface TurnTaintProvenance {
   visualTaint: boolean;
   visualTaintSource?: string;
   compactedSummary?: boolean;
+  /**
+   * How much of the exchange's user message is the owner's own words (and the mark before them);
+   * the app's notes follow. An erase tells the two apart by it. Absent when that is not known.
+   */
+  ownChars?: number;
+  /** When its turn began: "forget that last message" goes back to where his did. */
+  began?: string;
+  /** The turn of a background job: its text is a task, and no message of his. */
+  job?: true;
 }
 
 /** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */

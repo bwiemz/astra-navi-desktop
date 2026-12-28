@@ -922,34 +922,42 @@ export class MemoryConnectorManager {
           const storedMetaJson = enc
             ? enc.sealField(metaJson, `conn:${cleanRecord.id}:metadata`)
             : metaJson;
-          // Which connector it came from is kept as a keyed digest (so that all of one
-          // connector's items can be found), and again, with its time, in the sealed `meta`.
-          this.store.run(
-            `INSERT OR REPLACE INTO connector_items (
-              id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            cleanRecord.id,
-            lookupKey(enc ?? null, "connector-kind", cleanRecord.sourceKind),
-            storedSourceUri,
-            storedTitle,
-            storedText,
-            storedTagsJson,
-            storedMetaJson,
-            sealMeta(enc ?? null, "connector_items", [cleanRecord.id], {
-              sourceKind: cleanRecord.sourceKind,
-              timestamp: cleanRecord.timestamp,
-              provenanceClass: cleanRecord.provenanceClass,
-              digest,
-            }),
-          );
-          this.store.run("DELETE FROM connector_words WHERE id = ?", cleanRecord.id);
           const rawForIndex = `${cleanRecord.title ?? ""} ${cleanRecord.text} ${cleanRecord.sourceUri}`;
           const words = enc
             ? tokenize(rawForIndex).map((t) => enc.blindToken(t)).filter(Boolean).join(" ")
             : `${rawForIndex} ${tokenize(rawForIndex).join(" ")}`.trim();
-          if (words) {
-            this.store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", cleanRecord.id, words);
-          }
+          const store = this.store;
+          // The item and its words together, or neither: an item without them is never found, and
+          // the next run would take it for unchanged.
+          store.together(() => {
+            const known = store.one("SELECT 1 FROM connector_items WHERE id = ?", cleanRecord.id);
+            // Which connector it came from is kept as a keyed digest (so that all of one
+            // connector's items can be found), and again, with its time, in the sealed `meta`.
+            store.run(
+              `INSERT OR REPLACE INTO connector_items (
+                id, source_kind, source_uri, title, text, tags_json, metadata_json, meta
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              cleanRecord.id,
+              lookupKey(enc ?? null, "connector-kind", cleanRecord.sourceKind),
+              storedSourceUri,
+              storedTitle,
+              storedText,
+              storedTagsJson,
+              storedMetaJson,
+              sealMeta(enc ?? null, "connector_items", [cleanRecord.id], {
+                sourceKind: cleanRecord.sourceKind,
+                timestamp: cleanRecord.timestamp,
+                provenanceClass: cleanRecord.provenanceClass,
+                digest,
+              }),
+            );
+            // The index finds words, not ids: this reads all of it, so only for an item that was
+            // there and can have words in it.
+            if (known) store.deleteRowsOf("connector_words", "id", [cleanRecord.id]);
+            if (words) {
+              store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", cleanRecord.id, words);
+            }
+          });
         }
         allRecords.push(cleanRecord);
       }
@@ -1245,18 +1253,27 @@ export class MemoryConnectorManager {
           "SELECT id, source_kind, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items",
         )
         .filter((row) => !ITEM_ID.test(row.id));
+      const oldIds = rows.map((row) => row.id);
+      const wordsOf = new Map<string, string[]>();
+      if (hasWords) {
+        for (const { id, words } of db.all<{ id: string; words: string }>(
+          "SELECT id, words FROM connector_words WHERE id IN (SELECT value FROM json_each(?))",
+          JSON.stringify(oldIds),
+        )) {
+          wordsOf.set(id, [...(wordsOf.get(id) ?? []), words]);
+        }
+        db.deleteRowsOf("connector_words", "id", oldIds);
+      }
+      const movedWords = new Map<string, string[]>();
       for (const row of rows) {
         // The row's `source_kind` is a keyed digest by now; which connector it is, is in `meta`.
         const target = itemMoveTarget(enc, row);
-        const words = hasWords
-          ? db.all<{ words: string }>("SELECT words FROM connector_words WHERE id = ?", row.id)
-          : [];
+        const words = wordsOf.get(row.id) ?? [];
         if (target === null) {
           setItemAside(db, enc, row);
           setAside += 1;
         }
         db.run("DELETE FROM connector_items WHERE id = ?", row.id);
-        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", row.id);
         if (target === null) continue;
         const { id: newId, kind, meta, sealed } = target;
         db.run(
@@ -1272,11 +1289,14 @@ export class MemoryConnectorManager {
           sealed.metadata_json,
           sealMeta(enc, "connector_items", [newId], { ...meta }),
         );
-        if (words.length > 0) db.run("DELETE FROM connector_words WHERE id = ?", newId);
-        for (const { words: blinded } of words) {
-          db.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", newId, blinded);
-        }
+        if (words.length > 0) movedWords.set(newId, words);
         moved += 1;
+      }
+      db.deleteRowsOf("connector_words", "id", [...movedWords.keys()]);
+      for (const [id, rowsOfWords] of movedWords) {
+        for (const words of rowsOfWords) {
+          db.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", id, words);
+        }
       }
       db.noteBroughtOver(ITEM_IDS_UNKINDED);
     });
@@ -1299,10 +1319,8 @@ export class MemoryConnectorManager {
     const hasItems = db.hasTable("connector_items");
     const hasWords = db.hasTable("connector_words");
     db.together(() => {
-      for (const id of ids) {
-        if (hasItems) db.run("DELETE FROM connector_items WHERE id = ?", id);
-        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", id);
-      }
+      if (hasItems) for (const id of ids) db.run("DELETE FROM connector_items WHERE id = ?", id);
+      if (hasWords) db.deleteRowsOf("connector_words", "id", ids);
     });
   }
 

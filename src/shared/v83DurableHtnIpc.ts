@@ -24,7 +24,13 @@ export type DurableMissionState =
   | "RUNNING"
   | "AWAITING_USER_APPROVAL"
   | "PAUSED_THERMAL_GAME_MODE"
+  /** A change is staged in a git project and waits for the person to apply it. */
+  | "WAITING_FOR_APPLY"
   | "COMPLETED"
+  /** Nothing was left to do, or nothing could be done; `haltReason` says why. */
+  | "NOTHING_DONE"
+  /** A step can't be done as it is written; `haltReason` says why and what to write instead. */
+  | "NEEDS_CLEARER_GOAL"
   | "HALTED_ENVELOPE_BUDGET"
   | "HALTED_LOOP_BREAKER"
   | "ENVELOPE_VIOLATION_SUSPENDED"
@@ -56,8 +62,22 @@ export interface DurableHtnEnvelopeView {
 }
 
 export interface DurableHtnApprovalPreview {
-  readonly kind: "file_edit" | "command" | "mixed";
+  readonly kind: "file_edit" | "command" | "mixed" | "other";
   readonly targetPaths: readonly string[];
+  /** In plain words, what happens when the step is approved. */
+  readonly plainSummary?: string;
+  /** True when neither a diff nor a command can show what the step does. */
+  readonly noPreview?: boolean;
+  /** What to know before deciding, such as a value that was not found. */
+  readonly notes?: readonly string[];
+  /** Files whose content goes into the changed ones. */
+  readonly sourcePaths?: readonly string[];
+  /** The exact file states the approval is for; anything else is asked about again. */
+  readonly changes?: readonly {
+    readonly relativePath: string;
+    readonly beforeSha256: string | null;
+    readonly afterSha256: string;
+  }[];
   readonly command?: string;
   readonly args?: readonly string[];
   readonly cwd?: string;

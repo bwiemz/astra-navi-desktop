@@ -16,37 +16,29 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Insets;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.StateListDrawable;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
-import android.net.nsd.NsdManager;
-import android.net.nsd.NsdServiceInfo;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
-import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
-import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.view.inputmethod.EditorInfo;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
@@ -59,13 +51,8 @@ import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
 import android.widget.Toast;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.ByteArrayOutputStream;
@@ -129,9 +116,8 @@ public final class MainActivity extends Activity {
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
     static final String EXTRA_HANDOFF_NOTIFY_ID = "app.astranavi.station.HANDOFF_NOTIFY_ID";
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
-    private static final String KEY_OUTBOX = "native_outbox";
     private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
-    private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
+    static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
     private static final int REQ_RECORD_AUDIO = 101;
     private static final int REQ_POST_NOTIFICATIONS = 102;
     private static final int REQ_CAMERA = 103;
@@ -140,12 +126,14 @@ public final class MainActivity extends Activity {
     private static final int REQ_PRESENCE_PERMS = 106;
     private static final int REQ_QR_SCAN = 107;
     private static final int REQ_PRESENCE_BACKGROUND_LOCATION = 108;
+    private static final int REQ_WIFI_NAME = 109;
     private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
-
-    /** A SHA-256 fingerprint as 64 hex digits. */
-    private static final Pattern FINGERPRINT = Pattern.compile("^[0-9A-F]{64}$");
-    /** The one-time code that carries a pairing over from the browser. */
-    private static final Pattern CODE = Pattern.compile("^[A-Za-z0-9_-]{6,64}$");
+    /** How long her page may take to begin. The phone itself would wait minutes for a PC that is off. */
+    private static final long OPENING_MS = 15_000L;
+    /** The same for a PC that has just answered: then it is only the way to it that is slow. */
+    private static final long OPENING_SLOWLY_MS = 60_000L;
+    /** Her page has held when it has been up for this long. */
+    private static final long HELD_MS = 60_000L;
 
     /** Where the key that seals the sign-in key lives: in the phone's own keystore, never in a file. */
     private static final String KEYSTORE = "AndroidKeyStore";
@@ -154,10 +142,13 @@ public final class MainActivity extends Activity {
     private static final String KEY_SEALED = "unlock.sealed";
     private static final String KEY_SEAL_START = "unlock.start";
     /** The key her PC hands out for signing in by the phone's own check. */
-    private static final Pattern UNLOCK_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
+    static final Pattern UNLOCK_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
 
     SharedPreferences prefs;
     FrameLayout root;
+    /** This app's own screens, over her page. */
+    ScreenStack screens;
+    final PairingFlow pairing = new PairingFlow(this);
     private WebView web;
     /** A pairing code handed over by a link, used on the next load and then forgotten. */
     private String pendingCode;
@@ -167,17 +158,22 @@ public final class MainActivity extends Activity {
     private Dialog asking;
     /** Prominent background-location disclosure dialog, if currently showing. */
     private AlertDialog bgLocationDisclosureDialog;
-    /** The screen of this app's own that is up, if one is, so it can be drawn again. */
-    private Runnable screen;
     /** Whether the phone was in its dark mode when the colours were last read. */
     private boolean night;
+    /** Told the name of the Wi-Fi once it may be read. */
+    private WifiName wantsWifi;
+    /** Takes her page away again when it has not begun to open in time. */
+    private final Runnable tooSlow = this::openingFailed;
+    private boolean opening;
+    /** The PC had just answered when her page was last opened. */
+    private boolean pcAnswered;
+    private long openedAt;
     /** The phone's fingerprint or face check, while it is up, so it can be taken down. */
     private CancellationSignal checking;
     /** Ends the check that is up as not passed, telling whoever asked for it; null when none is up. */
     private Runnable endChecking;
     /** The app has been off the screen since her page was last told it was in front. */
     private boolean wasAway;
-    private final Object outboxLock = new Object();
     private final VoiceCaptureController voiceCapture = new VoiceCaptureController();
     private WebView voiceTargetPage;
     private boolean pendingVoiceStart;
@@ -187,16 +183,17 @@ public final class MainActivity extends Activity {
     private WebView pendingCameraPage;
     private File pendingCameraOutputFile;
     private boolean cameraCaptureInFlight;
-    private NsdManager nsdManager;
-    private NsdManager.DiscoveryListener nsdDiscovery;
     private PermissionRequest pendingWebPermRequest;
     private String[] pendingWebPermResources;
     private ConnectivityManager.NetworkCallback presenceNetCallback;
     private PresenceReceiver dynamicBtReceiver;
-    private volatile boolean offlineGenerating;
     final PttSpeechHelper pttSpeechHelper = new PttSpeechHelper();
-    private volatile boolean pttInFlight;
     OpusVoiceStreamClient opusStreamClient;
+
+    /** Takes the name of the Wi-Fi this phone is on; null when it may not be read. */
+    interface WifiName {
+        void is(String name);
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -216,7 +213,8 @@ public final class MainActivity extends Activity {
                 && prefs.getString(KEY_FINGERPRINT, null) != null) {
             PresenceMonitorService.schedule(this);
         }
-        registerPresenceMonitors();
+        // A guest mode or a list of people kept on the phone would bind nobody: her PC never hears of it.
+        prefs.edit().remove("household_guest_mode_enabled").remove("household_members_v1").apply();
         // Her words and the sign-in screen stay out of screenshots, screen recordings and
         // the picture of this app in the list of recent ones.
         if (!prefs.getBoolean(KEY_ALLOW_CAPTURE_DEBUG, false)) {
@@ -228,10 +226,16 @@ public final class MainActivity extends Activity {
         configureWindowInsets();
         root.setBackgroundColor(getColor(R.color.page));
         setContentView(root);
+        FrameLayout own = new FrameLayout(this);
+        root.addView(own, everywhere());
+        screens = new ScreenStack(this, own, this::stackChanged);
+        screens.onBack = this::goBack;
+        // Android may answer this at once, on a thread of its own, and the answer goes to a screen.
+        registerPresenceMonitors();
         paintBars();
         noteVoiceIntent(getIntent());
         noteHandoffIntent(getIntent());
-        if (!handleCompanionIntent(getIntent()) && !takeLink(getIntent())) render();
+        if (!handleCompanionIntent(getIntent()) && !pairing.takeLink(getIntent())) render();
     }
 
     @SuppressWarnings("deprecation")
@@ -259,21 +263,24 @@ public final class MainActivity extends Activity {
         noteVoiceIntent(intent);
         boolean hasHandoff = noteHandoffIntent(intent);
         if (handleCompanionIntent(intent)) return;
-        if (takeLink(intent)) return;
+        if (pairing.takeLink(intent)) return;
         if (hasHandoff) {
             String at = address();
             if (web != null && at != null && herPage(web, "https://" + at)) {
+                screens.clear();
                 dispatchPendingHandoff(web);
             } else {
                 render();
             }
             return;
         }
-        if (pendingVoiceStart && web != null) {
-            String pinned = prefs.getString(KEY_FINGERPRINT, null);
-            if (pinned != null) {
-                pendingVoiceStart = false;
+        if (pendingVoiceStart && !opening && prefs.getString(KEY_FINGERPRINT, null) != null) {
+            pendingVoiceStart = false;
+            if (web != null) {
+                screens.clear();
                 startVoiceNow(web);
+            } else {
+                showNativePtt(null);
             }
         }
     }
@@ -356,7 +363,7 @@ public final class MainActivity extends Activity {
                 Log.w("AstraQrScanner", "Rejected unauthenticated ACTION_QR_PAIR_RESULT intent");
                 return false;
             }
-            handleScannedQrPayload(payload);
+            pairing.handleScannedQrPayload(payload);
             return true;
         }
         if (ACTION_EDGE_HARDWARE_AUDIT.equals(action)) {
@@ -430,37 +437,18 @@ public final class MainActivity extends Activity {
                 storedNonce.getBytes(StandardCharsets.UTF_8));
     }
 
-    private void handleScannedQrPayload(String payload) {
-        String trimmed = payload == null ? "" : payload.trim();
-        Uri scanned = trimmed.isEmpty() ? null : Uri.parse(trimmed);
-        String scheme = scanned == null ? null : scanned.getScheme();
-        if (scanned != null
-                && ("astranavi".equals(scheme) || "aichan".equals(scheme))
-                && "station".equals(scanned.getHost())) {
-            if (handleStationUri(scanned)) {
-                return;
-            }
-            Log.w("AstraQrScanner", "Rejected invalid station QR pairing link");
-            render();
-            showMeshRejectedDialog("Invalid station QR pairing link.");
-            return;
-        }
-        PrivateMeshValidator.ParseResult parsed =
-                PrivateMeshValidator.parsePairMeshDeepLink(payload);
-        if (!parsed.ok) {
-            Log.w("AstraMesh", "Rejected scanned QR pair-mesh payload: " + parsed.error);
-            render();
-            showMeshRejectedDialog(parsed.error);
-            return;
-        }
-        confirmMeshPairing(parsed.target, null);
-    }
-
     @SuppressWarnings("deprecation")
     void launchQrScanner() {
+        launchQrScanner(false);
+    }
+
+    /** With a word about the VPN when the PC is to be reached from outside the home network. */
+    @SuppressWarnings("deprecation")
+    void launchQrScanner(boolean away) {
         cameraCaptureInFlight = true;
         try {
-            startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_QR_SCAN);
+            Intent scan = new Intent(this, QrScannerActivity.class);
+            startActivityForResult(scan.putExtra(QrScannerActivity.EXTRA_AWAY, away), REQ_QR_SCAN);
         } catch (RuntimeException err) {
             cameraCaptureInFlight = false;
             Log.w("AstraQrScanner", "Unable to launch QrScannerActivity");
@@ -586,6 +574,11 @@ public final class MainActivity extends Activity {
                                 if (OfflineTurnQueue.pendingCount(MainActivity.this) > 0) {
                                     OfflineSyncManager.syncNowAsync(MainActivity.this, null);
                                 }
+                                root.post(
+                                        () -> {
+                                            ScreenStack.Screen top = screens.top();
+                                            if (top != null) top.networkBack();
+                                        });
                             }
 
                             @Override
@@ -649,45 +642,99 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * The phone went into or out of its dark mode while the app was open. The app is not
-     * started again for that (her page would lose its place), so what was coloured for
-     * the old mode is coloured again here.
+     * The phone went into or out of its dark mode, was turned, or shows another language or size of
+     * type. The app is not started again for that (her page would lose its place), so what it
+     * draws itself is drawn again here.
      */
     @Override
     public void onConfigurationChanged(Configuration now) {
         super.onConfigurationChanged(now);
         boolean dark = getResources().getBoolean(R.bool.night);
-        if (dark == night) return;
-        night = dark;
-        paintBars();
-        root.setBackgroundColor(getColor(R.color.page));
-        if (web != null) web.setBackgroundColor(getColor(R.color.page));
-        else if (screen != null && (asking == null || !asking.isShowing())) screen.run();
+        if (dark != night) {
+            night = dark;
+            paintBars();
+            root.setBackgroundColor(getColor(R.color.page));
+            if (web != null) web.setBackgroundColor(getColor(R.color.page));
+        }
+        voiceCapture.forgetViews();
+        screens.redraw();
+        attachPttOverlayIfVisible();
     }
 
     /**
-     * Colours the phone's own two bars as the theme does when the app starts. These calls
-     * are marked as on their way out from Android 15, for apps that target it and draw
-     * behind the bars; this one targets Android 14, where they are still the way to do
-     * it, and on Android 10 the older flag is the only way to darken the bottom bar's icons.
+     * The two bars of the phone take the colour of the page and dark or light signs to match. From
+     * Android 15 the bars are see-through and only the signs are up to the app; before that the
+     * colour is set here too, and on Android 10 the signs by the older flags.
      */
     @SuppressWarnings("deprecation")
     private void paintBars() {
         Window window = getWindow();
-        window.setStatusBarColor(getColor(R.color.top));
-        window.setNavigationBarColor(getColor(R.color.card));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController bars = window.getInsetsController();
-            if (bars != null) {
-                int light = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                bars.setSystemBarsAppearance(night ? 0 : light, light);
-            }
+        window.setStatusBarColor(getColor(R.color.page));
+        window.setNavigationBarColor(getColor(R.color.page));
+        Ui.barSigns(window, !night);
+    }
+
+    // ---------------------------------------------------------------- Back
+
+    private static FrameLayout.LayoutParams everywhere() {
+        return new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    /** True when something is on the display: her page or a screen of this app's own. */
+    boolean hasScreen() {
+        return web != null || !screens.isEmpty();
+    }
+
+    /** Whether Back has somewhere to go inside the app: a screen below, or back within her page. */
+    private boolean canGoBack() {
+        ScreenStack.Screen top = screens.top();
+        if (top == null) return web != null && web.canGoBack();
+        boolean first = top instanceof OpeningScreen || top instanceof SetupScreen;
+        return screens.depth() > 1 || (web != null && !first);
+    }
+
+    private void goBack() {
+        if (screens.isEmpty()) {
+            if (web != null) web.goBack();
+        } else if (screens.depth() == 1 && opening) {
+            // Her page has not shown yet who it is: it stays covered.
+            screens.replace(new OpeningScreen(this));
         } else {
-            View decor = window.getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            int light = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(night ? flags & ~light : flags | light);
+            screens.back();
         }
+    }
+
+    /** The arrow at the top of a screen. There is always somewhere it leads. */
+    void goUp() {
+        if (canGoBack()) goBack();
+        else render();
+    }
+
+    /** Called when a screen has come or gone, and when her page has moved within itself. */
+    private void stackChanged() {
+        if (web != null) {
+            boolean covered = !screens.isEmpty();
+            web.setVisibility(covered && !opening ? View.INVISIBLE : View.VISIBLE);
+            web.setImportantForAccessibility(
+                    covered
+                            ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            // The other screens show what waits for the PC too: it may have been changed there.
+            if (!covered) {
+                web.evaluateJavascript("window.astraNaviWaiting && window.astraNaviWaiting()", null);
+            }
+        }
+        screens.listen(canGoBack());
+        attachPttOverlayIfVisible();
+    }
+
+    /** Before Android 13; from then on the phone asks {@link ScreenStack} instead. */
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (canGoBack()) goBack();
+        else super.onBackPressed();
     }
 
     /**
@@ -697,12 +744,12 @@ public final class MainActivity extends Activity {
      */
     @Override
     protected void onStop() {
-        stopNsdDiscovery();
+        screens.onStop();
         PhoneWearRelayService.stopBluetoothRelayListener();
         denyPendingWebPermission();
         cancelVoiceNow();
         stopOpusVoiceStream();
-        pttSpeechHelper.stop();
+        pttSpeechHelper.setInFront(false);
         endCheck();
         // Returning from the system camera intent for a single scoped borrow must keep the
         // signed-in session alive just long enough to upload that frame; any other exit locks.
@@ -718,11 +765,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        pttSpeechHelper.setInFront(true);
         PhoneWearRelayService.startBluetoothRelayListener(getApplicationContext());
         if (wasAway && web != null) {
             web.evaluateJavascript("window.astraNaviShown && window.astraNaviShown()", null);
         }
         wasAway = false;
+        screens.onStart();
     }
 
     @Override
@@ -734,7 +783,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         unregisterPresenceMonitors();
-        stopNsdDiscovery();
+        root.removeCallbacks(tooSlow);
         PhoneWearRelayService.stopBluetoothRelayListener();
         denyPendingWebPermission();
         cancelVoiceNow();
@@ -773,392 +822,83 @@ public final class MainActivity extends Activity {
         return prefs.getString(KEY_ADDRESS, null);
     }
 
-    private void render() {
+    boolean isPairedWith(String at, String print) {
+        return at.equals(address()) && print.equals(prefs.getString(KEY_FINGERPRINT, null));
+    }
+
+    /** True when this phone is paired already, and with a PC that has another certificate. */
+    boolean belongsToAnother(String print) {
+        String mine = prefs.getString(KEY_FINGERPRINT, null);
+        return mine != null && !mine.equals(print);
+    }
+
+    /** What a person has written or said here that has not reached the PC yet. */
+    int waitingForPc() {
+        return nativeOutbox().size() + OfflineTurnQueue.pendingCount(this);
+    }
+
+    void render() {
         if (address() == null) showSetup();
         else showStation();
     }
 
-    // ---------------------------------------------------------------- the link from her page
-
-    /**
-     * Handles astranavi://station?at=…&fp=…&code=… and astranavi://pair-mesh?addr=…&fp=…&token=…&mesh=….
-     * Returns true when the link was handled (or is showing a confirmation/rejection dialog), so the
-     * caller does not also draw the ordinary screen on top of it.
-     */
-    private boolean takeLink(Intent intent) {
-        Uri link = intent == null ? null : intent.getData();
-        String scheme = link == null ? null : link.getScheme();
-        if (link == null || (!"astranavi".equals(scheme) && !"aichan".equals(scheme))) {
-            return false;
+    /** Points the app at a PC the person has said yes to. Only {@link PairingFlow} may ask for it. */
+    void adopt(String at, String print, String code) {
+        // What waits here was written for the PC with this certificate, wherever that PC is now. It
+        // goes to no other one; written before there was any, it is for the first.
+        if (belongsToAnother(print)) {
+            ForPc.leave(
+                    () -> {
+                        Outbox.clear(prefs);
+                        OfflineTurnQueue.clearAll(this);
+                        CompanionStateStore.forgetPc(this);
+                        belongTo(at, print);
+                    });
+            AstraStatusWidgetProvider.refreshAll(this);
+            VoiceWidgetProvider.refreshAll(this);
+        } else {
+            belongTo(at, print);
         }
-        String host = link.getHost();
-        if ("pair-mesh".equals(host)) {
-            // Clear immediately so rotation/recreation never replays an external deep link.
-            intent.setData(null);
-            PrivateMeshValidator.ParseResult parsed = PrivateMeshValidator.parsePairMeshUri(link);
-            if (!parsed.ok) {
-                Log.w("AstraMesh", "Rejected invalid pair-mesh link: " + parsed.error);
-                render();
-                showMeshRejectedDialog(parsed.error);
-                return true;
-            }
-            // Security: ALWAYS require explicit user confirmation showing endpoint, mesh type,
-            // and truncated cert fingerprint — never silently overwrite an existing Station pairing.
-            confirmMeshPairing(parsed.target, null);
-            return true;
-        }
-        if (!"station".equals(host)) {
-            return false;
-        }
-        // The link has been read; it must not be acted on again if the screen is rebuilt.
-        intent.setData(null);
-        return handleStationUri(link);
-    }
-
-    private boolean handleStationUri(Uri link) {
-        final String at = link.getQueryParameter("at");
-        final String print = upper(link.getQueryParameter("fp"));
-        final String code = link.getQueryParameter("code");
-        if (!isHomeAddress(at) || print == null || !FINGERPRINT.matcher(print).matches()) {
-            return false;
-        }
-        final String carried = code != null && CODE.matcher(code).matches() ? code : null;
-        if (at.equals(address()) && print.equals(prefs.getString(KEY_FINGERPRINT, null))) {
-            // The PC this app already knows: nothing to decide.
-            adopt(at, print, carried);
-            return true;
-        }
-        // Any page or app on the phone can fire such a link. This app is only ever pointed
-        // at a PC, the first time or any other, with a yes from whoever is holding it.
-        ask(R.string.link_before, R.string.link_after, at, print, () -> {
-            WebStorage.getInstance().deleteAllData();
-            adopt(at, print, carried);
-        }, this::render);
-        return true;
-    }
-
-    private void showMeshRejectedDialog(final String reason) {
-        if (!alive()) return;
-        if (asking != null) asking.dismiss();
-        LinearLayout panel = panel();
-        panel.addView(words(getString(R.string.mesh_rejected_title), 22f, true));
-        panel.addView(words(reason == null ? "Invalid private mesh link." : reason, 15f, false));
-        Button dismiss = button(R.string.trust_no, true);
-        panel.addView(dismiss);
-        final Dialog notice = StationUiKit.showPanelDialog(this, panel, true);
-        dismiss.setOnClickListener((View v) -> notice.dismiss());
-        asking = notice;
-    }
-
-    /**
-     * Explicit confirmation dialog for Tailscale / WireGuard Private Mesh pairing.
-     * Displays endpoint, mesh type, truncated cert fingerprint, and replacement warning when an
-     * existing Station is already paired; runs a live pinned-TLS reachability check before saving.
-     */
-    void confirmMeshPairing(
-            final PrivateMeshValidator.MeshTarget target, final TextView inlineStatus) {
-        if (!alive() || target == null) return;
-        if (asking != null) asking.dismiss();
-
-        final String meshLabel =
-                "tailscale".equals(target.meshType) ? "Tailscale" : "WireGuard";
-        LinearLayout panel = panel();
-        panel.addView(words(getString(R.string.mesh_confirm_title), 22f, true));
-        panel.addView(
-                words(
-                        getString(R.string.mesh_confirm_before, meshLabel, target.httpsUrl),
-                        15f,
-                        false));
-        panel.addView(StationUiKit.ending(this, target.fingerprint));
-        String existingAddr = address();
-        if (existingAddr != null && !existingAddr.isEmpty()) {
-            TextView replaceWarn =
-                    words(getString(R.string.mesh_confirm_replace, existingAddr), 14f, true);
-            replaceWarn.setTextColor(getColor(R.color.ink));
-            replaceWarn.setBackground(box(getColor(R.color.blush), 2f));
-            replaceWarn.setPadding(dp(10), dp(8), dp(10), dp(8));
-            LinearLayout.LayoutParams warnLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            warnLp.setMargins(0, 0, 0, dp(10));
-            panel.addView(replaceWarn, warnLp);
-        }
-        panel.addView(words(getString(R.string.mesh_confirm_after), 15f, false));
-        if ("tailscale".equals(target.meshType)
-                && !PrivateMeshValidator.isActiveVpnTransport(this)) {
-            TextView vpnHint = words(getString(R.string.mesh_vpn_hint), 14f, true);
-            vpnHint.setTextColor(getColor(R.color.ink));
-            vpnHint.setBackground(box(getColor(R.color.sun), 2f));
-            vpnHint.setPadding(dp(10), dp(8), dp(10), dp(8));
-            LinearLayout.LayoutParams hintLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            hintLp.setMargins(0, 0, 0, dp(10));
-            panel.addView(vpnHint, hintLp);
-        }
-
-        final TextView probeStatus = words("", 14f, true);
-        probeStatus.setVisibility(View.GONE);
-        panel.addView(probeStatus);
-
-        final boolean[] busy = {false};
-        final Button trustBtn = button(R.string.mesh_confirm_yes, true);
-        final Button cancelBtn = button(R.string.trust_no, false);
-        panel.addView(trustBtn);
-        panel.addView(cancelBtn);
-        final Dialog question = StationUiKit.showPanelDialog(this, panel, false);
-        asking = question;
-        trustBtn.setOnClickListener(
-                (View v) -> {
-                    if (busy[0]) return;
-                    busy[0] = true;
-                    trustBtn.setEnabled(false);
-                    probeStatus.setText("Verifying pinned TLS over " + meshLabel + "…");
-                    probeStatus.setVisibility(View.VISIBLE);
-                    Thread t =
-                            new Thread(
-                                    () -> {
-                                        String existingBearer =
-                                                target.authority.equals(address())
-                                                                && target.fingerprint.equals(
-                                                                        prefs.getString(
-                                                                                KEY_FINGERPRINT,
-                                                                                null))
-                                                        ? TokenVault.getToken(
-                                                                prefs, KEY_ALERT_TOKEN)
-                                                        : null;
-                                        String pairedToken = null;
-                                        PinnedTls.ProbeResult probe = null;
-                                        if (target.token != null && !target.token.isEmpty()) {
-                                            HttpsURLConnection pairConn = null;
-                                            try {
-                                                pairConn =
-                                                        PinnedTls.openPinned(
-                                                                target.authority,
-                                                                target.fingerprint,
-                                                                "/pair");
-                                                pairConn.setConnectTimeout(5_000);
-                                                pairConn.setReadTimeout(7_000);
-                                                pairConn.setRequestMethod("POST");
-                                                pairConn.setDoOutput(true);
-                                                pairConn.setRequestProperty(
-                                                        "Content-Type", "application/json");
-                                                pairConn.setRequestProperty(
-                                                        "Accept", "application/json");
-                                                String devName =
-                                                        Build.MODEL != null
-                                                                        && !Build.MODEL.trim()
-                                                                                .isEmpty()
-                                                                ? Build.MODEL.trim()
-                                                                : "Android Phone";
-                                                byte[] body =
-                                                        new JSONObject()
-                                                                .put("code", target.token)
-                                                                .put("name", devName)
-                                                                .toString()
-                                                                .getBytes(StandardCharsets.UTF_8);
-                                                pairConn.setFixedLengthStreamingMode(body.length);
-                                                try (OutputStream out =
-                                                        pairConn.getOutputStream()) {
-                                                    out.write(body);
-                                                }
-                                                int status = pairConn.getResponseCode();
-                                                if (status >= 200 && status < 300) {
-                                                    JSONObject resp =
-                                                            new JSONObject(
-                                                                    StationUiKit.readStreamFully(
-                                                                            pairConn
-                                                                                    .getInputStream()));
-                                                    String candidate =
-                                                            resp.optString("token", "").trim();
-                                                    if (DEVICE_TOKEN.matcher(candidate).matches()) {
-                                                        pairedToken = candidate;
-                                                        probe =
-                                                                new PinnedTls.ProbeResult(
-                                                                        true,
-                                                                        true,
-                                                                        status,
-                                                                        "Pinned TLS paired (HTTP "
-                                                                                + status
-                                                                                + ")");
-                                                    }
-                                                }
-                                            } catch (Exception err) {
-                                                Log.w(
-                                                        "AstraMesh",
-                                                        "Pinned /pair attempt fell back to probe err="
-                                                                + err.getClass().getSimpleName());
-                                            } finally {
-                                                if (pairConn != null) pairConn.disconnect();
-                                            }
-                                        }
-                                        if (probe == null) {
-                                            probe =
-                                                    PinnedTls.probeReachability(
-                                                            target.authority,
-                                                            target.fingerprint,
-                                                            existingBearer);
-                                        }
-                                        final PinnedTls.ProbeResult finalProbe = probe;
-                                        final String sealedPairedToken = pairedToken;
-                                        Log.i(
-                                                "AstraMesh",
-                                                "Mesh probe endpoint="
-                                                        + target.authority
-                                                        + " mesh="
-                                                        + target.meshType
-                                                        + " reachable="
-                                                        + finalProbe.reachable
-                                                        + " tlsPinned="
-                                                        + finalProbe.tlsPinned
-                                                        + " paired="
-                                                        + (sealedPairedToken != null)
-                                                        + " status="
-                                                        + finalProbe.httpStatus);
-                                        root.post(
-                                                () -> {
-                                                    busy[0] = false;
-                                                    if (!alive()) return;
-                                                    if (finalProbe.reachable
-                                                            && finalProbe.tlsPinned) {
-                                                        question.dismiss();
-                                                        boolean switching =
-                                                                !target.authority.equals(address())
-                                                                        || !target.fingerprint
-                                                                                .equals(
-                                                                                        prefs
-                                                                                                .getString(
-                                                                                                        KEY_FINGERPRINT,
-                                                                                                        null));
-                                                        if (switching) {
-                                                            WebStorage.getInstance()
-                                                                    .deleteAllData();
-                                                        }
-                                                        prefs.edit()
-                                                                .putString(
-                                                                        CompanionStateStore
-                                                                                .KEY_MESH_TYPE,
-                                                                        target.meshType)
-                                                                .apply();
-                                                        if (inlineStatus != null) {
-                                                            inlineStatus.setText(
-                                                                    "Verified "
-                                                                            + meshLabel
-                                                                            + " mesh ("
-                                                                            + finalProbe.detail
-                                                                            + ")");
-                                                        }
-                                                        adopt(
-                                                                target.authority,
-                                                                target.fingerprint,
-                                                                sealedPairedToken != null
-                                                                        ? null
-                                                                        : target.token);
-                                                        if (sealedPairedToken != null
-                                                                && TokenVault.putToken(
-                                                                        prefs,
-                                                                        KEY_ALERT_TOKEN,
-                                                                        sealedPairedToken)) {
-                                                            prefs.edit()
-                                                                    .putBoolean(
-                                                                            KEY_ALERT_ENABLED, true)
-                                                                    .apply();
-                                                            AlertPollerService.schedule(
-                                                                    MainActivity.this);
-                                                            Log.i(
-                                                                    "AstraMesh",
-                                                                    "Sealed paired mesh bearer token into TokenVault");
-                                                        }
-                                                    } else {
-                                                        trustBtn.setEnabled(true);
-                                                        probeStatus.setText(
-                                                                "Pinned TLS check failed: "
-                                                                        + finalProbe.detail);
-                                                        if (inlineStatus != null) {
-                                                            inlineStatus.setText(
-                                                                    "Mesh verification failed: "
-                                                                            + finalProbe.detail);
-                                                        }
-                                                    }
-                                                });
-                                    },
-                                    "astra-mesh-probe");
-                    t.setDaemon(true);
-                    t.start();
-                });
-        cancelBtn.setOnClickListener(
-                (View v) -> {
-                    question.dismiss();
-                    if (inlineStatus == null) render();
-                });
-    }
-
-    private void ask(int before, int after, String at, String print, Runnable yes, Runnable no) {
-        if (!alive()) return;
-        if (asking != null) asking.dismiss();
-        LinearLayout panel = panel();
-        panel.addView(words(getString(R.string.trust_title), 24f, true));
-        panel.addView(words(getString(before, at), 16f, false));
-        panel.addView(StationUiKit.ending(this, print));
-        panel.addView(words(getString(after), 16f, false));
-        final boolean[] answered = {false};
-        Button match = button(R.string.trust_yes, true);
-        Button cancel = button(R.string.trust_no, false);
-        panel.addView(match);
-        panel.addView(cancel);
-        final Dialog question = StationUiKit.showPanelDialog(this, panel, false);
-        asking = question;
-        match.setOnClickListener(
-                (View view) -> {
-                    if (answered[0]) return;
-                    answered[0] = true;
-                    question.dismiss();
-                    yes.run();
-                });
-        cancel.setOnClickListener(
-                (View view) -> {
-                    if (answered[0]) return;
-                    answered[0] = true;
-                    question.dismiss();
-                    no.run();
-                });
-    }
-
-    private void adopt(String at, String print, String code) {
-        // A sign-in key was made for one PC. Pointed at another, or at another certificate,
-        // the app must not hold it out: the new page could ask for it.
-        if (!at.equals(address()) || !print.equals(prefs.getString(KEY_FINGERPRINT, null))) {
-            forgetUnlock();
-            AlertPollerService.cancel(this);
-            synchronized (outboxLock) {
-                TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
-                TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
-                prefs.edit()
-                        .remove(KEY_ALERT_ENABLED)
-                        .remove(KEY_FRESH_AUTH_AT)
-                        .remove(KEY_LAST_ALERT_ID)
-                        .remove(KEY_OUTBOX)
-                        .apply();
-            }
-        }
-        prefs.edit().putString(KEY_ADDRESS, at).putString(KEY_FINGERPRINT, print).apply();
         pendingCode = code;
         showStation();
+    }
+
+    private void belongTo(String at, String print) {
+        // A sign-in key was made for one PC. Pointed at another, or at another certificate,
+        // the app must not hold it out: the new page could ask for it.
+        if (!isPairedWith(at, print)) {
+            forgetUnlock();
+            AlertPollerService.cancel(this);
+            TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
+            TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
+            prefs.edit()
+                    .remove(KEY_ALERT_ENABLED)
+                    .remove(KEY_FRESH_AUTH_AT)
+                    .remove(KEY_LAST_ALERT_ID)
+                    .apply();
+        }
+        prefs.edit().putString(KEY_ADDRESS, at).putString(KEY_FINGERPRINT, print).apply();
     }
 
     // ---------------------------------------------------------------- her page
 
     void showStation() {
+        openStation(false);
+    }
+
+    /** Opens her page once the PC has been heard from. */
+    void showStationThatAnswers() {
+        openStation(true);
+    }
+
+    private void openStation(boolean answered) {
         final String at = address();
         if (at == null) {
             showSetup();
             return;
         }
-        stopNsdDiscovery();
+        pcAnswered = answered;
         dropWeb();
-        screen = null;
         final String origin = "https://" + at;
         web = new WebView(this);
         // A tap that comes through another app's window drawn over this one is thrown
@@ -1218,6 +958,16 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                if (view == web) root.post(MainActivity.this::stackChanged);
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                if (view == web && herPage(view, origin)) opened();
+            }
+
+            @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 // Her certificate is one she made herself, so the phone does not know it and
                 // asks here. It is let through only if it is the one that was paired.
@@ -1260,6 +1010,7 @@ public final class MainActivity extends Activity {
                 } else {
                     root.post(() -> {
                         if (!alive() || view != web) return;
+                        opened();
                         prefs.edit()
                                 .putBoolean(CompanionStateStore.KEY_ONLINE, true)
                                 .putLong(CompanionStateStore.KEY_UPDATED_AT, System.currentTimeMillis())
@@ -1289,7 +1040,7 @@ public final class MainActivity extends Activity {
                         CompanionStateStore.markOffline(MainActivity.this);
                         AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                         VoiceWidgetProvider.refreshAll(MainActivity.this);
-                        showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
+                        showProblem(at, false);
                     }
                 });
                 return true;
@@ -1301,32 +1052,68 @@ public final class MainActivity extends Activity {
                 // already put its own screen up and taken the page away.
                 if (!request.isForMainFrame()) return;
                 root.post(() -> {
-                    if (alive() && view == web) {
-                        CompanionStateStore.markOffline(MainActivity.this);
-                        CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                        AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                        VoiceWidgetProvider.refreshAll(MainActivity.this);
-                        if (pendingVoiceStart) {
-                            pendingVoiceStart = false;
-                            showPttBanner(
-                                    AstraFaceRenderer.Expression.OFFLINE,
-                                    getString(R.string.ptt_state_offline_fallback),
-                                    "");
-                            showOfflineChat(null);
-                        } else {
-                            showProblem(R.string.unreachable_title, R.string.unreachable_words, at, true);
-                        }
-                    }
+                    if (alive() && view == web) openingFailed();
                 });
             }
         });
-        root.removeAllViews();
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(web, 0, everywhere());
+        opening = true;
+        // Until the PC has shown who it is, the screen that asked for it stays. After that a page
+        // that is on its way says so, and is given up on long before the phone itself would.
+        if (prefs.getString(KEY_FINGERPRINT, null) != null) {
+            screens.reset(new OpeningScreen(this));
+        } else {
+            setupScreen().connecting(at);
+        }
+        root.postDelayed(tooSlow, answered ? OPENING_SLOWLY_MS : OPENING_MS);
         attachPttOverlayIfVisible();
         String code = pendingCode;
         pendingCode = null;
         web.loadUrl(origin + "/" + (code == null ? "" : "#pair=" + code));
+    }
+
+    /** Her page has something to show: whatever waited over it goes. */
+    private void opened() {
+        root.removeCallbacks(tooSlow);
+        if (!opening) return;
+        opening = false;
+        openedAt = SystemClock.elapsedRealtime();
+        web.clearHistory();
+        if (screens.top() instanceof OpeningScreen) screens.clear();
+        else stackChanged();
+    }
+
+    /** Nothing answers at her address. */
+    private void openingFailed() {
+        if (!alive() || web == null) return;
+        String at = address();
+        CompanionStateStore.markOffline(this);
+        CompanionStateStore.refreshOfflineCache(this);
+        AstraStatusWidgetProvider.refreshAll(this);
+        VoiceWidgetProvider.refreshAll(this);
+        boolean wantedToTalk = pendingVoiceStart;
+        pendingVoiceStart = false;
+        if (prefs.getString(KEY_FINGERPRINT, null) == null) {
+            // Nothing has been paired yet: that address is not worth keeping.
+            dropWeb();
+            prefs.edit().remove(KEY_ADDRESS).apply();
+            setupScreen().nothingAt(at);
+            return;
+        }
+        showProblem(at, false);
+        if (wantedToTalk) showNativePtt(null);
+    }
+
+    /** Asks an address that was typed or found for its certificate; see {@link #askWhetherItIsHer}. */
+    void connectUnpinned(String at) {
+        // Whatever answers there is not yet known to be the PC a kept key was made for.
+        forgetUnlock();
+        prefs.edit()
+                .putString(KEY_ADDRESS, at)
+                .putString(CompanionStateStore.KEY_MESH_TYPE, "lan")
+                .remove(KEY_FINGERPRINT)
+                .apply();
+        showStation();
     }
 
     // ---------------------------------------------------------------- the phone's own check
@@ -1338,6 +1125,8 @@ public final class MainActivity extends Activity {
     private final class Bridge {
         private final WebView page;
         private final String origin;
+        /** What the page keeps or reads here is that PC's, and this phone may leave it any time. */
+        private final ForPc pc = ForPc.now();
 
         Bridge(WebView page, String origin) {
             this.page = page;
@@ -1402,15 +1191,32 @@ public final class MainActivity extends Activity {
             });
         }
 
-        /** Hands queued offline drafts to the web page once back in LAN/VPN range and clears the native box. */
+        /** The messages that wait for the PC, see {@link Outbox#json}. */
+        @JavascriptInterface
+        public String waitingMessages() {
+            String[] all = {"[]"};
+            pc.whileStill(() -> all[0] = Outbox.json(prefs));
+            return all[0];
+        }
+
+        @JavascriptInterface
+        public void keepMessage(String id, String text) {
+            if (id == null || text == null) return;
+            pc.whileStill(() -> Outbox.keep(prefs, new Outbox.Message(id, text)));
+        }
+
+        /** The PC has it, or the person took it back. */
+        @JavascriptInterface
+        public void dropMessage(String id) {
+            pc.whileStill(() -> Outbox.drop(prefs, id));
+        }
+
+        /** Asked by pages up to beta 7 only: they keep what waits themselves. */
         @JavascriptInterface
         public String takeNativeOutbox() {
-            synchronized (outboxLock) {
-                if (prefs.getString(KEY_FINGERPRINT, null) == null) return "[]";
-                String raw = prefs.getString(KEY_OUTBOX, null);
-                prefs.edit().remove(KEY_OUTBOX).apply();
-                return raw != null && raw.startsWith("[") ? raw : "[]";
-            }
+            String[] words = {"[]"};
+            pc.whileStill(() -> words[0] = Outbox.takeWords(prefs));
+            return words[0];
         }
 
         @JavascriptInterface
@@ -1490,6 +1296,7 @@ public final class MainActivity extends Activity {
             });
         }
 
+        /** Not the names of his home Wi-Fi and Bluetooth: they are his network's, and stay here. */
         @JavascriptInterface
         public String getCompanionSensesConfig() {
             if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
@@ -1499,9 +1306,6 @@ public final class MainActivity extends Activity {
                         .put("notificationListenerBound", AstraNotificationListenerService.isListenerConnected())
                         .put("notificationAllowlist", prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""))
                         .put("presenceEnabled", CompanionStateStore.isPresenceEnabled(MainActivity.this))
-                        .put("homeWifiSsid", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""))
-                        .put("homeWifiBssidHash", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BSSID_HASH, ""))
-                        .put("homeBluetoothName", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""))
                         .put("lastPresenceState", prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown"))
                         .put("offlineModelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
                         .put("offlineModelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
@@ -1526,18 +1330,6 @@ public final class MainActivity extends Activity {
             root.post(() -> {
                 if (!herPage(page, origin)) return;
                 launchNotificationAccessSettings();
-            });
-        }
-
-        @JavascriptInterface
-        public void setPresenceConfig(
-                final boolean enabled,
-                final String homeSsid,
-                final String homeBssidHash,
-                final String homeBtName) {
-            root.post(() -> {
-                if (!herPage(page, origin)) return;
-                applyPresenceConfigNow(enabled, homeSsid, homeBssidHash, homeBtName);
             });
         }
 
@@ -1623,7 +1415,7 @@ public final class MainActivity extends Activity {
                 if (!herPage(page, origin)) return;
                 CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, enabled);
                 if (!enabled) pttSpeechHelper.stop();
-                refreshPttOverlaySpeakChip();
+                voiceCapture.refreshSpeakChip(MainActivity.this);
             });
         }
 
@@ -1769,25 +1561,34 @@ public final class MainActivity extends Activity {
         AlertPollerService.pollNow(this);
     }
 
+    /** Her page shows these words where the button was pressed. */
+    private void tellVoiceError(WebView page, int words) {
+        tell(
+                page,
+                "window.astraNaviVoiceError && window.astraNaviVoiceError("
+                        + JSONObject.quote(getString(words))
+                        + ")");
+    }
+
+    private void tellCameraError(WebView page, int words) {
+        tell(
+                page,
+                "window.astraNaviCameraError && window.astraNaviCameraError("
+                        + JSONObject.quote(getString(words))
+                        + ")");
+    }
+
     private void startVoiceNow(WebView page) {
         cancelVoiceNow();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             voiceTargetPage = page;
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-            tell(
-                    page,
-                    "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                            + JSONObject.quote("Allow microphone access, then hold again.")
-                            + ")");
+            tellVoiceError(page, R.string.page_mic_allow);
             return;
         }
         if (!voiceCapture.startCapture(this, false, "astranavi-voice-rec")) {
-            tell(
-                    page,
-                    "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                            + JSONObject.quote("Microphone is not ready.")
-                            + ")");
+            tellVoiceError(page, R.string.page_mic_busy);
             return;
         }
         voiceTargetPage = page;
@@ -1802,11 +1603,7 @@ public final class MainActivity extends Activity {
         voiceTargetPage = null;
         byte[] wav = voiceCapture.stopCaptureToWav();
         if (wav == null) {
-            tell(
-                    page,
-                    "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                            + JSONObject.quote("Hold a bit longer while speaking.")
-                            + ")");
+            tellVoiceError(page, R.string.page_mic_short);
             return;
         }
         String b64 = Base64.encodeToString(wav, Base64.NO_WRAP);
@@ -1818,7 +1615,7 @@ public final class MainActivity extends Activity {
         tell(page, "window.astraNaviVoiceReady && window.astraNaviVoiceReady(" + JSONObject.quote(b64) + ")");
     }
 
-    private void cancelVoiceNow() {
+    void cancelVoiceNow() {
         voiceTargetPage = null;
         voiceCapture.cancelCapture();
     }
@@ -1889,10 +1686,34 @@ public final class MainActivity extends Activity {
         }
     }
 
-    void applyPresenceConfigNow(
-            boolean enabled, String homeSsid, String homeBssidHash, String homeBtName) {
-        CompanionStateStore.setPresenceConfig(
-                this, enabled, homeSsid, homeBssidHash, homeBtName, -1L);
+    /** Reads the name of the Wi-Fi this phone is on; the phone asks for its permission first. */
+    void useThisWifi(WifiName then) {
+        wantsWifi = then;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[] {
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    },
+                    REQ_WIFI_NAME);
+            return;
+        }
+        tellWifiName();
+    }
+
+    private void tellWifiName() {
+        WifiName then = wantsWifi;
+        wantsWifi = null;
+        if (then == null) return;
+        boolean may =
+                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+        then.is(may ? PresenceMonitorService.currentWifiName(this) : null);
+    }
+
+    void applyPresenceConfigNow(boolean enabled, String homeSsid, String homeBtName) {
+        CompanionStateStore.setPresenceConfig(this, enabled, homeSsid, homeBtName, -1L);
         if (!enabled) {
             PresenceMonitorService.cancel(this);
             return;
@@ -1986,24 +1807,18 @@ public final class MainActivity extends Activity {
             boolean granted =
                     grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (!granted) {
-                tell(
-                        voiceTargetPage,
-                        "window.astraNaviVoiceError && window.astraNaviVoiceError("
-                                + JSONObject.quote("Microphone permission is needed to record voice notes.")
-                                + ")");
+                tellVoiceError(voiceTargetPage, R.string.page_mic_refused);
             }
             voiceTargetPage = null;
+        } else if (requestCode == REQ_RECORD_AUDIO && screens.top() instanceof TalkScreen) {
+            ((TalkScreen) screens.top()).microphoneAnswered();
         } else if (requestCode == REQ_CAMERA && pendingCameraPage != null) {
             boolean granted =
                     grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted) {
                 launchCameraCapture();
             } else {
-                tell(
-                        pendingCameraPage,
-                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                + JSONObject.quote("Camera permission is needed for camera borrow.")
-                                + ")");
+                tellCameraError(pendingCameraPage, R.string.page_camera_allow);
                 clearPendingCamera();
             }
         } else if (requestCode == REQ_WEB_MEDIA_PERMS && pendingWebPermRequest != null) {
@@ -2030,6 +1845,8 @@ public final class MainActivity extends Activity {
             } else {
                 req.deny();
             }
+        } else if (requestCode == REQ_WIFI_NAME) {
+            tellWifiName();
         } else if (requestCode == REQ_PRESENCE_PERMS) {
             if (CompanionStateStore.isPresenceEnabled(this)) {
                 maybeRequestBackgroundLocationForPresence();
@@ -2051,8 +1868,10 @@ public final class MainActivity extends Activity {
             if (resultCode == RESULT_OK && data != null) {
                 String payload = data.getStringExtra(QrScannerActivity.EXTRA_QR_PAYLOAD);
                 if (payload != null && !payload.isEmpty()) {
-                    handleScannedQrPayload(payload);
+                    pairing.handleScannedQrPayload(payload);
                 }
+            } else if (resultCode == QrScannerActivity.RESULT_TYPE) {
+                pairing.typeInstead();
             }
             return;
         }
@@ -2068,11 +1887,7 @@ public final class MainActivity extends Activity {
         try {
             if (targetPage == null || reqId == null || !herPage(targetPage, targetOrigin)) return;
             if (resultCode != RESULT_OK) {
-                tell(
-                        targetPage,
-                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                + JSONObject.quote("Camera capture cancelled.")
-                                + ")");
+                tellCameraError(targetPage, R.string.page_camera_cancelled);
                 return;
             }
             byte[] captured = null;
@@ -2091,11 +1906,7 @@ public final class MainActivity extends Activity {
                 }
             }
             if (captured == null || captured.length == 0) {
-                tell(
-                        targetPage,
-                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                + JSONObject.quote("No camera frame returned.")
-                                + ")");
+                tellCameraError(targetPage, R.string.page_camera_empty);
                 return;
             }
             jpegBytes = captured;
@@ -2103,11 +1914,7 @@ public final class MainActivity extends Activity {
             CameraCaptureProvider.deleteQuietly(outputFile);
         }
         if (jpegBytes.length > MAX_CAMERA_UPLOAD_BYTES) {
-            tell(
-                    targetPage,
-                    "window.astraNaviCameraError && window.astraNaviCameraError("
-                            + JSONObject.quote("Captured frame exceeded size cap.")
-                            + ")");
+            tellCameraError(targetPage, R.string.page_camera_large);
             return;
         }
         final String b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP);
@@ -2146,15 +1953,8 @@ public final class MainActivity extends Activity {
                                                         + JSONObject.quote(reqId)
                                                         + ", \"image/jpeg\", null)");
                                     } else {
-                                        String msg =
-                                                status > 0
-                                                        ? ("Camera upload rejected (" + status + ").")
-                                                        : "Camera upload failed.";
-                                        tell(
-                                                targetPage,
-                                                "window.astraNaviCameraError && window.astraNaviCameraError("
-                                                        + JSONObject.quote(msg)
-                                                        + ")");
+                                        Log.w("AstraCamera", "Upload refused status=" + status);
+                                        tellCameraError(targetPage, R.string.page_camera_upload);
                                     }
                                 }));
     }
@@ -2173,11 +1973,7 @@ public final class MainActivity extends Activity {
             WebView page, String origin, String requestId, String purpose, String bearerToken) {
         if (requestId == null || requestId.trim().isEmpty()) return;
         if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-            tell(
-                    page,
-                    "window.astraNaviCameraError && window.astraNaviCameraError("
-                            + JSONObject.quote("No camera hardware available.")
-                            + ")");
+            tellCameraError(page, R.string.page_camera_none);
             return;
         }
         pendingCameraRequestId = requestId.trim();
@@ -2196,11 +1992,7 @@ public final class MainActivity extends Activity {
         Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
         if (capture.resolveActivity(getPackageManager()) == null) {
             if (pendingCameraPage != null) {
-                tell(
-                        pendingCameraPage,
-                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                + JSONObject.quote("No camera app available.")
-                                + ")");
+                tellCameraError(pendingCameraPage, R.string.page_camera_none);
             }
             clearPendingCamera();
             return;
@@ -2218,11 +2010,7 @@ public final class MainActivity extends Activity {
             startActivityForResult(capture, REQ_CAMERA_CAPTURE);
         } catch (RuntimeException err) {
             if (pendingCameraPage != null) {
-                tell(
-                        pendingCameraPage,
-                        "window.astraNaviCameraError && window.astraNaviCameraError("
-                                + JSONObject.quote("Could not start camera app.")
-                                + ")");
+                tellCameraError(pendingCameraPage, R.string.page_camera_none);
             }
             clearPendingCamera();
         }
@@ -2824,22 +2612,25 @@ public final class MainActivity extends Activity {
 
     private void showPcOnlyApprovalDialog(String reason) {
         if (!alive()) return;
-        if (asking != null) asking.dismiss();
-        LinearLayout panel = panel();
-        panel.addView(words(getString(R.string.approval_pc_only_title), 22f, true));
-        panel.addView(
-                words(
-                        reason == null || reason.isEmpty()
-                                ? getString(R.string.approval_pc_only_body)
-                                : reason,
-                        15f,
-                        false));
-        Button ok = button(R.string.trust_no, true);
-        ok.setText(android.R.string.ok);
-        panel.addView(ok);
-        final Dialog dialog = StationUiKit.showPanelDialog(this, panel, true);
+        LinearLayout sheet = Ui.column(this);
+        sheet.addView(Ui.title(this, getString(R.string.approval_pc_only_title)));
+        Ui.add(sheet, Ui.body(this, getString(R.string.approval_pc_only_body)), 8f);
+        boolean more =
+                reason != null
+                        && !reason.isEmpty()
+                        && !reason.equals(getString(R.string.approval_pc_only_body));
+        if (more) Ui.add(sheet, Ui.small(this, reason), 8f);
+        Button ok = Ui.button(this, R.string.all_right, Ui.Level.FILLED, null);
+        Ui.add(sheet, ok, 20f);
+        final Dialog dialog = showSheet(sheet, true);
         ok.setOnClickListener((View v) -> dialog.dismiss());
-        asking = dialog;
+    }
+
+    /** Shows a sheet. There is one at a time, and it goes when the app does. */
+    Dialog showSheet(LinearLayout content, boolean cancelable) {
+        if (asking != null) asking.dismiss();
+        asking = Ui.sheet(this, content, cancelable);
+        return asking;
     }
 
     private static String readStreamFully(java.io.InputStream in) {
@@ -2849,12 +2640,14 @@ public final class MainActivity extends Activity {
     /** Something other than her certificate answered: the page goes, and the user is told. */
     private void notHer(WebView view, String at) {
         if (alive() && view == web) {
-            showProblem(R.string.mismatch_title, R.string.mismatch_words, at, false);
+            showProblem(at, true);
         }
     }
 
     private void dropWeb() {
         denyPendingWebPermission();
+        root.removeCallbacks(tooSlow);
+        opening = false;
         if (web == null) return;
         WebView old = web;
         web = null;
@@ -2866,12 +2659,18 @@ public final class MainActivity extends Activity {
     /** First contact set up by hand: nothing is pinned yet, so the person compares by eye. */
     private void askWhetherItIsHer(final String at, final String seen) {
         dropWeb();
-        ask(R.string.trust_before, R.string.trust_after, at, seen, () -> {
+        pairing.ask(R.string.trust_before, R.string.trust_after, at, seen, () -> {
             // A certificate trusted anew is a PC no kept key was made for.
             forgetUnlock();
             prefs.edit().putString(KEY_FINGERPRINT, seen).apply();
             showStation();
-        }, this::startOver);
+        }, () -> {
+            // Not her: that address is forgotten, with anything it may have left in the page's
+            // store. What was on this phone before stays.
+            prefs.edit().remove(KEY_ADDRESS).apply();
+            WebStorage.getInstance().deleteAllData();
+            showSetup();
+        });
     }
 
     void startOver() {
@@ -2880,10 +2679,11 @@ public final class MainActivity extends Activity {
         forgetUnlock();
         AlertPollerService.cancel(this);
         PresenceMonitorService.cancel(this);
-        synchronized (outboxLock) {
-            prefs.edit().clear().apply();
-        }
-        OfflineTurnQueue.clearAll(this);
+        ForPc.leave(
+                () -> {
+                    prefs.edit().clear().apply();
+                    OfflineTurnQueue.clearAll(this);
+                });
         WebStorage.getInstance().deleteAllData();
         AstraStatusWidgetProvider.refreshAll(this);
         VoiceWidgetProvider.refreshAll(this);
@@ -2891,1220 +2691,91 @@ public final class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- the screens that are not her page
-    //
-    // Drawn the way her page is: paper panels on the page's colour, one colour for every
-    // outline, hard shadows set off down and to the right, her name on a plate in the bar
-    // at the top. All of it is made here; there is no layout file.
-
-    private int dp(float value) {
-        return StationUiKit.dp(this, value);
-    }
-
-    private GradientDrawable box(int fill, float outline) {
-        return StationUiKit.box(this, fill, outline);
-    }
-
-    private TextView words(CharSequence text, float size, boolean bold) {
-        return StationUiKit.words(this, text, size, bold);
-    }
-
-    private LinearLayout step(int number, int text) {
-        return StationUiKit.step(this, number, text);
-    }
-
-    private Button button(int label, boolean main) {
-        return StationUiKit.button(this, label, main);
-    }
-
-    private LinearLayout panel() {
-        return StationUiKit.panel(this);
-    }
-
-    LinearLayout sheet() {
-        dropWeb();
-        LinearLayout whole = new LinearLayout(this);
-        whole.setOrientation(LinearLayout.VERTICAL);
-        whole.addView(
-                StationUiKit.nameBar(this),
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        View band = new View(this);
-        band.setBackgroundColor(getColor(R.color.paper));
-        whole.addView(band, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
-        LinearLayout panel = panel();
-        FrameLayout.LayoutParams place =
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        place.setMargins(dp(16), dp(20), dp(16), dp(20));
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(false);
-        scroll.addView(panel, place);
-        whole.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        whole.addView(
-                StationUiKit.notice(this),
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.removeAllViews();
-        root.addView(
-                whole,
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        attachPttOverlayIfVisible();
-        return panel;
-    }
 
     private void showSetup() {
-        screen = this::showSetup;
-        LinearLayout sheet = sheet();
-        sheet.addView(words(getString(R.string.setup_title), 26f, true));
-        sheet.addView(step(1, R.string.setup_step_1));
-        sheet.addView(step(2, R.string.setup_step_2));
-        TextView label = words(getString(R.string.setup_label), 15f, true);
-        label.setPadding(0, dp(6), 0, dp(6));
-        sheet.addView(label);
-        final EditText where = new EditText(this);
-        where.setHint(R.string.setup_hint);
-        where.setSingleLine(true);
-        where.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        where.setImeOptions(EditorInfo.IME_ACTION_GO);
-        where.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
-        where.setTextColor(getColor(R.color.text));
-        where.setHintTextColor((getColor(R.color.soft) & 0x00FFFFFF) | 0x99000000);
-        // Outlined like the boxes on her page, and in pink while it is being typed in.
-        GradientDrawable typing = new GradientDrawable();
-        typing.setColor(getColor(R.color.card));
-        typing.setStroke(dp(3.5f), getColor(R.color.blush));
-        StateListDrawable frame = new StateListDrawable();
-        frame.addState(new int[] {android.R.attr.state_focused}, typing);
-        frame.addState(new int[] {}, box(getColor(R.color.card), 2.5f));
-        where.setBackground(frame);
-        where.setPadding(dp(14), dp(14), dp(14), dp(14));
-        where.setMinHeight(dp(58));
-        where.setMinimumHeight(dp(58));
-        LinearLayout.LayoutParams wide = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wide.setMargins(0, 0, 0, dp(10));
-        sheet.addView(where, wide);
-        // Said in the page's way of saying something is wrong: dark words on pink.
-        final TextView problem = words("", 15f, true);
-        problem.setTextColor(getColor(R.color.ink));
-        problem.setBackground(box(getColor(R.color.blush), 2.5f));
-        problem.setPadding(dp(12), dp(10), dp(12), dp(10));
-        problem.setVisibility(View.GONE);
-        final Runnable connect = () -> {
-            String typed = where.getText().toString().trim()
-                    .replaceFirst("^https?://", "").replaceFirst("/.*$", "");
-            if (PrivateMeshValidator.requiresExplicitPinAuthority(typed)) {
-                problem.setText(R.string.mesh_pin_required_setup);
-                problem.setVisibility(View.VISIBLE);
-                return;
-            }
-            if (!isHomeAddress(typed)) {
-                problem.setText(R.string.setup_bad_address);
-                problem.setVisibility(View.VISIBLE);
-                return;
-            }
-            // Whatever answers there is not yet known to be the PC a kept key was made for.
-            forgetUnlock();
-            prefs.edit()
-                    .putString(KEY_ADDRESS, typed)
-                    .putString(CompanionStateStore.KEY_MESH_TYPE, "lan")
-                    .remove(KEY_FINGERPRINT)
-                    .apply();
-            showStation();
-        };
-        where.setOnEditorActionListener((view, action, event) -> {
-            connect.run();
-            return true;
-        });
-        sheet.addView(problem, new LinearLayout.LayoutParams(wide));
-        Button go = button(R.string.setup_connect, true);
-        go.setOnClickListener((View view) -> connect.run());
-        sheet.addView(go);
-
-        Button scanQrSetup = button(R.string.mesh_scan_qr_button, false);
-        scanQrSetup.setOnClickListener((View view) -> launchQrScanner());
-        sheet.addView(scanQrSetup);
-
-        Button openMeshSetup = button(R.string.setup_open_mesh, false);
-        openMeshSetup.setOnClickListener((View view) -> showCompanionSettings());
-        sheet.addView(openMeshSetup);
-
-        if (!PrivateMeshValidator.isActiveVpnTransport(this)) {
-            TextView vpnHint = words(getString(R.string.mesh_vpn_hint), 13f, false);
-            vpnHint.setTextColor(getColor(R.color.soft));
-            vpnHint.setPadding(0, dp(4), 0, dp(4));
-            sheet.addView(vpnHint);
-        }
-
-        final TextView discoveredHeader = words(getString(R.string.setup_discovered), 15f, true);
-        discoveredHeader.setPadding(0, dp(10), 0, dp(4));
-        discoveredHeader.setVisibility(View.GONE);
-        sheet.addView(discoveredHeader);
-
-        final LinearLayout discoveredList = new LinearLayout(this);
-        discoveredList.setOrientation(LinearLayout.VERTICAL);
-        sheet.addView(discoveredList);
-        startNsdDiscovery(discoveredHeader, discoveredList, where, connect);
-
-        TextView network = words(getString(R.string.setup_network), 14f, false);
-        network.setTextColor(getColor(R.color.soft));
-        network.setPadding(0, dp(10), 0, dp(8));
-        sheet.addView(network);
-        TextView browser = words(getString(R.string.setup_browser), 14f, false);
-        browser.setTextColor(getColor(R.color.soft));
-        browser.setPadding(0, 0, 0, dp(8));
-        sheet.addView(browser);
+        dropWeb();
+        setupScreen().connecting(null);
     }
 
-    private static String sanitizeNsdLabel(String raw) {
-        return StationUiKit.sanitizeNsdLabel(raw);
+    /** The set-up page. One that is open stays where it is, with whatever is open on top of it. */
+    SetupScreen setupScreen() {
+        SetupScreen open = screens.find(SetupScreen.class);
+        if (open != null) return open;
+        SetupScreen setup = new SetupScreen(this);
+        screens.reset(setup);
+        return setup;
     }
 
-    @SuppressWarnings("deprecation")
-    private void startNsdDiscovery(
-            final TextView header,
-            final LinearLayout container,
-            final EditText addressInput,
-            final Runnable connectAction) {
-        stopNsdDiscovery();
-        // Never allow passive LAN mDNS discovery to override or prompt when already pinned.
-        if (prefs.getString(KEY_FINGERPRINT, null) != null) return;
-        final NsdManager mgr = getSystemService(NsdManager.class);
-        if (mgr == null) return;
-        nsdManager = mgr;
-        nsdDiscovery =
-                new NsdManager.DiscoveryListener() {
-                    @Override
-                    public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
-
-                    @Override
-                    public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
-
-                    @Override
-                    public void onDiscoveryStarted(String serviceType) {}
-
-                    @Override
-                    public void onDiscoveryStopped(String serviceType) {}
-
-                    @Override
-                    public void onServiceFound(NsdServiceInfo serviceInfo) {
-                        mgr.resolveService(
-                                serviceInfo,
-                                new NsdManager.ResolveListener() {
-                                    @Override
-                                    public void onResolveFailed(NsdServiceInfo si, int errorCode) {}
-
-                                    @Override
-                                    public void onServiceResolved(final NsdServiceInfo resolved) {
-                                        if (resolved.getHost() == null) return;
-                                        java.util.Map<String, byte[]> attrs = resolved.getAttributes();
-                                        if (attrs != null) {
-                                            byte[] proto = attrs.get("proto");
-                                            if (proto != null) {
-                                                String protoVal = new String(proto, StandardCharsets.UTF_8);
-                                                if (!"https".equalsIgnoreCase(protoVal)) return;
-                                            }
-                                        }
-                                        final String host = resolved.getHost().getHostAddress();
-                                        final String candidate = host + ":" + resolved.getPort();
-                                        if (!isHomeAddress(candidate)) return;
-                                        final String label =
-                                                sanitizeNsdLabel(resolved.getServiceName())
-                                                        + " ("
-                                                        + candidate
-                                                        + ")";
-                                        root.post(
-                                                () -> {
-                                                    if (!alive() || container.getChildCount() >= 12) return;
-                                                    for (int i = 0; i < container.getChildCount(); i++) {
-                                                        View child = container.getChildAt(i);
-                                                        if (candidate.equals(child.getTag())) return;
-                                                    }
-                                                    header.setVisibility(View.VISIBLE);
-                                                    Button pick = button(R.string.setup_connect, false);
-                                                    pick.setText(label);
-                                                    pick.setTag(candidate);
-                                                    pick.setOnClickListener(
-                                                            (View v) -> {
-                                                                addressInput.setText(candidate);
-                                                                connectAction.run();
-                                                            });
-                                                    container.addView(pick);
-                                                });
-                                    }
-                                });
-                    }
-
-                    @Override
-                    public void onServiceLost(NsdServiceInfo serviceInfo) {}
-                };
-        try {
-            mgr.discoverServices("_astranavi._tcp.", NsdManager.PROTOCOL_DNS_SD, nsdDiscovery);
-        } catch (Exception ignored) {
-            nsdDiscovery = null;
-        }
+    /** Her page goes. What the person has open meanwhile stays open, unless a stranger answered. */
+    private void showProblem(String at, boolean stranger) {
+        // A PC that answers and a page that does not hold: opened again by itself, that would go
+        // round and round. It takes the person now, or a PC that has been away in between.
+        boolean held = !opening && SystemClock.elapsedRealtime() - openedAt >= HELD_MS;
+        boolean waits = pcAnswered && !held;
+        dropWeb();
+        ProblemScreen problem = new ProblemScreen(this, at, stranger, waits);
+        ScreenStack.Screen top = screens.top();
+        boolean inUse = top != null && !(top instanceof OpeningScreen) && !(top instanceof ProblemScreen);
+        if (inUse && !stranger) screens.base(problem);
+        else screens.reset(problem);
     }
 
-    private void stopNsdDiscovery() {
-        NsdManager mgr = nsdManager;
-        NsdManager.DiscoveryListener listener = nsdDiscovery;
-        nsdDiscovery = null;
-        if (mgr != null && listener != null) {
-            try {
-                mgr.stopServiceDiscovery(listener);
-            } catch (Exception ignored) {
-                // ignore if already stopped or torn down
-            }
-        }
+    /** A chat with the small model on this phone, or a place to leave messages for the PC. */
+    void showOfflineChat(String words) {
+        CompanionStateStore.refreshOfflineCache(this);
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof OfflineChatScreen) ((OfflineChatScreen) top).add(words);
+        else open(new OfflineChatScreen(this, words));
     }
 
-    private void showProblem(int title, int explanation, String at, boolean mayRetry) {
-        screen = () -> showProblem(title, explanation, at, mayRetry);
-        CompanionSettingsScreen.renderProblem(this, title, explanation, at, mayRetry);
+    void showNativePtt(String words) {
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof TalkScreen) ((TalkScreen) top).add(words);
+        else open(new TalkScreen(this, words));
     }
 
-    /**
-     * Native Pocket Astra Offline Mode backed by our on-device GGUF small language model
-     * (OnDeviceLlmEngine), cached non-secret Mission Inbox continuity summary, and durable
-     * OfflineTurnQueue -> POST /api/sync/offline-turns.
-     */
-    void showOfflineChat(final String autoPrompt) {
-        screen = () -> showOfflineChat(null);
-        LinearLayout panel = sheet();
-
-        final CompanionStateStore.OfflineContextSummary initialSummary =
-                CompanionStateStore.refreshOfflineCache(this);
-
-        LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView face = new ImageView(this);
-        face.setImageBitmap(AstraFaceRenderer.render(AstraFaceRenderer.Expression.OFFLINE, 180));
-        LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(dp(64), dp(64));
-        faceLp.setMargins(0, 0, dp(12), dp(8));
-        headerRow.addView(face, faceLp);
-
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.addView(words(getString(R.string.offline_chat_title), 20f, true));
-        final TextView modelInfo = words(formatOfflineBanner(initialSummary), 13f, true);
-        modelInfo.setTextColor(getColor(R.color.soft));
-        titleCol.addView(modelInfo);
-        headerRow.addView(
-                titleCol,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        panel.addView(headerRow);
-
-        // Cached non-secret Mission Inbox continuity summary card (instant "Where were we?" offline)
-        LinearLayout missionCard = new LinearLayout(this);
-        missionCard.setOrientation(LinearLayout.VERTICAL);
-        missionCard.setBackground(box(getColor(R.color.page), 2f));
-        missionCard.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams missionCardLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        missionCardLp.setMargins(0, dp(4), 0, dp(8));
-
-        TextView missionHeader = words(getString(R.string.offline_mission_context_title), 14f, true);
-        missionHeader.setPadding(0, 0, 0, dp(4));
-        missionCard.addView(missionHeader);
-
-        final TextView missionBody = words(formatMissionContextLines(initialSummary), 13f, false);
-        missionBody.setTextColor(getColor(R.color.soft));
-        missionBody.setPadding(0, 0, 0, dp(6));
-        missionCard.addView(missionBody);
-        panel.addView(missionCard, missionCardLp);
-
-        final LinearLayout transcript = new LinearLayout(this);
-        transcript.setOrientation(LinearLayout.VERTICAL);
-
-        final EditText input = new EditText(this);
-        input.setHint(R.string.offline_chat_hint);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        input.setMinLines(2);
-        input.setTextColor(getColor(R.color.text));
-        input.setHintTextColor(getColor(R.color.soft));
-        input.setBackground(box(getColor(R.color.page), 2f));
-        input.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams inputLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inputLp.setMargins(0, dp(4), 0, dp(8));
-        panel.addView(input, inputLp);
-
-        final TextView statusLine = words("", 13f, true);
-        statusLine.setTextColor(getColor(R.color.soft));
-        panel.addView(statusLine);
-
-        final Runnable showInstantRecap =
-                () -> {
-                    CompanionStateStore.OfflineContextSummary snap =
-                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                    String recap = snap.buildWhereWereWeSummary();
-                    modelInfo.setText(formatOfflineBanner(snap));
-                    missionBody.setText(formatMissionContextLines(snap));
-                    TextView u = words("You: " + getString(R.string.offline_where_were_we_button), 15f, true);
-                    TextView a = words("Astra (cached context): " + recap, 15f, false);
-                    a.setBackground(box(getColor(R.color.sun), 2f));
-                    a.setTextColor(getColor(R.color.ink));
-                    a.setPadding(dp(10), dp(8), dp(10), dp(8));
-                    transcript.addView(a, 0);
-                    transcript.addView(u, 0);
-                    statusLine.setText("Instant local mission recap (offline cache)");
-                    pttSpeechHelper.speakIfAllowed(MainActivity.this, recap);
-                    Log.i("AstraOfflineUi", "Instant offline recap served replyLen=" + recap.length());
-                };
-
-        Button whereBtn = button(R.string.offline_where_were_we_button, false);
-        whereBtn.setOnClickListener((View v) -> showInstantRecap.run());
-        panel.addView(whereBtn);
-
-        final Button sendBtn = button(R.string.offline_chat_send, true);
-        final Runnable submitOffline =
-                () -> {
-                    if (offlineGenerating) return;
-                    final String prompt =
-                            input.getText() == null ? "" : input.getText().toString().trim();
-                    if (prompt.isEmpty()) return;
-                    input.setText("");
-                    if (isWhereWereWePrompt(prompt)) {
-                        showInstantRecap.run();
-                        return;
-                    }
-                    offlineGenerating = true;
-                    sendBtn.setEnabled(false);
-                    statusLine.setText(R.string.offline_chat_thinking);
-
-                    final TextView userBubble = words("You: " + prompt, 15f, true);
-                    final TextView replyBubble = words("Astra (local): …", 15f, false);
-                    replyBubble.setBackground(box(getColor(R.color.page), 2f));
-                    replyBubble.setPadding(dp(10), dp(8), dp(10), dp(8));
-                    transcript.addView(replyBubble, 0);
-                    transcript.addView(userBubble, 0);
-
-                    Thread t =
-                            new Thread(
-                                    () -> {
-                                        OnDeviceLlmEngine.ReplyResult res =
-                                                OnDeviceLlmEngine.generateOfflineReply(
-                                                        MainActivity.this,
-                                                        prompt,
-                                                        64,
-                                                        partial ->
-                                                                root.post(
-                                                                        () -> {
-                                                                            if (alive()) {
-                                                                                replyBubble.setText(
-                                                                                        "Astra (local): "
-                                                                                                + partial);
-                                                                            }
-                                                                        }));
-                                        String finalReply =
-                                                res.ok && !res.reply.isEmpty()
-                                                        ? res.reply
-                                                        : ("Error: "
-                                                                + (res.error == null
-                                                                        ? "Model unavailable"
-                                                                        : res.error));
-                                        String modelLabel =
-                                                res.ok ? res.modelName : "on-device-unavailable";
-                                        if (res.ok && !res.reply.isEmpty()) {
-                                            OfflineTurnQueue.enqueue(
-                                                    MainActivity.this,
-                                                    prompt,
-                                                    res.reply,
-                                                    "offline",
-                                                    modelLabel);
-                                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                                            AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                                            VoiceWidgetProvider.refreshAll(MainActivity.this);
-                                        }
-                                        final CompanionStateStore.OfflineContextSummary updatedSummary =
-                                                CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                                        Log.i(
-                                                "AstraOfflineUi",
-                                                "Offline turn ok="
-                                                        + res.ok
-                                                        + " model="
-                                                        + modelLabel
-                                                        + " tokens="
-                                                        + res.generatedTokens
-                                                        + " ms="
-                                                        + res.durationMs
-                                                        + " replyLen="
-                                                        + finalReply.length()
-                                                        + " queued="
-                                                        + updatedSummary.queuedTurnCount);
-                                        root.post(
-                                                () -> {
-                                                    offlineGenerating = false;
-                                                    if (!alive()) return;
-                                                    sendBtn.setEnabled(true);
-                                                    replyBubble.setText(
-                                                            "Astra (" + modelLabel + "): " + finalReply);
-                                                    statusLine.setText(
-                                                            res.ok
-                                                                    ? ("Generated "
-                                                                            + res.generatedTokens
-                                                                            + " tokens in "
-                                                                            + res.durationMs
-                                                                            + " ms · Queued for PC sync")
-                                                                    : (!updatedSummary.modelReady
-                                                                            ? getString(
-                                                                                    R.string
-                                                                                            .offline_model_missing_queue_hint)
-                                                                            : finalReply));
-                                                    modelInfo.setText(formatOfflineBanner(updatedSummary));
-                                                    missionBody.setText(
-                                                            formatMissionContextLines(updatedSummary));
-                                                    if (res.ok && !res.reply.isEmpty()) {
-                                                        pttSpeechHelper.speakIfAllowed(
-                                                                MainActivity.this, res.reply);
-                                                    }
-                                                });
-                                    },
-                                    "astra-offline-chat");
-                    t.setDaemon(true);
-                    t.start();
-                };
-        sendBtn.setOnClickListener((View v) -> submitOffline.run());
-        panel.addView(sendBtn);
-
-        final TextView offlineOutboxCount = words("", 13f, false);
-        offlineOutboxCount.setTextColor(getColor(R.color.soft));
-        updateNativeOutboxLabel(offlineOutboxCount);
-        Button queueForPcBtn = button(R.string.offline_queue_for_pc_button, false);
-        queueForPcBtn.setOnClickListener(
-                (View v) -> {
-                    String text = input.getText() == null ? "" : input.getText().toString().trim();
-                    if (text.isEmpty()) return;
-                    enqueueNativeOutbox(text);
-                    input.setText("");
-                    updateNativeOutboxLabel(offlineOutboxCount);
-                    statusLine.setText(R.string.offline_queued_for_pc_status);
-                });
-        panel.addView(queueForPcBtn);
-        panel.addView(offlineOutboxCount);
-
-        panel.addView(transcript);
-        renderOfflineTranscript(transcript);
-
-        Button syncBtn = button(R.string.offline_sync_now, false);
-        syncBtn.setOnClickListener(
-                (View v) -> {
-                    statusLine.setText("Syncing queued turns to PC Station…");
-                    OfflineSyncManager.syncNowAsync(
-                            this,
-                            (ok, synced, remaining, detail) ->
-                                    root.post(
-                                            () -> {
-                                                if (!alive()) return;
-                                                CompanionStateStore.OfflineContextSummary syncedSummary =
-                                                        CompanionStateStore.refreshOfflineCache(
-                                                                MainActivity.this);
-                                                statusLine.setText(detail);
-                                                modelInfo.setText(formatOfflineBanner(syncedSummary));
-                                                missionBody.setText(
-                                                        formatMissionContextLines(syncedSummary));
-                                                renderOfflineTranscript(transcript);
-                                                AstraStatusWidgetProvider.refreshAll(
-                                                        MainActivity.this);
-                                            }));
-                });
-        panel.addView(syncBtn);
-
-        Button pttBtn = button(R.string.ptt_open_button, false);
-        pttBtn.setOnClickListener((View v) -> showNativePtt(null));
-        panel.addView(pttBtn);
-
-        Button settingsBtn = button(R.string.companion_settings_button, false);
-        settingsBtn.setOnClickListener((View v) -> showCompanionSettings());
-        panel.addView(settingsBtn);
-
-        Button reconnectBtn = button(R.string.offline_back_station, false);
-        reconnectBtn.setOnClickListener((View v) -> showStation());
-        panel.addView(reconnectBtn);
-
-        // Security: prefill only — never auto-submit prompts from an exported Activity intent.
-        if (autoPrompt != null && !autoPrompt.trim().isEmpty()) {
-            input.setText(autoPrompt.trim());
-        }
+    void showCompanionSettings() {
+        open(new CompanionSettingsScreen(this));
     }
 
-    String formatOfflineBanner(CompanionStateStore.OfflineContextSummary summary) {
-        if (summary == null) {
-            return getString(R.string.offline_mode_no_model_banner, 0);
-        }
-        if (summary.modelReady) {
-            String modelTag = summary.modelLabel.isEmpty() ? "SmolLM2-135M" : summary.modelLabel;
-            if (summary.queuedTurnCount == 1) {
-                return getString(R.string.offline_mode_ready_banner_one, modelTag);
-            }
-            return getString(
-                    R.string.offline_mode_ready_banner, modelTag, summary.queuedTurnCount);
-        }
-        return getString(R.string.offline_mode_no_model_banner, summary.queuedTurnCount);
+    /** Opens a screen over what is there. Of each kind there is one. */
+    private void open(ScreenStack.Screen screen) {
+        ScreenStack.Screen top = screens.top();
+        boolean same = top != null && top.getClass() == screen.getClass();
+        if (same || top instanceof OpeningScreen) screens.replace(screen);
+        else screens.push(screen);
     }
 
-    private String formatMissionContextLines(CompanionStateStore.OfflineContextSummary summary) {
-        if (summary == null || !summary.hasMissionContext()) {
-            return getString(R.string.offline_mission_context_empty);
-        }
-        StringBuilder sb = new StringBuilder();
-        if (!summary.activeObjectiveTitle.isEmpty()) {
-            sb.append("Objective: ").append(summary.activeObjectiveTitle);
-        }
-        if (!summary.pendingRecoveryStep.isEmpty()) {
-            if (sb.length() > 0) sb.append("\n");
-            sb.append("Recovery: ").append(summary.pendingRecoveryStep);
-        }
-        if (!summary.pendingHandoffTitle.isEmpty()) {
-            if (sb.length() > 0) sb.append("\n");
-            sb.append("Handoff: ").append(summary.pendingHandoffTitle);
-        }
-        return sb.toString();
+    boolean hasMicrophone() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
     }
 
-    private static boolean isWhereWereWePrompt(String prompt) {
-        if (prompt == null) return false;
-        String lower = prompt.trim().toLowerCase(Locale.ROOT).replaceAll("[?!.,]+$", "").trim();
-        return "where were we".equals(lower)
-                || "catch me up".equals(lower)
-                || "mission status".equals(lower)
-                || "what were we doing".equals(lower);
+    boolean mayRecord() {
+        if (hasMicrophone()) return true;
+        requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+        return false;
     }
 
-    /**
-     * Native Push-to-Talk panel with crisp reply banner, opt-in spoken reply toggle (default OFF,
-     * honors DND/mute), explicit state transitions (Listening… -> Sending… -> Replied / Station
-     * unreachable — switched to Offline Astra), and automatic SmolLM2-135M fallback + OfflineTurnQueue.
-     */
-    void showNativePtt(final String prefillPrompt) {
-        screen = () -> showNativePtt(null);
-        LinearLayout panel = sheet();
-
-        final CompanionStateStore.OfflineContextSummary initialSummary =
-                CompanionStateStore.refreshOfflineCache(this);
-
-        LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        final ImageView face = new ImageView(this);
-        face.setImageBitmap(
-                AstraFaceRenderer.render(
-                        CompanionStateStore.read(this).online
-                                ? AstraFaceRenderer.Expression.HAPPY_CALM
-                                : AstraFaceRenderer.Expression.OFFLINE,
-                        180));
-        LinearLayout.LayoutParams faceLp = new LinearLayout.LayoutParams(dp(64), dp(64));
-        faceLp.setMargins(0, 0, dp(12), dp(8));
-        headerRow.addView(face, faceLp);
-
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.addView(words(getString(R.string.ptt_title), 20f, true));
-        final TextView statePill = words(getString(R.string.ptt_state_ready), 14f, true);
-        statePill.setTextColor(getColor(R.color.ink));
-        statePill.setBackground(box(getColor(R.color.sun), 2f));
-        statePill.setPadding(dp(10), dp(6), dp(10), dp(6));
-        titleCol.addView(statePill);
-        headerRow.addView(
-                titleCol,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        panel.addView(headerRow);
-
-        // Crisp native PTT reply banner card
-        final LinearLayout replyBannerCard = new LinearLayout(this);
-        replyBannerCard.setOrientation(LinearLayout.VERTICAL);
-        replyBannerCard.setBackground(box(getColor(R.color.page), 2f));
-        replyBannerCard.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams replyCardLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        replyCardLp.setMargins(0, dp(6), 0, dp(8));
-
-        final TextView replyBannerTitle = words(getString(R.string.ptt_state_ready), 13f, true);
-        replyBannerTitle.setTextColor(getColor(R.color.soft));
-        replyBannerTitle.setPadding(0, 0, 0, dp(4));
-        replyBannerCard.addView(replyBannerTitle);
-
-        final TextView replyBannerBody =
-                words(
-                        voiceCapture.getBannerReplyText().isEmpty()
-                                ? formatOfflineBanner(initialSummary)
-                                : ("Astra: " + voiceCapture.getBannerReplyText()),
-                        15f,
-                        false);
-        replyBannerBody.setPadding(0, 0, 0, dp(4));
-        replyBannerCard.addView(replyBannerBody);
-
-        final TextView offlineBannerNote = words(formatOfflineBanner(initialSummary), 12f, false);
-        offlineBannerNote.setTextColor(getColor(R.color.soft));
-        offlineBannerNote.setPadding(0, 0, 0, 0);
-        replyBannerCard.addView(offlineBannerNote);
-        panel.addView(replyBannerCard, replyCardLp);
-
-        // Opt-in spoken reply toggle (default OFF; honors Station DND, system DND, & mute)
-        final CheckBox spokenToggle = new CheckBox(this);
-        spokenToggle.setText(R.string.ptt_spoken_toggle_label);
-        spokenToggle.setTextColor(getColor(R.color.text));
-        spokenToggle.setChecked(CompanionStateStore.isPttSpokenReplyEnabled(this));
-        spokenToggle.setOnCheckedChangeListener(
-                (btn, isChecked) -> {
-                    CompanionStateStore.setPttSpokenReplyEnabled(MainActivity.this, isChecked);
-                    if (!isChecked) pttSpeechHelper.stop();
-                    refreshPttOverlaySpeakChip();
-                });
-        panel.addView(spokenToggle);
-
-        final EditText pttInput = new EditText(this);
-        pttInput.setHint(R.string.ptt_input_hint);
-        pttInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        pttInput.setMinLines(2);
-        pttInput.setTextColor(getColor(R.color.text));
-        pttInput.setHintTextColor(getColor(R.color.soft));
-        pttInput.setBackground(box(getColor(R.color.page), 2f));
-        pttInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams pttInLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pttInLp.setMargins(0, dp(8), 0, dp(8));
-        panel.addView(pttInput, pttInLp);
-
-        final Button voiceBtn = button(R.string.ptt_hold_voice_button, false);
-        final Button opusStreamBtn = button(R.string.ptt_stream_opus_button, false);
-        final Button bargeInBtn = button(R.string.ptt_barge_in_button, false);
-        final Button sendPttBtn = button(R.string.ptt_send_button, true);
-        bargeInBtn.setEnabled(false);
-
-        voiceBtn.setOnClickListener(
-                (View v) -> {
-                    if (voiceCapture.isNativeRecording()) {
-                        byte[] wav = stopNativePttVoiceCapture();
-                        voiceBtn.setText(R.string.ptt_hold_voice_button);
-                        if (wav == null) {
-                            statePill.setText(R.string.ptt_state_ready);
-                            replyBannerTitle.setText(R.string.ptt_state_ready);
-                            replyBannerBody.setText("Hold a bit longer while speaking.");
-                            return;
-                        }
-                        executeNativePttAudioAsync(
-                                wav,
-                                face,
-                                statePill,
-                                replyBannerTitle,
-                                replyBannerBody,
-                                offlineBannerNote,
-                                sendPttBtn);
-                    } else {
-                        if (startNativePttVoiceCapture()) {
-                            voiceBtn.setText(R.string.ptt_stop_voice_button);
-                            statePill.setText(R.string.ptt_state_listening);
-                            replyBannerTitle.setText(R.string.ptt_state_listening);
-                            replyBannerBody.setText("Listening to microphone…");
-                            face.setImageBitmap(
-                                    AstraFaceRenderer.render(
-                                            AstraFaceRenderer.Expression.FOCUSED_MISSION, 180));
-                            showPttBanner(
-                                    AstraFaceRenderer.Expression.FOCUSED_MISSION,
-                                    getString(R.string.ptt_state_listening),
-                                    "");
-                            Log.i("AstraPtt", "PTT state=listening source=native");
-                        } else {
-                            replyBannerBody.setText("Allow microphone permission or type below.");
-                        }
-                    }
-                });
-        panel.addView(voiceBtn);
-
-        opusStreamBtn.setOnClickListener(
-                (View v) -> {
-                    OpusVoiceStreamClient existing = opusStreamClient;
-                    if (existing != null && existing.isActive()) {
-                        if (existing.isCapturing()) {
-                            // Phase 1: finish speaking — stop mic and send end-of-speech while
-                            // keeping the pinned wss:// socket open to receive reply audio + reply-end.
-                            opusStreamBtn.setText(R.string.ptt_stream_disconnect_button);
-                            statePill.setText(R.string.ptt_state_sending);
-                            replyBannerTitle.setText(R.string.ptt_state_sending);
-                            replyBannerBody.setText(
-                                    "Sent end-of-speech — waiting for Astra's audio reply…");
-                            Thread endTurnThread =
-                                    new Thread(
-                                            () -> {
-                                                existing.stopMicrophoneCapture();
-                                                existing.sendEndOfSpeech();
-                                            },
-                                            "astra-opus-end-turn");
-                            endTurnThread.setDaemon(true);
-                            endTurnThread.start();
-                            return;
-                        }
-                        // Phase 2: explicit disconnect after end-of-speech / reply playback.
-                        opusStreamBtn.setText(R.string.ptt_stream_opus_button);
-                        bargeInBtn.setEnabled(false);
-                        Thread stopThread =
-                                new Thread(
-                                        () -> {
-                                            existing.stopMicrophoneCapture();
-                                            existing.close();
-                                        },
-                                        "astra-opus-stop");
-                        stopThread.setDaemon(true);
-                        stopThread.start();
-                        opusStreamClient = null;
-                        statePill.setText(R.string.ptt_state_ready);
-                        replyBannerTitle.setText(R.string.ptt_state_ready);
-                        return;
-                    }
-                    startOpusVoiceStreamFromPttUi(
-                            face,
-                            statePill,
-                            replyBannerTitle,
-                            replyBannerBody,
-                            opusStreamBtn,
-                            bargeInBtn,
-                            voiceBtn);
-                });
-        panel.addView(opusStreamBtn);
-
-        bargeInBtn.setOnClickListener(
-                (View v) -> {
-                    final OpusVoiceStreamClient activeStream = opusStreamClient;
-                    if (activeStream == null || !activeStream.isActive()) return;
-                    String interruptedLabel = getString(R.string.ptt_state_interrupted);
-                    statePill.setText(interruptedLabel);
-                    replyBannerTitle.setText(interruptedLabel);
-                    Thread bargeThread =
-                            new Thread(activeStream::triggerBargeIn, "astra-opus-barge-in");
-                    bargeThread.setDaemon(true);
-                    bargeThread.start();
-                });
-        panel.addView(bargeInBtn);
-
-        sendPttBtn.setOnClickListener(
-                (View v) -> {
-                    if (pttInFlight) return;
-                    String prompt =
-                            pttInput.getText() == null ? "" : pttInput.getText().toString().trim();
-                    if (prompt.isEmpty()) return;
-                    pttInput.setText("");
-                    executeNativePttTextAsync(
-                            prompt,
-                            face,
-                            statePill,
-                            replyBannerTitle,
-                            replyBannerBody,
-                            offlineBannerNote,
-                            sendPttBtn);
-                });
-        panel.addView(sendPttBtn);
-
-        Button offlineBtn = button(R.string.offline_open_button, false);
-        offlineBtn.setOnClickListener((View v) -> showOfflineChat(null));
-        panel.addView(offlineBtn);
-
-        Button reconnectBtn = button(R.string.offline_back_station, false);
-        reconnectBtn.setOnClickListener((View v) -> showStation());
-        panel.addView(reconnectBtn);
-
-        // Security: prefill only — never auto-submit prompts from an exported Activity intent.
-        if (prefillPrompt != null && !prefillPrompt.trim().isEmpty()) {
-            pttInput.setText(prefillPrompt.trim());
-        }
-    }
-
-    private boolean startNativePttVoiceCapture() {
+    boolean startNativePttVoiceCapture() {
         cancelVoiceNow();
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-            return false;
-        }
-        return voiceCapture.startCapture(this, true, "astranavi-native-ptt-rec");
+        return mayRecord() && voiceCapture.startCapture(this, true, "astranavi-native-ptt-rec");
     }
 
-    private byte[] stopNativePttVoiceCapture() {
+    byte[] stopNativePttVoiceCapture() {
         return voiceCapture.stopCaptureToWav();
     }
 
-    private void startOpusVoiceStreamFromPttUi(
-            final ImageView face,
-            final TextView statePill,
-            final TextView replyTitle,
-            final TextView replyBody,
-            final Button opusStreamBtn,
-            final Button bargeInBtn,
-            final Button fallbackVoiceBtn) {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-            replyBody.setText("Allow microphone permission for 20ms Opus voice streaming.");
-            return;
-        }
-        stopOpusVoiceStream();
-        OpusStreamCoordinator.startStream(
-                this,
-                face,
-                statePill,
-                replyTitle,
-                replyBody,
-                opusStreamBtn,
-                bargeInBtn,
-                fallbackVoiceBtn);
+    void setSpokenReplies(boolean on) {
+        CompanionStateStore.setPttSpokenReplyEnabled(this, on);
+        if (!on) pttSpeechHelper.stop();
+        voiceCapture.refreshSpeakChip(this);
     }
 
-    private void stopOpusVoiceStream() {
-        final OpusVoiceStreamClient client = opusStreamClient;
+    void stopOpusVoiceStream() {
+        OpusVoiceStreamClient client = opusStreamClient;
         opusStreamClient = null;
-        if (client != null) {
-            client.stopMicrophoneCapture();
-            Thread t = new Thread(client::close, "astra-opus-teardown");
-            t.setDaemon(true);
-            t.start();
-        }
-    }
-
-    private String[] postPttToStation(JSONObject bodyJson, int readTimeoutMs) {
-        String at = prefs.getString(KEY_ADDRESS, null);
-        String fp = prefs.getString(KEY_FINGERPRINT, null);
-        String bearer = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
-        String session = TokenVault.getToken(prefs, KEY_SESSION_TOKEN);
-        if (at == null
-                || fp == null
-                || bearer == null
-                || bearer.isEmpty()
-                || session == null
-                || !UNLOCK_KEY.matcher(session).matches()) {
-            return new String[] {null, null, "unpaired-or-no-session"};
-        }
-        HttpsURLConnection conn = null;
-        try {
-            conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
-            conn.setConnectTimeout(4_000);
-            conn.setReadTimeout(readTimeoutMs);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Authorization", "Bearer " + bearer);
-            conn.setRequestProperty("X-Session", session);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Accept", "application/json");
-            byte[] payload = bodyJson.toString().getBytes(StandardCharsets.UTF_8);
-            conn.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload);
-            }
-            int status = conn.getResponseCode();
-            if (status >= 200 && status < 300) {
-                JSONObject json = new JSONObject(readStreamFully(conn.getInputStream()));
-                return new String[] {
-                    json.optString("reply", "").trim(),
-                    json.optString("mood", "happy").trim(),
-                    "ok"
-                };
-            }
-            return new String[] {null, null, "http-" + status};
-        } catch (Exception err) {
-            return new String[] {null, null, err.getClass().getSimpleName()};
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-    }
-
-    private void executeNativePttTextAsync(
-            final String prompt,
-            final ImageView face,
-            final TextView statePill,
-            final TextView replyTitle,
-            final TextView replyBody,
-            final TextView offlineNote,
-            final Button sendBtn) {
-        pttInFlight = true;
-        sendBtn.setEnabled(false);
-        final String sendingLabel = getString(R.string.ptt_state_sending);
-        statePill.setText(sendingLabel);
-        replyTitle.setText(sendingLabel);
-        replyBody.setText("Sending to PC Station…");
-        face.setImageBitmap(
-                AstraFaceRenderer.render(AstraFaceRenderer.Expression.FOCUSED_MISSION, 180));
-        showPttBanner(AstraFaceRenderer.Expression.FOCUSED_MISSION, sendingLabel, "");
-        Log.i("AstraPtt", "PTT state=sending source=native promptLen=" + prompt.length());
-
-        Thread t =
-                new Thread(
-                        () -> {
-                            String[] resArr;
-                            try {
-                                resArr =
-                                        postPttToStation(
-                                                new JSONObject()
-                                                        .put("text", prompt)
-                                                        .put("waitForReplyMs", 8_000),
-                                                8_000);
-                            } catch (Exception err) {
-                                resArr = new String[] {null, null, err.getClass().getSimpleName()};
-                            }
-                            boolean stationOk = "ok".equals(resArr[2]);
-                            String stationReply = resArr[0] == null ? "" : resArr[0];
-                            String stationMood = resArr[1] == null ? "happy" : resArr[1];
-                            String fallbackReason = resArr[2];
-
-                            if (stationOk) {
-                                final String reply =
-                                        stationReply.isEmpty() ? "Heard you!" : stationReply;
-                                final String mood = stationMood.isEmpty() ? "happy" : stationMood;
-                                CompanionStateStore.updateMood(MainActivity.this, mood, mood);
-                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                                VoiceWidgetProvider.refreshAll(MainActivity.this);
-                                Log.i(
-                                        "AstraPtt",
-                                        "PTT state=replied source=station replyLen="
-                                                + reply.length());
-                                root.post(
-                                        () -> {
-                                            pttInFlight = false;
-                                            if (!alive()) return;
-                                            sendBtn.setEnabled(true);
-                                            String replied = getString(R.string.ptt_state_replied);
-                                            face.setImageBitmap(
-                                                    AstraFaceRenderer.render(
-                                                            AstraFaceRenderer.Expression.HAPPY_CALM,
-                                                            180));
-                                            statePill.setText(replied);
-                                            replyTitle.setText(replied);
-                                            replyBody.setText("Astra: " + reply);
-                                            showPttBanner(
-                                                    AstraFaceRenderer.Expression.HAPPY_CALM,
-                                                    replied,
-                                                    reply);
-                                            pttSpeechHelper.speakIfAllowed(MainActivity.this, reply);
-                                        });
-                                return;
-                            }
-
-                            // Graceful automatic fallback to local SmolLM2-135M when Station is unreachable
-                            CompanionStateStore.markOffline(MainActivity.this);
-                            CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                            AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                            VoiceWidgetProvider.refreshAll(MainActivity.this);
-                            final String fallbackLabel =
-                                    getString(R.string.ptt_state_offline_fallback);
-                            Log.i(
-                                    "AstraPtt",
-                                    "PTT state=offline_fallback reason=" + fallbackReason);
-                            root.post(
-                                    () -> {
-                                        if (!alive()) return;
-                                        face.setImageBitmap(
-                                                AstraFaceRenderer.render(
-                                                        AstraFaceRenderer.Expression.OFFLINE, 180));
-                                        statePill.setText(fallbackLabel);
-                                        replyTitle.setText(fallbackLabel);
-                                        replyBody.setText(getString(R.string.offline_chat_thinking));
-                                        showPttBanner(
-                                                AstraFaceRenderer.Expression.OFFLINE,
-                                                fallbackLabel,
-                                                getString(R.string.offline_chat_thinking));
-                                    });
-
-                            OnDeviceLlmEngine.ReplyResult res =
-                                    OnDeviceLlmEngine.generateOfflineReply(
-                                            MainActivity.this,
-                                            prompt,
-                                            64,
-                                            partial ->
-                                                    root.post(
-                                                            () -> {
-                                                                if (alive()) {
-                                                                    replyBody.setText(
-                                                                            "Astra (local): "
-                                                                                    + partial);
-                                                                    showPttBanner(
-                                                                            AstraFaceRenderer
-                                                                                    .Expression
-                                                                                    .OFFLINE,
-                                                                            fallbackLabel,
-                                                                            partial);
-                                                                }
-                                                            }));
-                            String modelLabel = res.ok ? res.modelName : "on-device-unavailable";
-                            String finalReply =
-                                    res.ok && !res.reply.isEmpty()
-                                            ? res.reply
-                                            : ("Error: "
-                                                    + (res.error == null
-                                                            ? "Model unavailable"
-                                                            : res.error));
-                            if (res.ok && !res.reply.isEmpty()) {
-                                OfflineTurnQueue.enqueue(
-                                        MainActivity.this, prompt, res.reply, "offline", modelLabel);
-                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                                VoiceWidgetProvider.refreshAll(MainActivity.this);
-                            }
-                            final CompanionStateStore.OfflineContextSummary updatedSummary =
-                                    CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                            Log.i(
-                                    "AstraPtt",
-                                    "PTT offline fallback ok="
-                                            + res.ok
-                                            + " model="
-                                            + modelLabel
-                                            + " tokens="
-                                            + res.generatedTokens
-                                            + " ms="
-                                            + res.durationMs
-                                            + " replyLen="
-                                            + finalReply.length()
-                                            + " queued="
-                                            + updatedSummary.queuedTurnCount);
-                            root.post(
-                                    () -> {
-                                        pttInFlight = false;
-                                        if (!alive()) return;
-                                        sendBtn.setEnabled(true);
-                                        statePill.setText(fallbackLabel);
-                                        replyTitle.setText(fallbackLabel);
-                                        replyBody.setText(
-                                                "Astra (" + modelLabel + "): " + finalReply);
-                                        offlineNote.setText(formatOfflineBanner(updatedSummary));
-                                        showPttBanner(
-                                                AstraFaceRenderer.Expression.OFFLINE,
-                                                fallbackLabel,
-                                                finalReply);
-                                        if (res.ok && !res.reply.isEmpty()) {
-                                            pttSpeechHelper.speakIfAllowed(
-                                                    MainActivity.this, res.reply);
-                                        }
-                                    });
-                        },
-                        "astra-native-ptt-text");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    private void executeNativePttAudioAsync(
-            final byte[] wavBytes,
-            final ImageView face,
-            final TextView statePill,
-            final TextView replyTitle,
-            final TextView replyBody,
-            final TextView offlineNote,
-            final Button sendBtn) {
-        pttInFlight = true;
-        sendBtn.setEnabled(false);
-        final String sendingLabel = getString(R.string.ptt_state_sending);
-        statePill.setText(sendingLabel);
-        replyTitle.setText(sendingLabel);
-        replyBody.setText("Sending voice clip to PC Station…");
-        showPttBanner(AstraFaceRenderer.Expression.FOCUSED_MISSION, sendingLabel, "");
-        Log.i("AstraPtt", "PTT state=sending source=native-audio bytes=" + wavBytes.length);
-
-        Thread t =
-                new Thread(
-                        () -> {
-                            String[] resArr;
-                            try {
-                                resArr =
-                                        postPttToStation(
-                                                new JSONObject()
-                                                        .put(
-                                                                "audioBase64",
-                                                                Base64.encodeToString(
-                                                                        wavBytes, Base64.NO_WRAP))
-                                                        .put("mimeType", "audio/wav")
-                                                        .put("waitForReplyMs", 8_000),
-                                                10_000);
-                            } catch (Exception ignored) {
-                                resArr = new String[] {null, null, "encode-error"};
-                            }
-                            boolean stationOk = "ok".equals(resArr[2]);
-                            String stationReply = resArr[0] == null ? "" : resArr[0];
-                            String stationMood = resArr[1] == null ? "happy" : resArr[1];
-
-                            if (stationOk) {
-                                final String reply =
-                                        stationReply.isEmpty() ? "Heard you!" : stationReply;
-                                CompanionStateStore.updateMood(
-                                        MainActivity.this, stationMood, stationMood);
-                                Log.i(
-                                        "AstraPtt",
-                                        "PTT state=replied source=native-audio replyLen="
-                                                + reply.length());
-                                root.post(
-                                        () -> {
-                                            pttInFlight = false;
-                                            if (!alive()) return;
-                                            sendBtn.setEnabled(true);
-                                            String replied = getString(R.string.ptt_state_replied);
-                                            face.setImageBitmap(
-                                                    AstraFaceRenderer.render(
-                                                            AstraFaceRenderer.Expression.HAPPY_CALM,
-                                                            180));
-                                            statePill.setText(replied);
-                                            replyTitle.setText(replied);
-                                            replyBody.setText("Astra: " + reply);
-                                            showPttBanner(
-                                                    AstraFaceRenderer.Expression.HAPPY_CALM,
-                                                    replied,
-                                                    reply);
-                                            pttSpeechHelper.speakIfAllowed(MainActivity.this, reply);
-                                        });
-                            } else {
-                                CompanionStateStore.markOffline(MainActivity.this);
-                                OfflineSttBridge.OfflineAudioResult sttRes =
-                                        OfflineSttBridge.handleOfflinePttWav(
-                                                MainActivity.this, wavBytes);
-                                CompanionStateStore.OfflineContextSummary summary =
-                                        CompanionStateStore.refreshOfflineCache(MainActivity.this);
-                                AstraStatusWidgetProvider.refreshAll(MainActivity.this);
-                                VoiceWidgetProvider.refreshAll(MainActivity.this);
-                                Log.i(
-                                        "AstraPtt",
-                                        "PTT state=offline_fallback source=native-audio nativeHandled="
-                                                + sttRes.handledByNative
-                                                + " replyLen="
-                                                + sttRes.reply.length());
-                                root.post(
-                                        () -> {
-                                            pttInFlight = false;
-                                            if (!alive()) return;
-                                            sendBtn.setEnabled(true);
-                                            String fallback =
-                                                    getString(R.string.ptt_state_offline_fallback);
-                                            face.setImageBitmap(
-                                                    AstraFaceRenderer.render(
-                                                            AstraFaceRenderer.Expression.OFFLINE,
-                                                            180));
-                                            statePill.setText(fallback);
-                                            replyTitle.setText(fallback);
-                                            offlineNote.setText(formatOfflineBanner(summary));
-                                            if (sttRes.handledByNative && !sttRes.reply.isEmpty()) {
-                                                replyBody.setText(
-                                                        "Astra ("
-                                                                + sttRes.modelName
-                                                                + "): "
-                                                                + sttRes.reply);
-                                                showPttBanner(
-                                                        AstraFaceRenderer.Expression.OFFLINE,
-                                                        fallback,
-                                                        sttRes.reply);
-                                                pttSpeechHelper.speakIfAllowed(
-                                                        MainActivity.this, sttRes.reply);
-                                            } else {
-                                                replyBody.setText(formatOfflineBanner(summary));
-                                                showPttBanner(
-                                                        AstraFaceRenderer.Expression.OFFLINE,
-                                                        fallback,
-                                                        formatOfflineBanner(summary));
-                                                showOfflineChat(null);
-                                            }
-                                        });
-                            }
-                        },
-                        "astra-native-ptt-audio");
-        t.setDaemon(true);
-        t.start();
+        if (client != null) client.stop();
     }
 
     private void applyPttStateFromBridge(String rawState) {
@@ -4172,52 +2843,29 @@ public final class MainActivity extends Activity {
     private void showPttBanner(
             AstraFaceRenderer.Expression expr, String stateText, String replyText) {
         if (!alive() || root == null) return;
-        voiceCapture.showBanner(this, root, pttSpeechHelper, expr, stateText, replyText);
+        voiceCapture.setBanner(expr, stateText, replyText);
+        attachPttOverlayIfVisible();
     }
 
     private void dismissPttBanner() {
         voiceCapture.dismissBanner(pttSpeechHelper);
     }
 
-    void refreshPttOverlaySpeakChip() {
-        voiceCapture.refreshSpeakChip(this);
-    }
-
+    /** Over her page only: this app's own screens say the same themselves. */
     private void attachPttOverlayIfVisible() {
-        voiceCapture.attachOverlayIfVisible(this, root, pttSpeechHelper);
-    }
-
-    private void renderOfflineTranscript(LinearLayout container) {
-        container.removeAllViews();
-        List<OfflineTurnQueue.Turn> turns = OfflineTurnQueue.recent(this, 8);
-        for (OfflineTurnQueue.Turn t : turns) {
-            TextView u = words("You: " + t.said, 14f, true);
-            u.setPadding(0, dp(4), 0, dp(2));
-            container.addView(u);
-            String tag = t.synced ? " [synced]" : " [pending sync]";
-            TextView a = words("Astra (" + t.model + ")" + tag + ": " + t.reply, 14f, false);
-            a.setBackground(box(getColor(R.color.page), 1.5f));
-            a.setPadding(dp(8), dp(6), dp(8), dp(6));
-            container.addView(a);
-        }
-    }
-
-    /** Native Phone Senses, Edge AI Tier, Live Updates/Bubbles & Private Mesh Settings panel. */
-    void showCompanionSettings() {
-        screen = this::showCompanionSettings;
-        CompanionSettingsScreen.renderSettings(this);
+        if (screens.isEmpty()) voiceCapture.attachBanner(this, root, pttSpeechHelper);
+        else voiceCapture.detachBanner();
     }
 
     void enqueueNativeOutbox(String text) {
-        StationUiKit.enqueueNativeOutbox(prefs, KEY_OUTBOX, outboxLock, text);
+        Outbox.keep(prefs, Outbox.Message.of(text));
     }
 
-    void updateNativeOutboxLabel(TextView label) {
-        StationUiKit.updateNativeOutboxLabel(this, prefs, KEY_OUTBOX, outboxLock, label);
-    }
-
-    private static String upper(String text) {
-        return StationUiKit.upper(text);
+    /** The words that wait for the PC, oldest first. */
+    List<String> nativeOutbox() {
+        List<String> words = new ArrayList<>();
+        for (Outbox.Message message : Outbox.all(prefs)) words.add(message.text);
+        return words;
     }
 
     private static String fingerprintOf(android.net.http.SslCertificate certificate) {

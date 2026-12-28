@@ -299,7 +299,8 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
     await writeFile(seenPath, SEEN_TEXT);
     // Her quarantined reader summarises what a file says with a session of its own.
     Object.assign(engine as unknown as Record<string, unknown>, {
-      nativeLocalSession: () =>
+      inMemory: () => Promise.resolve({}),
+      apartLocalSession: () =>
         Promise.resolve({
           prompt: () =>
             Promise.resolve(
@@ -311,6 +312,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
             ),
           setChatHistory: () => undefined,
           getChatHistory: () => [],
+          dispose: () => undefined,
         }),
     });
     let readBack = "";
@@ -374,6 +376,7 @@ describe("plaintext canary through a running AstraDaemon (CLM-11)", () => {
       baseline: null,
       held: null,
       lastCheckedAt: null,
+      paused: false,
     });
     let seen: string | null = GAME;
     let clock = Date.now();

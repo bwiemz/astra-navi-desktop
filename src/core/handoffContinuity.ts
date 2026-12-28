@@ -8,6 +8,7 @@ import {
   type PendingHandoffCard,
 } from "./continuity.ts";
 import type { PinnedMissionView } from "./missionPlan.ts";
+import { allWords, listOfWords, type WordsKept } from "./wordsKept.ts";
 
 export interface MirroredThreadTurn {
   id: string;
@@ -279,6 +280,31 @@ export class HandoffContinuityManager {
   clearThread(): void {
     this.mirroredTurns.length = 0;
   }
+
+  /** The mirrored exchanges, each with its answer, and the tickets to go on elsewhere. */
+  readonly words: WordsKept = allWords(
+    listOfWords<MirroredThreadTurn[]>({
+      all: () => {
+        const exchanges: MirroredThreadTurn[][] = [];
+        for (const turn of this.mirroredTurns) {
+          if (turn.role === "user" || exchanges.length === 0) exchanges.push([]);
+          exchanges.at(-1)?.push(turn);
+        }
+        return exchanges;
+      },
+      words: (exchange) => exchange.map(({ text }) => text),
+      at: (exchange) => exchange[0]?.at,
+      remove: (gone) => {
+        const turns = new Set([...gone].flat());
+        const kept = this.mirroredTurns.filter((turn) => !turns.has(turn));
+        this.mirroredTurns.splice(0, this.mirroredTurns.length, ...kept);
+      },
+    }),
+    {
+      find: (erased) => this.continuity.words.find(erased),
+      drop: (erased) => this.continuity.words.drop(erased),
+    },
+  );
 
   /**
    * Records a single desktop<->phone turn into the scrubbed mirror buffer and broadcasts a

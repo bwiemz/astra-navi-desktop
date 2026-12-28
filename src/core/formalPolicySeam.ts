@@ -1,5 +1,6 @@
 import { posix as posixPath } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 /**
@@ -22,7 +23,7 @@ import { withoutSecrets } from "./secrets.ts";
 
 export const MAX_BOUNDED_CTL_STEPS = 16 as const;
 
-export const DeclarativePolicyIrSchema = z.object({
+export const DeclarativePolicyIrSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1).default(1),
   policyId: z.string().min(1).max(96),
   allowedCapabilities: z.array(z.string().min(1).max(80)).max(64),
@@ -41,7 +42,7 @@ export const DeclarativePolicyIrSchema = z.object({
   maxMemoryMb: z.number().int().min(1).max(32_768).optional(),
   /** Optional IFC compartment allowlist (`child ⊆ parent`; omitting when parent restricts fails closed). */
   allowedCompartments: z.array(z.string().min(1).max(96)).max(64).optional(),
-});
+}));
 
 export type DeclarativePolicyIr = z.infer<typeof DeclarativePolicyIrSchema>;
 export type DeclarativePolicyIrInput = z.input<typeof DeclarativePolicyIrSchema>;
@@ -1536,7 +1537,7 @@ export function validateActionGraphTaintCtl(
 
 // ─── Additive WASI Plugin Verification Envelope (`PluginManifest.verificationEnvelope`) ──
 
-export const PluginVerificationEnvelopeSchema = z.object({
+export const PluginVerificationEnvelopeSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1).default(1),
   /** Optional proof system identifier (including additive Phase v5.4 Verus/Dafny + Quint PCC formats). */
   proofFormat: z.enum([
@@ -1562,7 +1563,7 @@ export const PluginVerificationEnvelopeSchema = z.object({
   quintSpecSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   /** Optional Quint verified trace/invariant digest SHA-256 bound into the signed manifest envelope. */
   quintTraceDigestSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
-});
+}));
 
 export type PluginVerificationEnvelope = z.infer<typeof PluginVerificationEnvelopeSchema>;
 

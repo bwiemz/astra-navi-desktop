@@ -1,36 +1,34 @@
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { extractPolicyRequestPaths, RequestPathDepthError } from "../capabilityGrants.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { resolvePath } from "../riskRules.ts";
 import {
-  extractUnwrappedPipelines,
   parseShellTokens,
+  ScriptBudget,
   splitRawPipelineStages,
   splitRawShellChains,
+  unwrappedPipelines,
 } from "../riskRules/shellUnwrap.ts";
+import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
+import { isTooIntricate } from "./reach/commandReach.ts";
+import { withoutLeftOut } from "./reach/fileCommands.ts";
+import { MAX_PATH_LENGTH } from "./reach/operands.ts";
+import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
+import {
+  checkCommandReach,
+  inBatches,
+  MOST_LOOKED_UP,
+  PATIENCE_MS,
+  ranOutOfTime,
+  stretches,
+  tooIntricate,
+  type PrivacyDoubt,
+} from "./reach/privateReach.ts";
 import { TOOLS_DEF } from "./toolsAndSets.ts";
 import type { PolicyContext } from "./types.ts";
 
-/** Thrown by `judgeToolCall` when a tool call targets a path, URL, or window blocked by `ExclusionPolicy`. */
-export class ExclusionBlockedError extends Error {
-  readonly code = "EXCLUSION_BLOCKED" as const;
-  readonly kind: "path" | "url" | "window";
-  readonly target: string;
-
-  constructor(kind: "path" | "url" | "window", target: string, message?: string) {
-    const label =
-      kind === "path"
-        ? `"${basename(target) || target}"`
-        : kind === "url"
-          ? `"${target.slice(0, 120)}"`
-          : `"${target.slice(0, 120)}"`;
-    super(message ?? `Refused ${label}: blocked by your privacy exclusion rules.`);
-    this.name = "ExclusionBlockedError";
-    this.kind = kind;
-    this.target = target;
-  }
-}
+export { ExclusionBlockedError };
 
 const URL_FIELD_NAMES = new Set([
   "url",
@@ -188,19 +186,6 @@ const SEARCH_FLAGS_WITH_VALUE = new Set([
   "--colour",
   "--binary-files",
 ]);
-const ALWAYS_RECURSIVE_WALK_VERBS = new Set([
-  "find",
-  "fd",
-  "fdfind",
-  "tree",
-  "rg",
-  "ag",
-  "ack",
-  "tar",
-  "7z",
-  "7za",
-]);
-const IMPLICIT_DOT_WALK_VERBS = new Set(["find", "fd", "fdfind", "tree"]);
 const FS_CLI_VERBS = new Set([
   "ls", "dir", "find", "fd", "fdfind", "tree", "du", "grep", "egrep", "fgrep", "rg", "ag", "ack",
   "tar", "zip", "7z", "7za", "cp", "mv", "rm", "rsync", "scp", "stat", "file",
@@ -210,14 +195,6 @@ const FS_CLI_VERBS = new Set([
 ]);
 const INLINE_PATH_GLOB_SUFFIX_RE = /(?:\/\*\*|\/\*|\*)$/;
 
-function hasShortFlagChar(flag: string, chars: string): boolean {
-  if (!flag.startsWith("-") || flag.startsWith("--") || flag.length < 2) return false;
-  for (let i = 1; i < flag.length; i += 1) {
-    if (chars.includes(flag[i] ?? "")) return true;
-  }
-  return false;
-}
-
 function normalizeCliVerb(raw: string): string {
   return raw
     .replace(/^.*[\\/]/, "")
@@ -225,141 +202,35 @@ function normalizeCliVerb(raw: string): string {
     .toLowerCase();
 }
 
-function isDuSummarizedOnly(argTokens: readonly string[]): boolean {
-  for (let i = 0; i < argTokens.length; i += 1) {
-    const tok = argTokens[i] ?? "";
-    if (tok === "--") break;
-    if (
-      tok === "--summarize" ||
-      tok === "--max-depth=0" ||
-      tok === "-d0" ||
-      hasShortFlagChar(tok, "s")
-    ) {
-      return true;
-    }
-    if ((tok === "-d" || tok === "--max-depth") && argTokens[i + 1] === "0") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isRecursiveWalkCommand(verb: string, argTokens: readonly string[]): boolean {
-  if (ALWAYS_RECURSIVE_WALK_VERBS.has(verb)) return true;
-  if (verb === "du") {
-    return !isDuSummarizedOnly(argTokens);
-  }
-  for (const tok of argTokens) {
-    if (tok === "--") break;
-    if (!tok.startsWith("-")) continue;
-    if (verb === "grep" || verb === "egrep" || verb === "fgrep") {
-      if (
-        tok === "--recursive" ||
-        tok === "--dereference-recursive" ||
-        tok === "-d=recurse" ||
-        tok === "--directories=recurse" ||
-        hasShortFlagChar(tok, "rR")
-      ) {
-        return true;
-      }
-    } else if (verb === "ls") {
-      if (tok === "--recursive" || hasShortFlagChar(tok, "R")) return true;
-    } else if (verb === "cp") {
-      if (tok === "--recursive" || tok === "--archive" || hasShortFlagChar(tok, "rRa")) return true;
-    } else if (verb === "rm") {
-      if (tok === "--recursive" || hasShortFlagChar(tok, "rR")) return true;
-    } else if (verb === "zip") {
-      if (tok === "--recurse-paths" || hasShortFlagChar(tok, "r")) return true;
-    } else if (verb === "rsync") {
-      if (tok === "--recursive" || tok === "--archive" || hasShortFlagChar(tok, "ra")) return true;
-    } else if (verb === "scp") {
-      if (hasShortFlagChar(tok, "r")) return true;
-    }
-  }
-  return false;
-}
-
-function parseGitCommandDetails(argValues: readonly string[]): {
-  subcommand: string;
-  gitCwd: string | null;
-  subArgs: string[];
-} {
-  let gitCwd: string | null = null;
-  let i = 0;
-  while (i < argValues.length) {
+/** The subcommand of a `git` command, past the flags that stand before it. */
+function gitSubcommand(argValues: readonly string[]): string {
+  for (let i = 0; i < argValues.length; i += 1) {
     const tok = argValues[i] ?? "";
-    if (!tok.startsWith("-")) {
-      return {
-        subcommand: tok.toLowerCase(),
-        gitCwd,
-        subArgs: argValues.slice(i + 1),
-      };
-    }
-    if (tok === "-C" && i + 1 < argValues.length) {
-      gitCwd = argValues[i + 1] ?? null;
-      i += 2;
-      continue;
-    }
-    if (tok.startsWith("-C") && tok.length > 2) {
-      gitCwd = tok.slice(2);
-      i += 1;
-      continue;
-    }
-    if (tok.startsWith("--work-tree=")) {
-      gitCwd = tok.slice("--work-tree=".length) || null;
-      i += 1;
-      continue;
-    }
-    if (GIT_GLOBAL_VALUE_FLAGS.has(tok) && !tok.includes("=")) {
-      i += 2;
-      continue;
-    }
-    i += 1;
+    if (!tok.startsWith("-")) return tok.toLowerCase();
+    if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) i += 1;
   }
-  return { subcommand: "", gitCwd, subArgs: [] };
+  return "";
 }
 
-function gitSubcommandReadsFileContents(subcommand: string, subArgs: readonly string[]): boolean {
-  if (subcommand === "diff" || subcommand === "show" || subcommand === "grep") {
-    return true;
-  }
-  if (subcommand === "log") {
-    for (const tok of subArgs) {
-      if (tok === "--") break;
-      if (!tok.startsWith("-")) continue;
-      if (
-        tok === "-p" ||
-        tok === "--patch" ||
-        tok === "-u" ||
-        tok === "--unified" ||
-        tok.startsWith("--unified=") ||
-        tok === "-S" ||
-        tok.startsWith("-S") ||
-        tok === "-G" ||
-        tok.startsWith("-G") ||
-        tok === "-L" ||
-        tok.startsWith("-L") ||
-        tok === "--word-diff" ||
-        tok.startsWith("--word-diff=") ||
-        tok === "--ext-diff" ||
-        tok === "--text" ||
-        tok === "--full-diff" ||
-        tok === "--cc" ||
-        hasShortFlagChar(tok, "pu")
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+/** What the line has given variables, in front of one command and before it. */
+interface ShellVars {
+  get(name: string): string | undefined;
 }
 
-function expandKnownShellVars(value: string, envVars: ReadonlyMap<string, string>): string {
-  if (envVars.size === 0 || !value.includes("$")) return value;
+/** What may be an address in a line that is not taken apart: no part of a host name is longer. */
+const ADDRESS_RE = /(?:https?:\/\/|\b(?=[a-z0-9-]{1,63}\.[a-z]))[^\s<>"'`()[\]{}|;,]+/gi;
+/** No path or address is longer: a variable written into itself is not filled in past this. */
+const MAX_EXPANDED = 16_384;
+
+function expandKnownShellVars(value: string, envVars: ShellVars): string {
+  if (!value.includes("$")) return value;
+  let length = value.length;
   return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced, bare) => {
     const name = (braced ?? bare) as string;
     const bound = envVars.get(name);
-    return bound !== undefined ? bound : full;
+    if (bound === undefined || length + bound.length > MAX_EXPANDED) return full;
+    length += bound.length;
+    return bound;
   });
 }
 
@@ -393,7 +264,8 @@ function stripRedirectionOperators(raw: string): string[] {
   const out: string[] = [];
   const trimmed = raw.trim();
   if (!trimmed) return out;
-  const inlineParts = trimmed.split(/(?:\d*>>?|\d*<<<?|\d*<>)/g);
+  // A number is looked at from its first digit alone: from each of them, a long one takes its square.
+  const inlineParts = trimmed.split(/(?<!\d)\d*(?:>>?|<<<?|<>)/g);
   for (const part of inlineParts) {
     const cleaned = part.replace(REDIR_SPLIT_RE, "").trim();
     if (cleaned) out.push(cleaned);
@@ -430,22 +302,36 @@ function pathVariantsForExclusionCheck(rawToken: string, cwds: readonly string[]
   return [...candidates];
 }
 
-function collectCommandRefs(
+interface CommandRefs {
+  /** False when it has more scripts within scripts than are followed. */
+  complete: boolean;
+  paths: string[];
+  urls: string[];
+  rawBareUrls: string[];
+}
+
+/**
+ * The paths and addresses a command line spells out. The folders it goes through without naming
+ * what is in them are `commandReach`'s. It stops between any two commands, for others to have
+ * their turn, and may be left there.
+ */
+function* collectCommandRefs(
   command: string,
   workspace: string,
   home: string,
-): { paths: string[]; recursiveDirs: string[]; urls: string[]; rawBareUrls: string[] } {
+): Generator<void, CommandRefs> {
   const expandedPaths = new Set<string>();
-  const recursiveDirs = new Set<string>();
   const urls = new Set<string>();
   const rawBareUrls = new Set<string>();
   const envVars = new Map<string, string>();
   const cwdStack: string[] = [resolve(workspace)];
   const currentCwd = (): string => cwdStack[cwdStack.length - 1] ?? resolve(workspace);
+  const isLeftOut = leftOutIn(command);
+  const budget = new ScriptBudget();
 
   const addPathCandidate = (rawPath: string, cwd: string, isFsArg: boolean): void => {
     const clean = rawPath.trim();
-    if (!clean) return;
+    if (!clean || isLeftOut(clean)) return;
     if (
       clean.startsWith("file:") ||
       /[\\/]/.test(clean) ||
@@ -457,17 +343,6 @@ function collectCommandRefs(
       for (const candidate of pathVariantsForExclusionCheck(clean, [cwd], home)) {
         expandedPaths.add(candidate);
       }
-    }
-  };
-
-  const addRecursiveDir = (rawDir: string, cwd: string): void => {
-    const clean = rawDir.trim().replace(/^["']+|["']+$/g, "");
-    if (!clean || clean.length > 512) return;
-    const expanded = expandCommandTokenHome(clean, home);
-    if (isAbsolute(expanded) || /^[A-Za-z]:[\\/]/.test(expanded)) {
-      recursiveDirs.add(expanded);
-    } else {
-      recursiveDirs.add(resolve(cwd, expanded));
     }
   };
 
@@ -525,26 +400,28 @@ function collectCommandRefs(
     }
   };
 
-  const processCommandTokens = (
+  function* processCommandTokens(
     rawTokenValues: readonly string[],
-    precededByPipe: boolean,
     cwd: string,
     recordEnv: boolean,
-  ): void => {
+  ): Generator<void, void> {
     if (rawTokenValues.length === 0) return;
-    const localEnv = new Map<string, string>(envVars);
+    /** What is set in front of this one command; it comes before what the line had set. */
+    const own = new Map<string, string>();
+    const localEnv = { get: (name: string) => own.get(name) ?? envVars.get(name) };
     let startIdx = 0;
 
     // Handle standalone or prefix shell variable assignments (`U=https://...; curl $U`, `export U=...`).
     const firstRaw = normalizeCliVerb(rawTokenValues[0] ?? "");
     if (SHELL_VAR_DECL_VERBS.has(firstRaw)) {
       for (let i = 1; i < rawTokenValues.length; i += 1) {
+        yield;
         const tok = rawTokenValues[i] ?? "";
         if (tok.startsWith("-")) continue;
         const m = SHELL_VAR_ASSIGN_RE.exec(tok);
         if (m?.[1]) {
           const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
-          localEnv.set(m[1], val);
+          own.set(m[1], val);
           if (recordEnv) envVars.set(m[1], val);
         }
       }
@@ -552,21 +429,22 @@ function collectCommandRefs(
     }
 
     while (startIdx < rawTokenValues.length) {
+      yield;
       const tok = rawTokenValues[startIdx] ?? "";
       const m = SHELL_VAR_ASSIGN_RE.exec(tok);
       if (!m?.[1]) break;
       const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
-      localEnv.set(m[1], val);
+      own.set(m[1], val);
       // Persist pure assignments (`U=https://...`) across subsequent segments; inline prefix
       // assignments (`U=https://... curl $U`) stay scoped to this command.
       if (recordEnv && startIdx === rawTokenValues.length - 1) {
-        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+        for (const [k, v] of own) envVars.set(k, v);
       }
       startIdx += 1;
     }
     if (startIdx >= rawTokenValues.length) {
       if (recordEnv) {
-        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+        for (const [k, v] of own) envVars.set(k, v);
       }
       return;
     }
@@ -576,45 +454,22 @@ function collectCommandRefs(
       .map((tok) => expandKnownShellVars(tok, localEnv));
     const verb = normalizeCliVerb(effectiveTokens[0] ?? "");
     const argValues = effectiveTokens.slice(1);
-    const gitInfo = verb === "git" ? parseGitCommandDetails(argValues) : null;
     const isGioOpen =
       verb === "gio" && (argValues[0] ?? "").trim().toLowerCase() === "open";
     const isNetworkVerb =
       NETWORK_CLI_VERBS.has(verb) ||
       isGioOpen ||
-      (gitInfo !== null && GIT_NETWORK_SUBCOMMANDS.has(gitInfo.subcommand));
+      (verb === "git" && GIT_NETWORK_SUBCOMMANDS.has(gitSubcommand(argValues)));
     const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(verb);
     const isFsVerb = FS_CLI_VERBS.has(verb);
-    const isRecursive = isRecursiveWalkCommand(verb, argValues);
-
-    if (gitInfo !== null && gitSubcommandReadsFileContents(gitInfo.subcommand, gitInfo.subArgs)) {
-      const repoCwd = gitInfo.gitCwd
-        ? isAbsolute(expandCommandTokenHome(gitInfo.gitCwd, home))
-          ? resolve(expandCommandTokenHome(gitInfo.gitCwd, home))
-          : resolve(cwd, expandCommandTokenHome(gitInfo.gitCwd, home))
-        : cwd;
-      const doubleDashIdx = gitInfo.subArgs.indexOf("--");
-      const explicitPathspecs =
-        doubleDashIdx >= 0
-          ? gitInfo.subArgs.slice(doubleDashIdx + 1).filter((p) => p && p !== "-")
-          : [];
-      if (explicitPathspecs.length > 0) {
-        for (const spec of explicitPathspecs) {
-          addPathCandidate(spec, repoCwd, true);
-          addRecursiveDir(spec, repoCwd);
-        }
-      } else {
-        addRecursiveDir(".", repoCwd);
-      }
-    }
 
     if (SEARCH_CLI_VERBS.has(verb)) {
       let afterDoubleDash = false;
       let hasPattern = false;
       let skipNextAsFlagValue: "none" | "pattern" | "patternFile" | "other" = "none";
-      const targetPaths: string[] = [];
 
       for (const rawVal of argValues) {
+        yield;
         const val = rawVal.trim();
         if (!val) continue;
         if (skipNextAsFlagValue !== "none") {
@@ -674,77 +529,20 @@ function collectCommandRefs(
           hasPattern = true;
           continue;
         }
-        targetPaths.push(val);
         pushCandidateToken(val, cwd, false, false, true, false);
-      }
-
-      if (isRecursive) {
-        if (targetPaths.length > 0) {
-          for (const target of targetPaths) {
-            if (target !== "-") addRecursiveDir(target, cwd);
-          }
-        } else if (!precededByPipe) {
-          addRecursiveDir(".", cwd);
-        }
       }
       return;
     }
 
-    effectiveTokens.forEach((val, idx) => {
+    for (const [idx, val] of withoutLeftOut(verb, effectiveTokens).entries()) {
+      yield;
       pushCandidateToken(val, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
-    });
-
-    if (isRecursive) {
-      let explicitDirCount = 0;
-      let skipNext = false;
-      let afterDoubleDash = false;
-      for (const rawVal of argValues) {
-        const val = rawVal.trim();
-        if (!val) continue;
-        if (skipNext) {
-          skipNext = false;
-          continue;
-        }
-        if (!afterDoubleDash && val === "--") {
-          afterDoubleDash = true;
-          continue;
-        }
-        if (verb === "find" && !afterDoubleDash) {
-          if (val.startsWith("-") || val === "!" || val === "(" || val === ")") {
-            break;
-          }
-        } else if (!afterDoubleDash && val.startsWith("-")) {
-          if (
-            (verb === "tar" && (val === "-f" || val === "--file" || val === "-C" || val === "--directory")) ||
-            (verb === "tar" && !val.startsWith("--") && val.endsWith("f")) ||
-            (verb === "du" && (val === "-d" || val === "--max-depth" || val === "--exclude"))
-          ) {
-            skipNext = true;
-          }
-          continue;
-        }
-        for (const part of stripRedirectionOperators(val)) {
-          if (!part || part.startsWith("-")) continue;
-          if (verb === "zip" && explicitDirCount === 0) {
-            // First positional arg to `zip -r archive.zip dir` is the output archive.
-            explicitDirCount += 1;
-            continue;
-          }
-          explicitDirCount += 1;
-          addRecursiveDir(part, cwd);
-        }
-      }
-      if (explicitDirCount === 0 && (IMPLICIT_DOT_WALK_VERBS.has(verb) || verb === "du")) {
-        addRecursiveDir(".", cwd);
-      }
     }
-  };
+  }
 
   for (const rawChain of splitRawShellChains(command)) {
-    const stages = splitRawPipelineStages(rawChain);
-    for (let stageIdx = 0; stageIdx < stages.length; stageIdx += 1) {
-      const rawSeg = stages[stageIdx] ?? "";
-      const precededByPipe = stageIdx > 0;
+    for (const rawSeg of splitRawPipelineStages(rawChain)) {
+      yield;
       const tokens = parseShellTokens(rawSeg, process.platform === "win32");
       if (tokens.length === 0) continue;
       const tokenValues = tokens.map((t) => t.value);
@@ -758,7 +556,9 @@ function collectCommandRefs(
           const nextDir = isAbsolute(expandedDest)
             ? resolve(expandedDest)
             : resolve(segCwd, expandedDest);
-          if (first === "pushd") {
+          if (nextDir.length > MAX_PATH_LENGTH) {
+            // There is no such folder: the shell stays where it is.
+          } else if (first === "pushd") {
             cwdStack.push(nextDir);
           } else {
             cwdStack[cwdStack.length - 1] = nextDir;
@@ -768,31 +568,27 @@ function collectCommandRefs(
         cwdStack.pop();
       }
 
-      processCommandTokens(tokenValues, precededByPipe, segCwd, true);
+      yield* processCommandTokens(tokenValues, segCwd, true);
 
-      // Unwrap nested wrappers (`sh -c "..."`, `env`, `sudo`, `xargs`, etc.) while preserving
-      // pipeline stage indices and the exact working directory of this segment.
-      for (const nestedPipe of extractUnwrappedPipelines(rawSeg)) {
-        for (let nStageIdx = 0; nStageIdx < nestedPipe.length; nStageIdx += 1) {
-          const stageVariants = nestedPipe[nStageIdx] ?? [];
-          const nestedPrecededByPipe = precededByPipe || nStageIdx > 0;
-          for (const tokenList of stageVariants) {
-            processCommandTokens(
-              tokenList.map((t) => t.value),
-              nestedPrecededByPipe,
-              segCwd,
-              false,
-            );
-          }
+      // Unwrap nested wrappers (`sh -c "..."`, `env`, `sudo`, `xargs`, etc.) in the working
+      // directory of this segment. Each script is met again in what the ones around it hold.
+      const seen = new Set([tokenValues.join("\0")]);
+      for (const nestedPipe of unwrappedPipelines(rawSeg, budget)) {
+        yield;
+        for (const tokenList of nestedPipe.flat()) {
+          const values = tokenList.map((t) => t.value);
+          const key = values.join("\0");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          yield* processCommandTokens(values, segCwd, false);
         }
       }
 
       const expandedSeg = expandKnownShellVars(rawSeg, envVars);
-      const gitInfo = first === "git" ? parseGitCommandDetails(tokenValues.slice(1)) : null;
       const isNetworkVerb =
         NETWORK_CLI_VERBS.has(first) ||
         (first === "gio" && (tokenValues[1] ?? "").trim().toLowerCase() === "open") ||
-        (gitInfo !== null && GIT_NETWORK_SUBCOMMANDS.has(gitInfo.subcommand));
+        (first === "git" && GIT_NETWORK_SUBCOMMANDS.has(gitSubcommand(tokenValues.slice(1))));
       const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(first);
 
       // Only treat URLs inside shell segments as outbound targets for actual network/browser/script commands.
@@ -806,8 +602,9 @@ function collectCommandRefs(
         let litMatch: RegExpExecArray | null;
         const inlineLiterals: string[] = [];
         while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(expandedSeg)) !== null) {
+          yield;
           const inner = litMatch[2]?.trim() ?? "";
-          if (!inner) continue;
+          if (!inner || isLeftOut(inner)) continue;
           inlineLiterals.push(inner);
           if (isUrlLike(inner)) {
             if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
@@ -816,6 +613,7 @@ function collectCommandRefs(
           }
         }
         for (let i = 0; i < inlineLiterals.length; i++) {
+          yield;
           let joined = inlineLiterals[i] ?? "";
           for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
             const segPart = inlineLiterals[j];
@@ -840,8 +638,8 @@ function collectCommandRefs(
   }
 
   return {
+    complete: budget.left > 0,
     paths: [...expandedPaths],
-    recursiveDirs: [...recursiveDirs],
     urls: [...urls],
     rawBareUrls: [...rawBareUrls],
   };
@@ -895,6 +693,36 @@ function collectInputUrlsAndPaths(
   }
 }
 
+/** The longest piece of a command that is read for names in one go, and how much two share. */
+const MAX_PIECE = 16_384;
+const OVERLAP = 4_096;
+
+/** A long command in pieces that overlap, so that no path or address in it is cut in two. */
+function piecesOf(command: string): string[] {
+  const pieces: string[] = [];
+  let at = 0;
+  while (at + MAX_PIECE < command.length) {
+    const end = at + MAX_PIECE;
+    pieces.push(command.slice(at, end));
+    const from = end - OVERLAP;
+    // From the start of a word, unless there is none for longer than any path.
+    const space = command.slice(from, end).search(/\s/);
+    at = space === -1 ? from : from + space;
+  }
+  return [...pieces, command.slice(at)];
+}
+
+/** The command line a tool is given to run, if it is one that runs any. */
+function commandOf(toolName: string, input: unknown): string | null {
+  const runs =
+    toolName === TOOLS_DEF.runCommand ||
+    toolName === TOOLS_DEF.startMission ||
+    toolName === TOOLS_DEF.spawnIsolatedWorker;
+  if (!runs || !input || typeof input !== "object" || Array.isArray(input)) return null;
+  const { command } = input as { command?: unknown };
+  return typeof command === "string" && command.trim() ? command : null;
+}
+
 function assertNotCustomExcludedPath(
   policy: ExclusionPolicy,
   rawOrResolved: string,
@@ -909,10 +737,35 @@ function assertNotCustomExcludedPath(
 }
 
 /**
+ * The doubt about a command that is not looked into to its end, with the first address in it that
+ * is kept private as well: whether it would be opened is then not known either.
+ */
+async function givenUp(
+  policy: ExclusionPolicy,
+  command: string,
+  doubt: PrivacyDoubt,
+  breathe: () => Promise<void>,
+): Promise<PrivacyDoubt> {
+  const seen = new Set<string>();
+  for (const [address] of command.matchAll(ADDRESS_RE)) {
+    if (seen.has(address)) continue;
+    seen.add(address);
+    await breathe();
+    const url = isUrlLike(address) ? address : `https://${address}`;
+    if (!policy.isExcluded({ url })) continue;
+    const notice = `${doubt.notice} It also names "${address.slice(0, 200)}", which your exclusion rules keep private.`;
+    return { ...doubt, notice };
+  }
+  return doubt;
+}
+
+/**
  * Shared exclusion-policy gate executed inside `judgeToolCall` for EVERY tool call before
  * standing rules, grants, or user prompts run.
  * - Custom path rules (e.g. `taxes/**`) block ALL file, shell, mission, MCP, and plugin tools.
  * - URL rules (custom AND locked banking defaults) block ALL web/browser/network/URL tools.
+ * - A command that may take in a private place, but need not, is not refused: the doubt that is
+ *   returned is then said in the question it has to be asked as.
  * - Locked default credential paths (`.env`, `~/.ssh/id_rsa`) stay on the existing
  *   `{ decision: "ask", sensitive: true }` path inside `judgeToolCall` while remaining blocked
  *   in `read_file` / `write_file` / `batch_organize` handlers when `exclusionPolicy` is wired.
@@ -921,9 +774,14 @@ export async function checkToolCallExclusions(
   toolName: string,
   input: unknown,
   context: PolicyContext,
-): Promise<void> {
+  patienceMs = PATIENCE_MS,
+): Promise<PrivacyDoubt | null> {
   const policy = context.exclusionPolicy;
-  if (!policy) return;
+  if (!policy) return null;
+  const until = performance.now() + patienceMs;
+  const breathe = stretches();
+  // Without a rule about paths there is nothing to compare any with.
+  const hasPathRules = policy.hasCustomPathRules();
   const home = context.home ?? homedir();
   const workspace = context.workspace || home;
 
@@ -942,12 +800,23 @@ export async function checkToolCallExclusions(
 
   const urls = new Set<string>();
   const paths = new Set<string>();
+  const command = commandOf(toolName, input);
+  if (hasPathRules && command !== null && isTooIntricate(command)) {
+    return givenUp(policy, command, tooIntricate(policy), breathe);
+  }
   collectInputUrlsAndPaths(input, urls, paths);
 
   if (input && typeof input === "object" && !Array.isArray(input)) {
+    const given = (input as Record<string, unknown>)["command"];
+    const [line, ...further] =
+      typeof given === "string" ? piecesOf(withoutExcludingPathspecs(given)) : [];
+    const read = line === undefined ? input : { ...input, command: line };
     try {
-      for (const extracted of extractPolicyRequestPaths([input])) {
-        if (extracted.trim()) paths.add(extracted.trim());
+      for (const source of [read, ...further.map((command) => ({ command }))]) {
+        await breathe();
+        for (const extracted of extractPolicyRequestPaths([source])) {
+          if (extracted.trim()) paths.add(extracted.trim());
+        }
       }
     } catch (err) {
       if (err instanceof RequestPathDepthError) {
@@ -966,44 +835,57 @@ export async function checkToolCallExclusions(
     }
   }
 
-  if (
-    (toolName === TOOLS_DEF.runCommand ||
-      toolName === TOOLS_DEF.startMission ||
-      toolName === TOOLS_DEF.spawnIsolatedWorker) &&
-    input &&
-    typeof input === "object" &&
-    !Array.isArray(input)
-  ) {
-    const cmd = (input as Record<string, unknown>)["command"];
-    if (typeof cmd === "string" && cmd.trim()) {
-      const cmdRefs = collectCommandRefs(cmd, workspace, home);
-      for (const u of cmdRefs.urls) urls.add(u);
-      for (const u of cmdRefs.rawBareUrls) urls.add(u);
-      for (const p of cmdRefs.paths) {
-        assertNotCustomExcludedPath(policy, p);
-      }
-      for (const dir of cmdRefs.recursiveDirs) {
-        const matchedExcluded = policy.findCustomExcludedPathUnder(dir);
-        if (matchedExcluded !== null) {
-          throw new ExclusionBlockedError(
-            "path",
-            matchedExcluded,
-            `Refused recursive access under "${basename(dir) || dir}": includes excluded path "${matchedExcluded}" blocked by your privacy exclusion rules.`,
-          );
-        }
+  /** Only a command names so much that it is not all compared in time. */
+  const isLate = (): boolean => command !== null && performance.now() >= until;
+  const commandPaths: string[] = [];
+  let isRead = true;
+  if (command !== null) {
+    await breathe();
+    const reading = collectCommandRefs(command, workspace, home);
+    let read = reading.next();
+    for (; !read.done; read = reading.next()) {
+      await breathe();
+      if (hasPathRules && isLate()) {
+        return givenUp(policy, command, ranOutOfTime(policy), breathe);
       }
     }
+    isRead = read.value.complete;
+    for (const url of [...read.value.urls, ...read.value.rawBareUrls]) urls.add(url);
+    commandPaths.push(...read.value.paths);
   }
 
   for (const url of urls) {
+    await breathe();
     if (policy.isExcluded({ url })) {
       throw new ExclusionBlockedError("url", url);
     }
   }
+  if (!hasPathRules) return null;
 
+  const onDisk = commandPaths.slice(0, MOST_LOOKED_UP);
+  const compared =
+    (await inBatches(onDisk, (path) => assertNotCustomExcludedPath(policy, path), isLate, breathe)) &&
+    (await inBatches(
+      commandPaths.slice(MOST_LOOKED_UP),
+      (path) => {
+        if (policy.isCustomExcludedAsWritten(path)) throw new ExclusionBlockedError("path", path);
+      },
+      isLate,
+      breathe,
+    ));
+  if (!compared) return ranOutOfTime(policy);
   for (const rawPath of paths) {
+    await breathe();
+    if (isLate()) return ranOutOfTime(policy);
     assertNotCustomExcludedPath(policy, rawPath);
+    // Nothing on any disk has a longer path, so there is nothing it leads to.
+    if (rawPath.length > MAX_PATH_LENGTH) continue;
     const resolved = await resolvePath(rawPath, context).catch(() => rawPath);
     assertNotCustomExcludedPath(policy, rawPath, resolved);
   }
+  if (command === null) return null;
+  await breathe();
+  const doubt = await checkCommandReach(policy, command, resolve(workspace), home, until);
+  if (doubt) return doubt;
+  return isRead && onDisk.length === commandPaths.length ? null : tooIntricate(policy);
 }

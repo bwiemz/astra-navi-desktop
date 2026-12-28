@@ -61,6 +61,7 @@ import {
   resizeAboutCorner,
   resizeAboutTopRight,
 } from "../shared/ipc.ts";
+import type { QuestionFacts } from "../shared/questionFacts.ts";
 import { computeMultiMonitorDock, type DockEdge } from "../shared/spatialStage.ts";
 import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import {
@@ -68,9 +69,11 @@ import {
   DEFAULT_PERCH_TELEMETRY,
   type PerchBackend,
 } from "../shared/windowPerching.ts";
+import type { ComingBrain, ModelDownloadStatusView } from "../shared/brainDownload.ts";
 import { WORK_PRESENCE_CAPABILITY, type StageAnchor } from "../shared/workPresence.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
+import { brainDownloadTeller } from "./brainDownloadDoor.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { DetailJumps, relayBrainEvent } from "./detailJumps.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
@@ -84,6 +87,7 @@ import {
   LinuxInputRegionController,
 } from "./linuxInputRegion.ts";
 import { startsAtLogin } from "./loginStart.ts";
+import { createPageLook } from "./pageLook.ts";
 import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
 import {
@@ -152,12 +156,14 @@ import {
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
+  keepCompiledPages,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
   rescueOffscreenStageWindow,
   snapStageWindowToNearestEdge,
 } from "./bootstrap/stageWindowOps.ts";
+import { goOnAfterStrayErrors } from "./bootstrap/strayErrors.ts";
 import {
   buildAiReportContextHelper,
   buildWorkbenchControllerDeps,
@@ -209,6 +215,14 @@ const aux = createMainAuxState();
 
 process.on("unhandledRejection", (reason) => {
   recordRecentError("unhandledRejection", reason);
+});
+goOnAfterStrayErrors({
+  listen: (heard) => process.on("uncaughtException", heard),
+  // Not "browser-window-created": her own window is none in the mode that crops a larger page.
+  onFirstPage: (made) => app.once("web-contents-created", made),
+  // Before Electron is ready, Linux gets no box but a line on the terminal nobody may be looking at.
+  showBox: (title, text) => void app.whenReady().then(() => dialog.showErrorBox(title, text)),
+  record: recordRecentError,
 });
 
 if (process.platform === "linux") {
@@ -291,7 +305,7 @@ let vmcBridge: VmcBridge | null = null;
 let vmcBridgeIpc: VmcBridgeIpcRegistration | null = null;
 let clickThrough = false;
 let silhouettePassThrough = false;
-let brainDownloading: { label: string; progress: number | null } | null = null;
+let brainDownloading: ComingBrain | null = null;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
@@ -563,6 +577,7 @@ function stageContents(): Electron.WebContents | null {
 }
 
 function sendToWindow(channel: string, payload?: unknown): void {
+  if (channel === "chat:forgotten") voice.forgetReply();
   if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
 }
 
@@ -582,6 +597,7 @@ function sendStageCrop(): void {
 let commandLineImportStore: EncryptedStore | null = null;
 
 const stageCrashRecovery = new StageRendererRecoveryGuard();
+const pageLook = createPageLook(config, APP_ORIGIN);
 const modelFiles = createMainModelFiles({
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
@@ -591,6 +607,7 @@ const modelFiles = createMainModelFiles({
   getCommandLineImportStore: () => commandLineImportStore,
   sendToWindow,
   appState,
+  pageLook: pageLook.look,
 });
 const { loadModelBundle, packIntoBundle, registerProtocol, importModel, importModelFile, removeModel } =
   modelFiles;
@@ -717,7 +734,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
         ...defaultPosition(size),
         frame: solidDocked,
         transparent: !solidDocked,
-        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        backgroundColor: solidDocked ? pageLook.ground() : "#00000000",
         hasShadow: solidDocked,
         resizable: solidDocked,
         maximizable: false,
@@ -1083,7 +1100,7 @@ const settings = createSettingsController({
       setLockedEncryptionError: (err) => { lockedEncryptionError = err; },
       setQuitting: (q) => { quitting = q; }, isFullscreenGameActive: () => fullscreenGameActive,
       chooseBrain, chooseLean, chooseLanguage, setHandsOff, forgetConversations,
-      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, showWindow,
+      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, pageLook, showWindow,
       importModel, getEffectivePerchStatus, loadAndBindCharacterBundle, loadModelBundle, interruptBrain,
       appState, sendPresence, sendToWindow, rebuildTrayMenu: () => rebuildTrayMenu(),
     }),
@@ -1107,6 +1124,7 @@ const workbench = createWorkbenchController({
     appOrigin: APP_ORIGIN, config, getDaemon: () => daemon, getAttachedClient: () => attachedClient,
     getLockedEncryptionError: () => lockedEncryptionError, readRepairListRpc,
   }),
+  pageLook,
   relaunchApp: () =>
     relaunchCleanly(() => {
       quitting = true;
@@ -1177,6 +1195,14 @@ function toldStopped(): void {
   sendToWindow("chat:dropped", typedTaken);
 }
 
+/** For the button under an answer that did not fit any more: what she knows of him stays. */
+async function startNewConversation(): Promise<void> {
+  daemon?.getReach()?.forgetExchanges();
+  const brain = daemon?.getBrain();
+  await (brain ? brain.newConversation() : attachedClient?.newConversation());
+  toldStopped();
+}
+
 const controlSeparation = new ControlSeparationController({
   stopTtsAudio: () => {
     voice.stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
@@ -1223,17 +1249,6 @@ function onEngineStatus(status: EngineStatus): void {
     brainAsleepFor = asleepFor;
     sendPresence();
   }
-  const prevDownloading = brainDownloading !== null;
-  if (status.stage === "downloading" && !status.paused && !status.error) {
-    brainDownloading = {
-      label: status.label,
-      progress: status.total > 0 ? status.received / status.total : null,
-    };
-    sendToWindow("app:state", appState(false));
-  } else if (prevDownloading) {
-    brainDownloading = null;
-    sendToWindow("app:state", appState(false));
-  }
   if (status.stage === "resting") {
     void Promise.resolve(voice.speaker()?.restIfQuiet())
       .then(() => voice.releaseIdleMemory())
@@ -1244,10 +1259,15 @@ function onEngineStatus(status: EngineStatus): void {
     type: "setup",
     stage: status.stage,
     label: status.label,
-    progress:
-      status.stage === "downloading" && status.total > 0 ? status.received / status.total : null,
+    progress: null,
   } satisfies BrainEvent);
 }
+
+const noteBrainDownload = brainDownloadTeller({
+  settings, sendToWindow, appState, rebuildTrayMenu: () => rebuildTrayMenu(),
+  getBrainDownloading: () => brainDownloading,
+  setBrainDownloading: (coming) => { brainDownloading = coming; },
+});
 
 function showNotice(text: string): void {
   const message = excerpt(text);
@@ -1341,7 +1361,7 @@ async function setHandsOff(off: boolean): Promise<void> {
 }
 
 async function askAboutStep(
-  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string },
+  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string; facts?: QuestionFacts },
   sensitive: boolean,
   signal: AbortSignal,
 ): Promise<boolean | null> {
@@ -1434,6 +1454,7 @@ async function main(): Promise<void> {
   });
 
   await app.whenReady();
+  keepCompiledPages();
 
   const unifiedKeyring = initDesktopKeyringAndBrowserDeck({
     aux,
@@ -1484,9 +1505,9 @@ async function main(): Promise<void> {
       formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
       uiBridge: {
         ...buildMainEmbeddedAuxUiBridge({
+          workChanged: () => workbench.workChanged(),
           config, voice, settings, theseTwo, aux, stageSubsystems,
-          getMainWindow: () => mainWindow, getBrainDownloading: () => brainDownloading,
-          setBrainDownloading: (dl) => { brainDownloading = dl; }, isScreenLocked: () => screenLocked,
+          getMainWindow: () => mainWindow, noteBrainDownload, isScreenLocked: () => screenLocked,
           getTtsMsThisTurn: () => ttsThisTurn, sendToWindow, appState, rebuildTrayMenu: () => rebuildTrayMenu(),
           showNotice, askAboutStep, recordRecentError, interruptBrain, runSelfCheck, handleWorkTarget,
         }),
@@ -1658,7 +1679,8 @@ async function main(): Promise<void> {
       } else {
         handleMainAttachedAuxEvent(ev, {
           config, aux, settings, voice, stageSubsystems, isScreenLocked: () => screenLocked,
-          sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots,
+          sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots, noteBrainDownload,
+          workChanged: () => workbench.workChanged(),
         });
       }
     });
@@ -1667,6 +1689,10 @@ async function main(): Promise<void> {
       getAttachedClient: () => attachedClient, getAttachedPresence: () => attachedPresence,
       refreshAttachedSnapshots,
     });
+    // An older daemon does not know the call; one that fetches a brain tells of it by itself.
+    void attachedClient
+      .call<ModelDownloadStatusView>("model.brain.status")
+      .then(noteBrainDownload, () => undefined);
     const stopAttachedEvents = unsubscribeAttachedEvents;
     unsubscribeAttachedEvents = () => {
       stopAttachedEvents();
@@ -1863,6 +1889,7 @@ async function main(): Promise<void> {
     setSilhouettePassThrough,
     setQuietForOneHour,
     clearContextTaint,
+    startNewConversation,
     setHandsOff,
     sendToWindow,
     isLocked: () => screenLocked || lockedEncryptionError !== null,
@@ -1903,6 +1930,7 @@ async function main(): Promise<void> {
     agenda: () => daemon?.getAgenda() ?? null,
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+    onCalendarsChanged: sendPresence,
   });
   const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
   const auxCtx = {

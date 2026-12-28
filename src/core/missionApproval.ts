@@ -8,9 +8,11 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
+import type { QuestionFacts } from "../shared/questionFacts.ts";
 import { shown } from "./fleetRules.ts";
 import type { AnsweredFrom, StepQuestion } from "./missionPlan.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
+import { cardFacts } from "./questionFacts.ts";
 
 /**
  * Putting a mission's step to the user, wherever they are.
@@ -47,6 +49,8 @@ export interface ApprovalCard {
   askedAt: string;
   /** True when the card is sensitive / PC-only (populated on `allCards()` for strict 403 enforcement). */
   sensitive?: boolean;
+  /** The checker's plain facts: what it touches, whether it can be undone, what is sent. */
+  facts?: QuestionFacts;
 }
 
 export interface ApprovalDeps {
@@ -152,6 +156,15 @@ export class ApprovalDesk {
       command: shown(step.command),
       reason: question.reason,
       askedAt: (this.deps.now?.() ?? new Date()).toISOString(),
+      facts:
+        question.facts ??
+        cardFacts({
+          title: step.title,
+          command: step.command,
+          sensitive: question.sensitive,
+          reason: question.reason,
+          ...(step.where === "here" ? {} : { elsewhere: step.whereName }),
+        }),
     };
     return new Promise((resolve, reject) => {
       const atPc = new AbortController();

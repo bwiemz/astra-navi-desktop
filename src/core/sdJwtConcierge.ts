@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { HardwarePresenceAuthManager } from "./hardwarePresenceAuth.ts";
 import {
@@ -110,7 +111,7 @@ const HIGH_SENSITIVITY_CLAIM_RE =
   /(?:ssn|social|tax|passport|license|dob|birth|address|street|email|phone|credit|card|bank|iban|account|medical|secret|password|token)/i;
 const MEDIUM_SENSITIVITY_CLAIM_RE = /(?:name|full_name|given_name|family_name|city|zip|postal|age)/i;
 
-const StoredCredentialSchema = z.object({
+const StoredCredentialSchema = lazySchema(() => z.object({
   id: z.string().min(4).max(128),
   label: z.string().min(1).max(160),
   typ: z.enum(["dc+sd-jwt", "vc+sd-jwt"]),
@@ -131,12 +132,12 @@ const StoredCredentialSchema = z.object({
   decoyDigestCount: z.number().int().min(0).max(32),
   hardwareBound: z.boolean(),
   createdAt: z.string().min(1).max(64),
-});
+}));
 
-const VaultDiskStateSchema = z.object({
+const VaultDiskStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   credentials: z.array(StoredCredentialSchema).max(128).default([]),
-});
+}));
 
 type VaultDiskState = z.infer<typeof VaultDiskStateSchema>;
 

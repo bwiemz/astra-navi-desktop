@@ -78,8 +78,8 @@
       "about": "Signed in: what was queued is sent with the device's token and the session, and leaves the queue.",
       "station": "signed-in",
       "queue": [
-        { "kind": "say", "text": "Water the plants at six." },
-        { "kind": "note", "text": "Remember note: the spare key is with Mara." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000001001", "text": "Water the plants at six." },
+        { "kind": "note", "id": "5AD0C0DE-0000-4000-8000-000000001002", "text": "Remember note: the spare key is with Mara." }
       ],
       "exchanges": [
         {
@@ -91,7 +91,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Water the plants at six." }
+            "body": { "text": "Water the plants at six.", "id": "5AD0C0DE-0000-4000-8000-000000001001" }
           },
           "response": { "status": 202, "body": { "ok": true } }
         },
@@ -104,7 +104,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Remember note: the spare key is with Mara." }
+            "body": { "text": "Remember note: the spare key is with Mara.", "id": "5AD0C0DE-0000-4000-8000-000000001002" }
           },
           "response": { "status": 202, "body": { "ok": true } }
         }
@@ -123,8 +123,8 @@
       "about": "The session was signed out. The Station says so (401, need: sign-in); nobody signs in again, so the whole queue waits.",
       "station": "signed-out",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000002001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000002002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -136,7 +136,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000002001" }
           },
           "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
         }
@@ -155,8 +155,8 @@
       "about": "The session the outbox held was replaced by a newer sign-in on the same device. The first try is refused (401, need: sign-in); with the newer session the same item is sent, and the rest follow.",
       "station": "signed-in-again",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000003001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000003002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -168,7 +168,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000003001" }
           },
           "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
         },
@@ -181,7 +181,7 @@
               "X-Session": "{newerSession}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000003001" }
           },
           "response": { "status": 202, "body": { "ok": true } }
         },
@@ -194,7 +194,7 @@
               "X-Session": "{newerSession}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Dim the lights." }
+            "body": { "text": "Dim the lights.", "id": "5AD0C0DE-0000-4000-8000-000000003002" }
           },
           "response": { "status": 202, "body": { "ok": true } }
         }
@@ -213,8 +213,8 @@
       "about": "Signing in again is asked for once only. When the newer session is refused too, the whole queue waits.",
       "station": "signed-in-again-then-out",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000004001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000004002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -226,7 +226,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000004001" }
           },
           "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
         },
@@ -239,7 +239,7 @@
               "X-Session": "{newerSession}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000004001" }
           },
           "response": { "status": 401, "body": { "error": "Sign in first.", "need": "sign-in" } }
         }
@@ -258,8 +258,8 @@
       "about": "No name and password have been set on the PC. That is about the device (403 with a need), not the message: the whole queue waits, and signing in again is not asked for.",
       "station": "no-account",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000005001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000005002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -271,12 +271,12 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000005001" }
           },
           "response": {
             "status": 403,
             "body": {
-              "error": "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.",
+              "error": "No name and password have been set for her station yet. Set them on the PC, in her settings under Phone & devices.",
               "need": "account"
             }
           }
@@ -286,7 +286,7 @@
       "outcome": {
         "sent": 0,
         "refused": [],
-        "heldBack": "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.",
+        "heldBack": "No name and password have been set for her station yet. Set them on the PC, in her settings under Phone & devices.",
         "left": ["Is the render done?", "Dim the lights."],
         "askedToSignInAgain": 0
       }
@@ -296,8 +296,8 @@
       "about": "The device was removed on the PC. The Station answers 401 with no need: signing in again cannot help, so it is not asked for, and the whole queue waits.",
       "station": "unpaired",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000006001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000006002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -309,7 +309,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000006001" }
           },
           "response": { "status": 401, "body": { "error": "This device is not paired with her." } }
         }
@@ -335,7 +335,7 @@
           "commandArgs": { "format": "png" }
         },
         { "kind": "command", "text": "open the pod bay doors" },
-        { "kind": "say", "text": "Still there?" }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000007003", "text": "Still there?" }
       ],
       "exchanges": [
         {
@@ -384,7 +384,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Still there?" }
+            "body": { "text": "Still there?", "id": "5AD0C0DE-0000-4000-8000-000000007003" }
           },
           "response": { "status": 202, "body": { "ok": true } }
         }
@@ -414,8 +414,8 @@
       "about": "The device has sent its dozen messages for this minute (429). Nothing is wrong with the message or the device: it is kept, and the flush stops until the next one.",
       "station": "says-used-up",
       "queue": [
-        { "kind": "say", "text": "Is the render done?" },
-        { "kind": "say", "text": "Dim the lights." }
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000008001", "text": "Is the render done?" },
+        { "kind": "say", "id": "5AD0C0DE-0000-4000-8000-000000008002", "text": "Dim the lights." }
       ],
       "exchanges": [
         {
@@ -427,7 +427,7 @@
               "X-Session": "{session}",
               "Content-Type": "application/json"
             },
-            "body": { "text": "Is the render done?" }
+            "body": { "text": "Is the render done?", "id": "5AD0C0DE-0000-4000-8000-000000008001" }
           },
           "response": {
             "status": 429,

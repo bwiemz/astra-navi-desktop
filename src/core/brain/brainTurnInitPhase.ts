@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import {
   canClearContextPulseTaintForNextTurn,
   evaluateContextPulseTurnPolicy,
@@ -20,21 +21,25 @@ import {
   type AudioTaintContext,
 } from "../omniAudioInput.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
-import { CONVERSATION_SEQUENCE_SESSION, sanitizeVisualText } from "../riskRules.ts";
+import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { CACHEABLE_SAFE_TOOLS } from "../semanticCache.ts";
 import { staysOnThisPc } from "../theseTwo/markedPrompt.ts";
+import type { TracedCall } from "../trace.ts";
 import {
   isDeterministicReadOnlyCacheDispatch,
   type TurnHookContext,
 } from "../turnHooks.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import { tryConsumeBrainSecondThoughtHit } from "./brainExecutionEngine.ts";
-import type {
-  BrainTurnRuntime,
-  PhaseOutcome,
-  TurnRunContext,
+import { repeatedCallRules } from "./brainTurnSupport.ts";
+import {
+  addressKeysIn,
+  type BrainTurnRuntime,
+  type PhaseOutcome,
+  type TurnRunContext,
 } from "./brainTurnRuntime.ts";
 import type { OffMachineCall, OwnerWordsEntry, QueuedMessage } from "./brainTypes.ts";
+import { readFromOutside, recordTold } from "./plainTelling.ts";
 
 /**
  * Phase 1: Initializes per-turn `Brain` state, owner-word provenance, saved-task latches,
@@ -61,6 +66,12 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     brain.answerIsHis = !message.event && !isQueueTaskId(message.taskId);
   }
   brain.currentMessage = message;
+  // A follow-up of hers and an edit he cut in with go on with the turn before, where the model may
+  // start its job over: what was done in it is not done again unasked.
+  const goneOnWith =
+    message.correction || message.interruption ? brain.turnAsk?.ledger : undefined;
+  goneOnWith?.interrupted({ byUser: message.interruption === true });
+  const ledger = goneOnWith ?? new ClusterTurnLedger(deps.environment);
   // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
   // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
   // Words heard over her read-out may be her own voice: none of his (G26).
@@ -74,6 +85,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
       readUnsaved: false,
       readLocalOnly: false,
       readOutside: false,
+      ledger,
     };
     // A call cut off in an answer before belongs to that answer, not this one.
     brain.cutCall = null;
@@ -119,8 +131,11 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // starts a request of its own, which an event or a clip of audio makes without words of his.
   if (!message.correction) {
     brain.requestOwnWords = ownWords;
-    // A dry run's turn is not kept (below): taking back the last turn means the one before it.
-    if (!turnDryRun) brain.lastTurnOwnWords = ownWordsEntry;
+    // Taking back his last message means the one before a dry run, whose turn is not kept (below),
+    // and before what she told or did by herself since.
+    if (!turnDryRun && !message.event && !isQueueTaskId(turnTaskId)) {
+      brain.lastTurnOwnWords = ownWordsEntry;
+    }
   }
   brain.toolsDone = 0;
   brain.turnRefused = false;
@@ -170,6 +185,23 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   brain.pickedFor = null;
   brain.savedTaskPicks = [];
   const traceBegan = Date.now();
+  const turnRecordId = randomUUID();
+  // From here on, as a turn can end in many ways before it is finished. (An empty reply tried
+  // again is of the message on record.)
+  if (
+    !message.event &&
+    !message.correction &&
+    !message.emptyRetry &&
+    !turnDryRun &&
+    !isQueueTaskId(turnTaskId)
+  ) {
+    brain.lastTurnRecord = {
+      turnId: turnRecordId,
+      startedAtIso: new Date(traceBegan).toISOString(),
+      userText: message.text,
+      unfinished: true,
+    };
+  }
   const meterBefore = brain.deps.engine.meter();
   brain.replyText = "";
   brain.activeTurnApprovalBudgetPaused = false;
@@ -190,9 +222,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     if (!message.correction && !message.emptyRetry && !brain.turnAway && !isQueueTaskId(message.taskId)) {
       brain.approvalBudget.beginTrustedOwnerTurn({ source: "trusted_owner" });
     }
-    for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
-      brain.learnAddress(url);
-    }
+    for (const key of addressKeysIn(vouched)) brain.knownAddresses.add(key);
   }
   brain.abort = new AbortController();
   brain.resetPresenceTurn();
@@ -224,6 +254,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   const turnProvenance = new Set<ProvenanceClass>();
   const turnDataKinds = new Set<string>(["prompt"]);
 
+  const heldCalls: TracedCall[] = [];
   return {
     message,
     interrupted,
@@ -244,9 +275,10 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     turnFailure: null,
     paramGuardTrippedReason: null,
     historyBeforeDryRun: null,
-    exchangesBeforeTurn: 0,
+    // Not counted yet.
+    exchangesBeforeTurn: Infinity,
     taintBeforeTurn: { outsideText: false, externalOutsideText: false, visualTaint: false },
-    turnRecordId: "",
+    turnRecordId,
     effectiveMessageText: message.text,
     latchOmniAudioTaint: () => undefined,
     activeExclusion: null,
@@ -272,6 +304,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     hookPipeline: null,
     hookCtx: null,
     routedOfferedOverride: undefined,
+    repeatedCalls: repeatedCallRules(brain, ledger, heldCalls),
+    heldCalls,
     activeLocality: null,
     marksKept: { off: false },
     keepMarksOff: () => undefined,
@@ -316,8 +350,9 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     probeEscalated: false,
     whiteBoxProbeEvent: null,
     turnReceipts: [],
-    preFlushCaution: null,
-    zeroToolSpanCaution: null,
+    earlierReceipts: [],
+    guardReason: null,
+    honestNote: null,
     preFlushGuarded: false,
     verifiedMutated: false,
     spokenSanitized: false,
@@ -325,7 +360,6 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     conformalAbstained: false,
     rawFullReplyForFollowThrough: "",
     followUps: [],
-    emittedPreFlushCaution: false,
     falseClaim: false,
     wrapUp: false,
   };
@@ -360,6 +394,10 @@ export async function prepareTurnIngressPhase(
       ? activeCausalGround.hydrateIfPersisted().catch(() => undefined)
       : Promise.resolve(),
   ]);
+  if (brain.toldAsleep.length > 0) {
+    const staysHere = deps.engine.effectiveLocality(turnTaskId).leavesMachine === false;
+    await recordTold(brain, staysHere ? { taskId: turnTaskId, signal } : undefined);
+  }
   ctx.exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
   ctx.taintBeforeTurn = {
     outsideText: brain.readOutsideText,
@@ -368,7 +406,6 @@ export async function prepareTurnIngressPhase(
       brain.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
     visualTaintSource: brain.visualTaint?.source,
   };
-  ctx.turnRecordId = randomUUID();
   if (turnDryRun) ctx.historyBeforeDryRun = [...deps.engine.getHistory()];
   ctx.effectiveMessageText = message.text;
   // Latched again here: a new conversation may have begun since it was announced, and
@@ -413,19 +450,10 @@ export async function prepareTurnIngressPhase(
     brain.readOutsideText = true;
     brain.nonPulseOutsideText = true;
     brain.nonPulseLanHandoffBlocked = true;
-    // Runs before this turn's off-machine consent is asked for, so it must never leave
-    // the machine: what it reads (a notification, a job's output) is local-only.
-    const q = await brain.quarantinedReader.summarizeUntrusted({
-      source: "notice",
-      sourceRef: "brain.announce",
-      content: message.text,
-      classification: "local-only",
+    ctx.effectiveMessageText = await readFromOutside(brain, message.text, {
       taskId: turnTaskId,
       signal,
     });
-    ctx.effectiveMessageText = q.ok
-      ? q.summary
-      : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
   }
   if (signal.aborted) return { earlyReturn: true };
 

@@ -7,7 +7,17 @@ import type {
   ProjectWatchListSnapshotView,
   SettingsView,
 } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
+
+const KIND_WORDS: Readonly<Record<MemoryKind, string>> = {
+  profile: "About you",
+  preference: "What you like",
+  project: "Project",
+  fact: "Fact",
+  topic: "Topic",
+  skill: "How to do it",
+  episode: "What happened",
+};
 
 let currentSnapshot: MemoryManagerSnapshot | null = null;
 let currentProjectWatch: ProjectWatchListSnapshotView | null = null;
@@ -22,17 +32,12 @@ let editingId: string | null = null;
 let searchQuery = "";
 let filterKind = "all";
 
-function stripIpcError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback;
-}
-
 function sourceLabel(source: MemoryManagerEntry["source"]): string {
   switch (source) {
     case "learned":
-      return "Auto-learned";
+      return "Learned by herself";
     case "user-edited":
-      return "Edited by you";
+      return "Corrected by you";
     case "imported":
       return "Imported";
     default:
@@ -85,7 +90,7 @@ function renderSetAside(onView: (fresh: SettingsView) => void): void {
             }
           })
           .catch((err: unknown) => {
-            statusEl.textContent = stripIpcError(err, "Could not restore note.");
+            statusEl.textContent = ipcErrorText(err, "Could not restore note.");
           })
           // After a failure this button is still the one on the page: let it be tried again.
           .finally(() => {
@@ -112,7 +117,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
     return;
   }
 
-  pathEl.textContent = `Local file: ${currentSnapshot.memoryFile} · ${currentSnapshot.stats.pinned} pinned · ${currentSnapshot.stats.alwaysInPrompt} always in prompt`;
+  pathEl.textContent = `${currentSnapshot.stats.pinned} pinned, ${currentSnapshot.stats.alwaysInPrompt} always in mind. The file: ${currentSnapshot.memoryFile}`;
 
   const q = searchQuery.trim().toLowerCase();
   const visible = currentSnapshot.entries.filter((entry) => {
@@ -161,7 +166,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
 
       const kindBadge = document.createElement("span");
       kindBadge.className = "mcp-badge mcp-badge-off";
-      kindBadge.textContent = entry.kind;
+      kindBadge.textContent = KIND_WORDS[entry.kind];
       badgeGroup.append(kindBadge);
 
       if (entry.pinned) {
@@ -181,7 +186,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
 
       const srcBadge = document.createElement("span");
       srcBadge.className = "why";
-      srcBadge.textContent = `${sourceLabel(entry.source)} · [${entry.id}] · ${entry.updatedAt.slice(0, 10)}`;
+      srcBadge.textContent = `${sourceLabel(entry.source)}, ${entry.updatedAt.slice(0, 10)}`;
       badgeGroup.append(srcBadge);
 
       head.append(badgeGroup);
@@ -209,7 +214,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
             }
           })
           .catch((err: unknown) => {
-            statusEl.textContent = stripIpcError(err, "Could not update pin.");
+            statusEl.textContent = ipcErrorText(err, "Could not update pin.");
           })
           // After a failure this button is still the one on the page: let it be tried again.
           .finally(() => {
@@ -258,7 +263,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
             }
           })
           .catch((err: unknown) => {
-            statusEl.textContent = stripIpcError(err, "Could not forget memory.");
+            statusEl.textContent = ipcErrorText(err, "Could not forget memory.");
           })
           .finally(() => {
             forgetBtn.disabled = false;
@@ -292,7 +297,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
                   }
                 })
                 .catch((err: unknown) => {
-                  statusEl.textContent = stripIpcError(err, "Could not settle the review.");
+                  statusEl.textContent = ipcErrorText(err, "Could not settle the review.");
                 })
                 .finally(() => {
                   btn.disabled = false;
@@ -304,7 +309,6 @@ function renderList(onView: (fresh: SettingsView) => void): void {
 
       actions.append(pinBtn, whyBtn, ...settleButtons, editBtn, forgetBtn);
       head.append(actions);
-      item.append(head);
 
       if (editingId === entry.id) {
         const textArea = document.createElement("textarea");
@@ -358,7 +362,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
               }
             })
             .catch((err: unknown) => {
-              statusEl.textContent = stripIpcError(err, "Could not update memory.");
+              statusEl.textContent = ipcErrorText(err, "Could not update memory.");
             })
             .finally(() => {
               saveBtn.disabled = false;
@@ -385,10 +389,12 @@ function renderList(onView: (fresh: SettingsView) => void): void {
         }
       }
 
+      item.append(head);
+
       if (expandedWhy.has(entry.id)) {
         const whyBox = document.createElement("p");
         whyBox.className = "why";
-        whyBox.textContent = `Why she remembers this: ${entry.whyRemembered}`;
+        whyBox.textContent = `Why she remembers this: ${entry.whyRemembered} (Note ${entry.id})`;
         item.append(whyBox);
       }
 
@@ -424,22 +430,22 @@ export function showRecallModelStatus(view: SettingsView): void {
   const failure = state === "unavailable" ? (view.recallModelFailure ?? null) : null;
   statusEl.textContent =
     state === "ready"
-      ? "Ready · notes are found by meaning (multilingual-e5-small, on this computer)."
+      ? "Ready. She finds notes by what they mean, not only by their words."
       : state === "downloading"
-        ? "Loading (the first time, downloading) · notes are found by their words meanwhile."
+        ? "On its way. Until then she finds notes by their words."
         : state === "not-downloaded"
-          ? "Not downloaded · notes are found by their words only. Nothing is fetched until you allow it."
+          ? "She finds notes by their words only. Nothing is downloaded from Hugging Face until you press the button."
           : view.recallModelDownloadAllowed === true
-            ? "Not loaded yet · it loads (or downloads) the next time she looks something up."
-            : "On this computer · it loads the next time she looks something up.";
+            ? "It loads the next time she looks something up."
+            : "It is on this PC and loads the next time she looks something up.";
   if (failure !== null) {
-    statusEl.textContent = `Could not load it (${failure}) · notes are found by their words. Try again below.`;
+    statusEl.textContent = `It could not be loaded, so she finds notes by their words. Try again. (${failure})`;
   }
   button.hidden = state !== "not-downloaded" && failure === null;
   // The size asked about is the model's pinned size, as the helper-model list shows it.
   const recall = view.helperModels?.find((model) => model.key === "recall");
   if (recall) {
-    button.textContent = `Download recall model (about ${recall.sizeMb} MB from Hugging Face)`;
+    button.textContent = `Download (${recall.sizeMb} MB)`;
   }
 }
 
@@ -451,7 +457,7 @@ export function refreshMemoryManager(onView: (fresh: SettingsView) => void): voi
       renderList(onView);
     })
     .catch((error: unknown) => {
-      element("memory-status").textContent = stripIpcError(error, "Could not load memories.");
+      element("memory-status").textContent = ipcErrorText(error, "Could not load memories.");
     });
   refreshProjectWatch();
 }
@@ -483,22 +489,18 @@ function ensureProjectWatchSection(): {
     }
   }
 
-  const anchor =
-    document.getElementById("memory-set-aside-block") ?? document.getElementById("memory-list");
-  const parent = anchor?.parentElement;
-  if (!anchor || !parent) return null;
+  const place = document.getElementById("project-watch-root");
+  if (!place) return null;
 
   const section = document.createElement("section");
   section.id = "project-watch-section";
   section.className = "project-watch-section";
   section.dataset["projectWatch"] = "true";
 
-  const heading = document.createElement("h3");
-  heading.textContent = "Tracked projects & build targets";
   const note = document.createElement("p");
   note.className = "note";
   note.textContent =
-    "Inspect and edit which project path, git branch, commit, target, and build outcome Astra is tracking. Same-named workspaces stay separated by canonical path.";
+    "Folders you work in. She notices when a build there finishes or fails.";
 
   const addForm = document.createElement("form");
   addForm.id = "project-watch-add-form";
@@ -511,25 +513,25 @@ function ensureProjectWatchSection(): {
   const pathInput = document.createElement("input");
   pathInput.id = "project-watch-path";
   pathInput.type = "text";
-  pathInput.placeholder = "Canonical project path (e.g. /ws-a/OrionGame)";
-  pathInput.setAttribute("aria-label", "Canonical project path");
+  pathInput.placeholder = "/home/you/projects/orion";
+  pathInput.setAttribute("aria-label", "Folder of the project");
 
   const branchInput = document.createElement("input");
   branchInput.id = "project-watch-branch";
   branchInput.type = "text";
-  branchInput.placeholder = "Branch (e.g. main)";
+  branchInput.placeholder = "Branch, for example main";
   branchInput.setAttribute("aria-label", "Project branch");
 
   const targetInput = document.createElement("input");
   targetInput.id = "project-watch-target";
   targetInput.type = "text";
-  targetInput.placeholder = "Target (e.g. Server)";
+  targetInput.placeholder = "Build target, for example Server";
   targetInput.setAttribute("aria-label", "Project build target");
 
   const addBtn = document.createElement("button");
   addBtn.id = "project-watch-add-submit";
   addBtn.type = "submit";
-  addBtn.textContent = "Track project";
+  addBtn.textContent = "Add";
 
   formRow.append(pathInput, branchInput, targetInput, addBtn);
   addForm.append(formRow);
@@ -550,7 +552,7 @@ function ensureProjectWatchSection(): {
     event.preventDefault();
     const canonicalPath = pathInput.value.trim();
     if (!canonicalPath) {
-      status.textContent = "Enter a project path before tracking.";
+      status.textContent = "Type the folder first.";
       return;
     }
     const pw = bridge.projectWatch;
@@ -568,23 +570,23 @@ function ensureProjectWatchSection(): {
           branchInput.value = "";
           targetInput.value = "";
           status.textContent = "";
-          stamp("Project tracked");
+          stamp("Added");
           refreshProjectWatch();
         } else {
-          status.textContent = res.reason ?? "Could not track project.";
-          stamp("Could not track project", true);
+          status.textContent = res.reason ?? "The folder could not be added.";
+          stamp("Not added", true);
         }
       })
       .catch((err: unknown) => {
-        status.textContent = stripIpcError(err, "Could not track project.");
+        status.textContent = ipcErrorText(err, "The folder could not be added.");
       })
       .finally(() => {
         addBtn.disabled = false;
       });
   });
 
-  section.append(heading, note, addForm, status, list);
-  anchor.insertAdjacentElement("afterend", section);
+  section.append(note, addForm, status, list);
+  place.append(section);
   projectWatchMount = { section, list, status };
   return projectWatchMount;
 }
@@ -638,7 +640,7 @@ function renderProjectWatchItem(
           refreshProjectWatch();
         })
         .catch((err: unknown) => {
-          statusEl.textContent = stripIpcError(err, "Could not select project.");
+          statusEl.textContent = ipcErrorText(err, "Could not select project.");
         })
         .finally(() => {
           selectBtn.disabled = false;
@@ -676,7 +678,7 @@ function renderProjectWatchItem(
           }
         })
         .catch((err: unknown) => {
-          statusEl.textContent = stripIpcError(err, "Could not forget project.");
+          statusEl.textContent = ipcErrorText(err, "Could not forget project.");
         })
         .finally(() => {
           forgetBtn.disabled = false;
@@ -731,7 +733,7 @@ function renderProjectWatchItem(
               refreshProjectWatch();
             })
             .catch((err: unknown) => {
-              statusEl.textContent = stripIpcError(err, "Could not retire alert.");
+              statusEl.textContent = ipcErrorText(err, "Could not retire alert.");
             })
             .finally(() => {
               retireBtn.disabled = false;
@@ -804,7 +806,7 @@ function renderProjectWatchItem(
           }
         })
         .catch((err: unknown) => {
-          statusEl.textContent = stripIpcError(err, "Could not update project memory.");
+          statusEl.textContent = ipcErrorText(err, "Could not update project memory.");
         })
         .finally(() => {
           saveBtn.disabled = false;
@@ -829,7 +831,7 @@ export function renderProjectWatchSection(snapshot?: ProjectWatchListSnapshotVie
     const msg = document.createElement("span");
     msg.className = "why";
     msg.textContent =
-      "No projects tracked yet. Watched Unreal/toolchain projects and their targets will appear here.";
+      "None yet. Projects she sees you build show up here by themselves.";
     empty.append(msg);
     list.replaceChildren(empty);
     return;
@@ -851,7 +853,7 @@ export function refreshProjectWatch(): void {
     .catch((error: unknown) => {
       const mounted = ensureProjectWatchSection();
       if (mounted) {
-        mounted.status.textContent = stripIpcError(error, "Could not load tracked projects.");
+        mounted.status.textContent = ipcErrorText(error, "The projects could not be read.");
       }
     });
 }
@@ -864,54 +866,16 @@ export function wireMemoryManager(onView: (fresh: SettingsView) => void): void {
       .allowRecallModel()
       .then((fresh) => {
         onView(fresh);
-        stamp("Downloading the recall model");
+        stamp("Downloading it");
       })
       .catch((err: unknown) => {
-        element("recall-model-status").textContent = stripIpcError(
+        element("recall-model-status").textContent = ipcErrorText(
           err,
-          "Could not start the recall model download.",
+          "The download could not be started.",
         );
       })
       .finally(() => {
         recallButton.disabled = false;
-      });
-  });
-
-  const dreamToggle = element<HTMLInputElement>("nightlyHygiene");
-  dreamToggle.addEventListener("change", () => {
-    void bridge
-      .save({ tier10: { nightlyHygiene: dreamToggle.checked } })
-      .then((fresh) => {
-        onView(fresh);
-        stamp(dreamToggle.checked ? "Idle dreaming enabled" : "Idle dreaming disabled");
-      })
-      .catch((err: unknown) => {
-        element("dreaming-status").textContent = stripIpcError(err, "Could not update dreaming setting.");
-      });
-  });
-
-  const dreamRunBtn = element<HTMLButtonElement>("dreaming-run-btn");
-  dreamRunBtn.addEventListener("click", () => {
-    dreamRunBtn.disabled = true;
-    void bridge
-      .runDreamingNow()
-      .then((res) => {
-        if (res.ok) {
-          onView(res.view);
-          element("dreaming-status").textContent = res.report.ran
-            ? `Ran local dreaming pass (merged ${res.report.mergedGroups.length}, edges ${res.report.edgesConsolidated}).`
-            : res.report.reason;
-          stamp(res.report.ran ? "Dreaming pass complete" : "Dreaming deferred");
-        } else {
-          element("dreaming-status").textContent = res.error;
-          stamp("Dreaming check failed", true);
-        }
-      })
-      .catch((err: unknown) => {
-        element("dreaming-status").textContent = stripIpcError(err, "Could not run dreaming check.");
-      })
-      .finally(() => {
-        dreamRunBtn.disabled = false;
       });
   });
 
@@ -958,10 +922,51 @@ export function wireMemoryManager(onView: (fresh: SettingsView) => void): void {
         }
       })
       .catch((err: unknown) => {
-        statusEl.textContent = stripIpcError(err, "Could not save memory.");
+        statusEl.textContent = ipcErrorText(err, "Could not save memory.");
       })
       .finally(() => {
         submitBtn.disabled = false;
+      });
+  });
+}
+
+/** Tidying her notes while nobody needs her, on the page of her memory's inner parts. */
+export function wireDreaming(onView: (fresh: SettingsView) => void): void {
+  const dreamToggle = element<HTMLInputElement>("nightlyHygiene");
+  dreamToggle.addEventListener("change", () => {
+    void bridge
+      .save({ tier10: { nightlyHygiene: dreamToggle.checked } })
+      .then((fresh) => {
+        onView(fresh);
+        stamp(dreamToggle.checked ? "Idle dreaming enabled" : "Idle dreaming disabled");
+      })
+      .catch((err: unknown) => {
+        element("dreaming-status").textContent = ipcErrorText(err, "Could not update dreaming setting.");
+      });
+  });
+
+  const dreamRunBtn = element<HTMLButtonElement>("dreaming-run-btn");
+  dreamRunBtn.addEventListener("click", () => {
+    dreamRunBtn.disabled = true;
+    void bridge
+      .runDreamingNow()
+      .then((res) => {
+        if (res.ok) {
+          onView(res.view);
+          element("dreaming-status").textContent = res.report.ran
+            ? `Ran local dreaming pass (merged ${res.report.mergedGroups.length}, edges ${res.report.edgesConsolidated}).`
+            : res.report.reason;
+          stamp(res.report.ran ? "Dreaming pass complete" : "Dreaming deferred");
+        } else {
+          element("dreaming-status").textContent = res.error;
+          stamp("Dreaming check failed", true);
+        }
+      })
+      .catch((err: unknown) => {
+        element("dreaming-status").textContent = ipcErrorText(err, "Could not run dreaming check.");
+      })
+      .finally(() => {
+        dreamRunBtn.disabled = false;
       });
   });
 }

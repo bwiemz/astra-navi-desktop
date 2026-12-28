@@ -111,6 +111,7 @@ export async function runTripleBackfillPhase(ctx: {
         tags: ["learned", "dreaming-triple"],
         reason: `Backfilled by Dreaming 2.0 from clean owner turn (${triple.sourceTurnAt.slice(0, 10)}, confidence ${Math.round(triple.confidence * 100)}%)`,
         validFrom: triple.sourceTurnAt || nowIso,
+        behind: () => [triple.sourceTurnAt || nowIso],
         ingestedAt: nowIso,
         autonomous: true,
         enforcePoisonCheck: true,
@@ -220,6 +221,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
   }
 
   for (const mt of sleepBatch.triples) {
+    if (shouldHalt()) return { halted: true, multilingualTriplesCount };
     if (mt.language !== "en") multilingualTriplesCount += 1;
     if (
       journal?.isTombstoned(mt.fingerprint) ||
@@ -258,6 +260,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
         tags: ["learned", "dreaming-triple", "sleep-time", `lang:${mt.language}`],
         reason: `Distilled by Letta Sleep-Time Compute (${mt.language}, sha=${mt.sourcePassageSha256.slice(0, 10)})`,
         validFrom: mt.sourceTurnAt || nowIso,
+        behind: () => [mt.sourceTurnAt || nowIso],
         ingestedAt: nowIso,
         autonomous: true,
         enforcePoisonCheck: true,
@@ -297,6 +300,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
   }
 
   for (const lesson of sleepBatch.lessons) {
+    if (shouldHalt()) return { halted: true, multilingualTriplesCount };
     if (
       journal?.isTombstoned(lesson.fingerprint) ||
       journal?.isTombstoned(buildMemoryTextFingerprint(lesson.text))
@@ -321,6 +325,7 @@ export async function runSleepTimeDistillationPhase(ctx: {
         tags: lesson.tags,
         reason: `Letta Sleep-Time procedural lesson (${lesson.language}, sha=${lesson.sourcePassageSha256.slice(0, 10)})`,
         validFrom: lesson.sourceTurnAt || nowIso,
+        behind: () => [lesson.sourceTurnAt || nowIso],
         ingestedAt: nowIso,
         autonomous: true,
         enforcePoisonCheck: true,

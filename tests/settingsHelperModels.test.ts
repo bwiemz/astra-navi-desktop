@@ -144,7 +144,21 @@ function installSettingsPage(bridge: Record<string, unknown>): FakePage {
 }
 
 interface HelperModelsModule {
-  showHelperModels(view: SettingsView, onView: (fresh: SettingsView) => void): void;
+  renderHelperModels(
+    listId: string,
+    noteId: string,
+    view: SettingsView,
+    onView: (fresh: SettingsView) => void,
+  ): void;
+}
+
+/** Both places that list the helper models, as the brain page and the set-up draw them. */
+function showIn(helpers: HelperModelsModule): (view: SettingsView) => void {
+  const show = (view: SettingsView): void => {
+    helpers.renderHelperModels("helper-models-list", "helper-models-note", view, show);
+    helpers.renderHelperModels("wiz-helper-models", "wiz-helper-models-note", view, show);
+  };
+  return show;
 }
 
 async function importRenderer<T>(rel: string): Promise<T> {
@@ -296,29 +310,28 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
     const helpers = await importRenderer<HelperModelsModule>(
       "src/renderer/src/settings/helperModels.ts",
     );
-    const show = (view: SettingsView): void => helpers.showHelperModels(view, show);
+    const show = showIn(helpers);
 
     show((await invoke("settings:load")) as SettingsView);
 
     const rows = rowsOf(page.byId("helper-models-list"));
     expect(rows.map((row) => [row.key, row.name, row.button?.textContent ?? null])).toEqual([
-      ["recall", "multilingual-e5-small", "Allow download (about 135 MB from Hugging Face)"],
-      ["florence2", "Florence-2", "Allow download (about 360 MB from Hugging Face)"],
-      ["moonshine", "Moonshine Base", "Allow download (about 67 MB from Hugging Face)"],
-      ["whisper", "Whisper Small", "Allow download (about 512 MB from Hugging Face)"],
-      ["vad", "Silero VAD", "Allow download (about 2 MB from Hugging Face)"],
+      ["recall", "Finding notes by meaning", "Allow download (135 MB)"],
+      ["florence2", "Seeing what a picture shows", "Allow download (360 MB)"],
+      ["moonshine", "Hearing English", "Allow download (67 MB)"],
+      ["whisper", "Hearing other languages and recordings", "Allow download (512 MB)"],
+      ["vad", "Noticing when someone speaks", "Allow download (2 MB)"],
       // Already here: used without asking, so there is nothing to allow.
-      ["kokoro", "Kokoro-82M", null],
-      ["qwenTts", "Qwen3-TTS", "Allow download (about 2.5 GB from Hugging Face)"],
-      ["nliSpanVerifier", "nli-deberta-v3-xsmall-ONNX", "Allow download (about 99 MB from Hugging Face)"],
+      ["kokoro", "Her built-in voice", null],
+      ["qwenTts", "Her designed voice", "Allow download (2.5 GB)"],
+      ["nliSpanVerifier", "Checking her own answers", "Allow download (99 MB)"],
     ]);
     expect(rows.find((row) => row.key === "florence2")?.words).toBe(
-      "It describes what a picture of the screen shows. Not downloaded, so she reads only the " +
-        "text on the screen. This needs a one-time download of about 360 MB from Hugging " +
-        "Face. Nothing is fetched until you allow it.",
+      "Florence-2, about 360 MB from Hugging Face. Until you allow this one download, she reads " +
+        "only the text on the screen.",
     );
     expect(rows.find((row) => row.key === "kokoro")?.words).toBe(
-      "It is her built-in voice. On this computer · used without asking; nothing is downloaded.",
+      "Kokoro-82M. It is on this computer, so nothing is downloaded.",
     );
 
     // The setup wizard offers the same, in its optional-helpers step (step 3).
@@ -329,7 +342,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
     const stepThree = /<div id="wiz-step-3"[\s\S]*?<div id="wiz-step-4"/.exec(SETTINGS_HTML)?.[0];
     expect(stepThree).toContain('id="wiz-helper-models"');
     expect(stepThree).toMatch(
-      /each is downloaded from Hugging Face only after you allow that one\.\s+Switching a feature on does not download anything/,
+      /Each helper is downloaded from Hugging Face only after you allow that one\.\s+Switching a\s+feature on does not download anything/,
     );
 
     expect(fetched).toEqual([]);
@@ -343,7 +356,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
     const helpers = await importRenderer<HelperModelsModule>(
       "src/renderer/src/settings/helperModels.ts",
     );
-    const show = (view: SettingsView): void => helpers.showHelperModels(view, show);
+    const show = showIn(helpers);
     show((await invoke("settings:load")) as SettingsView);
     expect(fetched).toEqual([]);
 
@@ -373,7 +386,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
         show((await invoke("settings:load")) as SettingsView);
         const now = rowsOf(page.byId("helper-models-list")).find((row) => row.key === "whisper");
         expect(now?.words).toMatch(/Whisper Small could not be downloaded \(.*test: no network/);
-        expect(now?.button?.textContent).toBe("Try again (about 512 MB from Hugging Face)");
+        expect(now?.button?.textContent).toBe("Try again (512 MB)");
       },
       { timeout: 10_000 },
     );
@@ -411,7 +424,7 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
     const helpers = await importRenderer<HelperModelsModule>(
       "src/renderer/src/settings/helperModels.ts",
     );
-    const show = (view: SettingsView): void => helpers.showHelperModels(view, show);
+    const show = showIn(helpers);
 
     // Read from the settings file and the models folder, not left empty.
     show((await invoke("settings:load")) as SettingsView);
@@ -429,8 +442,8 @@ describe("Helper models in Settings and the setup wizard, page to settings file"
     expect(
       rowsOf(page.byId("helper-models-list")).find((row) => row.key === "florence2")?.words,
     ).toBe(
-      "It describes what a picture of the screen shows. Allowed · it downloads (about 360 MB " +
-        "from Hugging Face) the next time it is needed.",
+      "Florence-2, about 360 MB from Hugging Face. You allowed it. It downloads the next time " +
+        "it is needed.",
     );
     expect(fetched).toEqual([]);
   }, 60_000);

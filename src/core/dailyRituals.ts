@@ -12,6 +12,7 @@ import { isPrivateAppName } from "./privacyDefaults.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { listOfWords, readIfBusyBefore, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Daily Rituals, Shared Scrapbook & Headset-Only Game-Lull Banter Coordinator (`S-4`).
@@ -538,6 +539,19 @@ export class DailyRitualsManager {
     }
     return removed;
   }
+
+  readonly words: WordsKept = listOfWords<ScrapbookEntry>({
+    ready: () => readIfBusyBefore(this.doc, () => this.load().catch(() => undefined)),
+    all: () => this.state.scrapbook,
+    words: (entry) => [entry.title, entry.summary],
+    at: (entry) => entry.at,
+    remove: (gone) => {
+      this.state.scrapbook = this.state.scrapbook.filter((entry) => !gone.has(entry));
+      this.state.updatedAt = this.now().toISOString();
+    },
+    save: () => this.persist(this.state),
+    document: () => this.doc,
+  });
 
   /** Clears the entire Shared Scrapbook. */
   async clearScrapbook(): Promise<void> {

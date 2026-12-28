@@ -8,7 +8,7 @@
  *   node scripts/sign-release.ts verify-checksums --file <dir>/SHA256SUMS.txt
  *   node scripts/sign-release.ts sign-runtime-manifest --key-file <private.pem> --checksums <dir>/SHA256SUMS.txt --version <semver> --tag <tag> --repo <owner/repo> --out <dir>/runtime-manifest.json
  *   node scripts/sign-release.ts renew-runtime-manifest --key-file <private.pem> --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed.json> [--lifetime-days <1-30>]
- *   node scripts/sign-release.ts verify-runtime-manifest --file <dir>/runtime-manifest.json [--manifest-only] [--checksums <SHA256SUMS.txt>]
+ *   node scripts/sign-release.ts verify-runtime-manifest --file <dir>/runtime-manifest.json [--manifest-only] [--checksums <SHA256SUMS.txt>] [--warnings-file <file>]
  *   node scripts/sign-release.ts resolve-release-tag --file <releases.json>
  *
  * `--public-key-file <public.pem>` puts another public key in place of the one pinned in
@@ -24,7 +24,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "../src/core/pluginSigning.ts";
 import {
@@ -1138,6 +1138,8 @@ export interface RuntimeManifestVerdict {
   artifacts: number;
   code?: VerifyManifestFailureCode | "INVALID_JSON" | "ARTIFACT_MISMATCH";
   manifest?: SignedRuntimeManifest;
+  /** Set when the root signature is 150 days old or more (`ROOT_MANIFEST_RENEWAL_WARNING_DAYS`). */
+  rootRenewalWarning?: string;
 }
 
 /**
@@ -1195,6 +1197,9 @@ export async function verifyRuntimeManifestFile(
     };
   }
 
+  const aging = verified.rootRenewalWarning
+    ? { rootRenewalWarning: verified.rootRenewalWarning }
+    : {};
   const problems: string[] = [];
   if (options.checksumsPath) {
     const sumsVerdict = await verifyChecksumsSignatureOnly(options.checksumsPath, publicKeyPem);
@@ -1211,6 +1216,7 @@ export async function verifyRuntimeManifestFile(
       artifacts: verified.manifest.artifacts.length,
       ...(problems.length > 0 ? { code: "ARTIFACT_MISMATCH" as const } : {}),
       manifest: verified.manifest,
+      ...aging,
     };
   }
   for (const artifact of verified.manifest.artifacts) {
@@ -1283,6 +1289,7 @@ export async function verifyRuntimeManifestFile(
     artifacts: verified.manifest.artifacts.length,
     ...(problems.length > 0 ? { code: "ARTIFACT_MISMATCH" as const } : {}),
     manifest: verified.manifest,
+    ...aging,
   };
 }
 
@@ -1310,7 +1317,7 @@ const USAGE = [
   "  node scripts/sign-release.ts verify-checksums --file <SHA256SUMS.txt> [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts sign-runtime-manifest --key-file <private.pem> --checksums <SHA256SUMS.txt> --version <semver> [--tag <tag>] [--repo <owner/repo>] --out <runtime-manifest.json> [--sequence <int>] [--lifetime-days <1-30>] [--min-safe-version <semver>] [--rollback-floor <int>] [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts renew-runtime-manifest (--timestamp-key-file <ts-private.pem> | --key-file <private.pem>) --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed-manifest.json> [--lifetime-days <1-30>] [--sequence <int>] [--rollback-floor <int>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
-  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
+  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--warnings-file <file>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
   "  node scripts/sign-release.ts resolve-release-tag --file <releases.json>",
   "  node scripts/sign-release.ts resolve-release-tags --file <releases.json>",
 ].join("\n");
@@ -1487,6 +1494,13 @@ async function main(): Promise<number> {
     console.log(
       `${file}: Ed25519 signature good (v${verdict.manifest?.appVersion}, seq #${eff?.sequenceNumber}), ${verdict.artifacts} artifacts match.`,
     );
+    if (verdict.rootRenewalWarning) {
+      const warning = `v${verdict.manifest?.appVersion}: ${verdict.rootRenewalWarning}`;
+      // GitHub Actions shows a line with this prefix on the run's summary page.
+      console.log(process.env["GITHUB_ACTIONS"] === "true" ? `::warning::${warning}` : `WARNING ${warning}`);
+      const warningsFile = flag("--warnings-file");
+      if (warningsFile) await appendFile(warningsFile, `${warning}\n`, "utf8");
+    }
     return 0;
   }
   if (command === "resolve-release-tag" || command === "resolve-release-tags") {

@@ -482,9 +482,8 @@ describe("Phase v7.0 Track 1 Dual-Mode E2E — Workbench Turn X-Ray TTC / KV / S
       const wbCdp = await LoopbackCdpClient.connect(wbWs);
 
       try {
-        // Wait for BOTH preload bridge AND ESM `workbench/main.ts` initial `refresh()`/`renderAll()`
-        // (which mounts `#xray-ttc-kv-summary` and attaches `.wb-nav-btn` tab click listeners)
-        // before clicking `#tab-xray`, preventing any pre-hydration click race.
+        // Wait for the preload bridge and for `workbench/main.ts`, which attaches the tab click
+        // listeners before it names the page. A page is read when it is opened, not before.
         await wbCdp.waitFor<boolean>(
           `Boolean(
             window.workbench &&
@@ -492,7 +491,7 @@ describe("Phase v7.0 Track 1 Dual-Mode E2E — Workbench Turn X-Ray TTC / KV / S
             typeof window.workbench.studioTools.getTtcKvTelemetry === "function" &&
             document.getElementById("tab-xray") &&
             document.getElementById("panel-xray") &&
-            document.getElementById("xray-ttc-kv-summary")
+            !document.getElementById("wb-subtitle")?.textContent.includes("Loading")
           )`,
           20_000,
           "workbench renderer hydrated and Turn X-Ray mounted",

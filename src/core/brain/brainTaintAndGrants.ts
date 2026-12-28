@@ -14,12 +14,18 @@ import { evaluateAiChaperoneReply } from "../evidenceStancePolicy.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
 import { MoodStream } from "../moodStream.ts";
+import {
+  consentRequiredMessage,
+  OffMachineRefusedError,
+  type ModelCallPurpose,
+} from "../modelCallGate.ts";
 import type { OfflineCoordinator } from "../offlineCoordinator.ts";
+import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, FORM_MARK, NOTES_MARK, VOICE_MARK } from "../persona.ts";
 import { TOOLS } from "../permissions.ts";
 import type { QuarantinedReader } from "../quarantinedReader.ts";
 import type { VisualCaptureTarget } from "../riskRules.ts";
-import type { TaintLineageSnapshot } from "../shadowIfc.ts";
+import { formatPlainEnglishTaintLineage, type TaintLineageSnapshot } from "../shadowIfc.ts";
 import type { SnapshotUndoManager } from "../snapshotUndo.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
 import { SCREEN_MARK } from "../watch.ts";
@@ -27,6 +33,7 @@ import { noteScreenSeen } from "../agentTools.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import type { TaintSnapshot } from "./brainTypes.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 
 /** Creates the `MoodStream` wired to `brain`'s `AgentSpecMonitor`, AI Chaperone, and side marks. */
 export function createBrainMoodStream(brain: BrainTurnRuntime): MoodStream {
@@ -199,18 +206,29 @@ export function grantBrainCapability(
   return grant;
 }
 
+function latchOutsideText(brain: BrainTurnRuntime): void {
+  brain.readOutsideText = true;
+  brain.externalOutsideText = true;
+  brain.nonPulseOutsideText = true;
+  brain.nonPulseLanHandoffBlocked = true;
+}
+
+/** Marks the conversation for something she is told that came from outside or from the screen. */
+export function latchBrainComingIn(
+  brain: BrainTurnRuntime,
+  from: Pick<ToldInWords, "outsideText" | "seenOnScreen">,
+): void {
+  if (from.outsideText) latchOutsideText(brain);
+  if (from.seenOnScreen) latchBrainScreenSeen(brain, from.seenOnScreen);
+}
+
 /** Latches screen-capture visual taint unless all captured windows are allowlisted. */
 export function latchBrainScreenSeen(
   brain: BrainTurnRuntime,
   windows: readonly VisualCaptureTarget[],
 ): void {
   const latch = {
-    noteOutsideText: () => {
-      brain.readOutsideText = true;
-      brain.externalOutsideText = true;
-      brain.nonPulseOutsideText = true;
-      brain.nonPulseLanHandoffBlocked = true;
-    },
+    noteOutsideText: () => latchOutsideText(brain),
     noteVisualTaint: (target: VisualCaptureTarget) => {
       brain.visualTaint = { source: target.app ?? target.source };
     },
@@ -317,4 +335,165 @@ export function getBrainSessionPrivacyState(brain: BrainTurnRuntime): {
     exclusionPolicyHit: brain.exclusionPolicyHit,
     localOnlySources: [...brain.sessionLocalOnlySources],
   };
+}
+
+/** Enforces off-machine model consent for a turn, escalation, summary, or side question. */
+export async function authorizeBrainOffMachine(
+  brain: BrainTurnRuntime,
+  view: { provider: string; scope: InferenceScope; host?: string | null; label?: string },
+  call: { signal?: AbortSignal; purpose?: ModelCallPurpose } = {},
+): Promise<string> {
+  if (view.scope === "local-gguf" || view.scope === "local-loopback") return "on this computer";
+  if (call.signal !== undefined && brain.marksKeptHere.has(call.signal)) {
+    brain.keepTurnOnThisPc(call.signal);
+  }
+  const consentKey = offMachineConsentKey(view);
+  const current = brain.turnConsent;
+  const turn =
+    current !== null && call.signal !== undefined && call.signal === current.signal
+      ? current
+      : null;
+  const known = turn?.targets.get(consentKey);
+  if (known) return known;
+  if (brain.offMachineConsentedTargets.has(consentKey)) {
+    turn?.targets.set(consentKey, "this session");
+    return "this session";
+  }
+  if (turn && turn.messageTarget === consentKey) {
+    turn.targets.set(consentKey, "this message");
+    return "this message";
+  }
+  if (!turn || brain.turnAway || brain.deps.canPromptOffMachineConsent === false) {
+    throw new OffMachineRefusedError(
+      turn
+        ? consentRequiredMessage(view)
+        : `${consentRequiredMessage(view)} Work that runs on its own (a summary, research, a side question) is sent only once that model is allowed for the session.`,
+    );
+  }
+  const purpose = call.purpose ?? "turn";
+  const decision = await brain.askUserDecision({
+    title: "Send prompt to off-machine model?",
+    detail: view.label ?? `${view.provider} (${view.host ?? view.scope})`,
+    note:
+      purpose === "turn"
+        ? "This turn will send your prompt off this computer. Saved memories remain excluded by default."
+        : "This turn will send what one of her tools read (a file, a page, a search) off this computer to be summarised. Saved memories remain excluded by default.",
+    sensitive: false,
+    rememberable: true,
+    notRememberedForChat: true,
+    risk: "high-impact",
+  });
+  if (decision === "deny") {
+    throw new OffMachineRefusedError(
+      `Off-machine inference denied for ${view.provider} (${view.host ?? view.scope}).`,
+    );
+  }
+  if (decision === "allow-session") brain.grantOffMachineConsent(consentKey);
+  const basis =
+    decision === "allow-session" ? "asked, allowed for the session" : "asked, allowed once";
+  if (brain.turnConsent === turn) turn.targets.set(consentKey, basis);
+  return basis;
+}
+
+/** Returns live `ShadowIfcTracker` plain-English taint lineage metadata (`v6.1`). */
+export function getBrainTaintLineageSnapshot(brain: BrainTurnRuntime): TaintLineageSnapshot {
+  const base = brain.shadowIfc.getTaintLineageSnapshot();
+  const visualActive =
+    brain.visualTaint !== null || brain.deps.desktop?.sight?.isVisuallyTainted?.() === true;
+  const isTainted = base.tainted || brain.readOutsideText || visualActive;
+  if (!isTainted || base.entries.length > 0) {
+    return { ...base, tainted: isTainted };
+  }
+  const fallbackEntries = [
+    {
+      id: "ifc-latch-fallback",
+      tool: visualActive ? "look_at_screen" : "signal:outside_text",
+      kind: (visualActive ? "visual" : "other") as "visual" | "other",
+      sourceLabel: visualActive ? (brain.visualTaint?.source ?? "screen capture") : "outside_text",
+      integrity: "untrusted_external" as const,
+      confidentiality: (visualActive ? "private_local" : "public") as "private_local" | "public",
+      turnIndex: base.currentTurn,
+      turnsAgo: 0,
+      recordedAtMs: Date.now(),
+    },
+  ];
+  const formatted = formatPlainEnglishTaintLineage(fallbackEntries);
+  return {
+    ...base,
+    tainted: true,
+    entries: fallbackEntries,
+    summary: formatted.summary,
+    chipLabel: visualActive ? "Using screen info" : formatted.chipLabel,
+  };
+}
+
+/** Issues a 1-click bounded single-target declassification (2m / 1 use) keeping session taint intact. */
+export function issueBrainSingleTargetDeclassification(
+  brain: BrainTurnRuntime,
+  input: {
+    permissionId?: string;
+    toolName: string;
+    target: string;
+    ttlMs?: number;
+  },
+): {
+  ok: boolean;
+  grantId?: string;
+  toolName?: string;
+  normalizedTarget?: string;
+  expiresAt?: number;
+  maxInvocations?: 1;
+  remainingInvocations?: 0 | 1;
+  answeredPendingPermission?: boolean;
+  sessionTaintIntact: true;
+  error?: string;
+} {
+  if (!brain.capabilityGrants) {
+    return {
+      ok: false,
+      sessionTaintIntact: true,
+      error: "CapabilityGrantStore is unavailable in this session.",
+    };
+  }
+  try {
+    const grant = brain.capabilityGrants.issueSingleTargetDeclassification({
+      taskId: brain.activeTaskId,
+      principal: brain.principal,
+      toolName: input.toolName,
+      target: input.target,
+      captainConfirmed: true,
+      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      callerOrigin: "pc-local",
+      away: brain.turnAway,
+      handsOff: brain.deps.config.value.handsOff === true,
+      home: brain.deps.environment.home,
+      workspace: brain.deps.environment.workspace,
+      ...(brain.deps.privateDirs ? { privateDirs: brain.deps.privateDirs } : {}),
+    });
+    let answeredPendingPermission = false;
+    if (input.permissionId && brain.pendingPermissions.has(input.permissionId)) {
+      brain.answerPermission(input.permissionId, "allow");
+      // Answering the pending prompt IS the single permitted use: exhaust the grant immediately
+      // so a second action on the same target must ask again instead of getting two approvals.
+      brain.capabilityGrants.consume(grant.grantId);
+      answeredPendingPermission = true;
+    }
+    return {
+      ok: true,
+      grantId: grant.grantId,
+      toolName: grant.tools[0] ?? input.toolName,
+      ...(grant.exactTarget ? { normalizedTarget: grant.exactTarget } : {}),
+      expiresAt: grant.expiresAt,
+      maxInvocations: 1,
+      remainingInvocations: answeredPendingPermission ? 0 : 1,
+      answeredPendingPermission,
+      sessionTaintIntact: true,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      sessionTaintIntact: true,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

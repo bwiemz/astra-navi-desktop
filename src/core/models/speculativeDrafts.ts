@@ -16,6 +16,26 @@ import type {
   SpeculativeDraftSpecType,
 } from "./types.ts";
 
+/** How a launch would run a draft, as far as it decides what the draft takes on the card. */
+export interface SpeculativeDraftLaunchShape {
+  /** `--spec-draft-n-ubatch` of the launch, or null when the draft inherits the main `-ub`. */
+  readonly draftUbatchSize: number | null;
+  readonly parallelSlots: number;
+}
+
+/**
+ * What a pinned draft adds to the card, in GiB. The smaller measured value counts only for a
+ * launch shaped like the measured one (micro-batch of 128 at most, two slots at most).
+ */
+export function speculativeDraftVramGb(
+  asset: Pick<PinnedSpeculativeDraftAsset, "vramGb" | "smallUbatchVramGb">,
+  launch: SpeculativeDraftLaunchShape | null | undefined,
+): number {
+  if (!launch || launch.draftUbatchSize === null) return asset.vramGb;
+  const measuredShape = launch.draftUbatchSize <= 128 && launch.parallelSlots <= 2;
+  return measuredShape ? (asset.smallUbatchVramGb ?? asset.vramGb) : asset.vramGb;
+}
+
 /**
  * Resolves the highest-priority compatible pinned lossless draft model (`dFlash` / `dFlash2` /
  * standalone `MTP` / same-family `Qwen3.5-0.8B`) for `targetModel`, checking on-disk availability
@@ -37,6 +57,8 @@ export function resolveSpeculativeDraftForModelImpl(
     requireOnDisk?: boolean;
     allowedSpecTypes?: readonly SpeculativeDraftSpecType[];
     fileExists?: (path: string) => boolean;
+    /** How the launch would run a given draft; without it a draft counts at its larger size. */
+    launchShape?: (asset: PinnedSpeculativeDraftAsset) => SpeculativeDraftLaunchShape;
   },
 ): ResolvedSpeculativeDraftMatch | null {
   if (!targetModel) return null;
@@ -103,8 +125,9 @@ export function resolveSpeculativeDraftForModelImpl(
   for (const asset of matching) {
     const draftPath = join(modelsDir, asset.fileName);
     const onDisk = Boolean(modelsDir) && exists(draftPath);
+    const draftVramGb = speculativeDraftVramGb(asset, options?.launchShape?.(asset));
     const requiredFreeVramBytes = Math.round(
-      (asset.vramGb + SPECULATIVE_DRAFT_VRAM_RESERVE_GB) * MODELS_GIB,
+      (draftVramGb + SPECULATIVE_DRAFT_VRAM_RESERVE_GB) * MODELS_GIB,
     );
     const meetsTotalFloor =
       !tightEightGbCard &&
@@ -112,7 +135,7 @@ export function resolveSpeculativeDraftForModelImpl(
       (freeVramBytes !== null ||
         totalVramGb === null ||
         targetVramGb <= 0 ||
-        totalVramGb >= targetVramGb + asset.vramGb + 1.0);
+        totalVramGb >= targetVramGb + draftVramGb + 1.0);
     const meetsFreeBudget =
       freeVramBytes === null
         ? !tightEightGbCard && meetsTotalFloor
@@ -124,6 +147,7 @@ export function resolveSpeculativeDraftForModelImpl(
       draftPath,
       onDisk,
       fitsVram,
+      draftVramBytes: Math.round(draftVramGb * MODELS_GIB),
       requiredFreeVramBytes,
       specType: asset.specType,
       recommendedDraftMax: asset.recommendedDraftMax,
@@ -136,7 +160,7 @@ export function resolveSpeculativeDraftForModelImpl(
           ? `Blocked GPU draft "${asset.id}": <= 8 GB VRAM card uses zero-VRAM ngram-mod fallback.`
           : `Insufficient free VRAM for "${asset.id}" (needs ${(requiredFreeVramBytes / MODELS_GIB).toFixed(2)} GiB free including ${SPECULATIVE_DRAFT_VRAM_RESERVE_GB.toFixed(1)} GiB reserve).`
         : onDisk
-          ? `Matched verified on-disk ${asset.specType} draft "${asset.fileName}" (+${asset.vramGb.toFixed(2)} GiB VRAM).`
+          ? `Matched verified on-disk ${asset.specType} draft "${asset.fileName}" (+${draftVramGb.toFixed(2)} GiB VRAM).`
           : `Compatible ${asset.specType} draft "${asset.fileName}" not downloaded in modelsDir.`,
     };
 

@@ -742,26 +742,29 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     //    BOTH renderer and main process, and clears abandoned notes when closed!
     const rendererMain = await readFile(join(process.cwd(), "src/renderer/src/main.ts"), "utf8");
     const desktopIpcSrc = await readFile(join(process.cwd(), "src/main/desktopIpc.ts"), "utf8");
-    const dialogFn = rendererMain.slice(rendererMain.indexOf("function wireAiReportDialog()"));
-    expect(dialogFn).toContain("snapshotReply = document.getElementById(\"reply\")");
+    const dialogFn = await readFile(
+      join(process.cwd(), "src/renderer/src/main/aiReportDialog.ts"),
+      "utf8",
+    );
+    expect(dialogFn).toContain("snapshotReply = plainWords(deps.reply)");
     expect(dialogFn).toContain("replyExcerpt: snapshotReply");
     expect(dialogFn).toContain("if (!dialogEl.hidden) return;");
     expect(dialogFn).toContain("if (lastSavedKey && reportKey === lastSavedKey)");
-    expect(dialogFn).toContain("if (inFlight || forgettingInProgress) return;");
+    expect(dialogFn).toContain("if (inFlight || deps.forgetting()) return;");
     expect(dialogFn).toContain("if (genAtClick !== reportGeneration) return;");
     const clearLiveIdx = rendererMain.indexOf("function clearLive()");
-    expect(rendererMain.slice(clearLiveIdx, clearLiveIdx + 280)).toContain("refreshAiReportOnNewReply()");
-    expect(rendererMain.slice(clearLiveIdx, clearLiveIdx + 280)).not.toContain("resetAiReportDialog()");
+    expect(rendererMain.slice(clearLiveIdx, clearLiveIdx + 280)).toContain("aiReport.refreshOnNewReply()");
+    expect(rendererMain.slice(clearLiveIdx, clearLiveIdx + 280)).not.toContain("aiReport.reset()");
     const forgetLastIdx = rendererMain.indexOf("async function handleForgetLastTurn");
     expect(rendererMain.slice(forgetLastIdx, forgetLastIdx + 350)).toContain("forgettingInProgress = true");
-    expect(rendererMain.slice(forgetLastIdx, forgetLastIdx + 350)).toContain("resetAiReportDialog()");
+    expect(rendererMain.slice(forgetLastIdx, forgetLastIdx + 350)).toContain("aiReport.reset()");
     const forgetLogIdx = rendererMain.indexOf("function forgetLog()");
-    expect(rendererMain.slice(forgetLogIdx, forgetLogIdx + 250)).toContain("resetAiReportDialog()");
+    expect(rendererMain.slice(forgetLogIdx, forgetLogIdx + 250)).toContain("aiReport.reset()");
     expect(desktopIpcSrc).toContain("if (forgetInFlight)");
     const replyStartIdx = rendererMain.indexOf('case "reply-start":');
-    expect(rendererMain.slice(replyStartIdx, replyStartIdx + 250)).toContain("refreshAiReportOnNewReply()");
-    // When closed, refreshAiReportOnNewReply also clears abandoned typed notes so they don't carry over.
-    const refreshIdx = dialogFn.indexOf("refreshAiReportOnNewReply = (): void =>");
+    expect(rendererMain.slice(replyStartIdx, replyStartIdx + 250)).toContain("aiReport.refreshOnNewReply()");
+    // When closed, refreshOnNewReply also clears abandoned typed notes so they don't carry over.
+    const refreshIdx = dialogFn.indexOf("refreshOnNewReply = (): void =>");
     expect(dialogFn.slice(refreshIdx, refreshIdx + 620)).toContain('detailsEl.value = ""');
 
     // 4. decide() probes remote /models context (never using local GGUF contextSize), sends

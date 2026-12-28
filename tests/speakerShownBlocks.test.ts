@@ -174,6 +174,10 @@ describe("the written-out line", () => {
     r.speaker.push("[[happy]] 🎉\n```\nx\n```");
     expect(r.speaker.writtenLineDue()).toBe(true);
 
+    r.speaker.beginReply("r2b");
+    r.speaker.push('[mood:warm] {"tool":"x"} [HOUSEHOLD:sam]\n```\nx\n```');
+    expect(r.speaker.writtenLineDue()).toBe(true);
+
     r.speaker.beginReply("r3");
     r.speaker.push("[sigh] Here.\n```\nx\n```");
     expect(r.speaker.writtenLineDue()).toBe(false);

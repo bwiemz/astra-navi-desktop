@@ -13,6 +13,8 @@ export const VOICE_MARK = "[voice]";
 export const EVENT_MARK = "[event]";
 /** Marks a message sent from one of the user's other devices: they are not at the PC. */
 export const AWAY_MARK = "[from another device]";
+/** Starts the note of what he had open just now (`contextPulse.ts`). */
+export const CONTEXT_PULSE_MARK = "[context-pulse]";
 /** Starts the line, last in each message, that reminds her how to answer. */
 export const FORM_MARK = "[form]";
 /**

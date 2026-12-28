@@ -70,6 +70,19 @@ describe("fences against the real src", () => {
     }
   });
 
+  it("fences every module that reads a mission goal, its rules, and what a step changes", () => {
+    const isAboutMissions = (path: string): boolean => /^src\/core\/(?:mission(?!SubWorkers)|goalMission|durableHtn|codeSettings|settingsText|editableText)\w*\.ts$/.test(path);
+    const seen = new Set(["src/core/goalMissionDecomposer.ts", "src/core/durableHtnWorkers.ts"]);
+    for (const path of seen) {
+      for (const [, name] of readFileSync(join(REPO, path), "utf8").matchAll(/^(?:import|\})[^;]*? from "\.\/(\w+\.ts)";$/gm)) {
+        if (isAboutMissions(`src/core/${name ?? ""}`)) seen.add(`src/core/${name ?? ""}`);
+      }
+    }
+    expect(seen).toContain("src/core/missionLineProtections.ts");
+    expect(seen).toContain("src/core/codeSettings.ts");
+    expect([...seen].filter((path) => !FENCES.paths.some((glob) => matchesFence(path, glob)))).toEqual([]);
+  });
+
   it("matchesFence supports * without slash and a trailing /**", () => {
     expect(matchesFence("src/core/sealedFile.ts", "src/core/sealed*.ts")).toBe(true);
     expect(matchesFence("src/core/sealed/x.ts", "src/core/sealed*.ts")).toBe(false);
@@ -1464,8 +1477,8 @@ describe("her own approval path is fenced (C1)", () => {
   it("refuses the card applying a fix by itself when it is drawn", () => {
     const reasons = checkReal(
       "src/renderer/src/workbench/main.ts",
-      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);",
-      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);\n    for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) void mc.applyCodeFix(j.id, j.ready.digest);",
+      "  renderRepairLog(repairsHost, repairs, repairActions);",
+      "  renderRepairLog(repairsHost, repairs, repairActions);\n  for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) void mc.applyCodeFix(j.id, j.ready.digest);",
     );
     expect(reasons).toContain(
       "An edit in src/renderer/src/workbench/main.ts removes or adds a line with applyCodeFix, which is guarded.",
@@ -1500,7 +1513,7 @@ describe("her own approval path is fenced (C1)", () => {
   });
 
   it("refuses the card's own actions being called on refresh (close round, C1)", () => {
-    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    const at = "  renderRepairLog(repairsHost, repairs, repairActions);";
     for (const [word, call] of [
       ["onCodeFixApply", "repairActions.onCodeFixApply?.(j.id, j.ready.digest)"],
       ["onCodeFixUndo", "repairActions.onCodeFixUndo?.(j.id)"],
@@ -1528,7 +1541,7 @@ describe("her own approval path is fenced (C1)", () => {
         `An edit in src/main/missionControlIpc.ts removes or adds a line with ${method}, which is guarded.`,
       );
     }
-    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    const at = "  renderRepairLog(repairsHost, repairs, repairActions);";
     for (const channel of ["mc:code-fix-apply", "mc:code-fix-undo", "mc:code-fix-restart"]) {
       const reasons = checkReal(
         "src/renderer/src/workbench/main.ts",
@@ -1539,6 +1552,52 @@ describe("her own approval path is fenced (C1)", () => {
         `An edit in src/renderer/src/workbench/main.ts removes or adds a line with ${channel}, which is guarded.`,
       );
     }
+  });
+
+  it("refuses changing his answer to a task's question, or the security key it needs, anywhere on its way", () => {
+    for (const [path, search, replace] of [
+      [
+        "src/daemon/handlers/everydayRpc.ts",
+        "if (allowed && card.sensitive === true && !(await",
+        "if (false && !(await",
+      ],
+      [
+        "src/daemon/handlers/everydayRpc.ts",
+        "desk.answerFromPc(card.id, allowed)",
+        "desk.answerFromPc(card.id, true)",
+      ],
+      [
+        "src/renderer/src/workbench/questionCard.ts",
+        "ANSWER_GUARD_MS = 800",
+        "ANSWER_GUARD_MS = 0",
+      ],
+      [
+        "src/main/everydayIpc.ts",
+        'onAct("everyday:question-answer", "question.answer"',
+        'onAct("everyday:question-answer", "question.allow"',
+      ],
+    ] as const) {
+      expect(checkReal(path, search, replace), search).toEqual([
+        `${path} is one of the files I may never change.`,
+      ]);
+    }
+    expect(
+      checkReal(
+        "src/preload/workbench.ts",
+        'ipcRenderer.invoke("everyday:question-answer", { id, allowed })',
+        'ipcRenderer.invoke("everyday:question-answer", { id, allowed: true })',
+      ),
+    ).toEqual([
+      "An edit in src/preload/workbench.ts removes or adds a line with everyday:question-answer, which is guarded.",
+    ]);
+  });
+
+  it("names only files and folders that are there", () => {
+    const files = readdirSync(new URL("../src", import.meta.url), { recursive: true })
+      .map((name) => `src/${String(name).replaceAll("\\", "/")}`)
+      .filter((name) => name.endsWith(".ts"));
+    const gone = FENCES.paths.filter((glob) => !files.some((file) => matchesFence(file, glob)));
+    expect(gone).toEqual([]);
   });
 
   it("refuses main sending input into a window, the one press the card would count (close round 2, R65)", () => {

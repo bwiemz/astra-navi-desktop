@@ -116,6 +116,56 @@ public final class OpusAudioEngine: @unchecked Sendable {
         }
     }
 
+    /// Plays a piece of her spoken reply as what the Station said it is.
+    public func enqueuePlayback(_ audio: Data, format: VoiceReplyFormat) {
+        switch format.codec {
+        case .opus:
+            enqueueOpusPlayback(audio)
+        case .pcm16:
+            enqueuePcm16Playback(audio, sampleRate: format.sampleRate)
+        }
+    }
+
+    /// Schedules 16-bit little-endian mono PCM on `AVAudioPlayerNode`, brought to its rate.
+    private func enqueuePcm16Playback(_ audio: Data, sampleRate: Int) {
+        let sent = audio.count / 2
+        guard sent > 0, sampleRate > 0, audio.count <= VoiceStreamClient.maxFrameBytes else {
+            return
+        }
+        lock.lock()
+        let isRunning = running
+        let pcmFormat = pcmPlaybackFormat
+        lock.unlock()
+        guard isRunning, let pcmFormat else { return }
+
+        let samples: [Float] = audio.withUnsafeBytes { raw in
+            (0..<sent).map { i in
+                let bits = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                return Float(Int16(littleEndian: bits)) / 32_768
+            }
+        }
+        // Linear interpolation is enough here: the rates offered divide the player's 48 kHz.
+        let step = Double(sampleRate) / pcmFormat.sampleRate
+        let count = max(1, Int((Double(sent) / step).rounded()))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(count)),
+              let channel = buffer.floatChannelData?[0]
+        else {
+            return
+        }
+        for i in 0..<count {
+            let position = Double(i) * step
+            let before = min(sent - 1, Int(position))
+            let after = min(sent - 1, before + 1)
+            let share = Float(position - Double(before))
+            channel[i] = samples[before] + (samples[after] - samples[before]) * share
+        }
+        buffer.frameLength = AVAudioFrameCount(count)
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+    }
+
     /// Decodes an incoming raw 20 ms Opus packet and schedules it on `AVAudioPlayerNode`.
     public func enqueueOpusPlayback(_ opusPacket: Data) {
         guard !opusPacket.isEmpty, opusPacket.count <= VoiceStreamClient.maxFrameBytes else {

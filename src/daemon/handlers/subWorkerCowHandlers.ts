@@ -19,7 +19,7 @@ import {
   SUBWORKER_UI_VERIFY_COMPARTMENT,
   type BuildFixCowProposal,
 } from "../../core/missionSubWorkers.ts";
-import type { MissionControl } from "../../core/missions.ts";
+import { WORKER_RUNNING_REASON, type MissionControl } from "../../core/missions.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { withoutSecrets } from "../../core/secrets.ts";
 import { evaluateWasi03RuntimeCapability } from "../../core/wasi03Streams.ts";
@@ -33,6 +33,7 @@ import type {
   BuildFixProposalView,
   CodeActRunAuditView,
   IsolatedWorkerWorktreeView,
+  SubWorkerCowAcceptProgramsRequest,
   SubWorkerCowActionResult,
   SubWorkerCowApproveApplyRequest,
   SubWorkerCowCodeActRequest,
@@ -40,6 +41,7 @@ import type {
   SubWorkerCowMergeWorktreeRequest,
   SubWorkerCowSnapshot,
 } from "../../shared/v72SubWorkerCowIpc.ts";
+import { asGitPrograms } from "../../shared/v72SubWorkerCowIpc.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /**
@@ -62,6 +64,9 @@ export interface SubWorkerCowHandlerDeps {
   readonly getExclusionPolicy?: () => ExclusionPolicy | undefined;
 }
 
+/** Each look at a worker's copy runs several git commands at a time. */
+const COPIES_READ_AT_ONCE = 3;
+
 export interface SubWorkerCowController {
   getPool(): MissionSubWorkerPool;
   getCodeActRunner(): WasiCodeActRunner;
@@ -73,6 +78,9 @@ export interface SubWorkerCowController {
     request: SubWorkerCowMergeWorktreeRequest,
   ): Promise<SubWorkerCowActionResult>;
   cleanupIsolatedWorktree(missionId: string): Promise<SubWorkerCowActionResult>;
+  acceptProjectPrograms(
+    request: SubWorkerCowAcceptProgramsRequest,
+  ): Promise<SubWorkerCowActionResult>;
   runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
   abortAll(reason?: string): SubWorkerCowActionResult;
   dispose(): Promise<void>;
@@ -316,9 +324,25 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     const missions = deps.getMissions?.() ?? null;
     if (missions) {
       const activeWts = await missions.listActiveWorktrees().catch(() => []);
-      for (const wt of activeWts) {
-        const diff = await missions.inspectWorktreeDiff(wt.missionId).catch(() => null);
-        isolatedWorktrees.push({
+      const viewOf = async (
+        wt: (typeof activeWts)[number],
+      ): Promise<IsolatedWorkerWorktreeView | null> => {
+        let problem = "";
+        const diff = await missions.inspectWorktreeDiff(wt.missionId).catch((error: unknown) => {
+          problem = error instanceof Error ? error.message : String(error);
+          return null;
+        });
+        // Merged, discarded or dropped as empty while it was being looked at.
+        if (!diff && !missions.getIsolatedWorkspace()?.getWorktree(wt.missionId)) return null;
+        const worker = await missions.workerState(wt.missionId);
+        const programs =
+          diff?.laterPrograms ??
+          (await missions
+            .getIsolatedWorkspace()
+            ?.programsInQuestion?.(wt.missionId)
+            .catch(() => [])) ??
+          [];
+        return {
           missionId: wt.missionId,
           branch: wt.branch,
           baseBranch: wt.baseBranch,
@@ -330,7 +354,30 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           unifiedDiff: diff?.unifiedDiff ?? "",
           truncated: diff?.truncated ?? false,
           diffDigest: diff?.diffDigest ?? "",
-        });
+          worktreePath: wt.worktreePath,
+          running: worker === "running",
+          ...(worker === "background" ? { backgroundRunning: true } : {}),
+          ...(worker === "unknown" ? { workerUnknown: true } : {}),
+          laterPrograms: programs.map(({ name, value }) => ({ name, value })),
+          ...(diff
+            ? {
+                onOwnBranch: diff.onOwnBranch,
+                actualBranch: diff.actualBranch,
+                worktreeHead: diff.worktreeHead,
+                unshownCommits: diff.unshownCommits,
+                looseCommits: [...diff.looseCommits],
+                cutFiles: [...diff.cutFiles],
+                unreadableFiles: [...diff.unreadableFiles],
+                ignoredPaths: [...diff.ignoredPaths],
+                ignoredCount: diff.ignoredCount,
+              }
+            : { problem }),
+        };
+      };
+      for (let i = 0; i < activeWts.length; i += COPIES_READ_AT_ONCE) {
+        const batch = activeWts.slice(i, i + COPIES_READ_AT_ONCE);
+        const views = await Promise.all(batch.map(viewOf));
+        isolatedWorktrees.push(...views.filter((view) => view !== null));
       }
     }
     return {
@@ -689,6 +736,8 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         expectedDiffDigest:
           typeof params["expectedDiffDigest"] === "string" ? params["expectedDiffDigest"] : "",
         ownerConfirmed: params["ownerConfirmed"] === true,
+        ...(params["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
+        ...(params["mergeNotShownInFull"] === true ? { mergeNotShownInFull: true } : {}),
         ...(typeof params["commitMessage"] === "string"
           ? { commitMessage: params["commitMessage"] }
           : {}),
@@ -696,6 +745,12 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     },
     "subWorkerCow.cleanupIsolatedWorktree": (params) =>
       cleanupIsolatedWorktree(typeof params["missionId"] === "string" ? params["missionId"] : ""),
+    "subWorkerCow.acceptProjectPrograms": (params) =>
+      acceptProjectPrograms({
+        missionId: typeof params["missionId"] === "string" ? params["missionId"] : "",
+        programs: asGitPrograms(params["programs"]) ?? [],
+        ownerConfirmed: params["ownerConfirmed"] === true,
+      }),
     "subWorkerCow.runCodeAct": (params) => {
       if (!isPlainRecord(params)) {
         return { ok: false, code: "INVALID_REQUEST", message: "Invalid CodeAct payload." };
@@ -754,6 +809,9 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: "Missing valid 64-hex expectedDiffDigest for isolated worktree merge.",
       };
     }
+    if ((await missions.workerState(missionId)) === "running") {
+      return { ok: false, code: "WORKER_RUNNING", message: WORKER_RUNNING_REASON };
+    }
     await missions.restorePersistedWorktrees(missionId);
     let liveDiff;
     try {
@@ -765,13 +823,12 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: error instanceof Error ? error.message : String(error),
       };
     }
-    if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) {
-      return {
-        ok: false,
-        code: "DIFF_CHANGED",
-        message: "Worktree changed after diff inspection; refresh and review before merging.",
-      };
-    }
+    const diffChanged: SubWorkerCowActionResult = {
+      ok: false,
+      code: "DIFF_CHANGED",
+      message: "Worktree changed after diff inspection; refresh and review before merging.",
+    };
+    if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) return diffChanged;
     let approvalToken;
     try {
       approvalToken = await missions.issueMergeApproval(missionId, {
@@ -787,16 +844,20 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: error instanceof Error ? error.message : String(error),
       };
     }
+    // The approval looked at the copy once more. It counts only for what the owner saw.
+    if (approvalToken.diffDigest !== expectedDiffDigest) return diffChanged;
     const merged = await missions.mergeWorktree(missionId, {
       approvalToken,
       channel: "pc_local_console",
+      ...(request.mergeInspectedCommit === true ? { mergeInspectedCommit: true } : {}),
+      ...(request.mergeNotShownInFull === true ? { mergeNotShownInFull: true } : {}),
       ...(request.commitMessage ? { commitMessage: request.commitMessage } : {}),
     });
     return {
       ok: merged.ok && merged.merged,
       code: merged.merged ? "MERGED" : (merged.blockedBy ?? "MERGE_FAILED").toUpperCase(),
       message: merged.merged
-        ? `Merged isolated worktree ${missionId} into ${merged.baseBranch ?? "base"}${merged.mergeCommit ? ` (${merged.mergeCommit.slice(0, 8)})` : ""}.`
+        ? `Merged isolated worktree ${missionId} into ${merged.baseBranch ?? "base"}${merged.mergeCommit ? ` (${merged.mergeCommit.slice(0, 8)})` : ""}.${merged.keptReason ? ` ${merged.keptReason}` : ""}`
         : (merged.reason ?? `Could not merge isolated worktree ${missionId}.`),
     };
   };
@@ -829,6 +890,42 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     };
   };
 
+  const acceptProjectPrograms = async (
+    request: SubWorkerCowAcceptProgramsRequest,
+  ): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates("accepting the programs of a project's git settings");
+    if (blocked) return blocked;
+    const missions = deps.getMissions?.() ?? null;
+    const workspace = missions?.getIsolatedWorkspace();
+    if (!missions || !workspace) {
+      return {
+        ok: false,
+        code: "MISSIONS_UNAVAILABLE",
+        message: "MissionControl is not initialized.",
+      };
+    }
+    const missionId = request.missionId.trim();
+    if (!missionId || request.programs.length === 0) {
+      return { ok: false, code: "INVALID_REQUEST", message: "Missing missionId or programs." };
+    }
+    if (request.ownerConfirmed !== true) {
+      return {
+        ok: false,
+        code: "OWNER_CONFIRMATION_REQUIRED",
+        message: "Only you can say on this PC that these programs are yours.",
+      };
+    }
+    await missions.restorePersistedWorktrees(missionId);
+    const ok = await workspace.acceptProjectPrograms(missionId, request.programs);
+    return ok
+      ? { ok, code: "ACCEPTED", message: "Noted. Astra uses these programs again in this project." }
+      : {
+          ok,
+          code: "PROGRAMS_CHANGED",
+          message: "Your project's git settings have changed since. Look at them again.",
+        };
+  };
+
   return {
     getPool: () => pool,
     getCodeActRunner: () => codeActRunner,
@@ -838,6 +935,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     discardWorktree,
     mergeIsolatedWorktree,
     cleanupIsolatedWorktree,
+    acceptProjectPrograms,
     runCodeAct,
     abortAll,
     dispose,

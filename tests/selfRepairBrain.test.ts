@@ -202,6 +202,10 @@ vi.mock("../src/core/modelBundle.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof modelBundle>();
   return {
     ...actual,
+    // Room for her brain, however full this machine is.
+    probeDiskSpace: () =>
+      Promise.resolve({ availableBytes: 1e12, requiredBytes: 0, enough: true }),
+    checkFreeDiskSpace: () => Promise.resolve({ availableBytes: 1e12, requiredBytes: 0 }),
     downloadModelResumable: (
       opts: Parameters<typeof actual.downloadModelResumable>[0],
     ): ReturnType<typeof actual.downloadModelResumable> => {
@@ -1817,39 +1821,26 @@ describe("a download he paused (I1)", () => {
     expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
   });
 
-  it("pausing a download a turn started leaves it paused: no repair reload resumes it", async () => {
-    const { engine } = await makeEngine({ choice: "standard" });
-    let fetches = 0;
-    let fetched: () => void = () => undefined;
+  /** His download of the brain she is set to use, begun and then paused. */
+  async function pausedDownload(): Promise<Awaited<ReturnType<typeof makeEngine>>> {
+    const made = await makeEngine({ choice: "standard" });
+    dl.hold = true;
     const downloading = new Promise<void>((resolve) => {
-      fetched = resolve;
+      dl.started = resolve;
     });
-    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
-      fetches += 1;
-      fetched();
-      const signal = init?.signal ?? undefined;
-      // A download that sends nothing until it is stopped.
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          signal?.addEventListener("abort", () =>
-            controller.error(new DOMException("This operation was aborted", "AbortError")),
-          );
-        },
-      });
-      return Promise.resolve(
-        new Response(body, { status: 200, headers: { "content-length": "1000" } }),
-      );
-    });
-    const turn = engine.session("Her instructions");
-    turn.catch(() => undefined);
+    await made.engine.startBackgroundDownload();
     await downloading;
-    expect(engine.downloadState().state).toBe("downloading");
-    engine.pauseDownload();
-    const error: unknown = await turn.then(
-      () => null,
-      (e: unknown) => e,
-    );
-    expect((error as Error).name).toBe("AbortError");
+    expect(made.engine.downloadState().state).toBe("downloading");
+    made.engine.pauseDownload();
+    await made.engine.brainDownloads.whenEnded();
+    return made;
+  }
+
+  it("a download he paused stays paused: neither a message nor a repair goes on with it", async () => {
+    const { engine } = await pausedDownload();
+    await expect(engine.session("Her instructions")).rejects.toMatchObject({
+      name: "BrainNotHereError",
+    });
     expect(engine.downloadPaused).toBe(true);
 
     const t = brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => false });
@@ -1858,35 +1849,11 @@ describe("a download he paused (I1)", () => {
     await expect(engine.repairReload()).rejects.toThrow(/paused/);
     // Still his pause, and no new download began.
     expect(engine.downloadPaused).toBe(true);
-    expect(fetches).toBe(1);
+    expect(dl.signals).toHaveLength(1);
   });
 
   it("a download paused for one brain leaves another brain he switches to repairable (NB2)", async () => {
-    const { engine, dir } = await makeEngine({ choice: "standard" });
-    let fetched: () => void = () => undefined;
-    const downloading = new Promise<void>((resolve) => {
-      fetched = resolve;
-    });
-    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
-      fetched();
-      const signal = init?.signal ?? undefined;
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          signal?.addEventListener("abort", () =>
-            controller.error(new DOMException("This operation was aborted", "AbortError")),
-          );
-        },
-      });
-      return Promise.resolve(
-        new Response(body, { status: 200, headers: { "content-length": "1000" } }),
-      );
-    });
-    // He starts her brain's download from Settings, then pauses it.
-    await engine.startBackgroundDownload();
-    await downloading;
-    engine.pauseDownload();
-    // The download lets go, as it does long before he could pick another brain.
-    await (engine as unknown as { bgDownloadPromise: Promise<unknown> }).bgDownloadPromise;
+    const { engine, dir } = await pausedDownload();
     expect(engine.downloadPaused).toBe(true);
 
     // He switches to a brain already on disk: its repair has nothing to do with the paused one.

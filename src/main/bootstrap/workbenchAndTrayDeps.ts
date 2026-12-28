@@ -35,6 +35,7 @@ import { registerMcpDirectoryIpc } from "../mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "../mcpIpc.ts";
 import { registerPluginConnectionsIpc } from "../pluginConnectionsIpc.ts";
 import type { SettingsController } from "../settingsIpc.ts";
+import { canBeSeen } from "../stageWindow.ts";
 import type { WorkbenchDeps } from "../workbenchIpc.ts";
 
 export function buildWorkbenchControllerDeps(ctx: {
@@ -128,6 +129,13 @@ export function buildWorkbenchControllerDeps(ctx: {
         : (ctx.getDaemon()?.invokeRpc(method, params) ??
           Promise.reject(new Error("AstraDaemon is not running.")));
     },
+    everydayCall: (method, params) => {
+      const attachedClient = ctx.getAttachedClient();
+      return attachedClient
+        ? attachedClient.call(method, params)
+        : (ctx.getDaemon()?.invokeRpc(method, params) ??
+          Promise.reject(new Error("AstraDaemon is not running.")));
+    },
     daemonEmbedded: () => ctx.getDaemon() !== null,
   };
 }
@@ -177,7 +185,7 @@ export function emitStagePresenceBundle(ctx: {
     ? 0
     : (daemon?.getSafetyHandle()?.grantStore.activeCount() ?? 0);
   ctx.sendToWindow("stage:presence", {
-    visible: ctx.mainWindow?.isVisible() ?? false,
+    visible: ctx.mainWindow ? canBeSeen(ctx.mainWindow) : false,
     asleep: ctx.brainAsleep,
     ...(ctx.brainAsleep && ctx.asleepFor !== undefined ? { asleepFor: ctx.asleepFor } : {}),
     webcamPausedReason: ctx.webcamPausedReason,
@@ -215,6 +223,7 @@ export function emitStagePresenceBundle(ctx: {
         ? (attachedPresence?.waitingForName ?? config.value.voice.alwaysListening)
         : config.value.voice.alwaysListening,
       machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+      hasCalendar: config.value.agenda.calendars.length > 0,
     },
   } satisfies Presence);
   ctx.sendToWindow("stage:perch-telemetry", ctx.latestPerchTelemetry);

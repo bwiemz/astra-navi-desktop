@@ -221,9 +221,12 @@ function sanitizeObservation(obs: CoWorkingObservation): CoWorkingObservation {
 export function createSightCoworkHandlers(
   deps: SightCoworkHandlerDeps,
 ): Record<string, DaemonRpcHandler> {
-  const recentObservations: CoWorkingObservation[] = [];
-
   const getSight = (): Sight | null => deps.getReach()?.handsServices.sight ?? null;
+
+  const noteSeen = (sight: Sight, obs: CoWorkingObservation): void => {
+    sight.coWorkingSeen.push(sanitizeObservation(obs));
+    if (sight.coWorkingSeen.length > MAX_RECENT_OBSERVATIONS) sight.coWorkingSeen.shift();
+  };
 
   const assertUnlockedAndActive = (op: string): void => {
     if (deps.config.value.handsOff === true) {
@@ -298,10 +301,7 @@ export function createSightCoworkHandlers(
       getActiveWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
       onObservation: (obs) => {
         if (deps.isLocked() || deps.config.value.handsOff === true) return;
-        recentObservations.push(sanitizeObservation(obs));
-        if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
-          recentObservations.shift();
-        }
+        noteSeen(sight, obs);
       },
     });
   };
@@ -313,7 +313,7 @@ export function createSightCoworkHandlers(
       if (!sight) {
         throw new Error("Sight is not initialized on this daemon.");
       }
-      recentObservations.length = 0;
+      sight.coWorkingSeen.length = 0;
 
       const intervalMs =
         typeof params["intervalMs"] === "number" && Number.isFinite(params["intervalMs"])
@@ -409,10 +409,7 @@ export function createSightCoworkHandlers(
           getActiveWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
           onObservation: (obs) => {
             if (deps.isLocked() || deps.config.value.handsOff === true) return;
-            recentObservations.push(sanitizeObservation(obs));
-            if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
-              recentObservations.shift();
-            }
+            noteSeen(sight, obs);
           },
         },
       );
@@ -439,7 +436,7 @@ export function createSightCoworkHandlers(
 
     "sight.cowork.stop": async (params) => {
       const sight = getSight();
-      recentObservations.length = 0;
+      if (sight) sight.coWorkingSeen.length = 0;
       await persistPrivacyChoicesPatch(deps.config, {
         coWorkingStopped: true,
       }).catch(() => undefined);
@@ -461,9 +458,9 @@ export function createSightCoworkHandlers(
     "sight.cowork.status": async () => {
       const sight = getSight();
       const lockedOrHandsOff = deps.isLocked() || deps.config.value.handsOff === true;
-      if (lockedOrHandsOff) {
-        recentObservations.length = 0;
-        if (sight && sight.getCoWorkingStatus().active) {
+      if (lockedOrHandsOff && sight) {
+        sight.coWorkingSeen.length = 0;
+        if (sight.getCoWorkingStatus().active) {
           sight.getCoWorkingController().notifySafetyStateChanged();
         }
       }
@@ -474,7 +471,7 @@ export function createSightCoworkHandlers(
         available: true,
         status: sight.getCoWorkingStatus(),
         telemetry: sight.getCoWorkingTelemetry(),
-        recentObservations: lockedOrHandsOff ? [] : [...recentObservations],
+        recentObservations: lockedOrHandsOff ? [] : [...sight.coWorkingSeen],
       };
     },
 

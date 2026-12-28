@@ -207,14 +207,13 @@ describe("Mission safety, negative constraints, pre-execution approvals, surgica
         goal: "Change one line in demo.txt and preserve everything else.",
       });
       const vagueId = vagueCreated.missionId ?? "";
-      const vaguePark = await h.ctrl.stepMission(vagueId);
-      expect(vaguePark.code).toBe("AWAITING_USER_APPROVAL");
-      expect(readFileSync(join(h.wsDir, "demo.txt"), "utf8")).toBe("line1\nline2-new\nline3\n");
-      const vagueGate =
-        vaguePark.snapshot.missions.find((m) => m.missionId === vagueId)?.pendingApprovalNodeId ?? "";
-      await h.ctrl.resolveApproval({ missionId: vagueId, nodeId: vagueGate, decision: "approve" });
-      const vagueExec = await h.ctrl.stepMission(vagueId);
-      expect(vagueExec.code).toBe("NODE_RETRY_SCHEDULED");
+      // Nothing can be approved about it, so it says at once what is missing instead of asking.
+      expect(vagueCreated.ok).toBe(true);
+      expect(vagueCreated.code).toBe("NEEDS_CLEARER_GOAL");
+      expect(vagueCreated.message).toMatch(/demo\.txt/);
+      const vagueStep = await h.ctrl.stepMission(vagueId);
+      expect(vagueStep.code).toBe("NEEDS_CLEARER_GOAL");
+      expect(vagueStep.snapshot.missions.find((m) => m.missionId === vagueId)?.pendingApprovalNodeId).toBeNull();
       expect(readFileSync(join(h.wsDir, "demo.txt"), "utf8")).toBe("line1\nline2-new\nline3\n");
     },
     testLimit(20_000),
@@ -236,7 +235,7 @@ describe("Mission safety, negative constraints, pre-execution approvals, surgica
       expect(mission?.nodes.length).toBeGreaterThanOrEqual(1);
       expect(mission?.nodes.every((n) => n.capability === "read_only_research")).toBe(true);
       const step = await h.ctrl.stepMission(id);
-      expect(step.code).toBe("MISSION_COMPLETED");
+      expect(step.code).toBe("NOTHING_DONE");
       expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
 
       // Direct createMission with explicit violating node MUST fail closed with CONSTRAINT_VIOLATION

@@ -423,6 +423,25 @@ export function buildPairingUri(options: {
   return `astranavi://station?at=${encodeURIComponent(bareAddr)}&fp=${encodeURIComponent(cleanFp)}&code=${encodeURIComponent(cleanCode)}`;
 }
 
+/**
+ * The pairing page for a phone without the app (iPhone, any browser). The code stands behind
+ * the `#`: a browser keeps that part to itself, so it is in no request, no server log and no
+ * referrer, and the page takes it out of the address before it does anything else. It is the
+ * same code as the typed one: one use, a few minutes, a handful of tries.
+ */
+export function buildBrowserPairingUrl(options: { address: string; code: string }): string {
+  const bareAddr = isPrivateStationIpPort(options.address);
+  if (!bareAddr) {
+    throw new Error(
+      `Invalid or insecure station pairing address "${options.address}" (expected https:// or private LAN ipv4:port).`,
+    );
+  }
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(options.code)) {
+    throw new Error("Station pairing code must be 6-64 URL-safe characters.");
+  }
+  return `https://${bareAddr}/#pair=${options.code}`;
+}
+
 export function parsePairingUri(uri: string): { at: string; fp: string; code: string } {
   let parsed: URL;
   try {

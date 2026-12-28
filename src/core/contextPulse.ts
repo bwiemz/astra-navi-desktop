@@ -9,6 +9,7 @@ import {
   type OsContextEventBus,
   type OsContextSnapshot,
 } from "./osEventBus.ts";
+import { CONTEXT_PULSE_MARK } from "./persona.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
   isBankingWindowTitle,
@@ -37,7 +38,7 @@ import { withoutUnseen } from "./unseen.ts";
  *   latches `T-1` scoped taint and unified `sessionReadLocalOnly` blocking cloud egress.
  */
 
-export const CONTEXT_PULSE_MARK = "[context-pulse]";
+export { CONTEXT_PULSE_MARK };
 
 const MAX_DIAGNOSTICS_IN_PULSE = 5;
 const MAX_DIAG_MESSAGE_CHARS = 140;

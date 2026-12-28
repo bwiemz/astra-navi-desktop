@@ -39,6 +39,19 @@ export function exceedsJsonDepth(value: unknown, limit = MAX_JSON_DEPTH, depth =
   return false;
 }
 
+/** What would help, for the device to act on: a name and password on the PC, a sign-in, and so on. */
+export type RefusalNeed =
+  | "account"
+  | "sign-in"
+  | "password"
+  | "fresh-biometric"
+  /** Another code than the one that was typed. */
+  | "code"
+  /** The watch has to ask once more. */
+  | "ask"
+  /** The model that turns speech into words, which only the PC's owner lets her download. */
+  | "speech-model";
+
 /** A refusal with the status it is answered with. Its message is shown on the device. */
 export class Refusal extends Error {
   readonly status: number;
@@ -46,13 +59,13 @@ export class Refusal extends Error {
    * What the device has to do first, for the page to show the right thing: set an
    * account at the PC, sign in, type the password, or complete fresh biometric step-up.
    */
-  readonly need: "account" | "sign-in" | "password" | "fresh-biometric" | null;
+  readonly need: RefusalNeed | null;
   readonly extra?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    need: "account" | "sign-in" | "password" | "fresh-biometric" | null = null,
+    need: RefusalNeed | null = null,
     extra?: Record<string, unknown>,
   ) {
     super(message);
@@ -93,6 +106,47 @@ export class Tally {
     if (this.hits.size > 500) {
       for (const other of [...this.hits.keys()]) this.recent(other, now);
     }
+  }
+}
+
+const MESSAGE_ID = /^[\w-]{8,64}$/;
+
+/**
+ * The last `limit` messages, by the id their sender gave them. A sender that did not hear the
+ * answer sends its message again, maybe by another route or through another device: such a one is
+ * not taken a second time, and is told what came of the first.
+ */
+export class Taken<T> {
+  private readonly limit: number;
+  private readonly byId = new Map<string, Promise<T>>();
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  /**
+   * `take` ends when the message is taken, and throws when it is not: then it may come again. A
+   * copy that comes meanwhile waits for that, and is taken itself when nothing came of the first.
+   */
+  async once(id: unknown, take: () => Promise<T>): Promise<T> {
+    if (typeof id !== "string" || !MESSAGE_ID.test(id)) return take();
+    for (let known = this.byId.get(id); known; known = this.byId.get(id)) {
+      try {
+        return await known;
+      } catch {
+        // Not taken, and no longer kept.
+      }
+    }
+    const taking = take();
+    this.byId.set(id, taking);
+    taking.catch(() => {
+      if (this.byId.get(id) === taking) this.byId.delete(id);
+    });
+    for (const oldest of this.byId.keys()) {
+      if (this.byId.size <= this.limit) break;
+      this.byId.delete(oldest);
+    }
+    return taking;
   }
 }
 

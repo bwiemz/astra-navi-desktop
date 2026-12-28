@@ -9,6 +9,7 @@ import {
   SUMMARY_INSTRUCTIONS,
   summaryItems,
   trimOldResults,
+  type CompactionPlan,
 } from "../src/core/compaction.ts";
 
 const user = (text: string): ChatHistoryItem => ({ type: "user", text });
@@ -214,6 +215,73 @@ describe("compact", () => {
     expect(result.tokensAfter).toBeLessThan(result.tokensBefore / 4);
     expect(summarise).not.toHaveBeenCalled();
     expect(result.items).toHaveLength(talk.length);
+  });
+
+  /** Forty exchanges of talk, made smaller after each where that is due. */
+  async function talkOf40(plan: CompactionPlan) {
+    const summarise = writer("Captain and she talked about the garden, the heating and a film.");
+    let talk: ChatHistoryItem[] = [];
+    let changed = 0;
+    const sizes: number[] = [];
+    for (let turn = 0; turn < 40; turn += 1) {
+      talk.push(user(`Question ${turn}: ${"and what about that one? ".repeat(8)}`));
+      talk.push(said(`Answer ${turn}: ${"It is much like the other. ".repeat(9)}`));
+      const result = await compact(talk, plan, { countTokens: count, summarise });
+      if (result.did !== "nothing") changed += 1;
+      talk = [...result.items];
+      sizes.push(count(historyText(talk)));
+    }
+    return { changed, largest: Math.max(...sizes) };
+  }
+
+  it.each([
+    ["her own tools", 16_384, 10_376, 14_255],
+    ["a dozen tools of a server more", 16_384, 12_400, 14_255],
+    ["a larger window", 20_480, 10_376, 17_818],
+  ])("does not make it smaller after every reply with %s", async (_, contextTokens, fixedTokens, requestTokens) => {
+    for (const plan of [
+      { contextTokens, fixedTokens },
+      { contextTokens, fixedTokens, requestTokens },
+    ]) {
+      const { changed, largest } = await talkOf40(plan);
+      expect(changed).toBeGreaterThan(0);
+      expect(changed).toBeLessThanOrEqual(11);
+      // What it may grow to, with a little for the message that crosses the line. All of it can
+      // be sent, so that the summary, which stands at its beginning, is read.
+      const most = Math.max(contextTokens * 0.7 - fixedTokens, (contextTokens - fixedTokens) / 2);
+      expect(largest).toBeLessThan(Math.min(most + 130, requestTokens - fixedTokens));
+    }
+  });
+
+  it.each([
+    ["eighteen tools more", 16_384, 13_300, 14_255],
+    ["a smaller window", 12_288, 10_146, 10_691],
+  ])("asks for no summary that would be cut off when it is sent, with %s", async (_, contextTokens, fixedTokens, requestTokens) => {
+    const { changed } = await talkOf40({ contextTokens, fixedTokens, requestTokens });
+    expect(changed).toBe(0);
+    // It does not grow without end either.
+    const long = Array.from({ length: 6 }, () => chatty()).flat();
+    const size = count(historyText(long));
+    expect(size).toBeGreaterThan(contextTokens);
+    const result = await compact(
+      long,
+      { contextTokens, fixedTokens, requestTokens },
+      { countTokens: count, summarise: writer("Captain is fixing flicker in the cave level.") },
+    );
+    expect(result.did).toBe("summarised");
+    expect(result.tokensAfter).toBeLessThan(contextTokens * 0.6);
+  });
+
+  it("goes by the whole window where her instructions are a small part of it", async () => {
+    const summarise = writer("Captain and she talked about the garden, the heating and a film.");
+    const talk = chatty();
+    const size = count(historyText(talk));
+    const plan = (share: number) => ({ contextTokens: Math.ceil(size / share), fixedTokens: 0 });
+    const deps = { countTokens: count, summarise };
+    expect((await compact(talk, plan(0.69), deps)).did).toBe("nothing");
+    const folded = await compact(talk, plan(0.71), deps);
+    expect(folded.did).toBe("summarised");
+    expect(folded.tokensAfter).toBeLessThanOrEqual((size / 0.71) * 0.5);
   });
 
   /** A conversation that is long because of talk, not tool results. */

@@ -22,7 +22,7 @@ import { modelsDir, storeFile, voiceEnvPython } from "../../core/paths.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { HerStore } from "../../core/store.ts";
-import { BRAIN_MODELS } from "../../core/models.ts";
+import { namedBrainModel } from "../../core/models.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
@@ -469,7 +469,7 @@ export function createEvolutionSdftController(
   }
 
   function createLocalSleepTimeDistiller(): SleepTimeDistillerFn {
-    return async (cleanTurns): Promise<SleepTimeDistillerRawOutput | null> => {
+    return async (cleanTurns, signal): Promise<SleepTimeDistillerRawOutput | null> => {
       if (cleanTurns.length === 0) return null;
       if (deps.config.value.handsOff || deps.isLocked()) return null;
       const engine = deps.getEngine();
@@ -486,7 +486,7 @@ export function createEvolutionSdftController(
         .join("\n\n");
 
       try {
-        const raw = await engine.sideQuestion(SLEEP_TIME_DISTILL_SYSTEM_PROMPT, body);
+        const raw = await engine.sideQuestion(SLEEP_TIME_DISTILL_SYSTEM_PROMPT, body, signal);
         if (!raw) return null;
         const parsed = parseJsonObjectFromText(raw);
         if (!parsed) return null;
@@ -544,12 +544,11 @@ export function createEvolutionSdftController(
   function resolveConfiguredBaseModel() {
     const cfg = deps.config.value;
     const managed = cfg.inference.managedLlamaServer;
-    const brainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
     return resolveConfiguredSdftBaseModel({
       managedModelPath: managed?.modelPath,
       managedModelId: managed?.modelId,
       brain: cfg.brain,
-      brainModelFileName: brainMeta?.fileName ?? null,
+      brainModelFileName: namedBrainModel(cfg.brain)?.fileName ?? null,
       modelsDirPath: modelsDir(deps.dataPath),
       customBrainModels: cfg.customBrain.models,
     });

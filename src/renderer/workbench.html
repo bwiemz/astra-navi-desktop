@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-platform="desktop" data-theme="dark" data-text="100">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -10,305 +10,322 @@
   </head>
   <body>
     <div class="wb-shell">
-      <aside class="wb-rail" aria-label="Workbench Sections">
+      <aside class="wb-rail" aria-label="Workbench pages">
         <div class="wb-brand">
-          <strong>Astra Workbench</strong>
-          <span>Consolidated Tools</span>
+          <span class="wb-portrait"><img src="./img/astra-face-neutral.webp" alt="" width="36" height="36" /></span>
+          <span><strong>Workbench</strong><span class="wb-nav-desc">What she works on</span></span>
         </div>
-        <nav class="wb-nav" role="tablist" aria-orientation="vertical" aria-label="Workbench tabs">
-          <button
-            id="tab-missions"
-            type="button"
-            class="wb-nav-btn active"
-            data-tab="missions"
-            role="tab"
-            aria-selected="true"
-            aria-controls="panel-missions"
-          >
-            <span class="wb-nav-title">Missions</span>
-            <span class="wb-nav-desc">DAGs &amp; checkpoints</span>
-          </button>
-          <button
-            id="tab-memory"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="memory"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-memory"
-          >
-            <span class="wb-nav-title">Memory Graph</span>
-            <span class="wb-nav-desc">Semantic &amp; episodic notes</span>
-          </button>
-          <button
-            id="tab-policy"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="policy"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-policy"
-          >
-            <span class="wb-nav-title">Policy Composer</span>
-            <span class="wb-nav-desc">Orders, audit &amp; replay</span>
-          </button>
-          <button
-            id="tab-xray"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="xray"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-xray"
-          >
-            <span class="wb-nav-title">Turn X-Ray</span>
-            <span class="wb-nav-desc">Latency, tokens &amp; conflicts</span>
-          </button>
-          <button
-            id="tab-audio"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="audio"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-audio"
-          >
-            <span class="wb-nav-title">Audio &amp; AEC</span>
-            <span class="wb-nav-desc">Room echo, barge-in &amp; wake gate</span>
-          </button>
-          <button
-            id="tab-avatar"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="avatar"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-avatar"
-          >
-            <span class="wb-nav-title">Avatar Studio</span>
-            <span class="wb-nav-desc">Framing, lighting &amp; props</span>
-          </button>
-          <button
-            id="tab-extensions"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="extensions"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-extensions"
-          >
-            <span class="wb-nav-title">Extensions &amp; Sync</span>
-            <span class="wb-nav-desc">Linux bwrap plugins, Vault RAG &amp; LAN sync</span>
-          </button>
-          <button
-            id="tab-browser"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="browser"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-browser"
-          >
-            <span class="wb-nav-title">Browser Tools</span>
-            <span class="wb-nav-desc">Chrome 150+ WebMCP origins, schemas &amp; kill-switch</span>
-          </button>
-          <button
-            id="tab-project-graph"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="project-graph"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-project-graph"
-          >
-            <span class="wb-nav-title">Project Timeline &amp; Graph</span>
-            <span class="wb-nav-desc">Bi-temporal facts, AST symbols &amp; L0-L3 mastery</span>
-          </button>
-          <button
-            id="tab-fleet"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="fleet"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-fleet"
-          >
-            <span class="wb-nav-title">Personal Fleet DAG</span>
-            <span class="wb-nav-desc">AAIF A2A peers, signed cards &amp; mission DAG</span>
-          </button>
-          <button
-            id="tab-tool-catalog"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="tool-catalog"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-tool-catalog"
-          >
-            <span class="wb-nav-title">Tool Catalog &amp; Search</span>
-            <span class="wb-nav-desc">2-tier prefix budget, BM25+TDWA &amp; MCP10</span>
-          </button>
-          <button
-            id="tab-subworkers"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="subworkers"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-subworkers"
-          >
-            <span class="wb-nav-title">Sub-Worker &amp; CoW Diff</span>
-            <span class="wb-nav-desc">Confined workers, CoW diffs &amp; WASI CodeAct</span>
-          </button>
-          <button
-            id="tab-computer-use"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="computer-use"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-computer-use"
-          >
-            <span class="wb-nav-title">Computer Use &amp; Grounding</span>
-            <span class="wb-nav-desc">2-pass native-DPI, Rust AT-SPI2/EIS &amp; CoW tx</span>
-          </button>
-          <button
-            id="tab-vision-vpi"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="vision-vpi"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-vision-vpi"
-          >
-            <span class="wb-nav-title">Vision Scope &amp; Taint</span>
-            <span class="wb-nav-desc">Delta-Vision, Game-Mode 0 fps &amp; VPI quarantine</span>
-          </button>
-          <button
-            id="tab-credentials"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="credentials"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-credentials"
-          >
-            <span class="wb-nav-title">Credentials &amp; Presence</span>
-            <span class="wb-nav-desc">WebAuthn L3 prf, TPM/FIDO2 &amp; RFC 9901 SD-JWT</span>
-          </button>
-          <button
-            id="tab-home-cluster"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="home-cluster"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-home-cluster"
-          >
-            <span class="wb-nav-title">Home Cluster Topology &amp; Thermal</span>
-            <span class="wb-nav-desc">prima.cpp / rpc-server PQC mTLS ring &amp; failover</span>
-          </button>
-          <button
-            id="tab-vharness"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="vharness"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-vharness"
-          >
-            <span class="wb-nav-title">Kernel &amp; Proof Ticket Audit</span>
-            <span class="wb-nav-desc">Verus vHarness kernel, Lean 4 TAP &amp; cancel barrier</span>
-          </button>
-          <button
-            id="tab-skill-evolution-dgm"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="skill-evolution-dgm"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-skill-evolution-dgm"
-          >
-            <span class="wb-nav-title">Project LoRA &amp; Skill Evolution</span>
-            <span class="wb-nav-desc">Deletable .lora adapters, evaluator SHA &amp; DGM diffs</span>
-          </button>
-          <button
-            id="tab-shared-ground"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="shared-ground"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-shared-ground"
-          >
-            <span class="wb-nav-title">Shared Ground &amp; Causality</span>
-            <span class="wb-nav-desc">CMI gate, CausalCompose, Shared Ground &amp; Agency</span>
-          </button>
-          <button
-            id="tab-sel4-edge"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="sel4-edge"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-sel4-edge"
-          >
-            <span class="wb-nav-title">seL4 Edge Supervisor</span>
-            <span class="wb-nav-desc">Microkit Rust PD, &lt;5 ms policy halt &amp; Tier-3 gate</span>
-          </button>
-          <button
-            id="tab-omni-shadow"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="omni-shadow"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-omni-shadow"
-          >
-            <span class="wb-nav-title">Omni &amp; Shadow-State</span>
-            <span class="wb-nav-desc">Dual-head watermark, Mamba-3/Titans &amp; shadow rollback</span>
-          </button>
-          <button
-            id="tab-room-twin"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="room-twin"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-room-twin"
-          >
-            <span class="wb-nav-title">3D Room Twin &amp; Stereo AR</span>
-            <span class="wb-nav-desc">Clio/SpatialLM-0.5B twin, MIT L2 relighting &amp; XREAL Aura AR</span>
-          </button>
-          <button
-            id="tab-robotics-safety"
-            type="button"
-            class="wb-nav-btn"
-            data-tab="robotics-safety"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-robotics-safety"
-          >
-            <span class="wb-nav-title">Robotics Safety &amp; Bounds</span>
-            <span class="wb-nav-desc">SmolVLA bridge, &gt;=1000 Hz OSCBF, &lt;10 N &amp; E-STOP</span>
-          </button>
+        <nav class="wb-nav" aria-label="Workbench">
+          <div class="wb-tabs" role="tablist" aria-orientation="vertical" aria-label="Pages">
+            <button
+              id="tab-missions"
+              type="button"
+              class="wb-nav-btn active"
+              data-tab="missions"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-missions"
+              tabindex="0"
+            >
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5l1.5 1.5L8 5.5M4 13l1.5 1.5L8 12M11.5 7H20M11.5 13.5H20M11.5 19.5H17"/></svg>
+              <span class="wb-nav-words"><span class="wb-nav-title">Tasks</span></span>
+              <span id="wb-questions" class="wb-count" hidden></span>
+            </button>
+            <button
+              id="tab-memory"
+              type="button"
+              class="wb-nav-btn"
+              data-tab="memory"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-memory"
+              tabindex="-1"
+            >
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 4h11A1.5 1.5 0 0 1 19 5.5V20l-7-4-7 4V5.5A1.5 1.5 0 0 1 6.5 4z"/></svg>
+              <span class="wb-nav-words"><span class="wb-nav-title">Memory</span></span>
+            </button>
+            <button
+              id="tab-policy"
+              type="button"
+              class="wb-nav-btn"
+              data-tab="policy"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-policy"
+              tabindex="-1"
+            >
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 13.5h6L10.5 21 19 10.5h-6z"/></svg>
+              <span class="wb-nav-words"><span class="wb-nav-title">Automations</span></span>
+            </button>
+            <button
+              id="tab-xray"
+              type="button"
+              class="wb-nav-btn"
+              data-tab="xray"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-xray"
+              tabindex="-1"
+            >
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.5-5.8L4 8.5M4 4v4.5h4.5M12 8v4.5l3 1.8"/></svg>
+              <span class="wb-nav-words"><span class="wb-nav-title">Activity</span></span>
+            </button>
+          </div>
+          <details id="wb-lab" class="wb-lab">
+            <summary class="wb-nav-fold">
+              <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 3.5h5M10.5 3.5v6L5 18.5a1.5 1.5 0 0 0 1.3 2.2h11.4a1.5 1.5 0 0 0 1.3-2.2L13.5 9.5v-6M7.8 15h8.4"/></svg>
+              <span class="wb-nav-words"><span>Lab</span><span class="wb-nav-desc">19 tools for experts</span></span>
+              <svg class="i i-s fold-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
+            </summary>
+            <div class="wb-tabs" role="tablist" aria-orientation="vertical" aria-label="Lab">
+              <button
+                id="tab-audio"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="audio"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-audio"
+                tabindex="0"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Room sound</span><span class="wb-nav-desc">Audio &amp; AEC</span></span>
+              </button>
+              <button
+                id="tab-avatar"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="avatar"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-avatar"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Her stage</span><span class="wb-nav-desc">Avatar Studio</span></span>
+              </button>
+              <button
+                id="tab-extensions"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="extensions"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-extensions"
+                tabindex="-1"
+                title="Linux bwrap plugins, Vault RAG &amp; LAN sync"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Add-ons and sync</span><span class="wb-nav-desc">Extensions &amp; Sync</span></span>
+              </button>
+              <button
+                id="tab-browser"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="browser"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-browser"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Browser tools</span><span class="wb-nav-desc">Browser Tools</span></span>
+              </button>
+              <button
+                id="tab-project-graph"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="project-graph"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-project-graph"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Project history</span><span class="wb-nav-desc">Project Timeline &amp; Graph</span></span>
+              </button>
+              <button
+                id="tab-fleet"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="fleet"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-fleet"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Other assistants</span><span class="wb-nav-desc">Personal Fleet DAG</span></span>
+              </button>
+              <button
+                id="tab-tool-catalog"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="tool-catalog"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-tool-catalog"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">All her tools</span><span class="wb-nav-desc">Tool Catalog &amp; Search</span></span>
+              </button>
+              <button
+                id="tab-subworkers"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="subworkers"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-subworkers"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Helpers</span><span class="wb-nav-desc">Sub-Worker &amp; CoW Diff</span></span>
+              </button>
+              <button
+                id="tab-computer-use"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="computer-use"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-computer-use"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Working in programs</span><span class="wb-nav-desc">Computer Use &amp; Grounding</span></span>
+              </button>
+              <button
+                id="tab-vision-vpi"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="vision-vpi"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-vision-vpi"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">What she sees</span><span class="wb-nav-desc">Vision Scope &amp; Taint</span></span>
+              </button>
+              <button
+                id="tab-credentials"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="credentials"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-credentials"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Keys and proof</span><span class="wb-nav-desc">Credentials &amp; Presence</span></span>
+              </button>
+              <button
+                id="tab-home-cluster"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="home-cluster"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-home-cluster"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Several PCs, one brain</span><span class="wb-nav-desc">Home Cluster Topology &amp; Thermal</span></span>
+              </button>
+              <button
+                id="tab-vharness"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="vharness"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-vharness"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Safety proofs</span><span class="wb-nav-desc">Kernel &amp; Proof Ticket Audit</span></span>
+              </button>
+              <button
+                id="tab-skill-evolution-dgm"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="skill-evolution-dgm"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-skill-evolution-dgm"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Learning per project</span><span class="wb-nav-desc">Project LoRA &amp; Skill Evolution</span></span>
+              </button>
+              <button
+                id="tab-shared-ground"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="shared-ground"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-shared-ground"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">What we agreed on</span><span class="wb-nav-desc">Shared Ground &amp; Causality</span></span>
+              </button>
+              <button
+                id="tab-sel4-edge"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="sel4-edge"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-sel4-edge"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Emergency brake</span><span class="wb-nav-desc">seL4 Edge Supervisor</span></span>
+              </button>
+              <button
+                id="tab-omni-shadow"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="omni-shadow"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-omni-shadow"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Trial runs</span><span class="wb-nav-desc">Omni &amp; Shadow-State</span></span>
+              </button>
+              <button
+                id="tab-room-twin"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="room-twin"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-room-twin"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Room in 3D</span><span class="wb-nav-desc">3D Room Twin &amp; Stereo AR</span></span>
+              </button>
+              <button
+                id="tab-robotics-safety"
+                type="button"
+                class="wb-nav-btn"
+                data-tab="robotics-safety"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-robotics-safety"
+                tabindex="-1"
+              >
+                <span class="wb-nav-words"><span class="wb-nav-title">Robots</span><span class="wb-nav-desc">Robotics Safety &amp; Bounds</span></span>
+              </button>
+            </div>
+          </details>
         </nav>
       </aside>
-
       <div class="wb-content">
         <header class="wb-header">
-          <div>
-            <h1 id="wb-title">Missions</h1>
-            <p id="wb-subtitle" class="wb-subtitle">Loading workbench state…</p>
+          <div class="wb-heading">
+            <h1 id="wb-title">Tasks</h1>
+            <p id="wb-subtitle" class="wb-subtitle">Loading.</p>
+            <p id="wb-expert" class="wb-expert" hidden></p>
           </div>
           <div class="wb-actions">
             <span id="wb-coach-status" class="badge" hidden>Coach idle</span>
-            <span id="wb-status" class="wb-status" role="status" aria-live="polite">Ready</span>
-            <button id="wb-refresh" type="button" class="btn-primary" aria-label="Refresh workbench data">Refresh</button>
+            <span id="wb-status" class="wb-status" role="status" aria-live="polite"></span>
+            <button id="wb-new-task" type="button" class="btn"><svg class="i i-s" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
+            <button id="wb-refresh" type="button" class="icon-btn" aria-label="Read everything again" title="Read everything again"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.5-5.8L20 8.5M20 4v4.5h-4.5"/></svg></button>
           </div>
         </header>
-
-        <main class="wb-main" aria-label="Workbench Content">
+        <main class="wb-main" aria-label="Workbench">
           <section id="panel-missions" class="wb-panel" role="tabpanel" aria-labelledby="tab-missions" tabindex="0"></section>
           <section id="panel-memory" class="wb-panel" role="tabpanel" aria-labelledby="tab-memory" tabindex="0" hidden></section>
           <section id="panel-policy" class="wb-panel" role="tabpanel" aria-labelledby="tab-policy" tabindex="0" hidden></section>
@@ -333,6 +350,11 @@
           <section id="panel-room-twin" class="wb-panel" role="tabpanel" aria-labelledby="tab-room-twin" tabindex="0" hidden></section>
           <section id="panel-robotics-safety" class="wb-panel" role="tabpanel" aria-labelledby="tab-robotics-safety" tabindex="0" hidden></section>
         </main>
+        <div id="wb-away" class="notice is-problem wb-away" role="status" hidden>
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5l8.5 15h-17zM12 10.5v4M12 17h.01"/></svg>
+          <p>Her background service does not answer right now. What you see is from before, and she may not say your reminders until it is back.</p>
+          <button id="wb-away-again" type="button" class="btn">Try again</button>
+        </div>
       </div>
     </div>
 

@@ -4,7 +4,8 @@
  * and `ruleAudit`. The lists of private apps, private-window titles and banking sites
  * live here only; `tests/privacyListsAgree.test.ts` fails when a consumer decides
  * differently from `isPrivateAppName`, `isPrivateWindowTitle`, `isBankingWindowTitle`
- * or `isBankingUrl`.
+ * or `isBankingUrl`. Those judge text that mentions a site. Whether a browser that is at an
+ * address shows a bank is another question, with a longer list: `isBankPage` in `bankingSites.ts`.
  */
 
 /** Matched as substrings, in a program's name and in any text. */
@@ -97,11 +98,33 @@ function escapeRegExpSource(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** As browsers put it into the titles of such windows, in the languages they come in most. */
 export const CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS: readonly string[] = [
   "private browsing",
   "private window",
   "incognito",
   "inprivate",
+  "inkognito",
+  "privater modus",
+  "navigation privée",
+  "navegación privada",
+  "incógnito",
+  "navigazione anonima",
+  "navegação privativa",
+  "navegação privada",
+  "navegação anônima",
+  "navegação anónima",
+  "privénavigatie",
+  "tryb prywatny",
+  "przeglądanie prywatne",
+  "privat surfning",
+  "gizli gezinti",
+  "gizli pencere",
+  "приватный просмотр",
+  "приватний перегляд",
+  "инкогнито",
+  "시크릿 모드",
+  "사생활 보호 모드",
   "プライベート",
   "シークレット",
   "隐私",
@@ -116,7 +139,11 @@ export const CANONICAL_PRIVATE_WINDOW_TITLE_RE = new RegExp(
 
 /** Titles of sign-in and secret-entry windows: not kept by the screen watch. */
 const SECRET_ENTRY_WINDOW_TITLE_SOURCE =
-  "\\bpass(?:word|phrase|wort|code)s?\\b|パスワード|密码|密碼|\\bsign[ -]?in\\b|\\blog[ -]?in\\b|\\b2fa\\b|verification code|recovery (?:key|phrase|code)|seed phrase";
+  "\\bpass(?:word|phrase|wort|code)s?\\b|パスワード|密码|密碼|\\bsign[ -]?in\\b|\\blog[ -]?in\\b|\\b2fa\\b|verification code|recovery (?:key|phrase|code)|seed phrase" +
+  // "Password" in other languages, and "sign in" where a title has it as a part of its own
+  // ("Anmelden – Google Konten"): in a sentence it may be about a course or a car.
+  "|mot de passe|contraseña|\\bsenha\\b|wachtwoord|hasło|lösenord|şifre|пароль|비밀번호" +
+  "|(?:^|[-–—|:·] ?)(?:anmelden|einloggen|se connecter|connexion|iniciar sesi[oó]n|accedi|accesso|iniciar sess[aã]o|fazer login|inloggen|zaloguj się|logowanie|logga in|giriş yap|oturum aç|войти|вход|увійти|로그인|ログイン|サインイン|登录|登入)(?= ?(?:$|[-–—|:·]))";
 
 export const CANONICAL_SENSITIVE_WINDOW_TITLE_RE = new RegExp(
   `${CANONICAL_PRIVATE_WINDOW_TITLE_RE.source}|${SECRET_ENTRY_WINDOW_TITLE_SOURCE}`,
@@ -203,12 +230,46 @@ export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
 export const CANONICAL_BANKING_HOST_LABEL_RE =
   /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
 
+/** File endings that no site can have, as they are not top-level domains: `bank.ts` is a file. */
+const FILE_ONLY_ENDINGS: ReadonlySet<string> = new Set(
+  `7z adoc apk asm asp aspx astro avif bak bash bat bib bin bmp bz2 c cairo cbl cfg cgi cjs class clj
+  cljs cmd cob conf cpp crdownload cs cshtml csproj css csv cts cxx dart dat db deb dll dmg dockerfile
+  doc docx dylib edn ejs elm eml env epub erl ex exe exs flac fs fsx gif go gql gradle graphql groovy
+  gz h hcl heic hpp hs htm html ico ics ini ipa ipynb iso jar java jl jpeg jpg js json json5 jsonc
+  jsonl jsp jsx key kt kts less lnk lock log lua m4a mdx mjs mkv move mp3 mp4 msg mt940 mts nim
+  numbers ods odp odt ofx ogg old onnx opus orig otf out pages parquet part pas patch pdf php pkl plist
+  png ppt pptx prisma proto ps1 psd psm1 qbo qif r rar razor rb rej resx rpm rst rtf rtfd sass scala
+  scss sln sol sql sqlite sqlite3 sum svelte svg swift swp tar tex tfvars tgz tif tiff tmp toml torrent
+  ts tsv tsx ttf txt vb vbs vcf vue vy wasm wav webm webmanifest webp woff woff2 xaml xls xlsm xlsx
+  xml xsd xz yaml yml zig zsh zst`.split(/\s+/),
+);
+
+/**
+ * `bank.py`, `banking.md` or `bank.spec.rs`: endings that are both a kind of file and a real
+ * top-level domain.
+ */
+const FILE_OR_SITE_NAME_RE =
+  /^(?:[^.]+\.)(?:(?:bench|conf|config|d|e2e|example|fixture|min|mock|spec|stub|test|tests|unit)\.)?(?:cc|md|mov|py|rs|sh|tf|zip)$/;
+
+/**
+ * True for the name of a file, as far as a name alone tells: `host` as picked out of `text`. With a
+ * scheme or a path after it, it is an address, whatever it ends in.
+ */
+export function isFileName(host: string, text: string): boolean {
+  // A dot at the end is that of the sentence.
+  const name = trimTrailingDots(host);
+  const clean = trimTrailingDots(text.trim().toLowerCase());
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(clean)) return false;
+  if (FILE_ONLY_ENDINGS.has(name.slice(name.lastIndexOf(".") + 1))) return true;
+  return FILE_OR_SITE_NAME_RE.test(name) && clean === name;
+}
+
 /**
  * `host` without the dots at its end. In place of `replace(/(?<!\.)\.+$/, "")`, which is tried from each
  * dot of a run that does not reach the end, and so costs the square of the run: a URL's host is
  * outside text, and can hold thousands.
  */
-function trimTrailingDotsLocal(host: string): string {
+export function trimTrailingDots(host: string): string {
   let end = host.length;
   while (end > 0 && host[end - 1] === ".") end -= 1;
   return end === host.length ? host : host.slice(0, end);
@@ -274,7 +335,7 @@ const PUBLIC_NON_BANKING_SUBDOMAIN_LABELS = new Set([
   "ir",
 ]);
 
-function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boolean {
+export function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boolean {
   if (!host.endsWith(`.${bankingDomain}`)) return false;
   const prefix = host.slice(0, -(bankingDomain.length + 1));
   if (!prefix) return false;
@@ -287,9 +348,13 @@ function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boo
   );
 }
 
-export function isBankingHostname(rawHost: string): boolean {
-  const host = trimTrailingDotsLocal(rawHost.trim().toLowerCase());
-  if (!host) return false;
+/**
+ * True for a bank's hostname. Pass `text` when the name was picked out of it: a name that stands
+ * there alone, with no scheme or path, may be a file (`bank.py`) rather than an address.
+ */
+export function isBankingHostname(rawHost: string, text = ""): boolean {
+  const host = trimTrailingDots(rawHost.trim().toLowerCase());
+  if (!host || isFileName(host, text)) return false;
   if (CANONICAL_BANKING_HOST_LABEL_RE.test(host)) return true;
   return CANONICAL_BANKING_DOMAINS.some((domain) => {
     if (host === domain) return true;
@@ -511,7 +576,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     if (atIdx >= 0) {
       hostRaw = hostWithAt.slice(atIdx + 1);
     }
-    const host = trimTrailingDotsLocal(safePercentDecodeLocal(hostRaw).toLowerCase());
+    const host = trimTrailingDots(safePercentDecodeLocal(hostRaw).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const afterScheme = (
@@ -536,7 +601,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     const hostPortMatch = hostPort.startsWith("[")
       ? /^(\[[^\]]+\])(?::\d+\.*)?$/.exec(hostPort)
       : /^([^:]+?)(?::\d+\.*)?$/.exec(hostPort);
-    const host = trimTrailingDotsLocal((hostPortMatch?.[1] ?? hostPort).toLowerCase());
+    const host = trimTrailingDots((hostPortMatch?.[1] ?? hostPort).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   }
 }
@@ -547,7 +612,7 @@ export function extractHostnameFromUrlLike(rawUrl: string): string | null {
 
 export function isBankingUrl(rawUrl: string): boolean {
   const host = extractHostnameFromUrlLike(rawUrl);
-  return host !== null && isBankingHostname(host);
+  return host !== null && isBankingHostname(host, rawUrl);
 }
 
 const SENSITIVE_MODAL_TITLE_RE =

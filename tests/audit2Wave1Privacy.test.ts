@@ -25,6 +25,7 @@ import { buildWorktreeBubblewrapArgsForTest } from "../src/core/missions.ts";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import { Recall } from "../src/core/recall.ts";
+import { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
 import { evaluateShadowToolCall, ShadowIfcTracker } from "../src/core/shadowIfc.ts";
 import { maskBlackRectsOnPng, scaleHiDpiWindowCrop } from "../src/core/sight.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -32,6 +33,7 @@ import { buildCloudCascadeRpcHandlers } from "../src/daemon/handlers/cloudCascad
 import { createProjectGraphHandlers } from "../src/daemon/handlers/projectGraphHandlers.ts";
 import { buildSyncConnectorsRpcHandlers } from "../src/daemon/handlers/syncConnectorsRpc.ts";
 import {
+  loadBrainHistory,
   previewBrainConversationErasure,
   purgeBrainConversationForErasure,
   saveBrainHistory,
@@ -468,7 +470,9 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
           isSessionLocalOnly: () => false,
         },
         config: { value: { character: { userAddress: "" } } },
+        historyFile: join(root, "conversation.json"),
       },
+      toldAsleep: [],
       exchangeTaints: [
         { outsideText: false, visualTaint: false },
         { outsideText: false, visualTaint: false },
@@ -477,6 +481,28 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       visualTaint: null,
       sessionReadLocalOnly: false,
       turnsBegun: 0,
+      conversationsStarted: 0,
+      savedTasks: new SavedTaskJournal(),
+      ownerWordsThisConversation: [
+        { words: `Hello about ${CANARY}`, turn: 1 },
+        { words: "Keep this unrelated turn", turn: 2 },
+      ],
+      lastTurnOwnWords: null,
+      requestOwnWords: "",
+      backlog: [],
+      saidBefore: undefined,
+      lastTurnRecord: null,
+      pendingOffer: null,
+      turnAsk: null,
+      replyText: "",
+      turnTools: [],
+      tracedCalls: [],
+      sessionReadReceipts: [],
+      lastTurnReceipts: [],
+      knownAddresses: new Set<string>(),
+      deferredCatalog: { forgetTools: () => undefined },
+      lastStanceEvaluation: null,
+      lastChaperoneEvaluation: null,
       held: false,
       saveChain: Promise.resolve(),
       hold: async () => undefined,
@@ -484,6 +510,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       interrupt: () => undefined,
       whenIdle: async () => undefined,
       loadSavedConversationOnce: async () => undefined,
+      loadHistory: () => loadBrainHistory(brainRuntime as never),
       getSessionPrivacyState: () => ({ lanOwnerHandoffBlocked: false }),
       getHistoryDocument: () => convDoc,
       saveHistory: () => saveBrainHistory(brainRuntime as never),
@@ -530,6 +557,9 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
     expect(execRes.receipt.surfaces.companionState?.purgedCount).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(liveHistory)).not.toContain(CANARY);
     expect(JSON.stringify(liveHistory)).toContain("Keep this unrelated turn");
+    expect(brainRuntime.ownerWordsThisConversation.map((entry) => entry.words)).toEqual([
+      "Keep this unrelated turn",
+    ]);
     const decryptedConv = (await convDoc.read()) ?? "";
     expect(decryptedConv).not.toContain(CANARY);
     expect(decryptedConv).toContain("Keep this unrelated turn");
@@ -833,6 +863,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       getDistributedFabric: () => null,
       getManagedLlamaServer: () => null,
       getEffectiveInferenceLocality: () => ({ leavesMachine: false }),
+      fasterReplies: { buildRpcHandlers: () => ({}), removeWithoutBrain: async () => {} },
     } as never);
 
     await expect(

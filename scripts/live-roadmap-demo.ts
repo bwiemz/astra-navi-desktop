@@ -52,11 +52,8 @@ import { promisify } from "node:util";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { AttentionArbiter } from "../src/core/attention.ts";
 import { parseBuildLogOutput } from "../src/core/buildWatcher.ts";
-import {
-  foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
-  type FoldableWireMessage,
-} from "../src/core/contextFolding.ts";
+import { foldWireSubTrajectories, type FoldableWireMessage } from "../src/core/contextFolding.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import {
   CONFIDENCE_ABSTAIN_MARKER,
   ConformalCalibrationStore,
@@ -85,6 +82,7 @@ import {
   scrubAudioBuffer,
   validateAndBuildOmniAudioInput,
 } from "../src/core/omniAudioInput.ts";
+import { trustPinned, type OneCertificate } from "../src/core/pinnedCertificate.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   CpuSpanVerifier,
@@ -1017,6 +1015,7 @@ function freeLoopbackPort(): Promise<number> {
 
 function httpsLoopbackJson(
   port: number,
+  trust: OneCertificate,
   path: string,
   options: { method?: string; token?: string; session?: string; body?: unknown } = {},
 ): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -1028,7 +1027,7 @@ function httpsLoopbackJson(
         port,
         path,
         method: options.method ?? "GET",
-        rejectUnauthorized: false,
+        ...trust,
         agent: false,
         headers: {
           ...(payload !== undefined
@@ -1063,6 +1062,7 @@ function httpsLoopbackJson(
 
 function openLoopbackPhoneSse(
   port: number,
+  trust: OneCertificate,
   token: string,
   session: string,
 ): { events: Record<string, unknown>[]; ready: Promise<void>; close: () => void } {
@@ -1077,7 +1077,7 @@ function openLoopbackPhoneSse(
       port,
       path: "/events",
       method: "GET",
-      rejectUnauthorized: false,
+      ...trust,
       agent: false,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -3064,15 +3064,22 @@ async function main(): Promise<void> {
           await reach.setStation(true);
           const station = reach.station;
           assert(station, "Local Station HTTPS server must be running");
+          const trust = await trustPinned({
+            host: "127.0.0.1",
+            port: stationPort,
+            pin: Buffer.from((station.fingerprint() ?? "").replaceAll(":", ""), "hex"),
+            who: "the local Station",
+            timeoutMs: 10_000,
+          });
           await station.setAccount("captain", "astra-live-buildwatch-passphrase");
           const { code } = station.beginPairing();
-          const paired = await httpsLoopbackJson(stationPort, "/pair", {
+          const paired = await httpsLoopbackJson(stationPort, trust, "/pair", {
             method: "POST",
             body: { code, name: "Live Demo Phone" },
           });
           const phoneToken = String(paired.json["token"] ?? "");
           assert(phoneToken.length > 0, "Expected paired phone bearer token");
-          const signed = await httpsLoopbackJson(stationPort, "/sign-in", {
+          const signed = await httpsLoopbackJson(stationPort, trust, "/sign-in", {
             method: "POST",
             token: phoneToken,
             body: { username: "captain", password: "astra-live-buildwatch-passphrase" },
@@ -3080,7 +3087,7 @@ async function main(): Promise<void> {
           const phoneSession = String(signed.json["session"] ?? "");
           assert(phoneSession.length > 0, "Expected paired phone session");
 
-          const sse = openLoopbackPhoneSse(stationPort, phoneToken, phoneSession);
+          const sse = openLoopbackPhoneSse(stationPort, trust, phoneToken, phoneSession);
           try {
             await sse.ready;
             const tracker = harness.daemon.getLongBuildTracker();

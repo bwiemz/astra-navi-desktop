@@ -27,7 +27,7 @@ import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
 /**
- * Handles inline Approve / Decline notification and widget actions over certificate-pinned LAN/Mesh
+ * Handles the "Allow once" and "Don't allow" buttons of a notification over certificate-pinned LAN/Mesh
  * TLS via POST /approve.
  *
  * Security & R-5 step-up behavior:
@@ -37,7 +37,7 @@ import org.json.JSONObject;
  *   biometric notification (Android 15 safe from background receiver) that opens MainActivity to
  *   run BiometricPrompt -> POST /unlock -> retry POST /approve cleanly!
  * - On 403 { error: "pc-only-approval" }: NEVER bypasses; marks approval pcOnly in store, refreshes
- *   widgets (disabling remote one-tap Approve), and posts an "Approve on PC only" notice.
+ *   widgets and posts a notice that this one is answered at the PC.
  */
 public final class ApprovalActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraApproval";
@@ -90,6 +90,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         }
         if (!intent.hasExtra(EXTRA_ALLOW)) return;
         final boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+        // Before Android 12 a button works on a locked phone too: whoever holds it must not say yes.
+        if (allow && Notices.isLocked(context)) {
+            showToast(context, R.string.approval_toast_unlock_first);
+            return;
+        }
         final int notifyId = intent.getIntExtra(EXTRA_NOTIFY_ID, 0);
         final String approvalTokenRaw = intent.getStringExtra(EXTRA_APPROVAL_TOKEN_JSON);
 
@@ -309,8 +314,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                             verifyIntent,
                             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification notif =
-                    new Notification.Builder(context, AlertPollerService.CHANNEL_ID)
-                            .setSmallIcon(R.mipmap.ic_launcher)
+                    Notices.builder(context, AlertPollerService.CHANNEL_ID)
                             .setContentTitle(
                                     context.getString(R.string.biometric_stepup_notif_title))
                             .setContentText(
@@ -352,8 +356,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         open,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notif =
-                new Notification.Builder(context, AlertPollerService.CHANNEL_ID)
-                        .setSmallIcon(R.mipmap.ic_launcher)
+                Notices.builder(context, AlertPollerService.CHANNEL_ID)
                         .setContentTitle(context.getString(R.string.approval_pc_only_title))
                         .setContentText(body)
                         .setStyle(new Notification.BigTextStyle().bigText(body))
@@ -364,12 +367,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
     }
 
     private static void ensureAlertChannel(Context context, NotificationManager nm) {
-        if (nm.getNotificationChannel(AlertPollerService.CHANNEL_ID) != null) return;
         NotificationChannel channel =
                 new NotificationChannel(
                         AlertPollerService.CHANNEL_ID,
                         context.getString(R.string.alerts_channel_name),
-                        NotificationManager.IMPORTANCE_HIGH);
+                        NotificationManager.IMPORTANCE_DEFAULT);
         channel.setDescription(context.getString(R.string.alerts_channel_desc));
         nm.createNotificationChannel(channel);
     }
@@ -378,7 +380,7 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
         if (context == null) return;
         final Context appCtx = context.getApplicationContext();
         new Handler(Looper.getMainLooper())
-                .post(() -> Toast.makeText(appCtx, resId, Toast.LENGTH_SHORT).show());
+                .post(() -> Toast.makeText(appCtx, resId, Toast.LENGTH_LONG).show());
     }
 
     private static boolean canPostNotifications(Context context) {

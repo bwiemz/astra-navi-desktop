@@ -1115,10 +1115,10 @@ describe("R7 Interaction & Accessibility — Tier 2 Boundary & Negative Cases", 
     expect(html).toMatch(/id="log-list"[^>]*aria-live="off"/);
     expect(html).toMatch(/id="reply-aloud"[^>]*aria-live="polite"/);
     expect(html).toMatch(
-      /id="ai-report-dialog"[^>]*role="dialog"[^>]*aria-label="Report AI Output"/,
+      /id="ai-report-dialog"[^>]*role="dialog"[^>]*aria-label="Report a reply"/,
     );
 
-    for (const btnId of ["tb-ptt", "tb-avatar-only", "tb-click-through", "tb-hands-off"] as const) {
+    for (const btnId of ["tb-avatar-only", "tb-click-through", "tb-hands-off"] as const) {
       const btnPattern = new RegExp(
         `id="${btnId}"[^>]*title="[^"]+"[^>]*aria-pressed="(?:true|false)"`,
       );

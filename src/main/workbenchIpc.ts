@@ -39,6 +39,7 @@ import type { RoomTwinController } from "../daemon/handlers/roomTwinHandlers.ts"
 import type { RoboticsSafetyController } from "../daemon/handlers/roboticsSafetyHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
+import { DEFAULT_PAGE_LOOK, pageGroundColour } from "../shared/appearance.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createComputerUseIpc } from "./computerUseIpc.ts";
@@ -49,6 +50,7 @@ import { createSubWorkerCowIpc } from "./subWorkerCowIpc.ts";
 import { createToolCatalogIpc } from "./toolCatalogIpc.ts";
 import { createHardwareAuthConciergeIpc } from "./hardwareAuthConciergeIpc.ts";
 import { createHomeClusterIpc } from "./homeClusterIpc.ts";
+import { createEverydayIpc, type EverydayIpcDeps } from "./everydayIpc.ts";
 import { createDurableHtnIpc } from "./durableHtnIpc.ts";
 import { createVHarnessIpc } from "./vharnessIpc.ts";
 import { createProjectLoraDgmIpc } from "./projectLoraDgmIpc.ts";
@@ -57,6 +59,7 @@ import { createSel4EdgeIpc } from "./sel4EdgeIpc.ts";
 import { createOmniShadowIpc } from "./omniShadowIpc.ts";
 import { createRoomTwinIpc } from "./roomTwinIpc.ts";
 import { createRoboticsSafetyIpc } from "./roboticsSafetyIpc.ts";
+import type { PageLookController } from "./pageLook.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -127,8 +130,12 @@ export interface WorkbenchDeps {
   repairClock?: RepairClock;
   /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
   codeFixCall?: MissionControlDeps["codeFixCall"];
+  /** Her daemon's RPCs for reminders, watches, activity and answers to a task's question. */
+  everydayCall?: EverydayIpcDeps["everydayCall"];
   /** True while her daemon runs inside the app: the card offers Restart now only then. */
   daemonEmbedded?(): boolean;
+  /** Appearance and text size of the app's pages. */
+  pageLook?: PageLookController;
   /** Quits the app cleanly and starts it again (the card's Restart now, once her code built). */
   relaunchApp?(): void;
 }
@@ -141,6 +148,8 @@ export interface WorkbenchController {
   activeTab(): WorkbenchTab;
   /** Tells the open page her repair log changed, so its Repair log card reads it again. */
   repairsChanged(): void;
+  /** Tells the open page that a task or a question changed, so it reads them again. */
+  workChanged(): void;
 }
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
@@ -336,6 +345,15 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     isAuthorizedSender: fromWorkbenchWindow,
   });
 
+  const everydayIpc = createEverydayIpc({
+    everydayCall: deps.everydayCall,
+    isAuthorizedSender: fromWorkbenchWindow,
+  });
+
+  function tell(channel: string): void {
+    if (wbWindow && !wbWindow.isDestroyed() && pageReady) wbWindow.webContents.send(channel);
+  }
+
   function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
     win.webContents.send("workbench:select-tab", tab);
   }
@@ -357,7 +375,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
       minHeight: 560,
       show: false,
       autoHideMenuBar: true,
-      backgroundColor: "#0f172a",
+      backgroundColor: deps.pageLook?.ground() ?? pageGroundColour(DEFAULT_PAGE_LOOK, true),
       title: "Astra Navi — Workbench",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/workbench.cjs"),
@@ -405,6 +423,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     omniShadowIpc.registerIpc();
     roomTwinIpc.registerIpc();
     roboticsSafetyIpc.registerIpc();
+    everydayIpc.registerIpc();
   }
 
   return {
@@ -413,10 +432,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     registerIpc,
     fromWorkbenchWindow,
     activeTab: () => currentTab,
-    repairsChanged: () => {
-      if (wbWindow && !wbWindow.isDestroyed() && pageReady) {
-        wbWindow.webContents.send("workbench:repairs-changed");
-      }
-    },
+    repairsChanged: () => tell("workbench:repairs-changed"),
+    workChanged: () => tell("workbench:work-changed"),
   };
 }

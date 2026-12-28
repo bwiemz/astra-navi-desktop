@@ -17,6 +17,7 @@ import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { classifyCompanionTransport, Station } from "../src/core/station.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 interface HttpReply {
   status: number;
@@ -70,7 +71,7 @@ function call(
         method,
         path,
         headers,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -132,7 +133,7 @@ function openSse(
         "X-Session": session,
         Accept: "text/event-stream",
       },
-      rejectUnauthorized: false,
+      ...trustedOn(port),
     },
     (res) => {
       resolveStatus(res.statusCode ?? 0);
@@ -297,6 +298,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -409,6 +411,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
         state: "away",
         source: "combined",
         deviceName: "Pixel 9",
+        // Sent by some apps, and not kept.
         bssidHash: "a".repeat(64),
         timestamp: Date.now(),
       },
@@ -417,6 +420,11 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(awayRes.json["action"]).toBe("lock-dry-run");
     expect(awayRes.json["locked"]).toBe(true);
     expect((awayRes.json["lockAudit"] as Record<string, unknown>)["command"]).toBe("loginctl");
+    const presence = await call(port, "GET", "/api/phone/presence", { token });
+    expect(presence.status).toBe(200);
+    expect(presence.json).toMatchObject({ state: "away", source: "combined", deviceName: "Pixel 9" });
+    expect(presence.json).not.toHaveProperty("bssidHash");
+    expect(JSON.stringify(presence.json)).not.toContain("a".repeat(64));
 
     const homeRes = await call(port, "POST", "/api/phone/presence", {
       token,
@@ -577,6 +585,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -846,6 +855,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -1082,6 +1092,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
       onStop: () => undefined,
     });
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -1206,6 +1217,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
       onStop: () => undefined,
     });
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -1226,10 +1238,10 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(csp).not.toContain("unsafe-inline");
     expect(pwaRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
     expect(pwaRes.text).toContain('id="mesh-card"');
-    expect(pwaRes.text).toContain('id="reconnect"');
+    expect(pwaRes.text).toContain('id="retry"');
     expect(pwaRes.text).toContain('id="handoff-live-badge"');
     expect(pwaRes.text).toContain('id="handoff-blocked-notice"');
-    expect(pwaRes.text).toContain('id="stepup-badge"');
+    expect(pwaRes.text).toContain('id="stepup-sheet"');
 
     // Pair owner + household member
     const ownerPair = await call(port, "POST", "/pair", {

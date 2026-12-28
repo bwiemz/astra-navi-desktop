@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fixed ids for what a screen keeps when it is drawn again (typed words, scroll place). -->
+    <item name="page_scroll" type="id" />
+    <item name="field_address" type="id" />
+    <item name="field_print" type="id" />
+    <item name="field_code" type="id" />
+    <item name="field_wifi" type="id" />
+    <item name="field_bluetooth" type="id" />
+    <item name="field_search" type="id" />
+    <item name="field_message" type="id" />
+    <item name="card_found" type="id" />
+</resources>

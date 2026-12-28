@@ -185,6 +185,8 @@ export interface SleepTimeDistillerRawOutput {
 /** Optional strictly local-only LLM callback invoked during idle/AC/thermal-safe sleep-time windows. */
 export type SleepTimeDistillerFn = (
   cleanTurns: readonly SleepTimeDistillerTurnInput[],
+  /** Stops the model; the pass does not wait for it. */
+  signal?: AbortSignal,
 ) => Promise<SleepTimeDistillerRawOutput | null>;
 
 interface CleanCheckRecord {
@@ -251,7 +253,7 @@ function trimMultilingualValue(raw: string): string {
     .replace(/\s+/g, " ")
     .trim();
   // Strip trailing Japanese/Chinese/English sentence punctuation and polite endings
-  cleaned = cleaned.replace(/(?:です|だよ|だね|ですよ|ます|ね|よ|だ|的|吧|哦|呢|呀|了)+$/u, "").trim();
+  cleaned = cleaned.replace(/(?:です|ます|[ねよだ的吧哦呢呀了])+$/u, "").trim();
   while (cleaned.length > 0 && ".!?;:,。！？；：、」』\"')".includes(cleaned[cleaned.length - 1] ?? "")) {
     cleaned = cleaned.slice(0, -1).trim();
   }

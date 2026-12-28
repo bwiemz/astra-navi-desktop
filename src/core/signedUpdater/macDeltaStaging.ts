@@ -12,6 +12,7 @@ import {
   type UpdateFloorStore,
 } from "../signedRuntimeManifest.ts";
 import type { ManagedDistributionChannel } from "../updateCheck.ts";
+import { findUpdateRollback } from "../updateFloor.ts";
 import { isPrereleaseVersion, safeStagedFilename } from "./helpers.ts";
 import { DeltaFallbackAuditEventSchema, MAX_DELTA_FALLBACK_HISTORY } from "./schemas.ts";
 import type {
@@ -88,11 +89,19 @@ export async function runStageMacBinaryDeltaUpdate(
     };
   }
   const { feed } = verifiedFeed;
-  if (floorState && feed.sequenceNumber < floorState.sequenceNumber) {
+  // The feed is signed by the release key and carries no weekly timestamp of its own.
+  const rollback = floorState
+    ? findUpdateRollback(
+        floorState,
+        { version: feed.version, rootSequenceNumber: feed.sequenceNumber },
+        state.currentVersion,
+      )
+    : null;
+  if (rollback) {
     return {
       ok: false,
-      code: "SEQUENCE_ROLLBACK",
-      reason: `Refused macOS delta feed sequenceNumber ${feed.sequenceNumber} below sealed floor ${floorState.sequenceNumber}.`,
+      code: rollback.code,
+      reason: `macOS delta feed: ${rollback.reason}`,
       fallbackTriggered: false,
       fallbackAudit: null,
     };

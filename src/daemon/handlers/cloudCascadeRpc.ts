@@ -36,8 +36,10 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 import type {
   CloudCascadeController,
   CloudCascadeHandlerDeps,
-  RecallModelStatus,
 } from "./cloudCascadeHandlers.ts";
+import { buildBrainDownloadRpcHandlers } from "./brainDownloadRpc.ts";
+import type { RecallModelStatus } from "./helperModelDownloads.ts";
+import type { FasterRepliesController } from "./fasterReplies.ts";
 import {
   isValidOpenAiPreset,
   isValidProviderKind,
@@ -62,6 +64,7 @@ export interface CloudCascadeRpcContext {
   recallModelStatus: () => RecallModelStatus;
   allowRecallModelDownload: (options?: { wait?: boolean }) => Promise<RecallModelStatus>;
   helperModelStatus: () => HelperModelStatus[];
+  fasterReplies: Pick<FasterRepliesController, "brainRemoved">;
   allowHelperModelDownload: (
     keys: readonly HelperModelKey[],
     options?: { wait?: boolean },
@@ -87,6 +90,7 @@ export function buildCloudCascadeRpcHandlers(
     allowRecallModelDownload,
     helperModelStatus,
     allowHelperModelDownload,
+    fasterReplies,
     setForcedOffline,
     runHybrid,
   } = ctx;
@@ -180,12 +184,14 @@ export function buildCloudCascadeRpcHandlers(
       const id = typeof params["id"] === "string" ? params["id"].trim() : "";
       if (!id) throw new Error('models.custom.remove requires "id".');
       const wasActive = deps.config.value.customBrain.activeCustomBrainId === id;
+      const brainPath = deps.config.value.customBrain.models.find((m) => m.id === id)?.localPath;
       const result = await customBrainManager.remove(id, {
         deleteFiles: params["deleteFiles"] === true,
       });
       if (result.removed && wasActive) {
         await applyActivatedCustomBrain(null);
       }
+      if (result.deletedFiles && brainPath) await fasterReplies.brainRemoved(brainPath);
       const ipcServer = deps.getIpcServer();
       ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
       ipcServer?.broadcastEvent("presence:changed", {});
@@ -472,6 +478,7 @@ export function buildCloudCascadeRpcHandlers(
       deps.onRouteChanged?.();
       return { removed };
     },
+    ...buildBrainDownloadRpcHandlers(deps.getEngine),
     "model.recall.status": () => recallModelStatus(),
     "model.recall.allow": () => allowRecallModelDownload(),
     "model.helper.status": () => ({ models: helperModelStatus() }),

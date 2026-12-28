@@ -28,6 +28,11 @@ export interface TtcRouteInput {
   emptyRetry?: boolean;
   /** Tool names offered to the model for this turn. */
   offeredToolNames?: readonly string[];
+  /**
+   * True for a message that only chats (`smallTalk.ts`) and names nothing a tool does. That tools
+   * for large tasks are on offer, as they are in every turn, then is no reason to think.
+   */
+  smallTalk?: boolean;
   /** Count of domain tools explicitly matched beyond everyday core tools. */
   matchedToolCount?: number;
   /** True when the turn carries attached images or active visual/screen inspection input. */
@@ -485,9 +490,9 @@ export function routeTestTimeCompute(input: TtcRouteInput): TtcRouteDecision {
     input.priorUncertaintyScore >= 0.55;
 
   const matchedTools = Math.max(0, Math.trunc(input.matchedToolCount ?? 0));
-  const hasComplexOrchestrationTool = (input.offeredToolNames ?? []).some((name) =>
-    COMPLEX_ORCHESTRATION_TOOLS.has(name),
-  );
+  const hasComplexOrchestrationTool =
+    input.smallTalk !== true &&
+    (input.offeredToolNames ?? []).some((name) => COMPLEX_ORCHESTRATION_TOOLS.has(name));
   const externalUrlInPrompt = EXTERNAL_URL_IN_PROMPT_RE.test(rawText);
 
   let score = 0.08;
@@ -758,6 +763,14 @@ export class Slot0ThinkingFlushGuard {
   selectSlotForStatelessVerifier(parallelSlots: number): number {
     if (parallelSlots >= 3) return parallelSlots - 1;
     return parallelSlots >= 2 ? 1 : 0;
+  }
+
+  /**
+   * Something else took slot 0, or the server cleared it to make room, so the next step there
+   * reads everything again whatever its thinking mode is. That says nothing about the template.
+   */
+  noteSlot0Replaced(): void {
+    this.lastSlot0CacheN = null;
   }
 
   /** Observes a completed step's real server `timings.cache_n` and `prompt_n`. Returns true if slot-0 flushed. */

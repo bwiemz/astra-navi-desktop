@@ -17,6 +17,7 @@ import { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import type { MemoryV7SnapshotView } from "../../../src/shared/v71MemoryIpc.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.1 Track 2 Dual-Mode Live Electron 45 CDP & Headless Daemon E2E Proof
@@ -529,6 +530,7 @@ describe("Phase v7.1 Track 2 Dual-Mode E2E: Settings Memory, Skills & Visual His
         if (!settingsWs) throw new Error("Missing Settings CDP websocket URL");
         settingsCdp = await LoopbackCdpClient.connect(settingsWs);
 
+        await openSettingsPages(settingsCdp, "stores");
         // Wait for ESM hydration before clicking any control!
         await settingsCdp.waitFor<boolean>(
           `Boolean(
@@ -543,13 +545,11 @@ describe("Phase v7.1 Track 2 Dual-Mode E2E: Settings Memory, Skills & Visual His
           "Settings Memory v7 panel ESM hydrated with seeded skill",
         );
 
-        // Dismiss onboarding wizard if shown & activate Memory & Files tab
+        // Dismiss onboarding wizard if shown
         await settingsCdp.eval(`(() => {
           const skip = document.getElementById('wiz-skip');
           const wiz = document.getElementById('onboarding-wizard');
           if (wiz && !wiz.hidden && skip) skip.click();
-          const tab = document.getElementById('cc-tab-memory');
-          if (tab) tab.click();
         })()`);
 
         // Verify Default OFF visual episodic toggles & Track 1 provenance mount container

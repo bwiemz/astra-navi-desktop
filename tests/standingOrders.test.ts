@@ -367,6 +367,45 @@ describe("standing orders in force", () => {
     orders.dispose();
   });
 
+  it("looks at nothing while it is paused, also after a restart, and tells what came true at the next look", async () => {
+    const orders = await start();
+    const paused = order({ everyMinutes: 1 });
+    await orders.add(paused);
+    const before = reads;
+    expect((await orders.setPaused(paused.id, true))?.paused).toBe(true);
+    expect(await orders.setPaused("w-nope", true)).toBeNull();
+    answer = { ok: true, text: "final.mp4" };
+    later(5);
+    await tick(orders);
+    expect(reads).toBe(before);
+    expect(news).toEqual([]);
+    orders.dispose();
+
+    const again = await start();
+    expect(again.list()[0]?.paused).toBe(true);
+    later(5);
+    await tick(again);
+    expect(reads).toBe(before);
+    expect((await again.setPaused(paused.id, false))?.paused).toBe(false);
+    await tick(again);
+    expect(reads).toBe(before + 1);
+    expect(news).toHaveLength(1);
+    again.dispose();
+  });
+
+  it("ends a paused one with its week, and says that it was paused", async () => {
+    const orders = await start();
+    const paused = order({ repeat: true });
+    await orders.add(paused);
+    await orders.setPaused(paused.id, true);
+    later(7 * 24 * 60 + 1);
+    await tick(orders);
+    expect(orders.list()).toEqual([]);
+    expect(news[0]?.text).toMatch(/was paused and its week is over/);
+    expect(news[0]?.text).not.toMatch(/run for a week/);
+    orders.dispose();
+  });
+
   it("is cancelled by id and takes no more than its limit", async () => {
     const orders = await start();
     const first = order();

@@ -226,27 +226,48 @@ describe("the iOS offline outbox and what the station answers", () => {
       /static let shared = StationCredentialStore\(secrets: KeychainSecretStore\(\)\)/,
     );
     expect(store).toMatch(/private var session: String\?/);
-    // The session is never handed to the secret store: only the device token is.
-    expect(store.match(/secrets\.write\(/g)).toHaveLength(1);
-    expect(store).toMatch(/secrets\.write\(token, for: Self\.deviceTokenName\)/);
+    // The session is never handed to the secret store: only the device token is, in one item
+    // with the fingerprint of the PC it is for.
+    expect([...store.matchAll(/secrets\.write\(([^)]*)\)/g)].map((write) => write[1])).toEqual([
+      "kept.text, for: Self.deviceTokenName",
+    ]);
+    expect(store).toMatch(/let kept = KeptDeviceToken\(token: token, owner: owner\)/);
+    // Changed in place: with a removal first, a write that fails would lose the token before.
+    const write =
+      /func write\(_ value: String, for name: String\) -> Bool \{[\s\S]*?\n {4}\}\n/.exec(
+        secrets,
+      )?.[0];
+    expect(write).toMatch(/SecItemUpdate\([\s\S]*Self\.content\(value\)[\s\S]*SecItemAdd\(/);
+    expect(write).not.toContain("SecItemDelete");
   });
 
   it("tells the user what was refused, and why the rest waits: in the Siri answer and in the app", async () => {
     const swift = await core("OfflineOutboxQueue.swift");
     expect(swift).toMatch(/\[refusalSummary, heldBack\.map \{ "Still queued: /);
     const intents = await app("AstraAppIntents.swift");
-    expect(intents).toMatch(/let flushed = await outbox\.flush\(using: store\)/);
-    expect(intents).toMatch(/let store = StationCredentialStore\.shared/);
+    expect(intents).toMatch(
+      /let \(fate, flushed\) = await OfflineOutboxQueue\.shared\.tell\(prompt, for: station\)/,
+    );
+    expect(swift).toMatch(
+      /let flushed = sending \? await flush\(using: station, transport: transport\)/,
+    );
+    expect(intents).toMatch(/let station = await AstraIntentStationConfig\.paired\(\)/);
+    expect(intents).toMatch(/return await StationCredentialStore\.shared\.paired\n/);
     expect(intents).toMatch(/flushed\.notice/);
     expect(intents).toMatch(/return \.result\(dialog: "\\\(message\)"\)/);
 
     const station = await app("AstraStationApp.swift");
-    expect(station).toMatch(/let flushed = await queue\.flush\(using: store\)/);
+    expect(station).toMatch(/let flushed = await queue\.flush\(using: station\)/);
     expect(station).toMatch(/outboxRefusals = notice/);
     expect(station).toMatch(/\.alert\(\s*"Outbox"/);
     expect(station).toMatch(/Text\(outboxRefusals \?\? ""\)/);
     // What is queued goes out when the page's user has signed in, under that session.
     expect(station).toMatch(/onSignedIn: \{ sendQueued\(\) \}/);
+    // By itself the app says only what is refused for good: that somebody has to sign in is the
+    // page's to say, and an alert for it would come back with every try.
+    expect(station).toMatch(
+      /saysWhatHoldsItBack \? flushed\.notice : flushed\.refusalSummary\s*if let notice = words/,
+    );
     // One queue in the app: two copies over one file would overwrite each other.
     for (const source of [intents, station]) {
       expect(source).not.toMatch(/OfflineOutboxQueue\(\)/);
@@ -428,8 +449,9 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(watchView).toContain("#available(watchOS 11.0, *)");
 
     const watchComp = await watch("WatchComplicationWidget.swift");
-    expect(watchComp).toContain(".supplementalActivityFamilies([.small])");
-    expect(watchComp).toContain("@available(watchOS 11.0, *)");
+    // The phone's Live Activity comes to the Smart Stack by itself (watchOS 11), in the layout
+    // the phone declares above. ActivityKit is not part of the watch's own code.
+    expect(watchComp).not.toMatch(/ActivityKit|ActivityConfiguration|DynamicIsland/);
 
     // 7. XcodeGen spec & entitlements present and valid
     const projectYml = await readFile(join(IOS, "project.yml"), "utf8");
@@ -437,7 +459,10 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(projectYml).toContain("AstraStatusWidgetExtension:");
     expect(projectYml).toContain("AstraWatchApp:");
 
-    const appEnt = await readFile(join(IOS, "Entitlements", "AstraStationApp.entitlements"), "utf8");
+    const appEnt = await readFile(
+      join(IOS, "Entitlements", "AstraStationApp.entitlements"),
+      "utf8",
+    );
     expect(appEnt).toContain("group.app.astranavi.station");
     expect(appEnt).toContain("com.apple.developer.kernel.increased-memory-limit");
   });

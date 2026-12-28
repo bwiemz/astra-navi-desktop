@@ -1,14 +1,12 @@
-import { app, Menu, nativeImage, Tray, type BaseWindow } from "electron";
+import { app, dialog, Menu, nativeImage, Tray, type BaseWindow } from "electron";
 import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
 import type { Reach } from "../core/reach.ts";
-import type { VoiceBackend } from "../core/voice/backend.ts";
-import { FullVoice } from "../core/voice/fullVoice.ts";
-import { LightVoice } from "../core/voice/lightVoice.ts";
 import type { LiveSubtitlesMode } from "../shared/liveSubtitles.ts";
+import { voiceChoices, voiceSetting } from "../shared/voiceNames.ts";
 import type { WorkbenchTab } from "../shared/workbench.ts";
 import { setStartAtLogin } from "./loginStart.ts";
 
@@ -51,10 +49,11 @@ export interface TrayDeps {
   newConversation?: () => Promise<unknown>;
   reach(): Reach | null;
   initiative(): Initiative | null;
-  voiceBackend(): VoiceBackend | null;
   /** Names of the designed voices found, and whether the full voice is set up. */
   designedVoices(): string[];
   fullVoiceReady(): boolean;
+  /** The one of them that speaks now, or the light voice. */
+  speakingVoice(): string;
   /** Whether she starts at login, as last found out, and a way to note a change. */
   startAtLogin(): boolean;
   noteStartAtLogin(on: boolean): void;
@@ -204,26 +203,24 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
         {
           label: "Her voice",
           submenu: [
-            ...deps.designedVoices().map((name) => ({
-              label: `${name[0]?.toUpperCase() ?? ""}${name.slice(1)} (all languages)`,
+            ...voiceChoices({
+              voices: deps.designedVoices(),
+              designedVoicesReady: deps.fullVoiceReady(),
+            }).map(({ value, label }) => ({
+              label,
               type: "radio" as const,
-              enabled: deps.fullVoiceReady(),
-              checked:
-                deps.voiceBackend() instanceof FullVoice && deps.config.value.voice.design === name,
-              click: () => deps.chooseVoice("full", name),
+              checked: deps.speakingVoice() === value,
+              click: () => {
+                const { engine, design } = voiceSetting(value);
+                deps.chooseVoice(engine, design);
+              },
             })),
-            {
-              label: "Light (English only, runs on any computer)",
-              type: "radio" as const,
-              checked: deps.voiceBackend() instanceof LightVoice,
-              click: () => deps.chooseVoice("light", deps.config.value.voice.design),
-            },
             ...(deps.fullVoiceReady()
               ? []
               : [
                   { type: "separator" as const },
                   {
-                    label: "The designed voices need a one-time set-up: npm run setup-voice",
+                    label: 'More voices are an extra download, in "Run set-up again" (Settings)',
                     enabled: false,
                   },
                 ]),
@@ -460,7 +457,13 @@ export function createTrayMenu(deps: TrayDeps): TrayMenu {
             {
               label: "Forget all past conversations…",
               click: () =>
-                void deps.forgetConversations().catch((error: unknown) => console.error(error)),
+                void deps.forgetConversations().catch((error: unknown) => {
+                  console.error(error);
+                  dialog.showErrorBox(
+                    "Not everything is forgotten",
+                    error instanceof Error ? error.message : String(error),
+                  );
+                }),
             },
           ],
         },

@@ -856,6 +856,8 @@ export function sealStoreRowsInTransaction(
           memWordsMap.set(row.id, row.words);
         }
       }
+      /** Notes whose words are made again; empty: none are kept. */
+      const wordsAgain = new Map<string, string>();
       for (const row of store.all<{
         id: string;
         subject: string;
@@ -908,22 +910,23 @@ export function sealStoreRowsInTransaction(
             !valSealed ||
             isRowFtsUnblinded(existingFts)
           ) {
-            store.run("DELETE FROM memory_words WHERE id = ?", row.id);
             const active = factMetaIsActive(
               tryReadMetaDuringMigration(enc, "memory_facts", [row.id], row.meta),
             );
-            if (active) {
-              const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");
-              const blinded = tokenize(rawText)
-                .map((t) => enc.blindToken(t))
-                .filter(Boolean)
-                .join(" ");
-              if (blinded) {
-                store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", row.id, blinded);
-              }
-            }
+            const rawText = [plainText, plainSubj, plainField, plainVal].filter(Boolean).join(" ");
+            const blinded = active
+              ? tokenize(rawText)
+                  .map((t) => enc.blindToken(t))
+                  .filter(Boolean)
+                  .join(" ")
+              : "";
+            wordsAgain.set(row.id, blinded);
           }
         }
+      }
+      store.deleteRowsOf("memory_words", "id", [...wordsAgain.keys()]);
+      for (const [id, words] of wordsAgain) {
+        if (words) store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", id, words);
       }
     }
     if (store.hasTable("memory_trigrams")) {
@@ -1076,6 +1079,7 @@ export function sealStoreRowsInTransaction(
           epWordsMap.set(row.episode_id, row.words);
         }
       }
+      const wordsAgain = new Map<number, string>();
       for (const ep of store.all<{ id: number; meta: string; active_app: string; summary: string }>(
         "SELECT id, meta, active_app, summary FROM episodes",
       )) {
@@ -1092,7 +1096,6 @@ export function sealStoreRowsInTransaction(
           const ctx = ctxPlainMap.get(ep.id);
           const existingFts = epWordsMap.get(ep.id);
           if (!sumOk || ctx?.wasUnsealed || isRowFtsUnblinded(existingFts)) {
-            store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
             const rawText = [
               plainSummary,
               enc.isSealedField(ep.active_app)
@@ -1114,11 +1117,13 @@ export function sealStoreRowsInTransaction(
               .map((t) => enc.blindToken(t))
               .filter(Boolean)
               .join(" ");
-            if (blinded) {
-              store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, blinded);
-            }
+            wordsAgain.set(ep.id, blinded);
           }
         }
+      }
+      store.deleteRowsOf("episode_words", "episode_id", [...wordsAgain.keys()]);
+      for (const [id, words] of wordsAgain) {
+        if (words) store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", id, words);
       }
     }
 
@@ -1133,6 +1138,7 @@ export function sealStoreRowsInTransaction(
           connWordsMap.set(row.id, row.words);
         }
       }
+      const wordsAgain = new Map<string, string>();
       for (const item of store.all<{
         id: string;
         source_uri: string;
@@ -1174,17 +1180,18 @@ export function sealStoreRowsInTransaction(
         if (hasConnWords) {
           const existingFts = connWordsMap.get(item.id);
           if (!uriOk || !titleOk || !textOk || isRowFtsUnblinded(existingFts)) {
-            store.run("DELETE FROM connector_words WHERE id = ?", item.id);
             const rawForIndex = `${plainTitle} ${plainText} ${plainUri}`;
             const blinded = tokenize(rawForIndex)
               .map((t) => enc.blindToken(t))
               .filter(Boolean)
               .join(" ");
-            if (blinded) {
-              store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, blinded);
-            }
+            wordsAgain.set(item.id, blinded);
           }
         }
+      }
+      store.deleteRowsOf("connector_words", "id", [...wordsAgain.keys()]);
+      for (const [id, words] of wordsAgain) {
+        if (words) store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", id, words);
       }
     }
 

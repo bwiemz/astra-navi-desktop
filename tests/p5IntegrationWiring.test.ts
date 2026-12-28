@@ -742,10 +742,10 @@ describe("P5 Seam 4: Multi-compositor Wayland perching wiring in src/main/index.
 // ============================================================================
 
 describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff unification & MLX hold", () => {
-  it("mounts voiceStudioPanel inside #sec-voice with 0 innerHTML and keeps settingsIpc.ts <= 2,800 LOC", async () => {
+  it("mounts voiceStudioPanel beside the other technical voice settings with 0 innerHTML and keeps settingsIpc.ts <= 2,800 LOC", async () => {
     const phase1Src = readFileSync(join(ROOT, "src/renderer/src/settings/phase1Panels.ts"), "utf8");
-    expect(phase1Src).toContain('document.getElementById("sec-voice")');
-    expect(phase1Src).toContain("mountVoiceStudioPanel(wrapper, bridge)");
+    expect(phase1Src).toContain('document.getElementById("voice-technical-root")');
+    expect(phase1Src).toContain("mountVoiceStudioPanel(technical, bridge)");
 
     const voiceStudioSrc = readFileSync(
       join(ROOT, "src/renderer/src/settings/voiceStudioPanel.ts"),
@@ -907,12 +907,12 @@ describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff 
     };
     expect(rpcRes).toEqual({ ok: true, handsOff: true });
 
-    // Verify ALL 5 subsystems latched/revoked/cleaned cleanly!
+    // Verify the grant store, VMC, acoustic loop and Station latched; the worker's copy is kept.
     expect(grants.listActive()).toHaveLength(0);
     expect(vmcBridge.getStatus().handsOff).toBe(true);
     expect(acousticLoop.getPauseReason()).toBe("hands-off");
-    expect(workspaces.listWorktrees()).toHaveLength(0);
-    expect(existsSync(wt.worktreePath)).toBe(false);
+    expect(workspaces.listWorktrees().map((w) => w.missionId)).toEqual(["m-handsoff-1"]);
+    expect(existsSync(wt.worktreePath)).toBe(true);
     expect(station.isHandsOff()).toBe(true);
 
     // And she still stops all the way, closing her database last.
@@ -927,7 +927,8 @@ describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff 
     expect(mainSrc).toContain("vmcBridge?.setHandsOff(off)");
     expect(mainSrc).toContain("daemon?.getReach()?.station?.setHandsOff(off)");
     expect(mainSrc).toContain("activeDaemon.setHandsOff(off)");
-    expect(opsSrc).toContain('workspaceManager?.cleanupAllWorktrees("handsOff")');
+    // Hands off stops workers; deleting their copies is the owner's own step (Discard).
+    expect(opsSrc).not.toContain("cleanupAllWorktrees");
 
     // Seam 6 hold check: MLX_MODELS.xl remains on legacy compat alias until dd0b2e91 merges
     expect(MLX_MODELS.xl.repoId).toBe("mlx-community/Qwen2.5-72B-Instruct-4bit");

@@ -87,7 +87,11 @@ describe("Audit UI Batch 1 regressions", () => {
     });
     expect(modal?.getActivePrompt()?.requestId).toBe("req-1");
 
+    // A prompt takes no answer in its first moment.
+    const later = performance.now() + 500;
+    const clock = vi.spyOn(performance, "now").mockReturnValue(later);
     (doc.getElementById("mcp-elicit-decline") as HTMLButtonElement | null)?.click();
+    clock.mockRestore();
     await flushMicrotasks();
 
     // Must still show req-2, NOT skip past it to hidden/null!
@@ -144,7 +148,7 @@ describe("Audit UI Batch 1 regressions", () => {
       await flushMicrotasks();
       expect(pill.hidden).toBe(false);
       expect(startFreshBtn.disabled).toBe(false);
-      expect(summaryEl.textContent).toContain("remains active");
+      expect(summaryEl.textContent).toContain("I still ask you more often");
 
       mode = "custom";
       startFreshBtn.click();
@@ -285,7 +289,7 @@ describe("Audit UI Batch 1 regressions", () => {
     resolveEstop({ ok: false, code: "LOCKED", message: "daemon offline" });
     await flushMicrotasks();
     expect(btn.disabled).toBe(false);
-    expect(badge.textContent).toContain("E-Stop failed: daemon offline");
+    expect(badge.textContent).toContain("That did not stop her: daemon offline");
     overlay?.dispose();
   });
 

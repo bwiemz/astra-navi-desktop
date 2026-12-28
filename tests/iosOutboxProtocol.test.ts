@@ -1,4 +1,5 @@
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
@@ -9,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Station } from "../src/core/station.ts";
 import { STATION_SCRIPT } from "../src/core/stationPageScript.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { trustFingerprint } from "./helpers/stationTrust.ts";
 
 /**
  * The protocol the iOS app's offline outbox is written against, proven on a real Station.
@@ -71,6 +73,8 @@ interface Exchange {
 
 interface QueuedItem {
   kind: "say" | "command" | "note";
+  /** Made once, when the words were written, and sent with them every time. */
+  id?: string;
   text: string;
   commandName?: string;
   commandArgs?: Record<string, string>;
@@ -154,24 +158,15 @@ function freePort(): Promise<number> {
 /**
  * Opens a connection to the Station and keeps it only if the certificate shown is the pinned
  * one (the SHA-256 of its DER bytes), which is the phone's rule. The certificate is one the
- * Station made itself, so no authority is asked; and nothing is written to the connection
- * before the fingerprint has been compared.
+ * Station made itself, so no authority is asked: TLS trusts the pinned one alone, and nothing
+ * is written to the connection before it has verified it.
  */
-function pinnedConnection(rig: Rig): Promise<TLSSocket> {
-  return new Promise((resolve, reject) => {
-    const socket = tlsConnect({ host: "127.0.0.1", port: rig.port, rejectUnauthorized: false });
-    socket.once("error", reject);
-    socket.once("secureConnect", () => {
-      const der = socket.getPeerCertificate(false).raw;
-      const shown = createHash("sha256").update(der).digest("hex");
-      if (shown === rig.pin) {
-        resolve(socket);
-        return;
-      }
-      socket.destroy();
-      reject(new Error(`the certificate shown (${shown}) is not the pinned one`));
-    });
-  });
+async function pinnedConnection(rig: Rig): Promise<TLSSocket> {
+  const trust = await trustFingerprint(rig.port, rig.pin);
+  const socket = tlsConnect({ host: "127.0.0.1", port: rig.port, ...trust });
+  await once(socket, "secureConnect");
+  expect(socket.authorized).toBe(true);
+  return socket;
 }
 
 /**
@@ -312,7 +307,7 @@ async function signOut(rig: Rig, phone: Phone, session: string): Promise<void> {
 
 /** What one queued item is sent as: the mapping `StationRequests` makes in the Swift. */
 function requestFor(item: QueuedItem): { path: string; body: Record<string, unknown> } {
-  if (item.kind !== "command") return { path: "/say", body: { text: item.text } };
+  if (item.kind !== "command") return { path: "/say", body: { text: item.text, id: item.id } };
   return {
     path: "/api/command",
     body: { command: item.commandName ?? item.text, args: item.commandArgs ?? { text: item.text } },
@@ -486,7 +481,7 @@ describe("the iOS outbox's protocol, played against the Station the daemon build
         headers: { "Content-Type": "application/json" },
         body: { text: "never sent" },
       }),
-    ).rejects.toThrow(/not the pinned one/);
+    ).rejects.toThrow(/fingerprint mismatch/);
   });
 
   it("is turned away when it sends as the outbox used to: with no session, or with no device token", async () => {
@@ -553,6 +548,9 @@ describe("the iOS outbox's protocol, played against the Station the daemon build
   it("has a rule for every answer a scenario writes, and names its scenarios once", () => {
     const names = fixture.scenarios.map((s) => s.name);
     expect(new Set(names).size).toBe(names.length);
+    const words = fixture.scenarios.flatMap((s) => s.queue.filter((i) => i.kind !== "command"));
+    for (const { id } of words) expect(id).toMatch(/^[\w-]{8,64}$/);
+    expect(new Set(words.map(({ id }) => id)).size).toBe(words.length);
     const keys = fixture.answers.rows.map((r) => `${r.status} ${r.need}`);
     expect(new Set(keys).size).toBe(keys.length);
     // The rules decided earlier, as the table must have them.
@@ -601,6 +599,12 @@ describe("the iOS outbox's protocol, played against the Station the daemon build
         // What the file calls sent is what reached her, and nothing else did.
         expect(rig.heard).toEqual(delivered);
         expect(delivered.length).toBe(scenario.outcome.sent);
+        // Had such an answer been lost, the phone would send the same again: she hears it once.
+        for (const exchange of scenario.name === "delivered" ? scenario.exchanges : []) {
+          const again = await send(rig, filled(exchange.request, values));
+          expect({ status: again.status, body: again.json }).toEqual(exchange.response);
+        }
+        expect(rig.heard).toEqual(delivered);
       } finally {
         await rig.station.forget(phone.deviceId);
       }

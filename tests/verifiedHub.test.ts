@@ -11,7 +11,6 @@ import { isWellFormedPin } from "../src/core/pinnedDigest.ts";
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { loadFromVerifiedHub, type TransformersEnvLike } from "../src/core/verifiedHub.ts";
-import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { ENGLISH_STT_MODEL, Listener, MULTILINGUAL_STT_MODEL } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import {
@@ -353,14 +352,6 @@ describe("transformers.js models load only pinned files that match their digest"
     } as unknown as ConstructorParameters<typeof Listener>[0]);
     await expect(listener.warm()).rejects.toThrow(offline("onnx-community/silero-vad"));
 
-    const voiceDir = await tempDir("astra-pin-voice-");
-    const light = new LightVoice({
-      cacheDir: voiceDir,
-      voice: "af_heart",
-      speed: 1,
-      mayDownload,
-    });
-    await expect(light.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));
     const onnxDir = await tempDir("astra-pin-onnx-");
     const onnx = new OnnxVoice({ cacheDir: onnxDir, voice: "af_heart", speed: 1, mayDownload });
     await expect(onnx.warm()).rejects.toThrow(offline("onnx-community/Kokoro-82M-v1.0-ONNX"));

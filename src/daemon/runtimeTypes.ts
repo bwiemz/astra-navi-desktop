@@ -125,6 +125,8 @@ export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onStageYield2D?: (req: { yield: boolean }) => void;
   onStageSuspend?: (suspended: boolean) => void;
   onMissionChanged?: (pinned: PinnedMissionView | null) => void;
+  /** A task (pinned or not), a question, a reminder or a watch changed. Carries nothing. */
+  onWorkChanged?: () => void;
   onRouteChanged?: () => void;
   onPeripheralCue?: (cue: PeripheralCueSignal) => void;
   onSharedAttentionGaze?: (signal: SharedAttentionGazeSignal) => void;

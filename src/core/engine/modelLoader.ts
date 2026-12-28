@@ -1,9 +1,8 @@
-import { mkdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import type { ChatHistoryItem, Llama } from "node-llama-cpp";
 import { withToolAwareContextFit } from "../contextFit.ts";
 import { cpuWeightCheckFor } from "../cpuWeightGuard.ts";
 import { recommendHardwareTier, type ComputeBackend } from "../hardwareTuner.ts";
-import { downloadModelResumable, probeDiskSpace } from "../modelBundle.ts";
 import {
   BRAIN_MODELS,
   findCatalogEntry,
@@ -15,6 +14,7 @@ import {
 } from "../models.ts";
 import type { OpenAiCompatibleSession } from "../openaiBackend.ts";
 import { ensureFileMatchesPin } from "../pinnedDigest.ts";
+import { calmGcForModel } from "./externalMemoryGc.ts";
 import {
   afterLookingForGame,
   isFile,
@@ -25,8 +25,6 @@ import {
   DOWNLOAD_PAUSED,
   GAME_CHECK_EVERY_MS,
   GIB,
-  LOCAL_MODEL_NOT_HERE,
-  REPAIR_DOWNLOAD_STOPPED,
   REPAIR_LOAD_STOPPED,
   REPAIR_VERIFY_INSTRUCTIONS,
   REPAIR_VERIFY_MAX_TOKENS,
@@ -34,7 +32,6 @@ import {
   YIELD_AFTER_MS,
   type EngineOptions,
   type Loaded,
-  type ModelDownloadState,
   type NodeLlamaCppModule,
   type RoutedSessionState,
   type SideWorkEntry,
@@ -80,23 +77,11 @@ export interface ModelLoaderHost {
   getRestingSince(): number;
   setRestedForGame(rested: boolean): void;
   getSideWorks(): Set<SideWorkEntry>;
-  getDownloadAbort(): AbortController | null;
-  setDownloadAbort(controller: AbortController | null): void;
-  getBgDownloadPromise(): Promise<ModelDownloadState> | null;
-  getBgDownloadAbort(): AbortController | null;
-  getDownloadPausedByUser(): boolean;
-  setDownloadPausedByUser(paused: boolean): void;
-  setLastDownloadChoice(choice: BrainChoice | undefined): void;
-  getDlState(): ModelDownloadState;
-  isDownloadPaused(): boolean;
-  emitDownloadState(next: ModelDownloadState): void;
-  createProgressTracker(
-    tier: string,
-    label: string,
-    totalFallback: number,
-    freeDiskBytes: number | null,
-    requiredBytes: number,
-  ): (progress: { received: number; total: number }) => void;
+  /** Whether he paused or gave up the chosen brain's download. */
+  isDownloadStoppedByHim(): boolean;
+  fetchForRepair(brain: ResolvedModel, signal?: AbortSignal): Promise<void>;
+  /** What a load says when no brain is here: loading one never fetches it. */
+  whyNoBrain(): Error;
   resolveModelForSetup(choice?: BrainChoice): Promise<ResolvedModel>;
   onDiskBrainCandidates(): ResolvedModel[];
   cancelIdleUnload(): void;
@@ -104,7 +89,7 @@ export interface ModelLoaderHost {
   stopSideWorks(): Promise<void>;
   syncHistoryFromActiveSession(): void;
   unload(forGame?: string): Promise<void>;
-  loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded>;
+  loadNoting(systemPrompt: string | null): Promise<Loaded>;
   localModelSideQuestion(
     instructions: string,
     text: string,
@@ -154,13 +139,7 @@ export function watchForGame(host: ModelLoaderHost): void {
 
 export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promise<void> {
   host.cancelIdleUnload();
-  host.getDownloadAbort()?.abort();
-  host.setDownloadPausedByUser(false);
-  host.getBgDownloadAbort()?.abort();
-  const bgDownloadPromise = host.getBgDownloadPromise();
-  if (bgDownloadPromise) await bgDownloadPromise.catch(() => undefined);
-  const loading = host.getLoading();
-  if (loading) await loading.catch(() => undefined);
+  await host.getLoading()?.catch(() => undefined);
   // Whoever owns a piece of side work closes it when told to stop; wait for that.
   await host.stopSideWorks();
   host.syncHistoryFromActiveSession();
@@ -181,8 +160,12 @@ export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promis
   }
   host.setLoaded(null);
   if (!loaded.stale) loaded.session.dispose();
-  await loaded.context.dispose();
-  await loaded.model.dispose();
+  try {
+    await loaded.context.dispose();
+    await loaded.model.dispose();
+  } finally {
+    loaded.releaseGc?.();
+  }
   const options = host.getOptions();
   await options.resourceGovernor?.releaseSlot("llm");
   host.setRestedForGame(forGame !== undefined);
@@ -197,7 +180,7 @@ export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promis
 
 /**
  * Waits for `load`, or for `signal`. Aborted while only a repair waits on the load, it stops the
- * load and its download and waits for them to stop, so the card is free before the next fix.
+ * load and waits for it to stop, so the card is free before the next fix.
  */
 export async function untilLoadedOrStopped(
   host: ModelLoaderHost,
@@ -216,9 +199,7 @@ export async function untilLoadedOrStopped(
       if (host.getLoading() === load && host.isLoadingForRepairOnly()) {
         stopping = true;
         host.setStoppedLoad(load);
-        // The load's own stop first: its download then knows whose stop it was.
         host.getLoadAbort()?.abort();
-        host.getDownloadAbort()?.abort();
       }
       resolve("stopped");
     };
@@ -238,11 +219,11 @@ export async function untilLoadedOrStopped(
 }
 
 /**
- * For a repair: puts the model away and loads it again, downloading it if it is missing, and
- * starts no turn.
+ * For a repair: puts the model away and loads it again, and starts no turn. With no brain left
+ * here (a broken file was removed), hers is fetched again first, unless he stopped that himself.
  */
 export async function repairReload(host: ModelLoaderHost, signal?: AbortSignal): Promise<void> {
-  if (host.isDownloadPaused()) throw new Error(DOWNLOAD_PAUSED);
+  if (host.isDownloadStoppedByHim()) throw new Error(DOWNLOAD_PAUSED);
   if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
   await host.unload();
   if (host.isDisposed()) throw new Error("The engine has been shut down.");
@@ -251,11 +232,18 @@ export async function repairReload(host: ModelLoaderHost, signal?: AbortSignal):
   }
   if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
   // A turn that came in meanwhile may have loaded it already, with its own instructions.
+  if (!host.getLoaded() && !host.getLoading()) {
+    const brain = await brainForRepair(host);
+    // Not in a load: a message that comes meanwhile is told at once how far it is.
+    if (brain.download && !(await isDownloaded(brain))) await host.fetchForRepair(brain, signal);
+    if (host.isDisposed()) throw new Error("The engine has been shut down.");
+    if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
+  }
   if (!host.getLoaded()) {
     let activeLoad = host.getLoading();
     if (activeLoad === null) {
       host.setLoadingForRepairOnly(true);
-      activeLoad = host.loadNoting(null, true).finally(() => {
+      activeLoad = host.loadNoting(null).finally(() => {
         host.setLoading(null);
         host.setLoadingForRepairOnly(false);
       });
@@ -297,13 +285,11 @@ export async function brainForRepair(host: ModelLoaderHost): Promise<ResolvedMod
   }
   if (repairOverride) return repairOverride;
   const chosen = await host.resolveModelForSetup();
-  const options = host.getOptions();
-  if (options.choice !== "auto" || (await isDownloaded(chosen))) return chosen;
+  if (!chosen.download || (await isDownloaded(chosen))) return chosen;
   const onDisk = await pickOnDiskAutoBrainFallback({
     chosen,
-    modelsDir: options.modelsDir,
+    modelsDir: host.getOptions().modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
   });
   return onDisk ?? chosen;
 }
@@ -323,33 +309,42 @@ export async function smallerOnDisk(host: ModelLoaderHost): Promise<ResolvedMode
     chosen: current,
     modelsDir: options.modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
     isDownloadedFn: async (model) =>
       (model.download?.sizeBytes ?? Infinity) < currentBytes && (await isDownloaded(model)),
   });
 }
 
-export async function loadLocalModel(
-  host: ModelLoaderHost,
-  systemPrompt: string | null,
-  mayDownload = true,
-  stop?: AbortSignal,
-): Promise<Loaded> {
-  const options = host.getOptions();
-  // Read before the first wait, so what is loading is known while it loads.
-  const override = host.getRepairOverride();
-  host.setLoadingWorkAround(override !== null);
-  host.setRestedForGame(false);
-  const llamaMod = await host.loadNodeLlamaCpp();
-  let llama = host.getLlama();
-  if (!llama) {
-    llama = options.processorOnly
-      ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
-      : await llamaMod.getLlama();
-    host.setLlama(llama);
-  }
-  const card = llama.gpu === false ? null : await llama.getVramState();
-  if (card) host.setLastTotalVramBytes(card.total);
+/** The graphics card's memory, in bytes. */
+export interface CardMemory {
+  total: number;
+  free: number;
+}
+
+/** What `loadLocalModel` loads, and how. */
+interface BrainToLoad {
+  brain: ResolvedModel;
+  contextSize: number;
+  lean: boolean;
+  computeBackend: ComputeBackend;
+  vulkanFlashAttentionSupported: boolean | undefined;
+}
+
+/**
+ * Which brain a load with these settings takes: his choice, or while that is not here, one that
+ * is. With none here this throws. Loads and fetches nothing.
+ */
+export async function brainToLoad(
+  host: Pick<ModelLoaderHost, "getLastTotalVramBytes" | "onDiskBrainCandidates" | "whyNoBrain">,
+  input: {
+    options: EngineOptions;
+    /** A repair's work-around, in the place of his choice. */
+    override: ResolvedModel | null;
+    /** Null without one, or where it was not asked. */
+    card: CardMemory | null;
+    backend: ComputeBackend;
+  },
+): Promise<BrainToLoad> {
+  const { options, override, card } = input;
   // A repair's work-around takes the place of his choice, and of the tier chosen for it below.
   let chosen =
     override ??
@@ -362,14 +357,7 @@ export async function loadLocalModel(
   let effectiveContextSize = options.contextSize;
   let effectiveLean = Boolean(options.lean);
 
-  let detectedBackend: ComputeBackend =
-    llama.gpu === "cuda"
-      ? "cuda"
-      : llama.gpu === "vulkan"
-        ? "vulkan"
-        : llama.gpu === "metal"
-          ? "metal"
-          : "cpu";
+  let detectedBackend = input.backend;
   let vulkanFaSupported = options.vulkanFlashAttentionSupported;
 
   if (options.hardwareProfile) {
@@ -413,7 +401,7 @@ export async function loadLocalModel(
   // "auto" means she chooses. When the standard model no longer fits beside what is
   // already on the card (a game, an editor), the small one is the better choice: it
   // runs properly, where the standard one would spill over or push the other out.
-  // Only when it is already on disk, so that this never starts a download.
+  // Only when it is already on disk.
   if (options.choice === "auto" && options.gameOnCard && card) {
     const small = resolveBrain("small", options.modelsDir, card.total);
     const standard = BRAIN_MODELS.standard;
@@ -428,136 +416,74 @@ export async function loadLocalModel(
     }
   }
 
-  const bgDownload = host.getBgDownloadPromise();
-  if (bgDownload) {
-    await bgDownload.catch(() => undefined);
-  }
-
-  // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain
-  // (27B / 9B / 4B) is already downloaded on disk and fits the card's VRAM.
-  if (options.choice === "auto" && !(await isDownloaded(chosen))) {
-    const onDiskAuto = await pickOnDiskAutoBrainFallback({
+  if (!(await isDownloaded(chosen))) {
+    // A file of his own that is gone is not a brain on its way: the reason names it.
+    if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);
+    let standIn = await pickOnDiskAutoBrainFallback({
       chosen,
       modelsDir: options.modelsDir,
       totalVramBytes: card?.total ?? host.getLastTotalVramBytes() ?? null,
-      customBrains: options.customBrains?.(),
     });
-    if (onDiskAuto) chosen = onDiskAuto;
-  }
-
-  if (!mayDownload && !(await isDownloaded(chosen))) {
-    // The card picked a model that is not here; one that is will do for a turn kept here.
-    let onDisk: ResolvedModel | null = null;
     for (const candidate of host.onDiskBrainCandidates()) {
-      if (await isDownloaded(candidate)) {
-        onDisk = candidate;
-        break;
-      }
+      if (!standIn && (await isDownloaded(candidate))) standIn = candidate;
     }
-    if (!onDisk) throw new Error(LOCAL_MODEL_NOT_HERE);
-    chosen = onDisk;
+    if (!standIn) throw host.whyNoBrain();
+    chosen = standIn;
   }
 
-  if (!(await isDownloaded(chosen))) {
-    if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);
-    await mkdir(options.modelsDir, { recursive: true });
-    const total = chosen.download.sizeBytes;
-    const disk = await probeDiskSpace(options.modelsDir, total);
-    // A stop that came before there was a download to stop: never start one. From here to the
-    // controller below nothing waits, so a later stop finds it.
-    if (stop?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
-    options.onStatus({
-      stage: "downloading",
-      label: chosen.label,
-      received: 0,
-      total,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: disk.availableBytes,
-    });
-    const downloadAbort = new AbortController();
-    host.setDownloadAbort(downloadAbort);
-    host.setLastDownloadChoice(options.choice);
-    host.setDownloadPausedByUser(false);
-    host.emitDownloadState({
-      state: "downloading",
-      tier: String(options.choice),
-      label: chosen.label,
-      received: 0,
-      total,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: disk.availableBytes,
-      requiredBytes: disk.requiredBytes,
-      error: null,
-    });
-    const tracker = host.createProgressTracker(
-      String(options.choice),
-      chosen.label,
-      total,
-      disk.availableBytes,
-      disk.requiredBytes,
-    );
-    try {
-      await downloadModelResumable({
-        url: chosen.download.url,
-        destPath: chosen.path,
-        expectedSizeBytes: total,
-        expectedSha256: chosen.download.sha256,
-        signal: downloadAbort.signal,
-        cleanupPartialOnAbort: false,
-        onProgress: tracker,
-      });
-      host.emitDownloadState({
-        state: "ready",
-        tier: String(options.choice),
-        label: chosen.label,
-        received: total,
-        total,
-        bytesPerSec: 0,
-        etaSeconds: 0,
-        freeDiskBytes: disk.availableBytes,
-        requiredBytes: disk.requiredBytes,
-        error: null,
-      });
-    } catch (error) {
-      // A repair's time ran out under this download: said as such, never as a pause of his.
-      if (stop?.aborted && !host.getDownloadPausedByUser()) {
-        const stoppedState: ModelDownloadState = {
-          ...host.getDlState(),
-          state: "error",
-          bytesPerSec: 0,
-          etaSeconds: null,
-          error: REPAIR_DOWNLOAD_STOPPED,
-        };
-        options.onStatus({
-          stage: "downloading",
-          label: chosen.label,
-          received: stoppedState.received,
-          total: stoppedState.total,
-          bytesPerSec: 0,
-          etaSeconds: null,
-          paused: false,
-          error: REPAIR_DOWNLOAD_STOPPED,
-          freeDiskBytes: disk.availableBytes,
-        });
-        host.emitDownloadState(stoppedState);
-        throw new Error(REPAIR_LOAD_STOPPED, { cause: error });
-      }
-      throw error;
-    } finally {
-      host.setDownloadAbort(null);
-    }
+  return {
+    brain: chosen,
+    contextSize: effectiveContextSize,
+    lean: effectiveLean,
+    computeBackend: detectedBackend,
+    vulkanFlashAttentionSupported: vulkanFaSupported,
+  };
+}
+
+export async function loadLocalModel(
+  host: ModelLoaderHost,
+  systemPrompt: string | null,
+  stop?: AbortSignal,
+): Promise<Loaded> {
+  const options = host.getOptions();
+  // Read before the first wait, so what is loading is known while it loads.
+  const override = host.getRepairOverride();
+  host.setLoadingWorkAround(override !== null);
+  host.setRestedForGame(false);
+  const llamaMod = await host.loadNodeLlamaCpp();
+  let llama = host.getLlama();
+  if (!llama) {
+    llama = options.processorOnly
+      ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
+      : await llamaMod.getLlama();
+    host.setLlama(llama);
   }
+  const card = llama.gpu === false ? null : await llama.getVramState();
+  if (card) host.setLastTotalVramBytes(card.total);
+
+  const {
+    brain,
+    contextSize: effectiveContextSize,
+    lean: effectiveLean,
+    computeBackend: detectedBackend,
+    vulkanFlashAttentionSupported: vulkanFaSupported,
+  } = await brainToLoad(host, {
+    options,
+    override,
+    card,
+    backend: llama.gpu === false ? "cpu" : llama.gpu,
+  });
+  let chosen = brain;
+
   if (chosen.download) {
     // A catalog model is used only when it is the file pinned for it: one downloaded before
     // digests were pinned, or put at its path by other means, is checked once here (a fresh
-    // download was checked before it was moved into place). A mismatch removes the file, so
-    // the next attempt downloads the pinned one, and this turn fails with the reason.
+    // download was checked before it was moved into place). A mismatch removes the file, and
+    // this turn fails with the reason.
     options.onStatus({ stage: "loading", label: chosen.label });
     await ensureFileMatchesPin(chosen.path, { sha256: chosen.download.sha256 }, chosen.label);
   }
-  // Settings may have changed while the download ran; what was asked for then is stale.
+  // Settings may have changed while the file was checked; what was asked for then is stale.
   if (host.getOptions().choice !== options.choice || host.isDisposed()) {
     throw new Error("Loading was cancelled.");
   }
@@ -574,6 +500,11 @@ export async function loadLocalModel(
   const checkCpuWeights = await cpuWeightCheckFor(llamaMod, llama, chosen.path, {
     freeVramBytes: card?.free ?? null,
   });
+  const fileBytes = await stat(chosen.path).then(
+    (s) => s.size,
+    () => null,
+  );
+  const releaseGc = calmGcForModel(fileBytes ?? 0);
   const { model, context, cpuFallback, flashAttentionFallback } =
     await loadModelAndContextWithFallback(llama, {
       modelPath: chosen.path,
@@ -589,6 +520,9 @@ export async function loadLocalModel(
         ? { vulkanFlashAttentionSupported: vulkanFaSupported }
         : {}),
       ...(stop ? { signal: stop } : {}),
+    }).catch((error: unknown) => {
+      releaseGc();
+      throw error;
     });
   if (cpuFallback) {
     console.warn(
@@ -596,9 +530,7 @@ export async function loadLocalModel(
     );
     chosen = { ...chosen, label: `${chosen.label}, CPU offload (VRAM busy)` };
   }
-  const estimatedBytes =
-    chosen.download?.sizeBytes ??
-    (await stat(chosen.path).then((s) => s.size).catch(() => 4 * GIB));
+  const estimatedBytes = chosen.download?.sizeBytes ?? fileBytes ?? 4 * GIB;
   options.resourceGovernor?.registerSlot({
     id: "llm",
     kind: "llm",
@@ -636,6 +568,7 @@ export async function loadLocalModel(
     workAround: override !== null,
     model,
     context,
+    releaseGc,
     sequence,
     session,
     label: chosen.label,

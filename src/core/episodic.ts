@@ -557,9 +557,12 @@ export class EpisodicGraph {
     activeApp: string,
     summary: string,
     context?: EpisodeContext,
+    isNew = false,
   ): void {
     if (!this.store.hasTable("episode_words")) return;
-    this.store.run("DELETE FROM episode_words WHERE episode_id = ?", episodeId);
+    // The index finds words, not ids: this reads all of it, so not for an episode made just now,
+    // which has no words in it yet (those of a deleted one go with it).
+    if (!isNew) this.store.run("DELETE FROM episode_words WHERE episode_id = ?", episodeId);
     const rawText = [
       summary,
       activeApp,
@@ -627,6 +630,8 @@ export class EpisodicGraph {
     contextPulseTaint?: boolean;
     visualTaint?: boolean;
     sourceKind?: TurnSourceKind;
+    /** When he asked in the talk for what this tells of: it goes with that message. */
+    askedAt?: string;
     context?: EpisodeContext;
   }): number {
     if (
@@ -689,6 +694,7 @@ export class EpisodicGraph {
         ...(entry.contextPulseTaint === true || isPassive ? { contextPulseTaint: true } : {}),
         ...(entry.visualTaint === true ? { visualTaint: true } : {}),
         ...(effectiveSourceKind !== undefined ? { sourceKind: effectiveSourceKind } : {}),
+        ...(entry.askedAt === undefined ? {} : { askedAt: entry.askedAt }),
       };
       if (Object.keys(extraMeta).length > 0) {
         const row = this.store.one<{ id: number; meta: string }>(
@@ -709,7 +715,7 @@ export class EpisodicGraph {
       if (entry.context) {
         this.saveContextRow(id, entry.context);
       }
-      this.indexEpisodeWords(id, at, entry.activeApp, plainSummary, entry.context);
+      this.indexEpisodeWords(id, at, entry.activeApp, plainSummary, entry.context, true);
       return id;
     });
   }

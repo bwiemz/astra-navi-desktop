@@ -31,6 +31,7 @@ import {
   type McpServerScope,
 } from "./listenerSecurity.ts";
 import { MemoryStore, type Memory } from "./memory.ts";
+import { outwardFailure } from "./outwardFailure.ts";
 import { type PolicyContext } from "./permissions.ts";
 import { ToolSequenceGuard } from "./riskRules.ts";
 import { resolveDefaultEncryptedStoreOptions, withoutSecrets } from "./secrets.ts";
@@ -744,10 +745,7 @@ export class McpServer {
       this.sendHttpJson(res, 500, {
         jsonrpc: "2.0",
         id: safeId,
-        error: {
-          code: -32603,
-          message: withoutSecrets(err instanceof Error ? err.message : String(err)),
-        },
+        error: { code: -32603, message: outwardFailure("mcp-server", err) },
       });
     }
   }
@@ -776,16 +774,8 @@ export class McpServer {
     };
     const server = createServer(buildHardenedHttpServerOptions(timeoutOpts), (req, res) => {
       void this.handleHttpRequest(req, res).catch((err: unknown) => {
-        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-          this.sendHttpJson(res, 500, {
-            jsonrpc: "2.0",
-            id: null,
-            error: {
-              code: -32603,
-              message: withoutSecrets(err instanceof Error ? err.message : String(err)),
-            },
-          });
-        }
+        const message = outwardFailure("mcp-server", err);
+        this.sendHttpJson(res, 500, { jsonrpc: "2.0", id: null, error: { code: -32603, message } });
       });
     });
     applyHardenedHttpServerTimeouts(server, timeoutOpts);

@@ -44,6 +44,8 @@ export function standInVoice(
     silent?: boolean;
     /** Each clause waits for this before it is "spoken". */
     gate?: Promise<void>;
+    /** The clause with this text waits for this before it is "spoken". */
+    gates?: Record<string, Promise<void>>;
     onSaid?: () => void;
   } = {},
 ): StandInVoice {
@@ -61,6 +63,7 @@ export function standInVoice(
         generate: async (text, opts) => {
           stand.said.push({ text, voice: opts.voice, speed: opts.speed });
           await options.gate;
+          await options.gates?.[text];
           const audio = new Float32Array(samplesPerClause);
           if (options.silent !== true) {
             for (let i = 0; i < audio.length; i += 1) audio[i] = standInSample(i);

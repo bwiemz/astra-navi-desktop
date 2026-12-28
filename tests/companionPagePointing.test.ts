@@ -293,7 +293,8 @@ describe("her window: where she stands in it", () => {
     );
     expect(companion.config.value.avatarFraming[MODEL.hash]).toEqual(moved);
 
-    // The Auto-frame button puts her back, and that is saved too.
+    // "Put her back in place" does, and that is saved too.
+    companion.click("tb-more");
     companion.click("auto-frame");
     await companion.until(
       () => companion.config.value.avatarFraming[MODEL.hash]?.offsetX === 0,

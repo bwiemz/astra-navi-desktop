@@ -360,6 +360,18 @@ export function processStartTime(pid: number): string | null {
   }
 }
 
+/** `started_at N` in POSIX sh: the same as `processStartTime(N)`, or nothing. */
+export const STARTED_AT_SH: readonly string[] = [
+  "started_at() {",
+  '  stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1',
+  '  rest="${stat##*) }"',
+  "  set -- $rest",
+  '  [ "$#" -ge 20 ] || return 1',
+  "  shift 19",
+  "  printf '%s' \"$1\"",
+  "}",
+];
+
 /**
  * A shell script that waits until its standard input closes, which happens when the app that
  * started it is gone, however it went, and then ends every process of the workspace and removes
@@ -392,14 +404,7 @@ export const WORKSPACE_WATCHDOG_SCRIPT = [
   '    pid=*) named="$named ${line#pid=}" ;;',
   "  esac",
   "done",
-  "started_at() {",
-  '  stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1',
-  '  rest="${stat##*) }"',
-  "  set -- $rest",
-  '  [ "$#" -ge 20 ] || return 1',
-  "  shift 19",
-  "  printf '%s' \"$1\"",
-  "}",
+  ...STARTED_AT_SH,
   "sweep() {",
   "  for entry in $named; do",
   '    case "$entry" in *:*) ;; *) continue ;; esac',

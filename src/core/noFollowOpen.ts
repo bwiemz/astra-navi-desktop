@@ -191,6 +191,9 @@ export function meansNoHardLinks(error: unknown): boolean {
 /** What making a file at a free name by a hard link came to, when it gave no open file. */
 type NotMade = "taken" | "no hard links";
 
+/** The name of a file that `nameBeside` gave: empty, and gone within a blink unless the PC went off. */
+export const MADE_BESIDE_NAME = /^\.astra-new-[0-9a-f]{24}$/;
+
 /** An unguessable name in the same folder as `path`, so a hard link from it can be made. */
 function nameBeside(path: string): string {
   return join(dirname(path), `.astra-new-${randomBytes(12).toString("hex")}`);

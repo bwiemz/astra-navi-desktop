@@ -154,6 +154,8 @@ export function createDaemonBrain(ctx: CreateDaemonBrainContext): Brain {
     ...(connectorManager ? { connectors: connectorManager } : {}),
     ...(skillLoader ? { skillLoader } : {}),
     learner,
+    wordPlaces: daemon.wordPlaces,
+    memoryDreamer: () => daemon.getMemoryDreamer(),
     archive,
     ...(episodicGraph ? { episodic: episodicGraph } : {}),
     ...(companionState ? { companionState } : {}),

@@ -268,8 +268,8 @@ describe("P1.3 pre-approval proposed diff and exact command preview", () => {
       });
 
       const previewBox = container.querySelector("#dhtn-approval-preview-m-preview");
-      const cmdPre = container.querySelector("#dhtn-approval-cmd-m-preview");
-      const diffPre = container.querySelector("#dhtn-approval-diff-m-preview");
+      // The question shows the command and the change whole, each in a box of its own.
+      const [cmdPre, diffPre] = Array.from(previewBox?.querySelectorAll("pre") ?? []);
       const approveBtn = container.querySelector("#dhtn-approve-gate-m-preview");
       expect(previewBox).not.toBeNull();
       expect(cmdPre?.textContent).toBe("npm test");

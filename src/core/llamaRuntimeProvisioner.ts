@@ -15,9 +15,8 @@ import { dataDir as defaultDataDir } from "./paths.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
-  compareRuntimeSemver,
   downloadPinnedArtifact,
-  effectiveManifestFreshness,
+  manifestFloorEntry,
   stageVerifiedBytesAtomically,
   verifyBytesSha256,
   verifyPinnedBinaryBeforeSpawn,
@@ -1488,17 +1487,10 @@ export async function provisionLlamaGpuPlugin(
 
   let updatedFloor: UpdateFloorState | null = floorState;
   if (options.floorStore && options.recordFloor !== false) {
-    const freshness = effectiveManifestFreshness(verifiedManifest.manifest);
-    updatedFloor = await options.floorStore.advanceFloor({
-      sequenceNumber: freshness.sequenceNumber,
-      rootSequenceNumber: verifiedManifest.manifest.sequenceNumber,
-      minInstalledVersion:
-        floorState &&
-        compareRuntimeSemver(floorState.minInstalledVersion, verifiedManifest.manifest.appVersion) > 0
-          ? floorState.minInstalledVersion
-          : verifiedManifest.manifest.appVersion,
-      lastManifestIssuedAt: freshness.issuedAt,
-    });
+    // A component was installed here, not the app, so the installed app version stays as it is.
+    updatedFloor = await options.floorStore.advanceFloor(
+      manifestFloorEntry(verifiedManifest.manifest),
+    );
   }
 
   const dynamicEnv = buildDynamicBackendEnv({

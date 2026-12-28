@@ -15,6 +15,7 @@ import java.util.Locale;
  * - Strictly opt-in (default OFF in CompanionStateStore).
  * - Never speaks while Station DND/Game Mode is active, Android system DND is active,
  *   the ringer is silent/vibrate, or media volume is muted/zero.
+ * - Never speaks while the app is not on the screen: an answer that comes later is only shown.
  * - Never logs private reply text to logcat (logs replyLen= and boolean flags only).
  */
 final class PttSpeechHelper {
@@ -48,6 +49,8 @@ final class PttSpeechHelper {
     private boolean initializing;
     private String pendingUtterance;
     private Context appContext;
+    /** The app is on the screen. Nobody hears her answers from a pocket or a locked phone. */
+    private boolean inFront;
 
     static SpeechGate evaluateGate(Context context) {
         if (context == null) {
@@ -119,6 +122,10 @@ final class PttSpeechHelper {
         }
 
         synchronized (lock) {
+            if (!inFront) {
+                Log.i(TAG, "Spoken PTT reply suppressed inFront=false replyLen=" + clean.length());
+                return false;
+            }
             appContext = context.getApplicationContext();
             if (tts != null && initialized) {
                 dispatchLocked(clean);
@@ -185,6 +192,14 @@ final class PttSpeechHelper {
         } catch (RuntimeException err) {
             Log.w(TAG, "TextToSpeech speak failed: " + err.getClass().getSimpleName());
         }
+    }
+
+    /** Called as the app comes to the screen and as it leaves it, which also ends what is being said. */
+    void setInFront(boolean on) {
+        synchronized (lock) {
+            inFront = on;
+        }
+        if (!on) stop();
     }
 
     void stop() {

@@ -5,9 +5,12 @@
  * GitHub's Releases API rejects release bodies longer than 125,000 characters
  * (HTTP 422). Passing the entire CHANGELOG.md fails once the history grows past
  * that limit. This helper extracts only the matching `## [<version>]` section
- * (stripping any leading `v` from `--tag`), falls back cleanly to the latest
- * non-empty release section (or top of CHANGELOG.md), appends a link to the
- * full CHANGELOG.md at that tag, and hard-caps the output at <= 120,000 chars.
+ * (stripping any leading `v` from `--tag`), appends a link to the full
+ * CHANGELOG.md at that tag, and hard-caps the output at <= 120,000 chars.
+ *
+ * A tag whose section is missing or empty is an error: notes of another version
+ * would tell people the wrong thing. Only without a tag is the latest non-empty
+ * release section used.
  *
  * Usage:
  *   node scripts/extract-release-notes.mjs --tag v1.0.0-beta.3 --out release-notes.md
@@ -79,7 +82,17 @@ function stripTrailingDanglingSurrogate(text) {
 }
 
 /**
- * Extracts bounded release notes for `tag` from `changelogText`.
+ * True when a section says something: headings alone do not count.
+ * @param {{ body: string }} section
+ * @returns {boolean}
+ */
+function hasNotes(section) {
+  return section.body.split("\n").some((line) => line.trim() !== "" && !/^#{1,6}\s/.test(line.trim()));
+}
+
+/**
+ * Extracts bounded release notes for `tag` from `changelogText`. Throws when a tag is given
+ * and the changelog has no section for it, or an empty one.
  * @param {{
  *   changelogText: string;
  *   tag?: string;
@@ -101,14 +114,20 @@ export function extractReleaseNotes({
   const cleanRepo = String(repo ?? "").trim();
 
   const sections = parseChangelogSections(normalized);
-  let chosen = null;
+  let chosen;
   if (targetVersion.length > 0) {
     chosen =
       sections.find(
         (section) => normalizeTagVersion(section.label).toLowerCase() === targetVersion,
       ) ?? null;
-  }
-  if (!chosen) {
+    if (!chosen || !hasNotes(chosen)) {
+      const version = normalizeTagVersion(cleanTag);
+      throw new Error(
+        `the changelog has ${chosen ? "an empty" : "no"} "## [${version}]" section for ${cleanTag}. ` +
+          `Put the notes of this release there (rename "## [Unreleased]" if they are in it), then tag again.`,
+      );
+    }
+  } else {
     chosen =
       sections.find(
         (section) =>

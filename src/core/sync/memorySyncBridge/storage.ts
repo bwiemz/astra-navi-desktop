@@ -14,8 +14,11 @@ import {
   OFFLINE_TURNS_META_KEY,
 } from "./validation.ts";
 
+/** All that the settings of the bridge need, so they can be read without a running one. */
+export type SyncMetaEnv = Pick<SyncStorageEnv, "store" | "encryptedStore">;
+
 /** The key the rows of the sync tables are sealed with, when there is one. */
-export function rowEnc(env: SyncStorageEnv): EncryptedStore | null {
+export function rowEnc(env: SyncMetaEnv): EncryptedStore | null {
   return env.encryptedStore ?? null;
 }
 
@@ -30,13 +33,13 @@ export function recordKeyOf(env: SyncStorageEnv, key: string): string {
 }
 
 /** One of this bridge's own settings, kept sealed under the keyed digest of its name. */
-export function readSyncMeta(env: SyncStorageEnv, name: string): string | null {
+export function readSyncMeta(env: SyncMetaEnv, name: string): string | null {
   const key = lookupKey(rowEnc(env), "sync-meta", name);
   const row = env.store.one<{ meta: string }>("SELECT meta FROM sync_meta WHERE key = ?", key);
   return row ? metaText(openMeta(rowEnc(env), "sync_meta", [key], row.meta), "value") : null;
 }
 
-export function writeSyncMeta(env: SyncStorageEnv, name: string, value: string): void {
+export function writeSyncMeta(env: SyncMetaEnv, name: string, value: string): void {
   const key = lookupKey(rowEnc(env), "sync-meta", name);
   env.store.run(
     "INSERT OR REPLACE INTO sync_meta (key, meta) VALUES (?, ?)",

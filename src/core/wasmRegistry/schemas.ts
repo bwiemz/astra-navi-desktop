@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import { PLUGIN_PERMISSION_SCOPES } from "../pluginSdk.ts";
 import {
   PROOF_CARRYING_WASI_TRUST_TIER,
@@ -85,7 +86,7 @@ export function dedupeSortedStrings(
 
 // ---------- Registry Schemas ----------
 
-export const WasmRegistryEntryUnsignedSchema = z
+export const WasmRegistryEntryUnsignedSchema = lazySchema(() => z
   .object({
     pluginId: z.string().regex(SAFE_PLUGIN_ID_RE, "Invalid pluginId format"),
     name: z.string().trim().min(1).max(80),
@@ -129,17 +130,17 @@ export const WasmRegistryEntryUnsignedSchema = z
     /** Optional signed Verus/Dafny + Quint proof-carrying WASI 0.3 bundle. */
     proofCarryingBundle: ProofCarryingWasiBundleSchema.optional(),
   })
-  .strict();
+  .strict());
 
 export type WasmRegistryEntryUnsigned = z.infer<typeof WasmRegistryEntryUnsignedSchema>;
 
-export const WasmRegistryEntrySchema = WasmRegistryEntryUnsignedSchema.extend({
+export const WasmRegistryEntrySchema = lazySchema(() => WasmRegistryEntryUnsignedSchema.extend({
   publisherSignature: z.string().min(1).max(512),
-}).strict();
+}).strict());
 
 export type WasmRegistryEntry = z.infer<typeof WasmRegistryEntrySchema>;
 
-export const WasmRegistryIndexSchema = z
+export const WasmRegistryIndexSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(WASM_REGISTRY_SCHEMA_VERSION),
     registryId: z.string().regex(SAFE_KEY_ID_RE, "Invalid registryId"),
@@ -166,27 +167,27 @@ export const WasmRegistryIndexSchema = z
       .default([]),
     plugins: z.array(WasmRegistryEntrySchema).max(2048),
   })
-  .strict();
+  .strict());
 
 export type WasmRegistryIndex = z.infer<typeof WasmRegistryIndexSchema>;
 
 // ---------- Sealed Floor & Capability Lockfile Schemas ----------
 
-export const WasmRegistryFloorEntrySchema = z.object({
+export const WasmRegistryFloorEntrySchema = lazySchema(() => z.object({
   registryId: z.string().regex(SAFE_KEY_ID_RE),
   version: z.number().int().min(1),
   lastIssuedAt: z.string().min(1).max(64),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 
-export const WasmRegistryFloorStateSchema = z.object({
+export const WasmRegistryFloorStateSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   registries: z.record(z.string(), WasmRegistryFloorEntrySchema),
-});
+}));
 
 export type WasmRegistryFloorState = z.infer<typeof WasmRegistryFloorStateSchema>;
 
-export const WasmCapabilityLockEntrySchema = z.object({
+export const WasmCapabilityLockEntrySchema = lazySchema(() => z.object({
   pluginId: z.string().regex(SAFE_PLUGIN_ID_RE),
   version: z.string().refine((v) => parseRuntimeSemver(v) !== null, "version must be valid SemVer"),
   sha256: z
@@ -201,11 +202,11 @@ export const WasmCapabilityLockEntrySchema = z.object({
   allowedHosts: z.array(z.string().min(1).max(255)).max(32),
   tools: z.array(z.string().regex(SAFE_TOOL_NAME_RE)).max(32),
   approvedAt: z.string().max(64).optional(),
-});
+}));
 
 export type WasmCapabilityLockEntry = z.infer<typeof WasmCapabilityLockEntrySchema>;
 
-export const WasmCapabilityLockfileDataSchema = z.object({
+export const WasmCapabilityLockfileDataSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   entries: z.record(z.string(), WasmCapabilityLockEntrySchema),
-});
+}));

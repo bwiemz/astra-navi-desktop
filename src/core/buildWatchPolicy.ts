@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { isPlaceholderBranch } from "../shared/branchPlaceholder.ts";
 import type { DetailItem } from "../shared/ipc.ts";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { BuildLineage } from "./attention.ts";
 import {
   checkTargetWatermarkOrder,
@@ -184,14 +185,14 @@ export interface PolicyStep {
   effects: PolicyEffect[];
 }
 
-const FirstErrorSchema = z.object({
+const FirstErrorSchema = lazySchema(() => z.object({
   file: z.string().optional(),
   line: z.number().optional(),
   phase: z.string().optional(),
   message: z.string(),
-});
+}));
 
-const DetailItemSchema: z.ZodType<DetailItem> = z.object({
+const DetailItemSchema: z.ZodType<DetailItem> = lazySchema(() => z.object({
   source: z.enum(["build", "diagnostics", "tests"]),
   file: z.string().optional(),
   line: z.number().optional(),
@@ -202,39 +203,39 @@ const DetailItemSchema: z.ZodType<DetailItem> = z.object({
   root: z.string().optional(),
   jumpId: z.string().optional(),
   code: z.string().optional(),
-});
+}));
 
-const ChainStepsSchema = z.array(
+const ChainStepsSchema = lazySchema(() => z.array(
   z.object({ at: z.number(), outcome: z.literal("failed"), branch: z.string() }),
-);
+));
 
-const ChainLogSchema = z.object({
+const ChainLogSchema = lazySchema(() => z.object({
   startedAt: z.number(),
   failedRuns: z.number(),
   items: z.array(DetailItemSchema),
   toldKeys: z.array(z.string()).optional(),
   steps: ChainStepsSchema,
-});
+}));
 
-const OutcomeSchema = z.enum(["failed", "passed"]);
+const OutcomeSchema = lazySchema(() => z.enum(["failed", "passed"]));
 
-const BranchAttributionSchema = z.enum([
+const BranchAttributionSchema = lazySchema(() => z.enum([
   "explicit",
   "log_metadata",
   "git_reflog",
   "current_head",
   "historical_mismatch",
   "unknown",
-]);
+]));
 
-const TargetWatermarkSchema = z.object({
+const TargetWatermarkSchema = lazySchema(() => z.object({
   at: z.number(),
   buildRevision: z.number().optional(),
   outcome: OutcomeSchema,
   run: z.string(),
-});
+}));
 
-const BuildResultSchema = z.object({
+const BuildResultSchema = lazySchema(() => z.object({
   at: z.number(),
   outcome: OutcomeSchema,
   branch: z.string(),
@@ -247,9 +248,9 @@ const BuildResultSchema = z.object({
   branchAttribution: BranchAttributionSchema.optional(),
   firstError: FirstErrorSchema.optional(),
   detail: DetailItemSchema.optional(),
-});
+}));
 
-const LineageSchema = z.object({
+const LineageSchema = lazySchema(() => z.object({
   workspace: z.string(),
   branch: z.string(),
   target: z.string(),
@@ -257,9 +258,9 @@ const LineageSchema = z.object({
   outcome: OutcomeSchema,
   sequence: z.number(),
   label: z.string().optional(),
-});
+}));
 
-const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
+const PolicyStateSchema: z.ZodType<WatchPolicyState> = lazySchema(() => z.object({
   status: z.enum(["watching", "needs_you"]),
   openChains: z.record(z.string(), z.string()),
   failedAt: z.record(z.string(), z.number()).optional(),
@@ -305,7 +306,7 @@ const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
   chainLogs: z.record(z.string(), ChainLogSchema).optional(),
   digestedChains: z.array(z.string()).optional(),
   ended: z.literal(true).optional(),
-});
+}));
 
 export function initialPolicyState(): WatchPolicyState {
   return { status: "watching", openChains: {} };

@@ -38,6 +38,7 @@ import {
   type UnrealWatchedBuildEvent,
 } from "../src/core/unrealBuildWatch.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 // Keep Station silent on mDNS during daemon/phone build-watch tests.
@@ -626,7 +627,7 @@ function httpsJsonBuildWatch(
         port,
         path,
         method: options.method ?? "GET",
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           ...(payload !== undefined
@@ -674,7 +675,7 @@ function openPhoneBuildSse(
       port,
       path: "/events",
       method: "GET",
-      rejectUnauthorized: false,
+      ...trustedOn(port),
       agent: false,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -901,6 +902,7 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
       await reach.setStation(true);
       const station = reach.station;
       if (!station) throw new Error("Expected running Station");
+      await trustStation(station);
       await station.setAccount("captain", "correct-horse-battery-staple");
       const { code } = station.beginPairing();
       const paired = await httpsJsonBuildWatch(port, "/pair", {
@@ -1026,10 +1028,9 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
         return origRaise(ev);
       };
 
-      const nodeBin = JSON.stringify(process.execPath);
       const started = missions.start(
         "Cargo build check",
-        `${nodeBin} -e "console.log('error[E0308]: mismatched types\\n  --> src/lib.rs:9:4'); process.exit(1)"`,
+        `"${process.execPath}" -e "console.log('error[E0308]: mismatched types\\n  --> src/lib.rs:9:4'); process.exit(1)"`,
       );
       await missions.waitForMission(started.id);
 

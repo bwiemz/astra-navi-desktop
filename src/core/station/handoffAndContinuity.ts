@@ -993,10 +993,10 @@ export async function handleVoiceStreamTurn(
   if (!transcript || turn.signal.aborted) return;
 
   const synthesizeReply = async (replyText: string) => {
-    if (!replyText || !host.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
+    const format = turn.replyFormat;
+    if (!replyText || !format || !host.deps.synthesizeVoiceReply || turn.signal.aborted) return null;
     return host.deps.synthesizeVoiceReply(replyText, {
-      codec: turn.codec,
-      sampleRate: turn.sampleRate,
+      ...format,
       frameMs: turn.frameMs,
       preferZeroVramTts: turn.preferZeroVramTts,
       signal: turn.signal,
@@ -1023,7 +1023,7 @@ export async function handleVoiceStreamTurn(
       return {
         transcript,
         reply,
-        ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+        ...(audioChunks ? { audioChunks, codec: "pcm16" } : {}),
       };
     }
   }
@@ -1042,11 +1042,13 @@ export async function handleVoiceStreamTurn(
     return {
       transcript,
       reply,
-      ...(audioChunks ? { audioChunks, codec: turn.codec } : {}),
+      ...(audioChunks ? { audioChunks, codec: "pcm16" } : {}),
     };
   }
-  if (host.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
-    host.broadcast({ type: "said", text: transcript, from: turn.device.name });
+  if (!host.deps.onSay(transcript, turn.device, { audioTaint: turn.auth.audioTaint })) {
+    // Told to the phone as the end of the turn; what was said would be gone without a word.
+    throw new Error("She already has a few messages waiting. Give her a moment.");
   }
+  host.broadcast({ type: "said", text: transcript, from: turn.device.name });
   return { transcript };
 }

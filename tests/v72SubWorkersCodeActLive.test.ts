@@ -252,12 +252,14 @@ describe("Phase v7.2 Track 2 — Live Confined Sub-Workers, CoW bwrap build_fix 
         const probeAndFixScript = [
           'const fs = require("node:fs");',
           'const net = require("node:net");',
-          `const hostWriteBlocked = (() => { try { fs.writeFileSync(${JSON.stringify(hostMathPath)}, "PWNED"); return false; } catch { return true; } })();`,
-          `const sshBlocked = (() => { try { const list = fs.readdirSync(${JSON.stringify(sshPath)}); return list.length === 0; } catch { return true; } })();`,
+          "const [, hostMathPath, sshPath, hostPort] = process.argv;",
+          'if (!hostPort) process.exit(43);',
+          'const hostWriteBlocked = (() => { try { fs.writeFileSync(hostMathPath, "PWNED"); return false; } catch { return true; } })();',
+          'const sshBlocked = (() => { try { const list = fs.readdirSync(sshPath); return list.length === 0; } catch { return true; } })();',
           'const envCanaryBlocked = !process.env.ASTRA_V72_SECRET_CANARY;',
           'const gitPointerMasked = (() => { try { return fs.readFileSync("/work/.git", "utf8").length === 0; } catch { return true; } })();',
-          `const netCheck = new Promise((resolve) => {`,
-          `  const sock = net.createConnection({ host: "127.0.0.1", port: ${hostPort} });`,
+          'const netCheck = new Promise((resolve) => {',
+          '  const sock = net.createConnection({ host: "127.0.0.1", port: Number(hostPort) });',
           '  sock.once("connect", () => { sock.destroy(); resolve(false); });',
           '  sock.once("error", () => resolve(true));',
           '  setTimeout(() => { sock.destroy(); resolve(true); }, 500);',
@@ -290,7 +292,10 @@ describe("Phase v7.2 Track 2 — Live Confined Sub-Workers, CoW bwrap build_fix 
             maxMemoryMb: 512,
             allowedCompartments: [SUBWORKER_BUILD_FIX_COMPARTMENT],
           },
-          command: { command: process.execPath, args: ["-e", probeAndFixScript] },
+          command: {
+            command: process.execPath,
+            args: ["-e", probeAndFixScript, hostMathPath, sshPath, String(hostPort)],
+          },
           testCommand: { command: process.execPath, args: ["math.test.mjs"] },
           requireLinuxBwrap: true,
         });
@@ -1110,6 +1115,7 @@ describe("Phase v7.2 Track 2 — Live Confined Sub-Workers, CoW bwrap build_fix 
       SUBWORKER_COW_IPC_CHANNELS.discardWorktree,
       SUBWORKER_COW_IPC_CHANNELS.mergeIsolatedWorktree,
       SUBWORKER_COW_IPC_CHANNELS.cleanupIsolatedWorktree,
+      SUBWORKER_COW_IPC_CHANNELS.acceptProjectPrograms,
       SUBWORKER_COW_IPC_CHANNELS.runCodeAct,
     ]) {
       const fn = registeredIpcHandlers.get(mutCh);

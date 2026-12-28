@@ -3,7 +3,8 @@
  *
  * Renders cryptographically hashed tool execution receipts (`VerifiedToolReceipt`)
  * strictly outside the free-form LLM `#reply` container so users can distinguish
- * verified post-condition tool outcomes from unverified prose.
+ * verified post-condition tool outcomes from unverified prose. One line says how it went;
+ * the receipts themselves unfold under it.
  *
  * Security invariants:
  * - Zero `node:*` imports (strictly browser-safe under `tsconfig.web.json`).
@@ -112,13 +113,26 @@ function statusMeta(status: RendererVerifiedToolReceipt["postConditionStatus"]):
 } {
   switch (status) {
     case "verified":
-      return { glyph: "✓", label: "Verified" };
+      return { glyph: "✓", label: "Done" };
     case "failed":
-      return { glyph: "✗", label: "Failed" };
+      return { glyph: "✗", label: "Did not work" };
     case "unverified":
     default:
-      return { glyph: "○", label: "Unverified" };
+      return { glyph: "○", label: "Not checked" };
   }
+}
+
+/** The one line: whether what she did was looked at afterwards, and found done. */
+function outcomeOf(receipts: readonly RendererVerifiedToolReceipt[]): string {
+  const failed = receipts.filter((one) => one.postConditionStatus === "failed").length;
+  const done = receipts.filter((one) => one.postConditionStatus === "verified").length;
+  if (failed > 0) {
+    return receipts.length === 1 ? "Checked: it did not work" : `Checked: ${failed} of ${receipts.length} did not work`;
+  }
+  if (done === receipts.length) {
+    return receipts.length === 1 ? "Checked: it is done" : `Checked: all ${done} are done`;
+  }
+  return done === 0 ? "Not checked afterwards" : `Checked: ${done} of ${receipts.length} are done`;
 }
 
 /**
@@ -133,7 +147,7 @@ export function createToolReceiptsBadgeController(
 
   container.classList.add("tool-receipts");
   container.setAttribute("role", "region");
-  container.setAttribute("aria-label", "Verified tool receipts");
+  container.setAttribute("aria-label", "What she did, checked afterwards");
   container.hidden = true;
 
   const render = (): void => {
@@ -143,6 +157,13 @@ export function createToolReceiptsBadgeController(
       return;
     }
     container.hidden = false;
+    const box = doc.createElement("details");
+    box.className = "fold";
+    box.dataset["failed"] = String(receipts.some((one) => one.postConditionStatus === "failed"));
+    const line = doc.createElement("summary");
+    line.textContent = outcomeOf(receipts);
+    box.append(line);
+    container.append(box);
     for (const receipt of receipts) {
       const badge = doc.createElement("div");
       badge.className = "tool-receipt-badge";
@@ -189,7 +210,7 @@ export function createToolReceiptsBadgeController(
       if (receipt.stateDiffSummary) tooltipParts.push(receipt.stateDiffSummary);
       badge.title = tooltipParts.join("\n");
 
-      container.append(badge);
+      box.append(badge);
     }
   };
 

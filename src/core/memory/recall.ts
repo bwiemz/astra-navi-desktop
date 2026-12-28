@@ -9,7 +9,10 @@ import {
 } from "../hippoRagPpr.ts";
 import { deriveProvenanceEnvelope, provenanceMark } from "../memoryProvenance.ts";
 import { searchableText, tokenize } from "../memoryText.ts";
+import { withPathCheckMemo } from "../pathCheckMemo.ts";
 import type { HerStore } from "../store.ts";
+import { describeNoteAge, noteSuccession } from "./noteSuccession.ts";
+import { openedEdgesById } from "./openedEdges.ts";
 import {
   detectMemoryPoisoning,
   hasConnectorOrLocalOnlyTag,
@@ -27,7 +30,6 @@ import {
   ACT_R_DECAY_LAMBDA,
   ALWAYS_LOADED,
   computeActrActivation,
-  rowToEdge,
   type AllMemoriesOptions,
   type BeliefLineageEntry,
   type BiTemporalEdge,
@@ -35,7 +37,6 @@ import {
   type EntityGraphHit,
   type Memory,
   type MemoryKind,
-  type SqlEdgeRow,
 } from "./schemas.ts";
 
 /** Filters memories by namespace, validity, quarantine, provenance, trust, locality, and exclusions. */
@@ -45,7 +46,7 @@ export function scopedMemories(
   namespace?: string,
   options: AllMemoriesOptions = {},
 ): Memory[] {
-  return memories.filter((memory) => {
+  const allowed = (memory: Memory): boolean => {
     if (namespace !== undefined && memory.namespace !== namespace) return false;
     if (
       !options.includeInvalidated &&
@@ -79,7 +80,8 @@ export function scopedMemories(
       return false;
     }
     return true;
-  });
+  };
+  return withPathCheckMemo(() => memories.filter(allowed));
 }
 
 /** Word-overlap scores for every active memory that shares a meaningful word with the query. */
@@ -195,6 +197,27 @@ export function queryMemoriesAtTime(
     .sort((a, b) => (b.validFrom ?? b.createdAt).localeCompare(a.validFrom ?? a.createdAt));
 }
 
+/**
+ * Every edge in the order of the sealed note file, whose edges `edges` are: her.db gives them in
+ * the order their rows were last written, and the search below stops after so many of them. Rows
+ * the file does not know come first, where a fresh copy of the table has them.
+ */
+function edgesInOrder(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  edges: readonly BiTemporalEdge[],
+): Readonly<BiTemporalEdge>[] {
+  const left = new Map(openedEdgesById(db, enc));
+  const known: Readonly<BiTemporalEdge>[] = [];
+  for (const { id } of edges) {
+    const opened = left.get(id);
+    if (!opened) continue;
+    known.push(opened.edge);
+    left.delete(id);
+  }
+  return [...[...left.values()].map((opened) => opened.edge), ...known];
+}
+
 /** Returns active (or point-in-time) bi-temporal edges, reading from SQLite v5 when available. */
 export function getGraphEdges(
   db: HerStore | null,
@@ -210,16 +233,8 @@ export function getGraphEdges(
     includeExcluded?: boolean;
   } = {},
 ): BiTemporalEdge[] {
-  const raw: BiTemporalEdge[] = db
-    ? db
-        .all<SqlEdgeRow>(
-          `SELECT id, source_entity, relation, target_entity, fact_id, namespace, meta
-           FROM memory_edges`,
-        )
-        .map((row) => rowToEdge(row, enc))
-    : edges.map((e) => ({ ...e }));
-
-  return raw.filter((edge) => {
+  const raw: readonly Readonly<BiTemporalEdge>[] = db ? edgesInOrder(db, enc, edges) : edges;
+  const wanted = (edge: Readonly<BiTemporalEdge>): boolean => {
     if (options.namespace !== undefined && edge.namespace !== options.namespace) return false;
     if (!options.includeQuarantined && edge.quarantined) return false;
     if (!options.includeOutsideTainted && edge.provenanceClass === "outside_tainted") return false;
@@ -234,7 +249,8 @@ export function getGraphEdges(
     }
     if (!options.includeInvalidated && edge.validUntil !== null) return false;
     return true;
-  });
+  };
+  return withPathCheckMemo(() => raw.filter(wanted)).map((edge) => ({ ...edge }));
 }
 
 /**
@@ -394,28 +410,20 @@ export function buildMemorySnapshot(
     .filter((m) => !pinnedIds.has(m.id) && ALWAYS_LOADED.includes(m.kind))
     .sort(byRecent);
   // Unpinned `project` notes use ACT-R activation decay (`S-5`) so stale low-hit projects
-  // naturally give way to active projects while pinned projects never decay.
-  const recentProjects = list
-    .filter((m) => !pinnedIds.has(m.id) && m.kind === "project")
-    .sort(byActr);
-  const recentOther = list
-    .filter(
-      (m) =>
-        !pinnedIds.has(m.id) &&
-        !ALWAYS_LOADED.includes(m.kind) &&
-        m.kind !== "project" &&
-        m.kind !== "topic" &&
-        m.kind !== "skill",
-    )
-    .sort(byRecent);
-  const recent = [...recentProjects, ...recentOther]
-    .sort((a, b) => {
-      const scoreOf = (m: Memory): number =>
-        m.kind === "project"
-          ? computeActrActivation(m, nowMs, lambda)
-          : computeActrActivation({ ...m, hits: Math.max(1, m.hits) }, nowMs, lambda * 0.35);
-      return scoreOf(b) - scoreOf(a) || byRecent(a, b);
-    })
+  // naturally give way to active projects while pinned projects never decay. The score is worked
+  // out once for each note: a sort of 5,000 asks for it more than 100,000 times.
+  const scores = new Map<Memory, number>();
+  for (const m of list) {
+    if (pinnedIds.has(m.id) || ALWAYS_LOADED.includes(m.kind)) continue;
+    if (m.kind === "topic" || m.kind === "skill") continue;
+    const isProject = m.kind === "project";
+    const { updatedAt, createdAt } = m;
+    const hits = isProject ? m.hits : Math.max(1, m.hits);
+    const decay = isProject ? lambda : lambda * 0.35;
+    scores.set(m, computeActrActivation({ hits, updatedAt, createdAt }, nowMs, decay));
+  }
+  const recent = [...scores.keys()]
+    .sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0) || byRecent(a, b))
     .slice(0, 12);
 
   const lines: string[] = [];
@@ -428,15 +436,26 @@ export function buildMemorySnapshot(
   }
 
   const orderedCandidates = [...pinned, ...always, ...recent];
-  const supersededIds = findSupersededSnapshotNoteIds(orderedCandidates, insertionOrder);
-  const shownIds = new Set<string>();
+  // The note that he moved counts also when it is not among the recent ones shown here.
+  const { replacedBy, ages } = noteSuccession(orderedCandidates, list, insertionOrder, userAddress);
+  const byId = new Map(list.map((memory) => [memory.id, memory]));
+  // A newer note stands where the one it overtook stood, so the length limit never drops both.
+  const standing = new Set<Memory>();
   for (const memory of orderedCandidates) {
-    if (supersededIds.has(memory.id)) continue;
+    let current = memory;
+    for (let id = replacedBy.get(memory.id); id !== undefined; id = replacedBy.get(id)) {
+      current = byId.get(id) ?? current;
+    }
+    standing.add(current);
+  }
+  const shownIds = new Set<string>();
+  for (const memory of standing) {
     const pointsSuffix =
       memory.pinned && memory.points.length > 0 ? ` — ${memory.points.join("; ")}` : "";
     const mark = provenanceMark(inferProvenanceClass(memory));
     const badge = deriveProvenanceEnvelope(memory).badge;
-    const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix} ${badge}`;
+    const age = ages.get(memory.id);
+    const line = `- [${memory.id}] (${memory.kind}, ${mark}${memory.pinned ? ", pinned" : ""}) ${memory.text}${pointsSuffix}${age ? ` ${describeNoteAge(age)}` : ""} ${badge}`;
     if (used + line.length > maxChars) break;
     lines.push(line);
     used += line.length + 1;
@@ -855,117 +874,4 @@ export function lexicalTrigramRecall(
     .sort((a, b) => b.score - a.score || b.updatedMs - a.updatedMs)
     .slice(0, limit)
     .map(({ memory, score }) => ({ memory, score }));
-}
-
-const SNAPSHOT_SWITCH_RE =
-  /\b(?:switched|moved|changed|migrated|upgraded|replaced|transitioned)\b[^.!?\n]{0,60}\bfrom\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\s+to\s+([A-Za-z0-9][A-Za-z0-9._+-]{2,30}(?:\s+[A-Za-z0-9._+-]{2,20})?)\b/i;
-
-const SNAPSHOT_RELOCATED_TO_RE =
-  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SNAPSHOT_LIVED_IN_RE = /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
-
-const SNAPSHOT_SUBJECT_STOP = new Set([
-  "captain",
-  "owner",
-  "user",
-  "main",
-  "from",
-  "that",
-  "this",
-  "with",
-  "switched",
-  "moved",
-  "changed",
-  "migrated",
-  "upgraded",
-  "replaced",
-  "transitioned",
-]);
-
-function escapeSnapshotRe(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function snapshotSubjectTokens(text: string, excludeWords: ReadonlySet<string>): Set<string> {
-  const out = new Set<string>();
-  for (const m of text.toLowerCase().matchAll(/[a-z0-9]{4,}/g)) {
-    const word = m[0];
-    if (!SNAPSHOT_SUBJECT_STOP.has(word) && !excludeWords.has(word)) out.add(word);
-  }
-  return out;
-}
-
-function isSnapshotNoteStrictlyNewer(
-  candidateNewer: Memory,
-  candidateOlder: Memory,
-  insertionOrder: ReadonlyMap<string, number>,
-): boolean {
-  const newerMs = Date.parse(candidateNewer.updatedAt);
-  const olderMs = Date.parse(candidateOlder.updatedAt);
-  if (Number.isFinite(newerMs) && Number.isFinite(olderMs) && newerMs !== olderMs) {
-    return newerMs > olderMs;
-  }
-  const cmp = candidateNewer.updatedAt.localeCompare(candidateOlder.updatedAt);
-  if (cmp !== 0) return cmp > 0;
-  return (insertionOrder.get(candidateNewer.id) ?? 0) > (insertionOrder.get(candidateOlder.id) ?? 0);
-}
-
-/**
- * Non-destructively identifies older notes in a `snapshot()` candidate list that are explicitly
- * superseded by a strictly newer `"switched/moved/changed ... from X to Y"` note (verified by
- * `updatedAt` with `insertionOrder` tie-break, matching `filterSupersededMemories`) of the same
- * kind sharing at least one subject token, so older high-hit or pinned transition notes never
- * hide strictly newer facts.
- */
-export function findSupersededSnapshotNoteIds(
-  candidates: readonly Memory[],
-  insertionOrder: ReadonlyMap<string, number>,
-): Set<string> {
-  const superseded = new Set<string>();
-  for (let i = 0; i < candidates.length; i += 1) {
-    const newer = candidates[i];
-    if (!newer) continue;
-    const reloc = SNAPSHOT_RELOCATED_TO_RE.exec(newer.text);
-    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
-    if (newCity.length >= 2) {
-      for (let j = 0; j < candidates.length; j += 1) {
-        if (j === i) continue;
-        const older = candidates[j];
-        if (!older || older.kind !== newer.kind || older.pinned === true) continue;
-        if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
-        const past = SNAPSHOT_LIVED_IN_RE.exec(older.text);
-        const oldCity = (past?.[1] ?? "").trim().toLowerCase();
-        if (
-          oldCity.length >= 2 &&
-          oldCity !== newCity &&
-          !older.text.toLowerCase().includes(newCity)
-        ) {
-          superseded.add(older.id);
-        }
-      }
-    }
-    const match = SNAPSHOT_SWITCH_RE.exec(newer.text);
-    if (!match?.[1] || !match[2]) continue;
-    const oldVal = match[1].trim().toLowerCase();
-    const newVal = match[2].trim().toLowerCase();
-    if (oldVal === newVal || oldVal.length < 3) continue;
-    const exclude = new Set([...oldVal.split(/\s+/), ...newVal.split(/\s+/)]);
-    const subjectTokens = snapshotSubjectTokens(newer.text, exclude);
-    if (subjectTokens.size === 0) continue;
-    const oldRe = new RegExp(`\\b${escapeSnapshotRe(oldVal)}\\b`, "i");
-    const newRe = new RegExp(`\\b${escapeSnapshotRe(newVal)}\\b`, "i");
-    for (let j = 0; j < candidates.length; j += 1) {
-      if (j === i) continue;
-      const older = candidates[j];
-      if (!older || older.kind !== newer.kind || older.pinned === true) continue;
-      if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
-      if (!oldRe.test(older.text) || newRe.test(older.text)) continue;
-      const olderLower = older.text.toLowerCase();
-      if ([...subjectTokens].some((tok) => olderLower.includes(tok))) {
-        superseded.add(older.id);
-      }
-    }
-  }
-  return superseded;
 }

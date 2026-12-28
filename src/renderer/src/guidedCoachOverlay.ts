@@ -301,45 +301,20 @@ export function renderCoachSpotlightSvg(
       y: "0",
       width: String(vw),
       height: String(vh),
-      fill: cutout ? "rgba(7, 11, 22, 0.56)" : "rgba(7, 11, 22, 0.24)",
+      class: cutout ? "coach-dimmer" : "coach-dimmer is-light",
       mask: "url(#coach-spotlight-mask)",
     }),
   );
 
-  if (cutout) {
-    children.push(
-      createSvgEl(doc, "rect", {
-        id: "coach-spotlight-frame",
-        x: String(cutout.x),
-        y: String(cutout.y),
-        width: String(cutout.width),
-        height: String(cutout.height),
-        rx: String(cutout.rx),
-        ry: String(cutout.rx),
-        fill: "none",
-        stroke: "#38bdf8",
-        "stroke-width": "3",
-      }),
-    );
-  }
-
   if (arrow) {
     const group = createSvgEl(doc, "g", { id: "coach-directional-arrow" });
     group.append(
-      createSvgEl(doc, "path", {
-        id: "coach-directional-arrow-path",
-        d: arrow.pathD,
-        fill: "none",
-        stroke: "#7dd3fc",
-        "stroke-width": "3",
-        "stroke-linecap": "round",
-      }),
+      createSvgEl(doc, "path", { id: "coach-directional-arrow-path", d: arrow.pathD }),
     );
     group.append(
       createSvgEl(doc, "polygon", {
         id: "coach-directional-arrow-head",
         points: arrow.arrowHeadPoints,
-        fill: "#38bdf8",
       }),
     );
     children.push(group);
@@ -377,20 +352,22 @@ export function renderCoachOpaqueCanvasFallback(
   }
 
   if (ctx) {
-    // Opaque high-contrast slate backdrop (zero reliance on compositor alpha).
-    ctx.fillStyle = "#0b1020";
+    // A canvas knows no CSS variables: the same tokens, read from the page.
+    const look = doc.defaultView?.getComputedStyle(root);
+    const colour = (token: string): string => look?.getPropertyValue(token).trim() ?? "";
+    ctx.fillStyle = colour("--bg");
     ctx.fillRect(0, 0, vw, vh);
 
     if (cutout) {
-      ctx.fillStyle = "#16243d";
+      ctx.fillStyle = colour("--surface");
       ctx.fillRect(cutout.x, cutout.y, cutout.width, cutout.height);
-      ctx.strokeStyle = "#38bdf8";
+      ctx.strokeStyle = colour("--accent");
       ctx.lineWidth = 3;
       ctx.strokeRect(cutout.x, cutout.y, cutout.width, cutout.height);
 
       if (label) {
-        ctx.fillStyle = "#e0f2fe";
-        ctx.font = "700 12px sans-serif";
+        ctx.fillStyle = colour("--text");
+        ctx.font = "700 14px sans-serif";
         ctx.fillText(label.slice(0, 64), cutout.x + 8, Math.max(16, cutout.y - 8));
       }
     }
@@ -399,7 +376,7 @@ export function renderCoachOpaqueCanvasFallback(
       ctx.beginPath();
       ctx.moveTo(arrow.startX, arrow.startY);
       ctx.quadraticCurveTo(arrow.controlX, arrow.controlY, arrow.endX, arrow.endY);
-      ctx.strokeStyle = "#7dd3fc";
+      ctx.strokeStyle = colour("--accent");
       ctx.lineWidth = 3;
       ctx.stroke();
 
@@ -409,7 +386,7 @@ export function renderCoachOpaqueCanvasFallback(
       ctx.lineTo(p2[0], p2[1]);
       ctx.lineTo(p3[0], p3[1]);
       ctx.closePath();
-      ctx.fillStyle = "#38bdf8";
+      ctx.fillStyle = colour("--accent");
       ctx.fill();
     }
   }
