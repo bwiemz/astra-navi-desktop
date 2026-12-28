@@ -83,6 +83,22 @@ describe("the renderer harness keeps a page to itself", () => {
     expect(settings.isShown("sec-senses")).toBe(true);
   });
 
+  it("is closed only once every change of a setting is saved, also one nobody waits for", async () => {
+    page = await openSettingsPage();
+    const dataDir = process.env["ASTRA_NAVI_DATA_DIR"] ?? "";
+    // The save before this one takes its time, longer than the page needs to close.
+    const chain = page.config as unknown as { writeChain: Promise<void> };
+    chain.writeChain = new Promise((done) => setTimeout(done, 1_500));
+    let saved = false;
+    const saving = page.config.update({ doNotDisturb: true }).then(() => void (saved = true));
+    const closing = page;
+    page = null;
+    await closing.close();
+    expect(saved).toBe(true);
+    await saving;
+    expect(existsSync(dataDir)).toBe(false);
+  }, 60_000);
+
   it("reads what a section shows judging each element once, not its whole chain again for each", async () => {
     const settings = await openSettingsPage();
     page = settings;

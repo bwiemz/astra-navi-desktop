@@ -973,6 +973,8 @@ export async function openSettingsPage(options: SettingsPageOptions = {}): Promi
     const { ConfigStore } = await import("../../src/core/config.ts");
     const configFile = join(dataDir, "config.json");
     let config = new ConfigStore(configFile);
+    // Before the folder goes, and after the daemon: a change nobody waited for is still being saved.
+    cleanups.push(() => config.whenSaved());
     await config.load();
     if ((options.install ?? "set-up") === "set-up")
       await config.update({ onboardingComplete: true });
@@ -1583,6 +1585,7 @@ export async function openCompanionPage(
     const { ConfigStore } = await import("../../src/core/config.ts");
     const configFile = join(dataDir, "config.json");
     const config = new ConfigStore(configFile);
+    cleanups.push(() => config.whenSaved()); // before the folder goes: see `openSettingsPage`
     await config.load();
     await config.update({ onboardingComplete: true });
     await options.seed?.({ config, dataDir });
@@ -1873,6 +1876,7 @@ export async function openWorkbenchPage(
     const { ConfigStore } = await import("../../src/core/config.ts");
     const configFile = join(dataDir, "config.json");
     const config = new ConfigStore(configFile);
+    cleanups.push(() => config.whenSaved()); // before the folder goes: see `openSettingsPage`
     await config.load();
     await config.update({ onboardingComplete: true });
     await options.seed?.({ config, dataDir });

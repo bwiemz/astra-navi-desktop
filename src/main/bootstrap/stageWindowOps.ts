@@ -693,7 +693,12 @@ export function createDesktopUiActions(ctx: DesktopUiActionsContext) {
 
   function chooseBrain(choice: string): void {
     void (async () => {
-      await ctx.config.update({ brain: choice });
+      try {
+        await ctx.config.update({ brain: choice });
+      } catch (error) {
+        ctx.showNotice("Your choice of brain could not be saved. She keeps the one she uses now.");
+        throw error;
+      }
       ctx.interruptBrain();
       const daemon = ctx.getDaemon();
       await daemon?.getBrain()?.whenIdle();
