@@ -2,15 +2,19 @@ import { describe, expect, it } from "vitest";
 import { CPU_TIME_IS_FINE } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
-/** Uses the CPU for `ms`, as work does, however long that takes on a busy machine's clock. */
+/**
+ * Uses the CPU for `ms`, as work does, however long that takes on a busy machine's clock. The CPU
+ * time is that of the whole process: by itself it may have gone to another thread (one that
+ * compiles or collects garbage) in a moment.
+ */
 function busyFor(ms: number): void {
-  const now = (): number => {
-    if (!CPU_TIME_IS_FINE) return performance.now();
+  const cpuMs = (): number => {
     const { user, system } = process.cpuUsage();
     return (user + system) / 1000;
   };
-  const until = now() + ms;
-  while (now() < until) {
+  const cpuUntil = cpuMs() + ms;
+  const until = performance.now() + ms;
+  while (performance.now() < until || (CPU_TIME_IS_FINE && cpuMs() < cpuUntil)) {
     // working
   }
 }

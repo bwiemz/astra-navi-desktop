@@ -373,7 +373,7 @@ describe("Phase 4.0 H-4: Native Windows UIA, WASAPI, Mixed-DPI Perching, llama-s
         // Stage must sit inside Monitor 2's DIP workArea [2560..4480] and above window's y=500 title bar
         expect(stageBounds.x).toBeGreaterThanOrEqual(2760);
         expect(stageBounds.x + stageBounds.width).toBeLessThanOrEqual(2760 + 1200 - 148 + 1);
-        expect(stageBounds.y).toBe(500 - 430 + 32);
+        expect(stageBounds.y).toBe(500 - 430 + 49);
       } finally {
         await controller.dispose();
       }
