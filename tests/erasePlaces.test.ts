@@ -1339,7 +1339,9 @@ describe("work she carries on with in the background", () => {
     async () => {
       const { daemon, given, end } = await carriedOn();
       await end();
-      expect(given.at(-1)).toContain(`${GONE} lived in Oslo.`);
+      // She tells it by herself, a moment after the work is done.
+      await vi.waitFor(() => expect(given.at(-1)).toContain(`${GONE} lived in Oslo.`), 10_000);
+      await end();
       const forgot = await present(daemon.getBrain()).forgetLastTurn();
       expect(forgot).toMatchObject({ removed: true, userText: "carry on" });
     },
