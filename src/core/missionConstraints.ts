@@ -468,14 +468,14 @@ function readBannedThing(object: string, exceptions: readonly string[] | null): 
   return { scope: scope === "all" && /\b(?:code|sources?)\b/i.test(object) ? "code" : scope, paths: [] };
 }
 
-const FILE_LIST_JOINTS_RE = /[\s,&"'`]|\b(?:and|or|nor|the|my|our|file|files|folder|directory|please|too|also|only)\b/gi;
+const FILE_LIST_JOINTS_RE = /^(?:[\s,&"'`/.]|\b(?:and|or|nor|the|my|our|file|files|folder|directory|please|too|also|only)\b)*$/i;
 
 /** "b.ts and c.ts": names and nothing else. */
 function namesOnly(text: string): string[] {
   const files = extractMentionedTargets(text, true);
   let rest = text;
   for (const file of files) rest = rest.split(file).join(" ");
-  return files.length > 0 && rest.replace(FILE_LIST_JOINTS_RE, "").replace(/[/.]/g, "") === "" ? files : [];
+  return files.length > 0 && FILE_LIST_JOINTS_RE.test(rest) ? files : [];
 }
 
 /** Verbs whose text goes into the file named after "to", whatever other files they name. */

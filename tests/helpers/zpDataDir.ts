@@ -6,7 +6,6 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { TLSSocket } from "node:tls";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ChatHistoryItem } from "node-llama-cpp";
@@ -15,6 +14,7 @@ import { EncryptedStore, type KeyringSecretBackend } from "../../src/core/encryp
 import type { LocalEngine } from "../../src/core/engine.ts";
 import { buildContextBucket } from "../../src/core/episodic.ts";
 import type { McpServerConfigInput } from "../../src/core/mcpClient.ts";
+import { escapeRegExp } from "../../src/core/missionPaths.ts";
 import { planMission } from "../../src/core/missionPlan.ts";
 import type { RoutineWatch } from "../../src/core/routines.ts";
 import { openVectorBytes } from "../../src/core/sealedColumns.ts";
@@ -27,6 +27,7 @@ import { DaemonIpcClient } from "../../src/daemon/ipcServer.ts";
 import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
 import { isMadeBeside } from "./madeBeside.ts";
 import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
+import { trustFingerprint } from "./stationTrust.ts";
 
 /**
  * What the "nothing readable under the data folder" tests share: a daemon on a temporary
@@ -130,16 +131,17 @@ export function newDaemon(rig: Rig, options: { ipc?: boolean } = {}): AstraDaemo
 }
 
 /**
- * One HTTPS request to the Station on this computer, as a paired phone makes it. The
- * certificate is self-signed, so it is checked against the fingerprint the Station shows.
+ * One HTTPS request to the Station on this computer, as a paired phone makes it: only the
+ * certificate with the fingerprint the Station gives is trusted.
  */
-function askStation(
+async function askStation(
   port: number,
   fingerprint: string,
   path: string,
   headers: Record<string, string>,
   body: unknown,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
+  const trust = await trustFingerprint(port, fingerprint);
   return new Promise((resolvePromise, reject) => {
     const payload = JSON.stringify(body);
     const outgoing = request(
@@ -148,17 +150,11 @@ function askStation(
         port,
         method: "POST",
         path,
-        rejectUnauthorized: false,
+        ...trust,
         agent: false,
         headers: { ...headers, "Content-Type": "application/json" },
       },
       (response) => {
-        const served = (response.socket as TLSSocket).getPeerCertificate().fingerprint256;
-        if (served !== fingerprint) {
-          reject(new Error(`The Station served another certificate: ${served}`));
-          response.destroy();
-          return;
-        }
         const chunks: Buffer[] = [];
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.on("end", () => {
@@ -697,7 +693,6 @@ const KEY_UPGRADE_LOCK_SHAPE: Shape = {
 const CAPTURE_OWNER_SHAPE: Shape = { t: "obj", fields: { pid: { t: "posint" } } };
 
 function setAsideNoteShape(name: string): Shape {
-  const escaped = name.replace(/[.]/g, "\\.");
   return {
     t: "obj",
     fields: {
@@ -705,7 +700,7 @@ function setAsideNoteShape(name: string): Shape {
       name: lit(name),
       keptAs: {
         t: "re",
-        re: new RegExp(`^${escaped}\\.unopened-[0-9a-f]{16}$`),
+        re: new RegExp(`^${escapeRegExp(name)}\\.unopened-[0-9a-f]{16}$`),
         what: `"${name}.unopened-" and 16 hex digits`,
       },
     },
@@ -956,12 +951,10 @@ export const SEALED_NAME_PATTERNS: readonly (readonly [string, string])[] = [
   ],
 ];
 
-const escapeName = (name: string): string => name.replace(/[.]/g, "\\.");
-
 /** A sealed file's own name (no folder), as the closed list allows it. */
 export const SEALED_NAME = new RegExp(
   `^(?:${[
-    ...SEALED_FILES.map(([name]) => escapeName(name)),
+    ...SEALED_FILES.map(([name]) => escapeRegExp(name)),
     ...SEALED_NAME_PATTERNS.map(([pattern]) => pattern),
     "mcp-tools\\.lock",
     "config-rejected",
@@ -1197,7 +1190,7 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
   },
   // Sealed.
   ...SEALED_FILES.map(([name, what]): Expected => ({
-    match: new RegExp(`^${ASIDE}${escapeName(name)}\\.enc$`),
+    match: new RegExp(`^${ASIDE}${escapeRegExp(name)}\\.enc$`),
     kind: "sealed",
     viaTemp: true,
     reason: `Sealed whole under her data key, under its own name: ${what}.`,

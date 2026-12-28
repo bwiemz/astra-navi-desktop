@@ -45,6 +45,7 @@ import {
 } from "./listenerSecurity.ts";
 import { McpServer, type McpServerOptions } from "./mcpServer.ts";
 import { MemoryStore, type Memory } from "./memory.ts";
+import { INTERNAL_FAILURE_CODE, outwardFailure } from "./outwardFailure.ts";
 import { herPrivateDirs } from "./paths.ts";
 import type { PolicyContext } from "./permissions.ts";
 import type { PluginSandbox } from "./pluginSandbox.ts";
@@ -802,11 +803,8 @@ export class LocalApiServer {
     };
     const server = createServer(buildHardenedHttpServerOptions(timeoutOpts), (req, res) => {
       void this.handleRequest(req, res).catch((err: unknown) => {
-        if (!res.headersSent) {
-          this.sendJson(res, 500, {
-            error: withoutSecrets(err instanceof Error ? err.message : String(err)),
-          });
-        }
+        const error = outwardFailure("local-api", err);
+        if (!res.headersSent) this.sendJson(res, 500, { code: INTERNAL_FAILURE_CODE, error });
       });
     });
     applyHardenedHttpServerTimeouts(server, timeoutOpts);

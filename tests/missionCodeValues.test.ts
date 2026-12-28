@@ -60,6 +60,22 @@ describe("setting a value in code, scripts, styles and markup", () => {
   });
 });
 
+describe("the headings of a settings file", () => {
+  const paths = (text: string): string[] => readSettings(text, "app.ini").map((s) => s.path.join("."));
+
+  it("are read with spaces inside and around the brackets, and a note behind them", () => {
+    expect(paths("[ server ]\nport=1\n")).toEqual(["server.port"]);
+    expect(paths("  [[server.main]]  ; the first\nport=1\n")).toEqual(["server.main.port"]);
+    expect(paths("[server\nport=1\n")).toEqual(["port"]);
+  });
+
+  it("take no time worth speaking of in a line that opens one and goes on with spaces", () => {
+    const start = performance.now();
+    expect(paths(`[${" ".repeat(100_000)}\nport=1\n`)).toEqual(["port"]);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
 describe("a value of another kind than the one that stands there", () => {
   const JS = 'const port = 80;\nconst cfg = { debug: false, level: Level.Info, name: "x", none: null };\n';
   const JSON_FILE = '{ "timeout": 30, "debug": true, "name": "x" }\n';

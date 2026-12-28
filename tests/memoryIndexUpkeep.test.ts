@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -369,6 +370,47 @@ describe("an erasure by a word that only a talk holds", () => {
     await memory.purgeForErasureCascade({ matchTokens: ["weller"] });
     expect(db.all("SELECT id FROM turns")).toEqual([]);
     expect(existsSync(backup)).toBe(false);
+  });
+});
+
+describe("the vectors of the meaning model", () => {
+  it("stay across a start and are worked out again only for a note that changed", async () => {
+    const asked: string[][] = [];
+    const model: Embedder = {
+      embed: async (texts) => {
+        asked.push([...texts]);
+        return texts.map((text) => new Float32Array([text.length, 1]));
+      },
+    };
+    for (const sealed of [true, false]) {
+      const digests = (home: Home): { id: string; hash: string }[] =>
+        home.db.all("SELECT id, hash FROM memory_vectors WHERE kind = 'passage' ORDER BY id");
+      let home = await start(sealed);
+      await home.memory.save(note("a", "He grows basil"));
+      await home.memory.save(note("b", "He plays the oud"));
+      asked.length = 0;
+      await new Recall(home.memory, model, home.db).warm();
+      expect(asked.flat()).toHaveLength(2);
+      const written = digests(home);
+      // The form of the digest is what makes a stored vector her note's: another one, and every
+      // vector would be worked out again.
+      const { enc } = home;
+      const form = (text: string): string =>
+        enc ? keyedDigest(enc, "memory-vector", text) : createHash("sha256").update(text).digest("hex");
+      expect(written.map((row) => row.hash).sort()).toEqual(asked.flat().map(form).sort());
+      stop(home);
+
+      home = await start(sealed);
+      asked.length = 0;
+      await new Recall(home.memory, model, home.db).warm();
+      expect(asked).toEqual([]);
+      expect(digests(home)).toEqual(written);
+      await home.memory.update("b", "He plays the lute");
+      await new Recall(home.memory, model, home.db).warm();
+      expect(asked.flat()).toEqual([expect.stringContaining("lute")]);
+      stop(home);
+      for (const name of await readdir(dir)) await rm(join(dir, name), { recursive: true });
+    }
   });
 });
 

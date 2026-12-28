@@ -159,8 +159,9 @@ async function startMockLoopbackLlm(
           }),
         );
       } catch (err) {
+        console.error("[stand-in model]", err);
         res.writeHead(500);
-        res.end(String(err));
+        res.end("The stand-in model could not answer.");
       }
     });
   });

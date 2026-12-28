@@ -378,7 +378,7 @@ function namesPath(words: string, path: string): boolean {
   return [...quoted, ...words.split(/[\s,;:"'`()]+/)].some((word) => {
     const name = word.toLowerCase().replace(/^\.\//, "").replace(/(?<![/.!?])[/.!?]+$/, "");
     if (!name) return false;
-    if (/^\*?\.\w+$/.test(name)) return path.toLowerCase().endsWith(name.replace("*", ""));
+    if (/^\*?\.\w+$/.test(name)) return path.toLowerCase().endsWith(name.replace(/^\*/, ""));
     return parts.includes(name) || `${path.toLowerCase()}/`.startsWith(`${name}/`);
   });
 }

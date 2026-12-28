@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { A2aPolicyEngine } from "../src/core/a2aPolicyEngine.ts";
 import { A2aTransport, validateA2aPeerUrl, type A2aSignedEnvelope } from "../src/core/a2aTransport.ts";
 import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
@@ -691,6 +691,25 @@ describe("A2aTransport & A2aPolicyEngine Security Hardening (F14d)", () => {
     expect(await ask()).toEqual(blocked);
     answer = { slot: "14:00Z", apiKey: "not-even-a-real-one" };
     expect(await ask()).toEqual(blocked);
+
+    // An answer that cannot be made: the peer hears that, and only the log says why.
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    answer = Object.defineProperty({}, "slot", {
+      enumerable: true,
+      get: () => {
+        throw new Error("EACCES: permission denied, open '/home/someone/Private/diary.ics'");
+      },
+    });
+    expect(await ask()).toEqual({
+      status: 500,
+      body: JSON.stringify({
+        ok: false,
+        code: "internal_error",
+        error: "Something went wrong on this computer.",
+      }),
+    });
+    expect(logged.mock.calls.join("\n")).toContain("diary.ics");
+    logged.mockRestore();
   });
 
   it("blocks A2aPolicyEngine and A2aTransport under handsOff and visualTaint latches", async () => {

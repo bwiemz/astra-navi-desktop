@@ -33,6 +33,7 @@ import {
   validateListenerBindHost,
   type ListenerTokenInput,
 } from "./listenerSecurity.ts";
+import { INTERNAL_FAILURE_CODE, outwardFailure } from "./outwardFailure.ts";
 import type { PolicyContext } from "./permissions.ts";
 import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { assertPqcTlsHandshake, buildPqcTlsClientOptions, buildPqcTlsServerOptions } from "./pqcTls.ts";
@@ -1295,7 +1296,8 @@ export class A2aTransport {
         void requestHandler(req, res).catch((err: unknown) => {
           sendJson(res, 500, {
             ok: false,
-            error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+            code: INTERNAL_FAILURE_CODE,
+            error: outwardFailure("a2a", err),
           });
         });
       },
