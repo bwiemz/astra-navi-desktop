@@ -16,11 +16,19 @@ import { TOOLS_DEF } from "./permissions/toolsAndSets.ts";
  * - "looks", "moves about": it changes nothing, or only which part of a page is seen.
  * - "comes out the same": a test, a build, an edit, a volume, a window in front. It is worth
  *   another run once something else was done.
- * - "a command": one that is not known. It may do what the files say, so it is worth another run
- *   once a file was written; it may as well send or pay, so it gets `MAX_RUNS_OF_A_COMMAND`.
+ * - "a program": a script or a tool whose words name nothing that is sent or paid. It may do what
+ *   the files say, so it is worth another run as often as a file was written.
+ * - "a command": as before, but its words name such a thing (`Deed`). It may still be the script he
+ *   wants to work, so it runs again after a change, `MAX_RUNS_OF_A_COMMAND` times in all.
  * - undefined: nothing. It may pay, send or order, and would do so again.
  */
-export type Harmless = "looks" | "moves about" | "comes out the same" | "a command" | undefined;
+export type Harmless =
+  | "looks"
+  | "moves about"
+  | "comes out the same"
+  | "a program"
+  | "a command"
+  | undefined;
 
 /** A function as the guard before it hands it on: with what the loop that calls it has to know, too. */
 export type GuardedFunction = ChatSessionModelFunctions[string] & {
@@ -28,7 +36,7 @@ export type GuardedFunction = ChatSessionModelFunctions[string] & {
   readonly isDeclaredToChange?: (tool: string) => boolean;
 };
 
-/** How often a command that is not known runs in one turn when he gave no higher number. */
+/** How often a command that may send or pay runs in one turn when he gave no higher number. */
 const MAX_RUNS_OF_A_COMMAND = 3;
 
 /**
@@ -64,7 +72,9 @@ function harmlessBecause(call: Call, isDeclaredToChange: (toolName: string) => b
   if (toolName === TOOLS_DEF.runCommand) {
     const more = commandSteps(String(args["command"] ?? "")).filter(({ kind }) => kind !== "look");
     if (more.length === 0) return "looks";
-    return more.every(({ kind, remakes }) => kind === "work" && remakes) ? "comes out the same" : "a command";
+    if (more.every(({ kind, remakes }) => kind === "work" && remakes)) return "comes out the same";
+    // Pushing again sends what was committed since, and otherwise nothing.
+    return more.every(({ deed }) => deed === null || deed.name === "git push") ? "a program" : "a command";
   }
   const kind = toolCallKind(call);
   if (kind === "look") return "looks";
@@ -153,7 +163,8 @@ export class RepeatLimit {
       (one) =>
         one.key !== key &&
         one.isNew &&
-        (harmless === "comes out the same" || (harmless === "a command" && one.writesFiles)),
+        (harmless === "comes out the same" ||
+          ((harmless === "a program" || harmless === "a command") && one.writesFiles)),
     );
     const asked = this.timesAskedFor(call.toolName, call.args);
     const inAll = this.made.filter((one) => one.key === key).length;

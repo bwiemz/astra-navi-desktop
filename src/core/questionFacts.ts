@@ -39,6 +39,8 @@ import {
 import {
   destinationsInCmd,
   destinationsOf,
+  isOnlyAskedHere,
+  namesNoOtherPc,
   hostOf,
   type Destinations,
 } from "./questionFacts/destinations.ts";
@@ -636,13 +638,15 @@ function undoOf(
       (picks.length === 1 && !picks[0]?.pattern);
     return undoFact(one ? UNDO.goneOne : UNDO.gone);
   }
-  if (preview.irreversible) return undoFact(UNDO.final);
+  // A copy of the files that were understood says nothing about a part that was not. Of what is
+  // deleted there may be one, too, but it is only kept for a time: he is not to count on it.
+  const hasCopy = found.copyKept === true && certain && !elsewhere;
+  if (preview.irreversible) return undoFact(hasCopy ? UNDO.copy : UNDO.final);
   // One known program for it and nothing else in the line.
   if (removal?.kind === "bin" && reading?.deeds.length === 1 && !elsewhere && !found.boxed) {
     return undoFact(UNDO.bin);
   }
-  // A copy of the files that were understood says nothing about a part that was not.
-  return undoFact(found.copyKept === true && certain && !elsewhere ? UNDO.copy : UNDO.unknown);
+  return undoFact(hasCopy ? UNDO.copy : UNDO.unknown);
 }
 
 // ---------- is anything sent ----------
@@ -657,10 +661,12 @@ function sentOf(
   place: CommandPlace,
 ): SentFact {
   if (place.elsewhere !== undefined) return toOtherPc(command);
-  if (preview.impactCard?.egressClass === "external_network") {
-    if ((place.platform ?? process.platform) !== "win32") return internet(destinationsOf(command));
+  if (preview.impactCard?.egressClass === "external_network" && !namesNoOtherPc(command)) {
+    const onWindows = (place.platform ?? process.platform) === "win32";
     // There, a file named like the program in the command's own folder may run in its place.
-    return internet(found.unseenProgram ? undefined : destinationsInCmd(command));
+    if (onWindows && found.unseenProgram) return internet();
+    const to = onWindows ? destinationsInCmd(command) : destinationsOf(command);
+    return internet(to, isOnlyAskedHere(command, to) ? SENT.thisPc : SENT.internet);
   }
   if (reading === null || !certain || command.includes("://")) return sent(SENT.unknown);
   const { thinksHere } = found;

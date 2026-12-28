@@ -16,6 +16,22 @@ describe("setting a value", () => {
     ["Set the value to 60 on line 2 of config.ini", "config.ini", "[s]\ntimeout=30\n", "[s]\ntimeout=60\n"],
     ["Change version to 2.0.0 on line 3 of package.json", "package.json", '{\n "name": "x",\n "version": "1.0.0"\n}\n', '{\n "name": "x",\n "version": "2.0.0"\n}\n'],
     ["Change timeout from 30 to 60 in config.ini", "config.ini", "timeout=30\nretry=30\n", "timeout=60\nretry=30\n"],
+    // The setting is named beside its old value: only the value changes.
+    ["Change timeout: 30 to 60 in config.yml", "config.yml", "port: 3000\ntimeout: 30\nretry: 30\n", "port: 3000\ntimeout: 60\nretry: 30\n"],
+    ["Change timeout: 30 -> 60 in config.yml", "config.yml", "timeout: 30\nat: 12:30\nretry: 30\n", "timeout: 60\nat: 12:30\nretry: 30\n"],
+    ["Change retries: 3 -> 5 in config.yml", "config.yml", "retries: 3\nport: 3\n", "retries: 5\nport: 3\n"],
+    ["Change LOG_LEVEL=info to debug in app.ini", "app.ini", "[log]\nLOG_LEVEL=info\n", "[log]\nLOG_LEVEL=debug\n"],
+    ["Replace DEBUG=false with true in app.env", "app.env", "DEBUG=false\nA=false\n", "DEBUG=true\nA=false\n"],
+    ["Change MAX=3 to 5 in app.env", "app.env", "MAX_A=3\nMAX=3\n", "MAX_A=3\nMAX=5\n"],
+    ["Change const RATE = 1 to 2 in math.ts", "math.ts", "export const RATE = 1;\nconst B = 1;\n", "export const RATE = 2;\nconst B = 1;\n"],
+    ["Change if a == 1 to 2 in calc.py", "calc.py", "if a == 1:\n  b = 1\n", "if a == 2:\n  b = 1\n"],
+    ["Change version: 1.0.0 to 1.1.0 in app.yml", "app.yml", "version:   1.0.0\nneeds: 1.0.0\n", "version:   1.1.0\nneeds: 1.0.0\n"],
+    ["Change image: node:20 to node:22 in app.yml", "app.yml", "image: node:20\n", "image: node:22\n"],
+    ["Change localhost:3000 to 8080 in app.yml", "app.yml", "host: localhost:3000\nport: 3000\n", "host: localhost:8080\nport: 3000\n"],
+    // What names the setting on both sides, or is an address, is taken as it is written.
+    ["Change timeout: 30 to wait: 60 in config.yml", "config.yml", "timeout: 30\n", "wait: 60\n"],
+    ["Change LOG=info to LOG=debug in app.ini", "app.ini", "LOG=info\n", "LOG=debug\n"],
+    ["Change http://a.example/x to http://b.example/y in app.yml", "app.yml", "url: http://a.example/x\n", "url: http://b.example/y\n"],
   ])("%s", (goal, file, before, after) => {
     expect(result(goal, file, before)).toBe(after);
   });

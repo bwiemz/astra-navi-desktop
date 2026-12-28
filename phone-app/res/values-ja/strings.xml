@@ -274,6 +274,7 @@
     <string name="fact_undo_unknown">わかりません。元に戻せないと考えてください。</string>
     <string name="fact_sent_internet">はい、インターネットへ</string>
     <string name="fact_sent_people">はい、ほかの人か外部のサービスへ</string>
+    <string name="fact_sent_this_pc">はい、この PC 上のプログラムへ</string>
     <string name="fact_sent_other_pc">はい、もう 1 台の PC へ</string>
     <string name="fact_sent_other_pc_and_on">はい、もう 1 台の PC へ、そこからインターネットへ</string>
     <string name="fact_sent_phone">はい、スマートフォンへ</string>

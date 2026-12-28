@@ -58,6 +58,8 @@ export interface SnapshotTarget {
   from?: readonly string[];
   /** The place it is put at instead when `path` is a folder already: in it, under its own name. */
   inFolder?: string;
+  /** A link to a folder does not count as one for `inFolder`: it is replaced itself (`ln -n`). */
+  linkIsNoFolder?: true;
   /** Only read (`< file`): named for its copy, and left as it is. */
   reads?: true;
   /** Left as it is when it is there already (`mkdir`). */

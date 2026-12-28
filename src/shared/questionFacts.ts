@@ -85,6 +85,8 @@ export const UNDO = {
 export const SENT = {
   internet: { answer: "yes", text: "Yes, to the internet", tone: "plain" },
   people: { answer: "yes", text: "Yes, to other people or a service outside", tone: "plain" },
+  /** To a server that runs here: what that one does with it is not known. */
+  thisPc: { answer: "yes", text: "Yes, to a program on this PC", tone: "plain" },
   otherPc: { answer: "yes", text: "Yes, to your other PC", tone: "plain" },
   otherPcAndOn: {
     answer: "yes",

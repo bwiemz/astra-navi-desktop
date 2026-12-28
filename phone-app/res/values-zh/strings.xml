@@ -274,6 +274,7 @@
     <string name="fact_undo_unknown">我无法确定。请当作不能撤销。</string>
     <string name="fact_sent_internet">会，发送到互联网</string>
     <string name="fact_sent_people">会，发送给其他人或外部服务</string>
+    <string name="fact_sent_this_pc">会，发送到这台电脑上的一个程序</string>
     <string name="fact_sent_other_pc">会，发送到你的另一台电脑</string>
     <string name="fact_sent_other_pc_and_on">会，发送到你的另一台电脑，再从那里到互联网</string>
     <string name="fact_sent_phone">会，发送到你的手机</string>

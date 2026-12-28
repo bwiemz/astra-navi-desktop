@@ -26,6 +26,25 @@ export function hostOf(address: string): string | null {
   return host === undefined || hasUnseen(address) ? null : host.toLowerCase();
 }
 
+/** One command, with nothing behind it that takes what it prints. */
+const ONE_COMMAND = /^[^|;&<>`$\n]*$/;
+
+/** Whether all it does is ask a server on this PC, and show what that says. */
+export function isOnlyAskedHere(command: string, { hosts, only }: Destinations): boolean {
+  if (!only || hosts.length === 0 || !ONE_COMMAND.test(command)) return false;
+  if (/\s(?:-[a-zA-Z]*[oOJ]|--(?:output|remote-\w+))/.test(command)) return false;
+  return hosts.every((host) => host === "localhost" || /^127(?:\.\d{1,3}){3}$/.test(host));
+}
+
+/** Whether it is a program that may work with another computer and is told of none. */
+export function namesNoOtherPc(command: string): boolean {
+  if (!ONE_COMMAND.test(command)) return false;
+  return (
+    /^\s*ssh-(?:add|agent|keygen)\s/.test(`${command} `) ||
+    (/^\s*rsync\s/.test(command) && !/:|\s-\w*e|\s--rsh/.test(command))
+  );
+}
+
 interface Fetcher {
   flags: string;
   /** Letters whose value follows, in the same word or the next. */

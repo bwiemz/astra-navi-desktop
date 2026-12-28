@@ -252,7 +252,7 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
   });
 });
 
-it.each(PATHS)("a command that is not known runs three times at most, whatever is written in between, %s", async (_name, path) => {
+it.each(PATHS)("a command that may send or pay runs three times at most, whatever is written in between, %s", async (_name, path) => {
   const rounds = [1, 2, 3, 4, 5, 6];
   const runs = async (line: string, request = "do what is needed"): Promise<number> => {
     const call = command(line);
@@ -266,8 +266,11 @@ it.each(PATHS)("a command that is not known runs three times at most, whatever i
     expect(await runs(line), line).toBe(3);
     expect(await runs(line, "do that five times"), line).toBe(5);
   }
-  // A test and a build are known, and worth a run for every version.
-  for (const line of ["npm test", "cargo build"]) expect(await runs(line), line).toBe(6);
+  // A test and a build are known, and worth a run for every version. So is a program whose words
+  // name nothing that is sent or paid: he may want it changed until it works.
+  for (const line of ["npm test", "cargo build", "python x.py", "node demo.js", "./run.sh", "git add -A", "git add -A && git commit -qm wip && git push -q"]) {
+    expect(await runs(line), line).toBe(6);
+  }
 });
 
 it("a tool named for reading is none when its own server says that it changes something", async () => {

@@ -452,6 +452,33 @@ describe("is anything sent: the default is not a promise", () => {
     });
   });
 
+  it("tells a program on this PC from the internet", () => {
+    for (const command of ["curl localhost:3000", "curl -s http://127.0.0.1:8080/health", "curl -s -X POST -d a=1 http://localhost:3000/api"]) {
+      expect(facts(command).sent.text, command).toMatch(/^Yes, to a program on this PC \((?:localhost|127\.0\.0\.1)\)$/);
+    }
+    // It may be sent on, saved where it is synced, or go to another one as well.
+    for (const command of [
+      "curl -L http://localhost:3000/x",
+      "curl -s localhost:3000/x | tee ~/Dropbox/x",
+      "curl -s localhost:3000/x -o x.json",
+      "curl localhost:3000 example.com",
+      "curl -x http://proxy.example localhost:3000",
+      "curl localhost.example.com",
+      "curl 127.0.0.1.example.com",
+    ]) {
+      expect(facts(command).sent.text, command).toMatch(/^Yes, to the internet/);
+    }
+  });
+
+  it("does not say that something is sent when no other PC is named", () => {
+    for (const command of ["rsync -av src/ dst/", "ssh-keygen -t ed25519 -f key", "ssh-add -l"]) {
+      expect(facts(command).sent.text, command).not.toMatch(/^Yes/);
+    }
+    for (const command of ["rsync -av src/ pc:dst/", "rsync -ae ssh src/ dst/", "rsync -a src/ dst/; scp a pc:b", "ssh-copy-id pc"]) {
+      expect(facts(command).sent.text, command).toMatch(/^Yes, to the internet/);
+    }
+  });
+
   it("names the address on a Windows PC when both ways of reading the line agree", () => {
     const windows = { startsIn: "C:\\w", home: "C:\\Users\\sam", platform: "win32" as const };
     const line = 'curl -fsS -H "A: b" https://good.test/a -o a.txt';

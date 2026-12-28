@@ -41,6 +41,7 @@ public final class QuestionFacts {
         UNDO_UNKNOWN("I can't tell. Treat it as a no."),
         SENT_INTERNET("Yes, to the internet"),
         SENT_PEOPLE("Yes, to other people or a service outside"),
+        SENT_THIS_PC("Yes, to a program on this PC"),
         SENT_OTHER_PC("Yes, to your other PC"),
         SENT_OTHER_PC_AND_ON("Yes, to your other PC, and from there to the internet"),
         SENT_PHONE("Yes, to your phone"),

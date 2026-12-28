@@ -211,10 +211,11 @@ export async function planUndoCopies(
   const wentThrough = new Map<string, boolean>();
 
   /** Whether a folder stood there before that no earlier part did anything to, nor to one above. */
-  const isFolderStill = async (at: string): Promise<boolean> => {
+  const isFolderStill = async (at: string, linkIsNoFolder = false): Promise<boolean> => {
     if (nowAt.has(at) || mayLead.has(at)) return false;
     for (const changed of nowAt.keys()) if (isBelow(changed, at)) return false;
-    return (await stat(at).catch(() => null))?.isDirectory() === true;
+    const look = linkIsNoFolder ? lstat : stat;
+    return (await look(at).catch(() => null))?.isDirectory() === true;
   };
 
   /** What is copied or moved when its turn comes, `through` a link; a folder is looked through. */
@@ -248,7 +249,7 @@ export async function planUndoCopies(
     const { path: text, way, from = [] } = target;
     if (target.reads) continue;
     let at = await find(text);
-    if (target.inFolder !== undefined && at !== null && (await isFolderStill(at))) {
+    if (target.inFolder !== undefined && at !== null && (await isFolderStill(at, target.linkIsNoFolder))) {
       at = await find(target.inFolder);
     }
     if (at === null) {

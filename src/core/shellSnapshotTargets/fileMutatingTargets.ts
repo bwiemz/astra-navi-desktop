@@ -255,6 +255,8 @@ export function extractFileMutatingTargets(
   let targetDir: string | null = null;
   let hasNoTargetDir = false;
   let isInstallDirMode = false;
+  /** `ln -n`: a link to a folder is replaced itself. */
+  let replacesLinks = false;
 
   const allowedShortBool =
     bin === "cp"
@@ -335,12 +337,14 @@ export function extractFileMutatingTargets(
           ["--compare", "--directory", "--preserve-timestamps", "--strip", "--verbose"].includes(arg))
       ) {
         if (bin === "install" && arg === "--directory") isInstallDirMode = true;
+        if (bin === "ln" && arg === "--no-dereference") replacesLinks = true;
         continue;
       }
       if (arg.startsWith("-") && !arg.startsWith("--")) {
         const chars = arg.slice(1);
         if ([...chars].every((ch) => allowedShortBool.includes(ch))) {
           if (bin === "install" && chars.includes("d")) isInstallDirMode = true;
+          if (bin === "ln" && chars.includes("n")) replacesLinks = true;
           continue;
         }
       }
@@ -403,7 +407,11 @@ export function extractFileMutatingTargets(
     const src = positionals[0] ?? "";
     const dst = positionals[1] ?? "";
     const [within] = hasNoTargetDir ? [] : (resolveInDir(dst, [src]) ?? []);
-    const target = { ...put(dst, src), ...(within ? { inFolder: within.path } : {}) };
+    const target: SnapshotTarget = {
+      ...put(dst, src),
+      ...(within ? { inFolder: within.path } : {}),
+      ...(replacesLinks && !dst.endsWith("/") ? { linkIsNoFolder: true } : {}),
+    };
     return { determinable: true, targets: [...moved([src]), target] };
   }
   const destDir = positionals[positionals.length - 1] ?? "";

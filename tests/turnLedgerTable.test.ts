@@ -15,6 +15,7 @@ import { timesAskedForDeed } from "../src/core/repeatRequest.ts";
  */
 const WITHOUT_A_CUT = `
 edit run edit run: python3 app.py ; > app.py print(1) ; python3 app.py ; > app.py print(2) ; python3 app.py ; > app.py print(3) ; python3 app.py
+script loop: python3 x.py ; > x.py 1 ; python3 x.py ; > x.py 2 ; python3 x.py ; > x.py 3 ; python3 x.py ; > x.py 4 ; python3 x.py ; > x.py 5 ; python3 x.py
 test loop: npm test ; > src/a.js v1 ; npm test ; > src/a.js v2 ; npm test ; > src/a.js v3 ; npm test ; git commit -qam fix
 long test loop: pytest -q ; > src/a.js 1 ; pytest -q ; > src/a.js 2 ; pytest -q ; > src/b.js 1 ; pytest -q ; > src/b.js 2 ; pytest -q ; > src/c.js 1 ; pytest -q ; > src/c.js 2 ; pytest -q ; npm run lint ; pytest -q
 pushes with commits: > a.txt 1 ; git add -A && git commit -qm one ; git push -q origin HEAD ; > a.txt 2 ; git add -A && git commit -qm two ; git push -q origin HEAD ; > a.txt 3 ; git add -A && git commit -qm three ; git push -q origin HEAD

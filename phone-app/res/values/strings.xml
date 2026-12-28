@@ -274,6 +274,7 @@
     <string name="fact_undo_unknown">I can’t tell. Treat it as a no.</string>
     <string name="fact_sent_internet">Yes, to the internet</string>
     <string name="fact_sent_people">Yes, to other people or a service outside</string>
+    <string name="fact_sent_this_pc">Yes, to a program on this PC</string>
     <string name="fact_sent_other_pc">Yes, to your other PC</string>
     <string name="fact_sent_other_pc_and_on">Yes, to your other PC, and from there to the internet</string>
     <string name="fact_sent_phone">Yes, to your phone</string>

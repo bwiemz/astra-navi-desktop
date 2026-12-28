@@ -32,6 +32,7 @@ final class FactWords implements QuestionFacts.Words {
             case UNDO_UNKNOWN -> R.string.fact_undo_unknown;
             case SENT_INTERNET -> R.string.fact_sent_internet;
             case SENT_PEOPLE -> R.string.fact_sent_people;
+            case SENT_THIS_PC -> R.string.fact_sent_this_pc;
             case SENT_OTHER_PC -> R.string.fact_sent_other_pc;
             case SENT_OTHER_PC_AND_ON -> R.string.fact_sent_other_pc_and_on;
             case SENT_PHONE -> R.string.fact_sent_phone;

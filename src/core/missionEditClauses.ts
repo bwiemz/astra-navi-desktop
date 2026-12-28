@@ -390,7 +390,8 @@ function unreadableName(masked: string): string | null {
     : `Put file names with spaces or brackets in quotes, such as "${name}".`;
 }
 
-type Words = { readonly text: string; readonly quoted: boolean } | { readonly reason: string };
+type SaidText = { readonly text: string; readonly quoted: boolean };
+type Words = SaidText | { readonly reason: string };
 
 const DESCRIBING = "(?:(?:the|a|an)\\s+)?(?:token|text|string|words?|phrase|value|line|name|number|term)\\s+";
 const ALL_OF_RE = /^(?:(?:only|just)\s+)?(?:(?:all|every|each|any)\s+)?(?:(?:the\s+)?(?:occurrences?|instances?|mentions?|uses?)\s+of\s+)?/i;
@@ -520,6 +521,25 @@ type ChangeWords =
   | { readonly edit: (relativePath: string) => SurgicalFileEdit; /** The section is part of what the edit looks for. */ readonly inSection?: boolean }
   | { readonly reason: string };
 
+/** "timeout: 30", "const RATE = 1" and "localhost:3000": a name, what stands between, and the value. */
+const PAIR_RE = /^((?:[\w$.]+\s+)*["']?[\p{L}_$][\w$.-]*["']?)(\s*(?:[=!<>:+*/-]?={1,3}(?!>)\s*|:\s+|:(?=\d+$)))(\S[^]*)$/u;
+
+/**
+ * "Change timeout: 30 to 60" names the setting beside its old value, and only the value is to
+ * change. `null` when the new text says the name, too, or either one is quoted: it stands as written.
+ */
+function valueOfPair(old: SaidText, next: SaidText): { readonly key: string; readonly value: string } | null {
+  const [, key, between = "", value] = (!old.quoted && !next.quoted && PAIR_RE.exec(old.text)) || [];
+  if (!key || !value) return null;
+  const again = PAIR_RE.exec(next.text)?.[2];
+  // "node:22" says no name behind "image: node:20".
+  if (again?.trim() === between.trim() && (again === ":") === (between === ":")) return null;
+  // "localhost:3000" is a name and a number; "localhost:3000 to example.com" is about all of it.
+  if (between === ":" && !/^\d+$/.test(next.text)) return null;
+  const name = key.replaceAll(/["']|^(?:(?:only|just|the)\s+)+/gi, "");
+  return { key: contextKeyOf(name) || name, value };
+}
+
 const CHANGE = `\\b(${EDIT_VERBS}|${REPLACE_VERBS})\\b`;
 const ARROW = "(?:->|=>|\\u2192|\\u21D2)";
 const THING = `[${TAKEN}\\s,]*${TAKEN}[${TAKEN}\\s,]*`;
@@ -530,6 +550,7 @@ const WHOLE_LINE_RE = new RegExp(
 );
 /** "Update a.env (MODE=test -> MODE=live)", "change a.txt: foo -> bar" */
 const ARROW_RE = new RegExp(`(?:${CHANGE}[^(:]*)?(?:\\(|(?<!^\\s*):)\\s*([^()\\n]+?)\\s*${ARROW}\\s*([^()\\n]+?)\\s*(?:\\)|$)`, "id");
+const NAMED_ARROW_RE = new RegExp(`${CHANGE}\\s+(?:the\\s+)?((?!(?:these|those|this|them|it|all|numbers|values|lines|words|texts?):)[\\w$.-]+):\\s*(-?\\d[\\w.%]*|true|false|yes|no|on|off)\\s*${ARROW}\\s*([^()\\n]+?)\\s*$`, "id");
 const FROM_TO_RE = new RegExp(`${CHANGE}((?:\\s[^\\n]*?)?)\\sfrom\\s+([^\\n]+?)\\s+to\\s+([^\\n]+)$`, "id");
 /** "Substitute x for y" is said for either way round. */
 const SWAP_RE = new RegExp(`\\b(${REPLACE_VERBS})\\s+([^\\n]+?)\\s+(?:with|by|(?<!\\bsubstitut(?:e|ing)\\s[^\\n]*)for|${ARROW})\\s+([^\\n]+)$`, "id");
@@ -554,6 +575,11 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
     return takeNewText(step, start, end, isLine, old);
   };
 
+  const changeValue = ({ key, value }: { readonly key: string; readonly value: string }, replace: string): ChangeWords => ({
+    inSection: true,
+    edit: (relativePath) => ({ op: "replace_text", relativePath, find: value, replace, contextKey: [section, key].filter(Boolean).join(" "), whole: true, ...lines }),
+  });
+
   // "Change line 2 to x": the whole line gets a new text.
   const wholeLine = spans.length > 0 ? WHOLE_LINE_RE.exec(rest) : null;
   if (wholeLine) {
@@ -565,6 +591,16 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
     }
     const [lineNumber] = span;
     return { edit: (relativePath) => ({ op: "replace_line", relativePath, lineNumber, content: next.text }) };
+  }
+
+  // "Change timeout: 30 -> 60" names the setting, "Change these: old -> new" does not.
+  const named = NAMED_ARROW_RE.exec(rest);
+  if (named) {
+    const key = step.words(...group(named, 2));
+    const value = step.words(...group(named, 3));
+    const next = readNew(named, 4, false, value);
+    if ("reason" in next) return why(next);
+    return changeValue({ key: contextKeyOf(key) || key, value }, next.text);
   }
 
   const arrow = ARROW_RE.exec(rest);
@@ -597,6 +633,8 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
     if (!("reason" in old) && !old.quoted && SECOND_CHANGE_RE.test(old.text)) return why({ reason: SEVERAL_CHANGES });
     const next = readNew(swap, 3, false, "text" in old ? old.text : "");
     if ("reason" in old || "reason" in next || !old.text) return why(old, next);
+    const pair = valueOfPair(old, next);
+    if (pair) return changeValue(pair, next.text);
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
 
@@ -608,6 +646,8 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   const old = readOldText(step, ...group(m, 2));
   const next = readNew(m, 3, false, "text" in old ? old.text : "");
   if ("reason" in old || "reason" in next || !old.text) return why(old, next);
+  const pair = m === assign ? null : valueOfPair(old, next);
+  if (pair) return changeValue(pair, next.text);
   if (m !== assign && old.text.includes("=")) {
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
