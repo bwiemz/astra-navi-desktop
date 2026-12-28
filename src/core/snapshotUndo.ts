@@ -1236,6 +1236,7 @@ export class SnapshotUndoManager {
         now: this.now,
         readRecord: () => this.readRecordAt(loc),
         writeRecord: (updated) => this.writeRecordAt(loc, updated),
+        platform: this.platform,
       });
     });
   }

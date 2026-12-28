@@ -15,7 +15,7 @@
  *  - of a mode only "may be written" is kept: a file reads 0o666 or 0o444, a folder the same;
  *    everything belongs to user 0 and group 0;
  *  - a file id has 64 bits: as a number it loses its last ones, and two neighbours look the same;
- *  - a copy keeps the date of what it was copied from;
+ *  - a copy brings the dates of what it was copied from along, the last change to it among them;
  *  - nothing is renamed over a folder or over a read-only file (EPERM);
  *  - what another program has open (`held`) is neither renamed, replaced nor removed (EBUSY), and
  *    the folder it is in is not empty (ENOTEMPTY).
@@ -38,7 +38,11 @@ export function windowsDiskOff(): void {
   windowsDisk.on = false;
   windowsDisk.held.clear();
   windowsDisk.refused.length = 0;
+  broughtAlong.clear();
 }
+
+/** By file id: the last change that a copied file shows, until it is changed once more. */
+const broughtAlong = new Map<bigint, { real: bigint; shown: bigint }>();
 
 /** A sequence number in the upper bits, as NTFS gives one to each use of a file record. */
 const HIGH = 0x00a5n << 48n;
@@ -68,7 +72,10 @@ function seen<T extends AnyStats | undefined>(info: T): T {
   const kept = (mode & 0o170000) | (mode & 0o200 ? 0o666 : 0o444);
   const ino = BigInt(info.ino) | HIGH;
   const as = (value: number): number | bigint => (big ? BigInt(value) : value);
+  const { ctimeNs } = info as { ctimeNs?: bigint };
+  const brought = ctimeNs === undefined ? undefined : broughtAlong.get(BigInt(info.ino));
   return Object.assign(Object.create(Object.getPrototypeOf(info) as object) as T & object, info, {
+    ...(brought !== undefined && brought.real === ctimeNs ? { ctimeNs: brought.shown } : {}),
     mode: as(kept),
     uid: as(0),
     gid: as(0),
@@ -185,6 +192,11 @@ export function windowsPromises(actual: Promises): Promises {
       if (!windowsDisk.on) return;
       const { atime, mtime } = await real.stat(from);
       await real.utimes(to, atime, mtime);
+      const source = await real.lstat(from, { bigint: true });
+      const copy = await real.lstat(to, { bigint: true });
+      const earlier = broughtAlong.get(source.ino);
+      const shown = earlier?.real === source.ctimeNs ? earlier.shown : source.ctimeNs;
+      broughtAlong.set(copy.ino, { real: copy.ctimeNs, shown });
     }) as AnyCall,
     unlink: (async (path: string) => {
       refuseHeld("unlink", path);

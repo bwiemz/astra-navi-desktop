@@ -343,6 +343,7 @@ async function compared(
     const { before, after, now, path } = place;
     if (!now) return;
     const id = nowId(place);
+    const datesTell = !isAlikeByDates(before, after);
     let hash: Promise<string | null> | undefined;
     const sha = (): Promise<string | null> =>
       (hash ??= sha256File(path).then(
@@ -365,7 +366,7 @@ async function compared(
           return was.id === undefined || inoOf(was.id) === inoOf(id);
         case "file":
       }
-      if (untouched(was.id, id) && (!was.copy || settledAt(id, record.capturedAt))) return true;
+      if (datesTell && untouched(was.id, id) && (!was.copy || settledAt(id, record.capturedAt))) return true;
       // One name of a file of its own must not have become a second name of another.
       if (now.look.nlink > 1 && !isStillOne(was, now.look)) return false;
       if (!was.copy) return sameFile(was.id, id);
@@ -389,7 +390,7 @@ async function compared(
         case "file":
       }
       if (left.print === null) return false;
-      if (untouched(id, idAfter) && settledAt(id, record.lookedAt)) return true;
+      if (datesTell && untouched(id, idAfter) && settledAt(id, record.lookedAt)) return true;
       if (left.print === undefined) return sameFile(id, idAfter);
       if (left.print.startsWith("disk ")) return printOnDisk(now.look) === left.print;
       return (await sha()) === left.print;
@@ -419,11 +420,21 @@ function isSame(before: Before, after: After): boolean {
       );
     case "file":
   }
+  // What was read says more than the dates: a copy may bring those of its source along.
+  if (before.copy && isRead(after.print)) return before.copy.sha256 === after.print;
   if (untouched(before.id, idAfter)) return true;
-  return before.copy && after.print
-    ? before.copy.sha256 === after.print
-    : sameFile(before.id, idAfter);
+  return before.copy && after.print ? false : sameFile(before.id, idAfter);
 }
+
+const isRead = (print: string | null | undefined): boolean =>
+  typeof print === "string" && !print.startsWith("disk ");
+
+/** Whether a file has another text since the change and the dates of before all the same. */
+const isAlikeByDates = (before: Before | null | undefined, after: After | null | undefined): boolean =>
+  before?.kind === "file" &&
+  after?.kind === "file" &&
+  untouched(before.id, after.marks.idAfter) &&
+  !isSame(before, after);
 
 /** Whether the change left a thing its marks as well. */
 const marksStay = (before: Before, { marks: { modeAfter, ownerAfter } }: After): boolean => {

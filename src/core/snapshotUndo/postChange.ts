@@ -58,6 +58,9 @@ async function lookAgain(target: SnapshotTargetEntry): Promise<Partial<SnapshotT
   return { dirOmittedEntries: looked };
 }
 
+/** An id without which file it is of. */
+const datesOf = (id: string): string => id.slice(id.indexOf(":") + 1);
+
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -67,6 +70,7 @@ export interface RecordPostChangeDeps {
   now: () => Date;
   readRecord: () => Promise<SnapshotRecord | null>;
   writeRecord: (record: SnapshotRecord) => Promise<void>;
+  platform: NodeJS.Platform;
 }
 
 /** Notes how a change left the places that were copied before it: what an undo goes by. */
@@ -77,7 +81,7 @@ export async function recordPostChangeImpl(
   if (!record || record.undoneAt || record.putBack || record.undoing) return null;
   const lookedAt = Date.now();
   const after = new AfterLook(record, await canonical(deps.snapshotRoot), deps.inventoryDefaults);
-  await after.readRecord();
+  await after.readRecord(deps.platform);
   const targets: SnapshotTargetEntry[] = [];
   for (const target of record.targets) targets.push(await after.target(target));
   await after.readFiles();
@@ -155,11 +159,13 @@ class AfterLook {
   }
 
   /** What stood there before, by place and by file. */
-  async readRecord(): Promise<void> {
+  async readRecord(platform: NodeJS.Platform): Promise<void> {
     const { capturedAt, targets } = this.record;
+    const twins = platform === "win32" ? await this.withTheSameDates() : null;
     const noteFile = (path: string, id: string | undefined, sha256: string | null): void => {
       if (sha256) this.knownPrints.add(sha256);
       if (id === undefined || inoOf(id) === null || !settledAt(id, capturedAt)) return;
+      if (twins?.has(datesOf(id))) return;
       this.ids.set(path, id);
       if (sha256) this.known.set(fileOf(id), sha256);
       else this.uncopied.add(fileOf(id));
@@ -176,6 +182,33 @@ class AfterLook {
         await this.breathe();
       }
     }
+  }
+
+  /**
+   * Sizes and dates that more than one file has, of those that were there and those that may have
+   * been copied. Where a copy brings the dates of its source along, as on Windows, they do not tell
+   * that one was copied over the other, and both are read.
+   */
+  private async withTheSameDates(): Promise<ReadonlySet<string>> {
+    const files = new Map<string, string>();
+    const twins = new Set<string>();
+    const add = (path: string, id: string | undefined): void => {
+      if (id === undefined) return;
+      const other = files.get(datesOf(id));
+      if (other === undefined) files.set(datesOf(id), path);
+      else if (other !== path) twins.add(datesOf(id));
+    };
+    for (const { path, id, dirManifest, dirPreExistingPaths, dirPreExistingIds } of this.record.targets) {
+      add(path, id);
+      for (const file of dirManifest ?? []) add(join(path, file.relPath), file.id);
+      for (const [index, rel] of (dirPreExistingPaths ?? []).entries()) add(join(path, rel), dirPreExistingIds?.[index]);
+      await this.breathe();
+    }
+    const sources = this.record.sources ?? [];
+    for (const [index, look] of (await looksAt(sources)).entries()) {
+      if (look && !(look instanceof Error) && look.kind === "file") add(sources[index] ?? "", idOf(look));
+    }
+    return twins;
   }
 
   async target(target: SnapshotTargetEntry): Promise<SnapshotTargetEntry> {

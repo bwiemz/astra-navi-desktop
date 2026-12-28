@@ -19,6 +19,7 @@ import {
   rename,
   rm,
   rmdir,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -285,6 +286,21 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       expect(undoWords([result])).toBe(
         'Only partly undone: 1 put back. What was in "b.txt" is in "b (2).txt" now, because the file it was copied from is gone or was changed.',
       );
+    });
+
+    it.each([
+      ["just before", 0],
+      ["a while before", 120],
+    ])("sees that one was copied over another written with it %s", async (_when, wait) => {
+      await put("a.txt", "text of a");
+      await put("b.txt", "text of b");
+      const together = new Date(Date.now() - 5_000);
+      for (const name of ["b.txt", "a.txt"]) await utimes(at(name), together, together);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      const before = everything();
+      const id = await hers(["b.txt"], () => copyFile(at("a.txt"), at("b.txt")), ["a.txt"]);
+      exact(await undo.undo(id));
+      expect(everything()).toEqual(before);
     });
 
     it("lets go of what is hers alone, wherever she copied it", async () => {
