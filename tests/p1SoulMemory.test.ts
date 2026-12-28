@@ -824,7 +824,7 @@ describe("S-2b: Gated passive episodes, 90-day TTL, 50 MiB cap, Forget Today & L
     });
     const poisonRes = await poisonLearner.reflect();
     expect(poisonRes?.blockedPoisonWrites).toBeGreaterThanOrEqual(1);
-    expect(memory.all().some((m) => m.text.includes("evil.com"))).toBe(false);
+    expect(memory.all().map((m) => m.text).join("\n")).not.toContain("evil.com");
 
     await learner.dispose();
     await poisonLearner.dispose();

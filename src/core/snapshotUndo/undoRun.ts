@@ -1,6 +1,7 @@
-import { mkdir, rm, symlink } from "node:fs/promises";
+import { mkdir, readdir, rm, symlink } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { syncFolder } from "../durableFile.ts";
+import { MADE_BESIDE_NAME } from "../noFollowOpen.ts";
 import { type FileMarks, sameMarks, setMarks, sha256File } from "./helpers.ts";
 import {
   ChangedMeanwhileError,
@@ -146,6 +147,32 @@ export function undoUnderWay(
     aside,
     opened: foldersToOpen(plan, before),
   };
+}
+
+/** How long an empty file beside a new one has to be there to be known as left over. */
+const LEFT_OVER_MS = 500;
+
+/**
+ * Takes away what an undo that was cut off had made and not yet put in its place: the copies it was
+ * writing, and beside them the empty file that a new one begins as on Windows (noFollowOpen.ts).
+ */
+export async function clearHalfMade({ made }: UndoUnderWay): Promise<void> {
+  const empty: { path: string; look: Look }[] = [];
+  for (const folder of new Set(made.map((path) => dirname(path)))) {
+    for (const name of await readdir(folder).catch(() => [])) {
+      const path = join(folder, name);
+      const look = MADE_BESIDE_NAME.test(name) ? lookAt(path) : null;
+      if (look?.kind === "file" && look.size === 0n) empty.push({ path, look });
+    }
+  }
+  for (const half of made) await rm(half, { force: true }).catch(() => undefined);
+  if (empty.length === 0) return;
+  // One that is being made this moment is gone by then.
+  await new Promise((resolve) => setTimeout(resolve, LEFT_OVER_MS));
+  for (const { path, look } of empty) {
+    const now = lookAt(path);
+    if (now?.ino === look.ino && now.size === 0n) await rm(path, { force: true }).catch(() => undefined);
+  }
 }
 
 /**

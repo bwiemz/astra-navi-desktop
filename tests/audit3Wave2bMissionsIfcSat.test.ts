@@ -480,7 +480,9 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
       process.execPath,
       [
         "-e",
-        `import(${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "src", "core", "profileBackup.ts")).href)}).then((m) => console.log(JSON.stringify(m.getLastMixedRestoreWarning(${JSON.stringify(dataDir)}))))`,
+        "import(process.argv[1]).then((m) => console.log(JSON.stringify(m.getLastMixedRestoreWarning(process.argv[2]))))",
+        pathToFileURL(resolve(import.meta.dirname, "..", "src", "core", "profileBackup.ts")).href,
+        dataDir,
       ],
       { encoding: "utf8" },
     ).trim();

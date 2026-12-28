@@ -293,7 +293,7 @@ function safeLine(text: string): string {
     scrubCredentialTokens(part)
       .replace(SECRET_SAID_RE, hide)
       .replace(SECRET_FIRST_RE, hide)
-      .replace(MAY_BE_SECRET_RE.test(text) ? /[^\s"'`,;:|()[\]<>]{6,}/g : /$^/, (word) => (looksSecret(word.replace(/[.!?]+$/, "")) ? HIDDEN : word))
+      .replace(MAY_BE_SECRET_RE.test(text) ? /[^\s"'`,;:|()[\]<>]{6,}/g : /$^/, (word) => (looksSecret(word.replace(/(?<![.!?])[.!?]+$/, "")) ? HIDDEN : word))
       .replace(/\b((?:PIN|[Pp]in[\s-]?[Cc]ode)\s+)(\d{4,8})\b/g, `$1${HIDDEN}`)
       .replace(SEED_RE, `$1${HIDDEN}`)
       .replace(HIDDEN_START_RE, `$1${HIDDEN}`);

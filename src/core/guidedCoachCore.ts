@@ -273,8 +273,8 @@ const CONTROL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u
 /** Strips HTML tags, control/bidi characters, and credentials from coach overlay/ARIA text. */
 export function sanitizeCoachText(raw: string, maxChars = 320): string {
   const withoutScripts = raw
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script[^>]*>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style[^>]*>/gi, " ")
     .replace(HTML_TAG_RE, " ")
     .replace(CONTROL_BIDI_RE, " ")
     .replace(/\s+/g, " ")

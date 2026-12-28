@@ -128,7 +128,10 @@ describe("a folder's marks", () => {
     await mkdir(at("folder"));
     await expect(setMarks(at("folder"), { mode: 0o444 }, false, "linux")).rejects.toThrow(/EPERM/);
     windowsDisk.on = false;
-    expect(await setMarks(at("folder"), { mode: 0o700 }, false, "linux")).toBe(true);
+    const marks = setMarks(at("folder"), { mode: 0o700 }, false, "linux");
+    // The real one refuses it as the stand-in does.
+    if (process.platform === "win32") return expect(marks).rejects.toThrow(/EPERM/);
+    expect(await marks).toBe(true);
     expect((await lstat(at("folder"))).mode & 0o777).toBe(0o700);
   });
 });

@@ -103,6 +103,7 @@ import type {
 } from "./snapshotUndo/types.ts";
 import { planUndo, type UndoPlan } from "./snapshotUndo/undoPlan.ts";
 import {
+  clearHalfMade,
   movedFiles,
   placesToCopy,
   runUndo,
@@ -1348,7 +1349,7 @@ export class SnapshotUndoManager {
     if (spoiled) return nothing({ backend, error: spoiled });
 
     const before = record.undoing;
-    for (const half of before?.made ?? []) await rm(half, { force: true }).catch(() => undefined);
+    if (before) await clearHalfMade(before);
     const plan = await planUndo(
       record,
       await canonical(this.snapshotRoot),

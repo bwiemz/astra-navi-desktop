@@ -281,7 +281,7 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
       const id = await hers(["b.txt"], () => copyFile(at("a.txt"), at("b.txt")), ["a.txt"]);
       await rm(at("a.txt"));
       const result = await undo.undo(id);
-      expect(everything()).toEqual({ "b.txt": "text of b", "b (2).txt": "text of a" });
+      expect(everything(), undoTold(result)).toEqual({ "b.txt": "text of b", "b (2).txt": "text of a" });
       expect(undoWords([result])).toBe(
         'Only partly undone: 1 put back. What was in "b.txt" is in "b (2).txt" now, because the file it was copied from is gone or was changed.',
       );
@@ -559,6 +559,28 @@ describe.each(DISKS)("an undo on %s", (_name, disk) => {
         if (!cut) break;
       }
       expect(cuts).toBeGreaterThan(10);
+    });
+
+    it("takes the empty file with it that a new one begins as on Windows, and no other", async () => {
+      const id = await three();
+      let closed: Promise<void> | undefined;
+      await undo.undo(id, { onProgress: () => (closed ??= undo.stopUndoing()) });
+      await closed;
+      const inHand = (await undo.getSnapshot(id))?.undoing?.made ?? [];
+      expect(inHand.length).toBeGreaterThan(0);
+      restart();
+      const beside = relative(home, dirname(inHand[0] ?? "")).split(sep).join("/");
+      const inThere = (name: string): string => (beside ? `${beside}/${name}` : name);
+      const leftOver = inThere(`.astra-new-${"0a".repeat(12)}`);
+      const written = inThere(`.astra-new-${"0b".repeat(12)}`);
+      const other = inThere(".astra-new-one");
+      await put(leftOver, "");
+      await put(written, "text");
+      await put(other, "");
+      await undo.undo(id);
+      const now = Object.keys(everything());
+      expect(now).not.toContain(leftOver);
+      expect(now).toEqual(expect.arrayContaining([written, other]));
     });
 
     it("leaves alone what he did before the next press", async () => {

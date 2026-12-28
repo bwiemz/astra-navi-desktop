@@ -15,6 +15,7 @@
  *  - of a mode only "may be written" is kept: a file reads 0o666 or 0o444, a folder the same;
  *    everything belongs to user 0 and group 0;
  *  - a file id has 64 bits: as a number it loses its last ones, and two neighbours look the same;
+ *  - a copy keeps the date of what it was copied from;
  *  - nothing is renamed over a folder or over a read-only file (EPERM);
  *  - what another program has open (`held`) is neither renamed, replaced nor removed (EBUSY), and
  *    the folder it is in is not empty (ENOTEMPTY).
@@ -178,6 +179,12 @@ export function windowsPromises(actual: Promises): Promises {
       const at = await lookAt(to);
       refuseRename(from, to, () => at);
       await real.rename(from, to);
+    }) as AnyCall,
+    copyFile: (async (from: string, to: string, mode?: number) => {
+      await real.copyFile(from, to, mode);
+      if (!windowsDisk.on) return;
+      const { atime, mtime } = await real.stat(from);
+      await real.utimes(to, atime, mtime);
     }) as AnyCall,
     unlink: (async (path: string) => {
       refuseHeld("unlink", path);

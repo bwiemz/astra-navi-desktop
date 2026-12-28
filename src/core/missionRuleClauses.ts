@@ -1336,7 +1336,7 @@ export function nameThese(clause: string): string {
   const [, said = "", names] = LABELLED.exec(clause.trim()) ?? [];
   if (names === undefined || !THESE_RE.test(said)) return clause;
   const listed = tokenize(names);
-  return listed.some((t) => isPath(t.word)) && listed.every((t) => isPath(t.word) || JOINS_NAMES.has(t.word)) ? said.replace(THESE_RE, () => names.replace(/[.!\s]+$/, "")) : clause;
+  return listed.some((t) => isPath(t.word)) && listed.every((t) => isPath(t.word) || JOINS_NAMES.has(t.word)) ? said.replace(THESE_RE, () => names.replace(/(?<![.!\s])[.!\s]+$/, "")) : clause;
 }
 
 /** "Deleting files is not allowed", "commands are forbidden": said of the act, and to nobody. */
