@@ -981,7 +981,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (forget.dataset.sure !== "yes") {
       forget.dataset.sure = "yes";
       forgetWords.textContent = "Tap again to unpair";
-      forgetNote.textContent = "Messages that still wait are deleted with it.";
+      forgetNote.textContent = "Messages that still wait are deleted with it. Your PC keeps this phone in its list until you remove it there, under Phone & devices.";
       return;
     }
     clearOutbox();
