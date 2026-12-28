@@ -286,20 +286,27 @@ async function partSizes(): Promise<Map<string, number>> {
   return new Map(sizes);
 }
 
-/** Sends a little more of what is asked for, and counts the files that take it. */
-async function growing(): Promise<number> {
+/**
+ * Sends a little more of what is asked for, and counts the files that take it. As many as have to
+ * grow get the time that a busy disk needs for it.
+ */
+async function growing(expected: number): Promise<number> {
   const before = await partSizes();
+  const deadline = Date.now() + 500;
   server.trickle();
-  await new Promise((resolve) => setTimeout(resolve, 8));
-  const now = await partSizes();
-  return [...now].filter(([name, size]) => size > (before.get(name) ?? 0)).length;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    const now = await partSizes();
+    const grown = [...now].filter(([name, size]) => size > (before.get(name) ?? 0)).length;
+    if (grown >= expected || Date.now() >= deadline) return grown;
+  }
 }
 
 const plain = (text: string): string => text.replace(/\b\d+ %/, "N %");
 
-async function look(): Promise<Seen> {
+async function look(expected: Seen): Promise<Seen> {
   await page.settle();
-  const files = await growing();
+  const files = await growing(expected.growing);
   const isShown = page.isShown("download-banner");
   const buttons = ["banner-dl-toggle", "banner-dl-stop"]
     .filter((id) => isShown && page.isShown(id))
@@ -317,8 +324,8 @@ const same = (one: Seen, other: Seen): boolean => JSON.stringify(one) === JSON.s
 /** What is seen once it stands as it should, or after the time in which it had to. */
 async function seenOnce(expected: Seen): Promise<Seen> {
   const deadline = Date.now() + 1500;
-  let seen = await look();
-  while (!same(seen, expected) && Date.now() < deadline) seen = await look();
+  let seen = await look(expected);
+  while (!same(seen, expected) && Date.now() < deadline) seen = await look(expected);
   return seen;
 }
 
@@ -341,8 +348,8 @@ async function firstWrong(
       }
     }
     // And it stays so: nothing begins by itself a moment later.
-    const seen = await look();
     const expected = whatIsSeen(state);
+    const seen = await look(expected);
     return same(seen, expected) ? null : `${events.join(", ")}, then by itself: ${JSON.stringify(seen)}`;
   } finally {
     server.cut();
