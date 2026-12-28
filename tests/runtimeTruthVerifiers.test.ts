@@ -35,7 +35,6 @@ import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
 import type { TracedCall } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
-import { fastestBusyMs } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 import { listenToGuard } from "./helpers/guardLog.ts";
 
@@ -2041,14 +2040,17 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ).toBe(true);
 
     // 9. Linear-time guarantee on adversarial long inputs (ReDoS-free)
-    for (const longInput of [
-      `I sent ${"alice@example.com, ".repeat(1500)}an email.`,
-      `I saved the note ${"(".repeat(8000)}couldn't send`,
-      `I saved the note ${" - ".repeat(4000)}couldn't send.`,
-      `I saved the note${", word".repeat(4000)}?`,
-    ]) {
-      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
-    }
+    const growths = (
+      [
+        [(times) => `I sent ${"alice@example.com, ".repeat(times)}an email.`, 1500],
+        [(times) => `I saved the note ${"(".repeat(times)}couldn't send`, 8000],
+        [(times) => `I saved the note ${" - ".repeat(times)}couldn't send.`, 4000],
+        [(times) => `I saved the note${", word".repeat(times)}?`, 4000],
+      ] as readonly (readonly [(times: number) => string, number])[]
+    ).map(([make, large]) =>
+      measureGrowth(make(1), make, (text) => verifier.verifySync(text, []), { small: large / 4, large }),
+    );
+    expect(superLinear(growths)).toEqual([]);
 
     // 8. Relative vs absolute path & home-relative `~/notes.md` exactness + multi-file receipts
     const homeSubWrite = buildToolReceiptsFromCalls([
@@ -2451,14 +2453,17 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ).toBe("我无法确认该操作已完成——没有执行相应的工具。");
 
     // 7. Linear-time guarantee on adversarial long inputs across all new patterns
-    for (const longInput of [
-      `The tests failed ${"so ".repeat(3000)}much.`,
-      `I restarted ${"Redis, ".repeat(1500)}and Nginx.`,
-      `The ${"very ".repeat(2000)}note's saved.`,
-      `I ran ${"all ".repeat(2000)}the tests and 4 failed.`,
-    ]) {
-      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
-    }
+    const growths = (
+      [
+        [(times) => `The tests failed ${"so ".repeat(times)}much.`, 3000],
+        [(times) => `I restarted ${"Redis, ".repeat(times)}and Nginx.`, 1500],
+        [(times) => `The ${"very ".repeat(times)}note's saved.`, 2000],
+        [(times) => `I ran ${"all ".repeat(times)}the tests and 4 failed.`, 2000],
+      ] as readonly (readonly [(times: number) => string, number])[]
+    ).map(([make, large]) =>
+      measureGrowth(make(1), make, (text) => verifier.verifySync(text, []), { small: large / 4, large }),
+    );
+    expect(superLinear(growths)).toEqual([]);
   });
 
   it("blocks bare-conjunction, passive-contraction, execution-failure, and partial multi-target claims pre-emission in live Brain with zero leaks", async () => {
