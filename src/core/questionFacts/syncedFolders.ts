@@ -34,7 +34,7 @@ export function carriedBy(deeds: readonly Deed[], look: DiskLook): Carried {
       if (names.some((name) => maybeSynced(name, look.home, host))) return { by: "maybe" };
       // What is taken away takes nothing along. What is new in a folder is carried on wherever a
       // program copies that folder, whatever its name; only her own is made for her alone.
-      const hers = look.workspace !== null && isWithin(look.workspace, real, host.path);
+      const hers = isHersAlone(look, real, host);
       return { by: deed.kind !== "write" || hers ? "nobody" : "maybe" };
     }),
   );
@@ -42,6 +42,14 @@ export function carriedBy(deeds: readonly Deed[], look: DiskLook): Carried {
     (by) => all.find((one) => one.by === by) ?? [],
   );
   return worst[0] ?? { by: "nobody" };
+}
+
+/** Whether `path` is in her own folder, and that one in none of the user's (as in Documents). */
+function isHersAlone({ workspace, home }: DiskLook, path: string, { path: way }: DiskHost): boolean {
+  if (workspace === null || !isWithin(workspace, path, way)) return false;
+  const above = way.dirname(workspace);
+  // Right in his home folder, or somewhere else entirely.
+  return isWithin(home, above, way) ? isWithin(above, home, way) : !isWithin(workspace, home, way);
 }
 
 /** The folder whose name counts: a file named after a service is not in its folder. */

@@ -117,6 +117,11 @@ class LoopbackCdpClient {
         }
       }
     });
+    // A page that closes takes its connection along, sometimes before it has answered.
+    ws.addEventListener("close", () => {
+      for (const { reject } of this.pending.values()) reject(new Error("The page is closed."));
+      this.pending.clear();
+    });
   }
 
   static async connect(wsUrl: string): Promise<LoopbackCdpClient> {

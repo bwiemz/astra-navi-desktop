@@ -15,6 +15,7 @@ import type {
 } from "../../../src/shared/v72ComputerUseIpc.ts";
 import { testLimit } from "../../helpers/testLimit.ts";
 import { REPO_ROOT } from "../helpers/contractProbe.ts";
+import { openSettingsPages } from "../helpers/settingsPages.ts";
 
 /**
  * Phase v7.2 Track 1 Dual-Mode Live Electron & Headless Daemon E2E Proof
@@ -523,6 +524,7 @@ describe("Phase v7.2 Track 1 Dual-Mode E2E: Workbench Computer Use & Grounding +
           throw new Error("Missing settings CDP websocket URL");
         }
         settingsCdp = await LoopbackCdpClient.connect(settingsTarget.webSocketDebuggerUrl);
+        await openSettingsPages(settingsCdp, "hearing");
         await settingsCdp.waitFor<boolean>(
           `Boolean(document.getElementById('groundingTier') && document.getElementById('groundingTier').value === 'gta1-7b')`,
           15_000,

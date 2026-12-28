@@ -36,6 +36,18 @@ export function isOnlyAskedHere(command: string, { hosts, only }: Destinations):
   return hosts.every((host) => host === "localhost" || /^127(?:\.\d{1,3}){3}$/.test(host));
 }
 
+const PROXY_VARIABLE = /^(?:https?|all)_proxy$/i;
+
+/** Whether the surroundings tell `curl` and `wget` to ask another computer for these hosts. */
+export function asksThroughAnother(
+  hosts: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (!Object.entries(env).some(([name, value]) => PROXY_VARIABLE.test(name) && value)) return false;
+  const spared = (env["no_proxy"] ?? env["NO_PROXY"] ?? "").split(/[\s,]+/);
+  return !spared.includes("*") && !hosts.every((host) => spared.includes(host));
+}
+
 /** Whether it is a program that may work with another computer and is told of none. */
 export function namesNoOtherPc(command: string): boolean {
   if (!ONE_COMMAND.test(command)) return false;

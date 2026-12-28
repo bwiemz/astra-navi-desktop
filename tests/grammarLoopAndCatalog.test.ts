@@ -331,12 +331,17 @@ describe("loop guard: a loop repeats calls and gets the answers it had", () => {
     for (const call of [
       ["run_command", { command: "npm test" }, "12 passed"],
       ["run_command", { command: "npx tsc --noEmit && npm run build" }, "12 passed"],
+      // It sends what was committed since, and otherwise nothing.
+      ["run_command", { command: "git push" }, "main -> main"],
+      ["run_command", { command: "npm test && notify-send done" }, "12 passed"],
+      // The program he works on, asked on this PC.
+      ["run_command", { command: "curl -X POST -d '{}' http://localhost:3000/orders" }, "{}"],
       ["sound", { action: "pause" }, "Paused."],
     ] as const) {
       expect(runsInALoop(call, edit), JSON.stringify(call[1])).toBe(7);
     }
-    // What does more than test and build has the limit it always had, whatever was changed in between.
-    for (const command of ["git push", "npm test && notify-send done", "curl -X POST -d '{}' http://localhost:3000/orders"]) {
+    // What sends something by its own words has the limit it always had, whatever was changed in between.
+    for (const command of ["npm test && gh release create v1", "curl -X POST -d '{}' https://shop.example/orders"]) {
       expect(runsInALoop(["run_command", { command }, "done"], edit), command).toBe(3);
     }
     // The same edit over and over is a loop itself, and no reason to push again.

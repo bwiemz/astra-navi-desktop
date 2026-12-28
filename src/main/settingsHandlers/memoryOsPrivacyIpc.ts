@@ -22,6 +22,7 @@ import {
 import type { LiveSurfacePurgeResult } from "../../core/erasureLiveSurfaces.ts";
 import { assertExportTargetOutsideDataDir } from "../../core/exportFiles.ts";
 import type { MemoryStore } from "../../core/memory.ts";
+import { whyNotErasable } from "../../core/memory/policy.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
 import { dataDir, exportsDir } from "../../core/paths.ts";
 import { wordPlaceName } from "../../shared/erasureSurfaceSummary.ts";
@@ -277,6 +278,8 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           error: "Specify a target ID, match query/token, or compartment ID to preview.",
         };
       }
+      const tooShort = whyNotErasable(matchTokens);
+      if (tooShort !== null) return { ok: false, error: tooShort };
 
       try {
         const { memoryOs } = resolveStores();
@@ -333,6 +336,8 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           error: "Specify a target ID, match query/token, or compartment ID to erase.",
         };
       }
+      const tooShort = whyNotErasable(matchTokens);
+      if (tooShort !== null) return { ok: false, error: tooShort };
 
       try {
         const { memoryOs, receiptStore } = resolveStores();
@@ -386,10 +391,10 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           residualSurfaceSet.add(place);
         }
 
-        const canaries = [...new Set([...matchTokens, ...targetIds])].map((token, idx) => ({
-          id: `canary-${idx}`,
-          token,
-        }));
+        const canaries = [
+          ...matchTokens.map((token) => ({ token, word: true })),
+          ...targetIds.map((token) => ({ token })),
+        ].map((canary, idx) => ({ id: `canary-${idx}`, ...canary }));
         if (canaries.length > 0) {
           const audit = await auditErasureCanaryResiduals({
             canaries,

@@ -252,9 +252,10 @@ export const BANK_PAGE_DOMAINS: ReadonlySet<string> = new Set([
 /**
  * Names that say what they are. The local savings and cooperative banks of the German-speaking
  * countries (`sparkasse-bochum.de`, `vrbank-*.de`, `ksk-*.de`, `psd-*.de`) are too many to list.
+ * PSD is a kind of picture file, too (`psd-tutorials.de`).
  */
 const BANK_LABEL_RE =
-  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|sparda|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)|(?:^|\.)(?:ksk|spk|psd)-[a-z-]+\.de$/i;
+  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|sparda|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)|(?:^|\.)(?:ksk|spk|psd(?!-(?:convert|datei|design|download|editor|file|graphic|mock-?up|online|template|tutorial|viewer|vorlage|web)))-[a-z-]+\.de$/i;
 
 /** Banks that hold no money (`food-bank.org`, `question-bank.example`), and days off for all. */
 const NOT_MONEY_BANK_RE =

@@ -39,6 +39,7 @@ import {
 import {
   destinationsInCmd,
   destinationsOf,
+  asksThroughAnother,
   isOnlyAskedHere,
   namesNoOtherPc,
   hostOf,
@@ -666,7 +667,7 @@ function sentOf(
     // There, a file named like the program in the command's own folder may run in its place.
     if (onWindows && found.unseenProgram) return internet();
     const to = onWindows ? destinationsInCmd(command) : destinationsOf(command);
-    return internet(to, isOnlyAskedHere(command, to) ? SENT.thisPc : SENT.internet);
+    return isOnlyAskedHere(command, to) ? toProgramHere(to, found) : internet(to);
   }
   if (reading === null || !certain || command.includes("://")) return sent(SENT.unknown);
   const { thinksHere } = found;
@@ -681,6 +682,13 @@ function sentOf(
   }
   if (carried.by === "maybe") return sent(SENT.changeNotByHer);
   return sent(thinksHere === true ? SENT.nothing : SENT.nothingNew);
+}
+
+/** What a server on this PC answers goes on to her brain, wherever that is. */
+function toProgramHere(to: Destinations, { thinksHere, look }: CommandFindings): SentFact {
+  if (thinksHere === false) return sent(SENT.brain);
+  const straight = !asksThroughAnother(to.hosts, look?.host.env ?? process.env);
+  return thinksHere === true && straight ? internet(to, SENT.thisPc) : sent(SENT.unknown);
 }
 
 const printsItsWords = ({ program, picks }: Deed): boolean =>

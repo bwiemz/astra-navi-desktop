@@ -249,6 +249,8 @@ describe("which pages are a bank's", () => {
     "www.hsbc.com.mo",
     "bank.pingan.com",
     "www.psd-nuernberg.de",
+    "www.psd-rhein-ruhr.de",
+    "ksk-koeln.de",
     "olui2.fs.ml.com",
     "netbank.sparnord.dk",
     "www.nordjyskebank.dk",
@@ -292,6 +294,8 @@ describe("which pages are a bank's", () => {
     "phrase-bank.com",
     "bank-holidays.co.uk",
     // Names that only end or begin like a bank's.
+    "https://www.psd-tutorials.de/forum",
+    "psd-vorlagen.de",
     "programming.nl",
     "https://www.hosting.nl/plans",
     "mystd.com",
@@ -907,8 +911,8 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
         ["ing.com", "ing.com@73,22 ing.com@159,65", "ing.com@73,22 x@253,22 ing.com@159,65"],
         // The bank's page is called by its own address, or by one that starts it.
         [
-          "ing.nl - Inloggen",
-          "ing.nl@73,22 - Inloggen@120,22 mijn.ing.nl/login@159,65",
+          "ing.nl - Sparen",
+          "ing.nl@73,22 - Sparen@120,22 mijn.ing.nl/login@159,65",
           "mijn.ing.nl/login@159,65",
         ],
         [
@@ -978,11 +982,11 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       it("takes the bar for no title, though it stands on the first line", async () => {
         // Tabs at the side, or below: the bar comes first, and a page or a tab may show an address.
         const bar = "< > C@18,22 ing.nl@159,22 github.com@159,65";
-        for (const title of ["ing.nl", "ing.nl - Inloggen", "github.com"]) {
+        for (const title of ["ing.nl", "ing.nl - Sparen", "github.com"]) {
           expect(await judged(title, bar, bar), title).toBe("refused");
         }
         // Tabs in a column beside it: their titles stand on the lines of the bar and of the page.
-        for (const first of ["Overview", "ing.nl", "ing.nl - Inloggen"]) {
+        for (const first of ["Overview", "ing.nl", "ing.nl - Sparen"]) {
           const beside = `${first}@44,22 < > C@258,22 ing.nl@399,22 Weather@44,65 github.com@399,65`;
           expect(await judged(first, beside, beside), first).toBe("refused");
         }

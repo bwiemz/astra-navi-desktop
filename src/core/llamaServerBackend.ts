@@ -317,6 +317,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private readonly now: () => number;
 
   private child: ChildProcess | null = null;
+  /** Servers told to end that still hold their memory. */
+  private readonly ending = new Set<Promise<void>>();
   private conn: RunningConnection | null = null;
   private runningKey: string | null = null;
   private runningGpuLayers = "99";
@@ -848,7 +850,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   }
 
   private terminateChild(child: ChildProcess): Promise<void> {
-    return terminateSidecarChild(child, Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS));
+    const limitMs = Math.max(100, this.opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
+    const ended = terminateSidecarChild(child, limitMs).finally(() => this.ending.delete(ended));
+    this.ending.add(ended);
+    return ended;
   }
 
   /** Starts (or reuses) the managed loopback `llama-server` process with random bearer auth. */
@@ -1090,7 +1095,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         throw new Error("Managed llama-server startup cancelled.");
       }
       await this.opts.checkModelFile?.(modelPath);
-      // One that a crash left would still hold the card's memory this one is measured against.
+      // One that ends, or that a crash left, still holds the card's memory this one is measured by.
+      await Promise.all(this.ending);
       await endLeftHelpers();
 
       // Evict stale static base-prefix slot cache files immediately when switching models.
@@ -1254,6 +1260,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       // Off because it did not help, it stays off, and so does that reason.
       if (!specDisabledForConfig) this.unusedDraft = draftLeftOut(draftCheck, built.activeDraftModelPath);
 
+      await Promise.all(this.ending);
       // Whoever came after an abort has looked for a server to stop, and found none yet.
       if (this.disposeGeneration !== gen || bootSignal.aborted) {
         throw new Error("Managed llama-server startup cancelled.");

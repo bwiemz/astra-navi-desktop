@@ -473,8 +473,15 @@ const FILE_LIST_JOINTS_RE = /^(?:[\s,&"'`/.]|\b(?:and|or|nor|the|my|our|file|fil
 /** "b.ts and c.ts": names and nothing else. */
 function namesOnly(text: string): string[] {
   const files = extractMentionedTargets(text, true);
-  let rest = text;
-  for (const file of files) rest = rest.split(file).join(" ");
+  // Word by word first: "a.ts" is not in "data.ts", and a long list is read once, not per name.
+  const left = new Set(files);
+  const named = new Set(files);
+  let rest = text.replace(/[^\s,&"'`]+/g, (word) => {
+    const name = word.replace(/[/.]+$/, "");
+    left.delete(name);
+    return named.has(name) ? word.slice(name.length) || " " : word;
+  });
+  for (const file of left) rest = rest.split(file).join(" ");
   return files.length > 0 && FILE_LIST_JOINTS_RE.test(rest) ? files : [];
 }
 

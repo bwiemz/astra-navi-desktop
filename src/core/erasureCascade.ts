@@ -1678,6 +1678,8 @@ export async function executeCryptographicErasure(
 export interface ErasureCanarySpec {
   readonly id: string;
   readonly token: string;
+  /** It is a word to be erased: "Ann" is not left over because of an "Annual report". */
+  readonly word?: boolean;
 }
 
 export interface ErasureCanaryLeak {
@@ -1708,6 +1710,9 @@ function buildCanaryNeedles(canary: ErasureCanarySpec): Array<{
   ];
 }
 
+const holdsWord = (bytes: Buffer, word: string): boolean =>
+  compileErasureTokenMatcher([word]).matchesSaved(bytes.toString("utf8"));
+
 function scanBufferForCanaries(
   surface: string,
   location: string,
@@ -1718,6 +1723,7 @@ function scanBufferForCanaries(
   for (const canary of canaries) {
     for (const { encoding, needle } of buildCanaryNeedles(canary)) {
       if (needle.length > 0 && bytes.includes(needle)) {
+        if (canary.word && encoding === "utf8" && !holdsWord(bytes, canary.token)) continue;
         leaks.push({ surface, location, canaryId: canary.id, encoding });
         break;
       }

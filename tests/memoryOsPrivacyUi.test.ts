@@ -498,6 +498,28 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
     }
     expect(await eraseHim()).toContain("0/7 surfaces residual");
     expect(ran).toMatchObject({ complete: true });
+
+    // A name that cannot be looked for is not said to be erased, neither before nor after.
+    await memoryOs.upsertCoreFact({ key: "brother", value: "Bo rides a horse", pinned: false });
+    (doc.getElementById("erasure-target-query") as HTMLInputElement).value = "Bo";
+    (doc.getElementById("erasure-run-btn") as HTMLButtonElement).click();
+    const status = (): string => doc.getElementById("erasure-status-line")?.textContent ?? "";
+    await vi.waitFor(() => expect(status()).toContain("too short to look for"), 15_000);
+    expect(status()).toContain('"Bo" is too short to look for, so nothing was erased.');
+    expect((doc.getElementById("erasure-preview-box") as HTMLElement | null)?.hidden).toBe(true);
+    expect(
+      await call(MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadeRun, { matchTokens: ["Marten", "Bo"] }),
+    ).toMatchObject({ ok: false, error: expect.stringContaining('"Bo" is too short') });
+
+    // What only begins like the name is another word, and no reason to try again.
+    await memoryOs.upsertCoreFact({ key: "work", value: "The Annual report is due", pinned: false });
+    await memoryOs.upsertCoreFact({ key: "sister", value: "Ann rides a bike", pinned: false });
+    expect(
+      await call(MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadeRun, { matchTokens: ["Ann"] }),
+    ).toMatchObject({ ok: true, complete: true, residualSurfaces: 0 });
+    const kept = JSON.stringify(await memoryOs.getInspectionSnapshot({ limit: 25 }));
+    expect(kept).toContain("Annual report");
+    expect(kept).not.toContain("Ann rides");
   });
 });
 

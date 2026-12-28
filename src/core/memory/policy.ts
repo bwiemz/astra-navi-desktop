@@ -598,6 +598,13 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
   return out;
 }
 
+/** Why nothing can be erased by one of these words; null when all of them can be looked for. */
+export function whyNotErasable(words: readonly string[]): string | null {
+  const short = words.find((word) => filterErasureMatchTokens([word]).length === 0);
+  if (short === undefined) return null;
+  return `"${short.trim()}" is too short to look for, so nothing was erased. Use at least three letters (two in Chinese, Japanese or Korean), such as the full name.`;
+}
+
 /**
  * Whole-term case-insensitive matcher for erasure and scrubbing so short words like "Ann"
  * do not wipe unrelated words like "cannot" or "planning".

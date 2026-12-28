@@ -585,6 +585,17 @@ describe("no changes as an instruction or as a description", () => {
     }
   }, testLimit(30_000));
 
+  it("knows a list of names in which one is a part of another", () => {
+    for (const [list, files] of [
+      ["a.ts and data.ts", ["a.ts", "data.ts"]],
+      ["`a.ts` and `ba.ts`", ["a.ts", "ba.ts"]],
+    ] as const) {
+      const rules = extractMissionConstraints(`In ${list}, do not change anything`);
+      expect([...rules.forbiddenWritePaths].sort(), list).toEqual(files);
+      expect(rules.forbidAllWrites, list).toBe(false);
+    }
+  });
+
   it("still plans the work named next to a description", () => {
     const plan = decomposeNaturalLanguageGoal({
       goal: 'Append "done" to notes.txt so no edits are ever lost',

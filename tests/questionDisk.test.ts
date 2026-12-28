@@ -276,6 +276,31 @@ describe("is anything sent, for a file she writes on a Mac", () => {
     expect((await writes(`${workspace.toUpperCase()}/note.txt`, there)).sent.answer).not.toBe("no");
   });
 
+  it.runIf(process.platform !== "win32")("says the same on Linux, where a folder can be shared as well", async () => {
+    const names = ["Documents/Astra-Navi", "Dokumente/Astra-Navi", "Astra-Navi"];
+    const host = standInDisk({
+      platform: "linux",
+      disks: { "/": { type: 0xef53 } },
+      folders: [...names.map((name) => `/home/kim/${name}`), "/srv/astra"],
+    });
+    const write = async (workspace: string): Promise<string> => {
+      const around = {
+        host,
+        policy: { home: "/home/kim", workspace },
+        thinksHere: true,
+        searchPath: "/usr/bin",
+        limits: { ms: 5000 },
+      };
+      const about = { title: "Run this command?" };
+      return (await commandQuestionFacts(`echo hi > ${workspace}/note.txt`, about, around)).sent.text;
+    };
+    // In Documents, by whatever name, somebody may have a program that copies all of it.
+    expect(await write("/home/kim/Documents/Astra-Navi")).toBe(SENT.changeNotByHer.text);
+    expect(await write("/home/kim/Dokumente/Astra-Navi")).toBe(SENT.changeNotByHer.text);
+    expect(await write("/home/kim/Astra-Navi")).toBe(STAYS);
+    expect(await write("/srv/astra")).toBe(STAYS);
+  });
+
   it.runIf(process.platform !== "win32")("tells of a command what it does to files", async () => {
     const searchPath = "/usr/bin";
     const sentBy = async (command: string): Promise<string> => {

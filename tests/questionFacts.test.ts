@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import { analyzeCommandSnapshotTargets } from "../src/core/shellSnapshotTargets.ts";
@@ -452,9 +452,24 @@ describe("is anything sent: the default is not a promise", () => {
     });
   });
 
+  const withProxies = (env: Record<string, string>): void => {
+    for (const name of ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {
+      vi.stubEnv(name, undefined);
+      vi.stubEnv(name.toUpperCase(), undefined);
+    }
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  };
+
   it("tells a program on this PC from the internet", () => {
+    withProxies({});
     for (const command of ["curl localhost:3000", "curl -s http://127.0.0.1:8080/health", "curl -s -X POST -d a=1 http://localhost:3000/api"]) {
-      expect(facts(command).sent.text, command).toMatch(/^Yes, to a program on this PC \((?:localhost|127\.0\.0\.1)\)$/);
+      const here = facts(command, { thinksHere: true }).sent.text;
+      expect(here, command).toMatch(/^Yes, to a program on this PC \((?:localhost|127\.0\.0\.1)\)$/);
+      // What it answers goes on to her brain.
+      expect(facts(command, { thinksHere: false }).sent.text, command).toBe(
+        "Yes, what she finds goes to her brain, which is not on this PC",
+      );
+      expect(facts(command).sent.text, command).toBe(CANT_SEND);
     }
     // It may be sent on, saved where it is synced, or go to another one as well.
     for (const command of [
@@ -468,6 +483,18 @@ describe("is anything sent: the default is not a promise", () => {
     ]) {
       expect(facts(command).sent.text, command).toMatch(/^Yes, to the internet/);
     }
+  });
+
+  it.each([
+    [{ http_proxy: "http://proxy.example:3128" }, CANT_SEND],
+    [{ ALL_PROXY: "socks5://proxy.example" }, CANT_SEND],
+    [{ HTTP_PROXY: "http://proxy.example", no_proxy: "intranet.example" }, CANT_SEND],
+    [{ http_proxy: "http://proxy.example", no_proxy: "localhost,127.0.0.1" }, "Yes, to a program on this PC (localhost)"],
+    [{ https_proxy: "http://proxy.example", NO_PROXY: "*" }, "Yes, to a program on this PC (localhost)"],
+    [{ http_proxy: "" }, "Yes, to a program on this PC (localhost)"],
+  ])("knows that a proxy may be asked instead: %o", (env, said) => {
+    withProxies(env);
+    expect(facts("curl localhost:3000", { thinksHere: true }).sent.text).toBe(said);
   });
 
   it("does not say that something is sent when no other PC is named", () => {

@@ -9,7 +9,7 @@ import {
   type LlamaServerCapabilities,
 } from "../src/core/llamaServerBackend.ts";
 
-const servers = { running: 0, started: 0, most: 0 };
+const servers = { running: 0, started: 0, most: 0, endAfterMs: 0 };
 
 /** A stand-in for the program, which counts how many of it run at once. */
 class Server extends EventEmitter {
@@ -27,10 +27,15 @@ class Server extends EventEmitter {
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     if (this.signalCode !== null) return true;
-    this.signalCode = signal;
-    servers.running -= 1;
-    this.emit("exit", null, signal);
-    this.emit("close", null, signal);
+    const end = (): void => {
+      if (this.signalCode !== null) return;
+      this.signalCode = signal;
+      servers.running -= 1;
+      this.emit("exit", null, signal);
+      this.emit("close", null, signal);
+    };
+    if (servers.endAfterMs === 0) end();
+    else setTimeout(end, servers.endAfterMs);
     return true;
   }
 }
@@ -43,9 +48,10 @@ afterEach(async () => {
 /** `ready` opens the server's health page; `atPort` runs when the start has come to its port. */
 async function backend(atPort: () => void = () => undefined): Promise<{
   start: (signal?: AbortSignal) => Promise<unknown>;
+  stop: () => Promise<void>;
   ready: () => void;
 }> {
-  Object.assign(servers, { running: 0, started: 0, most: 0 });
+  Object.assign(servers, { running: 0, started: 0, most: 0, endAfterMs: 0 });
   const folder = await mkdtemp(join(tmpdir(), "astra-shared-start-"));
   const binaryPath = join(folder, "llama-server");
   const modelPath = join(folder, "model.gguf");
@@ -91,7 +97,7 @@ async function backend(atPort: () => void = () => undefined): Promise<{
     await server.dispose();
     await rm(folder, { recursive: true, force: true });
   });
-  return { start: (signal) => server.ensureStarted(signal), ready };
+  return { start: (signal) => server.ensureStarted(signal), stop: () => server.stop(), ready };
 }
 
 const until = async (what: () => boolean): Promise<void> => {
@@ -126,6 +132,16 @@ describe("one start of the model server for all who wait for it", () => {
     await began.catch(() => undefined);
     await start();
     expect(servers).toMatchObject({ running: 1, most: 1 });
+  });
+
+  it("waits for the one before, which takes a moment to end", async () => {
+    const { start, stop, ready } = await backend();
+    ready();
+    await start();
+    servers.endAfterMs = 60;
+    void stop();
+    await start();
+    expect(servers).toMatchObject({ started: 2, running: 1, most: 1 });
   });
 
   it("is not begun for one who has given up already", async () => {

@@ -98,11 +98,33 @@ function escapeRegExpSource(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** As browsers put it into the titles of such windows, in the languages they come in most. */
 export const CANONICAL_PRIVATE_WINDOW_TITLE_PATTERNS: readonly string[] = [
   "private browsing",
   "private window",
   "incognito",
   "inprivate",
+  "inkognito",
+  "privater modus",
+  "navigation privée",
+  "navegación privada",
+  "incógnito",
+  "navigazione anonima",
+  "navegação privativa",
+  "navegação privada",
+  "navegação anônima",
+  "navegação anónima",
+  "privénavigatie",
+  "tryb prywatny",
+  "przeglądanie prywatne",
+  "privat surfning",
+  "gizli gezinti",
+  "gizli pencere",
+  "приватный просмотр",
+  "приватний перегляд",
+  "инкогнито",
+  "시크릿 모드",
+  "사생활 보호 모드",
   "プライベート",
   "シークレット",
   "隐私",
@@ -117,7 +139,11 @@ export const CANONICAL_PRIVATE_WINDOW_TITLE_RE = new RegExp(
 
 /** Titles of sign-in and secret-entry windows: not kept by the screen watch. */
 const SECRET_ENTRY_WINDOW_TITLE_SOURCE =
-  "\\bpass(?:word|phrase|wort|code)s?\\b|パスワード|密码|密碼|\\bsign[ -]?in\\b|\\blog[ -]?in\\b|\\b2fa\\b|verification code|recovery (?:key|phrase|code)|seed phrase";
+  "\\bpass(?:word|phrase|wort|code)s?\\b|パスワード|密码|密碼|\\bsign[ -]?in\\b|\\blog[ -]?in\\b|\\b2fa\\b|verification code|recovery (?:key|phrase|code)|seed phrase" +
+  // "Password" in other languages, and "sign in" where a title has it as a part of its own
+  // ("Anmelden – Google Konten"): in a sentence it may be about a course or a car.
+  "|mot de passe|contraseña|\\bsenha\\b|wachtwoord|hasło|lösenord|şifre|пароль|비밀번호" +
+  "|(?:^|[-–—|:·] ?)(?:anmelden|einloggen|se connecter|connexion|iniciar sesi[oó]n|accedi|accesso|iniciar sess[aã]o|fazer login|inloggen|zaloguj się|logowanie|logga in|giriş yap|oturum aç|войти|вход|увійти|로그인|ログイン|サインイン|登录|登入)(?= ?(?:$|[-–—|:·]))";
 
 export const CANONICAL_SENSITIVE_WINDOW_TITLE_RE = new RegExp(
   `${CANONICAL_PRIVATE_WINDOW_TITLE_RE.source}|${SECRET_ENTRY_WINDOW_TITLE_SOURCE}`,
