@@ -1251,6 +1251,86 @@ describe("which message is his last", () => {
   );
 });
 
+describe("work she carries on with in the background", () => {
+  const OLDER = "How do I boil an egg?";
+  const ASKED = `Find out where ${GONE} lived`;
+
+  /** She ran out of steps on `ASKED`, he lets her carry on, and her model is at it. */
+  async function carriedOn(): Promise<{
+    daemon: AstraDaemon;
+    rig: Rig;
+    given: string[];
+    end: () => Promise<void>;
+  }> {
+    const { rig, daemon } = await rigged();
+    const brain = present(daemon.getBrain());
+    present(daemon.getEngine()).isDownloaded = () => Promise.resolve(true);
+    const given: string[] = [];
+    let open = (): void => undefined;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    present(scripts.get(daemon)).onPrompt = async ({ text }) => {
+      given.push(text);
+      if (!text.includes("Carry on from there")) return "Fine.";
+      await opened;
+      return `${GONE} lived in Oslo.`;
+    };
+    await say(daemon, OLDER);
+    await say(daemon, ASKED);
+    const taint = brain.taintSnapshot();
+    const offer = { after: 0, words: ASKED, done: "- web_search", taint, endedAt: brain.offerClock() };
+    brain.pendingOffer = offer;
+    brain.send("carry on");
+    const queue = present(daemon.getAgentQueue());
+    await vi.waitFor(() => {
+      expect(queue.listSync().map(({ state }) => state)).toEqual(["running"]);
+      expect(given.at(-1)).toContain("Carry on from there");
+    }, 10_000);
+    const end = async (): Promise<void> => {
+      open();
+      await vi.waitFor(() => expect(queue.listSync().every(({ state }) => state === "done")).toBe(true));
+      await new Promise((later) => setTimeout(later, 50));
+      await brain.whenIdle();
+      await brain.saveChain;
+      await queue.flush();
+    };
+    return { daemon, rig, given, end };
+  }
+
+  it.each([
+    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE), true],
+    ["'forget that last message'", (daemon: AstraDaemon) => present(daemon.getBrain()).forgetLastTurn(), true],
+    ["'Forget our conversations'", (daemon: AstraDaemon) => rpc(daemon, "chat.forgetAll", {}), false],
+  ])(
+    "is stopped by %s, and nothing of it is told, kept or given to her model",
+    async (_, act, olderStays) => {
+      const { daemon, rig, given, end } = await carriedOn();
+      const acted = act(daemon);
+      given.length = 0;
+      await end();
+      await acted;
+      await end();
+      expect(present(daemon.getAgentQueue()).listSync()).toEqual([]);
+      expect(given.filter((text) => text.includes(GONE))).toEqual([]);
+      expect(holdersOf(daemon, GONE)).toEqual([]);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect(holdersOf(daemon, OLDER).length > 0).toBe(olderStays);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "tells of what it found when nothing is erased, and that is no message of his",
+    async () => {
+      const { daemon, given, end } = await carriedOn();
+      await end();
+      expect(given.at(-1)).toContain(`${GONE} lived in Oslo.`);
+      const forgot = await present(daemon.getBrain()).forgetLastTurn();
+      expect(forgot).toMatchObject({ removed: true, userText: "carry on" });
+    },
+    testLimit(60_000),
+  );
+});
+
 describe("while she tidies her memory", () => {
   const WINDOW: DreamingWindowState = {
     enabled: true,
