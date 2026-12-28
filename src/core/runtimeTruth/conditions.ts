@@ -21,7 +21,7 @@ const EXPLAINS = String.raw`(?:(?<!\b(?:this|that|it|which)\s)means\s+(?:that\s+
 const GUESSES = String.raw`(?:probably|perhaps|possibly)`;
 
 const CONDITION_RE = new RegExp(
-  String.raw`(?<![\w'])(?:(?:even|only|except)\s+)?(?:(?<supposes>${SUPPOSES})|(?<anyTime>${ANY_TIME})|(?<asLongAs>${AS_LONG_AS})|(?<meanwhile>${MEANWHILE})|(?<told>${INSTRUCTS}|${EXPLAINS}|${GUESSES}))(?![\w'])(?<body>${TO_ITS_END})`,
+  String.raw`(?<![\w'])(?:(?:even|only|except)\s+)?(?:(?<supposes>${SUPPOSES})|(?<anyTime>${ANY_TIME})|(?<asLongAs>${AS_LONG_AS})|(?<meanwhile>${MEANWHILE})|(?<told>${INSTRUCTS}|${EXPLAINS}|${GUESSES}))(?<![a-z](?=[\w']))(?<body>${TO_ITS_END})`,
   "gi",
 );
 const HERSELF_RE = /\b(?:I|we|Astra|ai-chan)\b/i;
@@ -34,9 +34,10 @@ const IN_THE_PRESENT_RE = /\b(?:is|are|gets?)\b/i;
 const HERE_AND_NOW_RE = /\b(?:I|we|Astra|ai-chan|now|already|again|just|done|okay|been|was|were|had)\b/i;
 
 /** One piece of a sentence without its conditions; "" when it tells what is so whenever they hold. */
-function claimedInPiece(piece: string, isDeedAsked: boolean): string {
+function claimedInPiece(piece: string, isDeedAsked: boolean, isFirst: boolean): string {
   let isRule = false;
-  const isLed = isHypotheticalClause(piece);
+  // "If it is off, press the button": all of it hangs on that.
+  const isLed = isFirst && isHypotheticalClause(piece);
   const rest = piece.replace(CONDITION_RE, (whole: string, ...found: unknown[]) => {
     const at = found.at(-3) as number;
     const { supposes, anyTime, meanwhile, told, body = "" } = found.at(-1) as Record<string, string | undefined>;
@@ -58,6 +59,6 @@ function claimedInPiece(piece: string, isDeedAsked: boolean): string {
 export function withoutConditions(sentence: string, isDeedAsked: boolean): string {
   return normalizeTextForTruthChecks(sentence)
     .split(/(?<=[,;:()—–\n])/)
-    .map((piece) => claimedInPiece(piece, isDeedAsked))
+    .map((piece, index) => claimedInPiece(piece, isDeedAsked, index === 0))
     .join("");
 }

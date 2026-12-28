@@ -1,3 +1,4 @@
+import { isByHand } from "./repeatLimit.ts";
 import { deedsOfCommand } from "./runtimeTruth/callWords.ts";
 
 /**
@@ -346,4 +347,26 @@ export function timesAskedForDeed(request: string, named: readonly string[]): nu
     .split(CLAUSE_END_RE)
     .filter((clause) => wordsIn(clause).some((word) => stems.some((stem) => word.startsWith(stem))));
   return Math.max(1, ...naming.map((clause) => extractRequestedRepeatCount(clause, "", {})));
+}
+
+/** More than one of something, or no end given: "flip 5 coins", "click through it", "close them all". */
+const SEVERAL_RE =
+  /(?<![\d.,:]|\b(?:at|by|until|till|before|after|um|bis|gegen|ab|vor|nach|à|a las)\s)(?:[2-9]|[1-9]\d+)(?![\d.,:]*\d)(?!\s*(?:%|percent|prozent|°|degrees?|grad|s\b|secs?\b|seconds?|sekunden?|m\b|mins?\b|minutes?|minuten?|h\b|hrs?\b|hours?|stunden?|days?|tagen?|am\b|pm\b|o'?clock|uhr|euros?|dollars?|bucks|[€$£]|分|秒|時|时|点|點|小时|小時|度|円|块|元|분|초|시))|\b(?:two|three|four|five|six|seven|eight|nine|ten|dozen|twice|double|triple|thrice|times|few|couple|several|some|both|all|each|every|many|more|lots?|again|until|till|til|while|keep|through|over and over|repeat\w*|random|loop|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|dutzend|mal|mehrere|mehrmals|einige|paar|alle[sn]?|jede[nrsm]?|bis|solange|weiter|immer|nochmal|wieder\w*|dos|tres|cuatro|cinco|varias|varios|todos|todas|cada|hasta|veces|deux|trois|quatre|cinq|plusieurs|tous|toutes|chaque|jusqu\w*|fois)\b|[2-9２-９二三四五六七八九十两兩几幾数數](?:回|度|個|个|枚|本|件|次|遍|首|つ|曲|개|번)|何度|何回|全部|すべて|全て|まで|ずつ|もう|また|続け|繰り返|直到|每|都|再|继续|繼續|反复|多次|여러|모두|계속|까지|다시/iu;
+
+/**
+ * How often he wants a call made: what he says of it, and once where his request speaks of one
+ * thing done once ("pay the bill"), as her model may ask for it a second time by mistake. Undefined
+ * where he may have meant several, for clicks and keys, by which a longer job goes on, and for a
+ * command that is not known to do anything of the kind.
+ */
+export function timesHeWants(request: string, tool: string, args: Record<string, unknown>): number | undefined {
+  const said = timesHeSays(request, tool, args);
+  // "Wire 50 to Anna": a number that the call carries says how much, and not how often.
+  const amounts = new Set(Object.values(args).filter((value) => typeof value === "number"));
+  const rest = withoutArguments(request, args).replace(/\d+|\p{L}+/gu, (word) =>
+    amounts.has(/^\d/.test(word) ? Number(word) : (COUNT_WORDS.get(word.toLowerCase()) ?? Number.NaN)) ? " " : word,
+  );
+  if (said !== undefined || isByHand(tool, args) || SEVERAL_RE.test(rest)) return said;
+  const command = args["command"];
+  return typeof command === "string" && deedsOfCommand(command).length === 0 ? undefined : 1;
 }

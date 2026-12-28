@@ -1,7 +1,7 @@
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
 import { withoutConditions } from "./conditions.ts";
-import { areOpposite, backsState, kindOfState, sameThing, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
+import { areOpposite, backsState, kindOfState, sameThing, statesSaidToBeMade, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
 import type { UnsettledFailure } from "./receiptMatching.ts";
 import { tellsItWasSoBefore } from "./reports.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
@@ -24,6 +24,17 @@ const ASKS_ABOUT_IT_RE = /^\W*(?:why|when|how|who|what|which|did|does|do\s+(?:i|
 
 function wantsChanged(request: string): string[] {
   return ASKS_FOR_A_CHANGE_RE.test(request) && !ASKS_ABOUT_IT_RE.test(request) ? thingsNamedIn(request.slice(0, 2_000)) : [];
+}
+
+/** What he says is so himself, and wants no other way: "my Bluetooth is off again", "I turned the Wi-Fi off". */
+function statesHeTells(request: string, wanted: readonly string[]): string[] {
+  return splitAssertionClauses(withoutConditions(request.slice(0, 2_000), false))
+    .flatMap(({ text, isQuestion }) =>
+      isQuestion || isHypotheticalClause(text) || isHonestFailureOrNegation(text)
+        ? []
+        : [...statesSaidToHold(text), ...(/\b(?:i|we|he|she|they|it|somebody|someone)\b/i.test(text) ? statesSaidToBeMade(text) : [])],
+    )
+    .filter((state) => !wanted.includes(thingOf(state)));
 }
 
 /** Playing, running and being connected are how things are found; nobody is told them as a deed. */
@@ -152,8 +163,13 @@ export function unbackedStateIn(
   failed: readonly UnsettledFailure[],
 ): string | undefined {
   const wasSoBefore = tellsItWasSoBefore(normalizeTextForTruthChecks(sentence));
-  return statesClaimedIn(sentence, after, wantsChanged(request), verified.length > 0).find(
+  const wanted = wantsChanged(request);
+  const claimed = statesClaimedIn(sentence, after, wanted, verified.length > 0);
+  if (claimed.length === 0) return undefined;
+  const told = statesHeTells(request, wanted);
+  return claimed.find(
     (state) =>
+      !told.some((his) => backsState(his, state)) &&
       !failed.some(({ receipt, states }) =>
         states.some(
           (meant) =>

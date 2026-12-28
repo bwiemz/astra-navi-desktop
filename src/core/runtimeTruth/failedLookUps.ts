@@ -54,7 +54,7 @@ const SAID_RES: readonly RegExp[] = [
   // It did not work
   String.raw`\b(?:search(?:es|ing)?|look-?ups?|requests?|looking (?:it|that|this|them) up)\b[^.!?\n]{0,40}${WENT_WRONG}|\b(?:neither|none of|went wrong)\b[^.!?\n]{0,20}\b(?:search|look-?up)`,
   String.raw`\b(?:my|the) (?:\w+ )?(?:web|internet|network|connection|wi-?fi|search tools?|sources?)\b[^.!?\n]{0,25}${NOT_THERE}|(?:^\W*|\b(?:my|the) )(?:web|internet|net)(?:'s)?\b(?! (?:of|browser|page|site|server)s?\b)[^.!?\n]{0,15}(?:\bnot\b|n't\b|\b(?:refus|fail|stubborn))`,
-  String.raw`\b(?:page|site|website|article|link)\b[^.!?\n]{0,30}\b(?:fail\w*|(?:didn|wouldn|won)'t (?:load|open|answer|respond)|(?:is|was|seems) down\b|unreachable|timed out)`,
+  String.raw`\b(?:page|site|website|article|link)\b[^.!?\n]{0,30}\b(?:fail\w*|(?:didn|wouldn|won)'t (?:load|open|answer|respond)|(?:is|was|seems) down\b|unreachable|timed out)|\b(?:weather|search) (?:service|server|site|api)\b[^.!?\n]{0,30}${NOT_THERE}`,
   String.raw`\b(?:no|zero|without(?: an?| any| the)?|(?:don't|doesn't) have(?: an?| any)?) (?:\w+ )?(?:internet|web\b(?! (?:page|site|browser))|network|online|connection|search results?|results(?! (?:were|are|have|had) (?!found|returned|available)))|\bnothing (?:\w+ )?(?:came|turned) (?:up|back)\b|\blost (?:my |the )?(?:internet|web|network|connection)\b(?! (?:to|with|between|of)\b)|\bcame (?:up|back) (?:empty|with nothing|blank)\b|\bthere(?:'s| is| are| was| were) (?:nothing|no \w+) (?:\w+ )?(?:online|on the (?:web|internet)|about (?:it|that|this))\b`,
   // German
   String.raw`\baus dem (?:gedächtnis|kopf)\b|\b(?:soweit|soviel|so weit) (?:ich|astra) (?:\w+ )?(?:weiß|weiss)|\bmeines wissens\b|\bohne (?:(?:nachzu|es zu |das zu )?\w*(?:schauen|sehen|schlagen|prüfen|suchen)|internet|netz|verbindung)|\bungeprüft\b|\bnicht (?:geprüft|überprüft|nachgeschlagen|nachgeschaut|nachgesehen)\b`,
@@ -85,6 +85,33 @@ function whatItStates(reply: string): string[] {
   });
 }
 
+const READ_AT_THE_START = 12_000;
+const READ_AT_THE_END = 4_000;
+
+/** Where a very long reply says how she knows; every sentence of it would take too long to read. */
+function atItsEnds(reply: string): string {
+  return reply.length <= READ_AT_THE_START + READ_AT_THE_END
+    ? reply
+    : `${reply.slice(0, READ_AT_THE_START)}\n${reply.slice(-READ_AT_THE_END)}`;
+}
+
+/** A joke or an idea is as good from memory. */
+const FOR_FUN_OR_IDEAS_RE =
+  /\b(?:something (?:funny|nice|cute|interesting)|riddles?|puns?|memes?|fun facts?|inspiration|(?:gift|present|recipe|date|party|name|costume)s? (?:ideas?|for)|ideas? (?:for|to|what)|etwas (?:lustiges|schönes)|rätsel|geschenkideen?|idee(?:n)? für)\b|面白い|なぞなぞ|アイデア|搞笑|有趣的|谜语|礼物|主意/i;
+const GREETS_RE =
+  /^\W*(?:(?:good (?:morning|afternoon|evening|night)|hi|hello|hey|thanks|thank you|bye|guten (?:morgen|tag|abend)|gute nacht|hallo|danke|tschüss|astra|there|captain)\W*)+$|^[\p{P}\s]*(?:おはよう|こんにちは|こんばんは|おやすみ|ありがとう|你好|您好|早上好|晚上好|晚安|谢谢|再见)(?:ございます)?[\p{P}\s]*$/iu;
+
+function asksForFacts(request: string): boolean {
+  return !asksForAStory(request) && !FOR_FUN_OR_IDEAS_RE.test(request) && !GREETS_RE.test(request);
+}
+
+/** The language she answered in, which need not be the one that is set. */
+function languageOf(reply: string, set: LanguageCode): LanguageCode {
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(reply)) return "ja";
+  if (/\p{Script=Han}/u.test(reply)) return set === "ja" ? "ja" : "zh";
+  return "en";
+}
+
 /** What a call was made with, without the names of its fields. */
 function askedFor(calls: readonly TracedCall[]): Set<string> {
   return contentWords(calls.map(({ input }) => input.replace(/"\w+":/g, " ")).join("\n"));
@@ -107,16 +134,17 @@ function passesItOn(reply: string, lookUps: readonly TracedCall[], lookedFor: Re
  */
 export function noteOfFailedLookUp(
   calls: readonly TracedCall[],
-  reply: string,
+  wholeReply: string,
   request: string,
   language: LanguageCode,
 ): string | null {
+  const reply = atItsEnds(wholeReply);
   const lookUps = calls.filter(isLookUp);
   const brought = lookUps.map(broughtBy);
   if (brought.length === 0 || brought.includes("something")) return null;
   // It was his no, so he knows.
   if (lookUps.every(({ outcome }) => outcome === "declined")) return null;
-  if (reply.trim() === "" || asksForAStory(request) || saysItWasNotLookedUp(reply)) return null;
+  if (reply.trim() === "" || !asksForFacts(request) || saysItWasNotLookedUp(reply)) return null;
 
   const lookedFor = askedFor(lookUps);
   if (passesItOn(reply, lookUps, lookedFor)) return null;
@@ -133,13 +161,8 @@ export function noteOfFailedLookUp(
       return shared(words, lookedFor) > shared(words, known);
     });
     if (stated.length === 0) return null;
-  } else {
-    // Words of two languages have nothing in common either, and may be about the same.
-    const said = `${request}\n${reply}`;
-    const isOneScript = !/[^\p{Script=Latin}\p{P}\p{N}\p{S}\p{Z}\p{Cc}]/u.test(`${said}${[...lookedFor].join("")}`);
-    if (isOneScript && lookedFor.size > 0 && shared(contentWords(said), lookedFor) === 0) return null;
   }
   // Nobody has today's weather in memory.
   const isFromMemory = stated.length > 0 && lookUps.some(({ tool }) => tool !== TOOLS_DEF.weather);
-  return GUARD_LINES[language].notLookedUp(brought.every((what) => what === "nothing"), isFromMemory);
+  return GUARD_LINES[languageOf(reply, language)].notLookedUp(brought.every((what) => what === "nothing"), isFromMemory);
 }

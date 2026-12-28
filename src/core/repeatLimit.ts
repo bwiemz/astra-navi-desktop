@@ -37,6 +37,14 @@ const MAX_RUNS_OF_A_COMMAND = 3;
  */
 const NAMED_FOR_READING_RE =
   /^(?:(?:get|read|search|find|fetch|describe|lookup|view|inspect)(?![a-z])(?!\w*(?:_(?:and|or|then|replace|to)(?![a-z])|(?:And|Or|Then|Replace|To)(?![a-z])))|list(?:$|(?![a-z])\w*s$)|(?:check_?)?status$)/;
+/** Of a browser: a picture or a list of what is on the page, and waiting for it. */
+const NAMED_FOR_WATCHING_RE =
+  /^(?:browser_)?(?:(?:take_)?(?:snapshot|screenshot)|wait(?:_for)?(?:_\w+)?|console_messages|network_requests)$/;
+const PRESSES_RE = /^(?:browser_)?press(?:_?key)?$/;
+/** Keys that go from one field or place on a page to another. */
+const GOES_THERE_RE = /^(?:shift\+)?(?:tab|(?:arrow_?)?(?:up|down|left|right)|page_?(?:up|down)|home|end)$/i;
+/** Clicks and keys: what they come to depends on what is on the screen by then. */
+const HANDS_RE = /(?:^|_)(?:click|double_?click|press(?!_button)|key|type|tap|hover|drag|select|fill|navigate|go_?back)(?:$|_)/;
 const NAMED_FOR_TURNING_PAGES_RE = /^(?:(?:next|prev|previous)_?page|page_?(?:down|up)|scroll(?:_?(?:down|up))?)$/i;
 
 const FILE_TOOLS: ReadonlySet<string> = new Set([
@@ -62,10 +70,22 @@ function harmlessBecause(call: Call, isDeclaredToChange: (toolName: string) => b
   if (kind === "look") return "looks";
   // What a server declares about its tool stands above what the tool is called.
   if (isDeclaredToChange(toolName)) return undefined;
-  if (NAMED_FOR_READING_RE.test(plainName(toolName))) return "looks";
-  if (NAMED_FOR_TURNING_PAGES_RE.test(plainName(toolName))) return "moves about";
+  const name = plainName(toolName);
+  if (NAMED_FOR_READING_RE.test(name) || NAMED_FOR_WATCHING_RE.test(name)) return "looks";
+  if (NAMED_FOR_TURNING_PAGES_RE.test(name)) return "moves about";
+  if (PRESSES_RE.test(name) && GOES_THERE_RE.test(String(args["key"] ?? args["keys"] ?? ""))) return "moves about";
   if (kind === "again") return toolName === TOOLS_DEF.operate ? "moves about" : "comes out the same";
   return FILE_TOOLS.has(toolName) ? "comes out the same" : undefined;
+}
+
+/** A button that sends, orders or pays. */
+const COMMITS_RE =
+  /\b(?:send|submit|post|publish|pay|buy|order|purchase|book|checkout|check out|donate|transfer|senden|absenden|kaufen|bestellen|bezahlen|buchen|überweisen|envoyer|acheter|payer|commander|enviar|comprar|pagar)\b|送信|投稿|購入|注文|支払|发送|發送|提交|购买|購買|支付|下单/iu;
+
+/** A click or a key, by which a longer job goes on: "Next" is pressed on every page of a set-up. */
+export function isByHand(tool: string, params: Record<string, unknown>): boolean {
+  if (tool !== TOOLS_DEF.operate && tool !== "workspace_action" && !HANDS_RE.test(plainName(tool))) return false;
+  return !Object.values(params).some((value) => typeof value === "string" && COMMITS_RE.test(value));
 }
 
 /**
