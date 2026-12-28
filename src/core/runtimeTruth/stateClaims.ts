@@ -1,5 +1,6 @@
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
+import { withoutConditions } from "./conditions.ts";
 import { areOpposite, backsState, kindOfState, sameThing, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
 import type { UnsettledFailure } from "./receiptMatching.ts";
 import { tellsItWasSoBefore } from "./reports.ts";
@@ -42,7 +43,7 @@ const ONLY_ON_A_DEVICE: ReadonlySet<string> = new Set([
 /** Many programs have some of their own, so any call that worked may have shown them. */
 const NOT_ONLY_HERE: ReadonlySet<string> = new Set(["notifications", "firewall"]);
 const SET_BY_SOMEBODY_RE =
-  /\b(?:(?:un-?)?(?:muted|paused)|silenced|(?<!\b(?:music|song|track|playback|sound|audio)\s)stopped|enabled|disabled|(?:turned|switched)\s+o(?:n|ff)|set\s+to|at\s+\d+)\b/i;
+  /\b(?:(?:un-?)?(?:muted|paused)(?!\s+(?:means|keeps|leaves|is|only|just)\b)|silenced|(?<!\b(?:music|song|track|playback|sound|audio)\s)stopped|enabled|disabled|(?:turned|switched)\s+o(?:n|ff)|set\s+to|at\s+\d+)\b/i;
 /** "By default", "during takeoff": how it is in general, and not how it is here. */
 const IN_GENERAL_RE = /\b(?:by\s+default|during|(?:in|on|at|for)\s+(?:most|many|some|every|any|airplane|flight))\b/i;
 
@@ -63,7 +64,7 @@ function statesClaimedIn(
   somethingWorked: boolean,
 ): string[] {
   const opened = OPENS_WITH_DONE_RE.test(sentence) || ONLY_DONE_RE.test(after);
-  return splitAssertionClauses(normalizeTextForTruthChecks(sentence)).flatMap(({ text, isQuestion }) => {
+  return splitAssertionClauses(withoutConditions(sentence, wanted.length > 0)).flatMap(({ text, isQuestion }) => {
     if (isQuestion || isHypotheticalClause(text) || ONLY_IF_SO_RE.test(text) || isHonestFailureOrNegation(text)) return [];
     const said = [...new Set(statesSaidToHold(text))].filter((state) => kindOfState(state) !== undefined);
     if (said.length === 0) return [];
