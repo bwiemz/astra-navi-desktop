@@ -53,6 +53,7 @@ import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import {
   dropUntold,
   exchangeTaintsOf,
+  firstExchangeSince,
   finishForgets,
   finishForgetsLeft,
   forgetLastTurn,
@@ -527,9 +528,9 @@ function applyRecoveredDiskHistory(
   }
 
   // His last message when he asked for it to be forgotten: all from there on is of it.
-  for (const { since, steps } of state.forgets) {
+  for (const { since, until, steps } of state.forgets) {
     if (since === undefined || !steps.has("conversation")) continue;
-    const from = diskTaints.findIndex(({ began }) => began === since);
+    const from = firstExchangeSince(diskTaints, since, until);
     if (from === -1) continue;
     const { leading, exchanges } = splitHistoryExchanges(saved);
     saved = [...leading, ...exchanges.slice(0, from).flat()];

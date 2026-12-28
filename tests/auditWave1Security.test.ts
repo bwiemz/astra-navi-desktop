@@ -762,7 +762,8 @@ describe("Wave A #11: forgetPastExchanges clears conversation, journal, and comp
     const eraseFromPlaces = vi.fn<(erased: Erased, among: readonly string[]) => Promise<[]>>(() =>
       Promise.resolve([]),
     );
-    fields["wordPlaces"] = { erase: eraseFromPlaces };
+    const stopWork = vi.fn<(erased: Erased, among: readonly string[]) => void>();
+    fields["wordPlaces"] = { erase: eraseFromPlaces, stopWork };
     fields["traces"] = { clear: vi.fn() };
     fields["awayTraces"] = { clear: vi.fn() };
     fields["traceFile"] = { clear: vi.fn(async () => undefined) };
@@ -776,6 +777,12 @@ describe("Wave A #11: forgetPastExchanges clears conversation, journal, and comp
     const [erased, places] = eraseFromPlaces.mock.calls[0] ?? [];
     expect(erased?.everything).toBe(true);
     expect(places).toEqual(expect.arrayContaining(["justNow", "unfinishedMatters"]));
+    // What she was at in the background ends before, so that nothing is written after it.
+    expect(stopWork.mock.calls[0]?.[0].everything).toBe(true);
+    expect(stopWork.mock.calls[0]?.[1]).toEqual(expect.arrayContaining(["jobs", "research"]));
+    expect(stopWork.mock.invocationCallOrder[0]).toBeLessThan(
+      eraseFromPlaces.mock.invocationCallOrder[0] ?? 0,
+    );
   });
 });
 

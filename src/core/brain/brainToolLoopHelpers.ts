@@ -759,8 +759,8 @@ export async function syncPostTurnStateHelper(ctx: {
     const job = ctx.isQueuedBackgroundTask;
     const newest = liveTaints.at(-1);
     if (newest && liveTaints.length === afterExchanges.length) {
-      const whose = job ? { job } : { began };
-      ctx.setExchangeTaints([...liveTaints.slice(0, -1), { ...newest, ...whose }]);
+      const marked = { ...newest, began, ...(job ? { job } : {}) };
+      ctx.setExchangeTaints([...liveTaints.slice(0, -1), marked]);
     }
     if (!job) {
       ctx.setLastTurnRecord({

@@ -100,11 +100,42 @@ export function exchangeTaintsOf(
       });
 }
 
-/** His last message in the conversation, with where its exchange begins. */
+/**
+ * A turn that was cut off leaves in the conversation what had been said in it. Its exchanges are
+ * marked with when it began, and as a job's where it was one, as those of a finished turn are.
+ */
+export function markCutOffExchanges(
+  brain: BrainTurnRuntime,
+  turn: { readonly exchangesBefore: number; readonly beganMs: number; readonly isJob: boolean },
+): void {
+  // It was finished, and has its marks.
+  if (brain.exchangeTaints.length > turn.exchangesBefore) return;
+  const taints = exchangeTaintsOf(brain, brain.deps.engine.getHistory());
+  const began = new Date(turn.beganMs).toISOString();
+  brain.exchangeTaints = taints.map((taint, index) =>
+    index < turn.exchangesBefore || taint.began !== undefined
+      ? taint
+      : { ...taint, began, ...(turn.isJob ? { job: true } : {}) },
+  );
+}
+
+/** Which of these exchanges is the first that came between the two times; -1 for none. */
+export function firstExchangeSince(
+  taints: readonly TurnTaintProvenance[],
+  since: string,
+  until: number,
+): number {
+  return taints.findIndex(({ began }) => {
+    const at = Date.parse(began ?? "");
+    return at >= Date.parse(since) && at <= until;
+  });
+}
+
+/** His last message in the conversation, with which of its exchanges it is. */
 function hisLastExchange(
   brain: BrainTurnRuntime,
   history: readonly ChatHistoryItem[],
-): { at: number; index: number; text: string; words: string; began?: string } | null {
+): { index: number; text: string; words: string; began?: string } | null {
   const taints = exchangeTaintsOf(brain, history);
   const last = brain.lastTurnRecord?.startedAtIso;
   const known = last === undefined ? -1 : taints.findIndex((taint) => taint.began === last);
@@ -115,10 +146,10 @@ function hisLastExchange(
     index -= 1;
     const { compactedSummary, ownChars, began, job } = taints[index] ?? {};
     const isHis =
-      began !== undefined || !(compactedSummary || job || item.text.startsWith(EVENT_MARK));
+      !job && (began !== undefined || !(compactedSummary || item.text.startsWith(EVENT_MARK)));
     if (known === -1 ? !isHis : index !== known) continue;
     const words = ownerWordsIn(item.text, ownChars);
-    return { at, index, text: item.text, words, ...(began ? { began } : {}) };
+    return { index, text: item.text, words, ...(began ? { began } : {}) };
   }
   return null;
 }
@@ -239,10 +270,17 @@ async function forgetLastTurnNow(
       ? sameMessage(turn.said, userText)
       : Date.parse(turn.at) >= Date.parse(since);
   const archived = newest?.turn && isIt(newest.turn) ? newest : null;
-  if (inHistory) {
-    const remaining = history.slice(0, exchange.at);
-    brain.exchangeTaints = exchangeTaintsOf(brain, history).slice(0, exchange.index);
-    brain.deps.engine.setHistory(remaining);
+  const taints = exchangeTaintsOf(brain, history);
+  // Where it is not in the conversation itself, what a job of hers that it began said there is.
+  const from = inHistory
+    ? exchange.index
+    : since === undefined
+      ? -1
+      : firstExchangeSince(taints, since, Date.now());
+  if (from !== -1) {
+    const { leading, exchanges } = splitHistoryExchanges(history);
+    brain.exchangeTaints = taints.slice(0, from);
+    brain.deps.engine.setHistory([...leading, ...exchanges.slice(0, from).flat()]);
     brain.turnsBegun += 1;
   }
   const taken = brain.lastTurnOwnWords;
@@ -276,7 +314,7 @@ async function forgetLastTurnNow(
     notes: 0,
   };
   addForgetSteps(brain, state, forget, {
-    inHistory,
+    inHistory: from !== -1,
     // With what a job of hers said since, which is no message of his.
     takeOutArchived:
       archived &&

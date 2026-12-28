@@ -38,6 +38,7 @@ import {
   TURNS_A_TOOL_STAYS_ON_OFFER,
   withoutUnsavedResults,
 } from "./brainHelpers.ts";
+import { markCutOffExchanges } from "./brainForgetLastTurn.ts";
 import { syncPostTurnStateHelper } from "./brainToolLoopHelpers.ts";
 import type {
   BrainFollowUpEntry,
@@ -926,6 +927,17 @@ export function cleanupTurnFinallyPhase(
   const untold = signal.aborted && message.event && !message.correction && !brain.replyHasText;
   if (untold && !message.retold && !brain.disposed) {
     brain.backlog.unshift({ ...message, retold: true });
+  }
+  if (!message.event && !message.correction && !turnDryRun) {
+    try {
+      markCutOffExchanges(brain, {
+        exchangesBefore: ctx.exchangesBeforeTurn,
+        beganMs: ctx.traceBegan,
+        isJob: ctx.isQueuedBackgroundTask,
+      });
+    } catch (error) {
+      console.warn("[brain] could not mark what a turn that was cut off has left:", error);
+    }
   }
   brain.abort = null;
   const activeVhTurn = brain.activeVHarnessTurn;

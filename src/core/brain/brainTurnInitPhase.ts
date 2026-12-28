@@ -131,8 +131,11 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // starts a request of its own, which an event or a clip of audio makes without words of his.
   if (!message.correction) {
     brain.requestOwnWords = ownWords;
-    // A dry run's turn is not kept (below): taking back the last turn means the one before it.
-    if (!turnDryRun) brain.lastTurnOwnWords = ownWordsEntry;
+    // Taking back his last message means the one before a dry run, whose turn is not kept (below),
+    // and before what she told or did by herself since.
+    if (!turnDryRun && !message.event && !isQueueTaskId(turnTaskId)) {
+      brain.lastTurnOwnWords = ownWordsEntry;
+    }
   }
   brain.toolsDone = 0;
   brain.turnRefused = false;
@@ -272,7 +275,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     turnFailure: null,
     paramGuardTrippedReason: null,
     historyBeforeDryRun: null,
-    exchangesBeforeTurn: 0,
+    // Not counted yet.
+    exchangesBeforeTurn: Infinity,
     taintBeforeTurn: { outsideText: false, externalOutsideText: false, visualTaint: false },
     turnRecordId,
     effectiveMessageText: message.text,

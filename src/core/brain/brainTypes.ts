@@ -591,7 +591,7 @@ export interface TurnTaintProvenance {
    * the app's notes follow. An erase tells the two apart by it. Absent when that is not known.
    */
   ownChars?: number;
-  /** When the turn of his message began: "forget that last message" goes back to there. */
+  /** When its turn began: "forget that last message" goes back to where his did. */
   began?: string;
   /** The turn of a background job: its text is a task, and no message of his. */
   job?: true;

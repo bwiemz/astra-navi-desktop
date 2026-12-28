@@ -1296,13 +1296,27 @@ describe("work she carries on with in the background", () => {
     return { daemon, rig, given, end };
   }
 
+  /** What she found, and nobody said to her. */
+  const FOUND = "Oslo";
+
   it.each([
-    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE), true],
-    ["'forget that last message'", (daemon: AstraDaemon) => present(daemon.getBrain()).forgetLastTurn(), true],
-    ["'Forget our conversations'", (daemon: AstraDaemon) => rpc(daemon, "chat.forgetAll", {}), false],
-  ])(
+    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE), [FOUND, GONE], [OLDER]],
+    // His last message is "carry on"; the one it goes on with is the one before.
+    [
+      "'forget that last message'",
+      (daemon: AstraDaemon) => present(daemon.getBrain()).forgetLastTurn(),
+      [FOUND, "carry on"],
+      [OLDER, ASKED],
+    ],
+    [
+      "'Forget our conversations'",
+      (daemon: AstraDaemon) => rpc(daemon, "chat.forgetAll", {}),
+      [FOUND, GONE, "carry on"],
+      [],
+    ],
+  ] as const)(
     "is stopped by %s, and nothing of it is told, kept or given to her model",
-    async (_, act, olderStays) => {
+    async (_, act, goes, stays) => {
       const { daemon, rig, given, end } = await carriedOn();
       const acted = act(daemon);
       given.length = 0;
@@ -1310,10 +1324,12 @@ describe("work she carries on with in the background", () => {
       await acted;
       await end();
       expect(present(daemon.getAgentQueue()).listSync()).toEqual([]);
-      expect(given.filter((text) => text.includes(GONE))).toEqual([]);
-      expect(holdersOf(daemon, GONE)).toEqual([]);
-      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
-      expect(holdersOf(daemon, OLDER).length > 0).toBe(olderStays);
+      expect(given).toEqual([]);
+      for (const gone of goes) {
+        expect(holdersOf(daemon, gone), gone).toEqual([]);
+        expect(await whereOnDisk(rig, gone), gone).toEqual({ files: [], tables: [] });
+      }
+      expect([OLDER, ASKED].filter((said) => holdersOf(daemon, said).length > 0)).toEqual(stays);
     },
     testLimit(60_000),
   );
