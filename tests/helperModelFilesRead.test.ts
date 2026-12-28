@@ -84,7 +84,6 @@ import {
 import { HUB_MODEL_PINS } from "../src/core/hubModelPins.ts";
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
-import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { Listener } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import { serveFiles, type ServedFiles } from "./helpers/pinnedFiles.ts";
@@ -189,12 +188,6 @@ const LOADERS: Loader[] = [
     key: "kokoro",
     use: (cacheDir, mayDownload) =>
       new OnnxVoice({ cacheDir, voice: "af_heart", speed: 1, mayDownload }).warm(),
-  },
-  {
-    what: "her built-in voice (Kokoro, sentence at a time)",
-    key: "kokoro",
-    use: (cacheDir, mayDownload) =>
-      new LightVoice({ cacheDir, voice: "af_heart", speed: 1, mayDownload }).synthesize("Hello."),
   },
 ];
 

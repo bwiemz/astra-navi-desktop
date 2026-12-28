@@ -1,6 +1,6 @@
 import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
-export { ipcErrorText, problemWords } from "./errorWords.ts";
+export { ipcErrorText, machineWords, notSavedText, problemWords } from "./errorWords.ts";
 
 declare global {
   interface Window {
@@ -23,6 +23,7 @@ let help: () => void = () => undefined;
 document.getElementById("saved-again")?.addEventListener("click", () => {
   saved.classList.remove("on");
   element("saved-again").hidden = true;
+  foldMachineWords(element("saved-again"), null);
   help();
 });
 
@@ -32,19 +33,50 @@ export function stamp(text: string, failed = false): void {
   saved.classList.toggle("failed", failed);
   saved.classList.add("on");
   const again = document.getElementById("saved-again");
-  if (again) again.hidden = true;
+  if (again) {
+    again.hidden = true;
+    foldMachineWords(again, null);
+  }
   window.clearTimeout(savedTimer);
   savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 8000 : 1600);
 }
 
-/** The same with the one button that helps. It stays until it is pressed or something else is said. */
-export function stampProblem(text: string, button: string, press: () => void): void {
+/**
+ * The same with the one button that helps, and the machine's own words folded away beside it. It
+ * stays until the button is pressed or something else is said.
+ */
+export function stampProblem(
+  text: string,
+  button: string,
+  press: () => void,
+  machine: string | null = null,
+): void {
   stamp(text, true);
   window.clearTimeout(savedTimer);
   const again = element<HTMLButtonElement>("saved-again");
   again.textContent = button;
   again.hidden = false;
   help = press;
+  foldMachineWords(again, machine);
+}
+
+/** The machine's own words, folded away right after `place`. `null` takes them away again. */
+export function foldMachineWords(place: HTMLElement, machine: string | null): void {
+  const next = place.nextElementSibling;
+  const old = next?.classList.contains("machine-words") ? next : null;
+  // Drawn again with the same words, it stays as he left it.
+  if (machine !== null && old?.lastElementChild?.textContent === machine) return;
+  old?.remove();
+  if (machine === null) return;
+  const fold = document.createElement("details");
+  fold.className = "machine-words";
+  const summary = document.createElement("summary");
+  summary.textContent = "Technical details";
+  const words = document.createElement("p");
+  words.className = "why";
+  words.textContent = machine;
+  fold.append(summary, words);
+  place.after(fold);
 }
 
 /**

@@ -469,6 +469,8 @@ export interface VoiceController {
   fillerCache(): VoiceMicroFillerCache;
   designedVoices(): string[];
   fullVoiceReady(): boolean;
+  /** The voice he hears, as `voiceNames.ts` knows it. */
+  speakingVoice(): string;
   lastBargeIn(): BargeInSnapshot | null;
   captureSpatialForTurn(): Promise<SpatialContext | null>;
   beginShutdown(): void;

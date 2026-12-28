@@ -293,7 +293,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       "src/core/household.ts",
       "src/core/helperModelDownload.ts",
       "src/core/voice/daemonVoice.ts",
-      "src/core/voice/lightVoice.ts",
+      "src/core/voice/onnxVoice.ts",
       "src/core/voice/listener.ts",
       "src/core/crossDevice.ts",
       "src/core/ocr.ts",

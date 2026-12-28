@@ -370,10 +370,11 @@ describe("the setting and the keys", () => {
       settings.click("hotkey-save");
       await settings.settle();
       expect(settings.stamp()).toMatchObject({
-        text: "Could not register shortcut: Alt+Shift+M. Another app may already be using it.",
+        text: "Your change is saved, but it does not work yet: Could not register shortcut: Alt+Shift+M. Another app may already be using it.",
         failed: true,
       });
-      expect(settings.text("hotkey-status")).toBe("Not changed.");
+      expect(settings.text("hotkey-status")).toBe("Not all of them work.");
+      expect(settings.config.value.hotkeys.pushToTalk).toBe("");
 
       settings.fill("hotkey-mark", "Ctrl+Alt+M");
       settings.fill("hotkey-dismiss", "Ctrl+Alt+N");

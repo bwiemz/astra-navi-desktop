@@ -9,6 +9,7 @@ import { dataDir, workspaceDir } from "../../core/paths.ts";
 import type { TurnTrace } from "../../core/trace.ts";
 import type { AttachedDaemonClient } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import { BRAIN_DOWNLOAD_EVENT, type ModelDownloadStatusView } from "../../shared/brainDownload.ts";
 import type { CustomBrainDownloadProgressView } from "../../shared/customBrainIpc.ts";
 import type {
   AppState,
@@ -199,6 +200,7 @@ export function handleAttachedAuxEvent(
     repairChanged: (change: unknown) => void;
     /** A task or a question about one changed: the Workbench reads them again. */
     workChanged: () => void;
+    noteBrainDownload: (now: ModelDownloadStatusView) => void;
     refreshAttachedSnapshots: () => Promise<void>;
   },
 ): void {
@@ -219,6 +221,8 @@ export function handleAttachedAuxEvent(
     typeof ev.params === "object"
   ) {
     deps.settings.sendCustomBrainDownloadProgress(ev.params as CustomBrainDownloadProgressView);
+  } else if (ev.event === BRAIN_DOWNLOAD_EVENT && ev.params && typeof ev.params === "object") {
+    deps.noteBrainDownload(ev.params as ModelDownloadStatusView);
   } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
     deps.sendToWindow("stage:reaction", ev.params);
   } else if (ev.event === "proactivity:peripheral-cue") {

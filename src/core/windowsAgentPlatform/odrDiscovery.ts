@@ -313,7 +313,7 @@ export async function probeWindowsOdr(
       packagedMsix: msix.packagedMsix,
       settingsUri: ODR_SETTINGS_URI,
       reason:
-        "odr.exe was not found in %SystemRoot%\\System32 or %LOCALAPPDATA%\\Microsoft\\WindowsApps. Windows On-Device Registry requires Windows 11 Build 26220.7262+ with Experimental agentic features enabled in Settings -> System -> AI components.",
+        "odr.exe was not found in %SystemRoot%\\System32 or %LOCALAPPDATA%\\Microsoft\\WindowsApps. Windows On-Device Registry requires Windows 11 Build 26220.7262+ with Experimental agentic features enabled in Windows Settings -> System -> AI components.",
     };
   }
 
@@ -365,7 +365,7 @@ export async function probeWindowsOdr(
         packagedMsix: msix.packagedMsix,
         settingsUri: ODR_SETTINGS_URI,
         reason:
-          "odr.exe is present, but Windows Experimental agentic features are off (reported app-agents feature disabled). Enable them in Settings -> System -> AI components (ms-settings:ai).",
+          "odr.exe is present, but Windows Experimental agentic features are off (reported app-agents feature disabled). Enable them in Windows Settings -> System -> AI components (ms-settings:ai).",
       };
     }
     return {

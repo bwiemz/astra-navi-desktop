@@ -141,7 +141,7 @@ export interface ResumableDownloadOptions {
     resumedFromBytes: number;
     bytesPerSec: number;
     etaSeconds: number | null;
-    xetCas: XetCasHeaderMetadata;
+    xetCas?: XetCasHeaderMetadata;
   }) => void;
 }
 
@@ -565,6 +565,11 @@ export interface TwoStageOnboardingManagerOptions {
   readonly enableXetCasHeaders?: boolean;
   readonly nowMs?: () => number;
   readonly onProgress?: (snapshot: TwoStageOnboardingSnapshot) => void;
+  /** Fetches one file, resumes it and checks it. Left out: `downloadPinnedFileWithRange`. */
+  readonly fetchFile?: (
+    file: ResumableDownloadOptions,
+  ) => Promise<Pick<ResumableDownloadResult, "destPath" | "sizeBytes" | "sha256"> &
+    Partial<ResumableDownloadResult>>;
   /** Invoked when Stage 1 becomes ready or when Stage 2 hot-swaps cleanly at a turn boundary. */
   readonly onActivateModel?: (
     model: ActiveOnboardingModel,
@@ -585,8 +590,16 @@ const sizeOf = (path: string): Promise<number> =>
     () => 0,
   );
 
+/** What is on the disk of one file: all of it, or the part an earlier download left. */
+const bytesHere = async ({ destPath, totalBytes }: StageDownloadState): Promise<number> =>
+  Math.min(
+    totalBytes,
+    (await sizeOf(destPath)) || (await sizeOf(resolveResumablePartPath(destPath))),
+  );
+
 export interface StartTwoStageWarmupInput {
-  readonly stage1Artifact?: OnboardingModelArtifact;
+  /** `null`: there is no first one, only the brain he asked for. */
+  readonly stage1Artifact?: OnboardingModelArtifact | null;
   readonly stage2Artifact?: OnboardingModelArtifact;
   readonly primaryTier?: "auto" | BrainModel["id"] | string;
   readonly totalVramBytes?: number | null;
@@ -667,7 +680,7 @@ export class TwoStageOnboardingManager {
         resumedFromBytes,
         bytesPerSec,
         etaSeconds,
-        xetCas,
+        xetCas: xetCas ?? null,
       };
       if (
         phase !== stage.phase ||
@@ -755,6 +768,8 @@ export class TwoStageOnboardingManager {
   }
 
   pause(): TwoStageOnboardingSnapshot {
+    // All of it is here: there is nothing left to pause.
+    if (this.stage2?.phase === "ready") return this.getSnapshot();
     this.startAfterRun = null;
     this.abortController?.abort();
     if (isFetching(this.stage1)) this.stage1 = { ...this.stage1, phase: "paused" };
@@ -786,6 +801,22 @@ export class TwoStageOnboardingManager {
     return this.getSnapshot();
   }
 
+  /** Stops it for a reason that is no pause of his: it says `why`, and can be taken up again. */
+  fail(why: string): void {
+    this.startAfterRun = null;
+    this.abortController?.abort();
+    if (isFetching(this.stage1)) this.stage1 = { ...this.stage1, phase: "error", error: why };
+    if (isFetching(this.stage2)) this.stage2 = { ...this.stage2, phase: "error", error: why };
+    this.lastError = why;
+    this.overallState = "error";
+    this.emit();
+  }
+
+  /** When nothing is being fetched any more, however it ended. */
+  async whenEnded(): Promise<void> {
+    while (this.runningPromise) await this.runningPromise;
+  }
+
   /** Resumes a previously paused or interrupted two-stage warmup from `.part` via HTTP `Range`. */
   resume(): Promise<TwoStageOnboardingSnapshot> {
     return this.start(this.lastStartInput ?? {});
@@ -800,23 +831,19 @@ export class TwoStageOnboardingManager {
     input: StartTwoStageWarmupInput,
     firstInUse: boolean,
   ): Promise<TwoStageOnboardingSnapshot> {
-    const stages = this.stagesFor(input);
-    const [first, second] = await Promise.all(
-      stages.map(async (stage): Promise<StageDownloadState> => ({
-        ...stage,
-        phase: "paused",
-        receivedBytes: Math.min(
-          stage.totalBytes,
-          (await sizeOf(stage.destPath)) || (await sizeOf(resolveResumablePartPath(stage.destPath))),
-        ),
-      })),
-    );
+    const waiting = async (stage: StageDownloadState): Promise<StageDownloadState> => ({
+      ...stage,
+      phase: "paused",
+      receivedBytes: await bytesHere(stage),
+    });
+    const [stage1, stage2] = this.stagesFor(input);
+    const [first, second] = await Promise.all([stage1 && waiting(stage1), waiting(stage2)]);
     // Something else was started or bound while the disk was read.
-    if (this.overallState !== "idle" || !first || !second) return this.getSnapshot();
+    if (this.overallState !== "idle") return this.getSnapshot();
     this.lastStartInput = { ...input };
     this.stage1 = first;
     this.stage2 = second;
-    if (firstInUse) {
+    if (first && firstInUse) {
       this.stage1 = { ...first, phase: "ready", receivedBytes: first.totalBytes };
       this.activeModel = {
         stage: 1,
@@ -832,8 +859,10 @@ export class TwoStageOnboardingManager {
     return this.getSnapshot();
   }
 
-  /** The two files `input` stands for, with nothing fetched yet. */
-  private stagesFor(input: StartTwoStageWarmupInput): [StageDownloadState, StageDownloadState] {
+  /** The files `input` stands for, with nothing fetched yet. */
+  private stagesFor(
+    input: StartTwoStageWarmupInput,
+  ): [StageDownloadState | null, StageDownloadState] {
     const untouched = (stage: 1 | 2, artifact: OnboardingModelArtifact): StageDownloadState => ({
       stage,
       artifact,
@@ -849,7 +878,9 @@ export class TwoStageOnboardingManager {
       error: null,
     });
     return [
-      untouched(1, input.stage1Artifact ?? getDefaultStage1Artifact()),
+      input.stage1Artifact === null
+        ? null
+        : untouched(1, input.stage1Artifact ?? getDefaultStage1Artifact()),
       untouched(
         2,
         input.stage2Artifact ??
@@ -864,8 +895,53 @@ export class TwoStageOnboardingManager {
     this.lastError = null;
     this.startedAtMs ??= this.nowMs();
     const [stage1, stage2] = this.stagesFor(input);
-    if (this.stage1?.artifact.fileName !== stage1.artifact.fileName) this.stage1 = stage1;
-    if (this.stage2?.artifact.fileName !== stage2.artifact.fileName) this.stage2 = stage2;
+    // One that is over says nothing about the disk any more: a file may have been deleted.
+    const done = this.overallState === "complete" || this.overallState === "cancelled";
+    if (done) this.hotSwapState = "none";
+    if (done || this.stage1?.artifact.fileName !== stage1?.artifact.fileName) this.stage1 = stage1;
+    if (done || this.stage2?.artifact.fileName !== stage2.artifact.fileName) this.stage2 = stage2;
+  }
+
+  /** Whether `input` stands for the files that are being fetched now. */
+  private isFetchingFor(input: StartTwoStageWarmupInput): boolean {
+    const [stage1, stage2] = this.stagesFor(input);
+    return (
+      this.stage1?.artifact.fileName === stage1?.artifact.fileName &&
+      this.stage2?.artifact.fileName === stage2.artifact.fileName
+    );
+  }
+
+  /** Fetches the file of one stage, from what is here of it, and notes how that ended. */
+  private async fetchStage(at: "stage1" | "stage2", signal: AbortSignal): Promise<string> {
+    const stage = this[at];
+    if (!stage) throw new Error("There is no such part of this download.");
+    this[at] = { ...stage, phase: "downloading", error: null };
+    this.emit();
+    const receivedBytes = await bytesHere(stage);
+    signal.throwIfAborted();
+    this[at] = { ...stage, phase: "downloading", error: null, receivedBytes };
+    const done = await (this.options.fetchFile ?? downloadPinnedFileWithRange)({
+      artifact: stage.artifact,
+      destPath: stage.destPath,
+      fetchImpl: this.options.fetchImpl,
+      allowedOrigins: this.options.allowedOrigins,
+      enableXetCasHeaders: this.options.enableXetCasHeaders,
+      signal,
+      onProgress: this.noteProgress(at, signal),
+    });
+    signal.throwIfAborted();
+    this[at] = {
+      ...stage,
+      phase: "ready",
+      receivedBytes: done.sizeBytes,
+      totalBytes: done.sizeBytes,
+      resumedFromBytes: done.resumedFromBytes ?? 0,
+      etaSeconds: 0,
+      xetCas: done.xetCas ?? null,
+      verifiedSha256: done.sha256,
+      error: null,
+    };
+    return done.destPath;
   }
 
   /**
@@ -876,13 +952,17 @@ export class TwoStageOnboardingManager {
    */
   start(input: StartTwoStageWarmupInput = {}): Promise<TwoStageOnboardingSnapshot> {
     if (this.runningPromise) {
-      if (!this.abortController?.signal.aborted) return this.runningPromise;
+      if (this.abortController?.signal.aborted === false) {
+        if (this.isFetchingFor(input)) return this.runningPromise;
+        // One brain at a time: this one takes the place of the one that is being fetched.
+        this.abortController.abort();
+      }
       // A pause or a cancel takes a moment to end the run it stopped. What is asked for since
       // then begins after it, unless it was taken back by then; it is shown at once.
       const asked = { ...input };
       this.startAfterRun = asked;
       this.getReady(asked);
-      const next = this.stage1?.phase === "ready" ? "stage2" : "stage1";
+      const next = this.stage1 && this.stage1.phase !== "ready" ? "stage1" : "stage2";
       const stage = this[next];
       if (stage && stage.phase !== "ready") {
         this[next] = { ...stage, phase: "downloading", error: null };
@@ -906,31 +986,7 @@ export class TwoStageOnboardingManager {
         // ── Stage 1: Instant Warmup (~500 MB 0.8B) ─────────────────────────
         if (this.stage1 && this.stage1.phase !== "ready") {
           this.overallState = "stage1-downloading";
-          this.stage1 = { ...this.stage1, phase: "downloading", error: null };
-          this.emit();
-
-          const res1 = await downloadPinnedFileWithRange({
-            artifact: this.stage1.artifact,
-            destPath: this.stage1.destPath,
-            fetchImpl: this.options.fetchImpl,
-            allowedOrigins: this.options.allowedOrigins,
-            enableXetCasHeaders: this.options.enableXetCasHeaders,
-            signal,
-            onProgress: this.noteProgress("stage1", signal),
-          });
-          signal.throwIfAborted();
-
-          this.stage1 = {
-            ...this.stage1,
-            phase: "ready",
-            receivedBytes: res1.sizeBytes,
-            totalBytes: res1.sizeBytes,
-            resumedFromBytes: res1.resumedFromBytes,
-            etaSeconds: 0,
-            xetCas: res1.xetCas,
-            verifiedSha256: res1.sha256,
-            error: null,
-          };
+          const destPath = await this.fetchStage("stage1", signal);
           this.stage1ReadyElapsedMs =
             this.startedAtMs !== null ? Math.max(0, this.nowMs() - this.startedAtMs) : 0;
 
@@ -938,8 +994,8 @@ export class TwoStageOnboardingManager {
             stage: 1,
             id: this.stage1.artifact.id,
             label: this.stage1.artifact.label,
-            pathOrUrl: res1.destPath,
-            sha256: res1.sha256,
+            pathOrUrl: destPath,
+            sha256: this.stage1.verifiedSha256,
             activatedAt: new Date(this.nowMs()).toISOString(),
           };
           await this.options.onActivateModel?.(active1, {
@@ -956,31 +1012,7 @@ export class TwoStageOnboardingManager {
         signal.throwIfAborted();
         if (this.stage2 && this.stage2.phase !== "ready") {
           this.overallState = "stage1-ready-stage2-downloading";
-          this.stage2 = { ...this.stage2, phase: "downloading", error: null };
-          this.emit();
-
-          const res2 = await downloadPinnedFileWithRange({
-            artifact: this.stage2.artifact,
-            destPath: this.stage2.destPath,
-            fetchImpl: this.options.fetchImpl,
-            allowedOrigins: this.options.allowedOrigins,
-            enableXetCasHeaders: this.options.enableXetCasHeaders,
-            signal,
-            onProgress: this.noteProgress("stage2", signal),
-          });
-          signal.throwIfAborted();
-
-          this.stage2 = {
-            ...this.stage2,
-            phase: "ready",
-            receivedBytes: res2.sizeBytes,
-            totalBytes: res2.sizeBytes,
-            resumedFromBytes: res2.resumedFromBytes,
-            etaSeconds: 0,
-            xetCas: res2.xetCas,
-            verifiedSha256: res2.sha256,
-            error: null,
-          };
+          const destPath = await this.fetchStage("stage2", signal);
           this.stage2ReadyElapsedMs =
             this.startedAtMs !== null ? Math.max(0, this.nowMs() - this.startedAtMs) : 0;
 
@@ -988,8 +1020,8 @@ export class TwoStageOnboardingManager {
             stage: 2,
             id: this.stage2.artifact.id,
             label: this.stage2.artifact.label,
-            pathOrUrl: res2.destPath,
-            sha256: res2.sha256,
+            pathOrUrl: destPath,
+            sha256: this.stage2.verifiedSha256,
             activatedAt: new Date(this.nowMs()).toISOString(),
           };
 
@@ -1029,11 +1061,14 @@ export class TwoStageOnboardingManager {
           0,
           400,
         );
+        const failed = isFetching(this.stage1) ? "stage1" : "stage2";
+        const stage = this[failed];
+        // A file that did not match its pin is gone: what is left is on the disk, not in memory.
+        const receivedBytes = stage ? await bytesHere(stage) : 0;
+        if (signal.aborted) return this.getSnapshot();
         this.lastError = safeMsg;
-        if (isFetching(this.stage1)) {
-          this.stage1 = { ...this.stage1, phase: "error", error: safeMsg };
-        } else if (isFetching(this.stage2)) {
-          this.stage2 = { ...this.stage2, phase: "error", error: safeMsg };
+        if (isFetching(stage)) {
+          this[failed] = { ...stage, phase: "error", error: safeMsg, receivedBytes };
         }
         this.overallState = "error";
         this.emit();

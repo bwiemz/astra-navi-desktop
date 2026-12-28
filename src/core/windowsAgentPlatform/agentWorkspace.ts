@@ -264,7 +264,7 @@ export async function probeWindowsAgentWorkspace(
     sessionIsolationLevel: "windows-job-object-directory",
     recommendedBackend: null,
     fallbackConstrainedAvailable: true,
-    reason: `${buildNote}: Windows 11 Agent Workspace preview is not enabled (requires Windows 11 Build ${ODR_MIN_WINDOWS_BUILD}+ with Experimental agentic features enabled in Settings -> System -> AI components / ${ODR_SETTINGS_URI}) and remains strictly detection-only. Opt-in constrained directory + Win32 Job Object fallback is available for process-group lifecycle/resource management & scrubbed env only (shares your Windows session; does NOT provide a restricted Windows user identity, AppContainer, or filesystem boundary).`,
+    reason: `${buildNote}: Windows 11 Agent Workspace preview is not enabled (requires Windows 11 Build ${ODR_MIN_WINDOWS_BUILD}+ with Experimental agentic features enabled in Windows Settings -> System -> AI components / ${ODR_SETTINGS_URI}) and remains strictly detection-only. Opt-in constrained directory + Win32 Job Object fallback is available for process-group lifecycle/resource management & scrubbed env only (shares your Windows session; does NOT provide a restricted Windows user identity, AppContainer, or filesystem boundary).`,
   };
 }
 

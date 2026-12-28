@@ -238,6 +238,30 @@ describe("design tokens: one source for every surface", () => {
   });
 });
 
+describe("Settings: what can be pressed", () => {
+  const css = read("src/renderer/src/settings.css");
+  const rule = (selector: string): string =>
+    css.split(`\n${selector} {\n`)[1]?.split("}")[0] ?? "";
+
+  it("is at least 28 px high where the browser would draw it smaller", () => {
+    for (const selector of ['input[type="range"]', "details > summary"]) {
+      const height = /min-height: (\d+)px/.exec(rule(selector))?.[1];
+      expect(Number(height), selector).toBeGreaterThanOrEqual(28);
+    }
+    // No rule further down makes one of them small again.
+    for (const [, selector = "", body = ""] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!/summary\s*(,|$)|type="range"/.test(selector)) continue;
+      const height = /min-height: (\d+)px/.exec(body)?.[1];
+      if (height) expect(Number(height), selector.trim()).toBeGreaterThanOrEqual(28);
+    }
+  });
+
+  it("ends at the same line in a notice as in the rows under it", () => {
+    expect(rule(".strip")).toContain("padding: 6px 16px;");
+    expect(css).toMatch(/> :not\(\.cc-panel-slot\) \{\n {2}position: relative;\n {2}padding: 10px 16px;/);
+  });
+});
+
 describe("design tokens: contrast", () => {
   it.each(THEMES)("keeps words at 4.5 to 1 or more (%s)", (theme) => {
     for (const [front, ...ground] of WORDS) {

@@ -3498,6 +3498,7 @@ body[data-above-her="true"] .stage-wrap > .remote-inference-badge {
 
 .wakeup-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;

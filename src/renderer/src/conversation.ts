@@ -5,6 +5,7 @@ import type {
   PermissionRiskLevel,
   VoiceState,
 } from "../../shared/ipc.ts";
+import { GO_ON_WITH_DOWNLOAD, type ComingBrain } from "../../shared/brainDownload.ts";
 import { ACTION_WORDS, QUESTION_WORDS } from "../../shared/plainWords.ts";
 import { SENT, UNDO, type QuestionFacts } from "../../shared/questionFacts.ts";
 
@@ -424,7 +425,7 @@ export function computeStatusPill(input: {
   /** True while a question of hers waits for his answer. */
   asking?: boolean;
   /** Her brain while it is not ready yet: being downloaded, or loading. */
-  setup?: { stage: "downloading" | "loading" | "ready"; progress: number | null } | null;
+  setup?: BrainSetup | null;
 }): StatusPillState {
   if (input.asking === true) {
     // Its own buttons are the way to end it.
@@ -440,16 +441,19 @@ export function computeStatusPill(input: {
   if (input.held === true) {
     return { kind: "listening", label: "Paused, listening", showStop: true };
   }
-  if (input.setup && input.setup.stage !== "ready") {
-    const { stage, progress } = input.setup;
+  const { setup } = input;
+  if (setup?.stage === "loading" || (setup?.stage === "downloading" && !setup.talksAlready)) {
+    const { stage, progress, halted } = setup;
     return {
       kind: "setup",
       label:
         stage === "loading"
           ? "Waking up"
-          : progress !== null && Number.isFinite(progress)
-            ? `Getting ready ${percentOf(progress)}%`
-            : "Getting ready",
+          : halted
+            ? `Download ${halted}`
+            : progress !== null && Number.isFinite(progress)
+              ? `Getting ready ${percentOf(progress)}%`
+              : "Getting ready",
       showStop: input.busy,
     };
   }
@@ -493,7 +497,18 @@ export function computeStatusPill(input: {
       showStop: false,
     };
   }
+  if (setup?.stage === "downloading" && setup.progress !== null) {
+    const halted = setup.halted ? ` (${setup.halted})` : "";
+    const more = `Ready. Her new brain is ${percentOf(setup.progress)}% here${halted}.`;
+    return { kind: "ready", label: "Ready", more, showStop: false };
+  }
   return { kind: "ready", label: "Ready", showStop: false };
+}
+
+/** Her brain while it is fetched or loads. "ready": it can answer. */
+export interface BrainSetup extends Omit<ComingBrain, "label"> {
+  stage: "downloading" | "loading" | "ready";
+  label?: string;
 }
 
 export interface WakeUpGreetingView {
@@ -503,6 +518,8 @@ export interface WakeUpGreetingView {
   body: string;
   progressPercent: number | null;
   statusLine: string;
+  /** The button that goes on with a download that waits. */
+  goOn?: string;
 }
 
 /**
@@ -510,14 +527,10 @@ export interface WakeUpGreetingView {
  * place beside the plate at her feet that says so; it goes once he hides it or she has answered.
  */
 export function computeWakeUpGreetingState(
-  setup: {
-    stage: "downloading" | "loading" | "ready";
-    label?: string;
-    progress: number | null;
-  } | null,
+  setup: BrainSetup | null,
   options: { dismissed?: boolean; hasReplied?: boolean } = {},
 ): WakeUpGreetingView {
-  if (!setup || options.dismissed || options.hasReplied) {
+  if (!setup || setup.talksAlready || options.dismissed || options.hasReplied) {
     return {
       visible: false,
       stage: setup?.stage ?? "ready",
@@ -531,6 +544,17 @@ export function computeWakeUpGreetingState(
     const pct =
       setup.progress !== null && Number.isFinite(setup.progress) ? percentOf(setup.progress) : null;
     const part = setup.label?.trim() || "My brain";
+    if (setup.halted) {
+      return {
+        visible: true,
+        stage: "downloading",
+        title: `The download of my brain ${setup.halted === "paused" ? "is paused" : "stopped"}`,
+        body: "What is here of it is kept. I can answer you when all of it is here.",
+        progressPercent: pct,
+        statusLine: pct !== null ? `${part}: ${pct}%` : part,
+        goOn: GO_ON_WITH_DOWNLOAD,
+      };
+    }
     return {
       visible: true,
       stage: "downloading",

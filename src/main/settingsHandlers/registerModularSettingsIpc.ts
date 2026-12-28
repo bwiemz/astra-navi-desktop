@@ -179,19 +179,13 @@ export function registerModularSettingsIpc(ctx: {
   const storyDeps = { stories: deps.stories, attachedClient: deps.attachedClient };
   registerStoriesSettingsIpc({ ...storyDeps, assertSettingsWindow, assertDataUnlocked });
 
-  const twoPartDownload = registerOnboardingShippingIpc({
+  registerOnboardingShippingIpc({
     deps,
     assertSettingsWindow,
     assertDataUnlocked,
     settingsView,
     probeHardware: ctx.probeHardwareView,
     stationUsername: () => ctx.stationAccount()?.username ?? null,
-    sendToSettingsWindow: (channel, payload) => {
-      const win = getSettingsWindow();
-      if (win && !win.isDestroyed()) {
-        win.webContents.send(channel, payload);
-      }
-    },
   });
 
   registerCloudCascadeIpc({
@@ -201,8 +195,6 @@ export function registerModularSettingsIpc(ctx: {
     isDataLocked,
     settingsView,
     engine: deps.engine,
-    chooseBrain: deps.chooseBrain,
-    twoPartDownload,
     allowHelperModel: deps.allowHelperModel,
     fasterReplies: deps.fasterReplies,
     allowRecallModel: deps.allowRecallModel,

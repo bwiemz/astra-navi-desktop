@@ -100,10 +100,7 @@ export interface SessionManagerHost {
   activeRemoteConfig(): InferenceBackendConfig | null;
   requireRemoteConfigIfSelected(): InferenceBackendConfig | null;
   inferenceLocality(): ReturnType<typeof describeInferenceLocality>;
-  nativeLocalSession(
-    systemPrompt: string,
-    sessionOptions?: { download?: boolean },
-  ): Promise<LlamaChatSession>;
+  nativeLocalSession(systemPrompt: string): Promise<LlamaChatSession>;
   filterHistoryForCloud(
     history: readonly ChatHistoryItem[],
     targetProvider: ProviderKind,
@@ -705,7 +702,7 @@ export async function filterHistoryForCloud(
 }
 
 /**
- * Returns a chat session, loading (and if necessary downloading) the model first,
+ * Returns a chat session, loading the model first,
  * or routing through the configured OpenAI-compatible server when selected.
  */
 export async function openChatSession(
@@ -720,7 +717,7 @@ export async function openChatSession(
   const allowHistoryTransfer = sessionOptions.allowHistoryTransfer === true;
   const explicitBinding = host.explicitBindingFor(activeTaskId);
   // A turn the router set aside from where it is bound (local-only data, offline) runs on
-  // the local model only if it is already here: it never starts a download.
+  // the local model.
   let heldBackHere = false;
   if (
     modelRouter &&
@@ -863,7 +860,7 @@ export async function openChatSession(
         loaded.stale = true;
       }
     }
-    return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
+    return host.nativeLocalSession(systemPrompt);
   }
   const remote = host.requireRemoteConfigIfSelected();
   if (remote) {
@@ -1090,7 +1087,7 @@ export async function openChatSession(
     }
   }
   clearRoutedSession(true);
-  return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
+  return host.nativeLocalSession(systemPrompt);
 }
 
 /** Started over with the model kept in memory: same working space, new instructions. */

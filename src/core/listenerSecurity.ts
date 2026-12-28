@@ -580,7 +580,7 @@ export function listenerTokenWeakness(token: string): string | null {
 
 /** The message a listener refuses to start with when its configured token is weak. */
 export function weakListenerTokenMessage(listenerName: string, weakness: string): string {
-  return `${listenerName} was not started: its token is too weak to guard it (${weakness}). Generate a new token in Settings -> Listeners.`;
+  return `${listenerName} was not started: its token is too weak to guard it (${weakness}). Generate a new token in Settings → Add-ons & connections → Local & LAN Listeners.`;
 }
 
 export function extractBearerToken(authorizationHeader: string | string[] | undefined): string | null {

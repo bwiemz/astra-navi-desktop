@@ -30,7 +30,7 @@ import {
   ScheduledVisemeTimeline,
   textToVisemes,
 } from "../src/shared/visemes.ts";
-import { planHonestVoicePreview } from "../src/shared/voicePreview.ts";
+import { LIGHT_VOICE, speakingVoice, voiceChoices, voiceSetting } from "../src/shared/voiceNames.ts";
 import { readModuleTree } from "./helpers/readModuleTree.ts";
 import { pointerOnNothing } from "./helpers/pointerOffDesktop.ts";
 
@@ -826,20 +826,25 @@ describe("A-2, A-3a & R-4a: 5-Capsule CPU Hit-Testing, Composed Click-Through, C
     ).toBe("companion");
   });
 
-  it("provides honest onboarding voice previews without silently bait-and-switching to Kokoro", () => {
-    const designedUnavailable = planHonestVoicePreview("perky", false);
-    expect(designedUnavailable.patch).toBeNull();
-    expect(designedUnavailable.requiresFullVoice).toBe(true);
-    expect(designedUnavailable.statusText).toContain("Her voice stays as it was.");
+  it("offers and names only the voice that will speak, without silently bait-and-switching to Kokoro", () => {
+    const voices = ["aria", "bright", "perky"];
+    const chosen = { voices, voiceEngine: "full", voiceDesign: "perky" } as const;
+    // A designed voice that cannot speak here is not offered, and not named as hers.
+    expect(voiceChoices({ voices, designedVoicesReady: false })).toEqual([
+      { value: LIGHT_VOICE, label: "Light (English only)" },
+    ]);
+    expect(speakingVoice({ ...chosen, designedVoicesReady: false })).toBe(LIGHT_VOICE);
+    expect(voiceSetting(LIGHT_VOICE)).toEqual({ engine: "light", design: "" });
 
-    const builtinOnnxReady = planHonestVoicePreview("bright", false);
-    expect(builtinOnnxReady.patch).toEqual({
-      voice: { engine: "light", design: "bright" },
-    });
-    expect(builtinOnnxReady.statusText).toContain("works without another download");
-
-    const fullReady = planHonestVoicePreview("aria", true);
-    expect(fullReady.patch).toEqual({ voice: { engine: "full", design: "aria" } });
+    expect(voiceChoices({ voices, designedVoicesReady: true }).map(({ label }) => label)).toEqual([
+      "Aria",
+      "Bright",
+      "Perky",
+      "Light (English only)",
+    ]);
+    expect(speakingVoice({ ...chosen, designedVoicesReady: true })).toBe("perky");
+    expect(speakingVoice({ ...chosen, voiceDesign: "gone", designedVoicesReady: true })).toBe("aria");
+    expect(voiceSetting("aria")).toEqual({ engine: "full", design: "aria" });
   });
 
   it("wires warm status copy, Day-1 Wake-Up greeting state, PMX morph candidates, and decluttered stage HTML", async () => {
