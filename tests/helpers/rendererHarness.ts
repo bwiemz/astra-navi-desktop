@@ -1458,6 +1458,8 @@ export interface CompanionPageOptions {
   stageCrop?: StageCropState;
   /** Her window keeps one size (`AppState.fixedSize`), as on Wayland without the KWin helper. */
   fixedSize?: boolean;
+  /** Puts in the page what happy-dom lacks (a working `ResizeObserver`), before its script runs. */
+  prepare?(win: Window): void;
   /**
    * The opt-in spoken auto-answer (`voice.talkerReasoner`): a set graphics card, so whether it
    * may run does not depend on the card of the computer running the test, and what runs its
@@ -1797,6 +1799,7 @@ export async function openCompanionPage(
     const microphones: StandInMicrophone[] = [];
     const loaded = await loadPage(opened, computer, (win) => {
       microphones.push(installMicrophone(win));
+      options.prepare?.(win);
     });
     return await finishOpening<CompanionPage>(loaded, computer, () => {
       const [microphone] = microphones;

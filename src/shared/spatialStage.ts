@@ -692,7 +692,8 @@ export const STAGE_FRAME = {
   width: 280,
   height: 430,
   bodyHeight: 232,
-  feet: 39,
+  /** On her ring, clear above the plate that says what she is doing (style.css). */
+  feet: 56,
   /** Kept free over her head when she is zoomed larger than the stage. */
   headroom: 12,
 } as const;
@@ -778,8 +779,8 @@ export function framedHeadTopPx(framing: Partial<ModelFraming> | null | undefine
   return ((BODY - view.bottom) / view.size) * STAGE_FRAME.height;
 }
 
-/** From the top of her head to the underside of what she says, in CSS pixels. */
-const ABOVE_HER_HEAD = 39;
+/** From the top of her head to the underside of what she says, in CSS pixels: her quick bar fits in. */
+const ABOVE_HER_HEAD = 45;
 
 /**
  * How far above the lower edge of the stage her balloon and the message box start. They keep to

@@ -4,6 +4,7 @@ import type {
   McpElicitationDecisionPayload,
   McpElicitationPendingPrompt,
 } from "../../../shared/v6MountedIpc.ts";
+import { keepTabIn } from "./giveFocus.ts";
 
 /**
  * Interactive Electron Stage/Main window modal for MCP `2026-07-28` Form & URL Elicitation
@@ -19,6 +20,7 @@ import type {
  *    elicitation requests!
  * 6. Nothing counts in the first moment after a prompt appears, by pointer or key: it comes up by
  *    itself, over what he was about to press.
+ * 7. Tab goes round inside it: nothing behind it is reached by a key while it is up.
  */
 
 const CLICK_NEEDED = "This one needs a click on the button. Enter will not auto-confirm it.";
@@ -29,8 +31,17 @@ const FIRST_MOMENT_MS = 450;
 const ALLOWED_FIELD_TYPES = new Set(["string", "number", "integer", "boolean"]);
 const SAFE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 
+export interface McpElicitationModalOptions {
+  /** Whether a prompt may come up now; one that may not waits for `showWaiting`. */
+  mayShow?: () => boolean;
+  /** Told at once when it comes up and when it goes, before the focus moves. */
+  onShownOrGone?: () => void;
+}
+
 export interface McpElicitationModalHandle {
   showPrompt(prompt: McpElicitationPendingPrompt): void;
+  /** What a prompt had to wait for may be gone. */
+  showWaiting(): void;
   getActivePrompt(): McpElicitationPendingPrompt | null;
   dispose(): void;
 }
@@ -182,10 +193,14 @@ export function validateClientFormInputs(
 export function mountMcpElicitationModal(
   bridge: Pick<AichanBridge, "mcpElicitation">,
   doc: Document = document,
+  options: McpElicitationModalOptions = {},
 ): McpElicitationModalHandle | null {
   const host = doc.getElementById("mcp-elicitation-modal");
   const api = bridge.mcpElicitation;
   if (!host || !api) return null;
+  const mayShow = options.mayShow ?? ((): boolean => true);
+  /** Her own plates stand at its top while it is up (frontOfWindow.ts), so this part stays. */
+  const plates = [...host.querySelectorAll(".front-plates")];
 
   const queue: McpElicitationPendingPrompt[] = [];
   let activePrompt: McpElicitationPendingPrompt | null = null;
@@ -233,16 +248,19 @@ export function mountMcpElicitationModal(
     event.stopPropagation();
     if (!event.repeat && isMeant()) sayNotNow();
   };
+  const onTab = (event: KeyboardEvent): void => keepTabIn(host, event);
   host.addEventListener("pointerdown", onPointerDown, true);
   host.addEventListener("keydown", onKeyDown, true);
   doc.addEventListener("keydown", onEscape, true);
+  doc.addEventListener("keydown", onTab, true);
   doc.addEventListener("visibilitychange", justAppeared);
 
   const showCard = (card: HTMLElement): void => {
     if (host.hidden) focusBefore = doc.activeElement;
-    host.replaceChildren(card);
+    host.replaceChildren(...plates, card);
     host.hidden = false;
     justAppeared();
+    options.onShownOrGone?.();
   };
 
   const hideModal = (): void => {
@@ -255,13 +273,14 @@ export function mountMcpElicitationModal(
     approveBtn = null;
     submitting = false;
     host.hidden = true;
-    host.replaceChildren();
+    host.replaceChildren(...plates);
+    options.onShownOrGone?.();
     if (hadFocus && focusBefore?.isConnected) (focusBefore as HTMLElement).focus?.();
     focusBefore = null;
   };
 
   const advanceQueue = (): void => {
-    const next = queue.shift();
+    const next = mayShow() ? queue.shift() : undefined;
     if (next) {
       renderPrompt(next);
     } else {
@@ -632,7 +651,7 @@ export function mountMcpElicitationModal(
   const enqueuePrompt = (prompt: McpElicitationPendingPrompt): void => {
     if (activePrompt?.requestId === prompt.requestId) return;
     if (queue.some((q) => q.requestId === prompt.requestId)) return;
-    if (activePrompt || activeMalformedId) {
+    if (activePrompt || activeMalformedId || !mayShow()) {
       queue.push(prompt);
     } else {
       renderPrompt(prompt);
@@ -662,6 +681,10 @@ export function mountMcpElicitationModal(
 
   return {
     showPrompt: enqueuePrompt,
+    showWaiting: () => {
+      if (activePrompt || activeMalformedId || queue.length === 0 || !mayShow()) return;
+      advanceQueue();
+    },
     getActivePrompt: () => activePrompt,
     dispose: () => {
       unsubPrompt();
@@ -669,6 +692,7 @@ export function mountMcpElicitationModal(
       host.removeEventListener("pointerdown", onPointerDown, true);
       host.removeEventListener("keydown", onKeyDown, true);
       doc.removeEventListener("keydown", onEscape, true);
+      doc.removeEventListener("keydown", onTab, true);
       doc.removeEventListener("visibilitychange", justAppeared);
       queue.length = 0;
       hideModal();

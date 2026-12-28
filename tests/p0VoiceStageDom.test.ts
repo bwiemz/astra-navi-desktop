@@ -33,32 +33,32 @@ describe("P0 Stage DOM: Tactile Touch, Controls Island Quiet 1h, Reply Overflow 
     ): InstanceType<typeof win.PointerEvent> =>
       new win.PointerEvent(type, { clientX: x, clientY: y, button: 0, bubbles: true });
 
-    // 1. Horizontal rub on head (y ~ 0.41 * 430 = 176px) -> triggers head-pat without panning or opening chat.
+    // 1. Horizontal rub on head (y ~ 0.37 * 430 = 159px) -> triggers head-pat without panning or opening chat.
     const framedBefore = stage.getFraming();
-    canvas.dispatchEvent(ptr("pointerdown", 110, 176));
-    win.dispatchEvent(ptr("pointermove", 155, 176));
-    win.dispatchEvent(ptr("pointermove", 118, 176));
-    win.dispatchEvent(ptr("pointerup", 118, 176));
+    canvas.dispatchEvent(ptr("pointerdown", 110, 159));
+    win.dispatchEvent(ptr("pointermove", 155, 159));
+    win.dispatchEvent(ptr("pointermove", 118, 159));
+    win.dispatchEvent(ptr("pointerup", 118, 159));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(stage.callsOf("handlePointerMove").length).toBeGreaterThanOrEqual(2);
     expect(stage.getFraming()).toEqual(framedBefore);
     expect(companion.isShown("ask")).toBe(false);
 
-    // 2. Cheek double-tap (y ~ 0.48 * 430 = 206px) -> triggers playful cheek reaction without opening chat.
-    canvas.dispatchEvent(ptr("pointerdown", 140, 206));
-    win.dispatchEvent(ptr("pointerup", 140, 206));
+    // 2. Cheek double-tap (y ~ 0.44 * 430 = 189px) -> triggers playful cheek reaction without opening chat.
+    canvas.dispatchEvent(ptr("pointerdown", 140, 189));
+    win.dispatchEvent(ptr("pointerup", 140, 189));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
-    canvas.dispatchEvent(ptr("pointerdown", 140, 206));
-    win.dispatchEvent(ptr("pointerup", 140, 206));
+    canvas.dispatchEvent(ptr("pointerdown", 140, 189));
+    win.dispatchEvent(ptr("pointerup", 140, 189));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(stage.callsOf("triggerPlayfulCheekReaction")).toHaveLength(1);
     expect(companion.isShown("ask")).toBe(false);
 
-    // 3. Torso single-click (y ~ 0.6 * 430 = 258px) -> opens chat cleanly!
-    canvas.dispatchEvent(ptr("pointerdown", 140, 258));
-    win.dispatchEvent(ptr("pointerup", 140, 258));
+    // 3. Torso single-click (y ~ 0.56 * 430 = 241px) -> opens chat cleanly!
+    canvas.dispatchEvent(ptr("pointerdown", 140, 241));
+    win.dispatchEvent(ptr("pointerup", 140, 241));
     canvas.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
 
     expect(companion.isShown("ask")).toBe(true);

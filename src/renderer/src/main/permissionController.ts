@@ -23,6 +23,10 @@ import { icon } from "./icons.ts";
 const PERMISSION_CLICK_GUARD_MS = 450;
 /** While something lies over a question: how often it is looked whether that is gone. */
 const LOOK_AGAIN_MS = 250;
+/** So many frames without a change, and her window and the card have the size they are to have. */
+const STILL_FRAMES = 2;
+/** A card with less of the text in view than this shows no line of it. */
+const ONE_LINE_PX = 18;
 /** How close together it is looked for what lies over her words: less than a line, and three letters. */
 const LOOK_EVERY_PX = { across: 24, down: 12 };
 
@@ -84,6 +88,8 @@ export interface PermissionControllerDeps {
   permissionImpactReversibility?: HTMLElement | null;
   permissionImpactBlastRadius?: HTMLElement | null;
   permissionTrustOnce?: HTMLButtonElement | null;
+  /** Under "More choices": no to this, and to everything after it. */
+  permissionHandsOff?: HTMLButtonElement | null;
   approvalBudgetCard?: HTMLElement | null;
   approvalBudgetTitle?: HTMLElement | null;
   approvalBudgetDetail?: HTMLElement | null;
@@ -98,6 +104,10 @@ export interface PermissionControllerDeps {
   isLogOpen: () => boolean;
   liveHasContent: () => boolean;
   getLastTypedAt: () => number | null;
+  /** The part of the page her window shows. */
+  windowBox?: () => { y: number; width: number; height: number };
+  /** Her window was asked to grow and has not yet. */
+  isWindowGrowing?: () => boolean;
   showBalloon: () => void;
   updateLayout: () => void;
 }
@@ -227,6 +237,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     permissionImpactReversibility,
     permissionImpactBlastRadius,
     permissionTrustOnce,
+    permissionHandsOff,
     approvalBudgetCard,
     approvalBudgetTitle,
     approvalBudgetDetail,
@@ -247,12 +258,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   let lastPermissionKey: string | undefined;
   /** When the end of the question on show came into view; null while it has not. */
   let permissionReadAt: number | null = null;
+  /** The size of the card then. */
+  let sizeWhenRead = { width: 0, height: 0 };
   let activeDeclassification: { toolName: string; exactTarget: string; ttlMs: 120_000 } | null =
     null;
   let declassifyInFlight = false;
   /** What had the focus before he went to her question. */
   let focusBefore: HTMLElement | null = null;
   let lookAgainTimer: number | undefined;
+  let waitingForStillness = false;
 
   /** Something else of her window lies over a part of what he has to read. */
   function isCovered(): boolean {
@@ -265,7 +279,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
           left + ((column + 0.5) * width) / across,
           top + ((row + 0.5) * height) / down,
         );
-        if (there && !permissionCard.contains(there) && !there.contains(permissionCard)) return true;
+        if (there && !permissionBody.contains(there) && !there.contains(permissionBody)) return true;
       }
     }
     return false;
@@ -278,35 +292,91 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     lookForTheEnd();
   }
 
-  /** A yes needs the whole question to have been on show; what was seen once stays seen. */
+  /**
+   * A yes needs the whole question to have been on show; what was seen once stays seen, for as long
+   * as the card has the room it had then.
+   */
   function setRead(at: number | null): void {
     permissionReadAt = at;
     permissionCard.dataset["read"] = at === null ? "no" : "yes";
-    permissionDetailMore.hidden = at !== null;
+    // Whether there is more below is not known before the card has its size.
+    permissionDetailMore.hidden = true;
     for (const button of yesButtons) {
       if (at === null) button?.setAttribute("aria-disabled", "true");
       else button?.removeAttribute("aria-disabled");
     }
   }
 
+  /** The end of the exact text is in view, or was scrolled past. */
+  function isEndAbove(): boolean {
+    const end = (permissionExact?.hidden === true ? permissionTitle : permissionDetail).getBoundingClientRect();
+    const { top, bottom } = permissionBody.getBoundingClientRect();
+    const box = deps.windowBox?.();
+    const seenDownTo = box ? Math.min(bottom, box.y + box.height) : bottom;
+    return seenDownTo - top >= Math.min(ONE_LINE_PX, end.height) && end.bottom <= seenDownTo + 1;
+  }
+
+  /** What must stand still: sizes as laid out, which a card that is still flying in has already. */
+  function sizesNow(): string {
+    const box = deps.windowBox?.();
+    const { offsetWidth, offsetHeight } = permissionCard;
+    return [shownPermissionId, box?.width, box?.height, offsetWidth, offsetHeight, permissionBody.clientHeight].join();
+  }
+
+  /**
+   * Looks whether he has the end in view, once nothing has moved for two frames: a question often
+   * comes while her window still grows for it, and is laid out in another way until then.
+   */
   function lookForTheEnd(): void {
+    if (waitingForStillness || permissionReadAt !== null || shownPermissionId === null) return;
+    waitingForStillness = true;
+    let last = sizesNow();
+    let still = 0;
+    const onFrame = (): void => {
+      const now = sizesNow();
+      still = now === last && deps.isWindowGrowing?.() !== true ? still + 1 : 0;
+      last = now;
+      if (still < STILL_FRAMES) {
+        window.requestAnimationFrame(onFrame);
+        return;
+      }
+      waitingForStillness = false;
+      decideWhetherRead();
+    };
+    window.requestAnimationFrame(onFrame);
+  }
+
+  function decideWhetherRead(): void {
     if (permissionReadAt !== null || shownPermissionId === null) return;
     // Laid out is not shown: her window may be hidden, or the card in a panel that is.
     if (document.visibilityState === "hidden" || permissionCard.checkVisibility?.() === false) return;
-    const end = permissionExact?.hidden === true ? permissionTitle : permissionDetail;
-    const seenDownTo = permissionBody.getBoundingClientRect().bottom;
-    if (end.getBoundingClientRect().bottom > seenDownTo + 1) return;
+    if (!isEndAbove()) {
+      permissionDetailMore.hidden = false;
+      return;
+    }
     if (!isCovered()) {
       setRead(performance.now());
+      sizeWhenRead = { width: permissionCard.offsetWidth, height: permissionCard.offsetHeight };
       return;
     }
     window.clearTimeout(lookAgainTimer);
     lookAgainTimer = window.setTimeout(lookForTheEnd, LOOK_AGAIN_MS);
   }
 
+  /** A card with less room than when he read it may hide what he is about to allow. */
+  function onCardResized(): void {
+    const { offsetWidth, offsetHeight } = permissionCard;
+    const shrank =
+      offsetHeight > 0 && (offsetHeight < sizeWhenRead.height || offsetWidth < sizeWhenRead.width);
+    if (permissionReadAt !== null && shrank && !isEndAbove()) setRead(null);
+    lookForTheEnd();
+  }
+
   permissionBody.addEventListener("scroll", lookForTheEnd, { passive: true });
   document.addEventListener("visibilitychange", lookForTheEnd);
-  new ResizeObserver(lookForTheEnd).observe(permissionBody);
+  const cardSize = new ResizeObserver(onCardResized);
+  cardSize.observe(permissionCard);
+  cardSize.observe(permissionBody);
   permissionDetailMore.addEventListener("click", () => {
     permissionBody.scrollBy({
       top: Math.max(40, permissionBody.clientHeight * 0.85),
@@ -331,7 +401,9 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   function showNextPermission(): void {
     const request = permissionQueue[0];
     const holder = document.activeElement;
-    const hadFocus = permissionCard.contains(holder);
+    // Her plates only stand in the card while she asks: what has the focus there keeps it.
+    const onPlate = holder?.closest(".front-plates") != null;
+    const hadFocus = permissionCard.contains(holder) && !onPlate;
     permissionCard.hidden = request === undefined;
     const isNew = request !== undefined && request.id !== shownPermissionId;
     if (isNew) permissionShownAt = performance.now();
@@ -341,8 +413,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       permissionCount.textContent = `1 of ${permissionQueue.length}`;
     }
     if (isNew || !request) {
-      const focused = document.activeElement;
-      if (focused instanceof HTMLElement && permissionCard.contains(focused)) focused.blur();
+      if (holder instanceof HTMLElement && hadFocus) holder.blur();
       permissionButtonFocusedAt = null;
       permissionPointerDownAt = null;
       permissionGuardHint.hidden = true;
@@ -459,6 +530,8 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     } else if (request) {
       deps.showBalloon();
     } else {
+      // What made way for the question is on show again before the focus goes back to it.
+      deps.updateLayout();
       if (hadFocus || (focusBefore && holder === document.body)) giveFocusBack();
       focusBefore = null;
       if (deps.isLogOpen()) {
@@ -472,8 +545,6 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       if (holder.checkVisibility?.() === false) focusBefore = holder;
     }
     lookForTheEnd();
-    // Her window grows for the question after this: what is in view is looked at again then.
-    if (request && isNew) window.requestAnimationFrame(lookForTheEnd);
   }
 
   function answerPermission(
@@ -543,6 +614,16 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   permissionAllow.addEventListener("click", answerWith("allow"));
   permissionSession.addEventListener("click", answerWith("allow-session"));
   permissionDeny.addEventListener("click", answerWith("deny"));
+
+  // Hands off comes first, so nothing of hers runs on in between. The no needs no guard: it can
+  // only be pressed under "More choices", which every new question closes.
+  permissionHandsOff?.addEventListener("click", () => {
+    bridge.setHandsOff(true);
+    const request = permissionQueue[0];
+    if (!request || answeredPermissions.has(request.id)) return;
+    answeredPermissions.set(request.id, "deny");
+    bridge.answerPermission(request.id, "deny");
+  });
 
   permissionTrustOnce?.addEventListener("click", (event) => {
     const request = permissionQueue[0];
