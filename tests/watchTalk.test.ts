@@ -732,6 +732,10 @@ describe("what ends a watch's permission to talk", () => {
       (await readdir(r.dir)).map((name) => readFile(join(r.dir, name), "utf8")),
     );
     expect(kept.join("\n")).not.toContain(session);
-    expect(kept.join("\n")).not.toMatch(/talk/i);
+    // Without the PC's key and certificate: random letters, which spell "talk" once in a while.
+    const inWords = kept.join("\n").replace(/-----BEGIN ([A-Z ]+)-----[^-]*-----END \1-----/g, "");
+    expect(inWords).toContain("captain");
+    expect(inWords).not.toContain("-----");
+    expect(inWords).not.toMatch(/talk/i);
   });
 });
