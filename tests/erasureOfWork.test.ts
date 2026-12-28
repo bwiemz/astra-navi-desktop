@@ -159,10 +159,16 @@ describe("the jobs in her queue", () => {
   });
 
   it("while its file is busy the erase fails, holds nothing of it any more, and can be done again", async () => {
-    const { queue, store, onDisk, stateOf } = await queueWith();
+    const { queue, store, onDisk } = await queueWith();
+    const saved = new Promise<void>((resolve) => {
+      queue.onEvent(({ type }) => {
+        if (type === "done") resolve();
+      });
+    });
     await queue.enqueue({ id: "done", title: "Write", run: () => Promise.resolve(`To ${GONE}.`) });
-    await until(() => stateOf("done") === "done");
-    await queue.flush();
+    // A job that is done is saved twice. The second save must be over as well, or the file is busy
+    // for that one instead of for the erase.
+    await saved;
     const busy = vi.spyOn(store, "persist").mockRejectedValueOnce(new Error("EBUSY"));
     await expect(queue.talkWords.drop(HOLT)).rejects.toThrow("EBUSY");
     busy.mockRestore();
