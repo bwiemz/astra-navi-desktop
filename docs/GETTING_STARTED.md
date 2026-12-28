@@ -76,7 +76,7 @@ Pick whichever format matches your system:
 When Astra Navi opens for the first time, the 4-step **Guided Setup** wizard takes under a minute
 to pick your preferences (plus your one-time brain download):
 
-![Set-up, step 1 of 4: Astra suggests the standard brain, 5.7 GB from Hugging Face, with 18 GB free, and a Download her brain button](media/guide-wizard.png)
+![Set-up, step 1 of 4: Astra suggests the standard brain, 5.7 GB from Hugging Face, with 14 GB free, and a Download her brain button](media/guide-wizard.png)
 
 ### 1. A brain
 
