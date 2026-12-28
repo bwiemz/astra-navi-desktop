@@ -1801,7 +1801,7 @@ export async function openCompanionPage(
       microphones.push(installMicrophone(win));
       options.prepare?.(win);
     });
-    return await finishOpening<CompanionPage>(loaded, computer, () => {
+    const companion = await finishOpening<CompanionPage>(loaded, computer, () => {
       const [microphone] = microphones;
       if (!microphone) throw new Error("The page was built without its microphone.");
       return {
@@ -1824,6 +1824,9 @@ export async function openCompanionPage(
         savedConfig: () => settingsOnDisk(dataDir, daemon),
       };
     });
+    // "app:ready" is followed by what she is sensing. A test that sends its own comes after that.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return companion;
   } catch (error) {
     await cleanUp();
     throw error;

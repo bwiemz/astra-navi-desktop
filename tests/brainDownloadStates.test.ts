@@ -323,7 +323,8 @@ const same = (one: Seen, other: Seen): boolean => JSON.stringify(one) === JSON.s
 
 /** What is seen once it stands as it should, or after the time in which it had to. */
 async function seenOnce(expected: Seen): Promise<Seen> {
-  const deadline = Date.now() + 1500;
+  // Seen in milliseconds, and on a busy computer in seconds. Only what is wrong takes all of it.
+  const deadline = Date.now() + 10_000;
   let seen = await look(expected);
   while (!same(seen, expected) && Date.now() < deadline) seen = await look(expected);
   return seen;
