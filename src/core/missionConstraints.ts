@@ -477,7 +477,7 @@ function namesOnly(text: string): string[] {
   const left = new Set(files);
   const named = new Set(files);
   let rest = text.replace(/[^\s,&"'`]+/g, (word) => {
-    const name = word.replace(/[/.]+$/, "");
+    const name = word.replace(/(?<![/.])[/.]+$/, "");
     left.delete(name);
     return named.has(name) ? word.slice(name.length) || " " : word;
   });
