@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-28T03:37:11.423Z",
-  "attestedCommit": "8c93c8ecb879ba89fd05cc43827b1f19d66cf429",
+  "generatedAt": "2026-12-28T03:56:50.933Z",
+  "attestedCommit": "c5ec1b981361b0117bd278c3cebf9c6d4488a980",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -4380,8 +4380,8 @@
       "claimId": "CLM-183",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "8c93c8ecb879ba89fd05cc43827b1f19d66cf429",
-      "attestedAt": "2026-12-28T03:37:11.423Z",
+      "attestedCommit": "c5ec1b981361b0117bd278c3cebf9c6d4488a980",
+      "attestedAt": "2026-12-28T03:56:50.933Z",
       "rowDigest": "68df573e7bd9cd9c2173e860b651c63c11464edfc00dcba612a62c1ed4207a67",
       "citedFiles": {
         "hands/darwin-hands-native/Package.swift": "edae49b0e850a4050fa08f3db4efa2676ddee7834b2ea5c44393f86e19c91e3d",
@@ -4408,9 +4408,9 @@
         "src/core/platform/windows.ts": "751e4742b374231a497a026be315af9f24b57bff4cfece4754dbabe8d9587a09",
         "src/core/spatialBinding.ts": "e3f219e496cf00c02853a2261c2e21e3d01824bc15b252c79afa3b78f5796590",
         "src/daemon/bootstrap/shipServices.ts": "a8e109b41177962c8035b29e486cd793f60464a84c21ba18a3315f1621cd1ae4",
-        "tests/v75ZeroCopyShmHid.test.ts": "f41fbf18ed4e56ef5b015dbf7d91f6ec2f6520ca7dc2413911d7e8d23c945a32"
+        "tests/v75ZeroCopyShmHid.test.ts": "5d6a87a54e8bc53c5efb3f35270725f40143f15113f121f5ff170489e16c4c34"
       },
-      "attestationDigest": "722413518e34e8f500bcbc7dc9f751b9c4e937805eacbf84b4ac013037f323bc"
+      "attestationDigest": "beba310523a9bb4f289d2b9abccbc221df18bea08aed9769e825809e57ee6af2"
     },
     "CLM-184": {
       "claimId": "CLM-184",
