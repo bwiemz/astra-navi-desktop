@@ -3266,14 +3266,17 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ).toBe(true);
 
     // Linear-time guarantee on long adversarial inputs across all new patterns
-    for (const longInput of [
-      `I restarted ${"Redis as well as ".repeat(800)}nginx.`,
-      `I got ${"the very ".repeat(1000)}file saved.`,
-      `Your ${"important ".repeat(1000)}changes have been saved.`,
-      `I ran 12 tests ${"and deployed ".repeat(600)}the app.`,
-    ]) {
-      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
-    }
+    const growths = (
+      [
+        [(times) => `I restarted ${"Redis as well as ".repeat(times)}nginx.`, 800],
+        [(times) => `I got ${"the very ".repeat(times)}file saved.`, 1000],
+        [(times) => `Your ${"important ".repeat(times)}changes have been saved.`, 1000],
+        [(times) => `I ran 12 tests ${"and deployed ".repeat(times)}the app.`, 600],
+      ] as readonly (readonly [(times: number) => string, number])[]
+    ).map(([make, large]) =>
+      measureGrowth(make(1), make, (text) => verifier.verifySync(text, []), { small: large / 4, large }),
+    );
+    expect(superLinear(growths)).toEqual([]);
   });
 
   it("synthesizes strictly receipt-grounded completions directly from verified ToolExecutionReceipts and self-verifies every output (CLM-154 Part C)", () => {
