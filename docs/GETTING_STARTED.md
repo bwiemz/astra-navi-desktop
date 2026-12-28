@@ -145,7 +145,7 @@ goes on where you left it.
 Whenever Astra wants to create, edit, or delete a file — or run a system action — she pauses and
 shows a **question card** before changing anything:
 
-![Ask-First 4-row safety preview card before saving grocery-list.txt](media/guide-ask-permission.png)
+<img src="media/guide-ask-permission.png" alt="Her question before saving grocery-list.txt: what it touches, can it be undone, is anything sent, and the text of the new file" width="420">
 
 1. **What it touches:** Which files or folders, and how many.
 2. **Can it be undone?** Whether she keeps a copy first (so you can click **Undo**).
@@ -156,10 +156,10 @@ shows a **question card** before changing anything:
 
 When she cannot tell one of these, the card says so instead of guessing.
 
-Once you click **Allow once**, Astra completes the task and gives you a one-click **Undo** button
-right above the chat box:
+Once you click **Allow once**, Astra completes the task and puts an **Undo** button under her
+reply:
 
-![Finished everyday task showing confirmation checkmark, Astra's reply, and Undo grocery-list.txt button](media/guide-task-done.png)
+<img src="media/guide-task-done.png" alt="Her reply that the list is saved, with a button Undo grocery-list.txt" width="420">
 
 ---
 

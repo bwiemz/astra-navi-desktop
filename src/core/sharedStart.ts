@@ -13,7 +13,13 @@ export class SharedStart<T> {
   /** The result of `start`, or null for a caller whose `signal` said stop first. */
   async join(start: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T | null> {
     while (this.running?.abort.signal.aborted === true) {
-      if ((await orStopped(this.running.result.catch(() => null), signal)) === STOPPED) return null;
+      if (
+        (await orStopped(
+          this.running.result.catch(() => null),
+          signal,
+        )) === STOPPED
+      )
+        return null;
     }
     if (signal?.aborted) return null;
     const run = (this.running ??= this.begin(start));

@@ -806,7 +806,7 @@ export async function toolQuestionFacts(
   const [seen] = there.picks.values();
   // The file that a link in the name leads to, which is the one that is meant.
   const file = seen?.at?.place ?? path;
-  const parts = wholeRequest(question);
+  const parts = wholeRequest(question, seen?.kind === "missing");
   const text =
     toolName === TOOLS.writeFile ? parts.join("\n\n").trimEnd() : parts.join("\n");
   return {
@@ -863,11 +863,15 @@ function oneLine(text: string): string {
 }
 
 /** Everything the call was given: the file and its change, or each value by its name. */
-function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string[] {
+function wholeRequest(
+  { toolName, input, detail, diff }: ToolQuestion,
+  isNewFile: boolean,
+): string[] {
   if (toolName === TOOLS.writeFile) {
-    // A comparison that was cut short, or not made, is replaced by the whole new text.
+    // A new file has nothing to be compared with. A comparison that was cut short, or not made, is
+    // replaced by the whole new text.
     const whole =
-      diff && !/^(?:… \(\d+ more lines|\(too long)/m.test(diff) ? diff : field(input, "content");
+      diff && !isNewFile && !/^(?:… \(\d+ more lines|\(too long)/m.test(diff) ? diff : field(input, "content");
     return [detail, whole];
   }
   const values = typeof input === "object" && input !== null ? Object.entries(input) : [];
