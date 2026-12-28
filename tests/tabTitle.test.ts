@@ -354,7 +354,7 @@ describe("the address bar of a browser among its tabs", () => {
       for (const [title, address] of [
         ["PayPal", "paypal.com"],
         ["Wise", "wise.com"],
-        ["ing.nl - Inloggen", "ing.nl"],
+        ["ing.nl - Sparen", "ing.nl"],
       ] as const) {
         for (const tab of ["YouTube", "Booking.com", "github.com"]) {
           const said = await judged(title, ownTabLast(tab, title, address), desk);
