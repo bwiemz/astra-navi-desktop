@@ -620,8 +620,10 @@ describe("R7 Interaction & Accessibility — Tier 1 Feature Coverage", () => {
   // F7.2: Barge-In Voice + First-Class CLI
   // ---------------------------------------------------------------------------
 
-  it("T1-06 [F7.2] astra CLI executes full lifecycle (health, status, models list/bind/unbind, routing lock-local/allow, offline on/off/status/replay) against live daemon IPC", async () => {
-    const sb = await makeSandbox("r7-t1-06");
+  // The commands of the CLI against one running daemon, in two tests: each command starts Node anew
+  // on the sources, about two seconds on a CI machine, and all twelve in one test came close to its limit.
+  it("T1-06a [F7.2] astra CLI executes health, status and models list/bind/unbind against live daemon IPC", async () => {
+    const sb = await makeSandbox("r7-t1-06a");
     const daemon = await startDaemonClient(sb, { mode: "in-process" });
     try {
       const health = await spawnAstraCli(sb, ["health", "--json"]);
@@ -668,7 +670,15 @@ describe("R7 Interaction & Accessibility — Tier 1 Feature Coverage", () => {
       const unbindRes = await spawnAstraCli(sb, ["models", "unbind", "r7-task", "--json"]);
       expect(unbindRes.exitCode).toBe(0);
       expect(unbindRes.json<{ removed: boolean }>().removed).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
+  });
 
+  it("T1-06b [F7.2] astra CLI executes routing lock-local/allow and offline on/off/status/replay against live daemon IPC", async () => {
+    const sb = await makeSandbox("r7-t1-06b");
+    const daemon = await startDaemonClient(sb, { mode: "in-process" });
+    try {
       const lockLocal = await spawnAstraCli(sb, [
         "routing",
         "lock-local",
