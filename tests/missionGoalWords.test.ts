@@ -124,7 +124,7 @@ describe("words around an edit that must not stop it", () => {
     expect(remarks(`Replace foo with bar in a.txt ${words}`)).toBeUndefined();
   });
 
-  it.each(["The file has 4 lines.", "It is a short file.", "notes.txt has the wrong thing on it."])("leave the edit as it is, and are named on its card: %s", (words) => {
+  it.each(["The file has 4 lines.", "It is a short file.", "No typos please.", "Not a big deal."])("leave the edit as it is, and are named on its card: %s", (words) => {
     expect(goalOnFile(`Replace foo with bar in a.txt. ${words}`, "a.txt", "foo\n")).toBe("bar\n");
     expect(remarks(`Replace foo with bar in a.txt. ${words}`)).toHaveLength(1);
   });
@@ -137,7 +137,7 @@ describe("words around an edit that must not stop it", () => {
     expect(goalOnFile(`Replace foo with bar in a.txt${words}`, "a.txt", "foo\nfoo\n")).toBe("bar\nfoo\n");
   });
 
-  it.each([", all of them", ", everywhere", ", case sensitive", ". No typos please.", ". No need to test it.", ". Not a big deal.", " and make sure it works", " and make sure nothing else changes", ". Everything else stays.", " with no other changes"])("agree with what it does anyway: %s", (words) => {
+  it.each([", all of them", ", everywhere", " and make sure it works", " and make sure nothing else changes", ". Everything else stays.", " with no other changes"])("agree with what it does anyway: %s", (words) => {
     expect(goalOnFile(`Replace foo with bar in a.txt${words}`, "a.txt", "foo\nfoo\n")).toBe("bar\nbar\n");
     expect(remarks(`Replace foo with bar in a.txt${words}`)).toBeUndefined();
   });

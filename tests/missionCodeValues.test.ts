@@ -83,11 +83,11 @@ describe("a value of another kind than the one that stands there", () => {
     ["Set debug to No in a.json", JSON_FILE, JSON_FILE.replace("true", "false")],
     ["Set debug to False in a.json", JSON_FILE, JSON_FILE.replace("true", "false")],
     ['Set debug to "off" in a.json', JSON_FILE, JSON_FILE.replace("true", '"off"')],
-    ["Set timeout to 60s in a.json", JSON_FILE, JSON_FILE.replace("30", '"60s"')],
+    ['Set timeout to "60s" in a.json', JSON_FILE, JSON_FILE.replace("30", '"60s"')],
     ["Set name to off in a.json", JSON_FILE, JSON_FILE.replace('"x"', '"off"')],
     ["Set on to off in a.toml", TOML, TOML.replace("true", "false")],
     ["Set day to 2022-02-03 in a.toml", TOML, TOML.replace("2020-01-01", "2022-02-03")],
-    ["Set n to 2022-02-03 in a.toml", TOML, TOML.replace("3", '"2022-02-03"')],
+    ['Set n to "2022-02-03" in a.toml', TOML, TOML.replace("3", '"2022-02-03"')],
     ["Set url to http://a.b/c?x=1&y=2 in a.env", "url=x\n", "url=http://a.b/c?x=1&y=2\n"],
   ])("is written the way the file writes it: %s", (goal, before, after) => {
     expect(goalOnFile(goal, goal.split(" ").at(-1) ?? "", before)).toBe(after);
@@ -103,6 +103,14 @@ describe("a value of another kind than the one that stands there", () => {
     ["Set T to twenty in a.py", "T = 5\n"],
     ["Set debug to disabled in a.json", JSON_FILE],
     ["Set timeout to about 60 in a.json", JSON_FILE],
+    ["Set timeout to 60s in a.json", JSON_FILE],
+    ["Set timeout to 6O in a.json", JSON_FILE],
+    ["Set timeout to 1e400 in a.json", JSON_FILE],
+    ["Set timeout to 12345678901234567890 in a.json", JSON_FILE],
+    ["Set n to 2022-02-03 in a.toml", TOML],
+    ["Set n to six in a.toml", TOML],
+    ["Set day to 2022-02-30 in a.toml", TOML],
+    ["Set day to tomorrow in a.toml", TOML],
     ["Set on to enabled in a.toml", TOML],
   ])("is asked about when it may be a text: %s", (goal, before) => {
     expect(goalOnFile(goal, goal.split(" ").at(-1) ?? "", before)).toMatch(/^REFUSED .*put it in quotes/);

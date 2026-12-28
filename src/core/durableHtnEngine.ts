@@ -14,6 +14,8 @@ import {
   cannotDoReason,
   isSupportingStep,
   nothingToDoReason,
+  leavesPartsUndone,
+  limitsOf,
   partsNotDone,
   planStepEdits,
   prepareStepApproval,
@@ -1476,7 +1478,7 @@ export class DurableHtnEngine {
     const db = this.requireDb();
     const kept = lineRulesKeptByStep(context.envelope.payload.goal, inputsOf(node));
     const unchecked = context.unchecked.filter((rule) => !kept.includes(rule));
-    const open = [...new Set([...unchecked, ...fileRulesOpenForStep(context.rules, inputsOf(node))])];
+    const open = [...new Set([...unchecked, ...limitsOf(inputsOf(node)), ...fileRulesOpenForStep(context.rules, inputsOf(node))])];
     const notes = [
       ...context.extraNotes,
       ...(kept.length > 0 ? [`This step keeps to what your goal says: ${kept.map((c) => `"${c}"`).join(" and ")}.`] : []),
@@ -1577,7 +1579,7 @@ export class DurableHtnEngine {
       state,
       executedNodeId: nodeId,
       outcome: didSomething ? "mission_completed" : "nothing_done",
-      message: didSomething ? `All steps are done.${notes ? ` ${notes}` : ""}` : (reason ?? ""),
+      message: didSomething ? `${leavesPartsUndone(nodes.map(inputsOf)) ? "The other steps are done." : "All steps are done."}${notes ? ` ${notes}` : ""}` : (reason ?? ""),
       mission: this.buildMissionView(missionId),
     };
   }

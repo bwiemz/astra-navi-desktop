@@ -1,3 +1,4 @@
+import { parseEnv } from "node:util";
 import { readCodeValues, type NewValue } from "./codeSettings.ts";
 import { lineEnding, lineNumberAt, lineStartOffsets, splitRawLines, stripEol } from "./editableText.ts";
 import type { EditLines } from "./missionEditScope.ts";
@@ -55,6 +56,8 @@ export type SurgicalFileEdit =
       readonly whole?: boolean;
       /** `find` may be the name of a setting, whose value is then replaced: "change timeout to 60". */
       readonly orSetting?: boolean;
+      /** What the goal says beside the step. It may mean one of several matches, so then he is asked. */
+      readonly asksWhich?: string;
       /** The new text stood in quotes, so it may be a text where a number was. */
       readonly quoted?: boolean;
     } & EditLines)
@@ -175,10 +178,10 @@ class EditableLines {
   readonly notes: string[];
   private readonly keep: readonly LineSpan[];
   private readonly starts: readonly number[];
-  private readonly firstOnly: boolean;
+  private readonly change: Partial<Extract<SurgicalFileEdit, { readonly op: "replace_text" }>>;
 
-  constructor(text: string, name: string, spans: readonly LineSpan[], keep: readonly LineSpan[], notes: string[], firstOnly: boolean) {
-    this.firstOnly = firstOnly;
+  constructor(text: string, name: string, spans: readonly LineSpan[], keep: readonly LineSpan[], notes: string[], change: EditableLines["change"]) {
+    this.change = change;
     this.text = text;
     this.name = name;
     this.spans = spans;
@@ -222,7 +225,15 @@ class EditableLines {
 
   /** The text with something else in these places, which are in the order of the text. */
   put(spots: readonly Occurrence[], replacement: string): string {
-    const others = this.firstOnly ? spots.length - 1 : 0;
+    const { first, asksWhich, find = "" } = this.change;
+    if (asksWhich !== undefined && first !== true && spots.length > 1) {
+      const line = this.lineAt(spots[0]?.start ?? 0);
+      const write = (which: string, where: string): string => `Replace ${which}"${find}" with "${replacement}" ${where}`;
+      refuse(
+        `${quoted(find)} stands ${this.linesOf(spots)} of "${this.name}"${this.linesOf(spots).startsWith("on line ") ? ` ${spots.length} times` : ""}, and your goal also says ${asksWhich}. Which one do you mean? Write for example: ${write("", `on line ${line} of ${this.name}`)}. For all of them: ${write("every ", `in ${this.name}`)}. File left untouched.`,
+      );
+    }
+    const others = first === true ? spots.length - 1 : 0;
     if (others > 0) this.notes.push(`Only the first match changes. ${others} more ${others === 1 ? "stays as it is" : "stay as they are"}.`);
     return splice(this.text, others > 0 ? spots.slice(0, 1) : spots, replacement);
   }
@@ -309,8 +320,11 @@ function writeValue(text: string, name: string, settings: readonly Setting[], se
   const now = readSettings(next, name);
   const at = settings.indexOf(setting);
   const isAsWritten = (s: Setting | undefined): boolean => s?.kind === "value" && (s.value === given.value || next.slice(s.start, s.end) === written.text);
+  // The whole file as Node reads it: a quote that an earlier line left open would swallow this one.
+  const key = setting.path.at(-1) ?? "";
+  const isOther = format === "env" && key in parseEnv(text) && parseEnv(next)[key] !== given.value;
   const others = (all: readonly Setting[]): string => JSON.stringify(all.flatMap((s, i) => (i === at || s.kind !== "value" ? [] : [[s.path, s.value]])));
-  if (now.length !== settings.length || !isAsWritten(now[at]) || others(now) !== others(settings) || (format === "json" && isJson(text) && !isJson(next))) {
+  if (isOther || now.length !== settings.length || !isAsWritten(now[at]) || others(now) !== others(settings) || (format === "json" && isJson(text) && !isJson(next))) {
     refuse(`I can't write ${quoted(given.value)} as the value of "${settingName(setting)}" in "${name}": programs would read something else there; file left untouched.`);
   }
   return next;
@@ -434,7 +448,7 @@ function applyEdit(existing: string | null, edit: SurgicalFileEdit, notes: strin
     return `${existing}${lineEnding(lines[lines.length - 1] ?? "") ? "" : eol}${added}`;
   }
   if (existing === null) return refuse(`"${name}" does not exist, so there is nothing in it to change.`);
-  const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? [], notes, edit.op === "replace_text" && edit.first === true);
+  const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? [], notes, edit.op === "replace_text" ? edit : {});
   if (edit.op === "set_value") {
     const next = setValue(lines, edit.key, edit);
     if (next !== null) return next;
