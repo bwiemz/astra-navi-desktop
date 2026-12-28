@@ -13,6 +13,7 @@ import {
   TALK_WRONG_CODES,
 } from "../src/core/station/talkPermissions.ts";
 import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 /**
  * A watch does not sign in. It may be allowed to talk to her, on a signed-in phone, and must get
@@ -54,7 +55,7 @@ function call(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         headers: {
           ...(pass.token ? { Authorization: `Bearer ${pass.token}` } : {}),
           ...(pass.session ? { "X-Session": pass.session } : {}),
@@ -99,7 +100,7 @@ function listen(port: number, pass: Pass): Record<string, unknown>[] {
       host: "127.0.0.1",
       port,
       path: "/events",
-      rejectUnauthorized: false,
+      ...trustedOn(port),
       headers: { Authorization: `Bearer ${pass.token}`, "X-Session": pass.session ?? "" },
     },
     (res) => {
@@ -167,6 +168,7 @@ async function rig(more: Partial<StationDeps> = {}, account = true): Promise<Rig
     ...more,
   });
   await station.start();
+  await trustStation(station);
   cleanups.push(async () => {
     await station.stop();
     await rm(dir, { recursive: true, force: true });
@@ -184,6 +186,7 @@ async function rig(more: Partial<StationDeps> = {}, account = true): Promise<Rig
     async restart() {
       await station.stop();
       await station.start();
+      await trustStation(station);
       made.port = Number(new URL(station.addresses()[0] ?? "").port);
     },
     async pair(name) {

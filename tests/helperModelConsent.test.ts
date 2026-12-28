@@ -21,7 +21,6 @@ import { HELPER_HUB_PINS, type HubPinnedRepo } from "../src/core/hubModelPins.ts
 import { Sight } from "../src/core/sight.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { FullVoice } from "../src/core/voice/fullVoice.ts";
-import { LightVoice } from "../src/core/voice/lightVoice.ts";
 import { Listener } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import {
@@ -173,13 +172,6 @@ const LOADERS: Loader[] = [
       new OnnxVoice({ cacheDir, voice: "af_heart", speed: 1, mayDownload }).warm(),
     refusal:
       /^Speaking aloud needs Kokoro-82M, which is not on this computer\. This needs a one-time download of about 92 MB from Hugging Face\. Allow it in Settings under "Helper models", or run `astra models helpers download kokoro`\.$/,
-  },
-  {
-    what: "her built-in voice (Kokoro, sentence at a time)",
-    keys: ["kokoro"],
-    use: (cacheDir, mayDownload) =>
-      new LightVoice({ cacheDir, voice: "af_heart", speed: 1, mayDownload }).synthesize("Hello."),
-    refusal: /^Speaking aloud needs Kokoro-82M, which is not on this computer\./,
   },
 ];
 

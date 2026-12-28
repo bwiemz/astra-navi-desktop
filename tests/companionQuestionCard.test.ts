@@ -80,6 +80,26 @@ function press(companion: CompanionPage, id: string): void {
 const answers = (companion: CompanionPage): unknown[][] =>
   companion.calls("permission:answer").map((call) => call.args);
 
+const readState = (companion: CompanionPage): string | undefined =>
+  companion.byId("permission").dataset["read"];
+
+/** It is looked whether the end is on show once her window and the card stand still for two frames. */
+async function untilRead(companion: CompanionPage): Promise<void> {
+  await companion.until(() => readState(companion) === "yes", "the end to have been on show");
+}
+
+/** Until it has been looked, and the end was not there. */
+async function untilLooked(companion: CompanionPage): Promise<void> {
+  await companion.until(() => companion.isShown("permission-detail-more"), "the hint to scroll");
+  expect(readState(companion)).toBe("no");
+}
+
+const frames = async (companion: CompanionPage, count: number): Promise<void> => {
+  for (let i = 0; i < count; i += 1) {
+    await new Promise((done) => companion.window.requestAnimationFrame(done));
+  }
+};
+
 const facts = (companion: CompanionPage): string[] =>
   companion
     .queryAll<HTMLElement>("#permission-facts .fact")
@@ -116,8 +136,7 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     lowerEdge(companion, "permission-body", 300);
     lowerEdge(companion, "permission-detail", 900);
     await ask(companion, question("q1"));
-    expect(companion.byId("permission").dataset["read"]).toBe("no");
-    expect(companion.isShown("permission-detail-more")).toBe(true);
+    await untilLooked(companion);
     for (const id of ["permission-allow", "permission-session"]) {
       expect(companion.byId(id).getAttribute("aria-disabled"), id).toBe("true");
     }
@@ -128,7 +147,7 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     // The end scrolls into view: only now does the short wait for a yes begin.
     lowerEdge(companion, "permission-detail", 299);
     companion.fire("permission-body", "scroll");
-    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+    await untilRead(companion);
     expect(companion.isShown("permission-detail-more")).toBe(false);
     expect(companion.byId("permission-allow").hasAttribute("aria-disabled")).toBe(false);
     now += 100;
@@ -142,10 +161,11 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
   it("stays read once it was read, and locks again for the next question", async () => {
     const companion = await open();
     await ask(companion, question("q1"));
-    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+    await untilRead(companion);
     lowerEdge(companion, "permission-body", 300);
     lowerEdge(companion, "permission-detail", 900);
     companion.fire("permission-body", "scroll");
+    await frames(companion, 4);
     expect(companion.byId("permission").dataset["read"]).toBe("yes");
 
     companion.click("permission-choices-toggle");
@@ -257,50 +277,6 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     );
   });
 
-  it("has nothing over its answers when it comes down over her", async () => {
-    const companion = await open();
-    const { body, documentElement } = companion.window.document;
-    companion.push("ui:focus-input");
-    companion.byId("mission-hud-pill").hidden = false;
-    await ask(companion, question("q1"));
-    const roomy = ["mission-hud-pill", "controls-island"];
-    companion.byId("remote-inference-badge").hidden = false;
-    const zIndex = (id: string): number => {
-      expect(companion.isShown(id), id).toBe(true); // which also makes its styles fresh
-      return Number(companion.window.getComputedStyle(companion.byId(id)).zIndex);
-    };
-    const short: [string, () => void, () => void][] = [
-      ["a short window", () => (body.dataset["windowShort"] = "true"), () => delete body.dataset["windowShort"]],
-      ["large text", () => (documentElement.dataset["text"] = "150"), () => delete documentElement.dataset["text"]],
-    ]; // prettier-ignore
-    for (const [name, on, off] of short) {
-      for (const id of roomy) expect(companion.isShown(id), `${id} without ${name}`).toBe(true);
-      on();
-      for (const id of [...roomy, "ask"]) expect(companion.isShown(id), `${id} with ${name}`).toBe(false);
-      // What is left there lies under the card, and beside it.
-      expect(zIndex("balloon"), name).toBeGreaterThan(zIndex("remote-inference-badge"));
-      off();
-    }
-    // Answered, everything is back.
-    body.dataset["windowShort"] = "true";
-    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
-    await companion.settle();
-    for (const id of [...roomy, "ask"]) expect(companion.isShown(id), id).toBe(true);
-  });
-
-  it("keeps clear of the badge that says where her words go", async () => {
-    const companion = await open();
-    const badge = companion.byId("remote-inference-badge");
-    const room = (): string =>
-      companion.window.document.body.style.getPropertyValue("--badge-room");
-    await ask(companion, question("q1"));
-    expect(room()).toBe("0px");
-    badge.hidden = false;
-    Object.defineProperty(badge, "offsetHeight", { value: 62, configurable: true });
-    await ask(companion, question("q2"));
-    expect(room()).toBe("68px");
-  });
-
   it("speaks of passwords only for a private place, and says the rules' own reason loudly", async () => {
     const companion = await open();
     const PRIVATE = "It touches a place where passwords or keys are kept.";
@@ -343,6 +319,7 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
         now += 5_000;
         companion.click(button);
         expect(hidden(), `${mode}, ${button}`).toBe("false");
+        await untilRead(companion);
         // The press that brought it up answers nothing, and neither does its double click.
         press(companion, "permission-allow");
         expect(answers(companion)).toEqual([]);

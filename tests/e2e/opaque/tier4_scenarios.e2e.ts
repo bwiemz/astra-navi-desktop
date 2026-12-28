@@ -2209,10 +2209,10 @@ describe("Tier 4: End-to-End Real-World Application Scenarios (F01-F19)", () => 
         id: "r1",
         tool: "read_file",
         args: { path: "README.md" },
-        expectedOutputPattern: "(a+)+$",
+        expectedOutputPattern: ".*a.*a.*=",
         capability: "fs.read",
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow(/Unsafe regular expression/i);
     await recB.abort();
 
     const dryRunner = new CausalDryRunner({ probeBwrap: async () => false });

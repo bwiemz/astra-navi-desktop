@@ -294,6 +294,8 @@ export function formatPlainEnglishTaintLineage(
 const MAX_LOG_ENTRIES = 500;
 const MAX_TRACKED_OUTPUTS = 64;
 const MAX_USER_MESSAGES = 32;
+/** Stands where the name of a source was that belonged to a message he had her forget. */
+const FORGOTTEN_SOURCE = "a message you took back";
 
 /**
  * Per-session Value-Level IFC Tracker wired into `Brain` and `permissions.ts`.
@@ -405,6 +407,41 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
         this.userMessagesLower.shift();
       }
     }
+    this.trustTokensOf(text);
+  }
+
+  /**
+   * Lets go of his last message, `text`, and of the names of what was read since `sinceMs` for it.
+   * That it was read stays known, and what only that message named is no longer his word: no
+   * check gets milder by it.
+   */
+  forgetLastMessage(text: string, sinceMs: number): void {
+    const said = withoutSecrets(text).toLowerCase().trim();
+    const at = this.userMessagesLower.lastIndexOf(said);
+    if (said && at >= 0) {
+      this.userMessagesLower.splice(at, 1);
+      this.userTokens.clear();
+      this.userTokenFingerprints.clear();
+      for (const message of this.userMessagesLower) this.trustTokensOf(message);
+    }
+    for (const [i, output] of this.trackedOutputs.entries()) {
+      if (output.recordedAtMs < sinceMs) continue;
+      const { integrity, confidentiality, compartments } = output.label;
+      this.trackedOutputs[i] = {
+        ...output,
+        sourceLabel: FORGOTTEN_SOURCE,
+        label: {
+          ...{ integrity, confidentiality, ...(compartments ? { compartments } : {}) },
+          provenanceChain: [`${integrity}:${FORGOTTEN_SOURCE}`],
+          taintSources: output.label.taintSources.length > 0 ? [FORGOTTEN_SOURCE] : [],
+        },
+      };
+    }
+    const left = this.evaluations.filter((verdict) => verdict.virtualTimestampMs < sinceMs);
+    this.evaluations.splice(0, this.evaluations.length, ...left);
+  }
+
+  private trustTokensOf(text: string): void {
     const { tokens } = extractMatchTokensBounded(text, 4, MAX_USER_TOKENS);
     for (const tok of tokens) {
       this.userTokens.add(tok);

@@ -14,6 +14,7 @@ import type {
   WindowLayout,
 } from "../../shared/ipc.ts";
 import { describeForgotLast } from "../../shared/erasureSurfaceSummary.ts";
+import type { ModelDownloadStatusView } from "../../shared/brainDownload.ts";
 import { FAILURE_WORDS, type FailureWords } from "../../shared/plainWords.ts";
 import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
@@ -25,6 +26,7 @@ import {
   settleWaiting,
   takeSaid,
   waitingLabel,
+  type BrainSetup,
 } from "./conversation.ts";
 import { refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
 import {
@@ -87,7 +89,11 @@ import {
   type RendererStageEmbodimentConfig,
 } from "./main/stageBootstrap.ts";
 import { wireStageInteractions } from "./main/stageInteraction.ts";
-import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
+import { createFrontOfWindow } from "./main/frontOfWindow.ts";
+import {
+  mountMcpElicitationModal,
+  type McpElicitationModalHandle,
+} from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
 import { giveFocus } from "./main/giveFocus.ts";
@@ -98,6 +104,8 @@ import {
 } from "./main/inputAndVoiceController.ts";
 import {
   createMagneticChatPanelController,
+  createGrowthWatch,
+  isTooNarrowForLog,
   renderWindowBoxDom,
 } from "./main/windowLayoutHelpers.ts";
 
@@ -192,6 +200,7 @@ const wakeupBody = document.getElementById("wakeup-body");
 const wakeupProgress = document.getElementById("wakeup-progress") as HTMLProgressElement | null;
 const wakeupStatus = document.getElementById("wakeup-status");
 const wakeupDismiss = document.getElementById("wakeup-dismiss") as HTMLButtonElement | null;
+const wakeupGoOn = document.getElementById("wakeup-go-on") as HTMLButtonElement | null;
 const tbAvatarOnly = element<HTMLButtonElement>("tb-avatar-only");
 const tbQuietTuck = document.getElementById("tb-quiet-tuck") as HTMLButtonElement | null;
 const tbClickThrough = element<HTMLButtonElement>("tb-click-through");
@@ -252,11 +261,7 @@ let contextTainted = false;
 let wakeupDismissed = false;
 let wakeupChimePlayed = false;
 let hasReceivedReply = false;
-let latestSetupState: {
-  stage: "downloading" | "loading" | "ready";
-  label?: string;
-  progress: number | null;
-} | null = null;
+let latestSetupState: BrainSetup | null = null;
 let lastSilhouettePassThrough: boolean | null = null;
 let webcamPresenceEnabled = false;
 let hologramModeEnabled = false;
@@ -324,6 +329,8 @@ const windowBox = new WindowBoxTracker(window);
 /** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
 function renderWindowBox(): void {
   renderWindowBoxDom(windowBox, windowBoxElement);
+  // Without room beside her the conversation stands above her, as in a window that cannot grow.
+  document.body.dataset["fixed"] = String(fixedSize || isTooNarrowForLog(windowBox));
 }
 // First, so that what runs on a size change finds the box already in its new place.
 windowBox.onSizeChange(renderWindowBox);
@@ -346,6 +353,18 @@ const initMagneticChat = (rawSaved?: unknown): void => magneticChatPanel.init(ra
 // ---------- window size: small around her, larger only while something is open ----------
 
 let logOpen = false;
+/** Her question, or what a connected app asks: over everything else, one at a time. */
+const front = createFrontOfWindow({
+  box: windowBoxElement,
+  dialog: mcpQuestion,
+  isQuestionShown: () => !permissionCard.hidden && !avatarOnly && (logOpen || !balloon.hidden),
+  questionPlates: element("permission-plates"),
+  dialogPlates: element("mcp-elicit-plates"),
+  plates: [element("reflex-hud-overlay"), remoteBadge, element("mission-hud-pill")],
+  statusPill,
+});
+let mcpElicitationModal: McpElicitationModalHandle | null = null;
+const windowGrowth = createGrowthWatch(windowBox);
 let layout: WindowLayout | null = null;
 /** From a visit's first cue until `done`, `return` or `home` (RB21): her window stays compact. */
 let workingAway = false;
@@ -356,6 +375,14 @@ let reportedUiOpen: StageUiOpenState | null = null;
 const STAGE_HEIGHT_PX = 430;
 /** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
 const ABOVE_FIRST_RUN = 40;
+/** Added to that where the dock keeps its distance from something open above it. */
+const DOCK_GAP_PX = 6;
+/** The place of the plate that says where her brain is, from its top to what it hangs under. */
+const BADGE_DROP_PX = 28;
+/** How far her question comes down into the gap over her head, where nothing floats while she asks. */
+const QUESTION_GAP_PX = 32;
+/** The same with her plates in it: into her hair at most. */
+const PLATES_GAP_PX = 52;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -389,6 +416,7 @@ function syncBalloonSide(): void {
   } else {
     delete document.body.dataset["balloonBelow"];
   }
+  placeOverHer();
   // The box follows her stage in the same task, so her body keeps its place on the page.
   windowBox.setDrawn(below ? "top" : "bottom");
   renderWindowBox();
@@ -397,6 +425,7 @@ function syncBalloonSide(): void {
 /** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
 function onWindowResize(): void {
   syncBalloonSide();
+  placeOverHer();
   if (!foldingHome || balloonBelowWanted || balloonBelowApplied()) return;
   releaseFold();
   updateLayout();
@@ -404,7 +433,6 @@ function onWindowResize(): void {
 windowBox.onSizeChange(onWindowResize);
 
 function updateLayout(): void {
-  if (!standIn.hidden) placeOverHer();
   // His marks' panel shows in every mode, and grows her window as the ask box does (R70). So do
   // a guided step and what a connected app asks: they wait for him, whatever else she does.
   const marksUp = !marksRegion.hidden;
@@ -441,25 +469,23 @@ function updateLayout(): void {
           : "compact";
   document.body.dataset["layout"] = avatarOnly ? "compact" : logOpen ? "log" : wanted;
   document.body.dataset["avatarOnly"] = String(avatarOnly);
+  // What a connected app asked while she did comes up once she has her answer.
+  if (front.sync()) queueMicrotask(() => mcpElicitationModal?.showWaiting());
+  placeOverHer();
   // Her balloon stands on the message box while that floats over her head.
   const floating = !avatarOnly && !askForm.hidden && !logOpen;
   document.body.dataset["asking"] = String(floating);
   document.body.style.setProperty("--ask-room", floating ? `${askForm.offsetHeight + 8}px` : "0px");
-  // Her balloon and the conversation keep clear of his marks' panel, never under it (R70).
-  document.body.style.setProperty(
-    "--marks-room",
-    marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
-  );
-  // A question that comes down over her keeps clear of where her words go.
-  document.body.style.setProperty(
-    "--badge-room",
-    remoteBadge.hidden ? "0px" : `${remoteBadge.offsetHeight + 6}px`,
-  );
+  // Her balloon and the conversation keep clear of his marks' panel, never under it (R70). It
+  // waits while she asks.
+  const marksRoom = marksUp && front.now() !== "question" ? marksRegion.offsetHeight + 8 : 0;
+  document.body.style.setProperty("--marks-room", `${marksRoom}px`);
   reportUiOpen();
   // Before asking for a new size: the request names the corner her body is drawn at.
   syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
+  if (!fixedSize && document.body.dataset["windowMode"] !== "solid-docked") windowGrowth.asked(wanted);
   // The corner the window keeps (RB52) and the side her body is drawn on can differ.
   bridge.setLayout(
     wanted,
@@ -468,12 +494,37 @@ function updateLayout(): void {
   );
 }
 
-/** What stands over her head keeps to her height, or to the card that offers her a body. */
+/** Whether what is open, and her question in it, stands above her head or where it covers nothing of hers. */
+function placeQuestion(): void {
+  const beside = logOpen ? document.body.dataset["fixed"] !== "true" : balloonBelowApplied();
+  document.body.dataset["aboveHer"] = String(!beside && document.body.dataset["layout"] !== "compact");
+  if (front.now() !== "question") delete windowBoxElement.dataset["question"];
+  else windowBoxElement.dataset["question"] = beside ? "beside" : "above";
+}
+
+/**
+ * What stands over her head keeps to her height, or to the card that offers her a body. Her
+ * question comes down into the gap where her dock and her plates float else, and has more room.
+ */
 function placeOverHer(): void {
+  placeQuestion();
   const herTop = overHerPx(stage?.getFraming());
   const card = !standIn.hidden && firstRun.offsetHeight > 0;
-  const above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
-  document.body.style.setProperty("--over-her", `${Math.max(herTop, above)}px`);
+  // While she asks, that plate is in the card.
+  const badge = remoteBadge.closest(".stage-wrap") ? remoteBadge.offsetHeight : 0;
+  document.body.style.setProperty("--badge-room", `${badge && badge + 8}px`);
+  let above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
+  if (document.body.dataset["aboveHer"] === "true") above += DOCK_GAP_PX + (badge && badge + 8);
+  else if (badge) {
+    // Whatever the size of the text, that plate stays in her window.
+    const room = balloonBelowApplied() ? STAGE_HEIGHT_PX : windowBox.size().height;
+    above = Math.min(above, room + BADGE_DROP_PX - badge);
+  }
+  const lower =
+    windowBoxElement.dataset["question"] === "above"
+      ? Math.max(QUESTION_GAP_PX, Math.min(front.questionPlatesHeight(), PLATES_GAP_PX))
+      : 0;
+  document.body.style.setProperty("--over-her", `${Math.max(herTop, above) - lower}px`);
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
@@ -641,11 +692,45 @@ const failureCard = createFailureCard({
       });
   },
   wakeHer: () => bridge.messageComing?.(),
+  goOnWithDownload,
   say: (text) => inputDropCtrl.say(text),
 });
 
 function setContextTainted(tainted: boolean): void {
   taintProvenance.setBooleanTainted(tainted);
+}
+
+async function goOnWithDownload(): Promise<ModelDownloadStatusView> {
+  if (!bridge.goOnWithBrainDownload) throw new Error("The download cannot be reached from here.");
+  return bridge.goOnWithBrainDownload();
+}
+
+/** How far her brain is, from its download to the moment she can answer. */
+function noteSetup(next: BrainSetup | null): void {
+  latestSetupState = next;
+  const isFirstBrain = next !== null && !next.talksAlready;
+  if (next?.stage === "downloading") {
+    if (isFirstBrain && !next.halted) {
+      if (!wakeupChimePlayed) {
+        wakeupChimePlayed = true;
+        stage?.setMood("happy");
+        stage?.play("wave");
+        voice.playWakeUpChime();
+      }
+      // The card counts how far it is, and so does the plate at her feet.
+      setActivity("Getting ready");
+    } else if (isFirstBrain) setActivity(null);
+  } else if (next?.stage === "loading") {
+    setActivity("Waking up");
+  } else {
+    if (isFirstBrain && !hasReceivedReply && wakeupChimePlayed) {
+      stage?.play("wave");
+      stage?.setMood("happy");
+    }
+    // Woken ahead of a message, she has nothing to do yet.
+    setActivity(busy ? "Thinking" : null);
+  }
+  renderWakeUpGreeting();
 }
 
 function renderWakeUpGreeting(): void {
@@ -669,6 +754,10 @@ function renderWakeUpGreeting(): void {
     }
   }
   if (wakeupStatus) wakeupStatus.textContent = view.statusLine;
+  if (wakeupGoOn) {
+    wakeupGoOn.hidden = view.goOn === undefined;
+    wakeupGoOn.textContent = view.goOn ?? "";
+  }
   showBalloon();
 }
 
@@ -869,6 +958,7 @@ const permissionCtrl = createPermissionController({
   permissionImpactReversibility: document.getElementById("permission-impact-reversibility"),
   permissionImpactBlastRadius: document.getElementById("permission-impact-blast-radius"),
   permissionTrustOnce: document.getElementById("permission-trust-target-once") as HTMLButtonElement | null,
+  permissionHandsOff: element("permission-hands-off"),
   approvalBudgetCard,
   approvalBudgetTitle,
   approvalBudgetDetail,
@@ -886,6 +976,8 @@ const permissionCtrl = createPermissionController({
   isLogOpen: () => logOpen,
   liveHasContent,
   getLastTypedAt: () => lastTypedAt,
+  windowBox: () => windowBox.box(),
+  isWindowGrowing: windowGrowth.isGrowing,
   showBalloon,
   updateLayout,
 });
@@ -1066,6 +1158,11 @@ liveForgetLast.addEventListener("click", () => {
   void handleForgetLastTurn(false);
 });
 
+wakeupGoOn?.addEventListener("click", () => {
+  void goOnWithDownload().catch((error: unknown) => {
+    showCaution(error instanceof Error ? error.message : String(error));
+  });
+});
 wakeupDismiss?.addEventListener("click", () => {
   wakeupDismissed = true;
   renderWakeUpGreeting();
@@ -1330,34 +1427,7 @@ function onBrainEvent(event: BrainEvent): void {
       updateStatusPill();
       break;
     case "setup":
-      // Zero-wait Avatar-First Day-1 Wake-Up greeting while the local brain downloads or warms up.
-      latestSetupState = {
-        stage: event.stage,
-        label: event.label,
-        progress: event.progress,
-      };
-      if (event.stage === "downloading") {
-        if (!wakeupChimePlayed) {
-          wakeupChimePlayed = true;
-          stage?.setMood("happy");
-          stage?.play("wave");
-          voice.playWakeUpChime();
-        }
-        // The card counts how far it is, and so does the plate at her feet.
-        setActivity("Getting ready");
-        renderWakeUpGreeting();
-      } else if (event.stage === "loading") {
-        setActivity("Waking up");
-        renderWakeUpGreeting();
-      } else {
-        if (!hasReceivedReply && wakeupChimePlayed) {
-          stage?.play("wave");
-          stage?.setMood("happy");
-        }
-        renderWakeUpGreeting();
-        // Woken ahead of a message, she has nothing to do yet.
-        setActivity(busy ? "Thinking" : null);
-      }
+      noteSetup(event.stage === "none" ? null : { ...event, stage: event.stage });
       break;
     case "reply-start":
       hasReceivedReply = true;
@@ -1601,22 +1671,9 @@ async function applyState(state: AppState): Promise<void> {
   webcamPresenceEnabled = state.webcamPresence === true;
   hologramModeEnabled = state.hologramMode === true;
   loadedModelHash = state.modelHash;
-  if (state.brainDownloading) {
-    latestSetupState = {
-      stage: "downloading",
-      label: state.brainDownloading.label,
-      progress: state.brainDownloading.progress,
-    };
-    if (!wakeupChimePlayed) {
-      wakeupChimePlayed = true;
-      stage?.setMood("happy");
-      stage?.play("wave");
-      voice.playWakeUpChime();
-    }
-    renderWakeUpGreeting();
-  }
-  document.body.dataset["fixed"] = String(fixedSize);
+  if (state.brainDownloading) noteSetup({ ...state.brainDownloading, stage: "downloading" });
   document.body.dataset["windowMode"] = state.windowMode;
+  renderWindowBox();
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
   stage?.setFullFrameRate(state.stageFullFrameRate === true);
@@ -1823,20 +1880,28 @@ async function start(): Promise<void> {
   });
   wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
-  const mcpElicitationModal = mountMcpElicitationModal(bridge);
+  mcpElicitationModal = mountMcpElicitationModal(bridge, document, {
+    mayShow: () => front.now() !== "question",
+    onShownOrGone: () => {
+      updateLayout();
+      // Her own question may have waited for it.
+      if (mcpQuestion.hidden) permissionCtrl.appearedAgain();
+    },
+  });
   const reflexHudOverlay = mountReflexHudOverlay(bridge);
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
-  new ResizeObserver(updateLayout).observe(remoteBadge);
-  const shownOrGone = new MutationObserver(() => {
-    // What a connected app asked may have lain over her own question.
+  new ResizeObserver(placeOverHer).observe(remoteBadge);
+  new ResizeObserver(() => {
     updateLayout();
-    if (mcpQuestion.hidden) permissionCtrl.appearedAgain();
+    // Her answers may have moved under his pointer.
+    permissionCtrl.appearedAgain();
+  }).observe(element("permission-plates"));
+  new MutationObserver(updateLayout).observe(coachOverlay, {
+    attributes: true,
+    attributeFilter: ["hidden"],
   });
-  for (const panel of [coachOverlay, mcpQuestion]) {
-    shownOrGone.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
-  }
 
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;

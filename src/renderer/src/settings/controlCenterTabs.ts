@@ -219,6 +219,36 @@ function askedFor(): { mode: ControlCenterViewMode | null; byTheApp: boolean } {
     : { mode: null, byTheApp: false };
 }
 
+const CONTROLS = "input, select, textarea, button, summary";
+
+/** Whether the keyboard can go there: it is not switched off, and nothing around it is hidden. */
+const canBeUsed = (control: HTMLElement): boolean =>
+  !control.matches(":disabled") && control.closest("[hidden]") === null;
+
+/**
+ * The control a setting is changed with: the element itself, the one in it, or, for a name, the
+ * one beside it in its row. Of several that exclude each other it is the one that is chosen.
+ */
+function controlOf(target: HTMLElement): HTMLElement | null {
+  if (target.matches(CONTROLS)) return canBeUsed(target) ? target : null;
+  for (const place of [target, target.closest(".row, .setting, .field")]) {
+    const controls = [...(place?.querySelectorAll<HTMLElement>(CONTROLS) ?? [])].filter(canBeUsed);
+    const chosen = controls.find((control) => control.matches('input[type="radio"]:checked'));
+    if (chosen ?? controls[0]) return chosen ?? controls[0] ?? null;
+  }
+  return null;
+}
+
+/** What names a group, for the keyboard: its own first line, or the part itself without one. */
+const headingOf = (part: HTMLElement): HTMLElement =>
+  (part.matches(".panel") ? part.querySelector("h2") : null) ?? part;
+
+/** A heading or a text can be given it too, so that the next Tab goes on from there. */
+function giveKeyboard(to: HTMLElement): void {
+  if (!to.matches(CONTROLS) && !to.hasAttribute("tabindex")) to.tabIndex = -1;
+  to.focus?.();
+}
+
 export function wireControlCenterTabs(options: {
   /** Builds these pages if they are not built yet. Called before they are shown. */
   readonly onOpen: (tabs: readonly ControlCenterTabId[]) => void;
@@ -293,7 +323,10 @@ export function wireControlCenterTabs(options: {
 
   const revealSection = (sectionId: string): void => {
     openPageOf(sectionId);
-    document.getElementById(sectionId)?.scrollIntoView?.({ block: "start" });
+    const section = document.getElementById(sectionId);
+    if (!section) return;
+    section.scrollIntoView?.({ block: "start" });
+    giveKeyboard(headingOf(section));
   };
 
   const revealElement = (elementId: string): void => {
@@ -313,10 +346,7 @@ export function wireControlCenterTabs(options: {
       ? (target.closest("[hidden]")?.parentElement?.closest<HTMLElement>(".panel") ?? target)
       : target;
     visible.scrollIntoView?.({ block: visible === target ? "center" : "start" });
-    const control = target.matches("input, select, textarea, button")
-      ? target
-      : (target.querySelector<HTMLElement>("input, select, textarea, button, summary") ?? target);
-    control.focus?.();
+    giveKeyboard(controlOf(target) ?? headingOf(visible));
   };
 
   for (const button of buttons) {

@@ -289,10 +289,12 @@ input[type="checkbox"]:not(.visually-hidden):checked::after {
   background: var(--bg);
 }
 
+/* The line is thin; what can be pressed is not. */
 input[type="range"] {
   flex: 1;
   width: 100%;
   min-width: 0;
+  min-height: 32px;
   accent-color: var(--accent);
 }
 
@@ -560,6 +562,7 @@ progress::-webkit-progress-value {
   bottom: 18px;
   z-index: 60;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s-2);
   max-width: min(30rem, calc(100% - 40px));
@@ -599,6 +602,17 @@ progress::-webkit-progress-value {
 
 .toast button {
   flex: none;
+}
+
+/* On a line of its own under the sentence and its button. */
+.toast details {
+  flex-basis: 100%;
+  padding: 0 12px 6px;
+}
+
+.toast details p {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }
 
 /* ---- Groups and rows ------------------------------------------------------------------ */
@@ -682,6 +696,11 @@ h3 {
   right: 16px;
   height: 1px;
   background: var(--line);
+}
+
+/* A form of one row is that row, with the space of one. */
+:is(.rows, .rows > .cc-panel-slot) > form:has(> .row:only-child) {
+  padding-block: 0;
 }
 
 .row {
@@ -778,7 +797,7 @@ form {
 /* Its least width, not its flex basis, counts in how wide the two are together. */
 .row.setting > .backup-actions > select {
   flex: 1 1 auto;
-  min-width: 11rem;
+  min-width: 13rem;
 }
 
 .row.setting > .segments,
@@ -824,6 +843,7 @@ details > summary {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 32px;
   color: var(--text-2);
   cursor: pointer;
   list-style: none;
@@ -887,7 +907,7 @@ details > summary:focus-visible {
 }
 
 form > :first-child::before,
-:is(.enc-recovery-form, .enc-passphrase-form) > ::before {
+.enc-recovery-form > ::before {
   display: none;
 }
 
@@ -1030,7 +1050,7 @@ form > :first-child::before,
   flex-wrap: wrap;
   align-items: center;
   gap: 4px var(--s-3);
-  padding: 6px 6px 6px 14px;
+  padding: 6px 16px;
   border-radius: calc(var(--r-btn) + 6px);
   background: var(--surface);
 }
@@ -1107,8 +1127,7 @@ form > :first-child::before,
 
 .enc-recovery-form,
 .enc-quarantine-row,
-.enc-key-box,
-.enc-passphrase-form {
+.enc-key-box {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1125,7 +1144,7 @@ form > :first-child::before,
 }
 
 .enc-recovery-form select,
-:is(.enc-recovery-form, .enc-quarantine-row, .enc-passphrase-form) input {
+:is(.enc-recovery-form, .enc-quarantine-row) input {
   flex: 1 1 14rem;
   width: auto;
 }

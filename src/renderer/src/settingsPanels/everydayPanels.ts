@@ -543,6 +543,7 @@ export const RECORD_NODES: readonly PanelNode[] = [
 
 export const UPDATES_NODES: readonly PanelNode[] = [
   row("Astra Navi", [button("check-updates", "Check for updates", "")], {
+    id: "this-version",
     after: [status("update-status")],
   }),
 ];
@@ -632,19 +633,27 @@ export const RECOVERY_NODES: readonly PanelNode[] = [
       el("button", { id: "enc-recovery-key-ack", type: "button" }, "I have saved it"),
       button("enc-hide-key", "Hide it"),
     ),
+  ),
+  el(
+    "form",
+    { id: "enc-set-passphrase-form", autocomplete: "off" },
     el(
-      "form",
-      { id: "enc-set-passphrase-form", class: "enc-passphrase-form", autocomplete: "off" },
-      el("input", {
-        id: "enc-recovery-passphrase",
-        type: "password",
-        maxlength: "512",
-        placeholder: "Or a recovery password of your own",
-        "aria-label": "Recovery password",
-        autocomplete: "off",
-      }),
-      el("button", { id: "enc-set-passphrase-btn", type: "submit", class: "quiet" }, "Save it"),
-      status("enc-passphrase-status"),
+      "div",
+      { class: "row setting" },
+      el("label", { class: "what", for: "enc-recovery-passphrase" }, "Recovery password"),
+      actions(
+        el("input", {
+          id: "enc-recovery-passphrase",
+          type: "password",
+          maxlength: "512",
+          autocomplete: "off",
+        }),
+        el("button", { id: "enc-set-passphrase-btn", type: "submit" }, "Save it"),
+      ),
+      status(
+        "enc-passphrase-status",
+        "One of your own choice. It opens her memories as the recovery key does.",
+      ),
     ),
   ),
 ];

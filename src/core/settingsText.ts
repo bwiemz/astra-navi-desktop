@@ -1,3 +1,4 @@
+import { parseEnv } from "node:util";
 import { asBoolean, escapeQuote, readCodeValues, writeCodeValue, type CodeFamily, type NewValue } from "./codeSettings.ts";
 import { lineEnding, splitRawLines } from "./editableText.ts";
 import { withSlashes } from "./missionPaths.ts";
@@ -203,7 +204,7 @@ function longText(text: string, start: number, limit: number, format: SettingsFo
 }
 
 const MARKDOWN_TITLE_RE = /^#\s+(.*?\S)\s*#*\s*$/;
-const SECTION_RE = /^\s*\[{1,2}\s*([^[\]]+?)\s*\]{1,2}\s*(?:[#;].*)?$/;
+const SECTION_RE = /^\s*\[{1,2}([^[\]]+)\]{1,2}\s*(?:[#;].*)?$/;
 const PLAIN_ASSIGNMENT_RE = /^(\s*(?:export\s+|[-*]\s+)?)(["']?)([^\s=:#;"'[\]{}<>(][^=:"'{}<>]*?)\2(\s*(?:=|:(?=\s|$))\s*)/;
 const INI_ASSIGNMENT_RE = /^(\s*(?:export\s+)?)(["']?)([^\s=:#;"'[\]{}][^=:"'{}]*?)\2(\s*[=:]\s*)/;
 /** "host: a, port: 80" on one line of a note. */
@@ -439,6 +440,24 @@ const WORD_LITERAL_RE = /^(?:true|false|null)$/;
 /** "007" and "+49123" are read as other numbers, or not at all. */
 const NOT_AS_WRITTEN_RE = /^(?:\+[\d.]|-?0\d)[\d.eE+-]*$/;
 const TOML_DATE_RE = /^\d{4}-\d\d-\d\d(?:[Tt ]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:\d\d)?)?$/;
+/** A number that is the same when a program has read it: 1e400 is none, and neither is one of 20 digits. */
+function staysExact(value: string, format: SettingsFormat): boolean {
+  const read = Number(value);
+  const digits = value.replace(/e.*$/i, "").replace(/\D/g, "").replace(/^0+|0+$/g, "");
+  if (!Number.isFinite(read) || (read === 0 && digits !== "")) return false;
+  if (digits.length <= 15 || String(read) === value) return true;
+  return /^-?\d+$/.test(value) && (format === "toml" ? BigInt.asIntN(64, BigInt(value)) : BigInt(read)) === BigInt(value);
+}
+/** "2026-02-30" has the form of a date and is none. */
+const isRealDate = (value: string): boolean => {
+  const day = Date.parse(`${value.slice(0, 10)}T00:00:00Z`);
+  return !Number.isNaN(Date.parse(value.replace(/[t ]/, "T"))) && new Date(day).toISOString().startsWith(value.slice(0, 10));
+};
+/** The form of a value in a .env file that Node and the reader above both take for exactly this value. */
+function envValue(value: string, quote: string): string | undefined {
+  const forms = [...(quote ? [quote] : /[\s#"'$`\\]/.test(value) ? [] : [""]), '"', "'", "`"].map((q) => `${q}${value}${q}`);
+  return forms.find((form) => parseEnv(`X=${form}`)["X"] === value && readSettings(`X=${form}`, ".env")[0]?.value === value);
+}
 /** Older YAML readers take these for true and false: "country: NO" is false to them. */
 const YAML_SWITCH_RE = /^(?:y|yes|n|no|on|off)$/i;
 
@@ -454,12 +473,22 @@ export function writeSettingValue(
   const { quote } = setting;
   const format = settingsFormat(fileName);
   if (format === "code") return writeCodeValue(setting, next, fileName);
-  const isTyped = quote === "" && !next.quoted && (format === "json" || format === "toml" || format === "yaml");
-  if (isTyped && (/^(?:true|false)$/i.test(setting.value) ? /^(?:enabled?|disabled?)$/i : NUMBER_RE.test(setting.value) ? /\s/ : /^$/).test(next.value)) {
-    return { ok: false, error: `The value there is ${NUMBER_RE.test(setting.value) ? "a number" : "true or false"}, and "${next.value}" is not. If it is a text, put it in quotes.` };
+  if (format === "env") {
+    const text = envValue(next.value, quote);
+    return text === undefined ? { ok: false, error: `I know no way to write "${next.value}" there that every program reads as it is.` } : { ok: true, text };
   }
+  const isTyped = quote === "" && !next.quoted && (format === "json" || format === "toml" || format === "yaml");
   const value = (isTyped && format !== "yaml" ? asBoolean(setting.value, next.value) : null) ?? next.value;
   const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value) || (format === "toml" && TOML_DATE_RE.test(value) && TOML_DATE_RE.test(setting.value));
+  const now = !isTyped ? "" : NUMBER_RE.test(setting.value) ? "a number" : /^(?:true|false)$/i.test(setting.value) ? "true or false" : TOML_DATE_RE.test(setting.value) ? "a date" : "";
+  // YAML has numbers with a unit, "30s", and other words for true and false.
+  const fits = literal || (format === "yaml" && (now === "a number" ? /^\S*\d\S*$/ : now === "a date" ? /./ : /^(?!enabled?$|disabled?$)\S+$/i).test(value));
+  if (now && (!fits || (TOML_DATE_RE.test(value) && !isRealDate(value)))) {
+    return { ok: false, error: `The value there is ${now}, and "${next.value}" is not. If it is a text, put it in quotes.` };
+  }
+  if (isTyped && NUMBER_RE.test(value) && !staysExact(value, format)) {
+    return { ok: false, error: `Programs would read "${value}" as another number. If it is a text, put it in quotes.` };
+  }
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
   if (quote === '"') {
     return { ok: true, text: `"${format === "ini" ? value : escapeQuote(value, '"')}"` };
@@ -474,8 +503,6 @@ export function writeSettingValue(
       return { ok: true, text: literal && value !== "null" ? value : JSON.stringify(value) };
     case "yaml":
       return { ok: true, text: value === "" || /^(?!-\d+(?:\.\d+)?$)[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) || (NOT_AS_WRITTEN_RE.test(value) && !NOT_AS_WRITTEN_RE.test(setting.value)) || (YAML_SWITCH_RE.test(value) && !isSwitch) ? JSON.stringify(value) : value };
-    case "env":
-      return { ok: true, text: /[\s#"'$`]/.test(value) ? JSON.stringify(value) : value };
     default:
       return { ok: true, text: value };
   }

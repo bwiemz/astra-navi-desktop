@@ -79,10 +79,14 @@ function promptProfilePassphrase(mode: "export" | "import"): Promise<string | nu
 export function showBackup(view: SettingsView): void {
   const check = element<HTMLButtonElement>("check-updates");
   const policy = view.updatePolicy;
-  check.disabled = Boolean(policy && !policy.standaloneChecksEnabled);
-  if (policy && !policy.standaloneChecksEnabled) {
-    element("update-status").textContent =
-      `New versions come by themselves (${policy.channel === "standalone" ? "store edition" : policy.channel}).`;
+  if (policy) {
+    const { version, channel, standaloneChecksEnabled } = policy;
+    element("this-version").querySelector(".what")?.replaceChildren(`Astra Navi ${version ?? ""}`.trim());
+    check.disabled = !standaloneChecksEnabled || version === null;
+    const note = !standaloneChecksEnabled
+      ? `New versions come by themselves (${channel === "standalone" ? "store edition" : channel}).`
+      : "This copy was started without being installed, so its version number is not known.";
+    if (check.disabled) element("update-status").textContent = note;
   }
 
   const enc = view.encryption;
@@ -108,6 +112,9 @@ export function showBackup(view: SettingsView): void {
   if (enc.locked) {
     statusNote.textContent =
       "Her memories are locked. The notice at the top of this page helps you open them.";
+  } else if (!enc.available) {
+    statusNote.textContent =
+      "Her memories are not open right now, so no key or password can be made.";
   } else if (enc.mode === "passphrase") {
     statusNote.textContent =
       "Your password opens her memories. The recovery key opens them too, if the password is ever lost.";
@@ -117,8 +124,8 @@ export function showBackup(view: SettingsView): void {
   }
 
   element<HTMLButtonElement>("enc-reveal-key").disabled = !enc.canRevealRecoveryKey;
-  element<HTMLInputElement>("enc-recovery-passphrase").disabled = !enc.canSetRecoveryPassphrase;
-  element<HTMLButtonElement>("enc-set-passphrase-btn").disabled = !enc.canSetRecoveryPassphrase;
+  // The note above says why there is none to set.
+  element("enc-set-passphrase-form").hidden = !enc.canSetRecoveryPassphrase;
 }
 
 /** Asks for the backup's password, then for the file. Its buttons are on this page and in the notice for a locked vault. */

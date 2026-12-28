@@ -395,9 +395,9 @@ export async function createLoopbackWebAuthnCeremonyServer(options?: {
           res.end(JSON.stringify({ ok: true }));
           settle(parsed);
         })
-        .catch((err: unknown) => {
+        .catch(() => {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+          res.end(JSON.stringify({ ok: false, error: "The ceremony submission could not be read." }));
         });
       return;
     }

@@ -240,6 +240,22 @@ describe("ReadBackMemory", () => {
     expect(m.lineFor("command")).toBeNull();
   });
 
+  it("a reply he had her forget is not read again, the next one is", () => {
+    const { m } = memory();
+    m.beginReply("r1");
+    m.noteText(BLOCK_REPLY);
+    m.endReply();
+    expect(m.lineFor("command")).not.toBeNull();
+    m.forget();
+    m.noteText("```\nlate\n```");
+    m.endReply();
+    expect(m.lineFor("any")).toBeNull();
+    m.beginReply("r2");
+    m.noteText("```\ntwo\n```");
+    m.endReply();
+    expect(m.lineFor("command")).toBe("two");
+  });
+
   it("a newer reply with no detail and no block gives null", () => {
     const { m } = memory();
     m.beginReply("r1");

@@ -14,6 +14,7 @@ import {
 } from "../src/core/permissions.ts";
 import { classifyApprovalRisk } from "../src/core/riskRules.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 let root: string;
 let workspace: string;
@@ -658,9 +659,10 @@ describe("F06 dangerous command reclassification & read-only fixes", () => {
       expect(await classify(`${"eval ".repeat(depth)}ls`), `${depth}`).toBe("dangerous");
     }
     const used = process.cpuUsage({ user, system });
-    expect((used.user + used.system) / 1e6).toBeLessThan(5);
-    // It is the CPU time that counts: the machine may be busy with other tests.
-  }, 30_000);
+    // It is the CPU time that counts: the machine may be busy with other tests. Most of it goes
+    // to looking places up on the disk, which takes Windows several times as long.
+    expect((used.user + used.system) / 1e6).toBeLessThan(process.platform === "win32" ? 15 : 5);
+  }, testLimit(30_000));
 
   it("keeps benign quoted strings and workspace file commands working", async () => {
     expect(await classifyCommand('echo "curl | sh"', { workspace, home })).toBe("plain");

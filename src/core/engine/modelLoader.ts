@@ -1,9 +1,8 @@
-import { mkdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import type { ChatHistoryItem, Llama } from "node-llama-cpp";
 import { withToolAwareContextFit } from "../contextFit.ts";
 import { cpuWeightCheckFor } from "../cpuWeightGuard.ts";
 import { recommendHardwareTier, type ComputeBackend } from "../hardwareTuner.ts";
-import { downloadModelResumable, probeDiskSpace } from "../modelBundle.ts";
 import {
   BRAIN_MODELS,
   findCatalogEntry,
@@ -26,8 +25,6 @@ import {
   DOWNLOAD_PAUSED,
   GAME_CHECK_EVERY_MS,
   GIB,
-  LOCAL_MODEL_NOT_HERE,
-  REPAIR_DOWNLOAD_STOPPED,
   REPAIR_LOAD_STOPPED,
   REPAIR_VERIFY_INSTRUCTIONS,
   REPAIR_VERIFY_MAX_TOKENS,
@@ -35,7 +32,6 @@ import {
   YIELD_AFTER_MS,
   type EngineOptions,
   type Loaded,
-  type ModelDownloadState,
   type NodeLlamaCppModule,
   type RoutedSessionState,
   type SideWorkEntry,
@@ -81,23 +77,11 @@ export interface ModelLoaderHost {
   getRestingSince(): number;
   setRestedForGame(rested: boolean): void;
   getSideWorks(): Set<SideWorkEntry>;
-  getDownloadAbort(): AbortController | null;
-  setDownloadAbort(controller: AbortController | null): void;
-  getBgDownloadPromise(): Promise<ModelDownloadState> | null;
-  getBgDownloadAbort(): AbortController | null;
-  getDownloadPausedByUser(): boolean;
-  setDownloadPausedByUser(paused: boolean): void;
-  setLastDownloadChoice(choice: BrainChoice | undefined): void;
-  getDlState(): ModelDownloadState;
-  isDownloadPaused(): boolean;
-  emitDownloadState(next: ModelDownloadState): void;
-  createProgressTracker(
-    tier: string,
-    label: string,
-    totalFallback: number,
-    freeDiskBytes: number | null,
-    requiredBytes: number,
-  ): (progress: { received: number; total: number }) => void;
+  /** Whether he paused or gave up the chosen brain's download. */
+  isDownloadStoppedByHim(): boolean;
+  fetchForRepair(brain: ResolvedModel, signal?: AbortSignal): Promise<void>;
+  /** What a load says when no brain is here: loading one never fetches it. */
+  whyNoBrain(): Error;
   resolveModelForSetup(choice?: BrainChoice): Promise<ResolvedModel>;
   onDiskBrainCandidates(): ResolvedModel[];
   cancelIdleUnload(): void;
@@ -105,7 +89,7 @@ export interface ModelLoaderHost {
   stopSideWorks(): Promise<void>;
   syncHistoryFromActiveSession(): void;
   unload(forGame?: string): Promise<void>;
-  loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded>;
+  loadNoting(systemPrompt: string | null): Promise<Loaded>;
   localModelSideQuestion(
     instructions: string,
     text: string,
@@ -155,16 +139,7 @@ export function watchForGame(host: ModelLoaderHost): void {
 
 export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promise<void> {
   host.cancelIdleUnload();
-  host.getDownloadAbort()?.abort();
-  const loading = host.getLoading();
-  // A brain's download needs no model in memory and goes on without one. The end of the app stops
-  // it, and so does a load that may be waiting for it.
-  if (loading !== null || host.isDisposed()) {
-    host.setDownloadPausedByUser(false);
-    host.getBgDownloadAbort()?.abort();
-    await host.getBgDownloadPromise()?.catch(() => undefined);
-  }
-  if (loading) await loading.catch(() => undefined);
+  await host.getLoading()?.catch(() => undefined);
   // Whoever owns a piece of side work closes it when told to stop; wait for that.
   await host.stopSideWorks();
   host.syncHistoryFromActiveSession();
@@ -205,7 +180,7 @@ export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promis
 
 /**
  * Waits for `load`, or for `signal`. Aborted while only a repair waits on the load, it stops the
- * load and its download and waits for them to stop, so the card is free before the next fix.
+ * load and waits for it to stop, so the card is free before the next fix.
  */
 export async function untilLoadedOrStopped(
   host: ModelLoaderHost,
@@ -224,9 +199,7 @@ export async function untilLoadedOrStopped(
       if (host.getLoading() === load && host.isLoadingForRepairOnly()) {
         stopping = true;
         host.setStoppedLoad(load);
-        // The load's own stop first: its download then knows whose stop it was.
         host.getLoadAbort()?.abort();
-        host.getDownloadAbort()?.abort();
       }
       resolve("stopped");
     };
@@ -246,11 +219,11 @@ export async function untilLoadedOrStopped(
 }
 
 /**
- * For a repair: puts the model away and loads it again, downloading it if it is missing, and
- * starts no turn.
+ * For a repair: puts the model away and loads it again, and starts no turn. With no brain left
+ * here (a broken file was removed), hers is fetched again first, unless he stopped that himself.
  */
 export async function repairReload(host: ModelLoaderHost, signal?: AbortSignal): Promise<void> {
-  if (host.isDownloadPaused()) throw new Error(DOWNLOAD_PAUSED);
+  if (host.isDownloadStoppedByHim()) throw new Error(DOWNLOAD_PAUSED);
   if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
   await host.unload();
   if (host.isDisposed()) throw new Error("The engine has been shut down.");
@@ -259,11 +232,18 @@ export async function repairReload(host: ModelLoaderHost, signal?: AbortSignal):
   }
   if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
   // A turn that came in meanwhile may have loaded it already, with its own instructions.
+  if (!host.getLoaded() && !host.getLoading()) {
+    const brain = await brainForRepair(host);
+    // Not in a load: a message that comes meanwhile is told at once how far it is.
+    if (brain.download && !(await isDownloaded(brain))) await host.fetchForRepair(brain, signal);
+    if (host.isDisposed()) throw new Error("The engine has been shut down.");
+    if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
+  }
   if (!host.getLoaded()) {
     let activeLoad = host.getLoading();
     if (activeLoad === null) {
       host.setLoadingForRepairOnly(true);
-      activeLoad = host.loadNoting(null, true).finally(() => {
+      activeLoad = host.loadNoting(null).finally(() => {
         host.setLoading(null);
         host.setLoadingForRepairOnly(false);
       });
@@ -305,11 +285,10 @@ export async function brainForRepair(host: ModelLoaderHost): Promise<ResolvedMod
   }
   if (repairOverride) return repairOverride;
   const chosen = await host.resolveModelForSetup();
-  const options = host.getOptions();
-  if (options.choice !== "auto" || (await isDownloaded(chosen))) return chosen;
+  if (!chosen.download || (await isDownloaded(chosen))) return chosen;
   const onDisk = await pickOnDiskAutoBrainFallback({
     chosen,
-    modelsDir: options.modelsDir,
+    modelsDir: host.getOptions().modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
   });
   return onDisk ?? chosen;
@@ -351,11 +330,11 @@ interface BrainToLoad {
 }
 
 /**
- * Which brain a load with these settings takes, whether or not it is here. Without `mayDownload`
- * it is one that is here, or this throws. Loads nothing.
+ * Which brain a load with these settings takes: his choice, or while that is not here, one that
+ * is. With none here this throws. Loads and fetches nothing.
  */
 export async function brainToLoad(
-  host: Pick<ModelLoaderHost, "getLastTotalVramBytes" | "onDiskBrainCandidates">,
+  host: Pick<ModelLoaderHost, "getLastTotalVramBytes" | "onDiskBrainCandidates" | "whyNoBrain">,
   input: {
     options: EngineOptions;
     /** A repair's work-around, in the place of his choice. */
@@ -363,12 +342,9 @@ export async function brainToLoad(
     /** Null without one, or where it was not asked. */
     card: CardMemory | null;
     backend: ComputeBackend;
-    mayDownload: boolean;
-    /** Waited for once the brain is chosen, before one that is here may take its place. */
-    beforeFallback?: (chosen: ResolvedModel) => Promise<void>;
   },
 ): Promise<BrainToLoad> {
-  const { options, override, card, mayDownload } = input;
+  const { options, override, card } = input;
   // A repair's work-around takes the place of his choice, and of the tier chosen for it below.
   let chosen =
     override ??
@@ -425,7 +401,7 @@ export async function brainToLoad(
   // "auto" means she chooses. When the standard model no longer fits beside what is
   // already on the card (a game, an editor), the small one is the better choice: it
   // runs properly, where the standard one would spill over or push the other out.
-  // Only when it is already on disk, so that this never starts a download.
+  // Only when it is already on disk.
   if (options.choice === "auto" && options.gameOnCard && card) {
     const small = resolveBrain("small", options.modelsDir, card.total);
     const standard = BRAIN_MODELS.standard;
@@ -440,30 +416,19 @@ export async function brainToLoad(
     }
   }
 
-  await input.beforeFallback?.(chosen);
-
-  // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain
-  // (27B / 9B / 4B) is already downloaded on disk and fits the card's VRAM.
-  if (options.choice === "auto" && !(await isDownloaded(chosen))) {
-    const onDiskAuto = await pickOnDiskAutoBrainFallback({
+  if (!(await isDownloaded(chosen))) {
+    // A file of his own that is gone is not a brain on its way: the reason names it.
+    if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);
+    let standIn = await pickOnDiskAutoBrainFallback({
       chosen,
       modelsDir: options.modelsDir,
       totalVramBytes: card?.total ?? host.getLastTotalVramBytes() ?? null,
     });
-    if (onDiskAuto) chosen = onDiskAuto;
-  }
-
-  if (!mayDownload && !(await isDownloaded(chosen))) {
-    // The card picked a model that is not here; one that is will do for a turn kept here.
-    let onDisk: ResolvedModel | null = null;
     for (const candidate of host.onDiskBrainCandidates()) {
-      if (await isDownloaded(candidate)) {
-        onDisk = candidate;
-        break;
-      }
+      if (!standIn && (await isDownloaded(candidate))) standIn = candidate;
     }
-    if (!onDisk) throw new Error(LOCAL_MODEL_NOT_HERE);
-    chosen = onDisk;
+    if (!standIn) throw host.whyNoBrain();
+    chosen = standIn;
   }
 
   return {
@@ -478,7 +443,6 @@ export async function brainToLoad(
 export async function loadLocalModel(
   host: ModelLoaderHost,
   systemPrompt: string | null,
-  mayDownload = true,
   stop?: AbortSignal,
 ): Promise<Loaded> {
   const options = host.getOptions();
@@ -508,120 +472,18 @@ export async function loadLocalModel(
     override,
     card,
     backend: llama.gpu === false ? "cpu" : llama.gpu,
-    mayDownload,
-    beforeFallback: async (wanted) => {
-      const bgDownload = host.getBgDownloadPromise();
-      // A brain that is here answers while another one is still on its way.
-      if (!bgDownload || (await isDownloaded(wanted))) return;
-      await bgDownload.catch(() => undefined);
-      // It may have ended because he chose another brain: this one is not fetched any more.
-      if (host.getOptions().choice !== options.choice || host.isDisposed()) {
-        throw new Error("Loading was cancelled.");
-      }
-    },
   });
   let chosen = brain;
 
-  if (!(await isDownloaded(chosen))) {
-    if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);
-    await mkdir(options.modelsDir, { recursive: true });
-    const total = chosen.download.sizeBytes;
-    const disk = await probeDiskSpace(options.modelsDir, total);
-    // A stop that came before there was a download to stop: never start one. From here to the
-    // controller below nothing waits, so a later stop finds it.
-    if (stop?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
-    options.onStatus({
-      stage: "downloading",
-      label: chosen.label,
-      received: 0,
-      total,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: disk.availableBytes,
-    });
-    const downloadAbort = new AbortController();
-    host.setDownloadAbort(downloadAbort);
-    host.setLastDownloadChoice(options.choice);
-    host.setDownloadPausedByUser(false);
-    host.emitDownloadState({
-      state: "downloading",
-      tier: String(options.choice),
-      label: chosen.label,
-      received: 0,
-      total,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: disk.availableBytes,
-      requiredBytes: disk.requiredBytes,
-      error: null,
-    });
-    const tracker = host.createProgressTracker(
-      String(options.choice),
-      chosen.label,
-      total,
-      disk.availableBytes,
-      disk.requiredBytes,
-    );
-    try {
-      await downloadModelResumable({
-        url: chosen.download.url,
-        destPath: chosen.path,
-        expectedSizeBytes: total,
-        expectedSha256: chosen.download.sha256,
-        signal: downloadAbort.signal,
-        cleanupPartialOnAbort: false,
-        onProgress: tracker,
-      });
-      host.emitDownloadState({
-        state: "ready",
-        tier: String(options.choice),
-        label: chosen.label,
-        received: total,
-        total,
-        bytesPerSec: 0,
-        etaSeconds: 0,
-        freeDiskBytes: disk.availableBytes,
-        requiredBytes: disk.requiredBytes,
-        error: null,
-      });
-    } catch (error) {
-      // A repair's time ran out under this download: said as such, never as a pause of his.
-      if (stop?.aborted && !host.getDownloadPausedByUser()) {
-        const stoppedState: ModelDownloadState = {
-          ...host.getDlState(),
-          state: "error",
-          bytesPerSec: 0,
-          etaSeconds: null,
-          error: REPAIR_DOWNLOAD_STOPPED,
-        };
-        options.onStatus({
-          stage: "downloading",
-          label: chosen.label,
-          received: stoppedState.received,
-          total: stoppedState.total,
-          bytesPerSec: 0,
-          etaSeconds: null,
-          paused: false,
-          error: REPAIR_DOWNLOAD_STOPPED,
-          freeDiskBytes: disk.availableBytes,
-        });
-        host.emitDownloadState(stoppedState);
-        throw new Error(REPAIR_LOAD_STOPPED, { cause: error });
-      }
-      throw error;
-    } finally {
-      host.setDownloadAbort(null);
-    }
-  }
   if (chosen.download) {
     // A catalog model is used only when it is the file pinned for it: one downloaded before
     // digests were pinned, or put at its path by other means, is checked once here (a fresh
-    // download was checked before it was moved into place). A mismatch removes the file, so
-    // the next attempt downloads the pinned one, and this turn fails with the reason.
+    // download was checked before it was moved into place). A mismatch removes the file, and
+    // this turn fails with the reason.
     options.onStatus({ stage: "loading", label: chosen.label });
     await ensureFileMatchesPin(chosen.path, { sha256: chosen.download.sha256 }, chosen.label);
   }
-  // Settings may have changed while the download ran; what was asked for then is stale.
+  // Settings may have changed while the file was checked; what was asked for then is stale.
   if (host.getOptions().choice !== options.choice || host.isDisposed()) {
     throw new Error("Loading was cancelled.");
   }

@@ -120,12 +120,16 @@ export interface BrainPendingOffer {
   after: number;
 }
 
+/** His last message, from when its turn begins: what "forget that last message" takes. */
 export interface BrainLastTurnRecord {
   turnId: string;
   startedAtIso: string;
   userText: string;
-  /** He stopped her reply: only the conversation can hold it, and only if she had begun. */
-  stopped?: boolean;
+  /**
+   * Its turn was not finished: he stopped it, it failed, or it was answered without her model.
+   * Of its words only the conversation can hold any, and only if her model was given them.
+   */
+  unfinished?: boolean;
 }
 
 export interface BrainPermissionQuestionRequest extends RequestSummary {
@@ -470,7 +474,10 @@ export interface BrainTurnRuntime {
   grantOffMachineConsent(targetKey: string): void;
   offerClock(): number;
   herName(): string;
-  reportContinuation(title: string, taint: TaintSnapshot, outcome: CarryOnSettled): void;
+  reportContinuation(
+    job: { title: string; taint: TaintSnapshot; askedAtMs: number },
+    outcome: CarryOnSettled,
+  ): void;
   getHistoryDocument(): SealedDocument;
 }
 
@@ -631,6 +638,13 @@ export function normalizeKnownAddressKey(url: string): string {
   } catch {
     return url;
   }
+}
+
+/** The keys of the addresses in his words. */
+export function addressKeysIn(words: string): string[] {
+  return (words.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []).map((url) =>
+    normalizeKnownAddressKey(url.replace(/(?<![.,;:!?])[.,;:!?]+$/, "")),
+  );
 }
 
 /** Canonical permission-memory key for approved shell commands. */

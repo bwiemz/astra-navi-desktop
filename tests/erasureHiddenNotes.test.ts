@@ -403,6 +403,18 @@ describe("a name joined to other signs", () => {
     ["see /people/Marten%20Holt", NAME],
     ["#MartenHolt is trending", NAME],
     ["Marten2024.png and marten_2024.png", "2024.png"],
+    // Written another way, and the same to him.
+    ["O\u2019Brien called", "O'Brien"],
+    ["O'Brien called", "O\u2019Brien"],
+    ["AHORNSTRASSE 5", "Ahornstraße"],
+    ["Ahornstraße 5", "ahornstrasse"],
+    ["\uff2d\uff41\uff52\uff54\uff45\uff4eに電話", "Marten"],
+    // Signs that do not show: in the text, where they stand between two words as well, and in the term.
+    ["Mar\u00adten Holt called", NAME],
+    ["Marten\u200bHolt called", NAME],
+    ["Marten\u200bHolt called", "Marten"],
+    ["مارتن\u200cها", "مارتن"],
+    ["Marten Holt called", "Marten\u200b Holt\ufeff"],
   ])("is found: %s, erasing %s", (said, term) => {
     expect(matchesWholeTerm(said, term)).toBe(true);
     expect(erase(exchange(said), term)).toMatchObject({ said: [], count: 1 });
@@ -414,6 +426,9 @@ describe("a name joined to other signs", () => {
     ["smarten Holt up", NAME],
     ["a martensite sword", "Marten"],
     ["Marten2 is a robot", "Marten"],
+    ["Ahornstrasser Platz", "Ahornstraße"],
+    ["the smar\u00adten one", "Marten"],
+    ["Holt, Marten", NAME],
     // Words this short are not one name when written as one.
     ["always on the way", "al ways"],
     // An inflected form is another word to her: the preview says what she looks for.

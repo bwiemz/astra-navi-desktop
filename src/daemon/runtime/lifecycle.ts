@@ -403,6 +403,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       getResourceGovernor: () => self.resourceGovernor,
       getEncryptedStore: () => self.encryptedStore,
       getBrain: () => self.brain,
+      getVisionSidecar: () => self.visionSidecar,
       getCostAudit: () =>
         self.safetyHandle?.costAudit ?? self.brain?.getSafetyServices().costAudit ?? null,
       getIpcServer: () => self.ipcServer,

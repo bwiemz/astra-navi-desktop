@@ -293,6 +293,8 @@ describe("Phase v6.1 Track 1: 4-Row ActionPreview Impact Cards, Provenance Drawe
       });
 
       ctrl.showNextPermission();
+      // A yes counts once the end of the question was on show with the card at rest.
+      await vi.waitFor(() => expect(permissionCard.dataset["read"]).toBe("yes"));
       expect(permissionImpactCard.hidden).toBe(false);
       expect(permissionImpactActionTarget.textContent).toContain("/tmp/demo/report.md");
       // Whether it can be undone is said once: as the facts say it, and never better.

@@ -130,6 +130,7 @@ function sanitizeMemoryForExport(memory: Memory): Memory {
   };
   // Times of messages that are kept here only.
   delete exported.madeOf;
+  delete exported.under;
   return exported;
 }
 

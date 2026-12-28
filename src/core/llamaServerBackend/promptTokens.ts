@@ -114,6 +114,13 @@ export class PromptTokens {
     return true;
   }
 
+  /** Lets go of the requests with a text that `holds` says yes to; their texts are counted anew. */
+  forgetRequests(holds: (text: string) => boolean): void {
+    for (const [key, { messages }] of this.bases) {
+      if (messages.some((message) => [...textsOf(message)].some(holds))) this.bases.delete(key);
+    }
+  }
+
   /** What a request comes to, as well as that is known. */
   count(messages: readonly WireMessage[], tools: readonly unknown[]): number {
     const base = this.baseOf(messages, tools);

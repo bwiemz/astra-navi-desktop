@@ -33,7 +33,6 @@ export type BindLocalServerResult =
         readonly model: string;
       };
       readonly view: SettingsView;
-      readonly twoStage: TwoStageOnboardingSnapshot;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -67,12 +66,15 @@ export interface OnboardingShippingBridge {
   assessHardwareFit(tier?: string): Promise<HardwareFitAssessment>;
   discoverLocalServers(): Promise<LocalServerDiscoveryResult>;
   bindLocalServer(req: BindLocalServerRequest): Promise<BindLocalServerResult>;
-  twoStageStatus(): Promise<TwoStageOnboardingSnapshot>;
-  twoStageStart(req?: TwoStageWarmupStartRequest): Promise<TwoStageOnboardingSnapshot>;
-  twoStagePause(): Promise<TwoStageOnboardingSnapshot>;
-  twoStageResume(): Promise<TwoStageOnboardingSnapshot>;
-  twoStageCancel(): Promise<TwoStageOnboardingSnapshot>;
-  onTwoStageProgress(listener: (snapshot: TwoStageOnboardingSnapshot) => void): () => void;
+  /**
+   * The same download as `settings:download-*`, told in its two parts. `null` while her engine
+   * runs in the daemon.
+   */
+  twoStageStatus(): Promise<TwoStageOnboardingSnapshot | null>;
+  twoStageStart(req?: TwoStageWarmupStartRequest): Promise<TwoStageOnboardingSnapshot | null>;
+  twoStagePause(): Promise<TwoStageOnboardingSnapshot | null>;
+  twoStageResume(): Promise<TwoStageOnboardingSnapshot | null>;
+  twoStageCancel(): Promise<TwoStageOnboardingSnapshot | null>;
   previewBetaReport(req?: BetaReportPreviewRequest): Promise<UnifiedBetaReportPreview>;
   saveBetaReport(previewDigest: string): Promise<BetaReportSaveResult>;
   openBetaReportGithubIssue(previewDigest: string): Promise<BetaReportGithubOpenResult>;

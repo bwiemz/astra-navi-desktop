@@ -23,6 +23,7 @@ import {
 } from "../src/core/platform/macos.ts";
 import { Station } from "../src/core/station.ts";
 import { stationPage } from "../src/core/stationPage.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 const GIB = 1024 ** 3;
 const tempDirs: string[] = [];
@@ -242,12 +243,13 @@ describe("Pillar 5 & 6: macOS adapter, Apple Silicon MLX backend, and iOS compan
       mdns: false,
     });
     await station.start();
+    await trustStation(station);
     try {
       const port = Number(new URL(station.addresses()[0] ?? "").port);
       const fetchPath = (p: string) =>
         new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
           const req = request(
-            { hostname: "127.0.0.1", port, path: p, method: "GET", rejectUnauthorized: false },
+            { hostname: "127.0.0.1", port, path: p, method: "GET", ...trustedOn(port) },
             (res) => {
               const chunks: Buffer[] = [];
               res.on("data", (c: Buffer) => chunks.push(c));

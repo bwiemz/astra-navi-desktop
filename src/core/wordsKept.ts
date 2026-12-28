@@ -34,6 +34,12 @@ export interface WordsKept {
   /** The words of each thing that goes. */
   find(erased: Erased): Promise<string[]>;
   /**
+   * For work that goes on by itself: ends at once what is made of it, without a word, and keeps it
+   * out of what other work under way comes back with. Asked of every store before the first is
+   * emptied, so that none of it is told or written down meanwhile.
+   */
+  stop?(erased: Erased): void;
+  /**
    * Takes them out of memory at once, and off the disk. Throws while the file is busy; the same
    * call made again then finishes it, and takes nothing more.
    */
@@ -125,6 +131,16 @@ export interface KeptList<T> {
   document?: () => SealedDocument | null;
 }
 
+/** Stands where work that was going came back with something he had erased meanwhile. */
+export const ERASED_FROM_RESULT =
+  "What came back mentioned something you erased while this was running, so it is not kept.";
+
+/** Whether what a run came back with holds one of the things erased while it was going. */
+export function bringsBack(erased: readonly Erased[] | undefined, ...what: unknown[]): boolean {
+  if (!erased || erased.length === 0) return false;
+  return textsIn(what).some((text) => erased.some((gone) => gone.holds(text)));
+}
+
 /** Takes these out of a list that is passed around as it is. */
 export function takeOut<T>(list: T[], gone: ReadonlySet<T>): void {
   list.splice(0, list.length, ...list.filter((item) => !gone.has(item)));
@@ -206,6 +222,9 @@ export function allWords(...parts: readonly WordsKept[]): WordsKept {
       const found: string[] = [];
       for (const part of parts) found.push(...(await part.find(erased)));
       return found;
+    },
+    stop(erased) {
+      for (const part of parts) part.stop?.(erased);
     },
     async drop(erased) {
       let dropped = 0;

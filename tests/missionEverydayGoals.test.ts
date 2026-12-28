@@ -30,7 +30,7 @@ function outcomeOf(goal: string): Result {
   const files: Record<string, string> = {};
   const runs: string[] = [];
   const now = (path: string, fresh: FileText): FileText => (files[path] === undefined ? fresh : { ok: true, text: files[path] });
-  for (const { capability, scopedInputs: inputs = {} } of decomposeNaturalLanguageGoal({ goal }).nodes) {
+  for (const { capability, scopedInputs: inputs = {} } of decomposeNaturalLanguageGoal({ goal, workspaceRoots: [workspace] }).nodes) {
     const reason = (inputs["editIntent"] as { reason?: string } | undefined)?.reason ?? inputs["reason"];
     if (typeof reason === "string") return { refused: reason };
     if (typeof inputs["command"] === "string") runs.push(inputs["command"]);

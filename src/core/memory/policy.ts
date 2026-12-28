@@ -490,19 +490,36 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** Letters and signs that are written in more than one way, and the one they are compared as. */
+const WRITTEN_AS: Readonly<Record<string, string>> = {
+  "i\u0307": "i",
+  ı: "i",
+  ς: "σ",
+  ſ: "s",
+  ß: "ss",
+  "\u2018": "'",
+  "\u2019": "'",
+  "\u02bc": "'",
+};
+
 /**
  * How a term and what is searched for it are both written: in lower case, and with an accented
  * letter as one character ("ü" can also be a "u" and a mark after it, as a file name on a Mac has
- * it). The Turkish dotted and dotless i are one letter here, as "IBRAHIM" is written with either.
+ * it). The Turkish dotted and dotless i are one letter here, as "IBRAHIM" is written with either;
+ * so are "ß" and "SS", the two apostrophes of "O’Brien", and the wide letters of a Japanese text.
  */
 function folded(text: string): string {
   const lower = text.toLowerCase();
   if (!/[^\0-\x7f]/.test(lower)) return lower;
   const composed = /[\u0300-\uffff]/.test(lower) ? lower.normalize("NFC") : lower;
-  return composed.replace(/i\u0307|[ıςſ]/g, (sign) =>
-    sign === "ς" ? "σ" : sign === "ſ" ? "s" : "i",
+  return composed.replace(
+    /i\u0307|[ıςſß\u2018\u2019\u02bc\uff01-\uff5e]/g,
+    (sign) => WRITTEN_AS[sign] ?? String.fromCharCode(sign.charCodeAt(0) - 0xfee0),
   );
 }
+
+/** Signs that show nothing: where a word may be cut at a line's end, or two letters stand apart. */
+const UNSEEN = /[\u00ad\u200b-\u200d\u2060\ufeff]/g;
 
 /** What may stand between two words of a term: "Marten Holt", "Marten_Holt", "marten.holt". */
 const BETWEEN = "(?:[\\s._+·・‐-―-]|%20)";
@@ -545,6 +562,14 @@ function compileTerm(term: string): CompiledTerm {
   return { start: words[0] ?? "", whole: new RegExp(`${before}${source}${after}`, "uy") };
 }
 
+/** `holdsTerm` for any of them; with a sign that shows nothing in the text, also as he reads it. */
+function holdsOneOf(text: string, terms: readonly CompiledTerm[]): boolean {
+  if (terms.some((term) => holdsTerm(text, term))) return true;
+  if (text.search(UNSEEN) === -1) return false;
+  const seen = text.replace(UNSEEN, "");
+  return terms.some((term) => holdsTerm(seen, term));
+}
+
 /** Whether `text`, which is `folded`, holds the term. Only where it begins is it looked at closely. */
 function holdsTerm(text: string, { start, whole }: CompiledTerm): boolean {
   for (let at = text.indexOf(start); at !== -1; at = text.indexOf(start, at + 1)) {
@@ -563,7 +588,7 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tokens) {
-    const token = folded(raw.trim().replace(/\s+/g, " "));
+    const token = folded(raw.replace(UNSEEN, "").trim().replace(/\s+/g, " "));
     if (!token) continue;
     const ok = token.length >= 3 || (token.length >= 2 && CJK_SCRIPT_RE.test(token));
     if (!ok || seen.has(token)) continue;
@@ -579,9 +604,9 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
  * CJK tokens (no word-spacing) fall back to case-insensitive substring matching.
  */
 export function matchesWholeTerm(haystack: string, token: string): boolean {
-  const needle = token.trim();
+  const needle = token.replace(UNSEEN, "").trim();
   if (!haystack || !needle) return false;
-  return holdsTerm(folded(haystack), compileTerm(needle));
+  return holdsOneOf(folded(haystack), [compileTerm(needle)]);
 }
 
 export interface ErasureMatcher {
@@ -599,7 +624,7 @@ export function compileErasureTokenMatcher(tokens: readonly string[] | undefined
   const terms = filtered.map(compileTerm);
   // Its beginning stands in saved JSON as it is, unless JSON writes one of its signs otherwise.
   const plainStarts = terms.every(({ start }) => !/["\\/\p{Cc}]/u.test(start));
-  const holds = (text: string): boolean => terms.some((term) => holdsTerm(text, term));
+  const holds = (text: string): boolean => holdsOneOf(text, terms);
   return {
     tokens: filtered,
     matches: (haystack) => haystack !== "" && terms.length > 0 && holds(folded(haystack)),
@@ -673,7 +698,7 @@ export function keptTextWithout(matcher: ErasureMatcher, text: string, max: numb
   if (matcher.matches(text)) return null;
   // He can end a sentence with "…" himself: only at that length was it the app.
   if (text.length !== max + 1 || !text.endsWith("…")) return text;
-  const piece = text.slice(0, -1).normalize("NFC");
+  const piece = text.slice(0, -1).normalize("NFC").replace(UNSEEN, "");
   const cut = cutTermAt(matcher, piece);
   if (cut === null) return text;
   return cut.certain ? null : `${piece.slice(0, piece.length - cut.length).trimEnd()}…`;

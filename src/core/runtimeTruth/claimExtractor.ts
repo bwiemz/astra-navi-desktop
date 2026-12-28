@@ -75,10 +75,10 @@ import {
   mapClaimServiceVerbToKind,
   matchNotGuardedByPassivePrefix,
   matchNotGuardedByPrefix,
-  normalizeTextForTruthChecks,
   straightApostrophes,
 } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
+import { withoutConditions } from "./conditions.ts";
 import { PUSHED_BACK_RE } from "./deviceActionWords.ts";
 import { addDeviceClaims } from "./deviceClaims.ts";
 import {
@@ -1095,7 +1095,7 @@ function isNonNegatedExecutionClause(clause: string): boolean {
 }
 
 export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
-  const normalized = normalizeTextForTruthChecks(rawSentence);
+  const normalized = withoutConditions(rawSentence, false);
   const clauses = splitAssertionClauses(normalized);
   const sentenceHasPastWrite = /\b(?:saved|wrote|written|edited|updated|created|patched|modified)\b/i.test(
     normalized,

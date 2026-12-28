@@ -178,8 +178,7 @@ export function buildMainEmbeddedAuxUiBridge(env: {
   aux: MainAuxState;
   stageSubsystems: StageSubsystems;
   getMainWindow: () => BaseWindow | null;
-  getBrainDownloading: () => { label: string; progress: number | null } | null;
-  setBrainDownloading: (dl: { label: string; progress: number | null } | null) => void;
+  noteBrainDownload: Parameters<typeof buildEmbeddedDaemonAuxUiBridge>[0]["noteBrainDownload"];
   isScreenLocked: () => boolean;
   getTtsMsThisTurn: () => number;
   sendToWindow: (channel: string, payload?: unknown) => void;
@@ -265,6 +264,7 @@ export function handleMainAttachedAuxEvent(
     sendPresence: () => void;
     repairChanged: (change: unknown) => void;
     workChanged: () => void;
+    noteBrainDownload: Parameters<typeof handleAttachedAuxEvent>[1]["noteBrainDownload"];
     refreshAttachedSnapshots: () => Promise<void>;
   },
 ): void {
@@ -283,6 +283,7 @@ export function handleMainAttachedAuxEvent(
     voice: env.voice,
     repairChanged: env.repairChanged,
     workChanged: env.workChanged,
+    noteBrainDownload: env.noteBrainDownload,
     refreshAttachedSnapshots: env.refreshAttachedSnapshots,
   });
 }

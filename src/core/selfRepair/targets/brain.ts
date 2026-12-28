@@ -158,7 +158,7 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
   return {
     id: { kind: "brain" },
     probe(): Promise<ProbeResult> {
-      // A download he paused is his choice, never breakage (spec §5.1): a reload would resume it.
+      // A download he paused is his choice, never breakage (spec §5.1), and no fix goes on with it.
       // With no usable card in this app, no reload, rehash or smaller brain can run her either.
       if (
         engine.restingForGame ||
@@ -181,8 +181,8 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     verifyUsesGpu: true,
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     inUse: () => deps.turnInFlight(),
-    // A turn may itself load, or download, her brain, and a long tool loop runs for minutes: a
-    // turn is waited out as long as such a load may take, and is proof she works (NB3).
+    // A turn may itself load her brain, and a long tool loop runs for minutes: a turn is waited
+    // out as long as a step may take, and is proof she works (NB3).
     inUseCapMs: DOWNLOAD_STEP_TIMEOUT_MS,
     // Paused during a job, or a load refused for want of a card: every fix here would load, so
     // the job ends rather than fail its tries.

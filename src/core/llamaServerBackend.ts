@@ -1061,6 +1061,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       return this.starting.wait(signal);
     }
 
+    if (signal?.aborted) throw new Error("Managed llama-server startup cancelled.");
     const gen = this.disposeGeneration;
     if (ownActiveDepth > 0) {
       this.reentrantStartDepth += ownActiveDepth;
@@ -1253,6 +1254,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       // Off because it did not help, it stays off, and so does that reason.
       if (!specDisabledForConfig) this.unusedDraft = draftLeftOut(draftCheck, built.activeDraftModelPath);
 
+      // Whoever came after an abort has looked for a server to stop, and found none yet.
+      if (this.disposeGeneration !== gen || bootSignal.aborted) {
+        throw new Error("Managed llama-server startup cancelled.");
+      }
       let stderrTail = "";
       let spawnError: Error | null = null;
       const child = this.spawnImpl(binaryPath, built.args, {
@@ -1426,11 +1431,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     });
 
     this.starting = coordinator;
-    try {
-      return await coordinator.wait(signal);
-    } finally {
+    // Until it is over, or nobody waits for it any more: when the caller that began it gives up,
+    // others may still wait, and one that comes then must not start a second server.
+    const over = (): void => {
       if (this.starting === coordinator) this.starting = null;
-    }
+    };
+    coordinator.promise.then(over, over);
+    coordinator.controller.signal.addEventListener("abort", over, { once: true });
+    return coordinator.wait(signal);
   }
 
   getLastCapabilities(): LlamaServerCapabilities | null {

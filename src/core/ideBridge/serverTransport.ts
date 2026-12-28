@@ -218,7 +218,8 @@ host: IdeBridgeTransportHost,req: IncomingMessage, res: ServerResponse): Promise
       sendJsonResponse(res, 409, { ok: false, error: "A test run is already in progress." });
       return;
     }
-    const message = err instanceof Error ? err.message : String(err);
+    // His own editor, on this computer and signed in, shows why a request was turned down.
+    const message = err instanceof Error ? err.message : "The request could not be answered.";
     const status = /Refused|outside the workspace|symlink loop/i.test(message) ? 403 : 400;
     sendJsonResponse(res, status, { ok: false, error: withoutSecrets(message) });
   }

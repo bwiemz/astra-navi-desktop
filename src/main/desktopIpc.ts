@@ -49,6 +49,7 @@ import {
   type StageUiOpenState,
 } from "../shared/workPresence.ts";
 import { registerApprovalPreviewIpc } from "./approvalPreviewIpc.ts";
+import type { BrainDownloadDoor } from "./brainDownloadDoor.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
@@ -68,6 +69,7 @@ export interface DesktopIpcDeps {
   noteTyped(): void;
   /** A message seems to be coming: her brain may be got ready for it. */
   messageComing?(): void;
+  askBrainDownload?: BrainDownloadDoor;
   brain(): Brain | null;
   archive(): ConversationArchive | null;
   agenda?(): Agenda | null;
@@ -188,6 +190,10 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
   });
   ipcMain.on("chat:soon", (event) => {
     if (fromMainWindow(event)) deps.messageComing?.();
+  });
+  ipcMain.handle("brain:go-on-with-download", async (event) => {
+    if (!fromMainWindow(event) || !deps.askBrainDownload) throw new Error("Not allowed from here.");
+    return deps.askBrainDownload("resume");
   });
   ipcMain.on("chat:interrupt", (event) => {
     if (!fromMainWindow(event)) return;
@@ -750,6 +756,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         };
       } finally {
         forgetInFlight = false;
+        deps.voice.forgetReply();
       }
     },
   );

@@ -395,6 +395,20 @@ export function formatDeterministicVoiceAndPlainReply(
   options: DeterministicVoiceFormatOptions = {},
 ): DeterministicVoiceFormatResult {
   const startedAt = performance.now();
+  const isCode = rawText.trim() !== "" && options.mode !== "spoken" && endsInsideFence(options.replyContext ?? "");
+  if (isCode) {
+    // What stands in a block of code that began in an earlier piece stays as it is.
+    const end = rawText.indexOf(FENCE_MARK);
+    const code = end === -1 ? rawText : rawText.slice(0, end + FENCE_MARK.length);
+    const after = rawText.slice(code.length);
+    const rest = formatDeterministicVoiceAndPlainReply(after, {
+      ...options,
+      replyContext: `${options.replyContext ?? ""}${code}`,
+    });
+    const blank = /^\s*/.exec(after)?.[0] ?? "";
+    const text = after.trim() === "" ? rawText : `${code}${blank}${rest.text.trimStart()}`;
+    return { ...rest, text, changed: text !== rawText };
+  }
   const mode = options.mode ?? "plain";
   const stripLists = options.stripListsAndMarkup ?? mode === "spoken";
   const preserveMood = options.preserveLeadingMoodTag === true;
@@ -552,7 +566,10 @@ export function formatDeterministicVoiceAndPlainReply(
     }
   }
 
-  const finalText = leadingMoodPrefix ? `${leadingMoodPrefix}${cleaned}`.trim() : cleaned;
+  const shaped = leadingMoodPrefix ? `${leadingMoodPrefix}${cleaned}`.trim() : cleaned;
+  // Code goes on in the next piece, on a line of its own.
+  const goesOnAsCode = mode !== "spoken" && shaped !== "" && endsInsideFence(rawText);
+  const finalText = goesOnAsCode ? shaped.trimEnd() + (/\s*$/.exec(rawText)?.[0] ?? "") : shaped;
   const sentenceCount = countDeterministicSentences(cleaned);
   return {
     text: finalText,
@@ -565,16 +582,32 @@ export function formatDeterministicVoiceAndPlainReply(
   };
 }
 
+const FENCE_MARK = "```";
+
+/** True when `text` breaks off in a block of code, so that what follows it is code as well. */
+export function endsInsideFence(text: string): boolean {
+  return text.split(FENCE_MARK).length % 2 === 0;
+}
+
+/** `text` without its blocks of code; `before` is what was said before it. */
+function outsideFences(text: string, before: string): string {
+  if (!text.includes(FENCE_MARK)) return endsInsideFence(before) ? "" : text;
+  const isCode = endsInsideFence(before) ? 0 : 1;
+  return text.split(FENCE_MARK).filter((_part, i) => i % 2 !== isCode).join("\n");
+}
+
 /**
  * Fast O(N) sentence-gate check: returns true when a streamed sentence needs pre-emission hold
  * for deterministic formatting repair (stray `[[` / `]]`, hallucinated next-turn speaker label,
  * or custom-character `userAddress`/`displayName` slot leak).
  */
 export function shouldHoldSentenceForFormatRepair(
-  sentence: string,
+  said: string,
   characterOverride?: CharacterPersonaOverride,
   options?: { speakInThirdPerson?: boolean; replyContext?: string },
 ): boolean {
+  const sentence = outsideFences(said, options?.replyContext ?? "");
+  if (!sentence.trim()) return false;
   if (STRAY_DOUBLE_BRACKET_RE.test(sentence)) {
     STRAY_DOUBLE_BRACKET_RE.lastIndex = 0;
     return true;

@@ -113,6 +113,12 @@ export class ReadBackMemory {
     this.endedAt = null;
   }
 
+  /** The reply was forgotten or erased: there is nothing to read again. */
+  forget(): void {
+    this.beginReply(null);
+    this.began = false;
+  }
+
   noteText(delta: string): void {
     if (this.began) this.text += delta;
   }

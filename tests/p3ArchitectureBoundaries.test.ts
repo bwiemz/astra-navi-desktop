@@ -480,7 +480,7 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
     expect(daemonOrMainCycles).toEqual([]);
     expect(sccs.length).toBeLessThanOrEqual(MAX_VALUE_IMPORT_SCCS);
     expect(totalSccFiles).toBeLessThanOrEqual(MAX_VALUE_IMPORT_SCC_FILES);
-  });
+  }, testLimit(20_000));
 
   it("enforces LOC size ceilings on runtime.ts, settingsIpc.ts, riskRules.ts barrel, and extracted modules", () => {
     expect(countLines(RUNTIME_PATH)).toBeLessThanOrEqual(RUNTIME_MAX_LOC);

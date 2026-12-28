@@ -76,6 +76,7 @@ import type {
   SmartTurnConfigureRequest,
   SmartTurnStatusView,
 } from "../shared/nativeVoiceIpc.ts";
+import { speakingVoice, voiceLanguageNote } from "../shared/voiceNames.ts";
 import { handleVoiceBrainEvent } from "./voice/brainEventSpeech.ts";
 import { DesktopDuplexSpeechChannel } from "./voice/desktopDuplexBridge.ts";
 import {
@@ -1201,11 +1202,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           return;
         }
         sendVoice({ type: "state", state: "listening" });
-        if (!canSpeak) {
-          sendVoice({
-            type: "error",
-            message: `She can hear you, but the light voice only speaks English, so her ${LANGUAGES[deps.config.value.language].label} replies will be text only. The designed voices speak every language: run "npm run setup-voice" once, then pick one under "Her voice" in the tray menu.`,
-          });
+        const { language } = deps.config.value;
+        const textOnly = voiceLanguageNote(currentVoice(), {
+          code: language,
+          label: LANGUAGES[language].label,
+        });
+        if (!canSpeak && textOnly) {
+          sendVoice({ type: "error", message: `She can hear you. ${textOnly}` });
         }
       })
       .catch((error: unknown) => {
@@ -1361,6 +1364,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     voiceRebuild = voiceRebuild.catch(() => undefined).then(() => rebuildVoice(byRepair));
     return voiceRebuild;
   }
+
+  const currentVoice = (): string =>
+    speakingVoice({
+      voices: designedVoices,
+      designedVoicesReady: fullVoiceReady,
+      voiceEngine: deps.config.value.voice.engine === "full" ? "full" : "light",
+      voiceDesign: deps.config.value.voice.design,
+    });
 
   function chooseVoice(engine: "full" | "light", design: string): void {
     const choiceGen = ++voiceChangeGen;
@@ -1776,6 +1787,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   return {
+    forgetReply: () => {
+      readBack.forget();
+      utteranceBus.forgetTurns();
+    },
     setListening,
     setMuted,
     muteState: () => ({ mic: micMuted, voice: voiceMuted }),
@@ -1846,6 +1861,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fillerCache: () => fillerCache,
     designedVoices: () => designedVoices,
     fullVoiceReady: () => fullVoiceReady,
+    speakingVoice: currentVoice,
     lastBargeIn: () => lastBargeInSnapshot,
     captureSpatialForTurn,
     beginShutdown,

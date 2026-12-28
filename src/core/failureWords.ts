@@ -1,5 +1,6 @@
 import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../shared/plainWords.ts";
 import { isContextOverflow } from "./contextFit.ts";
+import { brainNotHere } from "./engine/shared.ts";
 import { brainNeedsGraphicsCard, classifyError, isOfflineRefusal } from "./selfRepair/signature.ts";
 
 /**
@@ -8,6 +9,8 @@ import { brainNeedsGraphicsCard, classifyError, isOfflineRefusal } from "./selfR
  */
 export function failureWords(error: unknown): FailureWords {
   if (isContextOverflow(error)) return REFUSAL_WORDS["too-long"];
+  const missing = brainNotHere(error);
+  if (missing) return missing.words;
   const card = brainNeedsGraphicsCard(error);
   if (card !== null) return REFUSAL_WORDS[card];
   if (isOfflineRefusal(error)) return REFUSAL_WORDS.offline;

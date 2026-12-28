@@ -129,6 +129,7 @@ export interface VoiceBuilderContext {
 
 export interface BuiltVoiceStack {
   designedVoices: string[];
+  /** Whether a designed voice would speak if it were chosen: its program and its model are here. */
   fullVoiceReady: boolean;
   voiceBackend: VoiceBackend;
   speaker: Speaker;
@@ -168,16 +169,21 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
         idleStopMs: deps.config.value.idleUnloadMinutes * 60_000,
       }
     : null;
-  const fullVoiceReady = full !== null && (await FullVoice.isSetUp(full));
+  const programReady = full !== null && (await FullVoice.isSetUp(full));
   const useLegacyPython =
     full !== null &&
-    fullVoiceReady &&
+    programReady &&
     voice.engine === "full" &&
     process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1";
   const qwenTtsUrl = process.env["ASTRA_NAVI_QWEN3_TTS_URL"]?.trim();
   const cachedLocalQwen3 = detectCachedLocalQwen3Tts(modelsDir());
+  const fullVoiceReady =
+    designedVoices.length > 0 &&
+    (Boolean(qwenTtsUrl) ||
+      (programReady &&
+        (cachedLocalQwen3.found || process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1")));
   const createLocalCachedQwen3Backend = (): FullVoice | null => {
-    if (!full || !fullVoiceReady || !cachedLocalQwen3.found) return null;
+    if (!full || !programReady || !cachedLocalQwen3.found) return null;
     return new FullVoice({
       ...full,
       ...(cachedLocalQwen3.modelDir ? { modelDir: cachedLocalQwen3.modelDir } : {}),
@@ -203,7 +209,7 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
     !effectiveExpressiveGetter &&
     voice.engine === "full" &&
     full !== null &&
-    fullVoiceReady &&
+    programReady &&
     cachedLocalQwen3.found;
   const voiceBackend: VoiceBackend = deps.createBackendOverride
     ? deps.createBackendOverride()

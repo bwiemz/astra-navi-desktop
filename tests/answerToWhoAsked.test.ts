@@ -8,6 +8,7 @@ import { Reach } from "../src/core/reach.ts";
 import type { Sight } from "../src/core/sight.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import { freePort } from "./helpers/sealedKeysRig.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 /**
  * A watch or a phone that asks and waits is given her answer to that, over the real station: not
@@ -41,7 +42,7 @@ function post(
         port,
         path,
         method: "POST",
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         ...(line ? { signal: line } : {}),
         headers: { "Content-Type": "application/json", ...pass },
       },
@@ -128,6 +129,7 @@ async function rig(): Promise<{
   });
   brain.tell = (event) => reach.onBrainEvent(event);
   await reach.setStation(true);
+  await trustStation(reach.station);
   cleanups.push(async () => {
     await reach.dispose();
     await rm(dir, { recursive: true, force: true });

@@ -8,6 +8,7 @@ import { replaceInternalCaptain } from "../characterLayer.ts";
 import type { ConformalModelTier } from "../conformalCalibration.ts";
 import { isContextOverflow } from "../contextFit.ts";
 import { DataRoutingPolicyViolationError } from "../dataRoutingPolicy.ts";
+import { brainNotHere } from "../engine/shared.ts";
 import { OffMachineRefusedError } from "../modelCallGate.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../permissions.ts";
 import { brainNeedsGraphicsCard } from "../selfRepair/signature.ts";
@@ -112,6 +113,8 @@ export function mayBeHerBrain(error: unknown): boolean {
     error instanceof EscalationRefusedError ||
     error instanceof OffMachineRefusedError ||
     isStreamingToolParamGuardError(error) ||
+    // Her brain is on its way, or waits for him: a repair must not fetch it.
+    brainNotHere(error) !== null ||
     // No usable graphics card, and the app can't run her on the processor: nothing to repair.
     brainNeedsGraphicsCard(error) === "no-gpu"
   );

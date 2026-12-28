@@ -26,12 +26,15 @@ const listsOf = (kind: "files" | "tables" | "databases", name: string): string[]
     .filter((place) => listed(place, kind, name))
     .map(({ name: place }) => place);
 
-const sources = (folder: string): string[] =>
+const sourceFiles = (folder: string): string[] =>
   readdirSync(folder).flatMap((name) => {
     const path = join(folder, name);
-    if (statSync(path).isDirectory()) return sources(path);
-    return name.endsWith(".ts") ? [readFileSync(path, "utf8")] : [];
+    if (statSync(path).isDirectory()) return sourceFiles(path);
+    return name.endsWith(".ts") ? [path] : [];
   });
+
+const sources = (folder: string): string[] =>
+  sourceFiles(folder).map((path) => readFileSync(path, "utf8"));
 
 /** One name for each pattern of sealed names. */
 const PATTERNED = [
@@ -89,6 +92,21 @@ describe("the one list of the places words are kept in", () => {
     }
   });
 
+  // Beside what is sealed: the files she writes so that he can read them, wherever they are.
+  it("has every readable file she writes on exactly one list", () => {
+    const writers = ["src/core", "src/daemon", "src/main", "src/cli"]
+      .flatMap((folder) => sourceFiles(folder))
+      .filter((path) => /\b(?:write|append)OwnerOnlyFile\(/.test(readFileSync(path, "utf8")))
+      .filter((path) => path !== join("src", "core", "exportFiles.ts"));
+    expect(writers.sort()).toEqual(Object.keys(READABLE_FILES_OF).sort());
+    for (const file of Object.values(READABLE_FILES_OF)) {
+      const places = Object.values(LISTS)
+        .flat()
+        .filter(({ readable = [] }) => readable.includes(file));
+      expect(places, file).toHaveLength(1);
+    }
+  });
+
   it("fails for a new store that is on no list", () => {
     expect(listsOf("files", "love-letters")).toEqual([]);
     expect(listsOf("tables", "love_letters")).toEqual([]);
@@ -103,6 +121,12 @@ describe("the one list of the places words are kept in", () => {
     expect(placeOf(WORD_PLACES, "files", "config")).toBeNull();
   });
 });
+
+/** What each module that writes a readable file by itself writes, by its place in his folder. */
+const READABLE_FILES_OF: Readonly<Record<string, string>> = {
+  [join("src", "core", "deckLog.ts")]: "deck-log.md",
+  [join("src", "core", "research.ts")]: "reports",
+};
 
 /** The list inside a backup he made, and three names no version has written a file by. */
 const NOT_IN_HER_FOLDER = new Set<string>([

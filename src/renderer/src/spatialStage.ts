@@ -5,6 +5,7 @@ import {
   type DisplayWorkArea,
   type DockEdge,
   type ModelFraming,
+  STAGE_FRAME,
   unframedStagePoint,
 } from "../../shared/spatialStage.ts";
 
@@ -188,7 +189,7 @@ export class TactileSittingController {
     this.cursorAvoidRadiusPx = Math.max(40, options.cursorAvoidRadiusPx ?? 120);
     this.maxSlideAsidePx = Math.max(48, options.maxSlideAsidePx ?? 180);
     this.edgeMarginPx = Math.max(0, options.edgeMarginPx ?? 16);
-    this.seatOverlapPx = Math.max(0, Math.min(80, options.seatOverlapPx ?? 28));
+    this.seatOverlapPx = Math.max(0, Math.min(80, options.seatOverlapPx ?? STAGE_FRAME.feet - 11));
     this.preferredWindowAnchorX = clamp(options.preferredWindowAnchorX ?? 0.78, 0.15, 0.88);
     this.smoothOmega = Math.max(2, options.smoothOmega ?? 11);
   }
@@ -421,9 +422,9 @@ export interface TouchHitboxConfig {
 }
 
 export const DEFAULT_TOUCH_HITBOXES: Readonly<TouchHitboxConfig> = {
-  head: { xMin: 0.33, xMax: 0.67, yMin: 0.365, yMax: 0.45 },
-  cheek: { xMin: 0.36, xMax: 0.64, yMin: 0.45, yMax: 0.51 },
-  torso: { xMin: 0.32, xMax: 0.68, yMin: 0.51, yMax: 0.76 },
+  head: { xMin: 0.33, xMax: 0.67, yMin: 0.325, yMax: 0.41 },
+  cheek: { xMin: 0.36, xMax: 0.64, yMin: 0.41, yMax: 0.47 },
+  torso: { xMin: 0.32, xMax: 0.68, yMin: 0.47, yMax: 0.72 },
 };
 
 export interface TouchAudioCue {

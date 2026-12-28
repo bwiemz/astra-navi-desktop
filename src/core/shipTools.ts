@@ -13,7 +13,7 @@ import type {
 import { watchSubject, type BuildWatchPreview } from "./buildWatchTargets.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { CommitmentSubject, WatchResultRecord } from "./commitments.ts";
-import { appendOwnerOnlyFile } from "./exportFiles.ts";
+import { addToDeckLog } from "./deckLog.ts";
 import { formatDurationWords, type FastVoiceTimerManager } from "./fastVoiceCommands.ts";
 import {
   describeMission,
@@ -924,9 +924,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             .trim()
             .slice(0, 400);
           if (!entry) return "There was nothing to log.";
-          const now = new Date();
-          const stamp = `${now.toLocaleDateString("en-CA")} ${now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
-          await appendOwnerOnlyFile(services.deckLogFile, `- ${stamp}  ${entry}\n`);
+          await addToDeckLog(services.deckLogFile, entry);
           return "Logged.";
         },
       ),

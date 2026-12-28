@@ -10,6 +10,7 @@ import {
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 import type {
   PriorityTier,
   ResolveTargetQuery,
@@ -924,6 +925,23 @@ export class UnifiedTargetBindingRegistry {
   private readonly maxBindings: number;
   private readonly bindings = new Map<string, UnifiedTargetBinding>();
   private activeBindingId: string | null = null;
+
+  /** What the windows and controls he pointed at are called. */
+  readonly words: WordsKept = listOfWords<UnifiedTargetBinding>({
+    all: () => [...this.bindings.values()],
+    words: ({ controlIdentity: control, ...at }) => [
+      ...[at.windowId, at.windowTitle, at.projectKey, at.branch, at.targetName, at.highlightLabel],
+      ...[control.controlId, control.name, control.file, control.symbol],
+    ],
+    // `observedAtMs` is of a clock that starts with the program.
+    at: () => null,
+    remove: (gone) => {
+      for (const { bindingId } of gone) {
+        this.revoke(bindingId);
+        this.bindings.delete(bindingId);
+      }
+    },
+  });
 
   constructor(options: UnifiedTargetBindingRegistryOptions = {}) {
     this.exclusionPolicy = options.exclusionPolicy;

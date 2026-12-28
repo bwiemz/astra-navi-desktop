@@ -94,6 +94,8 @@ export interface InitiativeDeps {
     options: {
       outsideText: boolean;
       plain: string;
+      /** When he asked for the latest of it, when he asked for all of it (`ShipEvent.askedAtMs`). */
+      askedAtMs?: number;
       seenOnScreen?: readonly VisualCaptureTarget[];
       /** The parts the events are about, when any names one (`ShipEvent.target`). */
       targets?: readonly string[];
@@ -1028,6 +1030,9 @@ export class Initiative {
             summary,
             actionKey: event.key ?? `${event.kind}:${channel}`,
             provenanceClass: "agent_inferred",
+            ...(event.askedAtMs === undefined
+              ? {}
+              : { askedAt: new Date(event.askedAtMs).toISOString() }),
             // What a program, a page or a window wrote is filed as outside text, which recall
             // never brings back to her; otherwise it would return as something she gathered.
             ...(event.outsideText === true ? { readOutsideText: true } : {}),
@@ -1792,11 +1797,13 @@ export class Initiative {
           continue;
         }
         const hasNormal = batch.some((event) => event.kind !== "tactical");
+        const askedAt = Math.max(...batch.map((event) => event.askedAtMs ?? Number.NaN));
         if (hasNormal) this.lastDeliveredAt = performance.now();
         try {
           this.deps.deliver(text, {
             outsideText: batch.some((event) => event.outsideText),
             plain,
+            ...(Number.isNaN(askedAt) ? {} : { askedAtMs: askedAt }),
             ...seenOnScreenOf(batch),
             ...(targets.length > 0 ? { targets } : {}),
             ...detailOf(batch),

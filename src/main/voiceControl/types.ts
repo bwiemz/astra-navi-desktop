@@ -328,6 +328,8 @@ export interface VoiceControllerDeps {
 }
 
 export interface VoiceController {
+  /** Her last reply was forgotten or erased: she can't be asked to read it out again. */
+  forgetReply(): void;
   setListening(on: boolean): void;
   setMuted(state: { mic?: boolean; voice?: boolean }): void;
   muteState(): { mic: boolean; voice: boolean };
@@ -469,6 +471,8 @@ export interface VoiceController {
   fillerCache(): VoiceMicroFillerCache;
   designedVoices(): string[];
   fullVoiceReady(): boolean;
+  /** The voice he hears, as `voiceNames.ts` knows it. */
+  speakingVoice(): string;
   lastBargeIn(): BargeInSnapshot | null;
   captureSpatialForTurn(): Promise<SpatialContext | null>;
   beginShutdown(): void;

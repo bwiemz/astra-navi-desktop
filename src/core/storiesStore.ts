@@ -436,11 +436,14 @@ function savedAtOf(entry: Entry): string {
 /** The texts of a story: his, what the build printed, and the names of project, target and branch. */
 function wordsOfEntry(entry: Entry): string[] {
   if (entry.kind === "raw") return textsIn(entry.raw);
-  const { goal, fix, hard, steps, evidence, match } = entry.record;
+  const { fix, hard, ...draft } = entry.record;
+  return [...wordsOfDraft({ ...draft, ...hard }), ...(fix === null ? [] : [fix])];
+}
+
+export function wordsOfDraft({ goal, items, steps, evidence, match }: StoryDraft): string[] {
   return [
     goal,
-    ...(fix === null ? [] : [fix]),
-    ...hard.items.flatMap((item) => [item.text, ...(item.file === undefined ? [] : [item.file])]),
+    ...items.flatMap((item) => [item.text, ...(item.file === undefined ? [] : [item.file])]),
     ...steps.map((step) => step.branch),
     evidence.project,
     evidence.target,

@@ -59,6 +59,17 @@ import type {
 import { writeFileDurably } from "./durableFile.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
+import {
+  bringsBack,
+  ERASED_FROM_RESULT,
+  goes,
+  listOfWords,
+  readIfBusyBefore,
+  textsIn,
+  type Erased,
+  type KeptWords,
+  type WordsKept,
+} from "./wordsKept.ts";
 
 /**
  * Durable execution store for Astra Navi's job queue and multi-step workflows.
@@ -138,6 +149,20 @@ export function buildDeterministicIdempotencyKey(
   return buildDeterministicIdempotencyKeyImpl(parts);
 }
 
+/** What was given to a run's steps, and what they came back with. */
+function wordsOfRun(run: DurableWorkflowRunCheckpoint): KeptWords {
+  return [
+    run.workflowId,
+    run.error,
+    ...Object.values(run.stepStates).flatMap((step) => [
+      step.externalEffectTarget,
+      step.output,
+      step.error,
+      ...textsIn(step.receipt),
+    ]),
+  ];
+}
+
 export class DurableExecutionStore {
   readonly statePath?: string;
   private readonly sealedDoc: SealedDocument | null;
@@ -152,6 +177,8 @@ export class DurableExecutionStore {
   private loaded = false;
   private saveChain: Promise<void> = Promise.resolve();
   private readonly reconcilerContext: DurableReconcilerContext;
+  /** What was erased while a run was going, by the run: its steps save nothing of it after that. */
+  private readonly erasedInRuns = new Map<string, Erased[]>();
 
   constructor(options: DurableExecutionStoreOptions = {}) {
     this.statePath = options.statePath;
@@ -257,6 +284,7 @@ export class DurableExecutionStore {
 
   /** Persists the current snapshot durably via `writeFileDurably` (or `SealedDocument`). */
   async persist(): Promise<void> {
+    this.leaveOutErased();
     sanitizeSnapshotInPlace(this.snapshot);
     this.snapshot.updatedAt = this.now().toISOString();
     if (!this.sealedDoc && !this.statePath) return;
@@ -288,6 +316,78 @@ export class DurableExecutionStore {
   /** Returns a deep copy of the current in-memory snapshot. */
   getSnapshot(): DurableExecutionSnapshot {
     return structuredClone(this.snapshot);
+  }
+
+  // ---------- What an erase takes ----------
+
+  /** Where it is sealed; null while it is kept plain or in memory only. */
+  get document(): SealedDocument | null {
+    return this.sealedDoc;
+  }
+
+  /** Reads it again if it was busy when she started. Throws while it still is. */
+  readIfBusyBefore(): Promise<void> {
+    return readIfBusyBefore(this.sealedDoc, () => this.load({ force: true }));
+  }
+
+  /** Takes these jobs out of memory; `persist` then takes them off the disk. */
+  forgetJobs(jobIds: Iterable<string>): void {
+    for (const id of jobIds) Reflect.deleteProperty(this.snapshot.jobs, id);
+  }
+
+  /** Stops a run under way: set by whoever runs them. */
+  stopRun: (run: DurableWorkflowRunCheckpoint) => void = () => undefined;
+
+  private readonly listOfRuns = listOfWords<DurableWorkflowRunCheckpoint>({
+    ready: async () => {
+      await this.load();
+      await this.readIfBusyBefore();
+    },
+    all: () => Object.values(this.snapshot.runs),
+    words: wordsOfRun,
+    at: (run) => run.createdAt,
+    remove: (gone) => {
+      for (const { runId } of gone) {
+        Reflect.deleteProperty(this.snapshot.runs, runId);
+        this.erasedInRuns.delete(runId);
+      }
+    },
+    save: () => this.persist(),
+  });
+
+  /** The workflow runs, and what their steps came back with. */
+  readonly runWords: WordsKept = {
+    find: (erased) => this.listOfRuns.find(erased),
+    stop: (erased) => this.stopRunsOf(erased),
+    drop: (erased) => {
+      this.stopRunsOf(erased);
+      return this.listOfRuns.drop(erased);
+    },
+  };
+
+  private stopRunsOf(erased: Erased): void {
+    for (const run of Object.values(this.snapshot.runs)) {
+      if (TERMINAL_RUN_STATUSES.has(run.status)) continue;
+      if (goes(erased, wordsOfRun(run), run.createdAt)) this.stopRun(run);
+      else if (erased.since === undefined) {
+        this.erasedInRuns.set(run.runId, [...(this.erasedInRuns.get(run.runId) ?? []), erased]);
+      }
+    }
+  }
+
+  /** Before each save: what a run brought back of something erased since it began is left out. */
+  private leaveOutErased(): void {
+    for (const [runId, erased] of this.erasedInRuns) {
+      const run = this.snapshot.runs[runId];
+      for (const step of Object.values(run?.stepStates ?? {})) {
+        if (bringsBack(erased, step.receipt)) delete step.receipt;
+        if (bringsBack(erased, step.output)) delete step.output;
+        if (bringsBack(erased, step.error)) step.error = ERASED_FROM_RESULT;
+        if (bringsBack(erased, step.verifiedOutcome)) delete step.verifiedOutcome;
+      }
+      if (run && bringsBack(erased, run.error)) run.error = ERASED_FROM_RESULT;
+      if (!run || TERMINAL_RUN_STATUSES.has(run.status)) this.erasedInRuns.delete(runId);
+    }
   }
 
   // ---------- Job Queue Persistence ----------

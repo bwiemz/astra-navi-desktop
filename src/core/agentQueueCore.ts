@@ -17,7 +17,18 @@ import {
 } from "./durableCheckpoints.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { IsolatedWorkspaceManager, WorkspaceControl } from "./isolatedWorkspace.ts";
+import type { SealedDocument } from "./sealedFile.ts";
 import { hasUnseen } from "./unseen.ts";
+import {
+  bringsBack,
+  ERASED_FROM_RESULT,
+  goes,
+  listOfWords,
+  textsIn,
+  type Erased,
+  type KeptWords,
+  type WordsKept,
+} from "./wordsKept.ts";
 import type { WorkflowRunCheckpoint } from "./workflowRunner.ts";
 
 export { getResumableCheckpoints, listVerifiedOutcomes };
@@ -225,7 +236,38 @@ interface InternalJobEntry {
   /** A run of this job was stopped before it returned, and nobody has said to run it again. */
   stoppedPartway: boolean;
   timer?: ReturnType<typeof setTimeout>;
+  /** What was erased while its run was going: nothing of it is taken from what the run says. */
+  erased?: Erased[];
+  /** The job is gone from the queue, and nothing of it is written down any more. */
+  forgotten?: true;
 }
+
+/** Fields of a payload the app fills in itself. */
+const OWN_PAYLOAD_FIELDS: ReadonlySet<string> = new Set(["taskBy", "principal", "approvedStepIds"]);
+
+/** What a job was given and came back with. What the queue itself says of it is left out. */
+function wordsOfJob({ job, externalEffect }: InternalJobEntry): KeptWords {
+  return [
+    job.title,
+    job.task,
+    job.workflowId,
+    job.error === ERASED_FROM_RESULT ? null : job.error,
+    externalEffect?.target,
+    ...Object.entries(job.payload ?? {}).flatMap(([key, value]) =>
+      OWN_PAYLOAD_FIELDS.has(key) ? [] : textsIn(value),
+    ),
+    ...textsIn(job.output),
+    ...(job.verifiedOutcomes ?? []).flatMap((outcome) => [
+      outcome.output,
+      outcome.externalEffectTarget,
+      ...textsIn(outcome.receipt),
+    ]),
+  ];
+}
+
+/** A task she does as a turn of hers: his words and her answer. The rest runs without her. */
+const isTalk = ({ job }: InternalJobEntry): boolean =>
+  job.workflowId === undefined && (job.kind ?? "task") === "task";
 
 const JOB_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
 
@@ -280,6 +322,10 @@ export class AgentQueueManager {
   private readonly now: () => Date;
   private readonly listeners = new Set<(event: AgentQueueEvent) => void>();
   private readonly jobs = new Map<string, InternalJobEntry>();
+  /** Jobs that are gone, whose run has not returned yet: each still holds its slot. */
+  private readonly leaving = new Set<InternalJobEntry>();
+  /** What was taken out of the queue is still on the disk. */
+  private forgetUnsaved = false;
   private readonly workspaceManager?: IsolatedWorkspaceManager;
   private readonly workspaceControls = new Map<string, WorkspaceControl>();
   private readonly committedEffects = new Map<string, AgentJobCommittedEffect[]>();
@@ -439,9 +485,91 @@ export class AgentQueueManager {
     };
   }
 
+  /** Where a job is saved; null when nothing of it is to be written down (any more). */
+  private savesTo(entry: InternalJobEntry): DurableExecutionStore | null {
+    return this.disposed || entry.forgotten ? null : this.durableStore;
+  }
+
   private async persistEntry(entry: InternalJobEntry): Promise<void> {
-    if (!this.durableStore || this.disposed) return;
-    await this.durableStore.upsertJob(this.toDurableRecord(entry));
+    await this.savesTo(entry)?.upsertJob(this.toDurableRecord(entry));
+  }
+
+  /**
+   * The tasks she does as turns of hers, and what she answered. Only one that "carry on" started
+   * came of a message of the conversation; he queued the others himself, beside it.
+   */
+  readonly talkWords: WordsKept = this.wordsOf(
+    (entry, erased) =>
+      isTalk(entry) && (erased.since === undefined || entry.job.payload?.["carryOn"] === true),
+    () => this.durableStore?.document ?? null,
+  );
+
+  /** The workflows and her workers' jobs in the queue. */
+  readonly workWords: WordsKept = this.wordsOf((entry) => !isTalk(entry));
+
+  private wordsOf(
+    isOne: (entry: InternalJobEntry, erased: Erased) => boolean,
+    document?: () => SealedDocument | null,
+  ): WordsKept {
+    const among = (erased: Erased): WordsKept =>
+      listOfWords<InternalJobEntry>({
+        all: () => [...this.jobs.values()].filter((entry) => isOne(entry, erased)),
+        words: wordsOfJob,
+        at: ({ job }) => job.createdAt,
+        remove: (gone) => this.forget(gone),
+        save: async () => {
+          await this.durableStore?.persist();
+          this.forgetUnsaved = false;
+        },
+        unsaved: () => this.forgetUnsaved,
+        ...(document ? { document } : {}),
+      });
+    const stop = (erased: Erased): void => {
+      for (const entry of this.jobs.values()) {
+        if (TERMINAL_AGENT_STATES.has(entry.job.state) || !isOne(entry, erased)) continue;
+        if (goes(erased, wordsOfJob(entry), entry.job.createdAt)) this.end(entry, "Cancelled.");
+        else if (entry.inFlight && erased.since === undefined) {
+          entry.erased = [...(entry.erased ?? []), erased];
+        }
+      }
+    };
+    return {
+      find: async (erased) => {
+        await this.readyToErase();
+        return among(erased).find(erased);
+      },
+      stop,
+      drop: async (erased) => {
+        await this.readyToErase();
+        stop(erased);
+        return among(erased).drop(erased);
+      },
+    };
+  }
+
+  private async readyToErase(): Promise<void> {
+    await this.ensureRecovered();
+    await this.durableStore?.readIfBusyBefore();
+  }
+
+  private forget(gone: ReadonlySet<InternalJobEntry>): void {
+    for (const entry of gone) {
+      entry.forgotten = true;
+      this.jobs.delete(entry.job.id);
+      this.committedEffects.delete(entry.job.id);
+      if (entry.inFlight) this.leaving.add(entry);
+    }
+    this.durableStore?.forgetJobs([...gone].map(({ job }) => job.id));
+    this.forgetUnsaved = true;
+    this.pump();
+  }
+
+  /** Stops a job for good. Saving that is left to the caller. */
+  private end(entry: InternalJobEntry, why: string): void {
+    this.stopRun(entry, why);
+    this.setState(entry, "cancelled");
+    entry.job.finishedAt = this.now().toISOString();
+    this.emit("cancelled", entry.job);
   }
 
   private hydrateEntryFromDurable(
@@ -605,7 +733,7 @@ export class AgentQueueManager {
    * so pausing or cancelling can never let more than `maxConcurrency` runs go at once.
    */
   private runningCount(): number {
-    let count = 0;
+    let count = this.leaving.size;
     for (const entry of this.jobs.values()) {
       if (entry.inFlight || entry.job.state === "running") count += 1;
     }
@@ -805,11 +933,10 @@ export class AgentQueueManager {
       };
       entry.externalInFlight = true;
       entry.externalVerified = false;
-      if (this.durableStore && !this.disposed) {
-        if (!this.durableStore.getJob(entry.job.id)) {
-          await this.durableStore.upsertJob(this.toDurableRecord(entry));
-        }
-        await this.durableStore.markJobExternalInFlight(entry.job.id, {
+      const store = this.savesTo(entry);
+      if (store) {
+        if (!store.getJob(entry.job.id)) await store.upsertJob(this.toDurableRecord(entry));
+        await store.markJobExternalInFlight(entry.job.id, {
           idempotencyKey: key,
           effectKind: spec.effectKind,
           ...(spec.target !== undefined ? { target: spec.target } : {}),
@@ -818,14 +945,14 @@ export class AgentQueueManager {
       }
     };
 
-    const markExternalVerified = async (input: MarkExternalVerifiedInput = {}): Promise<void> => {
+    const markExternalVerified = async (given: MarkExternalVerifiedInput = {}): Promise<void> => {
+      const input = bringsBack(entry.erased, given) ? {} : given;
       entry.externalInFlight = false;
       entry.externalVerified = true;
-      if (this.durableStore && !this.disposed) {
-        if (!this.durableStore.getJob(entry.job.id)) {
-          await this.durableStore.upsertJob(this.toDurableRecord(entry));
-        }
-        const updated = await this.durableStore.markJobExternalVerified(entry.job.id, input);
+      const store = this.savesTo(entry);
+      if (store) {
+        if (!store.getJob(entry.job.id)) await store.upsertJob(this.toDurableRecord(entry));
+        const updated = await store.markJobExternalVerified(entry.job.id, input);
         entry.job.verifiedOutcomes = structuredClone(updated.verifiedOutcomes);
       } else {
         const nowIso = this.now().toISOString();
@@ -855,17 +982,19 @@ export class AgentQueueManager {
     };
 
     const recordVerifiedOutcome = async (
-      input: Omit<VerifiedOutcome, "outcomeId" | "verifiedAt"> & {
+      given: Omit<VerifiedOutcome, "outcomeId" | "verifiedAt"> & {
         outcomeId?: string;
         verifiedAt?: string;
       },
     ): Promise<VerifiedOutcome> => {
-      if (this.durableStore && !this.disposed) {
-        if (!this.durableStore.getJob(entry.job.id)) {
-          await this.durableStore.upsertJob(this.toDurableRecord(entry));
-        }
-        const saved = await this.durableStore.recordJobVerifiedOutcome(entry.job.id, input);
-        const stored = this.durableStore.getJob(entry.job.id);
+      const input = bringsBack(entry.erased, given)
+        ? { kind: given.kind, status: given.status, summary: ERASED_FROM_RESULT }
+        : given;
+      const store = this.savesTo(entry);
+      if (store) {
+        if (!store.getJob(entry.job.id)) await store.upsertJob(this.toDurableRecord(entry));
+        const saved = await store.recordJobVerifiedOutcome(entry.job.id, input);
+        const stored = store.getJob(entry.job.id);
         if (stored) entry.job.verifiedOutcomes = structuredClone(stored.verifiedOutcomes);
         return saved;
       }
@@ -889,6 +1018,9 @@ export class AgentQueueManager {
       outcome: { ok: true; output: unknown } | { ok: false; error: unknown },
     ): void => {
       entry.inFlight = false;
+      this.leaving.delete(entry);
+      const { erased } = entry;
+      delete entry.erased;
       const current = entry.controller === controller;
       if (current) {
         if (entry.timer !== undefined) clearTimeout(entry.timer);
@@ -910,22 +1042,24 @@ export class AgentQueueManager {
             !entry.externalVerified && (entry.job.verifiedOutcomes?.length ?? 0) === 0;
           entry.externalInFlight = false;
           this.setState(entry, "done");
-          entry.job.output = outcome.output;
           delete entry.job.note;
           delete entry.job.crashRecoveryWarning;
+          const output = bringsBack(erased, outcome.output) ? undefined : outcome.output;
+          if (output === outcome.output) entry.job.output = output;
+          else entry.job.note = ERASED_FROM_RESULT;
           if (this.durableStore && !this.disposed) {
             void (async () => {
               try {
                 if (hadExternalInFlight) {
                   await markExternalVerified({
-                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                    ...(typeof output === "string" ? { output } : {}),
                   });
                 } else if (needsDefaultOutcome) {
                   await recordVerifiedOutcome({
                     kind: entry.job.kind ?? (entry.job.workflowId ? "workflow" : "job_completion"),
                     status: "verified_done",
                     summary: `Completed job "${entry.job.title}".`,
-                    ...(typeof outcome.output === "string" ? { output: outcome.output } : {}),
+                    ...(typeof output === "string" ? { output } : {}),
                   });
                 }
                 await this.persistEntry(entry);
@@ -941,8 +1075,8 @@ export class AgentQueueManager {
         } else {
           entry.externalInFlight = false;
           this.setState(entry, "failed");
-          entry.job.error =
-            outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          const said = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          entry.job.error = bringsBack(erased, said) ? ERASED_FROM_RESULT : said;
           if (this.durableStore && !this.disposed) {
             void this.persistEntry(entry)
               .catch(() => undefined)
@@ -1084,10 +1218,7 @@ export class AgentQueueManager {
     if (TERMINAL_AGENT_STATES.has(entry.job.state)) {
       throw new Error(`Cannot cancel job "${id}" in terminal state "${entry.job.state}".`);
     }
-    this.stopRun(entry, "Cancelled.");
-    this.setState(entry, "cancelled");
-    entry.job.finishedAt = this.now().toISOString();
-    this.emit("cancelled", entry.job);
+    this.end(entry, "Cancelled.");
     this.pump();
     if (this.durableStore && !this.disposed) {
       await this.persistEntry(entry);
@@ -1285,10 +1416,7 @@ export class AgentQueueManager {
 
     for (const entry of this.jobs.values()) {
       if (TERMINAL_AGENT_STATES.has(entry.job.state)) continue;
-      this.stopRun(entry, reason);
-      this.setState(entry, "cancelled");
-      entry.job.finishedAt = this.now().toISOString();
-      this.emit("cancelled", entry.job);
+      this.end(entry, reason);
       cancelledJobIds.push(entry.job.id);
       touched.push(entry);
     }

@@ -9,6 +9,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { isCipherAuthFailure } from "../src/core/cryptoPrimitives.ts";
 import { CrashHealthStore } from "../src/core/crashReport.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { escapeRegExp } from "../src/core/missionPaths.ts";
 import { OpenLoopTracker } from "../src/core/openLoops.ts";
 import { OsContextEventBus } from "../src/core/osEventBus.ts";
 import {
@@ -157,7 +158,7 @@ describe("Audit Wave 4 Follow-up (PR #378 review items)", () => {
     for (const name of damaged) {
       expect(filesAfterQuarantine).not.toContain(name);
       expect(
-        filesAfterQuarantine.some((f) => new RegExp(`^${name.replace(/\./g, "\\.")}\\.unopened-[0-9a-f]{16}$`).test(f)),
+        filesAfterQuarantine.some((f) => new RegExp(`^${escapeRegExp(name)}\\.unopened-[0-9a-f]{16}$`).test(f)),
       ).toBe(true);
     }
 
@@ -200,6 +201,7 @@ describe("Audit Wave 4 Follow-up (PR #378 review items)", () => {
     } as unknown as SettingsIpcDeps;
     const view = buildSettingsViewSnapshot(
       {
+        version: null,
         deps,
         startAtLogin: false,
         handsAbilities: null,

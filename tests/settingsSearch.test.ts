@@ -148,6 +148,13 @@ describe("what the search in Settings knows", () => {
       ["firewall", "pair-firewall-help"],
       ["screenshot", "lookWithoutAsking"],
       ["autostart", "startAtLogin"],
+      ["start with windows", "startAtLogin"],
+      ["push-to-talk", "hotkey-ptt"],
+      ["wake-word", "alwaysListening"],
+      ["wi-fi", "station"],
+      ["wi fi", "station"],
+      ["wifi", "station"],
+      ["text-size", "textSize-name"],
       ["update", "check-updates"],
       ["restore", "export-profile"],
       ["bug report", "export-support-bundle"],
@@ -156,8 +163,21 @@ describe("what the search in Settings knows", () => {
       expect(first.map((entry) => entry.targetId), words).toContain(wanted);
       expect(first[0]?.advanced, words).toBe(false);
     }
+    // A hyphen makes no difference, wherever it is.
+    for (const words of ["push to talk", "wake word", "wi fi", "text size", "hands free"]) {
+      expect(searchSettings(index, words.replaceAll(" ", "-")), words).toEqual(
+        searchSettings(index, words),
+      );
+    }
+    for (const [words, wanted] of [
+      ["expression", "avatar-studio-expression-buttons"],
+      ["viseme", "avatar-studio-viseme-buttons"],
+      ["emote", "avatar-studio-emote-buttons"],
+    ] as const) {
+      expect(searchSettings(index, words)[0]?.targetId, words).toBe(wanted);
+    }
     expect(searchSettings(index, "tailscale").every((entry) => entry.advanced)).toBe(true);
-    expect(searchSettings(index, "zzz-not-a-setting")).toEqual([]);
+    expect(searchSettings(index, "zzzqqx")).toEqual([]);
     // Only the start of a word counts for a short one: "phone" is not in "microphone".
     expect(searchSettings(index, "phone").map((entry) => entry.title)).not.toContain("Microphone");
   }, 60_000);
@@ -185,7 +205,7 @@ describe("searching in Settings", () => {
     expect(settings.text("settings-search-count")).toBe("Showing 2 matching settings.");
     expect(settings.isShown("sec-character")).toBe(false);
 
-    expect(await search(settings, "zzz-not-a-setting")).toEqual([]);
+    expect(await search(settings, "zzzqqx")).toEqual([]);
     expect(settings.text("settings-search-count")).toBe("No matching settings found.");
 
     settings.press("settings-search", "Escape");
@@ -253,6 +273,31 @@ describe("searching in Settings", () => {
     expect(settings.config.value.advancedSettings).toBe(true);
     expect(settings.input("advancedSettings").checked).toBe(true);
     expect(settings.strayErrors).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    ["dark mode", "Appearance", 'input[name="appearance"]'],
+    ["text size", "Text size", 'input[name="textSize"]'],
+    ["how she helps", "How she helps", 'input[name="companion-agencyMode"]'],
+    ["small brain", "Her brain", "#sec-mind h2"],
+    ["hands off", "Hands off", "#handsOff"],
+    ["subtitles", "Subtitles", "#sec-subtitles h2, #liveSubtitles"],
+    ["helper models", "Helper models", "#sec-helper-models h2"],
+    ["updates", "Updates & backup", "#sec-updates h2"],
+    ["her look", "Her look", "#sec-look h2"],
+    ["pairing", "Show a pairing code", "#sec-devices h2"],
+  ])("gives the keyboard to what was chosen: %s", async (words, title, wanted) => {
+    const settings = await open({ show: "one-page" });
+    for (const way of ["Enter", "arrows"] as const) {
+      expect(await search(settings, words)).toContain(title);
+      if (way === "Enter") settings.press("settings-search", "Enter");
+      else settings.click(settings.query("#search-results-list .result"));
+      await settings.settle();
+      const { activeElement } = settings.document;
+      expect(activeElement?.matches(wanted), `${way}: ${activeElement?.outerHTML.slice(0, 120)}`).toBe(
+        true,
+      );
+    }
   }, 60_000);
 
   it("is used from the keyboard: Ctrl+K, the arrows, and Escape from a result", async () => {

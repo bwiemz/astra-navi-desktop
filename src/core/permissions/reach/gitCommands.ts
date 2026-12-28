@@ -371,7 +371,7 @@ const PER_LOOKUP = 45;
 const PER_PATHSPEC = 30;
 
 /** A setting that has git show such changes, or that sends it to another file for more. */
-const GOES_INTO_MODULES = /^\s*(?:submodule\s*=\s*"?d|\[\s*include)/im;
+export const GOES_INTO_MODULES = /^[^\S\r\n]*(?:submodule\s*=\s*"?d|\[\s*include)/im;
 
 /** What is in a file, if there is one; null when it cannot be read. */
 function smallFile(file: string): string | null {
@@ -383,6 +383,16 @@ function smallFile(file: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Each `path = folder` in it, with or without quotes. Somebody else wrote the file, so it is read in one pass. */
+export function modulePaths(text: string): string[] {
+  return text.split(/[\r\n]+/).flatMap((line) => {
+    const equals = line.indexOf("=");
+    if (equals < 0 || line.slice(0, equals).trim() !== "path") return [];
+    const folder = line.slice(equals + 1).trim().replace(/^"|"$/g, "");
+    return folder === "" || folder.includes('"') ? [] : [folder];
+  });
 }
 
 class GitCommand {
@@ -1030,10 +1040,7 @@ class GitCommand {
   /** The folders of the repositories inside this one, which git can be told to go through. */
   private modules(): string[] {
     const text = smallFile(join(this.at.top, ".gitmodules"));
-    if (text === null) return ["."];
-    return [...text.matchAll(/^\s*path\s*=\s*"?([^"\r\n]+?)"?\s*$/gm)].map(
-      (line) => line[1] ?? ".",
-    );
+    return text === null ? ["."] : modulePaths(text);
   }
 
   /** What a search that goes past what git has takes in. */

@@ -61,7 +61,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     settings.click(settings.query(`.posture-btn[data-posture="${preset.id}"]`));
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "The settings file is read-only.",
+      text: "Your change was not saved: The settings file is read-only.",
       failed: true,
     });
     expect(settings.text("posture-active-label")).toBe("Active: Just with you");
@@ -94,7 +94,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     settings.setChecked("keepConversations", !before);
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "The settings file is read-only.",
+      text: "Your change was not saved: The settings file is read-only.",
       failed: true,
     });
     expect(settings.config.value.keepConversations).toBe(before);
@@ -118,8 +118,15 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     settings.setChecked("keepConversations", !before);
     await settings.settle();
     expect(settings.stamp().failed).toBe(true);
+    // One sentence that says it was not saved; the machine's own words wait behind a fold.
     expect(settings.stamp().text).toBe(
-      `${FILE_WORDS.refused.sentence} (EACCES: permission denied, open '/x/config.json')`,
+      "Your change was not saved: this PC does not let her use one of her files.",
+    );
+    const words = settings.query(".toast .machine-words > p");
+    expect(settings.isShown(words)).toBe(false);
+    settings.query(".toast .machine-words").setAttribute("open", "");
+    expect(settings.text(words)).toBe(
+      "EACCES: permission denied, open '/x/config.json'",
     );
     expect(settings.config.value.keepConversations).toBe(before);
     expect(settings.text("saved-again")).toBe("Try again");
@@ -130,6 +137,7 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.keepConversations).toBe(!before);
     expect(settings.input("keepConversations").checked).toBe(!before);
     expect(settings.isShown("saved-again")).toBe(false);
+    expect(settings.queryAll(".machine-words")).toEqual([]);
   });
 
   it.each([
@@ -142,7 +150,10 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     settings.failNext("settings:save", machine);
     settings.setChecked("keepConversations", !settings.config.value.keepConversations);
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: `${sentence} (${machine})`, failed: true });
+    const { text, failed } = settings.stamp();
+    expect(failed).toBe(true);
+    expect(text.toLowerCase()).toBe(`your change was not saved: ${sentence}`.toLowerCase());
+    expect(settings.query(".toast .machine-words > p").textContent).toBe(machine);
     expect(settings.text("saved-again")).toBe("Try again");
   });
 
@@ -350,7 +361,7 @@ describe("Settings: voice, senses and search keys", () => {
     settings.fill("searxngUrl", "not a web address");
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "That is not a web address. It should look like http://localhost:8888",
+      text: "Your change was not saved: That is not a web address. It should look like http://localhost:8888",
       failed: true,
     });
     expect(settings.config.value.search.searxngUrl).toBeNull();
