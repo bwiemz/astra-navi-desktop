@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-28T04:25:39.769Z",
-  "attestedCommit": "dcc80d647af543bd5cfea8011708d0c5643727c4",
+  "generatedAt": "2026-12-28T04:39:12.109Z",
+  "attestedCommit": "5a71f29a3e33911c111b3d45631bc0e7dfc26870",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2060,8 +2060,8 @@
       "claimId": "CLM-91",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "dcc80d647af543bd5cfea8011708d0c5643727c4",
-      "attestedAt": "2026-12-28T04:25:39.769Z",
+      "attestedCommit": "5a71f29a3e33911c111b3d45631bc0e7dfc26870",
+      "attestedAt": "2026-12-28T04:39:12.109Z",
       "rowDigest": "5e6117b89354e85c211086bdd5ad859f743d88d084aa0bc1929369dd9bca5f69",
       "citedFiles": {
         "ios-app/Package.swift": "4a0a536f4e344613a235a3f9e595cfda27bec89a39fd5d07f60f4b5a4f51adf9",
@@ -2075,14 +2075,14 @@
         "tests/androidScreensAndWords.test.ts": "7766f6b391157d5bd7236a3f13103cb1cc19c4aba31b59205d8633c52d9a6076",
         "tests/phoneOutboxRefusals.test.ts": "51243aa2df298ecbda782d5805c3df6a6fd88cddc7f3e2f2b28b92fe1c5609fc",
         "tests/questionFactsOnDevices.test.ts": "60f376f463235e5330ab4da4088fd4951a4cdf49faeb3518065a6ca0a695c771",
-        "tests/watchTalk.test.ts": "b59bf3e981c7aa1796f0e8adf6fbbf24a1bb3586de9f9e19b0f064b07724725a",
+        "tests/watchTalk.test.ts": "75c1d7b7c127cef8895a84d0eb249113e665879699b9c6666ff62686a29f59b4",
         "wear-app/AndroidManifest.xml": "a24afef97e0d58fc6655500e48e3a00faeca601a2384a1ab4767d14f59eed151",
         "wear-app/java/app/astranavi/watch/WatchPinnedTls.java": "1f97b4f96030ae17f3e2d39de476c990aee1373e5cdb4feabbc29bcba0f544cb",
         "wear-app/java/app/astranavi/watch/WatchTalk.java": "e8ee1a0688be4274cb79d574577e2c87b3554c0cc83efc6fad488ed84efd3ad2",
         "wear-app/java/app/astranavi/watch/WatchTokenVault.java": "414612f6cf8ae91ef5f6575c3678664e201c699b4ff91bf53395a9166fd66ede",
         "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "ae281c8439aa44c576475e1c27f5ad7898502f76046293778b0492e3a4c60631"
       },
-      "attestationDigest": "d4075565345d764c2b57b94254f67a31741181b054135d22ef28a489f6a4491c"
+      "attestationDigest": "dabb41298704cd468919331e59d0c4d0444b4e2832aba9af74c489494a45de14"
     },
     "CLM-92": {
       "claimId": "CLM-92",
