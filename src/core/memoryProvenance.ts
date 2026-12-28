@@ -953,9 +953,9 @@ function keyDetailsHeard(
 }
 
 /** What tells that something has become another; "went" and "gone" do so only with "from". */
-export const CHANGED_OVER = String.raw`(?:switch|chang|mov|migrat|upgrad|transferr|convert)ed|went|gone`;
+const CHANGED_OVER = String.raw`(?:switch|chang|mov|migrat|upgrad|transferr|convert)ed|went|gone`;
 /** The same in German, where it ends the sentence. */
-export const GEWECHSELT = String.raw`gewechselt|umgestiegen|umgestellt|(?:um)?gezogen`;
+const GEWECHSELT = String.raw`gewechselt|umgestiegen|umgestellt|(?:um)?gezogen`;
 const TELLS_CHANGE = new RegExp(String.raw`\b(?:${CHANGED_OVER}|${GEWECHSELT})\b`, "iu");
 
 /** Whether something goes over from one to another here: "went from Allianz to HUK". */

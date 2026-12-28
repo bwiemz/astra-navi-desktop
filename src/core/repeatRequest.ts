@@ -1,4 +1,4 @@
-import { isByHand } from "./repeatLimit.ts";
+import { mayGoAgain } from "./repeatLimit.ts";
 import { deedsOfCommand } from "./runtimeTruth/callWords.ts";
 
 /**
@@ -356,8 +356,8 @@ const SEVERAL_RE =
 /**
  * How often he wants a call made: what he says of it, and once where his request speaks of one
  * thing done once ("pay the bill"), as her model may ask for it a second time by mistake. Undefined
- * where he may have meant several, for clicks and keys, by which a longer job goes on, and for a
- * command that is not known to do anything of the kind.
+ * where he may have meant several, for what may go again (see there), and for a command that is not
+ * known to do anything of the kind.
  */
 export function timesHeWants(request: string, tool: string, args: Record<string, unknown>): number | undefined {
   const said = timesHeSays(request, tool, args);
@@ -366,7 +366,7 @@ export function timesHeWants(request: string, tool: string, args: Record<string,
   const rest = withoutArguments(request, args).replace(/\d+|\p{L}+/gu, (word) =>
     amounts.has(/^\d/.test(word) ? Number(word) : (COUNT_WORDS.get(word.toLowerCase()) ?? Number.NaN)) ? " " : word,
   );
-  if (said !== undefined || isByHand(tool, args) || SEVERAL_RE.test(rest)) return said;
+  if (said !== undefined || mayGoAgain(tool, args) || SEVERAL_RE.test(rest)) return said;
   const command = args["command"];
   return typeof command === "string" && deedsOfCommand(command).length === 0 ? undefined : 1;
 }

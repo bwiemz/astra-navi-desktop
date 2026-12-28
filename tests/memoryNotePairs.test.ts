@@ -269,6 +269,17 @@ const STILL_TRUE = rows(`
   Captain has no siblings | I have two kids | Captain has two kids
 `);
 
+/** From one to another: her tool may ask her to save it again as a correction, and she does. */
+const FROM_ONE_TO_ANOTHER = rows(`
+  Captain's server is at Hetzner. | we moved the server from hetzner to ovh | Captain moved his server from Hetzner to OVH.
+  Captain's bank is Sparkasse. | changed my bank from sparkasse to n26 | Captain switched his bank from Sparkasse to N26.
+  Captain's bank is Sparkasse. | i changed banks, from sparkasse to n26 | Captain changed banks from Sparkasse to N26.
+  Captain's insurance is with Allianz. | our insurance went from allianz to huk | Captain's insurance switched from Allianz to HUK.
+  Captain's blog runs on WordPress. | we migrated the blog from wordpress to ghost | Captain migrated his blog from WordPress to Ghost.
+  Captain's standup is at 9. | we moved the standup from 9 to 10 | Captain's standup moved from 9 to 10.
+  Captain's photos are in Google Photos. | moved my photos from google photos to immich | Captain moved his photos from Google Photos to Immich.
+`);
+
 /** With several older notes, X marks the one that is set aside. */
 const ONE_OF_SEVERAL = rows(`
   -X | Captain runs on Fridays + Captain runs on Mondays | Actually I run on Thursdays, not Mondays | Captain runs on Thursdays
@@ -718,6 +729,7 @@ async function afterSaving<T>(
   said: string,
   text: string,
   read: (memory: MemoryStore, olderIds: readonly string[]) => T,
+  followsHint = false,
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "astra-note-pairs-"));
   try {
@@ -755,7 +767,9 @@ async function afterSaving<T>(
     const remember = createTools(host)[TOOLS.remember]?.handler as (
       input: unknown,
     ) => Promise<string>;
-    await remember({ kind: "fact", text });
+    const answer = await remember({ kind: "fact", text });
+    const replaces = /call remember again with .*replaces: "(\w+)"/.exec(answer)?.[1];
+    if (followsHint && replaces !== undefined) await remember({ kind: "fact", text, replaces });
     return read(memory, ids);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -783,7 +797,13 @@ describe("remember, when he corrects something", () => {
     },
   );
 
-  it("saves her wording of a change he told beside the older note, and marks that one", async () => {
+  it.each(FROM_ONE_TO_ANOTHER)("shows only the newer when she follows the hint: %s <- %s", async (older = "", said = "", text = "") => {
+    const shown = await afterSaving([older], said, text, (memory) => memory.snapshot(), true);
+    expect(shown).toContain(text);
+    expect(shown).not.toContain(older);
+  });
+
+  it("takes her wording of a change he told for his, and a guess of hers for a guess", async () => {
     const older = "Captain's email provider is GMX";
     const shownAfter = (said: string, text: string): Promise<string> =>
       afterSaving([older], said, text, (memory) => memory.snapshot());
@@ -792,7 +812,10 @@ describe("remember, when he corrects something", () => {
       "Captain switched his email from GMX to Proton",
     );
     expect(told).toContain("Captain switched his email from GMX to Proton");
-    expect(told).toMatch(/provider is GMX \(saved [\d-]+, this has changed since\)/);
+    expect(told).not.toContain(older);
+    // Of his mail he said nothing here, so what is not his stays marked, and does not go.
+    const aside = await shownAfter("I switched from GMX to Proton", "Captain moved his calendar from GMX to Proton");
+    expect(aside).toContain(older);
     // He did not say that GMX is over: her guess waits for him and is not shown.
     const guessed = await shownAfter(
       "Actually Proton looks nice",
