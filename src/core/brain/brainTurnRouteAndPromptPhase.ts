@@ -15,7 +15,7 @@ import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
-import { timesAskedForDeed, timesHeSays } from "../repeatRequest.ts";
+import { timesAskedForDeed, timesHeWants } from "../repeatRequest.ts";
 import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import {
   MARKS_TAINT_SOURCE,
@@ -389,12 +389,13 @@ export async function assembleToolsAndPromptPhase(
       : message.away
         ? `${AWAY_MARK} `
         : "";
+  const request = brain.requestOwnWords || ctx.effectiveMessageText;
   const loopGuard = new ToolLoopGuard({
     maxCallsPerTurn: effectiveMaxToolSteps,
     // One that already ran is only made here on his yes, which he gives each time anew.
     timesAskedFor: (tool, args) =>
       brain.callAlreadyRan === null
-        ? timesHeSays(brain.requestOwnWords || ctx.effectiveMessageText, tool, args)
+        ? timesHeWants(request, tool, args)
         : Number.POSITIVE_INFINITY,
     isDeclaredToChange: (tool) => {
       const declared = brain.deps.mcp?.annotationsForTool(tool);

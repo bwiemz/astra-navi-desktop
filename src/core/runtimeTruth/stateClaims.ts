@@ -1,6 +1,7 @@
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
-import { areOpposite, backsState, kindOfState, sameThing, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
+import { withoutConditions } from "./conditions.ts";
+import { areOpposite, backsState, kindOfState, sameThing, statesSaidToBeMade, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
 import type { UnsettledFailure } from "./receiptMatching.ts";
 import { tellsItWasSoBefore } from "./reports.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
@@ -25,6 +26,17 @@ function wantsChanged(request: string): string[] {
   return ASKS_FOR_A_CHANGE_RE.test(request) && !ASKS_ABOUT_IT_RE.test(request) ? thingsNamedIn(request.slice(0, 2_000)) : [];
 }
 
+/** What he says is so himself, and wants no other way: "my Bluetooth is off again", "I turned the Wi-Fi off". */
+function statesHeTells(request: string, wanted: readonly string[]): string[] {
+  return splitAssertionClauses(withoutConditions(request.slice(0, 2_000), false))
+    .flatMap(({ text, isQuestion }) =>
+      isQuestion || isHypotheticalClause(text) || isHonestFailureOrNegation(text)
+        ? []
+        : [...statesSaidToHold(text), ...(/\b(?:i|we|he|she|they|it|somebody|someone)\b/i.test(text) ? statesSaidToBeMade(text) : [])],
+    )
+    .filter((state) => !wanted.includes(thingOf(state)));
+}
+
 /** Playing, running and being connected are how things are found; nobody is told them as a deed. */
 const ONLY_FOUND_SO_RE = /\b(?:playing|running|connected|disconnected)\b/i;
 
@@ -42,7 +54,7 @@ const ONLY_ON_A_DEVICE: ReadonlySet<string> = new Set([
 /** Many programs have some of their own, so any call that worked may have shown them. */
 const NOT_ONLY_HERE: ReadonlySet<string> = new Set(["notifications", "firewall"]);
 const SET_BY_SOMEBODY_RE =
-  /\b(?:(?:un-?)?(?:muted|paused)|silenced|(?<!\b(?:music|song|track|playback|sound|audio)\s)stopped|enabled|disabled|(?:turned|switched)\s+o(?:n|ff)|set\s+to|at\s+\d+)\b/i;
+  /\b(?:(?:un-?)?(?:muted|paused)(?!\s+(?:means|keeps|leaves|is|only|just)\b)|silenced|(?<!\b(?:music|song|track|playback|sound|audio)\s)stopped|enabled|disabled|(?:turned|switched)\s+o(?:n|ff)|set\s+to|at\s+\d+)\b/i;
 /** "By default", "during takeoff": how it is in general, and not how it is here. */
 const IN_GENERAL_RE = /\b(?:by\s+default|during|(?:in|on|at|for)\s+(?:most|many|some|every|any|airplane|flight))\b/i;
 
@@ -63,7 +75,7 @@ function statesClaimedIn(
   somethingWorked: boolean,
 ): string[] {
   const opened = OPENS_WITH_DONE_RE.test(sentence) || ONLY_DONE_RE.test(after);
-  return splitAssertionClauses(normalizeTextForTruthChecks(sentence)).flatMap(({ text, isQuestion }) => {
+  return splitAssertionClauses(withoutConditions(sentence, wanted.length > 0)).flatMap(({ text, isQuestion }) => {
     if (isQuestion || isHypotheticalClause(text) || ONLY_IF_SO_RE.test(text) || isHonestFailureOrNegation(text)) return [];
     const said = [...new Set(statesSaidToHold(text))].filter((state) => kindOfState(state) !== undefined);
     if (said.length === 0) return [];
@@ -151,8 +163,13 @@ export function unbackedStateIn(
   failed: readonly UnsettledFailure[],
 ): string | undefined {
   const wasSoBefore = tellsItWasSoBefore(normalizeTextForTruthChecks(sentence));
-  return statesClaimedIn(sentence, after, wantsChanged(request), verified.length > 0).find(
+  const wanted = wantsChanged(request);
+  const claimed = statesClaimedIn(sentence, after, wanted, verified.length > 0);
+  if (claimed.length === 0) return undefined;
+  const told = statesHeTells(request, wanted);
+  return claimed.find(
     (state) =>
+      !told.some((his) => backsState(his, state)) &&
       !failed.some(({ receipt, states }) =>
         states.some(
           (meant) =>

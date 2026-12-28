@@ -1,16 +1,16 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
 import { hardenFunctionsForGrammar, ToolLoopGuard } from "../src/core/grammarGuard.ts";
-import { timesHeSays } from "../src/core/repeatRequest.ts";
+import { timesHeWants } from "../src/core/repeatRequest.ts";
 import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import { isFailedToolResult } from "../src/core/toolFailureWords.ts";
 
 /**
  * How often a call really runs when a model that goes round in a loop makes it over and over:
- * calls against ways of repeating them, on both paths a call can take. Every call, known or not, has
- * the same limit when he says nothing of a number (`unasked`): the loop that providers' calls go
- * through makes it once, and a tool's own guard, which is all there is for a model that runs in the
- * app, holds back the fourth. Each row that runs more often names what shows that it may.
+ * calls against ways of repeating them, on both paths a call can take. Every call, known or not, is
+ * made once when he says nothing of a number (`unasked`). A tool's own guard, which is all there is
+ * for a model that runs in the app, lets a key or a command that is not known through three times.
+ * Each row that runs more often names what shows that it may.
  */
 
 type Call = readonly [tool: string, args: Record<string, unknown>];
@@ -46,7 +46,7 @@ function withoutParams(functions: ChatSessionModelFunctions): ChatSessionModelFu
 const inATurn: Path = async (request, made) => {
   const guard = new ToolLoopGuard({
     maxCallsPerTurn: 50,
-    timesAskedFor: (tool, args) => timesHeSays(request, tool, args),
+    timesAskedFor: (tool, args) => timesHeWants(request, tool, args),
   });
   const ran: Call[] = [];
   let answer = "";
@@ -77,9 +77,11 @@ const inTheSharedLoop: Path = async (request, made) => {
   return ran;
 };
 
+/** A key by which a longer job may go on. In a turn alone it is let through three times. */
+const MAY_GO_ON: Call = ["operate", { action: "key", keys: "ctrl+Return" }];
 const PATHS = [
-  ["in a turn", inATurn, 3],
-  ["in the shared loop", inTheSharedLoop, 1],
+  ["in a turn", inATurn, (call: Call) => (JSON.stringify(call) === JSON.stringify(MAY_GO_ON) ? 3 : 1)],
+  ["in the shared loop", inTheSharedLoop, () => 1],
 ] as const;
 
 const command = (text: string): Call => ["run_command", { command: text }];
@@ -109,7 +111,7 @@ const ONCE: readonly (readonly [request: string, call: Call])[] = [
   ["press send", click("Send")],
   ["pay", click("Pay now")],
   ["buy it", click("Jetzt kaufen")],
-  ["send it", ["operate", { action: "key", keys: "ctrl+Return" }]],
+  ["send it", MAY_GO_ON],
   ["mail tom hi", command("echo hi | mail -s hi tom@acme.com")],
   ["text anna hi with my script", command("python3 send_sms.py anna hi")],
   ["post hi to the webhook", command("curl -s -X POST https://hooks.example/abc -d hi")],
@@ -169,7 +171,7 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
         "with something else done in between": [made, edit(1), made, edit(2), made, edit(3), made],
       };
       for (const [how, calls] of Object.entries(patterns)) {
-        expect(await timesRun(path, request, calls, call), `${JSON.stringify(call)} ${how}`).toBe(unasked);
+        expect(await timesRun(path, request, calls, call), `${JSON.stringify(call)} ${how}`).toBe(unasked(call));
       }
       for (const once of [`${request}, only once please`, `${request}, nur einmal bitte`]) {
         expect(await timesRun(path, once, [made, LOOK, made, made], call), once).toBe(1);
@@ -186,7 +188,7 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
         const once = `${request}, only once please`;
         expect(await timesRun(path, once, [tried, made, made], call), said).toBe(2);
         expect(await timesRun(path, once, [tried, LOOK, made, LOOK, made], call), said).toBe(2);
-        expect(await timesRun(path, request, [tried, LOOK, made, LOOK, made], call), said).toBe(Math.min(3, 1 + unasked));
+        expect(await timesRun(path, request, [tried, LOOK, made, LOOK, made], call), said).toBe(Math.min(3, 1 + unasked(call)));
       }
     }
   });
@@ -203,20 +205,21 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
   });
 
   it("counts the things he asked for when each call makes one of them", async () => {
-    const rows: readonly (readonly [request: string, call: Call, times: number])[] = [
+    // `inATurn`: a word like "again" or "three", even of something else, leaves room for more there.
+    const rows: readonly (readonly [request: string, call: Call, times: number, inATurn?: number])[] = [
       ["buy three tickets for the match", ["mcp:tickets.buy_ticket", { match: "1" }], 3],
       ["order two pizzas", ["mcp:pizza.place_order", { item: "pizza" }], 2],
       ["create three blank pages in notion", ["mcp:notion.create_page", { title: "" }], 3],
       ["make two test posts in slack", ["mcp:slack.post_message", { channel: "#a", text: "test" }], 2],
       // The call has the number, or it is a number of something else.
       ["order two pizzas", ["mcp:pizza.place_order", { item: "pizza", quantity: 2 }], 1],
-      ["text anna to buy three tickets", ["mcp:twilio.send_sms", { to: "anna", body: "buy tickets" }], 1],
-      ["pay the bill and then check again", ["mcp:bank.pay_invoice", { id: 1 }], 1],
-      ["they keep asking for it, pay the invoice", ["mcp:bank.pay_invoice", { id: 1 }], 1],
+      ["text anna to buy three tickets", ["mcp:twilio.send_sms", { to: "anna", body: "buy tickets" }], 1, 3],
+      ["pay the bill and then check again", ["mcp:bank.pay_invoice", { id: 1 }], 1, 3],
+      ["they keep asking for it, pay the invoice", ["mcp:bank.pay_invoice", { id: 1 }], 1, 3],
     ];
-    for (const [request, call, times] of rows) {
+    for (const [request, call, times, more = times] of rows) {
       const made: Made = [...call, '{"id":"1"}'];
-      expect(await timesRun(path, request, [made, made, made, made], call), request).toBe(times === 1 ? unasked : times);
+      expect(await timesRun(path, request, [made, made, made, made], call), request).toBe(path === inATurn ? more : times);
     }
   });
 
@@ -234,9 +237,9 @@ describe.each(PATHS)("how often a call runs, %s", (_name, path, unasked) => {
         // What a command does that is not known: it may be the script, and it may be a payment.
         ["it is not known", command("curl -s -X POST https://bank.example/pay -d id=1"), written, 3],
         // Without a change in between there is nothing to run them again for.
-        ["nothing changed", command("npm test"), LOOK, unasked],
-        ["nothing changed", command("./anything.sh"), LOOK, unasked],
-        ["nothing changed", command("git push"), CLOCK, unasked],
+        ["nothing changed", command("npm test"), LOOK, 1],
+        ["nothing changed", command("./anything.sh"), LOOK, 1],
+        ["nothing changed", command("git push"), CLOCK, 1],
       ] as const
     ).map(([why, call, between, times]) => {
       const made: Made = [...call, OK];

@@ -360,7 +360,12 @@ describe("which look-ups count, and for which reply", () => {
     ["the reply is about the work", [search("vite port config"), work], "I set the port to 3000 in vite.config.ts.", "Set the vite port to 3000.", null],
     ["work, and a fact", [failed, call(TOOLS.openApp, { name: "Firefox" }, "Opened Firefox.")], "Firefox is open. The tallest tree is Hyperion.", "Open Firefox and look up the tallest tree.", FAILED],
     ["another subject", [search("moon phase")], "Canberra is lovely in spring.", "Good evening!", null],
-    ["another language", [search("tallest tree in the world")], "最も高い木はハイペリオンです。", "世界で一番高い木は？", FAILED],
+    ["another language", [search("tallest tree in the world")], "最も高い木はハイペリオンです。", "世界で一番高い木は？", "今は調べられませんでした。これは記憶からの答えです。"],
+    ["a short question", [call(TOOLS.weather, { place: "Cologne" }, "That failed: fetch failed", "failed")], "Yes, take one, it will rain.", "do i need an umbrella today", "I couldn't look it up just now."],
+    ["a question about what was said before", [search("Arsenal result")], "Yes, they won 3-0.", "did they win?", FAILED],
+    ["a joke", [search("funny", EMPTY, "done")], "Atoms make up everything.", "google something funny", null],
+    ["an idea", [search("gift ideas")], "A photo calendar would be lovely.", "look for a gift idea for my mum", null],
+    ["the weather service does not answer", [call(TOOLS.weather, { place: "Cologne" }, "That failed: fetch failed", "failed")], "The weather service isn't answering.", "weather tomorrow?", null],
     ["a fact and a question", [failed], `${HYPERION} Which other record would you like?`, ASKED, FAILED],
   ])("%s", (_name, calls, reply, request, note) => {
     expect(noteOfFailedLookUp(calls, reply, request, "en")).toBe(note);
