@@ -236,7 +236,7 @@ describe("Pre-v8 Audit Track 4: Docs, Setup Wizard Clarity & CLI First-Run UX (C
       hardwareProfile: profile16Gb,
     });
     const suits = openPage.text("wiz-hw-summary");
-    expect(suits).toMatch(/the middle brain suits it best\.$/);
+    expect(suits).toMatch(/the standard brain suits it best\.$/);
     expect(suits).not.toMatch(JARGON_RE);
     openPage.query("#wiz-more").setAttribute("open", "");
     expect(openPage.text("wiz-hw-fit-detail")).toBe("All of it fits on your graphics card.");

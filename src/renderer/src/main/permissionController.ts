@@ -258,6 +258,11 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   let lastPermissionKey: string | undefined;
   /** When the end of the question on show came into view; null while it has not. */
   let permissionReadAt: number | null = null;
+  /**
+   * How much of the question, from its top, has been on show without a gap: 0 to 1. A jump over a
+   * part (to the choices below it, or to a button the Tab key went to) does not count as reading.
+   */
+  let seenShare = 0;
   /** The size of the card then. */
   let sizeWhenRead = { width: 0, height: 0 };
   let activeDeclassification: { toolName: string; exactTarget: string; ttlMs: 120_000 } | null =
@@ -298,6 +303,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
    */
   function setRead(at: number | null): void {
     permissionReadAt = at;
+    if (at === null) seenShare = 0;
     permissionCard.dataset["read"] = at === null ? "no" : "yes";
     // Whether there is more below is not known before the card has its size.
     permissionDetailMore.hidden = true;
@@ -307,13 +313,36 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     }
   }
 
+  const endOfText = (): DOMRect =>
+    (permissionExact?.hidden === true ? permissionTitle : permissionDetail).getBoundingClientRect();
+
+  function seenDownTo(): number {
+    const { bottom } = permissionBody.getBoundingClientRect();
+    const box = deps.windowBox?.();
+    return box ? Math.min(bottom, box.y + box.height) : bottom;
+  }
+
   /** The end of the exact text is in view, or was scrolled past. */
   function isEndAbove(): boolean {
-    const end = (permissionExact?.hidden === true ? permissionTitle : permissionDetail).getBoundingClientRect();
-    const { top, bottom } = permissionBody.getBoundingClientRect();
-    const box = deps.windowBox?.();
-    const seenDownTo = box ? Math.min(bottom, box.y + box.height) : bottom;
-    return seenDownTo - top >= Math.min(ONE_LINE_PX, end.height) && end.bottom <= seenDownTo + 1;
+    const end = endOfText();
+    const { top } = permissionBody.getBoundingClientRect();
+    const down = seenDownTo();
+    return down - top >= Math.min(ONE_LINE_PX, end.height) && end.bottom <= down + 1;
+  }
+
+  /** Where the view begins and ends now, as shares of the question. */
+  function shareInView(): { from: number; to: number; length: number } {
+    const start = permissionBody.getBoundingClientRect().top - permissionBody.scrollTop;
+    const length = Math.max(1, endOfText().bottom - start);
+    return { from: permissionBody.scrollTop / length, to: (seenDownTo() - start) / length, length };
+  }
+
+  /** Adds what is in view to what was seen, unless something between the two was left out. */
+  function noteSeen(): boolean {
+    const { from, to, length } = shareInView();
+    if (from * length > seenShare * length + 1) return false;
+    seenShare = Math.max(seenShare, to);
+    return true;
   }
 
   /** What must stand still: sizes as laid out, which a card that is still flying in has already. */
@@ -350,7 +379,8 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (permissionReadAt !== null || shownPermissionId === null) return;
     // Laid out is not shown: her window may be hidden, or the card in a panel that is.
     if (document.visibilityState === "hidden" || permissionCard.checkVisibility?.() === false) return;
-    if (!isEndAbove()) {
+    const isWhole = noteSeen();
+    if (!isWhole || !isEndAbove()) {
       permissionDetailMore.hidden = false;
       return;
     }
@@ -368,18 +398,35 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     const { offsetWidth, offsetHeight } = permissionCard;
     const shrank =
       offsetHeight > 0 && (offsetHeight < sizeWhenRead.height || offsetWidth < sizeWhenRead.width);
-    if (permissionReadAt !== null && shrank && !isEndAbove()) setRead(null);
+    if (permissionReadAt !== null && shrank && !isEndAbove()) {
+      setRead(null);
+      seenShare = shareInView().from;
+    }
     lookForTheEnd();
   }
 
-  permissionBody.addEventListener("scroll", lookForTheEnd, { passive: true });
+  permissionBody.addEventListener(
+    "scroll",
+    () => {
+      if (permissionReadAt === null && document.visibilityState !== "hidden" && deps.isWindowGrowing?.() !== true) {
+        noteSeen();
+      }
+      lookForTheEnd();
+    },
+    { passive: true },
+  );
   document.addEventListener("visibilitychange", lookForTheEnd);
   const cardSize = new ResizeObserver(onCardResized);
   cardSize.observe(permissionCard);
   cardSize.observe(permissionBody);
   permissionDetailMore.addEventListener("click", () => {
+    const { from, length } = shareInView();
+    // One page further, or back to where he had read to.
+    const isPast = from > seenShare;
     permissionBody.scrollBy({
-      top: Math.max(40, permissionBody.clientHeight * 0.85),
+      top: isPast
+        ? (seenShare - from) * length - ONE_LINE_PX
+        : Math.max(40, permissionBody.clientHeight * 0.85),
       behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
     });
   });

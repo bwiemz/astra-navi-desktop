@@ -344,7 +344,7 @@ describe("Settings: set-up on a new install", () => {
         freeVramBytes: 23 * 1024 ** 3,
       },
     });
-    expect(settings.text("wiz-hw-summary")).toContain("the middle brain suits it best");
+    expect(settings.text("wiz-hw-summary")).toContain("the standard brain suits it best");
     expect(settings.isShown("wiz-early-row")).toBe(true);
     expect(settings.input("wiz-early").checked).toBe(false);
     expect(settings.text("wiz-early-text")).toContain("(2.7 GB more)");

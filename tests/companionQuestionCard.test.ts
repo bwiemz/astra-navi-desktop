@@ -158,6 +158,45 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     expect(answers(companion)).toEqual([["q1", "allow"]]);
   });
 
+  it("counts no part that was jumped over, and leads back to it", async () => {
+    const companion = await open();
+    const body = companion.byId("permission-body");
+    const rect = (top: number, height: number) => new companion.window.DOMRect(0, top, 300, height);
+    // A view of 300 px on a text of 1,000 px, with the choices below it.
+    let at = 0;
+    Object.defineProperty(body, "clientHeight", { get: () => 300 });
+    Object.defineProperty(body, "scrollTop", { get: () => at, set: (to: number) => (at = to) });
+    body.getBoundingClientRect = () => rect(0, 300);
+    companion.byId("permission-detail").getBoundingClientRect = () => rect(-at, 1000);
+    body.scrollBy = ((by: { top: number }) => void (at += by.top)) as typeof body.scrollBy;
+    const scrollTo = async (to: number): Promise<void> => {
+      at = to;
+      companion.fire("permission-body", "scroll");
+      await frames(companion, 5);
+    };
+    await ask(companion, question("q1"));
+    await untilLooked(companion);
+    // "More choices" brings the choices into view, and the end of the text with them.
+    companion.byId("permission-choices").scrollIntoView = () => void (at = 800);
+    companion.click("permission-choices-toggle");
+    await scrollTo(800);
+    expect(readState(companion)).toBe("no");
+    expect(companion.byId("permission-session").getAttribute("aria-disabled")).toBe("true");
+    now += 5_000;
+    press(companion, "permission-session");
+    expect(answers(companion)).toEqual([]);
+    // The hint leads back to where the reading stopped, and from there page by page to the end.
+    companion.click("permission-detail-more");
+    expect(at).toBeGreaterThan(200);
+    expect(at).toBeLessThanOrEqual(300);
+    await scrollTo(at);
+    for (let i = 0; i < 4 && readState(companion) === "no"; i += 1) {
+      companion.click("permission-detail-more");
+      await scrollTo(at);
+    }
+    expect(readState(companion)).toBe("yes");
+  });
+
   it("stays read once it was read, and locks again for the next question", async () => {
     const companion = await open();
     await ask(companion, question("q1"));

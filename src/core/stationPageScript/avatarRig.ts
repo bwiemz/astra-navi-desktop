@@ -414,6 +414,7 @@ export const STATION_SCRIPT_AVATAR_RIG = String.raw`  // ----- her drawn portrai
     setWords(mood, words);
     setWords(pocketExpression, words);
     setWords(arMoodPill, words);
+    setWords(byId("her-where"), isLost() ? "Your PC may be off or asleep." : "She's here, on your PC.");
     var place = herPlace();
     if (place && her.parentNode !== byId(place)) byId(place).appendChild(her);
     putPicture(mark, markDrawn, talkView.hidden ? "" : "face-" + face, "");

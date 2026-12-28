@@ -103,6 +103,19 @@ function whenSeen(mark: HTMLElement, then: () => void): void {
   watch.observe(mark);
 }
 
+/** One page further, never past something: what was jumped over was not read. */
+function scrollOnePage(card: HTMLElement, foot: HTMLElement): void {
+  let scroller = card.parentElement;
+  while (
+    scroller &&
+    !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY))
+  ) {
+    scroller = scroller.parentElement;
+  }
+  const on = scroller ?? document.documentElement;
+  on.scrollBy?.({ top: Math.max(40, (on.clientHeight - foot.offsetHeight) * 0.8), behavior: "smooth" });
+}
+
 export function createQuestionCard(
   question: Question,
   answer: (allowed: boolean) => Promise<{ ok: boolean; message: string }>,
@@ -164,7 +177,7 @@ export function createQuestionCard(
     allow.removeAttribute("aria-disabled");
     allow.className = facts.undo.tone === "final" ? "btn btn-final" : "btn btn-main";
   });
-  more.addEventListener("click", () => end.scrollIntoView?.({ block: "end" }));
+  more.addEventListener("click", () => scrollOnePage(root, foot));
 
   const give = (allowed: boolean): void => {
     answered = true;

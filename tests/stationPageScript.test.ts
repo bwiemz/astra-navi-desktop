@@ -345,7 +345,7 @@ function openPage(options: {
     createElement: (tag: string) => {
       const made = new FakeElement(tag);
       made.clientHeight = 400;
-      made.box = { left: 0, top: 0, right: 400, bottom: tag === "pre" ? page.commandEnds : 800 };
+      made.box = { left: 0, top: 0, right: 400, bottom: tag === "pre" || tag === "p" ? page.commandEnds : 800 };
       return made;
     },
     createTextNode: (text: string) => {
@@ -1506,8 +1506,11 @@ describe("a mission's step, asked on the station page", () => {
 
     // Scrolled halfway: still not the end of it.
     const view = within(root, "ask-body");
-    const end = within(root, "exact").children[1];
-    if (!end) throw new Error("the question shows no command");
+    const command = within(root, "exact").children[1];
+    if (!command) throw new Error("the question shows no command");
+    // Her own words come last: the end of the command alone is not the end of the question.
+    command.box = { ...command.box, bottom: 600 };
+    const end = within(root, "her-words");
     end.box = { ...end.box, bottom: 802 };
     view.scrollTop = 300;
     view.fire("scroll");
@@ -1681,8 +1684,7 @@ describe("a mission's step, asked on the station page", () => {
     const root = theCard(page);
     expect(root.dataset["read"]).toBe("no");
     page.byId("menu-open").click();
-    const end = within(root, "exact").children[1];
-    if (!end) throw new Error("the question shows no command");
+    const end = within(root, "her-words");
     end.box = { ...end.box, bottom: 790 };
     page.byId("beside").fire("scroll");
     await vi.advanceTimersByTimeAsync(60_000);
@@ -1710,8 +1712,7 @@ describe("a mission's step, asked on the station page", () => {
     await say(page, { type: "approval", card: card() });
     page.byId("camera-open").click();
     const view = within(theCard(page), "ask-body");
-    const end = within(theCard(page), "exact").children[1];
-    if (!end) throw new Error("the question shows no command");
+    const end = within(theCard(page), "her-words");
     end.box = { ...end.box, bottom: 790 };
     view.fire("scroll");
     await vi.advanceTimersByTimeAsync(5000);

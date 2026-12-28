@@ -139,43 +139,43 @@ export function mountScrapbookTimelinePanel(
 
   const card = el("div", "p3-card");
   const head = el("div", "p3-card-head");
-  head.append(el("h3", "p3-title", "Shared Scrapbook & Passive Episode Timeline"));
+  head.append(el("h3", "p3-title", "Your days together"));
   const badgeRow = el("div", "p3-badge-row");
-  const dayBadge = el("span", "p3-badge p3-badge-info", "Day 1 aboard");
-  const privacyBadge = el("span", "p3-badge p3-badge-ok", "Local-only · Sealed");
+  const dayBadge = el("span", "p3-badge p3-badge-info", "Day 1 together");
+  const privacyBadge = el("span", "p3-badge p3-badge-ok", "Only on this PC");
   badgeRow.append(dayBadge, privacyBadge);
   head.append(badgeRow);
 
   const lead = el(
     "p",
     "p3-note",
-    "Browse Shared Scrapbook milestones (daysTogether & deck_log) alongside local-only passive episodes. Filter by keyword or kind, delete individual milestones, or wipe today's episodes in one click.",
+    "Milestones, what she wrote in her log, and what you did on this PC while she may know it. Search it, delete one entry, or let her forget today.",
   );
 
   const lockBanner = el(
     "p",
     "p3-banner p3-banner-danger",
-    "Data vault is locked — timeline writes and Forget actions are disabled fail-closed until unlocked.",
+    "Her memories are locked. Until you unlock them, nothing here can be changed or forgotten.",
   );
   lockBanner.hidden = true;
 
   const summaryBar = el("div", "p3-metrics-grid");
   const daysMetric = el("div", "p3-metric");
-  daysMetric.append(el("span", "p3-metric-label", "Days Together"));
+  daysMetric.append(el("span", "p3-metric-label", "Days together"));
   const daysMetricVal = el("span", "p3-metric-value", "Day 1");
   const daysMetricDetail = el("span", "p3-metric-detail", "Next milestone: Day 7");
   daysMetric.append(daysMetricVal, daysMetricDetail);
 
   const scrapbookMetric = el("div", "p3-metric");
-  scrapbookMetric.append(el("span", "p3-metric-label", "Scrapbook Milestones"));
+  scrapbookMetric.append(el("span", "p3-metric-label", "Milestones"));
   const scrapbookMetricVal = el("span", "p3-metric-value", "0");
-  const scrapbookMetricDetail = el("span", "p3-metric-detail", "deck_log & round-number days");
+  const scrapbookMetricDetail = el("span", "p3-metric-detail", "Round days and her log");
   scrapbookMetric.append(scrapbookMetricVal, scrapbookMetricDetail);
 
   const episodeMetric = el("div", "p3-metric");
-  episodeMetric.append(el("span", "p3-metric-label", "Passive Episodes"));
+  episodeMetric.append(el("span", "p3-metric-label", "What you did on this PC"));
   const episodeMetricVal = el("span", "p3-metric-value", "0");
-  const episodeMetricDetail = el("span", "p3-metric-detail", "Unsynced local SQLite");
+  const episodeMetricDetail = el("span", "p3-metric-detail", "Never leaves this PC");
   episodeMetric.append(episodeMetricVal, episodeMetricDetail);
 
   summaryBar.append(daysMetric, scrapbookMetric, episodeMetric);
@@ -184,18 +184,18 @@ export function mountScrapbookTimelinePanel(
   const searchInput = el("input", "p3-input");
   searchInput.type = "search";
   searchInput.id = "cc-p3-scrapbook-search";
-  searchInput.placeholder = "Search milestones, deck_log, apps, or episode summaries…";
-  searchInput.setAttribute("aria-label", "Search scrapbook and passive episodes");
+  searchInput.placeholder = "Search your days";
+  searchInput.setAttribute("aria-label", "Search your days");
 
   const kindSelect = el("select", "p3-select");
   kindSelect.id = "cc-p3-scrapbook-filter";
-  kindSelect.setAttribute("aria-label", "Filter timeline kind");
+  kindSelect.setAttribute("aria-label", "Show only");
   const filterChoices: readonly [TimelineFilterKind, string][] = [
-    ["all", "All timeline entries"],
-    ["milestone", "Milestones & anniversaries"],
-    ["deck_log", "Deck log entries"],
-    ["ritual", "Daily rituals"],
-    ["passive", "Passive episodes"],
+    ["all", "Everything"],
+    ["milestone", "Milestones"],
+    ["deck_log", "Her log"],
+    ["ritual", "Daily moments"],
+    ["passive", "What you did on this PC"],
   ];
   for (const [value, label] of filterChoices) {
     const opt = el("option", undefined, label);
@@ -203,7 +203,7 @@ export function mountScrapbookTimelinePanel(
     kindSelect.append(opt);
   }
 
-  const refreshBtn = el("button", "quiet", "Load Timeline");
+  const refreshBtn = el("button", "quiet", "Show them");
   refreshBtn.type = "button";
   refreshBtn.id = "cc-p3-scrapbook-refresh";
   filterBar.append(searchInput, kindSelect, refreshBtn);
@@ -257,7 +257,7 @@ export function mountScrapbookTimelinePanel(
         kind: entry.kind,
         title: entry.title,
         summary: entry.summary,
-        meta: `Day ${entry.dayNumber} · ${entry.kind} · local-only`,
+        meta: `Day ${entry.dayNumber} · ${entry.kind} · only on this PC`,
         deletableScrapbookId: entry.id,
       });
     }
@@ -271,7 +271,7 @@ export function mountScrapbookTimelinePanel(
         kind: ep.kind,
         title: ep.activeApp ? `${ep.activeApp} (${ep.kind})` : String(ep.kind),
         summary: ep.summary,
-        meta: `${ep.contextBucket} · local-only`,
+        meta: `${ep.contextBucket} · only on this PC`,
       });
     }
 
@@ -495,15 +495,15 @@ export function mountScrapbookTimelinePanel(
     lockBanner.hidden = !encryptionLocked;
     forgetTodayBtn.disabled = encryptionLocked || !bridge.forgetEpisodicToday;
     forgetHourBtn.disabled = encryptionLocked || !bridge.forgetEpisodicLastHour;
-    refreshBtn.textContent = hasLoadedOnce ? "Refresh Timeline" : "Load Timeline";
+    refreshBtn.textContent = hasLoadedOnce ? "Look again" : "Show them";
 
     const nextMile = nextMilestoneDay(daysTogether);
-    dayBadge.textContent = `Day ${daysTogether} aboard`;
+    dayBadge.textContent = `Day ${daysTogether} together`;
     daysMetricVal.textContent = `Day ${daysTogether}`;
     daysMetricDetail.textContent =
       nextMile !== null
-        ? `Next milestone: Day ${nextMile} · ${openLoopsCount} open loop(s)`
-        : `${openLoopsCount} active open loop(s)`;
+        ? `Next milestone: day ${nextMile}. Unfinished matters: ${openLoopsCount}`
+        : `Unfinished matters: ${openLoopsCount}`;
 
     scrapbookMetricVal.textContent = String(scrapbookEntries.length);
     episodeMetricVal.textContent = String(passiveEpisodes.length);
@@ -517,10 +517,10 @@ export function mountScrapbookTimelinePanel(
     if (filtered.length === 0) {
       const emptyMsg =
         !hasLoadedOnce && allItems.length === 0
-          ? 'Click "Load Timeline" to inspect Shared Scrapbook milestones and passive episodes.'
+          ? 'Press "Show them" to see your days together.'
           : searchQuery.trim() || filterKind !== "all"
-            ? "No timeline entries match the current search or filter."
-            : "No scrapbook milestones or passive episodes recorded yet.";
+            ? "Nothing matches what you are looking for."
+            : "Nothing is kept here yet.";
       list.append(el("li", "p3-note", emptyMsg));
       return;
     }
@@ -555,13 +555,13 @@ export function mountScrapbookTimelinePanel(
               applyRitualsView(res.view);
               statusLine.className = "p3-status p3-status-ok";
               statusLine.textContent = res.deleted
-                ? "Deleted scrapbook milestone."
-                : "Scrapbook milestone was already removed.";
+                ? "Deleted."
+                : "That one was already gone.";
               render();
             })
             .catch((err: unknown) => {
               statusLine.className = "p3-status p3-status-error";
-              statusLine.textContent = errorMessage(err, "Could not delete scrapbook milestone.");
+              statusLine.textContent = errorMessage(err, "That could not be deleted.");
               delBtn.disabled = encryptionLocked;
             });
         });
@@ -588,7 +588,7 @@ export function mountScrapbookTimelinePanel(
           const view = await bridge.getDailyRituals();
           applyRitualsView(view);
         } catch (err: unknown) {
-          errors.push(errorMessage(err, "Scrapbook unavailable"));
+          errors.push(errorMessage(err, "Her scrapbook can't be read right now"));
         }
       }
       if (listEpisodesFn) {
@@ -596,7 +596,7 @@ export function mountScrapbookTimelinePanel(
           const eps = await listEpisodesFn({ limit: 50 });
           passiveEpisodes = Array.isArray(eps) ? [...eps] : [];
         } catch (err: unknown) {
-          errors.push(errorMessage(err, "Passive episodes unavailable"));
+          errors.push(errorMessage(err, "What you did on this PC can't be read right now"));
         }
       }
       hasLoadedOnce = true;
@@ -605,7 +605,7 @@ export function mountScrapbookTimelinePanel(
         statusLine.textContent = errors.join(" · ");
       } else {
         statusLine.className = "p3-status p3-status-ok";
-        statusLine.textContent = `Loaded ${scrapbookEntries.length} scrapbook entry(ies) and ${passiveEpisodes.length} passive episode(s).`;
+        statusLine.textContent = `Milestones and log: ${scrapbookEntries.length}. What you did on this PC: ${passiveEpisodes.length}.`;
       }
     } finally {
       refreshBtn.disabled = false;
@@ -650,7 +650,7 @@ export function mountScrapbookTimelinePanel(
           });
         }
         statusLine.className = "p3-status p3-status-ok";
-        statusLine.textContent = `Forgot ${res.deleted} episode(s) since ${res.sinceIso}.`;
+        statusLine.textContent = `Forgotten: ${res.deleted} from today.`;
         render();
         void loadStories();
       })
@@ -677,7 +677,7 @@ export function mountScrapbookTimelinePanel(
           });
         }
         statusLine.className = "p3-status p3-status-ok";
-        statusLine.textContent = `Forgot ${res.deleted} episode(s) from the last hour.`;
+        statusLine.textContent = `Forgotten: ${res.deleted} from the last hour.`;
         render();
         void loadStories();
       })

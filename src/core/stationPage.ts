@@ -376,7 +376,7 @@ function herSheet(): string {
   <div class="sheet-body" tabindex="0">
     <section class="her-page" id="pocket-stage" data-mood="neutral" data-expression="calm" data-posture="neutral" data-mode="2d" aria-label="How she is">
       <div class="her-slot" id="her-slot-page"></div>
-      <div class="her-name"><h2 id="pocket-expression" tabindex="-1">Astra is here</h2><p>She's here, on your PC.</p></div>
+      <div class="her-name"><h2 id="pocket-expression" tabindex="-1">Astra is here</h2><p id="her-where">She's here, on your PC.</p></div>
       <ul class="rows">
         <li>${goRow("her-tasks", "tasks", "What she's doing", sub("Nothing right now", "pocket-status"))}</li>
         <li>${toggleRow("quiet-switch", "moon", "Quiet time", sub("", "pocket-dnd"))}<p class="note" id="quiet-note" role="status"></p></li>
@@ -522,7 +522,7 @@ function wordsSheets(): string {
   ${sheetHead("What stays private", "privacy-title", "Back to settings")}
   <div class="sheet-body" tabindex="0">
     <p>What you write here goes to your own PC, and nowhere else on the way. This page keeps no copy of the talk; only a message that waits to be sent stays on the phone until it is out.</p>
-    <p>What she asks you about in a conversation is asked at the PC only, and from here she will not look at the PC's screen or listen to it. When a mission reaches a step that needs your yes, it is shown here and you can answer it; a step that touches where passwords or keys are kept is asked at the PC only.</p>
+    <p>What she asks you about in a conversation is asked at the PC only, and from here she will not look at the PC's screen or listen to it. When a task reaches a step that needs your yes, it is shown here and you can answer it; a step that touches where passwords or keys are kept is asked at the PC only.</p>
     <p>Your microphone and your camera are used only after you tap their button.</p>
   </div>
   <div></div>

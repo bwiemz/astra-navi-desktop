@@ -193,9 +193,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     box.appendChild(piece("span", "exact-label", String(exact.label)));
     var pre = document.createElement("pre");
     wordsInto(pre, String(exact.text));
-    pre.setAttribute("data-end", "");
-    box.appendChild(pre);
-    view.appendChild(box);
+    // What the app has to say about it comes before it, as in every other window.
     (Array.isArray(facts.warnings) ? facts.warnings : []).forEach(function (words) {
       view.appendChild(piece("p", "ask-warnings", String(words)));
     });
@@ -203,7 +201,14 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     (Array.isArray(facts.reasons) ? facts.reasons : []).forEach(function (words) {
       view.appendChild(piece("p", "ask-reason", String(words)));
     });
-    if (facts.herWords) view.appendChild(piece("p", "her-words", "She says: " + String(facts.herWords)));
+    box.appendChild(pre);
+    view.appendChild(box);
+    var end = pre;
+    if (facts.herWords) {
+      end = piece("p", "her-words", "She says: " + String(facts.herWords));
+      view.appendChild(end);
+    }
+    end.setAttribute("data-end", "");
     root.appendChild(view);
 
     var answers = piece("footer", "ask-foot", "");
@@ -230,7 +235,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     root.appendChild(answers);
 
     var card = {
-      root: root, face: face, drawn: drawn, heading: heading, view: view, end: pre, many: many, note: note,
+      root: root, face: face, drawn: drawn, heading: heading, view: view, end: end, many: many, note: note,
       allow: allow, deny: deny, answers: answers, later: later,
       title: given.title, pcOnly: Boolean(given.pcOnly), send: given.send, words: given.done,
       read: false, readAt: 0, shownAt: 0, busy: false, done: false, known: false

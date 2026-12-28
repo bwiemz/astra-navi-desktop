@@ -300,6 +300,8 @@ export function wireControlCenterTabs(options: {
       button.setAttribute("aria-selected", String(selected));
       button.classList.toggle("is-active", selected);
       button.tabIndex = selected ? 0 : -1;
+      // In a narrow window the pages are a strip that can be longer than the window.
+      if (selected) button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   };
 

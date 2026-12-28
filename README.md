@@ -9,12 +9,12 @@ Astra Navi talks with you by text or natural voice, remembers what you tell her,
 files, notes, reminders, and daily tasks, and connects to your phone — all **without an account, a
 subscription, or sending your private life to the cloud**.
 
-[![Watch the Astra Navi Desktop live demo](docs/media/astra-navi-demo.gif)](docs/media/astra-navi-demo.mp4)
+[![A short tour of Astra Navi Desktop](docs/media/astra-navi-demo.gif)](docs/media/astra-navi-demo.mp4)
 
-*Click the preview above for the full HD video
-([docs/media/astra-navi-demo.mp4](docs/media/astra-navi-demo.mp4)) — showing Guided Setup with the
-Small brain (~2.7 GB, ~4 min download at 100 Mbps), Settings comfort modes, and a finished everyday
-task (saving a grocery list with the ask-first preview card and one-click Undo).*
+*Click the picture for the full HD clip
+([docs/media/astra-navi-demo.mp4](docs/media/astra-navi-demo.mp4)): set-up in four short steps, how
+much she may do, her memory, and an everyday task (saving a grocery list: she asks first, and you
+can undo it). It shows the app's own windows with example data.*
 
 ---
 

@@ -807,7 +807,7 @@ b {
   background: var(--surface);
 }
 .strip > div {
-  flex: 1 1 11em;
+  flex: 1 1 7.5em;
   min-width: 0;
   padding: 4px 0;
   line-height: 1.35;
@@ -828,6 +828,10 @@ b {
 }
 .strip .btn {
   padding-inline: 16px;
+}
+/* The one that puts it away stays at the right, also when large letters move it to a line of its own. */
+.strip > .icon-btn:last-child {
+  margin-left: auto;
 }
 /* Listening: takes the whole foot, in her colour. */
 .hearing {

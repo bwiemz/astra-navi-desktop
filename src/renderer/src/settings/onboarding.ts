@@ -377,7 +377,7 @@ function lookForHerBrain(): void {
 
 const TIER_WORDS: Readonly<Record<string, string>> = {
   small: "the small brain",
-  standard: "the middle brain",
+  standard: "the standard brain",
   large: "the large brain",
   xl: "the extra large brain",
 };

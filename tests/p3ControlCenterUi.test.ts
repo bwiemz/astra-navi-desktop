@@ -916,7 +916,7 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     expect(root.querySelector("script")).toBeNull();
     expect(root.querySelector("img")).toBeNull();
     expect(root.textContent).toContain("Day 30");
-    expect(root.textContent).toContain("Next milestone: Day 60");
+    expect(root.textContent).toContain("Next milestone: day 60");
     expect(root.textContent).toContain(xssTitle);
     expect(root.textContent).toContain("Shipped Phase 2");
     expect(root.textContent).toContain("Edited Phase 3 UI <script>evil()</script>");
@@ -951,7 +951,7 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     forgetTodayBtn?.dispatchEvent(new activeSandbox.window.Event("click"));
     await flushMicrotasks();
     expect(bridge.forgetEpisodicToday).toHaveBeenCalledWith(true);
-    expect(root.textContent).toContain("Forgot 4 episode(s)");
+    expect(root.textContent).toContain("Forgotten: 4 from today.");
     expect(root.textContent).not.toContain("Edited Phase 3 UI");
     expect(root.textContent).toContain("Ran offline test suite");
 
