@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { endLeftHelpers, endsWithTheApp } from "./helperLifeline.ts";
 import { loadSharp } from "./lazySharp.ts";
 import type { VisionSpawnArbitrationDecision } from "./resourceGovernor.ts";
+import { SharedStart } from "./sharedStart.ts";
 import {
   allocateLoopbackPort,
   buildLlamaServerEnvImpl,
@@ -492,9 +493,8 @@ export class LlamaVisionSidecar implements VisionDescriber {
   private runningApiKey: string | null = null;
   private runningKey: string | null = null;
   private runningOneSlot = false;
-  private starting: Promise<VisionConnection | null> | null = null;
+  private readonly start = new SharedStart<VisionConnection | null>();
   private readonly turns = new TurnQueue();
-  private bootAbort: AbortController | null = null;
   private inFlightRequests = 0;
   private inFlightWaiters: (() => void)[] = [];
   private disposeGeneration = 0;
@@ -538,7 +538,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
    * cleanly to `0 MiB` without tripping failure backoff.
    */
   async unloadForGameMode(): Promise<void> {
-    if (!this.child && !this.starting) return;
+    if (!this.child && !this.start.isRunning) return;
     await this.dispose();
   }
 
@@ -749,127 +749,106 @@ export class LlamaVisionSidecar implements VisionDescriber {
       };
     }
 
-    if (this.starting) return this.starting;
-
-    const boot = (async (): Promise<VisionConnection | null> => {
+    const boot = async (given: AbortSignal): Promise<VisionConnection | null> => {
       // Capture disposeGeneration BEFORE stopping the previous child so an external dispose()
       // arriving during restart teardown is never lost, and an internal restart never looks like
       // a deliberate shutdown to `describeImage()`.
       const gen = this.disposeGeneration;
-      const bootAbort = new AbortController();
-      this.bootAbort = bootAbort;
-      const isDisposed = (): boolean => this.disposeGeneration !== gen || bootAbort.signal.aborted;
-      const effectiveSignal = signal
-        ? AbortSignal.any([signal, bootAbort.signal])
-        : bootAbort.signal;
+      const isDisposed = (): boolean => this.disposeGeneration !== gen || given.aborted;
 
-      try {
-        if (this.child) await this.stopCurrentChild();
-        if (isDisposed() || signal?.aborted) return null;
+      if (this.child) await this.stopCurrentChild();
+      if (isDisposed()) return null;
 
-        await this.ensurePinnedFiles(st.modelPath, mmprojPath);
-        if (isDisposed() || signal?.aborted) return null;
+      await this.ensurePinnedFiles(st.modelPath, mmprojPath);
+      if (isDisposed()) return null;
 
-        await endLeftHelpers();
-        await this.opts.beforeSpawn?.().catch(() => undefined);
-        if (isDisposed() || signal?.aborted) return null;
+      await endLeftHelpers();
+      await this.opts.beforeSpawn?.().catch(() => undefined);
+      if (isDisposed()) return null;
 
-        const gpuLayers = await this.chooseGpuLayers(st.modelPath, mmprojPath, st.modelSource);
-        if (isDisposed() || signal?.aborted) return null;
+      const gpuLayers = await this.chooseGpuLayers(st.modelPath, mmprojPath, st.modelSource);
+      if (isDisposed()) return null;
 
-        const serverFlags =
-          (await this.opts.probeServerFlags?.(binaryPath).catch(() => null)) ?? null;
-        if (isDisposed() || signal?.aborted) return null;
-        const oneSlot = serverFlags?.parallel === true;
+      const serverFlags =
+        (await this.opts.probeServerFlags?.(binaryPath).catch(() => null)) ?? null;
+      if (isDisposed()) return null;
+      const oneSlot = serverFlags?.parallel === true;
 
-        const key = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0${gpuLayers}${flagSuffix}`;
-        const port = await allocateLoopbackPort();
-        if (isDisposed() || signal?.aborted) return null;
+      const key = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0${gpuLayers}${flagSuffix}`;
+      const port = await allocateLoopbackPort();
+      if (isDisposed()) return null;
 
-        const apiKey = randomBytes(24).toString("hex");
-        const baseUrl = `http://127.0.0.1:${port}`;
-        const args = buildLlamaVisionServerArgs({
-          modelPath: st.modelPath,
-          mmprojPath,
-          port,
-          apiKey,
-          gpuLayers,
-          ctxSize: 4096,
-          enableMtp,
-          cpuMoeLayers: normalizedCpuMoe > 0 ? normalizedCpuMoe : null,
-          serverFlags,
-        });
-        // Per-spawn local stderr tail so concurrent/restarted processes never clobber each other's diagnostics.
-        let stderrTail = "";
-        let spawnError: Error | null = null;
-        const child = endsWithTheApp(
-          spawn(binaryPath, args, {
-            stdio: ["ignore", "ignore", "pipe"],
-            shell: false,
-            windowsHide: true,
-            env: buildLlamaServerEnv(binaryPath, gpuLayers),
-          }),
-        );
-        if (isDisposed() || signal?.aborted) {
-          await this.terminateChild(child);
-          return null;
+      const apiKey = randomBytes(24).toString("hex");
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const args = buildLlamaVisionServerArgs({
+        modelPath: st.modelPath,
+        mmprojPath,
+        port,
+        apiKey,
+        gpuLayers,
+        ctxSize: 4096,
+        enableMtp,
+        cpuMoeLayers: normalizedCpuMoe > 0 ? normalizedCpuMoe : null,
+        serverFlags,
+      });
+      // Per-spawn local stderr tail so concurrent/restarted processes never clobber each other's diagnostics.
+      let stderrTail = "";
+      let spawnError: Error | null = null;
+      const child = endsWithTheApp(
+        spawn(binaryPath, args, {
+          stdio: ["ignore", "ignore", "pipe"],
+          shell: false,
+          windowsHide: true,
+          env: buildLlamaServerEnv(binaryPath, gpuLayers),
+        }),
+      );
+      if (isDisposed()) {
+        await this.terminateChild(child);
+        return null;
+      }
+      this.child = child;
+      this.runningBaseUrl = baseUrl;
+      this.runningApiKey = apiKey;
+      this.runningKey = key;
+      this.runningOneSlot = oneSlot;
+      // Continuously drain stderr into a bounded per-process tail buffer so llama-server never stalls on a full OS pipe.
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        stderrTail = (stderrTail + chunk).slice(-MAX_STDERR_TAIL_CHARS);
+      });
+      // Always catch spawn errors (e.g. ENOENT / EACCES) so a bad binary path never crashes Electron.
+      child.on("error", (err: Error) => {
+        spawnError = err;
+        if (this.child === child) {
+          this.clearIdleTimer();
+          this.child = null;
+          this.runningBaseUrl = null;
+          this.runningApiKey = null;
+          this.runningKey = null;
+          void this.opts.resourceGovernor?.releaseSlot("vision");
         }
-        this.child = child;
-        this.runningBaseUrl = baseUrl;
-        this.runningApiKey = apiKey;
-        this.runningKey = key;
-        this.runningOneSlot = oneSlot;
-        // Continuously drain stderr into a bounded per-process tail buffer so llama-server never stalls on a full OS pipe.
-        child.stderr?.setEncoding("utf8");
-        child.stderr?.on("data", (chunk: string) => {
-          stderrTail = (stderrTail + chunk).slice(-MAX_STDERR_TAIL_CHARS);
-        });
-        // Always catch spawn errors (e.g. ENOENT / EACCES) so a bad binary path never crashes Electron.
-        child.on("error", (err: Error) => {
-          spawnError = err;
-          if (this.child === child) {
-            this.clearIdleTimer();
-            this.child = null;
-            this.runningBaseUrl = null;
-            this.runningApiKey = null;
-            this.runningKey = null;
-            void this.opts.resourceGovernor?.releaseSlot("vision");
-          }
-        });
-        child.once("exit", () => {
-          if (this.child === child) {
-            this.clearIdleTimer();
-            this.child = null;
-            this.runningBaseUrl = null;
-            this.runningApiKey = null;
-            this.runningKey = null;
-            void this.opts.resourceGovernor?.releaseSlot("vision");
-          }
-        });
-        try {
-          await this.waitForHealth(
-            baseUrl,
-            apiKey,
-            () => spawnError,
-            () => stderrTail,
-            () => this.child === child,
-            isDisposed,
-            effectiveSignal,
-          );
-          if (isDisposed()) {
-            if (this.child === child) {
-              this.child = null;
-              this.runningBaseUrl = null;
-              this.runningApiKey = null;
-              this.runningKey = null;
-            }
-            await this.terminateChild(child);
-            await this.opts.resourceGovernor?.releaseSlot("vision");
-            return null;
-          }
-          this.scheduleIdleUnload();
-          return { baseUrl, apiKey, oneSlot };
-        } catch (err) {
+      });
+      child.once("exit", () => {
+        if (this.child === child) {
+          this.clearIdleTimer();
+          this.child = null;
+          this.runningBaseUrl = null;
+          this.runningApiKey = null;
+          this.runningKey = null;
+          void this.opts.resourceGovernor?.releaseSlot("vision");
+        }
+      });
+      try {
+        await this.waitForHealth(
+          baseUrl,
+          apiKey,
+          () => spawnError,
+          () => stderrTail,
+          () => this.child === child,
+          isDisposed,
+          given,
+        );
+        if (isDisposed()) {
           if (this.child === child) {
             this.child = null;
             this.runningBaseUrl = null;
@@ -878,22 +857,26 @@ export class LlamaVisionSidecar implements VisionDescriber {
           }
           await this.terminateChild(child);
           await this.opts.resourceGovernor?.releaseSlot("vision");
-          if (err instanceof SidecarDisposedError || isDisposed()) {
-            return null;
-          }
-          throw err;
+          return null;
         }
-      } finally {
-        if (this.bootAbort === bootAbort) this.bootAbort = null;
+        this.scheduleIdleUnload();
+        return { baseUrl, apiKey, oneSlot };
+      } catch (err) {
+        if (this.child === child) {
+          this.child = null;
+          this.runningBaseUrl = null;
+          this.runningApiKey = null;
+          this.runningKey = null;
+        }
+        await this.terminateChild(child);
+        await this.opts.resourceGovernor?.releaseSlot("vision");
+        if (err instanceof SidecarDisposedError || isDisposed()) {
+          return null;
+        }
+        throw err;
       }
-    })();
-
-    this.starting = boot;
-    try {
-      return await boot;
-    } finally {
-      if (this.starting === boot) this.starting = null;
-    }
+    };
+    return this.start.join(boot, signal);
   }
 
   /**
@@ -1139,8 +1122,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
   async dispose(): Promise<void> {
     this.disposeGeneration += 1;
     this.clearIdleTimer();
-    this.starting = null;
-    this.bootAbort?.abort();
+    this.start.cancel();
     const child = this.child;
     this.child = null;
     this.runningBaseUrl = null;
@@ -1165,6 +1147,7 @@ export class ReflexActionSidecar {
   private baseUrl: string | null = null;
   private apiKey: string | null = null;
   private antiCheatLocked = false;
+  private readonly start = new SharedStart<{ baseUrl: string; apiKey: string } | null>();
 
   constructor(options: ReflexActionSidecarOptions) {
     this.opts = options;
@@ -1202,9 +1185,13 @@ export class ReflexActionSidecar {
 
   async ensureStarted(signal?: AbortSignal): Promise<{ baseUrl: string; apiKey: string } | null> {
     if (this.antiCheatLocked) return null;
-    if (this.child && this.baseUrl && this.apiKey) {
+    if (this.child && this.baseUrl && this.apiKey && !this.start.isRunning) {
       return { baseUrl: this.baseUrl, apiKey: this.apiKey };
     }
+    return this.start.join((given) => this.startServer(given), signal);
+  }
+
+  private async startServer(signal: AbortSignal): Promise<{ baseUrl: string; apiKey: string } | null> {
     const bin = findLlamaServerBinary(this.opts.binaryPath, this.opts.extraBinDirs);
     if (!bin || !existsSync(this.opts.modelPath)) return null;
 
@@ -1247,7 +1234,10 @@ export class ReflexActionSidecar {
     ];
     // One short prefix, always the same: old prompts are never worth keeping in RAM for it.
     const serverFlags = (await this.opts.probeServerFlags?.(bin).catch(() => null)) ?? null;
-    if (signal?.aborted || this.antiCheatLocked) return null;
+    if (signal.aborted || this.antiCheatLocked) {
+      await this.opts.resourceGovernor?.releaseSlot("reflex:s1-action-dsl");
+      return null;
+    }
     if (serverFlags?.cacheRam === true) args.push("--cache-ram", "0");
     if (this.opts.mmprojPath && existsSync(this.opts.mmprojPath)) {
       args.push("--mmproj", this.opts.mmprojPath);
@@ -1273,7 +1263,7 @@ export class ReflexActionSidecar {
 
     const deadline = Date.now() + (this.opts.startupTimeoutMs ?? 30_000);
     while (Date.now() < deadline) {
-      if (signal?.aborted || this.antiCheatLocked) {
+      if (signal.aborted || this.antiCheatLocked) {
         await this.dispose();
         return null;
       }
@@ -1364,6 +1354,7 @@ export class ReflexActionSidecar {
   }
 
   async dispose(): Promise<void> {
+    this.start.cancel();
     const child = this.child;
     this.child = null;
     this.baseUrl = null;

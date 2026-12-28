@@ -64,7 +64,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Work on another PC:** When a Home Cluster PC drops out in the middle of a turn, nothing that already ran there is done a second time without asking.
 - **Notes that changed:** A correction reaches the note it corrects, and an older note is set aside only where you plainly said that it is over. Asked about the past, she finds the older one again.
 - **What she says she did:** A sentence about something done or changed is kept only where a tool really did it; more true sentences about earlier work get through.
-- **One model server at a time:** When whoever asked first gave up while her brain was starting and another request was still waiting, the next one could start a second server beside the first.
+- **One model server at a time:** When whoever asked first gave up while her brain was starting and another request was still waiting, the next one could start a second server beside the first. The same now holds for the picture reader and the helper that clicks for her.
 - **Erasing a project in the Workbench:** The question what would go stands until it is answered. It closed by itself whenever the page was drawn anew.
 - **Searching without a connection:** When the internet could not be reached, a search could stop the whole app until it was closed by force. Now only that search fails, and she goes on.
 - **Looking at the screen:** The address of the page is read more reliably, so pages on the private list (banks, sign-in) are left out in more browsers, window sizes and languages, and fewer harmless pages are.

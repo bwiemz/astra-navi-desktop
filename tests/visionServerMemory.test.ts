@@ -329,4 +329,48 @@ describe.skipIf(process.platform === "win32")("the reflex server", () => {
       await reflex.dispose();
     }
   });
+
+  it("is started once for two that ask at the same time, and goes on when one of them stops", async () => {
+    const server = await standIn(1);
+    let asked = 0;
+    const reflex = new ReflexActionSidecar({
+      modelPath: join(server.dir, "Qwen3.5-9B-Q4_K_M.gguf"),
+      binaryPath: server.bin,
+      gpuLayers: "0",
+      probeServerFlags: async () => {
+        asked += 1;
+        await pause(50);
+        return ALL;
+      },
+    });
+    cleanups.push(() => reflex.dispose());
+    const first = new AbortController();
+    const one = reflex.ensureStarted(first.signal);
+    const other = reflex.ensureStarted();
+    first.abort();
+    expect(await one).toBeNull();
+    const started = await other;
+    expect(started).not.toBeNull();
+    expect(await reflex.ensureStarted()).toEqual(started);
+    expect(asked).toBe(1);
+  });
+
+  it("does not come up after it was put away", async () => {
+    const server = await standIn(1);
+    const reflex = new ReflexActionSidecar({
+      modelPath: join(server.dir, "Qwen3.5-9B-Q4_K_M.gguf"),
+      binaryPath: server.bin,
+      gpuLayers: "0",
+      probeServerFlags: async () => {
+        await pause(50);
+        return ALL;
+      },
+    });
+    cleanups.push(() => reflex.dispose());
+    const starting = reflex.ensureStarted();
+    await pause(10);
+    await reflex.dispose();
+    expect(await starting).toBeNull();
+    expect(reflex.childPid()).toBeNull();
+  });
 });
