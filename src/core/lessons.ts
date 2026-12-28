@@ -687,7 +687,11 @@ export class LessonsStore {
 
   private queue<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.chain.then(() => fn());
-    this.chain = run.catch(() => undefined);
+    // Not what it came back with: a lesson that may be erased since.
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   }
 

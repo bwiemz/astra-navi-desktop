@@ -1,5 +1,9 @@
-import { olderCopies, type WordStores } from "../../core/erasurePlaces.ts";
+import { join } from "node:path";
+import { deckLogWords } from "../../core/deckLog.ts";
+import { olderCopies, type KeptReadable, type WordStores } from "../../core/erasurePlaces.ts";
 import { forgetTextsCheckedForRefs } from "../../core/exclusionPolicy/refExtraction.ts";
+import { deckLogFile } from "../../core/paths.ts";
+import { reportsHolding } from "../../core/research.ts";
 import { talkWordForWord } from "../../core/talkWordForWord.ts";
 import { missionsPassedOn, talkPassedOn } from "../../core/sync/wordsPassedOn.ts";
 import { rowsOfWords } from "../../core/wordsInRows.ts";
@@ -10,14 +14,14 @@ function together(...stores: readonly (WordsKept | null | undefined)[]): WordsKe
   return allWords(...stores.filter((words) => words != null));
 }
 
-/** Texts checked of late for paths and links: nothing is kept there, only found faster again. */
-const CHECKED_OF_LATE: WordsKept = {
+/** What is there only to be found faster again, or of no use once it is said: it goes whole. */
+const atHand = (letGo: () => unknown): WordsKept => ({
   find: () => Promise.resolve([]),
-  drop: () => {
-    forgetTextsCheckedForRefs();
-    return Promise.resolve({ dropped: 0 });
+  drop: async () => {
+    await letGo();
+    return { dropped: 0 };
   },
-};
+});
 
 /** With what she wrote at night goes the summary for the morning she made from it. */
 function writtenAtNight(self: DaemonRuntimeHost, words: WordsKept): WordsKept {
@@ -28,6 +32,11 @@ function writtenAtNight(self: DaemonRuntimeHost, words: WordsKept): WordsKept {
       return words.drop(erased);
     },
   };
+}
+
+/** The readable files she left in his folder that stay his. */
+export function daemonReadableFiles(self: DaemonRuntimeHost): KeptReadable {
+  return { reports: (erased) => reportsHolding(join(self.getWorkspaceDir(), "reports"), erased) };
 }
 
 /** The store of each place of `WORD_PLACES`, as they are now. */
@@ -41,7 +50,12 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
     unfinishedMatters: self.openLoops?.words ?? null,
     heldForLater: self.heldForLater?.words ?? null,
     justNow: together(
-      CHECKED_OF_LATE,
+      atHand(() => {
+        forgetTextsCheckedForRefs();
+        self.embedder?.clearQueryCache();
+        self.voiceAudio.forgetSpoken();
+        self.fastFollowUps?.clear();
+      }),
       self.brain?.getEvidenceStancePolicy().words,
       self.semanticCache?.words,
       self.handoffContinuity?.words,
@@ -50,6 +64,8 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
       self.initiative?.words,
       self.proactiveTuning?.words,
       self.tacticalOfficer?.words,
+      self.guidedCoach?.words,
+      self.theseTwo.words,
       self.v5Handlers.roomProtocols.getElicitationController().words,
     ),
     wordForWord: writtenAtNight(
@@ -58,6 +74,13 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
     ),
     repliesRecord: together(self.traces.words, self.awayTraces.words, self.traceFile.words),
     trainingExamples: self.trainingSink.words,
+    jobs: self.agentQueue?.talkWords ?? null,
+    queuedWork: together(
+      self.agentQueue?.workWords,
+      self.agentQueue?.getDurableStore()?.runWords,
+    ),
+    research: self.research?.words ?? null,
+    deckLog: deckLogWords(deckLogFile(self.getWorkspaceDir())),
     failover: self.v5Handlers.homeCluster.getFailoverController().words,
     nightNotes: writtenAtNight(
       self,
@@ -68,17 +91,23 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
     agenda: self.agenda?.words ?? null,
     routines: self.routines?.words ?? null,
     rituals: self.dailyRituals?.words ?? null,
-    stories: self.stories?.store.words ?? null,
+    stories: together(self.stories?.store.words, self.stories?.offers.words),
     orders: self.orders?.words ?? null,
     missions: self.board?.words ?? null,
     missionInbox: together(self.missionInbox?.words, missionsPassedOn(otherDevices)),
-    otherDevices: talkPassedOn(otherDevices),
+    otherDevices: together(
+      talkPassedOn(otherDevices),
+      // Of a note or moment that is gone here, the exchange itself makes a deletion to send.
+      atHand(() => otherDevices.bridge()?.pushLocalChanges()),
+    ),
     outbox: self.offlineCoordinator?.words ?? null,
     notices: together(self.noticeWatch?.words, self.companionSenses?.words),
     play: self.gameWatch?.words ?? null,
     screen: together(
       self.screenTimeline?.words,
       self.sight?.words,
+      self.sharedAttention?.words,
+      self.v5Handlers.visionVpi.getEngine().words,
       rowsOfWords(() => self.store, { table: "screen_timeline", key: "id" }),
     ),
     olderCopies: olderCopies(self.dataPath, () => self.encryptedStore),

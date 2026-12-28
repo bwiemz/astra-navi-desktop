@@ -451,6 +451,7 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     } as unknown as SettingsIpcDeps;
     const view = buildSettingsViewSnapshot(
       {
+        version: null,
         deps,
         startAtLogin: false,
         handsAbilities: null,

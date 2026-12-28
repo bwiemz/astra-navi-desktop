@@ -20,6 +20,7 @@ import {
   type RoomDigitalTwinErasureSurface,
   type SpatialObjectMemoryErasureSurface,
 } from "../../core/erasureCascade.ts";
+import { erasedHolding } from "../../core/erasureLiveSurfaces.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { HostRamKvTierManager } from "../../core/hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "../../core/interruptionTelemetry.ts";
@@ -929,17 +930,25 @@ export function createSyncConnectorsHandlers(
     evalLogPaths?: readonly string[];
     reason: string;
   }): Promise<ErasureCascadeExecutionResult> {
+    // A tidying of her memory under way has read what this takes out, and would write it again.
+    const erase = (): Promise<ErasureCascadeExecutionResult> => {
+      const dreamer = deps.getMemoryDreamer();
+      return dreamer ? dreamer.whileStill(() => eraseNow(input)) : eraseNow(input);
+    };
     // By id alone there are no words to look for in what she is saying or keeping just now.
     const matcher = compileErasureTokenMatcher(input.matchTokens);
-    if (matcher.tokens.length === 0) return eraseNow(input);
+    if (matcher.tokens.length === 0) return erase();
     // A reply being written, an exchange still being kept or a write-up under way would put the
     // words back into a store this had already erased them from. A message sent meanwhile waits.
+    // What works on by itself is stopped first, as holding her ends its turn, and it would report.
+    const erased = erasedHolding(matcher.tokens);
+    if (erased) deps.wordPlaces?.stopWork(erased);
     const brain = deps.getBrain();
     try {
       await brain?.hold();
       deps.getArchive?.()?.eraseWaiting(matcher);
       await deps.getLearner?.()?.settle();
-      return await eraseNow(input);
+      return await erase();
     } finally {
       brain?.release();
     }

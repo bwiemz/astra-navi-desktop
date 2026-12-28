@@ -32,10 +32,11 @@ import {
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import { tryConsumeBrainSecondThoughtHit } from "./brainExecutionEngine.ts";
 import { repeatedCallRules } from "./brainTurnSupport.ts";
-import type {
-  BrainTurnRuntime,
-  PhaseOutcome,
-  TurnRunContext,
+import {
+  addressKeysIn,
+  type BrainTurnRuntime,
+  type PhaseOutcome,
+  type TurnRunContext,
 } from "./brainTurnRuntime.ts";
 import type { OffMachineCall, OwnerWordsEntry, QueuedMessage } from "./brainTypes.ts";
 import { readFromOutside, recordTold } from "./plainTelling.ts";
@@ -130,8 +131,11 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // starts a request of its own, which an event or a clip of audio makes without words of his.
   if (!message.correction) {
     brain.requestOwnWords = ownWords;
-    // A dry run's turn is not kept (below): taking back the last turn means the one before it.
-    if (!turnDryRun) brain.lastTurnOwnWords = ownWordsEntry;
+    // Taking back his last message means the one before a dry run, whose turn is not kept (below),
+    // and before what she told or did by herself since.
+    if (!turnDryRun && !message.event && !isQueueTaskId(turnTaskId)) {
+      brain.lastTurnOwnWords = ownWordsEntry;
+    }
   }
   brain.toolsDone = 0;
   brain.turnRefused = false;
@@ -181,6 +185,23 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   brain.pickedFor = null;
   brain.savedTaskPicks = [];
   const traceBegan = Date.now();
+  const turnRecordId = randomUUID();
+  // From here on, as a turn can end in many ways before it is finished. (An empty reply tried
+  // again is of the message on record.)
+  if (
+    !message.event &&
+    !message.correction &&
+    !message.emptyRetry &&
+    !turnDryRun &&
+    !isQueueTaskId(turnTaskId)
+  ) {
+    brain.lastTurnRecord = {
+      turnId: turnRecordId,
+      startedAtIso: new Date(traceBegan).toISOString(),
+      userText: message.text,
+      unfinished: true,
+    };
+  }
   const meterBefore = brain.deps.engine.meter();
   brain.replyText = "";
   brain.activeTurnApprovalBudgetPaused = false;
@@ -201,9 +222,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     if (!message.correction && !message.emptyRetry && !brain.turnAway && !isQueueTaskId(message.taskId)) {
       brain.approvalBudget.beginTrustedOwnerTurn({ source: "trusted_owner" });
     }
-    for (const url of vouched.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
-      brain.learnAddress(url);
-    }
+    for (const key of addressKeysIn(vouched)) brain.knownAddresses.add(key);
   }
   brain.abort = new AbortController();
   brain.resetPresenceTurn();
@@ -256,9 +275,10 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     turnFailure: null,
     paramGuardTrippedReason: null,
     historyBeforeDryRun: null,
-    exchangesBeforeTurn: 0,
+    // Not counted yet.
+    exchangesBeforeTurn: Infinity,
     taintBeforeTurn: { outsideText: false, externalOutsideText: false, visualTaint: false },
-    turnRecordId: "",
+    turnRecordId,
     effectiveMessageText: message.text,
     latchOmniAudioTaint: () => undefined,
     activeExclusion: null,
@@ -386,7 +406,6 @@ export async function prepareTurnIngressPhase(
       brain.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
     visualTaintSource: brain.visualTaint?.source,
   };
-  ctx.turnRecordId = randomUUID();
   if (turnDryRun) ctx.historyBeforeDryRun = [...deps.engine.getHistory()];
   ctx.effectiveMessageText = message.text;
   // Latched again here: a new conversation may have begun since it was announced, and

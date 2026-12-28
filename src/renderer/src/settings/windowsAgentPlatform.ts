@@ -37,7 +37,7 @@ function renderConnectorsList(status: WindowsAgentPlatformStatus): void {
         ? "No Windows ODR connectors on this OS (Windows 11 Build 26220+ with Experimental agentic features only)."
         : status.odr.featureEnabled
           ? 'No third-party or built-in ODR connectors discovered yet. Click "Discover ODR connectors" to query odr.exe.'
-          : "ODR connector discovery requires Windows 11 with Experimental agentic features enabled in Settings -> System -> AI components.";
+          : "ODR connector discovery requires Windows 11 with Experimental agentic features enabled in Windows Settings -> System -> AI components.";
     empty.append(why);
     list.replaceChildren(empty);
     return;

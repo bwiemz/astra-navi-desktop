@@ -256,9 +256,23 @@ export const MemorySchema = lazySchema(() => z.object({
   sourceTurnId: z.string().max(120).nullable().optional(),
   /**
    * The messages of his it was made of, by their times, and which of its texts each time (digests,
-   * see `madeOf.ts`). None on a note of his own, one from elsewhere, or one from before this.
+   * see `madeOf.ts`; `over`: those he typed over since). None on a note of his own, one from
+   * elsewhere, or one from before this.
    */
-  madeOf: z.array(z.object({ at: z.string(), parts: z.array(z.string()) })).optional(),
+  madeOf: z
+    .array(
+      z.object({
+        at: z.string(),
+        parts: z.array(z.string()),
+        over: z.array(z.string()).optional(),
+      }),
+    )
+    .optional(),
+  /**
+   * What she had written in it went with a message he had forgotten, what he typed is left: a
+   * digest of her title where a line of his stands for it now, "" where he had typed the title.
+   */
+  under: z.string().optional(),
   /** Selective quarantine flag excluding unverified/suspicious facts from active recall. */
   quarantined: z.boolean().optional(),
   /** Human-readable quarantine reason when `quarantined === true`. */
@@ -405,8 +419,11 @@ export const ALWAYS_LOADED: readonly MemoryKind[] = ["profile", "preference"];
 export const MAX_POINTS = 12;
 export const MAX_POINT_CHARS = 220;
 
-/** The times of the messages of his that a text of a note was written from. */
-export type MessagesBehind = (text: string) => readonly string[];
+/**
+ * The times of the messages of his that a text of a note may have been written from, or those
+ * that it quotes.
+ */
+export type MessagesBehind = (text: string, quoted?: boolean) => readonly string[];
 
 export interface SaveInput {
   id?: string;

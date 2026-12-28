@@ -587,9 +587,10 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
     const styleCss = readFileSync(resolve(ROOT, "src/renderer/src/style.css"), "utf8");
     expect(styleCss).toMatch(/\.controls-island\s*\{[^}]*bottom:\s*calc\(var\(--over-her\) - 36px\)/s);
     expect(styleCss).toMatch(/\.ask\s*\{[^}]*bottom:\s*var\(--over-her\)/s);
-    expect(STAGE_FRAME.height - (overHerPx(null) - 36)).toBeLessThanOrEqual(headTop);
+    // Under something open it begins 8 px below that, and is 34 high.
+    expect(STAGE_FRAME.height - (overHerPx(null) - 42)).toBeLessThanOrEqual(headTop);
     for (const scale of [0.6, 0.8, 1, 1.2]) {
-      expect(overHerPx({ scale }) - 36, `scale ${scale}`).toBeGreaterThanOrEqual(
+      expect(overHerPx({ scale }) - 42, `scale ${scale}`).toBeGreaterThanOrEqual(
         Math.floor(framedHeadTopPx({ scale })),
       );
       expect(overHerPx({ scale }), `scale ${scale}`).toBeLessThanOrEqual(STAGE_FRAME.height);

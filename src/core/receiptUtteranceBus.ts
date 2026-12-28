@@ -1243,6 +1243,13 @@ export class ReceiptBoundUtteranceBus {
     st.textDispatchSampleRecorded = true;
   }
 
+  /** Lets go of every turn but the one being spoken: what her tools did in it, and what waits to be said. */
+  forgetTurns(): void {
+    for (const turnId of this.turns.keys()) {
+      if (turnId !== this.activeTurnId) this.turns.delete(turnId);
+    }
+  }
+
   private pruneOldTurns(): void {
     while (this.turns.size > MAX_RETAINED_TURNS) {
       const oldest = this.turns.keys().next().value;

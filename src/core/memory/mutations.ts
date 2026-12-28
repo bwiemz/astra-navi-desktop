@@ -7,7 +7,13 @@ import {
   RELATED_SHARE,
   sharedWordShare,
 } from "../memoryProvenance.ts";
-import { editedFrom, madeOfMessages } from "./madeOf.ts";
+import {
+  editedByHim,
+  madeOfMessages,
+  stoodUnder,
+  takeBack,
+  writtenByHim,
+} from "./madeOf.ts";
 import {
   activeSameMemory,
   assertMemoryWriteAllowed,
@@ -177,10 +183,10 @@ export async function saveMemoryMutation(
     if (input.reason && !existing.reason) existing.reason = oneLine(input.reason).slice(0, 240);
     if (input.sourceExcerpt && !existing.sourceExcerpt) {
       existing.sourceExcerpt = oneLine(input.sourceExcerpt).slice(0, 240);
-      madeOfMessages(existing, [existing.sourceExcerpt], behind);
+      madeOfMessages(existing, [], behind, existing.sourceExcerpt);
     }
     // He wrote the same in by hand: it stays, whatever message she had it from.
-    if (input.source === "user-edited") existing.madeOf = [];
+    if (input.source === "user-edited") writtenByHim(existing, [text, ...(input.points ?? [])]);
     if (input.sourceTurnId && !existing.sourceTurnId) existing.sourceTurnId = input.sourceTurnId;
     if (input.visibility !== undefined) existing.visibility = input.visibility;
     if (input.sensitivity !== undefined) existing.sensitivity = input.sensitivity;
@@ -251,7 +257,7 @@ export async function saveMemoryMutation(
       ? { connectorItemIds: [...new Set(input.connectorItemIds)].slice(-MAX_CONNECTOR_ITEM_IDS) }
       : {}),
   };
-  if (isOfMessage) madeOfMessages(memory, [text, ...cleanPoints, cleanExcerpt], behind);
+  if (isOfMessage) madeOfMessages(memory, [text, ...cleanPoints], behind, cleanExcerpt);
   ctx.memories.push(memory);
   syncSingleMemoryToDb(ctx, memory);
   await ctx.persist();
@@ -493,7 +499,7 @@ export async function applyPreferenceMutationOp(
     sourceTurnId: mutation.source_event.turnId ?? null,
   };
   const behind = mutation.behind ?? (() => [at]);
-  madeOfMessages(memory, [displayText], () => behind(`${displayText} ${value}`));
+  madeOfMessages(memory, [displayText], behind);
   for (const old of activeMatching) {
     old.supersededById = memory.id;
   }
@@ -705,7 +711,8 @@ export async function learnMemoryMutation(
       : undefined) ??
     ctx.memories.find(
       (m) => isActiveMemory(m) && m.kind === kind && normalize(m.text) === normalize(cleanTitle),
-    );
+    ) ??
+    ctx.memories.find((m) => isActiveMemory(m) && m.kind === kind && stoodUnder(m, cleanTitle));
   if (existing) {
     const existingProv = inferProvenanceClass(existing);
     const userProtected =
@@ -723,7 +730,12 @@ export async function learnMemoryMutation(
         `Cannot overwrite protected (${existingProv}) ${kind} "${existing.text}" from ${provenanceClass} provenance.`,
       );
     }
-    if (userProtected && (provenanceClass !== "owner_direct" || options.source === "learned")) {
+    const lostHers = existing.under !== undefined;
+    if (lostHers) takeBack(existing, cleanTitle, cleanPoints, behind);
+    if (
+      lostHers ||
+      (userProtected && (provenanceClass !== "owner_direct" || options.source === "learned"))
+    ) {
       // Never overwrite or evict pinned, user-edited, or owner_direct skill/topic points
       // with automatic or non-owner output.
       if (!existing.provenanceClass && existingProv === "owner_direct") {
@@ -739,6 +751,10 @@ export async function learnMemoryMutation(
     const known = new Set(existing.points.map(normalize));
     const fresh = cleanPoints.filter((point) => !known.has(normalize(point)));
     if (options.replace && cleanPoints.length > 0 && !userProtected) {
+      const again = new Set(cleanPoints.map(normalize));
+      if (existing.points.some((point) => !again.has(normalize(point)))) {
+        keepStepsBefore(ctx, existing, now);
+      }
       existing.points = cleanPoints.slice(0, MAX_POINTS);
     } else {
       // The newest points are kept when a topic outgrows its space.
@@ -752,7 +768,7 @@ export async function learnMemoryMutation(
     if (cleanReason && !existing.reason) existing.reason = cleanReason;
     const excerpt = userProtected ? "" : cleanExcerpt;
     if (excerpt) existing.sourceExcerpt = excerpt;
-    madeOfMessages(existing, [...fresh, excerpt], behind);
+    madeOfMessages(existing, fresh, behind, excerpt);
     if (options.sourceTurnId && !existing.sourceTurnId)
       existing.sourceTurnId = options.sourceTurnId;
     existing.hits += 1;
@@ -781,11 +797,26 @@ export async function learnMemoryMutation(
     ...(cleanReason ? { reason: cleanReason } : {}),
     ...(cleanExcerpt ? { sourceExcerpt: cleanExcerpt } : {}),
   };
-  madeOfMessages(memory, [cleanTitle, ...memory.points, cleanExcerpt], behind);
+  madeOfMessages(memory, [cleanTitle, ...memory.points], behind, cleanExcerpt);
   ctx.memories.push(memory);
   syncSingleMemoryToDb(ctx, memory);
   await ctx.persist();
   return { memory, created: true };
+}
+
+/**
+ * Keeps a skill as it is before newer steps take the place of its own, closed: these hold again
+ * when the message the newer ones came from is forgotten. One such copy at most.
+ */
+function keepStepsBefore(ctx: MemoryStoreContext, skill: Memory, now: string): void {
+  const kept = ctx.memories.find((m) => m.kind === skill.kind && m.supersededById === skill.id);
+  const id = kept?.id ?? randomBytes(4).toString("hex");
+  const copy: Memory = { ...structuredClone(skill), id, validUntil: now, supersededById: skill.id };
+  delete copy.reviewNeeded;
+  delete copy.reviewDismissed;
+  if (kept) ctx.memories[ctx.memories.indexOf(kept)] = copy;
+  else ctx.memories.push(copy);
+  syncSingleMemoryToDb(ctx, copy);
 }
 
 /**
@@ -879,7 +910,7 @@ export async function updateMemoryMutation(
     });
     releaseReviewState(ctx.memories, id);
   }
-  editedFrom(memory, () => {
+  editedByHim(memory, () => {
     memory.text = trimmed;
     if (options.points) memory.points = nextPoints;
   });

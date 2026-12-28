@@ -8,12 +8,7 @@ import {
   MemoryContractError,
   type ProvenanceClass,
 } from "./memory.ts";
-import {
-  compileErasureTokenMatcher,
-  cutTermLength,
-  savedTextMatches,
-  type ErasureMatcher,
-} from "./memory/policy.ts";
+import { compileErasureTokenMatcher, cutTermLength, savedTextMatches } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import {
   leftAfterErase,
@@ -349,6 +344,14 @@ function endsInsideTerm(slot: string, token: string): boolean {
   const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token);
   if (full && (cjk || length >= 3)) return true;
   return phrase && !OLD_PHRASE_CHAR_RE.test(token[length] ?? "");
+}
+
+/** The texts her slots keep of a message of his: a recent moment, and the topic. */
+export function companionSlotsOf(message: string): string[] {
+  const slots = [MAX_HIGHLIGHT_CHARS, MAX_RECENT_TOPIC_CHARS].map((chars) =>
+    extractConciseTopicOrHighlight(message, chars),
+  );
+  return slots.filter((slot) => slot !== null);
 }
 
 /**
@@ -817,8 +820,6 @@ function trustTierForCleanTurns(turns: number, current: CompanionTrustTier): Com
   return rank[earned] > rank[current] ? earned : current;
 }
 
-/** More than she has slots. */
-const MAX_NOTED_AT = 32;
 
 interface PendingErasure {
   readonly holds: SlotHolds;
@@ -1391,8 +1392,21 @@ export class CompanionStateStore {
     await this.enqueue(() => this.save());
   }
 
+  /** Keeps the time of what she, or a "forget that last message", still has, and of nothing else. */
+  private letGoOfTimes(): void {
+    const held = [this.state, this.previousSnapshot?.state].flatMap((state) =>
+      state
+        ? [state.recentTopic, state.rapportStyle, ...state.runningJokes.map(({ label }) => label)]
+        : [],
+    );
+    for (const slot of this.notedAtMs.keys()) {
+      if (!held.includes(slot)) this.notedAtMs.delete(slot);
+    }
+  }
+
   /** What the erases that waited for it came to in the copies kept aside. */
   private async save(): Promise<KeptAsideErasure> {
+    this.letGoOfTimes();
     const text = (): string => `${JSON.stringify(this.state, null, 2)}\n`;
     let dropped = 0;
     let unopened = 0;
@@ -1547,12 +1561,7 @@ export class CompanionStateStore {
       input.addRunningJoke ? next.runningJokes.at(-1)?.label : null,
     ]) {
       if (!slot) continue;
-      this.notedAtMs.delete(slot);
       this.notedAtMs.set(slot, now.getTime());
-    }
-    for (const slot of this.notedAtMs.keys()) {
-      if (this.notedAtMs.size <= MAX_NOTED_AT) break;
-      this.notedAtMs.delete(slot);
     }
 
     const prior = cloneState(this.state);
@@ -1756,24 +1765,30 @@ export class CompanionStateStore {
   ): Promise<LiveSurfacePurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-    return this.eraseSlots(matcher, erasedTexts, untilMs);
+    return this.eraseSlots(
+      (slot) => slotHoldsErased(slot, matcher, erasedTexts),
+      (text) => savedTextMatches(matcher, text),
+      untilMs,
+    );
   }
 
-  /** Lets go of what she noted from this message of his. Throws while the file is in use. */
-  async forgetMessage(message: string, untilMs: number): Promise<void> {
-    const { executed } = await this.eraseSlots(compileErasureTokenMatcher([]), [message], untilMs);
+  /**
+   * Lets go of each slot that `isIt`, noted until then: for a message of his that he wants
+   * forgotten. Throws while the file is in use.
+   */
+  async forgetSlots(isIt: (slot: string) => boolean, untilMs: number): Promise<void> {
+    const { executed } = await this.eraseSlots(isIt, () => false, untilMs);
     if (!executed) throw new Error("What she noted of you is in use by another program.");
   }
 
   private eraseSlots(
-    matcher: ErasureMatcher,
-    erasedTexts: readonly string[],
+    goes: (slot: string) => boolean,
+    /** Whether a copy set aside, which is not read as slots, goes. */
+    holdsText: (text: string) => boolean,
     untilMs: number,
   ): Promise<LiveSurfacePurgeResult> {
     const holds: SlotHolds = (slot, notedAt) =>
-      !((this.notedAtMs.get(slot) ?? Date.parse(notedAt ?? "")) > untilMs) &&
-      slotHoldsErased(slot, matcher, erasedTexts);
-    const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
+      !((this.notedAtMs.get(slot) ?? Date.parse(notedAt ?? "")) > untilMs) && goes(slot);
     const onDisk = async (): Promise<{ state: CompanionStateData | null; count: number }> => {
       const { state, slots } = await this.readSaved();
       return { state, count: slots ? eraseCompanionSlots(slots, holds).count : 0 };

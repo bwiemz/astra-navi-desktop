@@ -29,7 +29,7 @@ import type {
   PresenceSignals,
   PresenceState,
 } from "./continuity/types.ts";
-import { listOfWords, type WordsKept } from "./wordsKept.ts";
+import { allWords, listOfWords, type WordsKept } from "./wordsKept.ts";
 
 export {
   derivePresence,
@@ -124,14 +124,21 @@ export class SessionContinuityManager {
     return this.leaseLedger.snapshot(nowMs);
   }
 
-  readonly words: WordsKept = listOfWords<HandoffTicket>({
-    all: () => [...this.tickets.values()],
-    words: (ticket) => [ticket.title, ticket.summary, ticket.missionTitle],
-    at: (ticket) => ticket.createdAt,
-    remove: (gone) => {
-      for (const { id } of gone) this.tickets.delete(id);
+  /** The tickets, and what was sent to one of his devices to be shown there. */
+  readonly words: WordsKept = allWords(
+    listOfWords<HandoffTicket>({
+      all: () => [...this.tickets.values()],
+      words: (ticket) => [ticket.title, ticket.summary, ticket.missionTitle],
+      at: (ticket) => ticket.createdAt,
+      remove: (gone) => {
+        for (const { id } of gone) this.tickets.delete(id);
+      },
+    }),
+    {
+      find: (erased) => this.leaseLedger.words.find(erased),
+      drop: (erased) => this.leaseLedger.words.drop(erased),
     },
-  });
+  );
 
   createHandoff(input: {
     from: "desktop" | "mobile";
@@ -488,6 +495,19 @@ export class FourDeviceLeaseLedger {
   private readonly listeners = new Set<(event: NotificationLeaseEvent) => void>();
   private epoch = 0;
   private lastResolvedEndpoint: ContinuityEndpoint | null = null;
+
+  /** What each notice says. One that goes is handed on to no other device. */
+  readonly words: WordsKept = listOfWords<[string, IssueNotificationLeaseInput]>({
+    all: () => [...this.leasePayloads],
+    words: ([, { title, body }]) => [title, body],
+    at: ([id]) => this.leases.get(id)?.issuedAtMs,
+    remove: (gone) => {
+      for (const [id] of gone) {
+        this.leases.delete(id);
+        this.leasePayloads.delete(id);
+      }
+    },
+  });
 
   constructor(options: FourDeviceLeaseLedgerOptions = {}) {
     this.stalenessTtlMs = Math.max(

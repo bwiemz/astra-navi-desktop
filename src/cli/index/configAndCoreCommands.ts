@@ -20,6 +20,7 @@ import { HER_COMMAND_ENV } from "../../core/shell.ts";
 import { resolveLocalIpcPrincipal } from "../../daemon/ipcServer.ts";
 import type { RecallModelStatus } from "../../daemon/runtime.ts";
 import { summarizeExclusionRule } from "../../shared/exclusionRuleSummary.ts";
+import { runBrainDownloadCommand } from "../brainDownloadCommand.ts";
 import { isCustomModelsSubcommand, runCustomModelsCommand } from "../customModels.ts";
 import {
   parseProviderModelSpec,
@@ -325,7 +326,7 @@ export async function runConfigAndCoreCommand(
         // no stop or retry control. What does work: the off switch, which its host reads at its
         // next 60 s match to the settings, and a restart, which lifts a give-up (I4).
         err.write(
-          `${partLabel(parsed)} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
+          `${partLabel(parsed)} is repaired by the desktop app. To stop it, turn it off in Settings → Rules & checks → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
         );
         return 1;
       }
@@ -426,6 +427,8 @@ export async function runConfigAndCoreCommand(
         );
         return 0;
       }
+
+      if (sub === "brain") return runBrainDownloadCommand(ctx);
 
       if (sub === "recall") {
         const action = positional[2] ?? "status";

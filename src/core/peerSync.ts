@@ -12,6 +12,7 @@ import { request as httpsRequest } from "node:https";
 import { type Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { sanitizeHandoff } from "./continuity.ts";
+import { trustPinned, type OneCertificate } from "./pinnedCertificate.ts";
 import {
   isTailscaleMagicDnsHost,
   requestPinnedTailscaleHttps,
@@ -1210,6 +1211,8 @@ async function postSingleLanSyncRound(params: {
   isTailscaleMagicDns: boolean;
   tlsCertSha256?: string;
   expectedPin: Buffer | null;
+  /** What TLS trusts for this peer; always there for `https:` outside a tailnet. */
+  trust: OneCertificate | null;
   body: string;
   timeoutMs: number;
   tailscaleLookupAll?: TailscaleLookupAllFn;
@@ -1279,7 +1282,7 @@ async function postSingleLanSyncRound(params: {
               port: params.port,
               path: "/sync/merge",
               method: "POST",
-              rejectUnauthorized: false,
+              ...params.trust,
               agent: false,
               timeout: params.timeoutMs,
               headers,
@@ -1478,6 +1481,24 @@ export async function syncWithLanPeer(options: {
   }
 
   const timeoutMs = options.timeoutMs ?? 6_000;
+  // Nothing is sent before the peer has shown the pinned certificate; TLS then verifies every
+  // round against it.
+  const trust =
+    expectedPin && !isTailscaleMagicDns
+      ? await trustPinned({
+          host,
+          port: options.port,
+          pin: expectedPin,
+          who: `sync peer "${host}:${options.port}"`,
+          timeoutMs,
+          refuseAddress: (address) =>
+            isPrivateLanHost(address)
+              ? null
+              : new Error(
+                  `Refused HTTPS sync target "${host}": it is at the non-LAN address "${address || "unknown"}".`,
+                ),
+        })
+      : null;
   const maxChunkBytes = Math.max(
     MIN_DELTA_CHUNK_BYTES,
     Math.min(DEFAULT_DELTA_CHUNK_BYTES, Math.trunc(options.maxChunkBytes ?? DEFAULT_DELTA_CHUNK_BYTES)),
@@ -1540,6 +1561,7 @@ export async function syncWithLanPeer(options: {
       isTailscaleMagicDns,
       ...(normalizedPin ? { tlsCertSha256: normalizedPin } : {}),
       expectedPin,
+      trust,
       body,
       timeoutMs,
       ...(options.tailscaleLookupAll ? { tailscaleLookupAll: options.tailscaleLookupAll } : {}),

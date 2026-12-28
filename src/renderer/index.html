@@ -14,7 +14,7 @@
          lines inside keep their history. -->
     <div id="window-box" class="window-box">
     <!-- The drawings of the buttons, used by name (`main/icons.ts`). -->
-    <svg class="sprite" aria-hidden="true">
+    <svg class="sprite" data-beside-question aria-hidden="true">
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></symbol>
       <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z" /><path d="M8.5 10h7" /></symbol>
       <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" /></symbol>
@@ -32,12 +32,17 @@
       <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18.5a4 4 0 0 1-.5-8 5.5 5.5 0 0 1 10.7 1.3 3.4 3.4 0 0 1-.2 6.7z" /></symbol>
       <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4.5l8.5 15h-17z" /><path d="M12 10.5v4M12 17h.01" /></symbol>
     </svg>
+    <!-- While she asks him something, nothing of her window shows but her question and what is marked
+         data-beside-question, which style.css keeps clear of it. -->
+    <!-- First on purpose: where a page may be dragged, a later element takes its own place out of an
+         earlier one. So no button that ever stands on the ring loses a click to it. -->
+    <div id="grip" class="grip" data-beside-question title="Drag to move her"></div>
     <!-- His marks A and B ("these two", 8A): a panel of its own, pinned above the conversation
          and her balloon from the first mark until both are cleared, whatever they show. What it
          says is told to a screen reader by #marks-announce, not by the panel itself. -->
     <div id="marks-panel" class="marks-panel" hidden></div>
     <!-- The conversation so far, opened on purpose: a panel to the left of her. -->
-    <section id="log" class="log panel" hidden aria-label="Conversation">
+    <section id="log" class="log panel" data-beside-question hidden aria-label="Conversation">
       <header class="log-head">
         <h2 class="log-title">Conversation</h2>
         <button
@@ -84,7 +89,7 @@
       <div id="log-ask" class="log-ask"></div>
     </section>
 
-    <section id="balloon" class="balloon panel" aria-label="Astra says" hidden>
+    <section id="balloon" class="balloon panel" data-beside-question aria-label="Astra says" hidden>
       <button
         id="balloon-close"
         class="icon-button balloon-close"
@@ -142,6 +147,7 @@
           <progress id="wakeup-progress" class="wakeup-progress" max="100" value="0"></progress>
           <div class="wakeup-foot">
             <span id="wakeup-status" class="wakeup-status"></span>
+            <button id="wakeup-go-on" type="button" class="button" hidden></button>
             <button id="wakeup-dismiss" type="button" class="button button-plain">Hide</button>
           </div>
         </div>
@@ -245,6 +251,8 @@
           data-read="no"
           hidden
         >
+          <!-- The plates that float beside her stand here while she asks (main/frontOfWindow.ts). -->
+          <div id="permission-plates" class="front-plates"></div>
           <p class="permission-head">
             <span>Astra needs your OK</span>
             <span id="permission-count" class="permission-count" hidden></span>
@@ -270,6 +278,14 @@
             <div id="permission-choices" class="permission-choices" hidden>
               <button id="permission-session" type="button" class="button">Allow for this chat</button>
               <button id="permission-trust-target-once" type="button" class="button" hidden></button>
+              <button
+                id="permission-hands-off"
+                type="button"
+                class="button"
+                title="She may talk and look things up, and change nothing"
+              >
+                No, and hands off from now on
+              </button>
               <details id="permission-preview" class="fold" hidden>
                 <summary id="permission-preview-summary">What would change</summary>
                 <div id="permission-preview-body" class="permission-diff" tabindex="0"></div>
@@ -322,11 +338,11 @@
 
     <!-- For screen readers only. Her finished reply, said once; and a question she is
          waiting on, said at once without moving the focus. -->
-    <div id="reply-aloud" class="visually-hidden" aria-live="polite"></div>
+    <div id="reply-aloud" class="visually-hidden" data-beside-question aria-live="polite"></div>
     <!-- His marks' news, said once: her line about them, the labels held, and new evidence. -->
-    <div id="marks-announce" class="visually-hidden" aria-live="polite"></div>
-    <p id="permission-ask" class="visually-hidden" role="alert"></p>
-    <div id="coach-announce" class="visually-hidden" aria-live="assertive"></div>
+    <div id="marks-announce" class="visually-hidden" data-beside-question aria-live="polite"></div>
+    <p id="permission-ask" class="visually-hidden" data-beside-question role="alert"></p>
+    <div id="coach-announce" class="visually-hidden" data-beside-question aria-live="assertive"></div>
 
     <div
       id="mcp-elicitation-modal"
@@ -335,7 +351,9 @@
       aria-modal="true"
       aria-labelledby="mcp-elicit-title"
       hidden
-    ></div>
+    >
+      <div id="mcp-elicit-plates" class="front-plates"></div>
+    </div>
 
     <section
       id="coach-overlay"
@@ -384,11 +402,12 @@
       </div>
     </section>
 
-    <div id="stage-wrap" class="stage-wrap">
-      <canvas id="stage" class="stage"></canvas>
+    <div id="stage-wrap" class="stage-wrap" data-beside-question>
+      <canvas id="stage" class="stage" data-beside-question></canvas>
       <canvas
         id="stage-2d"
         class="stage stage-2d"
+        data-beside-question
         width="280"
         height="430"
         hidden
@@ -396,7 +415,7 @@
       ></canvas>
 
       <!-- Shown while he points at her: a few things by name; the rest is one step further. -->
-      <div id="controls-island" class="controls-island" aria-label="Quick controls">
+      <div id="controls-island" class="controls-island" data-beside-question aria-label="Quick controls">
         <div id="mini-toolbar" class="mini-toolbar" role="toolbar" aria-label="Quick controls">
           <button id="tb-quiet-tuck" type="button" class="quick-button" title="She stays quiet and out of the way for an hour" aria-pressed="false">Quiet</button>
           <button id="tb-hands-off" type="button" class="quick-button" title="She may talk and look things up, and change nothing" aria-pressed="false">Hands off</button>
@@ -415,7 +434,7 @@
         </div>
       </div>
 
-      <div id="framing-popover" class="popover framing-popover" role="group" aria-label="Light and outline" hidden>
+      <div id="framing-popover" class="popover framing-popover" data-beside-question role="group" aria-label="Light and outline" hidden>
         <label class="framing-slider">
           <span>Light at her edge</span>
           <input id="framing-rim" type="range" min="0.4" max="1.8" step="0.05" value="1" />
@@ -427,7 +446,7 @@
         <button id="framing-reset" type="button" class="button">Reset</button>
       </div>
 
-      <div id="emote-popover" class="popover emote-popover" role="group" aria-label="Moves and poses" hidden>
+      <div id="emote-popover" class="popover emote-popover" data-beside-question role="group" aria-label="Moves and poses" hidden>
         <label class="framing-slider">
           <span>At rest</span>
           <select id="emote-idle-preset" class="field">
@@ -474,7 +493,7 @@
         </div>
       </div>
 
-      <div id="status-pill" class="status-pill" data-kind="ready" role="status" aria-live="polite">
+      <div id="status-pill" class="status-pill" data-beside-question data-kind="ready" role="status" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="status-pill-label" class="status-pill-label">Ready</span>
         <button
@@ -498,7 +517,7 @@
         hidden
       ></div>
 
-      <div id="stand-in" class="stand-in" hidden>
+      <div id="stand-in" class="stand-in" data-beside-question hidden>
         <div id="first-run" class="first-run">
           <p class="first-run-title">I don't have a body yet</p>
           <p class="first-run-words">
@@ -515,8 +534,8 @@
 
     <!-- What is on right now: each sign is only there while it is true. Any of them opens the
          list that says in words what each one means. -->
-    <div id="badges" class="badges" role="group" aria-label="What is on"></div>
-    <div id="whats-on" class="popover whats-on" role="group" aria-labelledby="whats-on-title" hidden>
+    <div id="badges" class="badges" data-beside-question role="group" aria-label="What is on"></div>
+    <div id="whats-on" class="popover whats-on" data-beside-question role="group" aria-labelledby="whats-on-title" hidden>
       <p id="whats-on-title" class="popover-title">What is on</p>
       <ul id="whats-on-list" class="whats-on-list"></ul>
       <button id="whats-on-settings" type="button" class="button">Settings</button>
@@ -530,15 +549,13 @@
       hidden
     ></div>
 
-    <div id="grip" class="grip" title="Drag to move her"></div>
+    <button id="mic" class="mic corner-button" data-beside-question type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mic" /></svg></button>
 
-    <button id="mic" class="mic corner-button" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mic" /></svg></button>
-
-    <button id="log-toggle" class="log-toggle corner-button" type="button" aria-pressed="false">
+    <button id="log-toggle" class="log-toggle corner-button" data-beside-question type="button" aria-pressed="false">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chat" /></svg>
     </button>
 
-    <form id="ask" class="ask" hidden autocomplete="off">
+    <form id="ask" class="ask" data-beside-question hidden autocomplete="off">
       <div id="ask-ideas" class="ask-ideas">
         <button
           id="ask-ideas-title"

@@ -3,14 +3,19 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { addToDeckLog } from "../src/core/deckLog.ts";
 import { DreamingJournal } from "../src/core/dreamingJournal.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import type { ErasureCascadeExecutionResult } from "../src/core/erasureCascade.ts";
 import { PlaceEraser, type WordStores } from "../src/core/erasurePlaces.ts";
 import { erasedHolding } from "../src/core/erasureLiveSurfaces.ts";
+import type { DreamingWindowState } from "../src/core/memoryDreamer.ts";
 import { planMission } from "../src/core/missionPlan.ts";
 import { PureStringMemo } from "../src/core/pathCheckMemo.ts";
+import { deckLogFile } from "../src/core/paths.ts";
 import { RetryWhenFree, SealedDocument } from "../src/core/sealedFile.ts";
+import type { StoryDraft } from "../src/core/storiesStore.ts";
+import { quarantineVisualObservation } from "../src/core/vpiQuarantine.ts";
 import { EVERYTHING, listOfWords, type Erased, type WordsKept } from "../src/core/wordsKept.ts";
 import { WORKER_COPIES_SEALED_FILE, WorkerNotes } from "../src/core/worktreeNotes.ts";
 import type { StartSettings } from "../src/core/worktreeSettings.ts";
@@ -26,6 +31,7 @@ import {
   type WordPlace,
   type WordPlaceId,
 } from "../src/shared/wordPlaces.ts";
+import { eachHeld, heldStrings } from "./helpers/heldStrings.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import { dataKeysOf, makeRig, newDaemon, rpc, scriptModel, type Rig } from "./helpers/zpDataDir.ts";
 
@@ -43,6 +49,8 @@ const RULE = `Never mention ${GONE} at dinner.`;
 const busy = new Set<string>();
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown>)[] = [];
+/** What the disk holds is looked at past the other program. */
+const readPastOthers = EncryptedStore.prototype.readEncrypted;
 /** What the model of each daemon answers. */
 const scripts = new WeakMap<AstraDaemon, ReturnType<typeof scriptModel>>();
 
@@ -93,8 +101,11 @@ async function start(rig: Rig): Promise<AstraDaemon> {
 
 /** The parts of her brain these tests look into. */
 interface Host {
-  readonly deps: { readonly engine: { getHistory(): unknown[] } };
+  readonly deps: {
+    readonly engine: { getHistory(): unknown[]; setHistory(history: unknown[]): void };
+  };
   readonly lastStanceEvaluation: unknown;
+  saveHistory(): Promise<void>;
 }
 
 const present = <T>(value: T | null | undefined): T => {
@@ -122,6 +133,30 @@ async function countIn(daemon: AstraDaemon, name: string): Promise<Record<string
   return counts;
 }
 
+/** A build he put right, as she would offer to keep it. */
+const storyAbout = (name: string, words: string): StoryDraft => ({
+  goal: words,
+  items: [
+    {
+      file: "Boat.cs",
+      line: 7,
+      code: "CS0103",
+      text: `the name '${name}' does not exist`,
+    },
+  ],
+  redForMs: 40 * 60_000,
+  failedRuns: 3,
+  steps: [{ at: "2026-12-15T11:00:00.000Z", outcome: "failed", branch: "main" }],
+  evidence: {
+    project: "Boat",
+    target: "Editor",
+    branch: "main",
+    run: "run-7",
+    passedAt: "2026-12-15T11:40:00.000Z",
+  },
+  match: { root: "/tmp/boat", target: "Editor", signatures: [`CS0103 ${name}`] },
+});
+
 /** Told apart by the phone, and taken once each. */
 let phoneTurns = 0;
 
@@ -135,31 +170,9 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   await present(daemon.getAgenda()).add(words, tomorrow, null, false);
   present(daemon.getFastVoiceTimers()).setTimer(3_600_000, words);
   await present(daemon.getDailyRituals()).addMilestone({ title: words, summary: words });
-  await present(daemon.getStories()).store.add(
-    {
-      goal: words,
-      items: [
-        {
-          file: "Boat.cs",
-          line: 7,
-          code: "CS0103",
-          text: `the name '${name}' does not exist`,
-        },
-      ],
-      redForMs: 40 * 60_000,
-      failedRuns: 3,
-      steps: [{ at: "2026-12-15T11:00:00.000Z", outcome: "failed", branch: "main" }],
-      evidence: {
-        project: "Boat",
-        target: "Editor",
-        branch: "main",
-        run: "run-7",
-        passedAt: "2026-12-15T11:40:00.000Z",
-      },
-      match: { root: "/tmp/boat", target: "Editor", signatures: [`CS0103 ${name}`] },
-    },
-    { goal: `${words}, at last` },
-  );
+  await present(daemon.getStories()).store.add(storyAbout(name, words), {
+    goal: `${words}, at last`,
+  });
   const planned = planMission(
     { title: words, notBefore: tomorrow.toISOString(), steps: [{ title: words, command: "true" }] },
     [],
@@ -174,6 +187,19 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     payload: { note: words },
   });
   const inside = daemon as unknown as DaemonRuntimeHost;
+  await addToDeckLog(deckLogFile(inside.getWorkspaceDir()), words);
+  const queue = present(daemon.getAgentQueue());
+  const run = (): Promise<string> => Promise.resolve(`Told ${name}.`);
+  await queue.enqueue({ title: words, run });
+  await queue.enqueue({ title: words, kind: "workflow", workflowId: "letters", run });
+  // Her model is not in this test: the research fails, and stands in her list as he asked for it.
+  const research = present(daemon.getResearch());
+  vi.spyOn(present(daemon.getInitiative()), "raise").mockReturnValueOnce(true);
+  research.start(`Where did ${name} buy the boat?`);
+  await vi.waitFor(() => {
+    expect(research.busy).toBe(false);
+    expect(queue.listSync().every(({ state }) => state === "done")).toBe(true);
+  });
   await present(inside.routines).note(`routine-${name}`, words, new Date().toISOString());
   present(inside.gameWatch);
   new DreamingJournal(daemon.getStore()).record({ kind: "promotion", summary: words });
@@ -185,7 +211,7 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     { id: "phone-1", name: "His phone" },
   );
   const { bridge } = inside.syncConnectors.ensureSyncSubsystem();
-  const id = `${name.replace(" ", "-")}-${(phoneTurns += 1)}`;
+  const id = String((phoneTurns += 1));
   const heard = await bridge.ingestOfflinePhoneTurns({
     deviceId: "phone-1",
     turns: [
@@ -200,21 +226,43 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   expect([heard.accepted, published.ok]).toEqual([1, true]);
 }
 
+/** Puts words of `name` where only the running program has them, by what each part offers for it. */
+async function fillMemory(daemon: AstraDaemon, name: string): Promise<void> {
+  const inside = daemon as unknown as DaemonRuntimeHost;
+  const words = `call ${name} about the boat`;
+  present(inside.sharedAttention).observeActiveWindow({ app: "Letters", title: words });
+  await present(inside.guidedCoach).start(words, {
+    steps: [{ label: "Letter", instruction: `Write to ${name}.` }],
+  });
+  inside.theseTwo.store.put({
+    ...{ label: name === GONE ? "A" : "B", route: "clipboard", source: "Letters", text: words },
+    ...{ takenAt: Date.now(), windowRect: null, textRect: null, anchor: null, stale: null },
+  });
+  const seen = quarantineVisualObservation({ source: "look", windowTitle: words, ocrText: words });
+  inside.v5Handlers.visionVpi.getEngine().recordQuarantinedObservation(seen);
+  present(daemon.getStories()).offers.create(storyAbout(name, words));
+  present(inside.continuity).issueNotificationLease({
+    notificationId: `notice-${name}`,
+    ...{ category: "reminder", urgency: "timely", title: words, body: words },
+  });
+  inside.fastFollowUps?.ask({
+    ...{ kind: "timer", command: { kind: "cancel" }, candidateIds: ["t1"] },
+    ...{ labels: [words], spokenCount: 1 },
+  });
+}
+
 /** The files and tables of a stopped or running data folder that hold `name` outside of `RULE`. */
 async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; tables: string[] }> {
   const [key] = dataKeysOf(rig);
   const enc = new EncryptedStore({ dataDir: rig.dataDir, key: present(key) });
   const files: string[] = [];
-  const open = [...busy];
-  busy.clear(); // what the disk holds is looked at past the other program
   for (const file of readdirSync(rig.dataDir).filter((other) => other.endsWith(".enc"))) {
-    const text = await enc.readEncrypted(file).then(
+    const text = await readPastOthers.call(enc, file).then(
       (bytes) => bytes.toString("latin1"),
       () => "",
     );
     if (text.replaceAll(RULE, "").includes(name)) files.push(file.replace(/\.enc$/, ""));
   }
-  for (const file of open) busy.add(file);
   const tables: string[] = [];
   const db = new DatabaseSync(join(rig.dataDir, "her.db"), { readOnly: true });
   try {
@@ -239,6 +287,40 @@ const erase = (daemon: AstraDaemon, name: string): Promise<ErasureCascadeExecuti
     matchTokens: [name],
     reason: `forget ${name}`,
   }) as Promise<ErasureCascadeExecutionResult>;
+
+/** The daemon, and the parts of it that only a function has at hand. */
+function allOf(daemon: AstraDaemon): object {
+  const { v5Handlers, syncConnectors } = daemon as unknown as DaemonRuntimeHost;
+  return {
+    daemon,
+    vision: v5Handlers.visionVpi.getEngine(),
+    questions: v5Handlers.roomProtocols.getElicitationController(),
+    failover: v5Handlers.homeCluster.getFailoverController(),
+    bridge: syncConnectors.getSyncBridge(),
+    exchange: syncConnectors.getSyncEngine(),
+  };
+}
+
+/** What in the running program holds `name`, whole or cut into words, outside of `RULE`. */
+function holdersOf(daemon: AstraDaemon, name: string): string[] {
+  const parts = name.toLowerCase().split(" ");
+  const found = heldStrings(allOf(daemon), (text) => {
+    const lower = text.replaceAll(RULE, "").toLowerCase();
+    return parts.every((part) => lower.includes(part));
+  });
+  return [...new Set(found.map(({ at }) => at))].sort();
+}
+
+/** Where `fillMemory` puts them. */
+const ONLY_IN_MEMORY = [
+  "DeltaVisionEngine.lastObservation",
+  "FastFollowUps.held",
+  "FourDeviceLeaseLedger.leasePayloads",
+  "GuidedCoach.sessions",
+  "MarkStore.held",
+  "SharedAttention.candidates",
+  "StoryOffers.held",
+];
 
 async function rigged(): Promise<{ rig: Rig; daemon: AstraDaemon }> {
   const rig = await makeRig("astra-erase-places-", dirs);
@@ -315,6 +397,63 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       const again = await start(rig);
       expect(Object.values(await countIn(again, GONE)).every((count) => count === 0)).toBe(true);
       expect((await countIn(again, STAYS))["reminders"]).toBe(stood["reminders"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "leaves the words nowhere in the running program, whoever keeps them",
+    async () => {
+      const { daemon } = await rigged();
+      for (const name of [STAYS, GONE]) {
+        await fill(daemon, name);
+        await fillMemory(daemon, name);
+      }
+      await present(daemon.getMemoryStore()).addOwnerRule(RULE, {
+        ...{ actor: "human_owner", ownerConfirmed: true },
+      });
+      const [stood, before] = [holdersOf(daemon, STAYS), holdersOf(daemon, GONE)];
+      expect(before).toEqual(expect.arrayContaining(ONLY_IN_MEMORY));
+      expect(before.length).toBeGreaterThan(ONLY_IN_MEMORY.length + 20);
+
+      await erase(daemon, GONE);
+      expect(holdersOf(daemon, GONE)).toEqual([]);
+      // What is his own word is checked against all of his messages: she forgets them, and trusts
+      // less. The look that is left is found first as the last one she had.
+      const after = holdersOf(daemon, STAYS);
+      expect(stood.filter((at) => !after.includes(at))).toEqual([
+        "ShadowIfcTracker.userMessagesLower",
+        "VpiQuarantineLedger.entries",
+      ]);
+      expect(after).toContain("DeltaVisionEngine.lastObservation");
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "asks every part of the running program that offers its words",
+    async () => {
+      const { daemon } = await rigged();
+      const parts = new Map<WordsKept, string>();
+      eachHeld(allOf(daemon), (value, at) => {
+        const words = value as Partial<WordsKept> | null | undefined;
+        if (typeof words?.find === "function" && typeof words.drop === "function") {
+          parts.set(value as WordsKept, at);
+        }
+      });
+      expect(parts.size).toBeGreaterThan(30);
+      const asked = new Set<WordsKept>();
+      for (const words of parts.keys()) {
+        const find = words.find.bind(words);
+        vi.spyOn(words, "find").mockImplementation((erased) => {
+          asked.add(words);
+          return find(erased);
+        });
+      }
+      await countIn(daemon, GONE);
+      const left = [...parts].filter(([words]) => !asked.has(words)).map(([, at]) => at);
+      // The one of the count she keeps by kind of remark, which has no notices to hand on.
+      expect(left).toEqual(["FourDeviceLeaseLedger.words"]);
     },
     testLimit(60_000),
   );
@@ -440,6 +579,20 @@ describe("'Forget our conversations'", () => {
       expect(left).toMatchObject({ reminders: 1, agenda: 1, missions: 1 });
       const { files, tables } = await whereOnDisk(rig, "still have to");
       expect([files, tables]).toEqual([[], []]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "leaves nothing of what was only said in the running program",
+    async () => {
+      const { daemon } = await rigged();
+      await say(daemon, `I have a job interview with ${GONE} tomorrow`);
+      await say(daemon, `Was ${GONE} at the harbour? https://harbour.example/boats?of=1`);
+      expect(holdersOf(daemon, GONE).length).toBeGreaterThan(8);
+      expect(holdersOf(daemon, "harbour.example")).toContain("Brain.knownAddresses");
+      await rpc(daemon, "chat.forgetAll", {});
+      expect([holdersOf(daemon, GONE), holdersOf(daemon, "harbour.example")]).toEqual([[], []]);
     },
     testLimit(60_000),
   );
@@ -662,6 +815,70 @@ describe("'forget that last message' that she could not finish before she closed
   );
 
   it(
+    "takes no conversation with it when what is left of it can't be read at her start",
+    async () => {
+      const { rig, daemon } = await rigged();
+      await closedUnfinished(rig, daemon);
+      busy.clear();
+      busy.add(NOTED);
+      const again = await start(rig);
+      // As long as another program has it, nothing is done without it.
+      await new Promise((later) => setTimeout(later, 400));
+      expect(existsSync(join(rig.dataDir, NOTED))).toBe(true);
+      const prompts: string[] = [];
+      present(scripts.get(again)).onPrompt = ({ text }) => {
+        prompts.push(text);
+        return Promise.resolve("Good morning.");
+      };
+      await say(again, "Good morning, what is on today?");
+      expect((await whereOnDisk(rig, "boil an egg")).files).toContain("conversation");
+
+      busy.clear();
+      await vi.waitFor(async () => {
+        expect(existsSync(join(rig.dataDir, NOTED))).toBe(false);
+        expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      }, 10_000);
+      await present(again.getBrain()).saveChain;
+      // Nor is it in what she recalled for the message he sent before then.
+      expect(prompts.join()).toContain(GONE);
+      for (const words of ["boil an egg", "what is on today"]) {
+        expect((await whereOnDisk(rig, words)).files, words).toContain("conversation");
+      }
+      expect(said(again)).toEqual([FIRST, "Good morning, what is on today?"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "is still finished when the name in it is erased before she closes",
+    async () => {
+      const { rig, daemon } = await rigged();
+      const earlier = `I have a dentist appointment with ${STAYS} tomorrow`;
+      await say(daemon, earlier);
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, LAST);
+      busy.add("open-loops.enc");
+      vi.spyOn(RetryWhenFree.prototype, "schedule").mockReturnValue(undefined);
+      const { waiting } = await present(daemon.getBrain()).forgetLastTurn();
+      expect(waiting).toEqual(["unfinished matters"]);
+      await erase(daemon, GONE);
+      // What it waits for is told apart by no word of his.
+      expect((await whereOnDisk(rig, "interview")).files).toEqual(["open-loops"]);
+      await daemon.stop();
+      vi.mocked(RetryWhenFree.prototype.schedule).mockRestore();
+
+      busy.clear();
+      const again = await start(rig);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect((await whereOnDisk(rig, STAYS)).files).toEqual(
+        expect.arrayContaining(["conversation", "open-loops"]),
+      );
+      expect(said(again)).toEqual([earlier]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
     "waits on when the files are still busy then, and asked again takes no other message",
     async () => {
       const { rig, daemon } = await rigged();
@@ -745,7 +962,8 @@ describe("'forget that last message' that she could not finish before she closed
         busy.add("open-loops.enc");
         vi.spyOn(RetryWhenFree.prototype, "schedule").mockReturnValue(undefined);
         await present(daemon.getBrain()).forgetLastTurn();
-        expect((await whereOnDisk(rig, GONE)).files).toContain("forget-later");
+        expect(existsSync(join(rig.dataDir, NOTED))).toBe(true);
+        expect((await whereOnDisk(rig, GONE)).files).toEqual(["open-loops"]);
         const again = (): Promise<unknown> =>
           forgetAll ? rpc(daemon, "chat.forgetAll", {}) : erase(daemon, GONE);
         // She took it out of memory with the message; that it is still in the file is said.
@@ -833,7 +1051,9 @@ describe("what 'forget that last message' says of the rest", () => {
       const checked = { action: "passthrough", replyText: `Noted: ${GONE}.` };
       Object.assign(brain, { lastStanceEvaluation: checked });
       const cleared = vi.spyOn(PureStringMemo.prototype, "clear");
+      expect(holdersOf(daemon, GONE).length).toBeGreaterThan(5);
       await brain.forgetLastTurn();
+      expect(holdersOf(daemon, GONE)).toEqual([]);
       expect(parts.lastStanceEvaluation).toBeNull();
       expect(cleared).toHaveBeenCalledTimes(2);
       await erase(daemon, STAYS);
@@ -924,6 +1144,78 @@ describe("which message is his last", () => {
     testLimit(60_000),
   );
 
+  it.each([
+    ["that stayed in the conversation", true],
+    ["that did not come into the conversation", false],
+  ])(
+    "is one her model failed at %s, and the one before it stays with its note",
+    async (_which, stays) => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, OLDER);
+      const memory = present(daemon.getMemoryStore());
+      await memory.save({ kind: "fact", text: "He likes eggs" });
+      await new Promise((later) => setTimeout(later, 5));
+      const { engine } = (present(daemon.getBrain()) as unknown as Host).deps;
+      const before = engine.getHistory();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      present(scripts.get(daemon)).onPrompt = () => Promise.reject(new Error("ECONNRESET"));
+      await say(daemon, LAST);
+      const brain = present(daemon.getBrain());
+      if (!stays) {
+        engine.setHistory(before);
+        await (brain as unknown as Host).saveHistory();
+      }
+      expect(await brain.forgetLastTurn()).toMatchObject({
+        removed: true,
+        userText: LAST,
+        forgottenMemories: 0,
+      });
+      expect(memory.all().map(({ text }) => text)).toEqual(["He likes eggs"]);
+      expect(JSON.stringify(engine.getHistory())).toContain("boil an egg");
+      await onlyTheLastIsGone(rig, daemon);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "is one she answered without her model, and the same words said before stay",
+    async () => {
+      const { daemon } = await rigged();
+      // Alike only when it is the same text.
+      const seen: string[] = [];
+      const { embedder } = present(daemon.getRecall()) as unknown as {
+        embedder: { embed(texts: string[]): Promise<Float32Array[]> };
+      };
+      embedder.embed = (texts) =>
+        Promise.resolve(
+          texts.map((text) => {
+            if (!seen.includes(text)) seen.push(text);
+            return new Float32Array(64).fill(1, seen.indexOf(text), seen.indexOf(text) + 1);
+          }),
+        );
+      const script = present(scripts.get(daemon));
+      script.onPrompt = async ({ functions }) => {
+        await functions["ship_status"]?.handler({});
+        return "All is well.";
+      };
+      const asks = "How is the ship doing?";
+      await say(daemon, asks);
+      const model = vi.fn(() => Promise.resolve("Noted."));
+      script.onPrompt = model;
+      await say(daemon, OLDER);
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, asks);
+      expect(model).toHaveBeenCalledTimes(1);
+
+      const brain = present(daemon.getBrain());
+      expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: asks });
+      expect(said(daemon)).toEqual([asks, OLDER]);
+      expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: OLDER });
+      expect(said(daemon)).toEqual([asks]);
+    },
+    testLimit(60_000),
+  );
+
   it(
     "is never something she said herself after it",
     async () => {
@@ -954,6 +1246,176 @@ describe("which message is his last", () => {
       const brain = present(daemon.getBrain());
       expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: LAST });
       await onlyTheLastIsGone(rig, daemon);
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("work she carries on with in the background", () => {
+  const OLDER = "How do I boil an egg?";
+  const ASKED = `Find out where ${GONE} lived`;
+
+  /** She ran out of steps on `ASKED`, he lets her carry on, and her model is at it. */
+  async function carriedOn(): Promise<{
+    daemon: AstraDaemon;
+    rig: Rig;
+    given: string[];
+    end: () => Promise<void>;
+  }> {
+    const { rig, daemon } = await rigged();
+    const brain = present(daemon.getBrain());
+    present(daemon.getEngine()).isDownloaded = () => Promise.resolve(true);
+    const given: string[] = [];
+    let open = (): void => undefined;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    present(scripts.get(daemon)).onPrompt = async ({ text }) => {
+      given.push(text);
+      if (!text.includes("Carry on from there")) return "Fine.";
+      await opened;
+      return `${GONE} lived in Oslo.`;
+    };
+    await say(daemon, OLDER);
+    await say(daemon, ASKED);
+    const taint = brain.taintSnapshot();
+    const offer = { after: 0, words: ASKED, done: "- web_search", taint, endedAt: brain.offerClock() };
+    brain.pendingOffer = offer;
+    brain.send("carry on");
+    const queue = present(daemon.getAgentQueue());
+    await vi.waitFor(() => {
+      expect(queue.listSync().map(({ state }) => state)).toEqual(["running"]);
+      expect(given.at(-1)).toContain("Carry on from there");
+    }, 10_000);
+    const end = async (): Promise<void> => {
+      open();
+      await vi.waitFor(() => expect(queue.listSync().every(({ state }) => state === "done")).toBe(true));
+      await new Promise((later) => setTimeout(later, 50));
+      await brain.whenIdle();
+      await brain.saveChain;
+      await queue.flush();
+    };
+    return { daemon, rig, given, end };
+  }
+
+  /** What she found, and nobody said to her. */
+  const FOUND = "Oslo";
+
+  it.each([
+    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE), [FOUND, GONE], [OLDER]],
+    // His last message is "carry on"; the one it goes on with is the one before.
+    [
+      "'forget that last message'",
+      (daemon: AstraDaemon) => present(daemon.getBrain()).forgetLastTurn(),
+      [FOUND, "carry on"],
+      [OLDER, ASKED],
+    ],
+    [
+      "'Forget our conversations'",
+      (daemon: AstraDaemon) => rpc(daemon, "chat.forgetAll", {}),
+      [FOUND, GONE, "carry on"],
+      [],
+    ],
+  ] as const)(
+    "is stopped by %s, and nothing of it is told, kept or given to her model",
+    async (_, act, goes, stays) => {
+      const { daemon, rig, given, end } = await carriedOn();
+      const acted = act(daemon);
+      given.length = 0;
+      await end();
+      await acted;
+      await end();
+      expect(present(daemon.getAgentQueue()).listSync()).toEqual([]);
+      expect(given).toEqual([]);
+      for (const gone of goes) {
+        expect(holdersOf(daemon, gone), gone).toEqual([]);
+        expect(await whereOnDisk(rig, gone), gone).toEqual({ files: [], tables: [] });
+      }
+      expect([OLDER, ASKED].filter((said) => holdersOf(daemon, said).length > 0)).toEqual(stays);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "tells of what it found when nothing is erased, and that is no message of his",
+    async () => {
+      const { daemon, given, end } = await carriedOn();
+      await end();
+      expect(given.at(-1)).toContain(`${GONE} lived in Oslo.`);
+      const forgot = await present(daemon.getBrain()).forgetLastTurn();
+      expect(forgot).toMatchObject({ removed: true, userText: "carry on" });
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("while she tidies her memory", () => {
+  const WINDOW: DreamingWindowState = {
+    enabled: true,
+    localOnly: true,
+    userAway: true,
+    gameActive: false,
+    conversationActive: false,
+    idleMinutes: 30,
+    minIdleMinutes: 15,
+    idleSignal: "desktop",
+    onAcPower: true,
+    gpuTempC: 50,
+    cpuThrottled: false,
+    vramYielded: false,
+  };
+
+  it.each([
+    ["an erase", (daemon: AstraDaemon) => erase(daemon, GONE)],
+    ["'forget that last message'", (daemon) => present(daemon.getBrain()).forgetLastTurn()],
+    ["'Forget our conversations'", (daemon) => rpc(daemon, "chat.forgetAll", {})],
+  ] satisfies [string, (daemon: AstraDaemon) => Promise<unknown>][])(
+    "%s is not undone by what she had read before it",
+    async (_what, forget) => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, "How do I boil an egg?");
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, `I'm working on a new site with ${GONE}`);
+      const dreamer = present(daemon.getMemoryDreamer());
+      // Her local model is given the talk, and does not hear that it is no longer wanted.
+      let answer = (): void => undefined;
+      const given = new Promise<void>((resolve) => {
+        const { deps } = dreamer as unknown as { deps: Record<string, unknown> };
+        deps["sleepTimeDistiller"] = () => {
+          resolve();
+          return new Promise<null>((done) => (answer = () => done(null)));
+        };
+      });
+      const pass = dreamer.dream(WINDOW);
+      await given;
+      await forget(daemon);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      answer();
+      expect(await pass).toMatchObject({ ran: true, haltedForGameMode: true });
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect(JSON.stringify(dreamer.latestReport)).not.toContain(GONE);
+
+      // The next one is not held up, and finds what is left.
+      const next = dreamer.dream(WINDOW);
+      await vi.waitFor(() => answer());
+      expect(await next).toMatchObject({ ran: true });
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "does not begin until what takes words out of it is done, well or badly",
+    async () => {
+      const { daemon } = await rigged();
+      const dreamer = present(daemon.getMemoryDreamer());
+      let done = (): void => undefined;
+      const held = dreamer.whileStill(() => new Promise<void>((resolve) => (done = resolve)));
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: false });
+      done();
+      await held;
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: true });
+      const inUse = (): Promise<never> => Promise.reject(new Error("in use"));
+      await expect(dreamer.whileStill(inUse)).rejects.toThrow("in use");
+      expect(await dreamer.dream(WINDOW)).toMatchObject({ ran: true });
     },
     testLimit(60_000),
   );

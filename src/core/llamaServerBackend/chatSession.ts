@@ -162,6 +162,10 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     else this.kvPrefixStabilizer.reset();
   }
 
+  forgetRequests(holds: (text: string) => boolean): void {
+    this.promptTokens.forgetRequests(holds);
+  }
+
   meter(): {
     input: number;
     output: number;

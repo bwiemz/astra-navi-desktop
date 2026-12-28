@@ -14,6 +14,8 @@ import {
   bridge,
   element,
   ipcErrorText,
+  machineWords,
+  notSavedText,
   problemWords,
   setAdvancedMode,
   stamp,
@@ -112,8 +114,8 @@ function show(view: SettingsView): void {
 }
 
 const sayNotRead = (error: unknown): void => {
-  const text = ipcErrorText(error, "The settings could not be read.");
-  stampProblem(text, "Try again", () => void reload());
+  const text = problemWords(error)?.sentence ?? ipcErrorText(error, "The settings could not be read.");
+  stampProblem(text, "Try again", () => void reload(), machineWords(error));
 };
 
 /** Reads what is really set and redraws; when it cannot be read, says why. */
@@ -129,8 +131,9 @@ async function save(patch: SettingsPatch): Promise<boolean> {
   } catch (error) {
     // The page goes back to what is really set. Trying the same again helps only when the
     // computer was the reason, not when the setting was refused.
-    const text = ipcErrorText(error, "Not saved");
-    if (problemWords(error)) stampProblem(text, "Try again", () => void save(patch));
+    const text = notSavedText(error);
+    const machine = machineWords(error);
+    if (machine) stampProblem(text, "Try again", () => void save(patch), machine);
     else stamp(text, true);
     await bridge
       .load()

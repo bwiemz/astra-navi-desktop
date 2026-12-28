@@ -556,7 +556,7 @@ describe("the iPhone and iPad app", () => {
     for (const moment of ["sceneChanged", "unlocked"]) {
       expect(body(moment), moment).toContain("sendWaiting()");
     }
-    expect(body("pageChanged")).toMatch(/case \.ready:\s*(?:\/\/[^\n]*\s*)*sendWaiting\(\)/);
+    expect(body("pageChanged")).toMatch(/case \.ready:\n(?: *\/\/.*\n)* *sendWaiting\(\)/);
     // Only for the phone's owner, in front of the app, and only under a sign-in.
     const send = body("sendWaiting");
     expect(send).toContain("guard isPaired, isUnlocked, currentPhase == .active else { return }");

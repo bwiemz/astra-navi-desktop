@@ -49,6 +49,7 @@ import {
   QUESTION_OR_HYPOTHETICAL_RE,
   resolveMaybeGetter,
   resolveVectors,
+  unlessStopped,
 } from "./memoryDreamer/helpers.ts";
 import type {
   DreamConflict,
@@ -425,41 +426,46 @@ export function extractOwnerTriplesFromTurn(
   return out;
 }
 
+/** The report of a pass that was not begun. */
+function didNotRun(reason: string): DreamingReport {
+  return {
+    ran: false,
+    localOnly: true,
+    reason,
+    episodeId: null,
+    mergedGroups: [],
+    supersededIds: [],
+    invalidatedIds: [],
+    skippedOutsideTaintedIds: [],
+    quarantinedIds: [],
+    conflictsForOwner: [],
+    reviewQueued: [],
+    edgesConsolidated: 0,
+    vacuumed: false,
+    promotedTriples: [],
+    archivedByDecayIds: [],
+    closedLoopIds: [],
+    skippedTaintedTurns: 0,
+    journalEntryIds: [],
+    sleepTimeLessons: [],
+    multilingualTriplesCount: 0,
+    aMemNeighborLinksAdded: 0,
+    synonymyEdgesMaterialized: 0,
+    staleConflictsQueued: 0,
+    staleConflictPairs: [],
+    tier1BriefPrecomputed: false,
+    tier1BriefIncludedCount: 0,
+    haltedForGameMode: false,
+  };
+}
+
 /**
  * Executes one idle "Dreaming" consolidation pass when `canRunMemoryDreaming(window)` passes.
  */
 export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<DreamingReport> {
   const gate = canRunMemoryDreaming(deps.window);
   if (!gate.allowed) {
-    return {
-      ran: false,
-      localOnly: true,
-      reason: gate.reason,
-      episodeId: null,
-      mergedGroups: [],
-      supersededIds: [],
-      invalidatedIds: [],
-      skippedOutsideTaintedIds: [],
-      quarantinedIds: [],
-      conflictsForOwner: [],
-      reviewQueued: [],
-      edgesConsolidated: 0,
-      vacuumed: false,
-      promotedTriples: [],
-      archivedByDecayIds: [],
-      closedLoopIds: [],
-      skippedTaintedTurns: 0,
-      journalEntryIds: [],
-      sleepTimeLessons: [],
-      multilingualTriplesCount: 0,
-      aMemNeighborLinksAdded: 0,
-      synonymyEdgesMaterialized: 0,
-      staleConflictsQueued: 0,
-      staleConflictPairs: [],
-      tier1BriefPrecomputed: false,
-      tier1BriefIncludedCount: 0,
-      haltedForGameMode: false,
-    };
+    return didNotRun(gate.reason);
   }
 
   let haltObservedAtMs: number | null = null;
@@ -698,6 +704,7 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
   // Phase 1c (H2.1b Letta Sleep-Time Compute): multilingual (EN/JA/ZH) distillation.
   if (shouldHalt()) return buildReport(true, false);
+  const { sleepTimeDistiller, signal } = deps;
   const sleepRes = await runSleepTimeDistillationPhase({
     memory,
     cleanOwnerTurns,
@@ -706,7 +713,9 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     episodeId,
     nowIso,
     window: deps.window,
-    sleepTimeDistiller: deps.sleepTimeDistiller,
+    sleepTimeDistiller:
+      sleepTimeDistiller &&
+      ((turns) => unlessStopped(signal, sleepTimeDistiller(turns, signal))),
     promotedMemoryIds,
     journalEntryIds,
     promotedTriples,
@@ -882,7 +891,10 @@ export class MemoryDreamer {
   private readonly deps: MemoryDreamerDeps;
   private readonly journal: DreamingJournal;
   private lastReport: DreamingReport | null = null;
-  private activeAbortController: AbortController | null = null;
+  /** Each pass under way, by what stops it. */
+  private readonly passes = new Map<AbortController, Promise<unknown>>();
+  /** While above 0, no pass begins (`whileStill`). */
+  private holds = 0;
   private liveGameActive = false;
   private precomputedTier1Brief: string | null = null;
   private readonly conflictScores = new Map<string, number>();
@@ -903,15 +915,28 @@ export class MemoryDreamer {
   /** Signals a live Game Mode transition; immediately preempts any running dreaming pass (`< 500 ms`). */
   notifyGameModeChange(active: boolean): void {
     this.liveGameActive = active;
-    if (active && this.activeAbortController && !this.activeAbortController.signal.aborted) {
-      this.activeAbortController.abort();
-    }
+    if (active) this.abortActivePass();
   }
 
   /** Cooperatively cancels any currently running dreaming pass. */
   abortActivePass(): void {
-    if (this.activeAbortController && !this.activeAbortController.signal.aborted) {
-      this.activeAbortController.abort();
+    for (const stop of this.passes.keys()) stop.abort();
+  }
+
+  /**
+   * Does `work`, which takes words out of her memory, while no pass runs: one under way read
+   * them when it began, and would write what it made of them after they are gone. It is stopped
+   * first, and none begins until `work` is done.
+   */
+  async whileStill<T>(work: () => Promise<T>): Promise<T> {
+    this.holds += 1;
+    try {
+      this.abortActivePass();
+      await Promise.allSettled(this.passes.values());
+      this.clearVolatileState();
+      return await work();
+    } finally {
+      this.holds -= 1;
     }
   }
 
@@ -925,6 +950,10 @@ export class MemoryDreamer {
   clearVolatileState(): void {
     this.precomputedTier1Brief = null;
     this.conflictScores.clear();
+    // What names a thing by its words; the rest of the report is ids, codes and counts.
+    if (this.lastReport) {
+      this.lastReport = { ...this.lastReport, promotedTriples: [], sleepTimeLessons: [] };
+    }
   }
 
   /**
@@ -1067,6 +1096,21 @@ export class MemoryDreamer {
     // Set-aside notes past their keeping time are forgotten on every tick, whether or not the
     // pass itself may run: forgetting them is not dreaming work, and must not wait for it.
     await this.purgeExpiredSetAside();
+    if (this.holds > 0) return didNotRun("Deferred: something is being erased from her memory.");
+    const stop = new AbortController();
+    const pass = this.runPass(window, stop);
+    this.passes.set(stop, pass);
+    try {
+      return await pass;
+    } finally {
+      this.passes.delete(stop);
+    }
+  }
+
+  private async runPass(
+    window: DreamingWindowState,
+    passController: AbortController,
+  ): Promise<DreamingReport> {
     const {
       openLoops: rawOpenLoops,
       memoryOs: rawMemoryOs,
@@ -1083,8 +1127,6 @@ export class MemoryDreamer {
     const immutableEvaluatorGate = resolveMaybeGetter(rawEvaluatorGate) ?? null;
     const crossLingualVerifier = resolveMaybeGetter(rawVerifier) ?? null;
 
-    const passController = new AbortController();
-    this.activeAbortController = passController;
     const forwardExternalAbort = (): void => passController.abort();
     if (externalSignal?.aborted) {
       passController.abort();
@@ -1122,9 +1164,6 @@ export class MemoryDreamer {
       return report;
     } finally {
       externalSignal?.removeEventListener("abort", forwardExternalAbort);
-      if (this.activeAbortController === passController) {
-        this.activeAbortController = null;
-      }
     }
   }
 

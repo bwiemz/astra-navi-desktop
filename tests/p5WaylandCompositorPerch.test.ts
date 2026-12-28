@@ -518,11 +518,11 @@ describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tes
         screenLocked: false,
       });
 
-      // 1. Initial perch onto VS Code titlebar (y = 540 - 430 + 32 = 142) via validated movewindowpixel
+      // 1. Initial perch onto VS Code titlebar (y = 540 - 430 + 49 = 159) via validated movewindowpixel
       await waitFor(
         () =>
           controller.getStatus().state === "perched" &&
-          Math.abs(companionClient.at[1] - (540 - 430 + 32)) <= 2,
+          Math.abs(companionClient.at[1] - (540 - 430 + 49)) <= 2,
         4000,
         "initial Hyprland perch",
       );
@@ -559,7 +559,7 @@ describe("P5-3a Hyprland IPC (.socket2.sock + .socket.sock) live Unix-socket tes
       activeClient = { ...activeClient, at: [620, 600] };
       pushSocket2("movewindowv2>>55a10002,1,1");
       await waitFor(
-        () => Math.abs(companionClient.at[1] - (600 - 430 + 32)) <= 2,
+        () => Math.abs(companionClient.at[1] - (600 - 430 + 49)) <= 2,
         4000,
         "Hyprland movewindowv2 carry",
       );
@@ -947,7 +947,7 @@ describe("P5-3a Sway/wlroots binary i3-ipc & wlr-layer-shell live Unix-socket te
       await waitFor(
         () =>
           controller.getStatus().state === "perched" &&
-          Math.abs(companionNode.rect.y - (520 - 430 + 32)) <= 2,
+          Math.abs(companionNode.rect.y - (520 - 430 + 49)) <= 2,
         4000,
         "initial Sway binary i3-ipc perch",
       );
@@ -972,7 +972,7 @@ describe("P5-3a Sway/wlroots binary i3-ipc & wlr-layer-shell live Unix-socket te
       };
       pushSwayEvent(I3_IPC_EVENT_TYPE.WINDOW, { change: "move", container: focusedWindowNode });
       await waitFor(
-        () => Math.abs(companionNode.rect.y - (610 - 430 + 32)) <= 2,
+        () => Math.abs(companionNode.rect.y - (610 - 430 + 49)) <= 2,
         4000,
         "Sway window move carry",
       );
@@ -1441,7 +1441,7 @@ describe("P5-3a GNOME 48–50 Shell Extension static audit, VM behavioral audit 
         await waitFor(
           () =>
             controller.getStatus().state === "perched" &&
-            Math.abs(companionRect.y - (500 - 430 + 32)) <= 2,
+            Math.abs(companionRect.y - (500 - 430 + 49)) <= 2,
           4000,
           "GNOME extension initial perch",
         );

@@ -14,7 +14,7 @@ export const CHARACTER_BOTTOM_NODES: readonly PanelNode[] = [
             "span",
             { class: "why" },
             [
-              "Read from another agent's SOUL.md. None of it is in use. To use any of it, type it into the fields above yourself.",
+              "Read from another agent's SOUL.md. None of it is in use. To use any of it, type it into the fields on the Astra page yourself.",
             ],
           ],
           ["pre", { id: "char-imported-text", class: "why" }],

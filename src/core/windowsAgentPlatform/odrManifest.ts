@@ -437,8 +437,8 @@ export function buildAstraOdrManifest(
   const note = useLocal
     ? "Local manifest mode ready. Register with `odr.exe mcp add <manifest-path>` or bundle in MSIX under com.microsoft.windows.ai.mcpServer."
     : outboundMcpReady
-      ? `Loopback outbound MCP HTTP server is ready at ${endpoint}. Bearer tokens are never written to ODR manifests; configure client auth separately in Settings -> Listeners.`
-      : `Enable Settings -> Listeners -> Outbound MCP Server with a 32+ character bearer token before registering ${endpoint} in Windows ODR. Bearer tokens are never embedded in this manifest.`;
+      ? `Loopback outbound MCP HTTP server is ready at ${endpoint}. Bearer tokens are never written to ODR manifests; configure client auth separately in Settings -> Add-ons & connections -> Local & LAN Listeners.`
+      : `Turn on the outbound MCP server in Settings -> Add-ons & connections -> Local & LAN Listeners with a 32+ character bearer token before registering ${endpoint} in Windows ODR. Bearer tokens are never embedded in this manifest.`;
 
   return {
     ok: true,
@@ -651,7 +651,7 @@ export async function registerAstraInOdr(
         serverId,
         packagedMsix: probe.packagedMsix,
         detail:
-          "Enable Astra's outbound MCP HTTP listener (with a 32+ char bearer token) in Settings -> Listeners before registering its loopback URI in Windows ODR.",
+          "Enable Astra's outbound MCP HTTP listener (with a 32+ char bearer token) in Settings -> Add-ons & connections -> Local & LAN Listeners before registering its loopback URI in Windows ODR.",
       };
     }
     const endpoint = formatLoopbackMcpEndpoint(options.mcpHost ?? "127.0.0.1", options.mcpPort ?? 47823);
@@ -683,7 +683,7 @@ export async function registerAstraInOdr(
       packagedMsix: probe.packagedMsix,
       commandPreview,
       detail: isOdrFeatureDisabledError(msg)
-        ? "Windows Experimental agentic features are disabled. Turn them on in Settings -> System -> AI components."
+        ? "Windows Experimental agentic features are disabled. Turn them on in Windows Settings -> System -> AI components."
         : `odr.exe mcp add failed: ${msg.slice(0, 260)}`,
     };
   }

@@ -94,12 +94,12 @@ async function main(): Promise<void> {
     contextSize: 8192,
     lean: true,
     idleUnloadMs: 0,
-    onStatus(status) {
-      if (status.stage === "downloading") {
-        throw new Error(`Model ${status.label} is not cached locally.`);
-      }
-    },
+    onStatus: () => undefined,
   });
+  const standard = await engine.checkDiskSpaceFor("standard");
+  if (!standard.alreadyDownloaded) {
+    throw new Error(`Model ${standard.label} is not cached locally.`);
+  }
 
   try {
     // Seed real adversarial + factual Markdown & PDF documents

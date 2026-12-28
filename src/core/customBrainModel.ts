@@ -297,7 +297,15 @@ export interface CustomBrainModelManagerOptions {
   dnsLookup?: DnsLookupFn;
   /** Injectable clock (default `() => new Date()`). */
   now?: () => Date;
+  /** Runs a download when it is its turn: only one brain is fetched at a time. */
+  turn?: OwnModelTurn;
 }
+
+/** Runs `run` with nothing else being fetched; the signal it is given also ends it for another. */
+export type OwnModelTurn = <T>(
+  signal: AbortSignal | undefined,
+  run: (signal?: AbortSignal) => Promise<T>,
+) => Promise<T>;
 
 // --- Host, URL, Path & Split-GGUF Validation Helpers ---------------------
 
@@ -902,6 +910,7 @@ export class CustomBrainModelManager {
   private readonly fetchImpl?: typeof fetch;
   private readonly dnsLookup?: DnsLookupFn;
   private readonly now: () => Date;
+  private readonly turn: OwnModelTurn;
 
   constructor(options: CustomBrainModelManagerOptions) {
     this.modelsDir = resolve(options.modelsDir);
@@ -912,6 +921,7 @@ export class CustomBrainModelManager {
     this.fetchImpl = options.fetchImpl;
     this.dnsLookup = options.dnsLookup;
     this.now = options.now ?? (() => new Date());
+    this.turn = options.turn ?? ((signal, run) => run(signal));
   }
 
   /**
@@ -1113,7 +1123,10 @@ export class CustomBrainModelManager {
         "Explicit user consent is required before downloading a custom Hugging Face model (inspectHf first, then pass userConsented: true).",
       );
     }
+    return this.turn(input.signal, (signal) => this.fetchHf({ ...input, signal }));
+  }
 
+  private async fetchHf(input: ImportHfCustomModelInput): Promise<CustomBrainModelEntry> {
     const source = parseHuggingFaceGgufSource(input.source);
     const modelId = input.id ? slugifyCustomModelId(input.id) : slugifyCustomModelId(source.primaryFileName);
     const label = (input.label?.trim() || `${source.repo} (${source.split.stem})`).slice(0, 120);

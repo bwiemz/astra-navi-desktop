@@ -127,16 +127,19 @@ async function standIn(delayMs: number, silent: string[] = []): Promise<{
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const log = join(dir, "log.json");
   const bin = join(dir, "llama-server");
+  const settings = join(dir, "stand-in.json");
+  await writeFile(settings, JSON.stringify({ log, silent, delayMs }));
   await writeFile(
     bin,
     [
       `#!${process.execPath}`,
       `import { createServer } from "node:http";`,
-      `import { writeFileSync } from "node:fs";`,
+      `import { readFileSync, writeFileSync } from "node:fs";`,
+      `const { log, silent, delayMs } = JSON.parse(readFileSync(import.meta.dirname + "/stand-in.json", "utf8"));`,
       `const args = process.argv.slice(2);`,
       `const arg = (flag) => args[args.indexOf(flag) + 1];`,
       `const state = { args, most: 0, asked: [] };`,
-      `const save = () => writeFileSync(${JSON.stringify(log)}, JSON.stringify(state));`,
+      `const save = () => writeFileSync(log, JSON.stringify(state));`,
       `save();`,
       `let now = 0;`,
       `const server = createServer((req, res) => {`,
@@ -147,12 +150,12 @@ async function standIn(delayMs: number, silent: string[] = []): Promise<{
       `    now += 1; state.most = Math.max(state.most, now);`,
       `    const text = JSON.stringify(JSON.parse(body).messages);`,
       `    state.asked.push((text.match(/Q[0-9]/) ?? ["?"])[0]); save();`,
-      `    if (${JSON.stringify(silent)}.includes(state.asked.at(-1))) { now -= 1; return; }`,
+      `    if (silent.includes(state.asked.at(-1))) { now -= 1; return; }`,
       `    setTimeout(() => {`,
       `      now -= 1;`,
       `      res.writeHead(200, { "content-type": "application/json" });`,
       `      res.end(JSON.stringify({ choices: [{ message: { content: "seen" } }] }));`,
-      `    }, ${delayMs});`,
+      `    }, delayMs);`,
       `  });`,
       `});`,
       `server.listen(Number(arg("--port")), "127.0.0.1");`,

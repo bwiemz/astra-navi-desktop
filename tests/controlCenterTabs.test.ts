@@ -232,10 +232,10 @@ describe("a page is built when it is first opened", () => {
       expect(settings.document.getElementById(id), id).toBeNull();
     }
     const asked = new Set(settings.calls().map((call) => call.channel));
-    // Only whether a brain is being downloaded, which stands above every page.
-    expect([...asked].filter((channel) => !channel.startsWith("settings:")).sort()).toEqual([
-      "onboarding:two-stage-status",
-    ]);
+    // Whether a brain is being downloaded, which stands above every page, is asked of the one
+    // that downloads it.
+    expect(asked.has("settings:download-status")).toBe(true);
+    expect([...asked].filter((channel) => !channel.startsWith("settings:"))).toEqual([]);
 
     settings.click("cc-tab-brain");
     await settings.settle();

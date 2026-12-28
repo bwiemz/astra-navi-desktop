@@ -887,13 +887,7 @@ const engine = new LocalEngine({
   ...(turnHooksPipeline ? { turnHooks: turnHooksPipeline } : {}),
   idleUnloadMs: 0,
   onStatus(status): void {
-    if (status.stage === "downloading") {
-      // A test never fetches a model: that is tens of minutes and gigabytes nobody asked
-      // for. The engine says this before it starts fetching, so refusing here stops it.
-      throw new Error(
-        `${status.label} is not on disk. A test run never downloads a model: put it in ${models} first.`,
-      );
-    } else if (status.stage === "loading") {
+    if (status.stage === "loading") {
       loading.started = Date.now();
     } else if (status.stage === "ready") {
       loading.readyAt = Date.now();

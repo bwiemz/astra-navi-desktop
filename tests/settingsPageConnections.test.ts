@@ -184,7 +184,7 @@ describe("Settings: local listeners and their tokens", () => {
     settings.setChecked("listener-localapi-enabled", true);
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "Generate a bearer token before enabling Local API.",
+      text: "Your change was not saved: Generate a bearer token before enabling Local API.",
       failed: true,
     });
     expect(settings.input("listener-localapi-enabled").checked).toBe(false);

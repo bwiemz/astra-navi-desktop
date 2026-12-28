@@ -22,7 +22,6 @@ import {
 } from "../core/paths.ts";
 import type { Reach } from "../core/reach.ts";
 import { describeSelfCheck, selfCheck, type SelfCheckResult } from "../core/selfCheck.ts";
-import type { VoiceBackend } from "../core/voice/backend.ts";
 import type { Speaker } from "../core/voice/speaker.ts";
 import { fetchJson } from "../core/web.ts";
 
@@ -46,7 +45,8 @@ export interface ReportsDeps {
   gameWatch(): GameWatch | null;
   initiative(): Initiative | null;
   reach(): Reach | null;
-  voiceBackend(): VoiceBackend | null;
+  /** The name of the voice he hears; `null` while none is there. */
+  voiceName(): string | null;
   speaker(): Speaker | null;
   /** The microphone conversation is switched on. */
   listening(): boolean;
@@ -95,7 +95,7 @@ export function createReports(deps: ReportsDeps): Reports {
         held: deps.initiative()?.heldCount ?? 0,
       },
       voice: {
-        label: deps.voiceBackend()?.label ?? "No voice",
+        label: deps.voiceName() ?? "No voice",
         ready: deps.speaker()?.canSpeak ?? false,
       },
       listening: deps.listening(),

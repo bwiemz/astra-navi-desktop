@@ -191,9 +191,9 @@ describe("her fixed answers", () => {
 
   it("the desktop's parts get the CLI's sentence; off and safe mode say where, and change nothing", () => {
     expect(chatRepairReply({ kind: "desktop" }, "Voice (desktop app)")).toBe(
-      "Nothing was changed: Voice (desktop app) is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.",
+      "Nothing was changed: Voice (desktop app) is repaired by the desktop app. To stop it, turn it off in Settings → Rules & checks → Self-repair (it stops within a minute); to try again, restart the desktop app.",
     );
-    expect(chatRepairReply({ kind: "off" }, LABEL)).toContain("Settings → Self-repair");
+    expect(chatRepairReply({ kind: "off" }, LABEL)).toContain("Settings → Rules & checks → Self-repair");
     expect(chatRepairReply({ kind: "safe-mode" }, LABEL)).toContain("safe mode");
   });
 

@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { AgentQueueManager } from "../../core/agentQueue.ts";
@@ -9,6 +8,7 @@ import { historyBefore, type ConversationArchive } from "../../core/archive.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { CharacterStateMachine } from "../../core/characterState.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import { readDeckLog } from "../../core/deckLog.ts";
 import type {
   DailyRitualsConfig,
   DailyRitualsManager,
@@ -569,7 +569,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
     const [status, updates, log, onToday] = await Promise.all([
       readShipStatus(),
       pendingUpdates(),
-      readFile(deckLogFile(deps.getWorkspaceDir()), "utf8").catch(() => ""),
+      readDeckLog(deckLogFile(deps.getWorkspaceDir())).catch(() => ""),
       agenda
         ? agenda
             .between(

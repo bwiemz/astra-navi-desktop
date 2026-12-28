@@ -29,6 +29,7 @@ import {
   installServiceUnit,
   uninstallServiceUnit,
 } from "../daemon/serviceUnits.ts";
+import { BRAIN_DOWNLOAD_HELP_LINES } from "./brainDownloadCommand.ts";
 import { CUSTOM_MODELS_HELP_LINES } from "./customModels.ts";
 import { DOCTOR_HELP_LINES, runDoctorCommand } from "./doctor.ts";
 import { startDaemonInBackground } from "./index/backgroundDaemon.ts";
@@ -138,6 +139,7 @@ function printHelp(out: CliOutputStream): void {
       "  astra models list [--json]",
       "  astra models bind <taskId> <provider:modelId>",
       "  astra models unbind <taskId>",
+      ...BRAIN_DOWNLOAD_HELP_LINES,
       `  astra models recall [status | download] [--json]   (download: ${aboutSize(helperModelSizeMb("recall"))} from Hugging Face)`,
       "  astra say <text> --out <file.wav> [--voice <name>] [--language <code>] [--json]   (her voice, to a sound file)",
       "  astra models helpers [--json]   (the helper models: which are here, which may be downloaded, sizes)",

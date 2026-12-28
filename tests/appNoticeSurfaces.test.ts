@@ -201,7 +201,7 @@ describe("CLM-48: the app notice on first launch, in About, and on the Station p
       brain: () => null,
       reach: () => null,
       initiative: () => null,
-      voiceBackend: () => null,
+      speakingVoice: () => "light",
       designedVoices: () => [],
       fullVoiceReady: () => false,
       startAtLogin: () => false,

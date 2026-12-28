@@ -37,6 +37,7 @@ import type {
   CloudCascadeController,
   CloudCascadeHandlerDeps,
 } from "./cloudCascadeHandlers.ts";
+import { buildBrainDownloadRpcHandlers } from "./brainDownloadRpc.ts";
 import type { RecallModelStatus } from "./helperModelDownloads.ts";
 import type { FasterRepliesController } from "./fasterReplies.ts";
 import {
@@ -477,6 +478,7 @@ export function buildCloudCascadeRpcHandlers(
       deps.onRouteChanged?.();
       return { removed };
     },
+    ...buildBrainDownloadRpcHandlers(deps.getEngine),
     "model.recall.status": () => recallModelStatus(),
     "model.recall.allow": () => allowRecallModelDownload(),
     "model.helper.status": () => ({ models: helperModelStatus() }),

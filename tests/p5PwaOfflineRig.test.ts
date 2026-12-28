@@ -45,6 +45,7 @@ import {
   type PrivateMeshPairingCreateRequest,
   type PrivateMeshPairingCreateResult,
 } from "../src/shared/tailscaleMesh.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const SAMPLE_2D_RIG_DIR = join(ROOT, "assets", "models", "sample-2d-rig");
@@ -79,7 +80,7 @@ function httpsGet(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -117,6 +118,7 @@ async function startTestStation(): Promise<{ station: Station; port: number }> {
     onStop: () => undefined,
   });
   await station.start();
+  await trustStation(station);
   cleanups.push(async () => {
     await station.stop();
     await rm(dir, { recursive: true, force: true });
@@ -602,7 +604,10 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
   }) {
     const html = stationPage("nonce-test-123456");
     const win = new Window();
-    win.document.write(html.replace(/<script[\s\S]*?<\/script>/g, ""));
+    // The page without its script, which is run below with stand-ins for what it asks for.
+    const page = new win.DOMParser().parseFromString(html, "text/html");
+    for (const script of page.querySelectorAll("script")) script.remove();
+    win.document.write(`<!doctype html>${page.documentElement.outerHTML}`);
     const doc = win.document;
 
     const drawnSrcs: string[] = [];

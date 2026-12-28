@@ -244,6 +244,8 @@ export interface ChatSessionLike {
   ): Promise<boolean>;
   /** What his next message goes on from here; null before the first, which the brain knows. */
   startOfNext?(toolsOfNext?: ChatSessionModelFunctions): Slot0PrewarmSpec | null;
+  /** Lets go of the requests with a text that `holds` says yes to, kept to count the next one by. */
+  forgetRequests?(holds: (text: string) => boolean): void;
   /** Whether the prompt of this model begins with how much it is to think, so that a change of it changes all. */
   thinkingLeadsPrompt?(): boolean;
   decide(

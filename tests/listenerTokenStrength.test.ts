@@ -144,7 +144,7 @@ describe("Listener token strength", () => {
     let status = daemon.getListenersStatus();
     expect(status.localApi.running).toBe(false);
     expect(status.localApi.error).toBe(
-      "The Local API was not started: its token is too weak to guard it (it is 9 characters long, and a token needs at least 32). Generate a new token in Settings -> Listeners.",
+      "The Local API was not started: its token is too weak to guard it (it is 9 characters long, and a token needs at least 32). Generate a new token in Settings → Add-ons & connections → Local & LAN Listeners.",
     );
     expect(status.mcpServer.running).toBe(true);
 
@@ -212,11 +212,11 @@ describe("Listener token strength", () => {
     let status = daemon.getListenersStatus();
     expect(status.mcpServer.running).toBe(false);
     expect(status.mcpServer.error).toBe(
-      "The MCP server was not started: its token is too weak to guard it (it is 11 characters long, and a token needs at least 32). Generate a new token in Settings -> Listeners.",
+      "The MCP server was not started: its token is too weak to guard it (it is 11 characters long, and a token needs at least 32). Generate a new token in Settings → Add-ons & connections → Local & LAN Listeners.",
     );
     expect(status.wyoming.running).toBe(false);
     expect(status.wyoming.error).toBe(
-      "The Wyoming bridge was not started: its token is too weak to guard it (it is 15 characters long, and a token needs at least 32). Generate a new token in Settings -> Listeners.",
+      "The Wyoming bridge was not started: its token is too weak to guard it (it is 15 characters long, and a token needs at least 32). Generate a new token in Settings → Add-ons & connections → Local & LAN Listeners.",
     );
 
     // Long enough, but patterned.

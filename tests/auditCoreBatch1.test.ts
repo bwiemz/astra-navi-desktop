@@ -52,6 +52,7 @@ describe("audit-core batch 1 regressions", () => {
 
     let releaseFirst!: () => void;
     let calls = 0;
+    const forgetReply = vi.fn();
     const { registerDesktopIpc } = await import("../src/main/desktopIpc.ts");
     registerDesktopIpc({
       config,
@@ -74,7 +75,7 @@ describe("audit-core batch 1 regressions", () => {
       setHandsOff: async () => undefined,
       toggleMute: () => false,
       toggleSubtitles: () => undefined,
-      voice: () => null,
+      voice: { forgetReply },
       openSettings: () => undefined,
       openWorkbench: () => undefined,
       sendToWindow: () => undefined,
@@ -109,7 +110,9 @@ describe("audit-core batch 1 regressions", () => {
     });
 
     releaseFirst();
+    expect(forgetReply).not.toHaveBeenCalled();
     expect(await first).toMatchObject({ removed: true, userText: "turn-1" });
+    expect(forgetReply).toHaveBeenCalledOnce();
     // After the first call completes, a subsequent call succeeds
     expect(await forgetHandler({ sender: { id: 1 } })).toMatchObject({
       removed: true,

@@ -167,6 +167,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         } else if (engine && (await engine.isDownloaded())) {
           deps.getBrain()?.announce(text, {
             outsideText: opts.outsideText,
+            ...(opts.askedAtMs === undefined ? {} : { askedAtMs: opts.askedAtMs }),
             ...(opts.seenOnScreen ? { seenOnScreen: opts.seenOnScreen } : {}),
             ...(opts.detail ? { detail: opts.detail } : {}),
           });

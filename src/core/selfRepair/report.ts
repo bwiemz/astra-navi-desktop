@@ -386,11 +386,11 @@ export function chatRepairReply(outcome: RepairChatOutcome, label: string): stri
     case "not-running":
       return `${UNCHANGED} I'm not repairing ${label} right now, so there was nothing to stop.`;
     case "off":
-      return `${UNCHANGED} self-repair is turned off. You can turn it on in Settings → Self-repair.`;
+      return `${UNCHANGED} self-repair is turned off. You can turn it on in Settings → Rules & checks → Self-repair.`;
     case "safe-mode":
       return `${UNCHANGED} ${SAFE_MODE_DETAIL} They start again when I'm restarted normally.`;
     case "desktop":
-      return `${UNCHANGED} ${label} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.`;
+      return `${UNCHANGED} ${label} is repaired by the desktop app. To stop it, turn it off in Settings → Rules & checks → Self-repair (it stops within a minute); to try again, restart the desktop app.`;
     case "host-down":
       return `${UNCHANGED} my repairs aren't running just now.`;
     case "unknown":

@@ -185,6 +185,8 @@ export interface SleepTimeDistillerRawOutput {
 /** Optional strictly local-only LLM callback invoked during idle/AC/thermal-safe sleep-time windows. */
 export type SleepTimeDistillerFn = (
   cleanTurns: readonly SleepTimeDistillerTurnInput[],
+  /** Stops the model; the pass does not wait for it. */
+  signal?: AbortSignal,
 ) => Promise<SleepTimeDistillerRawOutput | null>;
 
 interface CleanCheckRecord {

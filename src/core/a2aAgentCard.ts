@@ -11,6 +11,7 @@ import { lazySchema } from "../shared/lazySchema.ts";
 import type { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
+import { INTERNAL_FAILURE, outwardFailure } from "./outwardFailure.ts";
 import { scrubSecretsForSync } from "./peerSync.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE } from "./secrets.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
@@ -563,8 +564,10 @@ export class A2aTaskBroker {
       record.updatedAt = new Date().toISOString();
       return { ...record };
     } catch (err) {
-      record.state = controller.signal.aborted ? "canceled" : "failed";
-      record.error = err instanceof Error ? err.message : String(err);
+      const canceled = controller.signal.aborted;
+      const failure = outwardFailure("a2a", err);
+      record.state = canceled ? "canceled" : "failed";
+      record.error = canceled ? "Task timed out or was canceled." : failure;
       record.updatedAt = new Date().toISOString();
       return { ...record };
     } finally {
@@ -722,10 +725,11 @@ export async function startA2aLanServer(options: {
               sendJson(res, status, { jsonrpc: "2.0", id: rpcId, result });
             })
             .catch((err: unknown) => {
+              outwardFailure("a2a", err);
               sendJson(res, 500, {
                 jsonrpc: "2.0",
                 id: rpcId,
-                error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+                error: { code: -32603, message: INTERNAL_FAILURE },
               });
             });
           return;

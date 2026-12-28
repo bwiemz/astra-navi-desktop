@@ -191,7 +191,7 @@ describe("astra repair stop|retry", () => {
         expect(code).toBe(1);
         // No control "there" exists: the message names only what really works (I4).
         expect(err).toBe(
-          `${labels[target]} is repaired by the desktop app. To stop it, turn off Settings → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
+          `${labels[target]} is repaired by the desktop app. To stop it, turn it off in Settings → Rules & checks → Self-repair (it stops within a minute); to try again, restart the desktop app.\n`,
         );
         expect(err).not.toMatch(/there\.$/m);
         expect(r.calls).toEqual([]);

@@ -1,6 +1,7 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { ForgotLastTurn, HoldForWordsResult } from "../../shared/ipc.ts";
-import { EARLIER_MARK, trimOldResults } from "../compaction.ts";
+import { CLOCK_MARK } from "../clock.ts";
+import { EARLIER_MARK, trimOldResults, withoutTails } from "../compaction.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import { KeyUnavailableError } from "../encryptedStore.ts";
@@ -50,13 +51,15 @@ import {
 } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import {
+  dropUntold,
   exchangeTaintsOf,
+  firstExchangeSince,
   finishForgets,
   finishForgetsLeft,
   forgetLastTurn,
   type ForgetState,
-  keepForgetsLeft,
-  oneAfterTheOther,
+  letGoOfLastTurn,
+  letGoOfTools,
   takeUpForgetsLeft,
 } from "./brainForgetLastTurn.ts";
 import { ForgetsLeft } from "./forgetsLeft.ts";
@@ -237,12 +240,10 @@ export async function resetBrainNewConversation(
   brain.pickedMcpLastTurn = [];
   brain.exchangeTaints = [];
   brain.toldAsleep = [];
-  brain.saidBefore = undefined;
   brain.ownerWordsThisConversation = [];
-  brain.lastTurnOwnWords = null;
-  brain.lastTurnRecord = null;
-  brain.pendingOffer = null;
-  brain.turnAsk = null;
+  letGoOfLastTurn(brain);
+  // What work he asked for in it comes back with is told only while there is still a talk to it.
+  if (options.forgetSaved) dropUntold(brain, ({ askedAtMs }) => askedAtMs !== undefined);
   brain.clock.reset();
   brain.deps.screen?.reset();
   brain.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
@@ -251,8 +252,6 @@ export async function resetBrainNewConversation(
   brain.lastEmittedBudgetTripGen = brain.approvalBudget.snapshot().tripGeneration;
   brain.evidenceStancePolicy.clear();
   brain.sessionReadReceipts = [];
-  brain.lastStanceEvaluation = null;
-  brain.lastChaperoneEvaluation = null;
   brain.lastTtcDecision = null;
   brain.lastTurnEntropyMean = null;
   brain.lastTurnUncertaintyScore = null;
@@ -297,7 +296,7 @@ export async function resetBrainNewConversation(
   if (options.forgetSaved) {
     await finishForgets(brain, recState).catch(() => recState.saveRetry.schedule());
   }
-  if (options.forgetSaved && (recState.forgetSaved || recState.forgetsLeft.holdsWords)) {
+  if (options.forgetSaved && recState.forgetSaved) {
     recState.saveRetry.schedule();
     throw new Error("The saved conversation is in use by another program.");
   }
@@ -332,11 +331,12 @@ export async function takeUpBrainCarryOnOffer(
   }
   const taint = mergeTaint(offer.taint, brain.taintSnapshot());
   const title = carryOnTitle(offer.words);
+  const askedAtMs = Date.now();
   const job: { id: string | null; settled: boolean } = { id: null, settled: false };
   const onSettled = (outcome: CarryOnSettled): void => {
     job.settled = true;
     if (job.id !== null) brain.continuations.delete(job.id);
-    brain.reportContinuation(title, taint, outcome);
+    brain.reportContinuation({ title, taint, askedAtMs }, outcome);
   };
   let started: { id: string; title: string } | null = null;
   try {
@@ -383,7 +383,10 @@ interface PendingConversationErasure {
 interface HistoryRecoveryState extends ForgetState {
   recoveredGeneration: number;
   replaceAfterTransientGeneration: number | null;
-  activeDiskRead: { generation: number; promise: Promise<void> } | null;
+  /** The saved conversation being taken into hers (`joinSavedConversation`). */
+  joining: { readonly generation: number; readonly done: Promise<boolean> } | null;
+  /** It could not be taken in when it was asked for: what was said since comes after it. */
+  joinHeldUp: boolean;
   historyMutationVersion: number;
   pendingErasures: PendingConversationErasure[];
   /** He asked for the conversation to be forgotten: the next save writes over whatever is there. */
@@ -398,7 +401,8 @@ function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
     state = {
       recoveredGeneration: -1,
       replaceAfterTransientGeneration: null,
-      activeDiskRead: null,
+      joining: null,
+      joinHeldUp: false,
       historyMutationVersion: 0,
       pendingErasures: [],
       forgetSaved: false,
@@ -406,11 +410,12 @@ function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
       forgets: [],
       lastForget: null,
       forgetsLeft: new ForgetsLeft(brain.deps.historyFile, brain.deps.encryptedStore),
+      takingUp: null,
       forgetting: Promise.resolve(),
       saveRetry: new RetryWhenFree(async () => {
         if (brain.disposed) return;
         await finishForgets(brain, getRecoveryState(brain));
-        await saveBrainHistory(brain);
+        if (stillToFinish(brain)) await saveBrainHistory(brain);
         if (stillToFinish(brain)) throw new Error("The saved conversation is still in use.");
       }),
     };
@@ -419,10 +424,10 @@ function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
   return state;
 }
 
-/** Whether a forget or an erase still waits for the saved conversation to be free. */
+/** Whether a save, a forget or an erase still waits for the saved conversation to be free. */
 function stillToFinish(brain: BrainTurnRuntime): boolean {
-  const state = getRecoveryState(brain);
-  return state.forgetSaved || state.pendingErasures.length > 0 || state.forgets.length > 0;
+  const { saveFailed, forgetSaved, pendingErasures, forgets } = getRecoveryState(brain);
+  return saveFailed || forgetSaved || pendingErasures.length > 0 || forgets.length > 0;
 }
 
 /** Monotonic version incremented whenever recovered disk history or erasure mutates live history. */
@@ -523,9 +528,9 @@ function applyRecoveredDiskHistory(
   }
 
   // His last message when he asked for it to be forgotten: all from there on is of it.
-  for (const { since, steps } of state.forgets) {
+  for (const { since, until, steps } of state.forgets) {
     if (since === undefined || !steps.has("conversation")) continue;
-    const from = diskTaints.findIndex(({ began }) => began === since);
+    const from = firstExchangeSince(diskTaints, since, until);
     if (from === -1) continue;
     const { leading, exchanges } = splitHistoryExchanges(saved);
     saved = [...leading, ...exchanges.slice(0, from).flat()];
@@ -572,8 +577,15 @@ function applyRecoveredDiskHistory(
   }
 
   if (mergeWithLive) {
-    const liveItems = brain.deps.engine.getHistory();
+    // Without her notes: what she recalled until now can be of a message that is to be forgotten.
+    const notes = [CLOCK_MARK, ...HISTORY_TRIM_MARKS];
+    const liveItems = brain.deps.engine
+      .getHistory()
+      .map((item) =>
+        item.type === "user" ? { ...item, text: withoutTails(item.text, notes) } : item,
+      );
     if (liveItems.length > 0) {
+      brain.deps.engine.setHistory(liveItems);
       const liveTaints = exchangeTaintsOf(brain, liveItems);
       // Keep recovered disk history strictly local when an isolated off-machine (cloud or
       // Home Cluster) session is active so unconsented earlier turns are never sent off-PC.
@@ -648,52 +660,66 @@ export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<ParsedH
   return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
 }
 
+/**
+ * Takes the saved conversation into hers, once: before that, nothing may be written over it.
+ * False while it can't be read, or while it is not known what of it is to be forgotten.
+ * Waits for no save, as a save may wait for this.
+ */
+function joinSavedConversation(
+  brain: BrainTurnRuntime,
+  options: { beforeSave?: boolean } = {},
+): Promise<boolean> {
+  const generation = brain.conversationsStarted;
+  const state = getRecoveryState(brain);
+  if (
+    state.recoveredGeneration === generation ||
+    state.replaceAfterTransientGeneration === generation
+  ) {
+    return Promise.resolve(true);
+  }
+  if (state.joining?.generation === generation) return state.joining.done;
+  const join = async (): Promise<boolean> => {
+    try {
+      await takeUpForgetsLeft(brain, state);
+    } catch (error) {
+      console.warn("[brain] what was left to forget can't be read yet:", error);
+      state.saveRetry.schedule();
+      state.joinHeldUp = true;
+      return false;
+    }
+    const loaded = await brain.loadHistory();
+    if (brain.conversationsStarted !== generation) return true;
+    if (loaded.transientReadFailed) {
+      state.joinHeldUp = true;
+      return false;
+    }
+    const saidSince = state.joinHeldUp && brain.deps.engine.getHistory().length > 0;
+    applyRecoveredDiskHistory(brain, loaded, options.beforeSave === true || saidSince);
+    state.recoveredGeneration = generation;
+    return true;
+  };
+  const joining = {
+    generation,
+    done: join().finally(() => {
+      if (state.joining === joining) state.joining = null;
+    }),
+  };
+  state.joining = joining;
+  return joining.done;
+}
+
 /** Hydrates saved conversation history once per launch, restoring exact taint provenance. */
 export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise<void> {
   if (brain.savedConversationLoad) return brain.savedConversationLoad;
   const conversation = brain.conversationsStarted;
   const state = getRecoveryState(brain);
-  // Wait for any prior queued save before starting disk read so concurrent save-time recovery
-  // and turn-start load never double-merge, WITHOUT putting this read onto `brain.saveChain`
-  // (otherwise `newConversation()` saving generation N+1 would deadlock on generation N's read).
+  // After what is being saved, WITHOUT putting this read onto `brain.saveChain` (otherwise
+  // `newConversation()` saving generation N+1 would deadlock on generation N's read).
   const priorSave = brain.saveChain.catch(() => undefined);
-  let resolveActiveRead!: () => void;
-  const activeReadPromise = new Promise<void>((resolve) => {
-    resolveActiveRead = resolve;
-  });
-  const readSaved = async (): Promise<void> => {
-    if (brain.conversationsStarted !== conversation) return;
-    if (state.recoveredGeneration === conversation) return;
-    if (state.replaceAfterTransientGeneration === conversation) return;
-    const activeEntry = { generation: conversation, promise: activeReadPromise };
-    state.activeDiskRead = activeEntry;
-    try {
-      const recoveringFromTransient = brain.getHistoryDocument().hasTransientReadFailure();
-      const loaded = await brain.loadHistory();
-      if (brain.conversationsStarted !== conversation) return;
-      if (loaded.transientReadFailed) {
-        // Allow future turns/saves/erasures to retry once the transient lock clears.
-        brain.savedConversationLoad = null;
-        return;
-      }
-      const shouldMergeLive =
-        recoveringFromTransient && brain.deps.engine.getHistory().length > 0;
-      applyRecoveredDiskHistory(brain, loaded, shouldMergeLive);
-      state.recoveredGeneration = conversation;
-    } finally {
-      if (state.activeDiskRead === activeEntry) state.activeDiskRead = null;
-      resolveActiveRead();
-    }
-  };
   const loadWork = priorSave.then(async () => {
-    // Before the conversation: what is to be forgotten is not taken up again from it.
-    try {
-      await oneAfterTheOther(state, () => takeUpForgetsLeft(brain, state));
-    } catch (error) {
-      console.warn("[brain] what was left to forget can't be read yet:", error);
-      state.saveRetry.schedule();
-    }
-    await readSaved();
+    if (brain.conversationsStarted !== conversation) return;
+    // Later turns, saves and erases try again.
+    if (!(await joinSavedConversation(brain))) brain.savedConversationLoad = null;
     if (state.forgets.length === 0) return;
     await finishForgets(brain, state).catch(() => state.saveRetry.schedule());
   });
@@ -763,6 +789,7 @@ export function dropWorkingWords(brain: BrainTurnRuntime, erased: Erased): void 
   if (holds(brain.requestOwnWords)) brain.requestOwnWords = "";
   if (holds(brain.saidBefore)) brain.saidBefore = undefined;
   if (holds(brain.lastTurnRecord?.userText)) brain.lastTurnRecord = null;
+  dropUntold(brain, ({ text, told, detail }) => holds(text, ...textsIn([told, detail])));
   for (const forget of getRecoveryState(brain).forgets) if (holds(forget.said)) forget.said = "";
   const offer = brain.pendingOffer;
   if (offer && holds(offer.words, offer.done)) brain.pendingOffer = null;
@@ -782,6 +809,12 @@ export function dropWorkingWords(brain: BrainTurnRuntime, erased: Erased): void 
   brain.sessionReadReceipts = brain.sessionReadReceipts.filter(
     (receipt) => !holds(...textsIn(receipt)),
   );
+  brain.lastTurnReceipts = brain.lastTurnReceipts.filter((receipt) => !holds(...textsIn(receipt)));
+  for (const url of brain.knownAddresses) if (holds(url)) brain.knownAddresses.delete(url);
+  if (brain.visualTaint && holds(brain.visualTaint.source)) {
+    brain.visualTaint = { source: "an earlier turn" };
+  }
+  letGoOfTools(brain);
   if (holds(...textsIn(brain.lastStanceEvaluation))) brain.lastStanceEvaluation = null;
   if (holds(...textsIn(brain.lastChaperoneEvaluation))) brain.lastChaperoneEvaluation = null;
   brain.deps.engine.eraseFromTaskContext?.((text) => erased.holds(text));
@@ -886,12 +919,6 @@ export async function purgeBrainConversationForErasure(
     }
     const aside = await historyDoc.dropKeptAside((text) => savedTextMatches(matcher, text));
     purgedCount += aside.dropped;
-    // What the last run left can hold it too, had that been too busy to be read until now.
-    await oneAfterTheOther(state, async () => {
-      await takeUpForgetsLeft(brain, state);
-      for (const forget of state.forgets) if (erased.holds(forget.said)) forget.said = "";
-      await keepForgetsLeft(state);
-    });
     const left = Math.max(
       saved ? eraseFromConversation(saved.items, saved.turnTaints, matcher).count : 0,
       previewBrainConversationErasure(brain, matchTokens).count,
@@ -939,14 +966,8 @@ export function saveBrainHistory(
     .then(async () => {
       const state = getRecoveryState(brain);
       state.saveFailed = true;
-      const activeRead = state.activeDiskRead;
-      if (activeRead !== null && activeRead.generation === startConversation) {
-        await activeRead.promise.catch(() => undefined);
-      }
       const replaceNow =
-        replaceAfterTransient ||
-        (state.replaceAfterTransientGeneration !== null &&
-          state.replaceAfterTransientGeneration === startConversation);
+        replaceAfterTransient || state.replaceAfterTransientGeneration === startConversation;
       let payload = initialPayload;
       if (state.forgetSaved) {
         await history.replace(buildConversationEnvelopePayload(brain));
@@ -956,40 +977,30 @@ export function saveBrainHistory(
         state.saveRetry.settle();
         return;
       }
-      if (history.hasTransientReadFailure()) {
-        let diskText: string | null;
-        try {
-          diskText = await history.read();
-        } catch (error) {
-          console.warn(
-            `[brain] conversation save deferred; "${history.sealedName}" is still unreadable and was not overwritten:`,
-            error,
-          );
+      const deferred = (why: unknown): void =>
+        console.warn(
+          `[brain] conversation save deferred; "${history.sealedName}" can't be read yet and was not overwritten:`,
+          why,
+        );
+      const isCurrent = (): boolean => brain.conversationsStarted === startConversation;
+      if (isCurrent() && !replaceNow && state.recoveredGeneration !== startConversation) {
+        if (!(await joinSavedConversation(brain, { beforeSave: true }))) {
+          deferred("what it holds is not in the conversation yet");
           return;
         }
-        if (
-          diskText !== null &&
-          !replaceNow &&
-          state.recoveredGeneration !== startConversation &&
-          brain.conversationsStarted === startConversation
-        ) {
-          try {
-            const recovered = parseDiskHistoryText(diskText, history);
-            applyRecoveredDiskHistory(brain, recovered, true);
-            state.recoveredGeneration = startConversation;
-            brain.savedConversationLoad = Promise.resolve();
-            payload = buildConversationEnvelopePayload(brain);
-          } catch (error) {
-            history.keepAsideOnNextWrite();
-            console.warn(
-              "[brain] recovered saved conversation could not be parsed; keeping aside before saving:",
-              error,
-            );
-          }
-        } else if (brain.conversationsStarted === startConversation) {
-          // Disk was either empty, already recovered, or intentionally replaced after newConversation().
-          payload = buildConversationEnvelopePayload(brain);
+        // It was put away meanwhile: the save of the one that began is next in line.
+        if (!isCurrent()) return;
+        if (state.forgets.length > 0) state.saveRetry.schedule();
+        brain.savedConversationLoad = Promise.resolve();
+        payload = buildConversationEnvelopePayload(brain);
+      } else if (history.hasTransientReadFailure()) {
+        try {
+          await history.read();
+        } catch (error) {
+          deferred(error);
+          return;
         }
+        if (isCurrent()) payload = buildConversationEnvelopePayload(brain);
       }
       await history.write(payload);
       state.saveFailed = false;

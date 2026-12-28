@@ -13,8 +13,9 @@ const isTalk = ({ meta, text }: OpenedRow): boolean =>
 /**
  * What of her moments, her notes and her record of the night goes with the talk it is from, while
  * the rest of them stays: with all of it ("Forget our conversations") each line kept as it was
- * said, with his last message what she wrote down of having learned from it. An erase by a word
- * takes a whole moment or note, through a report of its own (`REPORTED_PLACES`).
+ * said, with his last message what she wrote down of having learned from it and of telling him
+ * what it asked for. An erase by a word takes a whole moment or note, through a report of its own
+ * (`REPORTED_PLACES`).
  */
 export function talkWordForWord(of: {
   readonly store: () => HerStore | null;
@@ -33,10 +34,15 @@ export function talkWordForWord(of: {
       return { dropped: taken?.length ?? 0 };
     },
   });
-  const learnedFromIt = allWords(
+  const cameOfIt = allWords(
     rowsOfWords(of.store, {
       ...EPISODE_ROWS,
       where: ({ meta }) => meta["kind"] === "memory_mutation",
+    }),
+    rowsOfWords(of.store, {
+      ...EPISODE_ROWS,
+      where: ({ meta }) => typeof meta["askedAt"] === "string",
+      at: ({ meta }) => meta["askedAt"],
     }),
     rowsOfWords(of.store, {
       table: "dreaming_journal",
@@ -45,7 +51,7 @@ export function talkWordForWord(of: {
     }),
   );
   const which = (erased: Erased): WordsKept => {
-    if (erased.since !== undefined) return learnedFromIt;
+    if (erased.since !== undefined) return cameOfIt;
     return erased.everything === true ? lines : allWords();
   };
   return {

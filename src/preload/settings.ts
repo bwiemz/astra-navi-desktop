@@ -417,6 +417,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:download-pause") as Promise<ModelDownloadStatusView>,
   resumeBrainDownload: () =>
     ipcRenderer.invoke("settings:download-resume") as Promise<ModelDownloadStatusView>,
+  cancelBrainDownload: () =>
+    ipcRenderer.invoke("settings:download-cancel") as Promise<ModelDownloadStatusView>,
   previewAvatarWindow: () => ipcRenderer.send("settings:preview-avatar"),
   importAvatarModel: () => ipcRenderer.send("settings:import-model"),
   onDownloadProgress: (listener) => {
@@ -1167,16 +1169,6 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("onboarding:two-stage-cancel") as ReturnType<
         OnboardingShippingBridge["twoStageCancel"]
       >,
-    onTwoStageProgress: (listener) => {
-      const wrapped = (
-        _event: unknown,
-        snapshot: Parameters<Parameters<OnboardingShippingBridge["onTwoStageProgress"]>[0]>[0],
-      ) => listener(snapshot);
-      ipcRenderer.on("onboarding:two-stage-progress", wrapped);
-      return () => {
-        ipcRenderer.removeListener("onboarding:two-stage-progress", wrapped);
-      };
-    },
     previewBetaReport: (req) =>
       ipcRenderer.invoke("beta-report:preview", req ?? {}) as ReturnType<
         OnboardingShippingBridge["previewBetaReport"]

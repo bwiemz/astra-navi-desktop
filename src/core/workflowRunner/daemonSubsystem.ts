@@ -325,6 +325,14 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
         },
       });
     }
+    if (durableStore) {
+      const queue = agentQueue;
+      durableStore.stopRun = ({ runId, jobId }) => {
+        cancelDirectRuns(runId);
+        // A job that has ended meanwhile can't be cancelled, and need not be.
+        if (jobId) void queue.cancel(jobId).catch(() => undefined);
+      };
+    }
     daemon.setWorkspaceWorkflowHandles({ workspaces, agentQueue, recorder, runner });
     return { workspaces, agentQueue, recorder, runner, durableStore };
   };
