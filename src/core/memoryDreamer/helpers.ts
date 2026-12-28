@@ -134,6 +134,25 @@ export function cleanTripleValue(raw: string): string {
   return cleaned.slice(0, end).trim();
 }
 
+/** What `work` comes to, or null once `signal` stops the pass: a model can take minutes. */
+export async function unlessStopped<T>(
+  signal: AbortSignal | undefined,
+  work: Promise<T>,
+): Promise<T | null> {
+  if (!signal) return work;
+  let onAbort = (): void => undefined;
+  const stopped = new Promise<null>((resolve) => {
+    onAbort = () => resolve(null);
+    if (signal.aborted) resolve(null);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, stopped]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function resolveVectors(
   memories: readonly Memory[],
   deps: DreamingRunDeps,
@@ -156,12 +175,15 @@ export async function resolveVectors(
     const missing = memories.filter((m) => !vectors.has(m.id));
     if (missing.length > 0) {
       try {
-        const embedded = await deps.recall.embedder.embed(
-          missing.map((m) => searchableText(m)),
-          "passage",
+        const embedded = await unlessStopped(
+          deps.signal,
+          deps.recall.embedder.embed(
+            missing.map((m) => searchableText(m)),
+            "passage",
+          ),
         );
         missing.forEach((m, idx) => {
-          const vec = embedded[idx];
+          const vec = embedded?.[idx];
           if (vec) vectors.set(m.id, vec);
         });
       } catch {

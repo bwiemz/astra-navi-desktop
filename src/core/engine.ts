@@ -627,7 +627,10 @@ export class LocalEngine {
     this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
-  /** Takes the paths, addresses and titles `holds` says yes to out of the last task's context. */
+  /**
+   * Takes the paths, addresses and titles `holds` says yes to out of the last task's context, and
+   * the requests with such words out of what the next one is counted by.
+   */
   eraseFromTaskContext(holds: (text: string) => boolean): void {
     const { paths, urls, titles, ...rest } = this.activeTaskBaseContext;
     const without = (texts: readonly string[]): string[] => texts.filter((text) => !holds(text));
@@ -638,6 +641,8 @@ export class LocalEngine {
       ...(titles ? { titles: without(titles) } : {}),
     };
     this.refreshActiveTaskContext();
+    const session = this.loaded?.session as Pick<ChatSessionLike, "forgetRequests"> | undefined;
+    session?.forgetRequests?.(holds);
   }
 
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {

@@ -40,7 +40,10 @@ import {
 } from "./wordsInRows.ts";
 
 /** What the cascade asks of the places of `WORD_PLACES` (`PlaceEraser`). */
-export type WordPlacesSurface = Pick<PlaceEraser, "preview" | "erase" | "keptHolding">;
+export type WordPlacesSurface = Pick<
+  PlaceEraser,
+  "preview" | "erase" | "keptHolding" | "stopWork"
+>;
 
 /** The store that keeps the words of each place; null while there is none (nothing is open). */
 export type WordStores = Readonly<Record<WordPlaceId, WordsKept | null>>;
@@ -244,15 +247,23 @@ async function tableHolds(store: HerStore, table: string, erased: Erased): Promi
   return false;
 }
 
+/** Looks through the readable files of places left alone on purpose, and names those that hold it. */
+export type KeptReadable = Readonly<
+  Partial<Record<KeptPlaceId, (erased: Erased) => Promise<readonly string[]>>>
+>;
+
 /** Which of the places left alone on purpose mention it. */
 async function keptPlacesHolding(
-  dataDir: string,
-  enc: EncryptedStore | null,
-  store: HerStore | null,
+  { dataDir, encryptedStore, herStore, readable }: PlaceEraserOptions,
   erased: Erased,
 ): Promise<KeptPlaceId[]> {
+  const enc = encryptedStore();
+  const store = herStore();
   const names = await namesIn(dataDir);
-  const holds = async (place: WordPlace): Promise<boolean> => {
+  const holds = async (id: KeptPlaceId): Promise<boolean> => {
+    const place: WordPlace = KEPT_PLACES[id];
+    const files = await readable?.()[id]?.(erased);
+    if (files?.length) return true;
     for (const name of names) {
       if (name.endsWith(".enc") && enc && listed(place, "files", stemOf(name))) {
         if (bytesHold(await enc.readEncrypted(name), enc, erased)) return true;
@@ -273,7 +284,7 @@ async function keptPlacesHolding(
   const found: KeptPlaceId[] = [];
   for (const id of KEPT_PLACE_IDS) {
     try {
-      if (await holds(KEPT_PLACES[id])) found.push(id);
+      if (await holds(id)) found.push(id);
     } catch {
       // It could not be read just now, so it may: he is told where to look.
       found.push(id);
@@ -290,6 +301,7 @@ const SET_UP_FOR_HIM = [
   "rituals",
   "orders",
   "missions",
+  "queuedWork",
   "outbox",
 ] as const satisfies readonly WordPlaceId[];
 
@@ -298,6 +310,7 @@ export interface PlaceEraserOptions {
   readonly stores: () => WordStores;
   readonly encryptedStore: () => EncryptedStore | null;
   readonly herStore: () => HerStore | null;
+  readonly readable?: () => KeptReadable;
   readonly warn?: (message: string, error: unknown) => void;
   readonly retryDelaysMs?: readonly number[];
 }
@@ -330,6 +343,15 @@ export class PlaceEraser {
       excerpts.push({ surface: place, snippet: first.replace(/\s+/g, " ").trim() });
     }
     return { counts, kept: await this.keptHolding(erased), excerpts };
+  }
+
+  /**
+   * Ends the work under way that holds it, before anything is emptied: what that came back with
+   * meanwhile would be told, or written down, once more.
+   */
+  stopWork(erased: Erased, among: readonly WordPlaceId[] = WORD_PLACE_IDS): void {
+    const stores = this.options.stores();
+    for (const place of among) stores[place]?.stop?.(erased);
   }
 
   /** Empties `among` (all of them) of it, a busy one as soon as it is free. */
@@ -373,8 +395,7 @@ export class PlaceEraser {
   }
 
   keptHolding(erased: Erased): Promise<KeptPlaceId[]> {
-    const { dataDir, encryptedStore, herStore } = this.options;
-    return keptPlacesHolding(dataDir, encryptedStore(), herStore(), erased);
+    return keptPlacesHolding(this.options, erased);
   }
 
   /**
@@ -388,6 +409,10 @@ export class PlaceEraser {
       // One that can't be read had nothing put in it since.
       const found = await stores[place]?.find({ ...EVERYTHING, since }).catch(() => []);
       if (found?.length) names.push(WORD_PLACES[place].name);
+    }
+    for (const [id, look] of Object.entries(this.options.readable?.() ?? {})) {
+      const found = await look({ ...EVERYTHING, since }).catch(() => []);
+      if (found.length > 0) names.push(KEPT_PLACES[id as KeptPlaceId].name);
     }
     const db = this.options.herStore();
     if (db && lastWrittenAt(db, "actions") >= since) names.push(KEPT_PLACES.actions.name);

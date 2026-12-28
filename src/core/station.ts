@@ -333,7 +333,6 @@ export class Station {
   private replyTo: string | null | undefined = undefined;
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
   private readonly defaultCrossDevice: CrossDeviceDispatcher;
-  private readonly defaultContinuity: SessionContinuityManager;
   private handoffContinuityInstance: HandoffContinuityManager;
   private readonly companionSensesInstance: CompanionSenses;
   private readonly moodStateChannel: MoodStateChannel;
@@ -393,14 +392,12 @@ export class Station {
       household: deps.household,
       now: () => this.now(),
     });
-    this.defaultContinuity = new SessionContinuityManager({
-      enabled: true,
-      now: () => this.now(),
-    });
+    const continuity =
+      deps.continuity ?? new SessionContinuityManager({ enabled: true, now: () => this.now() });
     this.handoffContinuityInstance =
       deps.handoffContinuity ??
       new HandoffContinuityManager({
-        continuity: deps.continuity ?? this.defaultContinuity,
+        continuity,
         now: () => this.now(),
         getPinnedMission: () => this.deps.pinnedMission?.current() ?? null,
       });
@@ -443,7 +440,7 @@ export class Station {
       now: () => this.now(),
     });
     this.continuityHubInstance = new StationContinuityHub({
-      leaseLedger: deps.leaseLedger ?? (deps.continuity ?? this.defaultContinuity).leaseLedger,
+      leaseLedger: deps.leaseLedger ?? continuity.leaseLedger,
       ...(deps.approvalSecret !== undefined ? { approvalSecret: deps.approvalSecret } : {}),
       authenticateUpgrade: (request) => authenticateContinuityUpgrade(this.handoffHost, request),
       onUpgraded: (socket) => this.releaseDoorSlotForUpgradedSocket(socket),
@@ -1293,6 +1290,8 @@ export class Station {
         });
       }
       const waiter = this.pttWaiters.findIndex(({ said }) => this.isReplyTo(said));
+      // Answered: his words are not kept beyond it.
+      if (this.replyTo !== undefined) this.replyTo = null;
       for (const { timer, resolve } of waiter < 0 ? [] : this.pttWaiters.splice(waiter, 1)) {
         clearTimeout(timer);
         resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });

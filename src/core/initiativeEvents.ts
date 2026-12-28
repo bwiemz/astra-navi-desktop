@@ -72,6 +72,8 @@ export interface ShipEvent {
   plainWhileAsleep?: boolean;
   /** The text includes something written by a program or a web page, not by the user or this app. */
   outsideText?: boolean;
+  /** When he asked for it in the talk (ms): the report goes with the message that asked. */
+  askedAtMs?: number;
   /**
    * The text includes something read off pictures of these windows, which may carry
    * instructions: telling it latches her visual taint, as looking at the screen does, unless

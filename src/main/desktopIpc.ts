@@ -756,6 +756,7 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         };
       } finally {
         forgetInFlight = false;
+        deps.voice.forgetReply();
       }
     },
   );

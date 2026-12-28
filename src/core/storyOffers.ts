@@ -7,7 +7,8 @@
  * words, and the draft it names is the one held here (D-4, D-5).
  */
 import { randomBytes } from "node:crypto";
-import type { StoriesStore, StoryDraft } from "./storiesStore.ts";
+import { wordsOfDraft, type StoriesStore, type StoryDraft } from "./storiesStore.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /** How long an offer is held. */
 export const STORY_OFFER_TTL_MS = 24 * 3_600_000;
@@ -36,6 +37,18 @@ export class StoryOffers {
   private readonly ttlMs: number;
   /** By offer id, in the order they were made: the first is the oldest. */
   private readonly held = new Map<string, { draft: StoryDraft; madeAt: number }>();
+
+  readonly words: WordsKept = listOfWords<[string, { draft: StoryDraft; madeAt: number }]>({
+    all: () => {
+      this.dropExpired();
+      return [...this.held];
+    },
+    words: ([, { draft }]) => wordsOfDraft(draft),
+    at: ([, { madeAt }]) => madeAt,
+    remove: (gone) => {
+      for (const [offerId] of gone) this.held.delete(offerId);
+    },
+  });
 
   constructor(options: StoryOffersOptions = {}) {
     this.now = options.now ?? (() => Date.now());

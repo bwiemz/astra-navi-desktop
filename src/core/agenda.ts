@@ -511,7 +511,11 @@ export class Agenda {
    */
   private inTurn<T>(change: () => Promise<T>): Promise<T> {
     const done = this.turns.then(change, change);
-    this.turns = done.catch(() => undefined);
+    // Not what it came back with: the entry he may have erased since.
+    this.turns = done.then(
+      () => undefined,
+      () => undefined,
+    );
     return done;
   }
 

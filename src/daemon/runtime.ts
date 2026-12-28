@@ -113,7 +113,7 @@ import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../core/ideBridge.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import { PlaceEraser } from "../core/erasurePlaces.ts";
-import { daemonWordStores } from "./runtime/wordStores.ts";
+import { daemonReadableFiles, daemonWordStores } from "./runtime/wordStores.ts";
 import type { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
@@ -561,6 +561,7 @@ export class AstraDaemon {
       stores: () => daemonWordStores(this as unknown as DaemonRuntimeHost),
       encryptedStore: () => this.encryptedStore,
       herStore: () => this.store,
+      readable: () => daemonReadableFiles(this as unknown as DaemonRuntimeHost),
       warn: (message, error) => console.warn(`[daemon] ${message}:`, error),
     });
     this.trainingSink = new TrainingSink({

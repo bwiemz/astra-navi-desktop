@@ -933,6 +933,14 @@ export class DeferredToolCatalog {
     return { changed, mcpCount: prefixed.length, fingerprint };
   }
 
+  /** Lets go of every tool, and with it of the turn each was made for. The next turn brings its own. */
+  forgetTools(): void {
+    this.records.clear();
+    this.mcpSyncFingerprint = "";
+    this.idfDirty = true;
+    this.revision += 1;
+  }
+
   /** Optional dense neural TDWA embedding upgrade when a local `Embedder` is already loaded. */
   async syncNeuralTdwaEmbeddings(embedder: Embedder): Promise<number> {
     let updated = 0;

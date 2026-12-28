@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
+import { readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { describeLinks, guarded, type ToolHost, type WebAccess } from "./agentTools.ts";
 import type { ActionLog } from "./actionLog.ts";
 import { calculate } from "./calc.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { readFileNoFollow } from "./cryptoPrimitives.ts";
 import { DataRoutingPolicyViolationError } from "./dataRoutingPolicy.ts";
 import type { EngineWorker } from "./engine.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -14,6 +16,15 @@ import type { MemoryStore } from "./memory.ts";
 import { TOOLS } from "./permissions.ts";
 import { adaptVoiceTemplate } from "./persona.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  bringsBack,
+  ERASED_FROM_RESULT,
+  goes,
+  listOfWords,
+  type Erased,
+  type KeptWords,
+  type WordsKept,
+} from "./wordsKept.ts";
 
 export interface ResearchJob {
   id: string;
@@ -109,6 +120,29 @@ function slug(text: string): string {
   return (words || "report").slice(0, 60);
 }
 
+/** A search in progress names its words in `doing`; the rest there is the app's own. */
+function wordsOfResearch({ title, question, summary, doing }: ResearchJob): KeptWords {
+  return [title, question, summary, /"(.*)"/.exec(doing)?.[1]];
+}
+
+const REPORT_NAME = /^\d{4}-\d{2}-\d{2}-.+-[0-9a-f]{6}\.md$/;
+
+/** The names of the reports in `folder` that hold it. They are files of his: she takes none away. */
+export async function reportsHolding(folder: string, erased: Erased): Promise<string[]> {
+  const names = await readdir(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const found: string[] = [];
+  for (const name of names.filter((one) => REPORT_NAME.test(one))) {
+    const file = join(folder, name);
+    const text = async (): Promise<string> => (await readFileNoFollow(file)).toString("utf8");
+    const words = erased.everything ? [] : [name, await text()];
+    if (goes(erased, words, (await stat(file)).mtimeMs)) found.push(name);
+  }
+  return found;
+}
+
 /**
  * Research she does by herself. Given a question she opens a second conversation with
  * the model, searches, reads, checks her own draft, and saves a report, while the main
@@ -126,9 +160,44 @@ export class ResearchDesk {
   private readonly jobs = new Map<string, ResearchJob>();
   private readonly stoppers = new Map<string, AbortController>();
   private readonly running = new Set<Promise<void>>();
+  /** Stopped by an erase: nothing of it is told or written down. */
+  private readonly silenced = new Set<ResearchJob>();
+  /** What was erased while a job was going: a report that mentions it is not kept. */
+  private readonly erased = new Map<ResearchJob, readonly Erased[]>();
 
   constructor(deps: ResearchDeps) {
     this.deps = deps;
+  }
+
+  private readonly listed = listOfWords<ResearchJob>({
+    all: () => [...this.jobs.values()],
+    words: wordsOfResearch,
+    at: (job) => job.startedAt,
+    remove: (gone) => {
+      for (const { id } of gone) this.jobs.delete(id);
+    },
+  });
+
+  /** What she was asked to look into and what she found, apart from the reports she saved. */
+  readonly words: WordsKept = {
+    find: (erased) => this.listed.find(erased),
+    stop: (erased) => this.stopErased(erased),
+    drop: (erased) => {
+      this.stopErased(erased);
+      return this.listed.drop(erased);
+    },
+  };
+
+  private stopErased(erased: Erased): void {
+    for (const job of this.jobs.values()) {
+      if (job.state !== "working") continue;
+      if (goes(erased, wordsOfResearch(job), job.startedAt)) {
+        this.silenced.add(job);
+        this.stop(job.id);
+      } else if (erased.since === undefined) {
+        this.erased.set(job, [...(this.erased.get(job) ?? []), erased]);
+      }
+    }
   }
 
   list(): ResearchJob[] {
@@ -165,15 +234,17 @@ export class ResearchDesk {
     const run = this.work(job, stop.signal)
       .catch((error: unknown) => {
         job.state = stop.signal.aborted ? "stopped" : "failed";
-        job.summary = error instanceof Error ? error.message : String(error);
+        const why = error instanceof Error ? error.message : String(error);
+        job.summary = bringsBack(this.erased.get(job), why) ? ERASED_FROM_RESULT : why;
       })
       .finally(() => {
         job.finishedAt = new Date().toISOString();
         job.doing = "";
         this.stoppers.delete(job.id);
         this.running.delete(run);
+        this.erased.delete(job);
         this.forgetOld();
-        this.deps.onFinished(job);
+        if (!this.silenced.delete(job)) this.deps.onFinished(job);
       });
     this.running.add(run);
     return job;
@@ -242,6 +313,10 @@ export class ResearchDesk {
       // The report is a readable file in her folder: a credential in the question, in what a
       // page said, or in an address she opened is hidden; everything else is kept as written.
       report = withoutSecrets(report);
+      if (this.silenced.has(job)) throw new Error("It was stopped.");
+      if (bringsBack(this.erased.get(job), report, [...sources])) {
+        throw new Error(ERASED_FROM_RESULT);
+      }
       const title = withoutSecrets(job.title);
 
       const file = join(
@@ -265,6 +340,10 @@ export class ResearchDesk {
           "",
         ].join("\n"),
       );
+      if (this.silenced.has(job)) {
+        await rm(file, { force: true });
+        throw new Error("It was stopped.");
+      }
       job.reportFile = file;
       job.summary =
         report

@@ -22,6 +22,7 @@ import {
   type UnifiedTargetBinding,
   type UnifiedTargetGazeSignal,
 } from "./unifiedTargetBinding.ts";
+import { allWords, listOfWords, type WordsKept } from "./wordsKept.ts";
 import { cleanForSpeech } from "./voice/speechText.ts";
 import {
   resolveVerifiedTargetRect,
@@ -389,6 +390,32 @@ export class GuidedCoach {
   private activeSessionId: string | null = null;
   private guardUnsubscribe: (() => void) | null = null;
   private readonly listeners = new Set<GuidedCoachSessionListener>();
+
+  /** What he was guided through. A guide under way ends with its words. */
+  readonly words: WordsKept = allWords(
+    listOfWords<InternalSession>({
+      all: () => [...this.sessions.values()],
+      words: ({ task, templates, steps, lastAnchorWindow, practice }) => [
+        ...[task, lastAnchorWindow?.title, practice?.name, practice?.say],
+        ...(practice?.parts ?? []).map(({ title }) => title),
+        ...[...templates, ...steps].flatMap((step) => [
+          ...[step.label, step.title, step.instruction, step.windowTitle, step.selector],
+          "control" in step ? step.control : null,
+        ]),
+      ],
+      at: ({ startedAtMs }) => startedAtMs,
+      remove: (gone) => {
+        for (const { sessionId } of gone) {
+          void this.stop(sessionId);
+          this.sessions.delete(sessionId);
+        }
+      },
+    }),
+    {
+      find: (erased) => this.bindingRegistry.words.find(erased),
+      drop: (erased) => this.bindingRegistry.words.drop(erased),
+    },
+  );
 
   constructor(options: GuidedCoachOptions = {}) {
     this.options = options;
@@ -1131,6 +1158,7 @@ export class GuidedCoach {
     const sessionId = randomUUID();
     const session: InternalSession = {
       sessionId,
+      startedAtMs: Date.now(),
       task: cleanTask,
       active: true,
       completed: false,

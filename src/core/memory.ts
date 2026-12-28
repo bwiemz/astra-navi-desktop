@@ -204,6 +204,7 @@ export type {
   MemorySource,
   MemoryStoreOptions,
   MemoryWritePolicyInput,
+  MessagesBehind,
   MutationSourceEvent,
   OwnerRule,
   OwnerRuleAuthority,

@@ -630,6 +630,8 @@ export class EpisodicGraph {
     contextPulseTaint?: boolean;
     visualTaint?: boolean;
     sourceKind?: TurnSourceKind;
+    /** When he asked in the talk for what this tells of: it goes with that message. */
+    askedAt?: string;
     context?: EpisodeContext;
   }): number {
     if (
@@ -692,6 +694,7 @@ export class EpisodicGraph {
         ...(entry.contextPulseTaint === true || isPassive ? { contextPulseTaint: true } : {}),
         ...(entry.visualTaint === true ? { visualTaint: true } : {}),
         ...(effectiveSourceKind !== undefined ? { sourceKind: effectiveSourceKind } : {}),
+        ...(entry.askedAt === undefined ? {} : { askedAt: entry.askedAt }),
       };
       if (Object.keys(extraMeta).length > 0) {
         const row = this.store.one<{ id: number; meta: string }>(

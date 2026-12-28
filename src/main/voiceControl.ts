@@ -1787,6 +1787,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   return {
+    forgetReply: () => {
+      readBack.forget();
+      utteranceBus.forgetTurns();
+    },
     setListening,
     setMuted,
     muteState: () => ({ mic: micMuted, voice: voiceMuted }),

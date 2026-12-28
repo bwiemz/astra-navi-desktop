@@ -10,8 +10,8 @@ const ForgetLeftSchema = z.object({
   /** When he said the message, and when he asked (ms) for it to be forgotten. */
   since: z.string(),
   until: z.number(),
-  /** Its words, only while a step is left that knows what came of them by nothing else. */
-  said: z.string().optional(),
+  /** Digests of what other stores make of its words (`marksOfMessage`): the words are not kept. */
+  marks: z.array(z.string()).optional(),
   left: z.array(z.string()).min(1),
 });
 /** What a "forget that last message" still has to do. */
@@ -63,8 +63,11 @@ export class ForgetsLeft {
     return this.forgets;
   }
 
-  /** Throws while that can't be written. */
+  /** Throws while that can't be written, or what is there was not read: it is not written over. */
   async keep(forgets: readonly ForgetLeft[]): Promise<void> {
+    if (this.saved === undefined) {
+      throw new Error(`"${this.document.sealedName}" was not read yet.`);
+    }
     const text = forgets.length > 0 ? JSON.stringify({ version: 1, forgets }) : null;
     if (text === this.saved) return;
     if (text === null) await this.document.remove();
@@ -76,10 +79,5 @@ export class ForgetsLeft {
   /** Whether the next start goes on with the message said at that time. */
   goesOnWith(since: string | undefined): boolean {
     return this.forgets.some((forget) => forget.since === since);
-  }
-
-  /** Whether words of his are, or may be, in the file. */
-  get holdsWords(): boolean {
-    return this.saved === undefined || this.forgets.some(({ said }) => said !== undefined);
   }
 }

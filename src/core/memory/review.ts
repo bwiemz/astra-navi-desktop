@@ -626,7 +626,7 @@ export async function purgeExpiredSetAsideMutation(
 
 /**
  * `ids` and every note, active or closed, that was set aside because of one of them (its
- * `setAside.causeId`), and so on until nothing new is added.
+ * `setAside.causeId`) or is a skill as it was before, and so on until nothing new is added.
  */
 export function withSetAsideHistoryIds(
   memories: readonly Memory[],
@@ -637,7 +637,9 @@ export function withSetAsideHistoryIds(
   while (grew) {
     grew = false;
     for (const m of memories) {
-      if (all.has(m.id) || m.setAside === undefined || !all.has(m.setAside.causeId)) continue;
+      const before = m.kind === "skill" ? m.supersededById : undefined;
+      const cause = m.setAside?.causeId ?? before ?? undefined;
+      if (all.has(m.id) || cause === undefined || !all.has(cause)) continue;
       all.add(m.id);
       grew = true;
     }
@@ -1055,12 +1057,20 @@ export async function forgetCreatedSinceMutation(
   if (!Number.isFinite(cutoff)) return [];
   const removedIds: string[] = [];
   const changedIds: string[] = [];
+  const unseenIds: string[] = [];
+  const typedByHim: Memory[] = [];
   for (const mem of ctx.memories) {
-    const left = withoutWhatWasMade(mem, cutoff, untilMs);
-    if (left === "gone") removedIds.push(mem.id);
+    const steps = mem.kind === "skill" ? mem.points.length : 0;
+    const { left, his } = withoutWhatWasMade(mem, cutoff, untilMs);
+    // Steps that had taken the place of older ones: the skill as it was before comes back.
+    const isReplaced =
+      mem.points.length < steps && ctx.memories.some((m) => m.supersededById === mem.id);
+    if (left === "gone" || his || isReplaced) removedIds.push(mem.id);
     else if (left === "less") changedIds.push(mem.id);
+    else if (left === "unseen") unseenIds.push(mem.id);
+    if (his) typedByHim.push(his);
   }
-  if (removedIds.length === 0 && changedIds.length === 0) {
+  if (removedIds.length + changedIds.length + unseenIds.length === 0) {
     // An earlier try took them out of memory and could not save that.
     if (ctx.unsavedForget) await saveForgotten(ctx);
     return [];
@@ -1072,12 +1082,13 @@ export async function forgetCreatedSinceMutation(
     ...restoreSetAsideByCut(ctx, drop, cutoff),
     ...restoreSupersededBy(ctx, drop),
   ];
-  ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
+  ctx.memories = [...ctx.memories.filter((m) => !drop.has(m.id)), ...typedByHim];
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
   dropFromReviews(ctx.memories, removedIds);
+  const written = [...changedIds, ...unseenIds, ...typedByHim.map(({ id }) => id)];
   ctx.unsavedForget = {
     ids: [...(ctx.unsavedForget?.ids ?? []), ...removedIds],
-    changed: [...(ctx.unsavedForget?.changed ?? []), ...changedIds],
+    changed: [...(ctx.unsavedForget?.changed ?? []), ...written],
     reopened: [...(ctx.unsavedForget?.reopened ?? []), ...reopened],
   };
   await saveForgotten(ctx);

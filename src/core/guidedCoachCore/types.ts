@@ -26,6 +26,7 @@ export interface GuidedCoachUnifiedTargetContext {
 
 export interface InternalSession {
   sessionId: string;
+  startedAtMs: number;
   task: string;
   active: boolean;
   completed: boolean;

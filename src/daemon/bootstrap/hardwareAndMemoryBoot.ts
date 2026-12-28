@@ -410,6 +410,7 @@ export async function bootCompanionMemoryStores(
         : thinker.sideQuestion(instructions, text, signal),
     journalFile: journalFile(dataPath),
     encryptedStore,
+    keepsTalk: () => config.value.keepConversations,
     quietMs: quietTimeFor(config.value.idleUnloadMinutes * 60_000),
     userAddress: () => config.value.character.userAddress,
     onLearned: ctx.onLearned,
