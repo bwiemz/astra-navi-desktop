@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { CompanionStateStore } from "../src/core/companionState.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { answerInHisLanguage, languageOfMessage, writtenIn } from "../src/core/writtenIn.ts";
 
 describe("the language a text is written in", () => {
@@ -73,6 +79,24 @@ describe("the language he writes a message in", () => {
     expect(languageOfMessage(text, "en")).toBe(language);
   });
 
+  // Seen on the PC: these were answered in English.
+  it.each([
+    ["de", "Was kosten die neuen Regale laut ~/Documents/club.txt?"],
+    ["de", "Was sagt Bo?"],
+    ["de", "Wann kommt Bo?"],
+    ["de", "Kosten die Regale viel?"],
+    ["fr", "Que dit Bo ?"],
+    ["fr", "Combien coûtent les étagères ?"],
+    ["fr", "Où habite Anna ?"],
+    ["es", "Cuanto cuestan los estantes"],
+    ["es", "Que dice Bo"],
+    ["es", "¿Quién es Ana?"],
+    ["it", "Quanto costa lo scaffale?"],
+    ["pt", "Quanto custa a estante?"],
+  ])("is %s, in a short question: %s", (language, text) => {
+    expect(languageOfMessage(text, "en")).toBe(language);
+  });
+
   it("is not guessed from the foreign name in an English request", () => {
     for (const text of [
       "who sang La Vie en Rose",
@@ -82,6 +106,12 @@ describe("the language he writes a message in", () => {
       "Payment due per invoice",
       "Configure deployment target for CI E2E test.",
       "Create es.json",
+      "Was it good?",
+      "Was Die Hard good?",
+      "What is the weather in Des Moines?",
+      "Is Los Angeles big?",
+      "How do I get to La Paz?",
+      "Tell me about Le Mans.",
     ]) {
       expect([null, "en"], text).toContain(languageOfMessage(text, "en"));
     }
@@ -93,6 +123,33 @@ describe("the language he writes a message in", () => {
       languageOfMessage(piece.repeat(60_000), "en");
       languageOfMessage(`${piece.repeat(60_000)} `, "en");
       expect(performance.now() - began, piece).toBeLessThan(500);
+    }
+  });
+});
+
+describe("the topic of an earlier talk", () => {
+  let dir = "";
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "astra-topic-"));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const lineAbout = async (recentTopic: string): Promise<string> => {
+    const store = new CompanionStateStore(join(dir, `${randomUUID()}.json`), {
+      encryptedStore: new EncryptedStore({ dataDir: dir, passphrase: "topic-passphrase" }),
+    });
+    await store.update({ recentTopic, readOutsideText: false, turnOfferedMcp: false, visualTaint: false });
+    await store.flush();
+    return store.formatRapportAside().line ?? "";
+  };
+
+  it("is told to her, but not when it speaks of a language: she answered the next talk in that one", async () => {
+    expect(await lineAbout("the reading club in January")).toContain("topic=the reading club in January");
+    for (const topic of ["one sentence in Japanese about cats", "ein Satz auf Französisch", "用日语写一句话"]) {
+      const line = await lineAbout(topic);
+      expect(line).toContain("rapport=");
+      expect(line).not.toContain("topic=");
     }
   });
 });
