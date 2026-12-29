@@ -27,6 +27,9 @@ export interface TalkFiles {
 }
 
 const HEADING = "Files of this talk, oldest first, as the app recorded them:";
+/** Of the exchanges left out of one request (`contextFit.ts`): the notes ahead of them have the others. */
+const HEADING_OF_A_PART = "Files of those turns, oldest first, as the app recorded them:";
+const NO_FILES: TalkFiles = { files: [], leftOut: 0, isWhole: false };
 const WORDS: Record<TalkFile["was"], string> = {
   saved: "saved",
   declined: "not saved, declined by the user",
@@ -57,9 +60,9 @@ const textOf = (value: unknown): string => (typeof value === "string" ? value : 
 
 /** The list at the head of the notes, and the notes without it. */
 export function takeFileList(notes: string): { readonly list: TalkFiles; readonly rest: string } {
-  const none: TalkFiles = { files: [], leftOut: 0, isWhole: false };
-  if (!notes.startsWith(HEADING)) return { list: none, rest: notes };
-  const lines = notes.slice(HEADING.length).replace(/^\n/, "").split("\n");
+  const heading = [HEADING, HEADING_OF_A_PART].find((one) => notes.startsWith(one));
+  if (heading === undefined) return { list: NO_FILES, rest: notes };
+  const lines = notes.slice(heading.length).replace(/^\n/, "").split("\n");
   const files: TalkFile[] = [];
   let leftOut = 0;
   let read = 0;
@@ -90,13 +93,13 @@ function written(files: readonly TalkFile[]): string[] {
 }
 
 /** The list in words, with as many of the files as `fits` lets in: the first and the newest. */
-export function fileListText({ files, leftOut }: TalkFiles, fits: (text: string) => boolean): string {
+export function fileListText({ files, leftOut }: TalkFiles, fits: (text: string) => boolean, heading = HEADING): string {
   if (files.length === 0) return "";
   const head = files.slice(0, HEAD);
   let tail = files.slice(HEAD);
   for (;;) {
     const gone = leftOut + files.length - head.length - tail.length;
-    const text = [HEADING, ...written(head), ...(gone > 0 ? [`- (${gone} more, not listed)`] : []), ...written(tail)].join("\n");
+    const text = [heading, ...written(head), ...(gone > 0 ? [`- (${gone} more, not listed)`] : []), ...written(tail)].join("\n");
     if (tail.length === 0 || fits(text)) return text;
     tail = tail.slice(Math.max(1, Math.ceil(tail.length / 10)));
   }
@@ -145,4 +148,45 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     for (const part of item.response) if (typeof part === "object" && part.type === "functionCall") saw(part);
   }
   return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true };
+}
+
+/**
+ * The files of the exchanges that a request has no room for, in words.
+ *
+ * The notes on them are written after her reply, and his next message stops that. When he answered
+ * fast, they were never finished: the oldest exchanges were cut off the request, and she said of
+ * three files that they had never come up. `ahead` are the files that the request still names in the
+ * notes ahead of the cut: of those only what became different is said again.
+ */
+export class FilesLeftOut {
+  private readonly ahead: TalkFiles | null;
+  private readonly all: TalkFiles;
+
+  private constructor(ahead: TalkFiles | null, all: TalkFiles) {
+    this.ahead = ahead;
+    this.all = all;
+  }
+
+  /** `told`: those of a request that was cut before and is cut again. */
+  static after(ahead: TalkFiles | null, told: TalkFiles = NO_FILES): FilesLeftOut {
+    const { files, leftOut } = ahead ?? NO_FILES;
+    return new FilesLeftOut(ahead, { files: [...files, ...told.files], leftOut: leftOut + told.leftOut, isWhole: ahead?.isWhole ?? true });
+  }
+
+  /** With those of one more exchange. */
+  and(items: readonly ChatHistoryItem[]): FilesLeftOut {
+    return new FilesLeftOut(this.ahead, filesOfTalk(items, this.all));
+  }
+
+  /** With those of the notes, once these are left out as well. */
+  andTheNotes(): FilesLeftOut {
+    return new FilesLeftOut(null, this.all);
+  }
+
+  text(fits: (text: string) => boolean): string {
+    if (this.ahead === null) return fileListText(this.all, fits);
+    const { files } = this.ahead;
+    const added = this.all.files.filter(({ path, was }) => !files.some((one) => one.path === path && one.was === was));
+    return fileListText({ files: added, leftOut: 0, isWhole: false }, fits, HEADING_OF_A_PART);
+  }
 }

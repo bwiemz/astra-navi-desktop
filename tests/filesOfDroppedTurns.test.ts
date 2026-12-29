@@ -1,0 +1,154 @@
+import { QwenChatWrapper, type ChatHistoryItem, type Token, type Tokenizer } from "node-llama-cpp";
+import { describe, expect, it } from "vitest";
+import { summaryItems } from "../src/core/compaction.ts";
+import {
+  ContextCut,
+  estimateTextTokens,
+  fitChatHistory,
+  fitWireMessagesToContext,
+  withoutDroppedNotice,
+  type WireContextFitOptions,
+  type WireContextMessage,
+} from "../src/core/contextFit.ts";
+import { historyToWireMessages } from "../src/core/llamaServerBackend/wireAndThinking.ts";
+
+/**
+ * In a talk of 15 files his next message came before the notes on the older part were written, each
+ * time. The oldest exchanges were cut off the request, and she named 9 of 12 saved files and 2 of 3
+ * declined ones, and said of three that they had never come up. The app knew them all.
+ */
+
+const HOME = "/home/alex";
+const NAMES = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar".split(" ");
+const isNo = (at: number): boolean => at % 5 === 1;
+const pathOf = (at: number): string => `${HOME}/${at % 3 === 2 ? "Desktop/" : ""}${NAMES[at] ?? ""}.txt`;
+const words = (chars: number): string => "a word or two ".repeat(Math.ceil(chars / 14)).slice(0, chars);
+const LAST = "Which files did you save for me in this talk, and which ones did I say no to?";
+
+function exchange(at: number, chars = 1_500): ChatHistoryItem[] {
+  const path = pathOf(at);
+  return [
+    { type: "user", text: `Save ${NAMES[at] ?? ""}.txt: ${words(chars)}` },
+    {
+      type: "model",
+      response: [
+        {
+          type: "functionCall",
+          name: "write_file",
+          params: { path, content: words(chars) },
+          result: isNo(at) ? "The user said no to this." : `Saved ${path} (${chars} characters).`,
+        },
+        isNo(at) ? "All right, I leave it." : "Saved.",
+      ],
+    },
+  ];
+}
+const talk = (from = 0, to = NAMES.length): ChatHistoryItem[] => NAMES.slice(from, to).flatMap((_, i) => exchange(from + i));
+const wire = (items: readonly ChatHistoryItem[], last = LAST): WireContextMessage[] =>
+  historyToWireMessages(words(2_000), [...items, { type: "user", text: last }]);
+const fit = (messages: readonly WireContextMessage[], most: number, options?: WireContextFitOptions): ReturnType<typeof fitWireMessagesToContext> =>
+  fitWireMessagesToContext(messages, [], most, options);
+const texts = (messages: readonly WireContextMessage[]): string[] => messages.map((message) => String(message.content));
+/** The note on what was dropped, up to the message it stands before. */
+const noteIn = (messages: readonly WireContextMessage[]): string => {
+  const text = texts(messages).find((one) => one.startsWith("[Note:")) ?? "";
+  return text.slice(0, text.length - withoutDroppedNotice(text).length);
+};
+/** What stands in a request about a file: in the note, or in the call itself. */
+const named = (messages: readonly WireContextMessage[]): string => `${noteIn(messages)}\n${JSON.stringify(messages.map((one) => one.tool_calls ?? null))}`;
+
+describe("the files of the turns that a request has no room for", () => {
+  it("are named with the note on them, saved and declined ones apart", () => {
+    const { messages, estimatedTokens, droppedTurns } = fit(wire(talk()), 4_000);
+    expect(estimatedTokens).toBeLessThanOrEqual(4_000);
+    expect(droppedTurns).toBeGreaterThan(5);
+    const note = noteIn(messages);
+    expect(note).toContain(`- saved, in ${HOME}: alpha.txt\n- not saved, declined by the user, in ${HOME}: bravo.txt\n- saved, in ${HOME}/Desktop: charlie.txt`);
+    for (const name of NAMES) expect(named(messages), name).toContain(`${name}.txt`);
+    expect(note.match(/alpha\.txt/g)).toHaveLength(1);
+    expect(texts(messages).at(-1)).toBe(LAST);
+  });
+
+  it("keep their place while the cut stays where it was, so nothing is read again", () => {
+    const cut = new ContextCut();
+    const first = fit(wire(talk()), 6_000, { cut });
+    const next = [...wire(talk()), { role: "assistant" as const, content: "These." }, { role: "user" as const, content: "Thanks." }];
+    const second = fit(next, 6_000, { cut });
+    const before = texts(first.messages);
+    expect(noteIn(first.messages)).toContain("alpha.txt");
+    expect(texts(second.messages).slice(0, before.length)).toEqual(before);
+  });
+
+  it("are only those that the notes ahead do not name, and all of them once the notes go", () => {
+    const list = `Files of this talk, oldest first, as the app recorded them:\n- saved, in ${HOME}: alpha.txt\n- not saved, declined by the user, in ${HOME}: bravo.txt`;
+    const items = [...summaryItems(`${list}\nHe is planning a trip to the sea.`), ...talk(2)];
+    const kept = fit(wire(items), 4_000).messages;
+    expect(texts(kept)[1]).toContain("alpha.txt");
+    expect(noteIn(kept)).toContain("Files of those turns");
+    expect(noteIn(kept)).toContain("charlie.txt");
+    expect(noteIn(kept)).not.toContain("alpha.txt");
+    const long = [...summaryItems(`${list}\n${"He is planning a trip to the sea with two friends in May. ".repeat(80)}`), ...talk(2)];
+    const tight = fit(wire(long, `${LAST} ${words(1_500)}`), 2_000).messages;
+    expect(texts(tight).join()).not.toContain("trip to the sea");
+    expect(noteIn(tight)).toMatch(/alpha\.txt[\s\S]*bravo\.txt[\s\S]*charlie\.txt/);
+  });
+
+  it("go before a word of his message is cut", () => {
+    const last = `Tell me: ${words(6_400)}`;
+    const { messages, estimatedTokens } = fit(wire(talk(), last), 2_460);
+    expect(estimatedTokens).toBeLessThanOrEqual(2_460);
+    expect(texts(messages).at(-1)).toContain(last);
+    expect(texts(messages).join()).not.toContain("alpha.txt");
+  });
+
+  it("take no more than a small part of the room, the first and the newest of many", () => {
+    const many = Array.from({ length: 300 }, (_, at): ChatHistoryItem[] => [
+      { type: "user", text: "And this one." },
+      { type: "model", response: [{ type: "functionCall", name: "write_file", params: { path: `${HOME}/notes-${at}.txt` }, result: `Saved ${HOME}/notes-${at}.txt (5 characters).` }, "Saved."] },
+    ]).flat();
+    const { messages, estimatedTokens } = fit(wire(many), 4_000);
+    expect(estimatedTokens).toBeLessThanOrEqual(4_000);
+    const note = noteIn(messages);
+    expect(estimateTextTokens(note)).toBeLessThan(450);
+    expect(note).toMatch(/notes-0\.txt \| notes-1\.txt \| notes-2\.txt\n- \(\d+ more, not listed\)/);
+  });
+
+  it("are not lost when a request that was cut is cut once more", () => {
+    const once = fit(wire(talk()), 6_000).messages;
+    const twice = fit(once, 3_000).messages;
+    for (const name of NAMES) expect(named(twice), name).toContain(`${name}.txt`);
+  });
+
+  it("are still told from a call whose long text went: which one he declined is said nowhere else", () => {
+    const messages = wire([...exchange(1, 6_000), ...exchange(2, 200)]);
+    const { messages: kept, droppedTurns } = fit(messages, 3_600);
+    expect(droppedTurns).toBe(0);
+    const params = JSON.parse(kept.flatMap((one) => one.tool_calls ?? [])[0]?.function.arguments ?? "{}") as Record<string, unknown>;
+    expect(params).toEqual({ path: pathOf(1), _setAside: "long arguments set aside to fit the context window" });
+  });
+
+  it("change nothing where no file came up", () => {
+    const chat = Array.from({ length: 12 }, (_, at): ChatHistoryItem[] => [
+      { type: "user", text: `question ${at}: ${words(1_500)}` },
+      { type: "model", response: [`answer ${at}`] },
+    ]).flat();
+    expect(noteIn(fit(wire(chat), 3_000).messages)).toMatch(/^\[Note: \d+ earlier turn\(s\) were compacted to stay within the model context window\.\]\n\n$/);
+  });
+
+  it("are named to a model that runs in the app itself, too", () => {
+    const tokenizer = Object.assign((text: string): Token[] => Array.from({ length: Math.ceil(text.length / 4) }, (_, i) => i as Token), {
+      detokenize: () => "",
+      isSpecialToken: () => false,
+      isEogToken: () => false,
+    }) as unknown as Tokenizer;
+    const inApp = (last: string, most: number): ChatHistoryItem[] =>
+      fitChatHistory({ chatHistory: [{ type: "system", text: words(1_000) }, ...talk(), { type: "user", text: last }], maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() });
+    const kept = JSON.stringify(inApp(LAST, 2_500));
+    for (const name of NAMES) expect(kept, name).toContain(`${name}.txt`);
+    expect(kept).toContain("not saved, declined by the user");
+    const last = words(6_400);
+    const tight = JSON.stringify(inApp(last, 2_000));
+    expect(tight).toContain(last);
+    expect(tight).not.toContain("alpha.txt");
+  });
+});
