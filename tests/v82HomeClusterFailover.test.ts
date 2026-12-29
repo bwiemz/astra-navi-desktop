@@ -378,6 +378,7 @@ describe("Roadmap v8.2 Track 2: zero-Python home-cluster pooling inside X25519ML
       const executed: string[] = [];
       let forwarded = 0;
       let dropAt = 0;
+      let takenOverAt = 0;
       const prompt = "Plan my week; CANARY_V82_PROMPT_7731 must never hit disk in plaintext.";
       const res = await failover.runTurnWithFailover({
         turnId: "turn-rst-1",
@@ -422,6 +423,7 @@ describe("Roadmap v8.2 Track 2: zero-Python home-cluster pooling inside X25519ML
           return { ok: true };
         },
         localGenerate: (ctx) => {
+          takenOverAt = performance.now();
           expect(ctx.modelTier).toBe("27b");
           expect(ctx.completedToolCalls.map((t) => t.callId)).toEqual(["call-read"]);
           expect(ctx.interruptedToolCalls.map((t) => t.callId)).toEqual(["call-shell"]);
@@ -435,7 +437,9 @@ describe("Roadmap v8.2 Track 2: zero-Python home-cluster pooling inside X25519ML
       expect(res.failureCode).toBe("PEER_SOCKET_DROPPED");
       expect(res.failoverMs).not.toBeNull();
       expect(res.failoverMs ?? 99_999).toBeLessThan(2_000);
-      expect(wallMs).toBeLessThan(2_000);
+      expect(takenOverAt - dropAt).toBeLessThan(2_000);
+      // The record of the turn and of the event are saved after that; CI's Windows disks are slow.
+      expect(wallMs).toBeLessThan(process.env.CI ? 6_000 : 2_000);
       expect(res.withinTarget).toBe(true);
       expect(res.recoveredFromSealedCheckpoint).toBe(true);
       expect(res.recoveredTokens).toBe(forwarded);
