@@ -1,6 +1,9 @@
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
+import type { BrainDeps } from "../src/core/brain.ts";
 import { MoodStream } from "../src/core/moodStream.ts";
 import type { Mood } from "../src/shared/ipc.ts";
+import { brainOnServer } from "./helpers/brainOnServer.ts";
 
 function run(chunks: string[]): { text: string; moods: Mood[] } {
   let text = "";
@@ -235,6 +238,26 @@ describe("thinking that slips out after a tool call", () => {
       expect(text, String(cut)).toBe("Looking.\n\nNo file was made, Captain.");
     }
     expect(reply([["Looking."], [...after]]).text).toBe("Looking.\n\nNo file was made, Captain.");
+  });
+
+  it("does not stay in the talk where she wrote nothing after it, and she is asked again", async () => {
+    const call = { id: "c1", type: "function", function: { name: "calculate", arguments: '{"expression":"2+2"}' } };
+    const answers = [
+      { message: { content: null, tool_calls: [call] }, finish_reason: "tool_calls" },
+      { message: { content: "It should be four.\n</think>" } },
+      { message: { content: "It is four, Captain." } },
+    ];
+    let kept: ChatHistoryItem[];
+    const here = await brainOnServer({ server: { answer: () => answers.shift() ?? {} } });
+    try {
+      await here.say("What is 2+2?");
+      expect(here.brain.replyText).toBe("It is four, Captain.");
+      kept = (here.brain as unknown as { deps: BrainDeps }).deps.engine.getHistory();
+    } finally {
+      await here.close();
+    }
+    const hers = kept.flatMap((item) => (item.type === "model" ? [item.response] : []));
+    expect(hers).toEqual([[expect.objectContaining({ name: "calculate", result: "2+2 = 4" })], ["It is four, Captain."]]);
   });
 
   it("shows nothing of that stretch until it is clear what it is", () => {

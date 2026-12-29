@@ -2,7 +2,7 @@
  * Her brain got ready while he is still about to speak: a sign of a coming message loads the
  * model that will answer it, and nothing else does.
  */
-import { mkdtemp, open, rm, stat } from "node:fs/promises";
+import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,20 @@ import {
   type BrainWarmUpDeps,
   type FreeMemory,
 } from "../src/daemon/handlers/brainWarmUp.ts";
+
+/** The looks at a file that are not answered yet. */
+const looking = vi.hoisted(() => new Set<Promise<unknown>>());
+vi.mock(import("node:fs/promises"), async (importOriginal) => {
+  const real = await importOriginal();
+  const stat = ((...args: Parameters<typeof real.stat>) => {
+    const look = real.stat(...args);
+    looking.add(look);
+    const answered = (): boolean => looking.delete(look);
+    look.then(answered, answered);
+    return look;
+  }) as typeof real.stat;
+  return { ...real, stat };
+});
 
 const GB = 1024 ** 3;
 const MODEL_BYTES = 6 * GB;
@@ -101,8 +115,11 @@ function setup(more: Partial<World> = {}): {
   });
   const signal = async (): Promise<void> => {
     brain.soon();
-    // All it waits for besides these stand-ins is the size of the file, which these come after.
-    for (let i = 0; i < 10; i += 1) await stat(brainFile);
+    // All it waits for besides these stand-ins is the size of the file.
+    do {
+      await Promise.allSettled(looking);
+      await new Promise((resolve) => setImmediate(resolve));
+    } while (looking.size > 0);
   };
   return { world, warm, prewarm, readFree, localModelFile, notices, brain, signal };
 }
