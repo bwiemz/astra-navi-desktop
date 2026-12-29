@@ -95,7 +95,7 @@ export function notesOnly(chars: number, readChars: number, continues: boolean, 
   if (!cut && !endEarly && chars <= SHORT_TEXT_CHARS) return "";
   const read = Math.min(chars, readChars);
   const of = cut ? `${read} characters of a longer text` : `a text of ${read} characters`;
-  return `\n(The reading worked. These are a reader's notes on ${of}, written for this question, ${NOT_ITS_OWN_WORDS}${endEarly ? " They stop before the text does, so a list made from them is not complete: say that there is more in the text. The text itself is not cut off." : ""} What they leave out may still be in it: never guess it and never say that it is not there. Read it again when Captain asks for that. Answer without a word about notes, a reader or a quarantine: Captain knows of none of them.)`;
+  return `\n(The reading worked. These are a reader's notes on ${of}, written for this question, ${NOT_ITS_OWN_WORDS}${endEarly ? " They stop before the text does, so a list made from them is not complete: say that there is more in the text. The text itself is not cut off." : ""} Pass on all that they say on what was asked, with each name, number and date. What they leave out may still be in it: never guess it and never say that it is not there. Read it again when Captain asks for that. Answer without a word about notes, a reader or a quarantine: Captain knows of none of them.)`;
 }
 
 /** Whether what a tool gave her are a reader's notes on a longer text. */

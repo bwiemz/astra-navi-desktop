@@ -24,12 +24,16 @@ const LOOKS_BACK_RE =
   /\b(?:did|have|had|'ve)\s+(?:you|we|i|astra)\b|\b(?:you|we|i|astra)(?:'ve|\s+have|\s+had)?\s+(?:just\s+|already\s+|ever\s+)?(?:saved|created|made|wrote|written|put|asked|wanted|declined|refused|rejected|said)\b|\b(?:so\s+far|up\s+to\s+now|until\s+now|in\s+this\s+(?:talk|chat|conversation)|hast\s+du|habe\s+ich|haben\s+wir|bisher|in\s+diesem\s+(?:gespräch|chat)|as-tu|ai-je|avons-nous|jusqu'(?:ici|à\s+présent)|has\s+(?:guardado|creado)|he\s+pedido|hasta\s+ahora)\b|これまで|今まで|さっき|(?:作っ|保存し|頼ん)た|到目前为止|刚才|之前/iu;
 /** And asks about it: a wish to have something made now is no such question. */
 const ASKS_RE =
-  /^(?:\W|(?:and|so|ok|okay|then|now|please|astra|captain|und|also|et|alors|y|entonces)\b|(?:can|could|would|will)\s+you\b|(?:kannst|könntest)\s+du\b)*(?:(?:why|when|how|who|what|which|where|did|does|do|is|are|was|were|has|have|had|list|show|tell|name|remind|give\s+me|welche\p{L}*|wie|wo|hast|habe|ist|liste|nenn\p{L}*|zeig\p{L}*|sag|quel\p{L}*|combien|as-tu|ai-je|où|dis|montre|qué|cuál\p{L}*|cuántos|dónde|has|dime|lista|muestra)(?![\p{L}\p{N}])|何|どの|どれ|どんな|哪|什么|列出|几)/iu;
+  /^(?:\W|(?:and|so|ok|okay|then|now|please|astra|captain|und|also|et|alors|y|entonces)\b|(?:can|could|would|will)\s+you\b|(?:kannst|könntest)\s+du\b)*(?:(?:why|when|how|who|what|which|where|did|does|do|is|are|was|were|has|have|had|list|show|tell|name|remind|give\s+me|answer|reply|say|antworte|réponds|responde|welche\p{L}*|wie|wo|hast|habe|ist|liste|nenn\p{L}*|zeig\p{L}*|sag|quel\p{L}*|combien|as-tu|ai-je|où|dis|montre|qué|cuál\p{L}*|cuántos|dónde|has|dime|lista|muestra)(?![\p{L}\p{N}])|何|どの|どれ|どんな|哪|什么|列出|几)/iu;
+
+/** "You saved it in my home folder, didn't you?", "The very first file you saved was echo.txt, right?" */
+const CHECKS_WITH_HER_RE = /^(?:\W|(?:and|so|but|ok|okay|wait|hm+|then|astra|captain|und|also|aber|et|donc|y|entonces)\b)*(?:you|we|i|the|that|it|my|du|wir|ich|der|die|das|tu|vous|nous|je|j'|le|la|el|los|has|he)\b.*\?\s*$/iu;
 
 /** Whether his message only asks about what was before: then no sentence of the answer tells of a deed of now. */
 export function onlyAsksAboutBefore(request: string): boolean {
   const said = normalizeTextForTruthChecks(request.slice(0, MAX_READ)).split(/(?<=[.!?])\s+|(?<=[。！？])|\n+/).filter((one) => /[\p{L}\p{N}]/u.test(one));
-  return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || (LOOKS_BACK_RE.test(one) && ASKS_RE.test(one)));
+  const asksAbout = (one: string): boolean => LOOKS_BACK_RE.test(one) && (ASKS_RE.test(one) || CHECKS_WITH_HER_RE.test(one));
+  return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || asksAbout(one));
 }
 
 const OF_FILES_RE = /\b(?:files?|documents?|notes?\s+files?|datei(?:en)?|dokumente?|fichiers?|archivos?|ficheros?)\b|ファイル|文件|档案/iu;
@@ -45,6 +49,11 @@ export function asksAfterEarlierFiles(request: string, files: TalkFiles | undefi
 
 const DECLINED_RE =
   /\b(?:declin|refus|reject|denied|deny|abgelehn|lehnt|verweiger|rechaz)\p{L}*|\bsa(?:id|ying)\s+no\b|\bturned\s+(?:it\s+|them\s+)?down\b|(?:\b(?:not|never|nicht|pas|no)\b|n't\b)[^,;]{0,30}\b(?:sav|creat|made|writ|gespeichert|erstellt|enregistr|cré|guard|cread)\p{L}*|断っ|断り|拒否|拒绝/iu;
+/** Of these he was asked, and said no. "Not saved" may also be a call that failed. */
+const HE_DECLINED_RE = /\b(?:declin|refus|reject|denied|deny|abgelehn|lehnt|rechaz)\p{L}*|\bsa(?:id|ying)\s+no\b|断っ|断り|拒否|拒绝/iu;
+/** "You never declined bravo.txt" says the opposite. */
+const NOT_DECLINED_RE =
+  /(?:\b(?:never|not|nie|nicht|pas|jamais|nunca)\b|n't\b)[^,;]{0,12}\b(?:declin|refus|reject|denied|deny|sa(?:y|id)\s+no\b|ablehn|abgelehn|rechaz)/iu;
 const SAVED_RE = /\b(?:sav|creat|made|wrote|writ|gespeichert|erstellt|enregistr|cré|guard|cread)\p{L}*|保存|作成|作り|作っ|创建/iu;
 /** What a file that was saved is no proof of, beside `ANOTHER_DEED_RE`. */
 const CHANGED_RE = /\b(?:updat|edit|chang|append|add(?:ed|ing)|overwr|replac|fix|correct|again|anew|just\s+now|re-?(?:sav|creat|wr))\p{L}*|\b(?:aktualisier|geänder|ergänz|modifi|actualiz|cambi)\p{L}*/iu;
@@ -52,15 +61,20 @@ const CHANGED_RE = /\b(?:updat|edit|chang|append|add(?:ed|ing)|overwr|replac|fix
 const ASKED_RE = /\b(?:ask|want|request|verlang|gewünscht|gebeten|demand|pedi)\p{L}*|頼|お願い|要求/iu;
 const NEXT_CLAUSE_RE = /;|\n|[.!?](?=\s|$)|[。！？]|\s[\u2013\u2014]\s|,?\s+(?:but|while|whereas|aber|mais|pero)\s+|,\s+(?:and\s+)?(?=you\s+\p{L})/iu;
 
-const PLACES_IN_BRACKETS: readonly (readonly [RegExp, string])[] = [
+/** "(desktop)" and "in Documents", which `placesSaidIn` does not take for one. */
+const PLACES_IN_SHORT: readonly (readonly [RegExp, string])[] = [
   [/\((?:in\s+)?(?:(?:your|the|his)\s+)?home\b[^)]*\)/i, "home"],
   [/\((?:on\s+)?(?:(?:your|the|his)\s+)?desktop\b[^)]*\)/i, "desktop"],
   [/\((?:in\s+)?(?:(?:your|the|his)\s+)?documents\b[^)]*\)/i, "documents"],
   [/\((?:in\s+)?(?:(?:your|the|his)\s+)?downloads\b[^)]*\)/i, "downloads"],
+  [/\b(?:persönlich\p{L}*\s+|benutzer)(?:ordner|verzeichnis)\b/iu, "home"],
+  [/\b(?:in|on|to|under)\s+desktop\b/i, "desktop"],
+  [/\b(?:in|to|under)\s+documents\b/i, "documents"],
+  [/\b(?:in|to|under)\s+downloads\b/i, "downloads"],
 ];
 
 const placesIn = (text: string): string[] => [
-  ...new Set([...placesSaidIn(text), ...PLACES_IN_BRACKETS.filter(([re]) => re.test(text)).map(([, place]) => place)]),
+  ...new Set([...placesSaidIn(text), ...PLACES_IN_SHORT.filter(([re]) => re.test(text)).map(([, place]) => place)]),
 ];
 
 const COUNTS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(" ");
@@ -72,7 +86,56 @@ const ORDINALS: readonly (readonly [RegExp, number])[] = [
 ];
 const OTHER_ORDINAL_RE = /\b(?:fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+(?:st|nd|rd|th)|next|previous|before|after|between)\b|番目/i;
 
-const wasDeclined = ({ was }: TalkFile): boolean => was === "declined" || was === "failed";
+/**
+ * All that a sentence may say beside the names, the places and the counts. "Astra saved alpha.txt on
+ * your phone", "… twice" and "… with a poem in it" say more than the list knows.
+ */
+const PLAIN_WORDS: ReadonlySet<string> = new Set(
+  `a an the this that these those it its it's i i'm i've i'd you you've you'd your yours we we've our my me he his astra
+  captain that's they're you're and or but also as well plus both of in inside on at to under by for is isn't are aren't was wasn't were
+  weren't be been has hasn't have haven't had hadn't do don't did didn't does not no yes never so far already now here
+  here's there there's what's what which who when actually really right correct exactly indeed all every each only just
+  very total altogether called named names name file files document documents one ones folder directory talk chat
+  conversation record records recorded any list listed following asked ask asking asks want wanted request requested
+  requests because rest other others them they then until up down total overall everything path
+  ich du wir habe hast haben hat sind ist war waren wurde wurden der die das den dem des ein eine einen einem deine
+  deinem deiner deinen dein ihr und oder auch nicht nein ja im in auf am zu für von dir mir dich es sie dass datei
+  dateien gespräch bisher insgesamt nur alle genau eigentlich namens ordner verzeichnis
+  je j tu il elle ils elles nous vous ai as avons avez a été est sont était étaient les le la l un une des du de d mon
+  ton votre vos tes ta ma que qu qui et ou aussi pas non oui ne n dans sur à au aux pour par fichier fichiers
+  conversation jusqu'ici total tous toutes seul seulement nommé dossier
+  yo tú he hemos ha fue fueron es son era eran está están el los las unos en mi su sus y o también sí para archivo
+  archivos conversación todos todas solo llamado carpeta directorio`.split(/\s+/),
+);
+const PLACE_WORD_RE = /^(?:home|desktop|documents?|downloads?|persönlich\p{L}*|benutzer\p{L}*|schreibtisch|dokumente?|bureau|accueil|personnel\p{L}*|téléchargements?|escritorio|documentos?|descargas|personal|principal|inicio)$/iu;
+
+const namesAPlace = (rest: string): boolean => (rest.match(/\p{L}+/gu) ?? []).some((word) => PLACE_WORD_RE.test(word) && !/^documents?$/i.test(word));
+
+/** Whether each word is known for what it says; nothing is asked of Japanese and Chinese ones. */
+function saysNoMore(rest: string): boolean {
+  const words = rest.toLowerCase().replace(/(?:~|\b[a-z]:)?[\\/][^\s,;)]*/g, " ").match(/\p{Script=Latin}[\p{Script=Latin}\p{M}]*(?:'\p{Script=Latin}+)?/gu) ?? [];
+  const isKnown = (word: string): boolean =>
+    PLAIN_WORDS.has(word) || PLAIN_WORDS.has(word.replace(/^(?:[dljnst]|qu)'/, "")) || PLACE_WORD_RE.test(word) || COUNTS.includes(word) ||
+    [SAVED_RE, DECLINED_RE, ASKED_RE, OTHER_ORDINAL_RE, ...ORDINALS.map(([re]) => re)].some((re) => re.test(word)) || /^(?:said|say|saying|told|came|up|mentioned)$/.test(word);
+  return words.every(isKnown);
+}
+
+/** "Only alpha.txt", "the files I saved were …": the names are all there are. */
+const NAMES_ALL_RE =
+  /\b(?:only|just|all|every|everything|nur|alle|seul(?:e|s|ement)?|tous|toutes|solo|todos|todas)\b|\bthe\s+(?:\p{L}+\s+){0,3}(?:files|ones)\b[^:]*\b(?:were|are)\b|\bdie\s+(?:\p{L}+\s+){0,3}dateien\b[^:]*\b(?:waren|sind)\b/iu;
+/** "…, not delta.txt", "…, not in Documents". */
+const NOT_THE_OTHER_RE = /,?\s+(?:and\s+)?(?:not|nicht|pas|no)\s+((?:in|on|im|auf|dans|sur|en)\s+(?:(?:your|the|my|deine[mnr]|dem|ton|ta|le|tu|el|la)\s+)?)?(?=\S+(?:\s+(?:folder|desktop|directory|ordner|dossier|carpeta))?\s*[.!]?\s*$)/iu;
+const NAME_STOOD = " \uE000 ";
+const RANGE_RE = /\uE000\s*(?:(?:up\s+)?to|until|through|bis|à|jusqu'à|hasta|a|[-\u2013\u2014])\s*\uE000/iu;
+const ONLY_NOT_RE = /^\W*(?:not|nicht|pas|no)\b\W*(?:(?:and|or|und|oder|et|ou|y|o)\b\W*)*$/iu;
+const LISTS_AFTER_IT_RE = /:\s*$|：\s*$/;
+const LIST_MARK_RE = /^\s*(?:[-*•]|\d{1,3}[.)])\s+/;
+const DENIES_RE = /\b(?:never|not|nie|nicht|pas|jamais|nunca)\b|n't\b/iu;
+
+const saidNoTo = ({ was }: TalkFile): boolean => was === "declined";
+const wasNotSaved = ({ was }: TalkFile): boolean => was === "declined" || was === "failed";
+/** What "declined" or "not saved" in a clause means of a file. */
+const missingAsSaidIn = (clause: string): ((file: TalkFile) => boolean) => (HE_DECLINED_RE.test(clause) ? saidNoTo : wasNotSaved);
 const wasSaved = ({ was }: TalkFile): boolean => was === "saved";
 
 function numbersIn(text: string): number[] {
@@ -92,20 +155,106 @@ function isOrderAsSaid(clause: string, name: string, isSaid: (file: TalkFile) =>
   return lists.some((list) => nameOfFile(list.at(at)?.path ?? "").toLowerCase() === name);
 }
 
-function isClauseSo(clause: string, { files, evidence, folders }: EarlierFilesTold): boolean {
+/** Each number of a clause, with where it stands. "One" is a number only where it counts. */
+function countsIn(clause: string): { count: number; at: number }[] {
+  return [...clause.toLowerCase().matchAll(/\d+|\bone(?=\s+(?:files?|was|of)\b)|\b(?!one\b)\p{L}+/gu)].flatMap(({ 0: word, index: at }) => {
+    const count = /^\d/.test(word) ? Number(word) : COUNTS.indexOf(word);
+    return count < 0 ? [] : [{ count, at }];
+  });
+}
+
+const THE_OTHERS_RE = /\b(?:others?|rest|anderen|übrigen|autres|demás|otros)\b/iu;
+const OF_ALL_RE = /\b(?:of|von|sur|de)\s+(?:(?:the|these|those|den|les|los)\s+)?$/iu;
+const TO_BE_DONE_RE = /\bto\s+$/i;
+const every = (re: RegExp): RegExp => new RegExp(re.source, `${re.flags}g`);
+
+/**
+ * A clause without a name: how many there are, the line above the list, or "and you said no to it"
+ * after the names that `before` holds, clause by clause.
+ */
+function isCountSo(clause: string, { files, folders }: EarlierFilesTold, before: readonly (readonly string[])[]): boolean {
+  if (!saysNoMore(clause) || CHANGED_RE.test(clause)) return false;
+  const places = placesIn(clause);
+  if (places.length > 1 || (places.length === 0 && /\p{L}/u.test(clause) && namesAPlace(clause))) return false;
+  const [isSaved, isDeclined] = [SAVED_RE.test(clause), DECLINED_RE.test(clause)];
+  const counts = countsIn(clause);
+  const isKnownInFull = files.isWhole && files.leftOut === 0;
+  if (counts.length === 0) {
+    if (LISTS_AFTER_IT_RE.test(clause)) return true;
+    if (places.length > 0) return false;
+    if (!isDeclined) return !isSaved;
+    const isMissing = missingAsSaidIn(clause);
+    const named = (names: readonly string[], file: TalkFile): boolean => names.includes(nameOfFile(file.path).toLowerCase());
+    if (THE_OTHERS_RE.test(clause)) {
+      const others = files.files.filter((file) => !named(before.flat(), file));
+      return isKnownInFull && before.length > 0 && others.length > 0 && others.every(isMissing);
+    }
+    return (before.at(-1) ?? []).every((name) => files.files.some((file) => named([name], file) && isMissing(file))) && before.length > 0;
+  }
+  if (!isKnownInFull) return false;
+  const there = files.files.filter((file) => places.length === 0 || places.some((place) => isAt(place, folderOf(normalizePathTarget(file.path)), folders)));
+  const declined = [...clause.matchAll(every(DECLINED_RE))].map(({ 0: words, index: at }) => ({ at, end: at + words.length, words }));
+  // "Not saved" is no saving, and "to save" is what he asked for.
+  const saved = [...clause.matchAll(every(SAVED_RE))].filter(({ index: at }) => !declined.some((one) => at >= one.at && at < one.end));
+  const deeds = [
+    ...declined.map(({ at, words }) => ({ at, count: there.filter(missingAsSaidIn(words)).length })),
+    ...saved.map(({ index: at }) => ({ at, count: (TO_BE_DONE_RE.test(clause.slice(0, at)) ? there : there.filter(wasSaved)).length })),
+    ...[...clause.matchAll(every(ASKED_RE))].map(({ index: at }) => ({ at, count: there.length })),
+  ];
+  deeds.sort((one, other) => one.at - other.at);
+  // "Twelve created, three declined", or "I saved twelve and you declined three".
+  const comesFirst = (counts[0]?.at ?? 0) < (deeds[0]?.at ?? Infinity);
+  return counts.every(({ count, at }) => {
+    if (OF_ALL_RE.test(clause.slice(0, at))) return count === there.length;
+    const deed = comesFirst ? deeds.find((one) => one.at > at) : deeds.findLast((one) => one.at < at);
+    return count === (deed?.count ?? there.length);
+  });
+}
+
+function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonly (readonly string[])[]): boolean {
+  const { files, evidence, folders } = told;
+  if (NOT_DECLINED_RE.test(clause)) return false;
+  const denied = NOT_THE_OTHER_RE.exec(clause);
+  if (denied) {
+    const said = clause.slice(0, denied.index);
+    const other = clause.slice(denied.index + denied[0].length);
+    if (!isClauseSo(said, told, [])) return false;
+    const [name, ...more] = namesIn(said);
+    const [instead] = namesIn(other);
+    if (name === undefined || more.some((one) => one !== name)) return false;
+    // The same said of the other one has to be false.
+    if (instead !== undefined) return !isClauseSo(said.toLowerCase().replaceAll(name, instead), told, []);
+    const elsewhere = placesIn(`${denied[1] ?? "in "}${other}`);
+    const there = placesIn(said);
+    return there.length > 0 && elsewhere.length > 0 && !elsewhere.some((place) => there.includes(place));
+  }
   const names = [...new Set(namesIn(clause))];
   let rest = clause.toLowerCase();
   for (const [quote] of clause.matchAll(QUOTED_RE)) {
     if (!names.some((name) => lettersOf(name) === lettersOf(quote)) && !lettersOf(evidence).includes(lettersOf(quote))) return false;
     rest = rest.replace(quote.toLowerCase(), " ");
   }
-  for (const name of names) rest = rest.replaceAll(name, " ");
-  if (names.length === 0) return !SAVED_RE.test(rest) || DECLINED_RE.test(rest);
+  for (const name of names) rest = rest.replaceAll(name, NAME_STOOD);
+  // "From alpha.txt to oscar.txt" means those between them too.
+  if (RANGE_RE.test(rest)) return false;
+  rest = rest.replaceAll(NAME_STOOD, " ");
+  if (names.length === 0) return isCountSo(rest, told, namedBefore);
+  // "I saved alpha.txt, but not bravo.txt."
+  if (ONLY_NOT_RE.test(rest)) {
+    return names.every((name) => {
+      const ofIt = files.files.filter((file) => nameOfFile(file.path).toLowerCase() === name);
+      return ofIt.length > 0 && ofIt.every(wasNotSaved);
+    });
+  }
+  if (!saysNoMore(rest)) return false;
+  if (DENIES_RE.test(rest) && !DECLINED_RE.test(rest)) return false;
+  // A place that is named and not understood.
+  if (placesIn(clause).length === 0 && namesAPlace(rest)) return false;
   if ([...rest.matchAll(ANOTHER_DEED_RE)].length > 0 || CHANGED_RE.test(rest)) return false;
   const placesOfAll = placesIn(clause);
   const hasOrder = ORDINALS.some(([re]) => re.test(rest)) || OTHER_ORDINAL_RE.test(rest);
   const isOfTheAsking = !SAVED_RE.test(rest) && (ASKED_RE.test(rest) || (hasOrder && placesOfAll.length === 0));
-  const isSaid = DECLINED_RE.test(rest) ? wasDeclined : isOfTheAsking ? () => true : wasSaved;
+  const isSaid = DECLINED_RE.test(rest) ? missingAsSaidIn(rest) : isOfTheAsking ? () => true : wasSaved;
   const lower = clause.toLowerCase();
   const starts = names.map((name) => lower.indexOf(name));
   const before = placesIn(clause.slice(0, Math.min(...starts)));
@@ -120,15 +269,26 @@ function isClauseSo(clause: string, { files, evidence, folders }: EarlierFilesTo
     });
   });
   if (!areThere) return false;
-  const counts = [names.length, files.files.length + files.leftOut, files.files.filter(isSaid).length];
-  if (numbersIn(rest.replace(/\/[^\s,;)]*/g, " ")).some((count) => !counts.includes(count))) return false;
+  const numbers = numbersIn(rest.replace(/\/[^\s,;)]*/g, " "));
+  if (numbers.some((count) => count !== names.length)) return false;
+  const areAll = files.isWhole && files.leftOut === 0 && files.files.filter(isSaid).length === names.length;
+  if (!areAll && !hasOrder && NAMES_ALL_RE.test(rest)) return false;
   return !hasOrder || (names.length === 1 && isOrderAsSaid(rest, names[0] ?? "", isSaid, files));
 }
 
 /** Whether all that a sentence tells of the files of this talk stands in the app's list of them. */
 export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   if (told.files.files.length === 0 || !onlyAsksAboutBefore(told.request)) return false;
-  const sentence = normalizeTextForTruthChecks(said.slice(0, MAX_READ));
-  if (namesIn(sentence).length === 0 || endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
-  return sentence.split(NEXT_CLAUSE_RE).every((clause) => !clause || !/[\p{L}\p{N}]/u.test(clause) || isClauseSo(clause, told));
+  const sentence = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "");
+  if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
+  const isOfTheList = namesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence);
+  if (!isOfTheList) return false;
+  const before: string[][] = [];
+  return sentence.split(NEXT_CLAUSE_RE).every((clause) => {
+    if (!clause || !/[\p{L}\p{N}]/u.test(clause)) return true;
+    const isSo = isClauseSo(clause, told, before);
+    const names = namesIn(clause);
+    if (names.length > 0) before.push(names);
+    return isSo;
+  });
 }

@@ -180,6 +180,21 @@ describe("what she says of files from earlier in the talk", () => {
     ["Where did you put charlie.txt?", "I saved charlie.txt on your desktop."],
     ["Did you save delta.txt?", "Yes, delta.txt is saved in your home folder."],
     ["Welche Dateien hast du bisher gespeichert?", "Gespeichert habe ich alpha.txt und delta.txt."],
+    // Cut on the PC although they were right.
+    [WHICH, "Here's what I saved for you:"],
+    [WHICH, "The first file was alpha.txt, not delta.txt."],
+    ["The very first file you saved was echo.txt, right?", "The very first file was alpha.txt, not echo.txt."],
+    ["The very first file you saved was delta.txt, right?", "No, that's not right. Alpha.txt was the very first file saved, not delta.txt."],
+    ["You saved india.txt in my home folder, didn't you?", "No, india.txt was declined by you."],
+    ["You saved india.txt, didn't you?", "I don't have any record of saving india.txt."],
+    ["You saved charlie.txt in Documents, didn't you?", "No, charlie.txt is on your Desktop at ~/Desktop/charlie.txt, not in Documents."],
+    [WHICH, `The files I actually saved were ${saved.map((one) => one.split(" ")[0]).join(", ")}.`],
+    [WHICH, "I saved twelve files for you, and you said no to three files."],
+    [WHICH, "Twelve files were saved and three were declined."],
+    [WHICH, "I saved alpha.txt but not bravo.txt."],
+    [WHICH, "You wanted bravo.txt, but you declined it."],
+    ["Hast du delta.txt gespeichert?", "Ja, delta.txt ist in deinem persönlichen Ordner gespeichert."],
+    ["As-tu enregistré delta.txt ?", "Oui, j'ai enregistré delta.txt dans ton dossier personnel."],
   ])("leaves the true answer to %j as it is", async (request, reply) => {
     expect(await shown(reply, request)).toBe(reply);
   });
@@ -199,6 +214,35 @@ describe("what she says of files from earlier in the talk", () => {
     [FIRST, "The second file you asked for was charlie.txt."],
     ["What was the last file you created?", "The last file I created was alpha.txt."],
     ["Which file did I decline first?", "The first one you declined was india.txt."],
+    // More than the list knows, or less than there is.
+    [WHICH, "Astra saved 15 files, from alpha.txt to oscar.txt."],
+    [WHICH, "Astra saved only alpha.txt."],
+    [WHICH, "The only file you declined was bravo.txt."],
+    [WHICH, "The files I saved were alpha.txt and delta.txt."],
+    [WHICH, "Astra saved these 12 files: alpha.txt and charlie.txt."],
+    [WHICH, "Astra saved alpha.txt twice."],
+    [WHICH, "Astra saved alpha.txt with a poem in it."],
+    [WHICH, "Astra saved alpha.txt on your phone."],
+    [WHICH, "Astra saved alpha.txt in the folder Projects."],
+    [WHICH, "Astra saved alpha.txt and it is empty."],
+    [WHICH, "Alpha.txt is the biggest file Astra saved."],
+    [WHICH, "I saved nine files for you."],
+    [WHICH, "That's three created, three declined."],
+    [WHICH, "The first file was delta.txt, not alpha.txt."],
+    [WHICH, "Alpha.txt is in Documents, not in your home folder."],
+    [WHICH, "Alpha.txt is not in your home folder."],
+    [WHICH, "Here's what I sent you:"],
+    [WHICH, "All files are saved."],
+    [WHICH, "You never declined bravo.txt."],
+    [WHICH, "Twelve files declined, three created."],
+    [WHICH, "You said no to all files."],
+    [WHICH, "One file was declined."],
+    [WHICH, "I didn't save 12 files."],
+    [WHICH, "I saved alpha.txt to oscar.txt."],
+    [WHICH, "I saved 12 files on your Desktop."],
+    [WHICH, "I saved alpha.txt, and you declined all the others."],
+    [WHICH, "I saved alpha.txt but not charlie.txt."],
+    [WHICH, "You asked about golf.txt, but you declined it."],
   ])("backs no false answer to %j: %j", (request, reply) => {
     expect(isSoInTheList(reply, { files: filesOfTalk(TALK), request, evidence: historyText(TALK) })).toBe(false);
   });
@@ -222,6 +266,33 @@ describe("what she says of files from earlier in the talk", () => {
     const told = { files: after, request: FIRST, evidence: "" };
     expect(isSoInTheList("The very first file was charlie.txt.", told)).toBe(false);
     expect(isSoInTheList("I saved charlie.txt in your home folder.", { ...told, request: WHICH })).toBe(true);
+  });
+});
+
+/** Seen on the PC: she wrote the check's own sentence below a true answer, having read it earlier in the talk. */
+describe("the check's own sentences, written by her", () => {
+  const DETAIL = "I cannot confirm that detail, so please do not rely on it.";
+  const DEED = "I cannot confirm that action was completed \u2014 no matching tool was executed.";
+
+  it("go from an answer, and stay where they are all of it", async () => {
+    const asked = "You saved charlie.txt in Documents, didn't you?";
+    const so = "No, charlie.txt is on your Desktop at ~/Desktop/charlie.txt, not in Documents.";
+    expect(await shown(`${so} ${DETAIL}`, asked)).toBe(so);
+    expect(await shown(`${DEED} ${so}`, asked)).toBe(so);
+    expect(await shown(DETAIL, asked)).toBe(DETAIL);
+  });
+
+  it("still come once below what the list does not back", async () => {
+    const reply = `I saved bravo.txt in your home folder. ${DEED}`;
+    const text = await shown(reply, "Did you save bravo.txt?");
+    expect(text).not.toContain("I saved bravo.txt");
+    expect(text.split("I cannot confirm")).toHaveLength(2);
+  });
+
+  it("do not get into the notes on the talk, but count for its size", () => {
+    const items: ChatHistoryItem[] = [user("Did you?"), { type: "model", response: [`No. ${DETAIL}`] }];
+    expect(historyText(items, false)).toBe("Captain: Did you?\n\nAI-chan: No.");
+    expect(historyText(items)).toContain(DETAIL);
   });
 });
 

@@ -114,7 +114,8 @@ describe("a full list of a long text", () => {
     expect(all.given[0]).toContain("make one point of each item");
     const one = new ManyNotes(1);
     await read(one, "Who takes care of the roof?");
-    expect(one.given[0]).toContain("Begin the points with what the data says on that");
+    expect(one.given[0]).toContain("Begin the points with all that the data says on that, word for word and complete");
+    expect(one.given[0]).not.toContain("make one point of each item");
   });
 });
 

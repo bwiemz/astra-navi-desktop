@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { EARLIER_MARK, estimateTextTokens } from "./contextFit.ts";
 import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.ts";
+import { withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
 import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "./talkFiles.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
 
@@ -229,7 +231,7 @@ export function itemText(
   if (item.type === "system") return "";
   const parts = item.response
     .map((part, at) => {
-      if (typeof part === "string") return part.trim();
+      if (typeof part === "string") return (results ? part : withoutGuardLines(part)).trim();
       if (!isCall(part)) return "";
       if (!results && wasPutRight(part, item.response.slice(at + 1).filter(isCall))) return "";
       if (!results) return callInWords(part.name, part.params, part.result, label);
@@ -335,7 +337,51 @@ export function filesSoFar(items: readonly ChatHistoryItem[]): TalkFiles {
   return earlier ? filesOfTalk(items.slice(2), takeFileList(earlier).list) : filesOfTalk(items);
 }
 
+/**
+ * How far the notes on the older part of the talk have come.
+ *
+ * They are stopped when his next message comes. When he answered within two seconds, each of 18
+ * tries began from nothing, with more to read each time, and none was finished. So the part they are
+ * on stays the same until it is done, and what the model has written of it is used by the next try.
+ */
+export class NotesUnderWay {
+  private made: { readonly count: number; readonly of: string; added?: string; shorter?: string } | null = null;
+
+  private static digest(items: readonly ChatHistoryItem[]): string {
+    return createHash("sha256").update(JSON.stringify(items)).digest("base64");
+  }
+
+  /** The part begun before, while the talk still begins with it and it reaches into nothing recent. */
+  begunIn(items: readonly ChatHistoryItem[]): number | null {
+    const { made } = this;
+    if (made && made.count <= recentFrom(items, RECENT_EXCHANGES) && NotesUnderWay.digest(items.slice(0, made.count)) === made.of) {
+      return made.count;
+    }
+    this.made = null;
+    return null;
+  }
+
+  begin(old: readonly ChatHistoryItem[]): void {
+    this.made = { count: old.length, of: NotesUnderWay.digest(old) };
+  }
+
+  /** What was written for a step before, or what `write` gives now: kept when it was not broken off. */
+  async step(name: "added" | "shorter", write: () => Promise<string>, signal?: AbortSignal): Promise<string> {
+    const { made } = this;
+    const text = made?.[name] ?? (await write());
+    if (made && text.length >= LEAST_NOTES_CHARS && !signal?.aborted) made[name] = text;
+    return text;
+  }
+
+  /** The notes are in the talk now, the talk was cleared, or something in it was forgotten. */
+  drop(): void {
+    this.made = null;
+  }
+}
+
 export interface CompactionDeps {
+  /** Notes that were stopped before; kept from one try to the next. */
+  underWay?: NotesUnderWay;
   /** How many tokens a text comes to, or null when that cannot be told right now. */
   countTokens(text: string): number | null;
   /** Writes the summary; null when it could not be written (the model is busy or gone). */
@@ -402,7 +448,12 @@ export function talkLimits(
     : { full, aim };
 }
 
+/** Less than this is no summary. */
+const LEAST_NOTES_CHARS = 20;
+
 export interface Compacted {
+  /** The notes were begun in an earlier try: by now there may be more to fold. */
+  resumed?: boolean;
   items: ChatHistoryItem[];
   /** What was done: nothing, old results cut down, or exchanges folded into a summary as well. */
   did: "nothing" | "trimmed" | "summarised";
@@ -447,15 +498,18 @@ export async function compact(
   // The notes on what came before stay, so they are no part of what is won.
   const notesBefore = earlierNotes(trimmed[0]);
   const { list, rest: earlier } = takeFileList(notesBefore);
-  const split = splitForSummary(
-    trimmed,
-    excessChars + (notesBefore ? historyText(trimmed.slice(0, 2)).length : 0),
-  );
+  const underWay = deps.underWay ?? new NotesUnderWay();
+  const begun = underWay.begunIn(trimmed);
+  const split =
+    begun !== null
+      ? { old: trimmed.slice(0, begun), kept: trimmed.slice(begun) }
+      : splitForSummary(trimmed, excessChars + (notesBefore ? historyText(trimmed.slice(0, 2)).length : 0));
   const trimmedOnly: Compacted =
     trimmed === items
       ? unchanged
       : { items: trimmed, did: "trimmed", tokensBefore: before, tokensAfter: afterTrim };
   if (!split) return trimmedOnly;
+  if (begun === null) underWay.begin(split.old);
   const tails = typeof plan.notesMark === "string" ? [plan.notesMark] : (plan.notesMark ?? []);
   const folding = notesBefore ? split.old.slice(2) : split.old;
   let source = historyText(
@@ -485,15 +539,18 @@ export async function compact(
     (await deps.summarise(replaceInternalCaptain(instructions, plan.userAddress), text, signal).catch(() => null))
       ?.trim() ?? "";
   const room = Math.max(200, Math.min(MOST_NOTES, aim * NOTES_SHARE));
-  const added = (await written(withinWords(SUMMARY_INSTRUCTIONS, room * NEW_SHARE), source)).slice(0, MAX_SUMMARY_CHARS);
-  if (added.length < 20 || signal?.aborted) return trimmedOnly;
+  const added = (
+    await underWay.step("added", () => written(withinWords(SUMMARY_INSTRUCTIONS, room * NEW_SHARE), source), signal)
+  ).slice(0, MAX_SUMMARY_CHARS);
+  if (added.length < LEAST_NOTES_CHARS || signal?.aborted) return trimmedOnly;
   // An earlier summary is all that is left of what came before it. Asked to carry it over, a small
   // model left all of it out every second time, so it stays as it is and the new part comes below.
   let notes = earlier ? `${earlier}\n${added}` : added;
   if (earlier && tokensOf(notes) > room) {
-    const shorter = await written(withinWords(SHORTEN_INSTRUCTIONS, room - tokensOf(added)), earlier);
+    const shorten = (): Promise<string> => written(withinWords(SHORTEN_INSTRUCTIONS, room - tokensOf(added)), earlier);
+    const shorter = await underWay.step("shorter", shorten, signal);
     if (signal?.aborted) return trimmedOnly;
-    if (shorter.length >= 20 && shorter.length < earlier.length) notes = `${shorter}\n${added}`;
+    if (shorter.length >= LEAST_NOTES_CHARS && shorter.length < earlier.length) notes = `${shorter}\n${added}`;
     notes = newestThatFits(notes, room, tokensOf);
   }
   const roomForFiles = Math.max(FEWEST_FOR_FILES, Math.min(MOST_FOR_FILES, aim * FILES_SHARE));
@@ -502,6 +559,7 @@ export async function compact(
   return {
     items: folded,
     did: "summarised",
+    ...(begun === null ? {} : { resumed: true }),
     tokensBefore: before,
     tokensAfter: sizeOf(folded),
   };

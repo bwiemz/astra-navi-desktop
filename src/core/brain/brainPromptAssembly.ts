@@ -2,7 +2,7 @@ import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp"
 import { CausalMemoryInterventionGate } from "../causalMemoryIntervention.ts";
 import { SHARED_GROUND_MARK } from "../sharedGroundLedger.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
-import { compact, historyText } from "../compaction.ts";
+import { compact, historyText, type NotesUnderWay } from "../compaction.ts";
 import { estimateTextTokens } from "../contextFit.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
 import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../kvPrefix.ts";
@@ -331,6 +331,7 @@ export async function makeRoomInHistoryHelper(ctx: {
   getTurnsBegun: () => number;
   setMakingRoom: (ctrl: AbortController | null) => void;
   notesGiven: Set<string>;
+  notesUnderWay?: NotesUnderWay;
   getExchangeTaints: () => TurnTaintProvenance[];
   setExchangeTaints: (taints: TurnTaintProvenance[]) => void;
   getReadOutsideText: () => boolean;
@@ -360,7 +361,7 @@ export async function makeRoomInHistoryHelper(ctx: {
     }
     if (stop.signal.aborted || !ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       const historyVersionBefore = ctx.getHistoryMutationVersion?.() ?? 0;
       const history = engine.getHistory();
       const text = historyText(history);
@@ -391,6 +392,7 @@ export async function makeRoomInHistoryHelper(ctx: {
           userAddress: ctx.deps.config.value.character.userAddress,
         },
         {
+          ...(ctx.notesUnderWay ? { underWay: ctx.notesUnderWay } : {}),
           countTokens: (part) =>
             engine.countTokens(part) ?? Math.ceil(estimateTextTokens(part) * perEstimated),
           summarise: (instructions, text, signal) =>
@@ -415,6 +417,7 @@ export async function makeRoomInHistoryHelper(ctx: {
       // S-2a: Compaction strips/summarizes older `[your notes]` blocks, so clear `notesGiven`
       // so relevant memories can re-surface when a topic returns later in the conversation.
       ctx.notesGiven.clear();
+      ctx.notesUnderWay?.drop();
       // T-1: Propagate taint provenance onto compacted `[earlier]` summary exchanges so tainted
       // summaries are excised together with tainted turns on `clearContextTaintWithExcision()`.
       if (result.did === "summarised" && nextExchangeCount > 0) {
@@ -463,7 +466,7 @@ export async function makeRoomInHistoryHelper(ctx: {
           `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
         );
       }
-      break;
+      if (!result.resumed) break;
     }
     // Made smaller just now, cut to fit when his next message comes, or sent with other tools then,
     // the conversation has to be read again from there: now, not when he writes.

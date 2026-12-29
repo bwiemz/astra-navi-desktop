@@ -903,3 +903,18 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `${foundNothing ? "我刚才没有查到相关内容" : "我刚才没能查到资料"}${isFromMemory ? "，以上是凭记忆回答的" : ""}。`,
   },
 };
+
+const OF_THE_CHECK: readonly string[] = Object.values(GUARD_LINES).flatMap(({ noReceipt, unverifiedFact }) => [noReceipt, unverifiedFact]);
+
+/**
+ * A text without the check's own fixed sentences. They stand in the talk after a sentence that was
+ * taken out, and a small model wrote them itself then, below a true answer, or put them in the notes
+ * on the talk as if it had happened to him.
+ */
+export function withoutGuardLines(text: string): string {
+  let rest = text;
+  for (const line of OF_THE_CHECK) {
+    if (rest.includes(line)) rest = rest.split(line).map((part, at) => (at === 0 ? part : part.replace(/^[ \t]+/, ""))).join("");
+  }
+  return rest === text ? text : rest.trimEnd();
+}

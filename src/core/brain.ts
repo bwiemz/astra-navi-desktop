@@ -63,6 +63,7 @@ import type {
   SessionStateHandle,
 } from "./sentinelFabricSeam.ts";
 import { ClockTeller, daysAboard } from "./clock.ts";
+import { NotesUnderWay } from "./compaction.ts";
 import { disclosedKindsForTool, type CostAuditLog } from "./costAudit.ts";
 import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import type { CausalDryRunner } from "./dryRun.ts";
@@ -368,6 +369,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ offeredFewer = false;
   /** @internal */ pickedOut: string[] = [];
   /** @internal */ readonly notesGiven = new Set<string>();
+  /** @internal */ readonly notesUnderWay = new NotesUnderWay();
   /** @internal */ readonly clock = new ClockTeller();
   /** @internal */ readonly knownAddresses = new Set<string>();
   /** @internal */ readOutsideText = false;
@@ -1728,6 +1730,7 @@ export class Brain implements BrainTurnRuntime {
         this.makingRoom = ctrl;
       },
       notesGiven: this.notesGiven,
+      notesUnderWay: this.notesUnderWay,
       getExchangeTaints: () => this.exchangeTaints,
       setExchangeTaints: (taints) => {
         this.exchangeTaints = taints;

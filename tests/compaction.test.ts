@@ -5,6 +5,7 @@ import {
   EARLIER_MARK,
   historyText,
   itemText,
+  NotesUnderWay,
   OLD_RESULT_CHARS,
   splitForSummary,
   SHORTEN_INSTRUCTIONS,
@@ -391,6 +392,77 @@ describe("compact", () => {
       stop.signal,
     );
     expect(result.did).toBe("nothing");
+  });
+
+  describe("with messages that come faster than the notes are written", () => {
+    const ADDED = "Cave flicker fixed with more Lumen samples.";
+    const SHORTER = "Saved file-0.txt to file-149.txt in the home folder.";
+    const LONG_NOTES = Array.from({ length: 150 }, (_, i) => `Saved file-${i}.txt in the home folder.`).join("\n");
+    const planFor = (talk: ChatHistoryItem[]): CompactionPlan => ({ contextTokens: 3000 + count(historyText(talk)) + 500, fixedTokens: 3000 });
+
+    /** One try, stopped by his next message while the step `stoppedIn` is written. */
+    async function attempt(talk: ChatHistoryItem[], underWay: NotesUnderWay, stoppedIn?: "added" | "shorter") {
+      const stop = new AbortController();
+      const summarise = vi.fn((...[instructions]: [instructions: string, text: string]) => {
+        const step = instructions === SHORTEN_INSTRUCTIONS ? "shorter" : "added";
+        if (step === stoppedIn) stop.abort();
+        return Promise.resolve(step === "shorter" ? SHORTER : ADDED);
+      });
+      const result = await compact(talk, planFor(talk), { countTokens: count, summarise, underWay }, stop.signal);
+      return { result, steps: summarise.mock.calls.map(([instructions]) => (instructions === SHORTEN_INSTRUCTIONS ? "shorter" : "added")), read: summarise.mock.calls.map(([, text]) => text) };
+    }
+    const more = (n: number): ChatHistoryItem[] => [user(`And number ${n}? ${"what about it? ".repeat(20)}`), said(`Number ${n} is done.`)];
+
+    it("goes on with what an earlier try had written, on the same part of the talk", async () => {
+      const underWay = new NotesUnderWay();
+      const talk = [...summaryItems(LONG_NOTES), ...chatty()];
+      const first = await attempt(talk, underWay, "shorter");
+      expect(first.result.did).not.toBe("summarised");
+      expect(first.steps).toEqual(["added", "shorter"]);
+
+      const later = [...talk, ...more(1), ...more(2)];
+      const second = await attempt(later, underWay);
+      expect(second.steps).toEqual(["shorter"]);
+      expect(second.result).toMatchObject({ did: "summarised", resumed: true });
+      const [notes] = second.result.items as { text: string }[];
+      expect(notes?.text).toContain(`${SHORTER}\n${ADDED}`);
+      expect(second.result.items.slice(-4)).toEqual(later.slice(-4));
+      // What went into the notes and what stayed are the whole talk, each once.
+      const kept = second.result.items.slice(2);
+      expect(later.slice(-kept.length)).toEqual(kept);
+      const lastRead = /Answer (\d+):[^\n]*$/.exec(first.read[0]?.trim() ?? "")?.[1];
+      expect((kept[0] as { text: string }).text).toContain(`Question ${Number(lastRead) + 1}:`);
+    });
+
+    it("keeps nothing of a step that was broken off", async () => {
+      const underWay = new NotesUnderWay();
+      const talk = chatty();
+      await attempt(talk, underWay, "added");
+      expect((await attempt([...talk, ...more(1)], underWay)).steps).toEqual(["added"]);
+    });
+
+    it("reads the same part again and no more, however much was said since", async () => {
+      const underWay = new NotesUnderWay();
+      let talk = chatty();
+      const seen: string[] = [];
+      for (let n = 0; n < 6; n += 1) {
+        seen.push((await attempt(talk, underWay, "added")).read[0] ?? "");
+        talk = [...talk, ...more(n), ...more(n + 100)];
+      }
+      expect(new Set(seen).size).toBe(1);
+    });
+
+    it("begins anew where the talk was changed, cleared or something in it forgotten", async () => {
+      const talk = [...summaryItems(LONG_NOTES), ...chatty()];
+      const changed = [...summaryItems(LONG_NOTES), user("Something else."), said("Yes."), ...chatty().slice(2)];
+      const underWay = new NotesUnderWay();
+      await attempt(talk, underWay, "shorter");
+      expect((await attempt(changed, underWay)).steps).toEqual(["added", "shorter"]);
+      const dropped = new NotesUnderWay();
+      await attempt(talk, dropped, "shorter");
+      dropped.drop();
+      expect((await attempt(talk, dropped)).steps).toEqual(["added", "shorter"]);
+    });
   });
 
   it("estimates sizes when there is no model to count with", async () => {
