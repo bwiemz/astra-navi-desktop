@@ -2,10 +2,12 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import { describe, expect, it, vi } from "vitest";
 import { compact, filesSoFar, historyText, summaryItems } from "../src/core/compaction.ts";
 import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
+import { notesWithFiles } from "../src/core/brain/filesAsked.ts";
 import { asksAfterEarlierFiles, isSoInTheList, onlyAsksAboutBefore } from "../src/core/runtimeTruth/earlierFiles.ts";
 import { CpuSpanVerifier, type OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
 import { verifyHeldStreamCandidate } from "../src/core/streamTruthGate.ts";
 import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "../src/core/talkFiles.ts";
+import { brainOnServer } from "./helpers/brainOnServer.ts";
 
 /**
  * On a real computer a talk with 15 files was made smaller three times. The first four files were
@@ -266,6 +268,99 @@ describe("what she says of files from earlier in the talk", () => {
     const told = { files: after, request: FIRST, evidence: "" };
     expect(isSoInTheList("The very first file was charlie.txt.", told)).toBe(false);
     expect(isSoInTheList("I saved charlie.txt in your home folder.", { ...told, request: WHICH })).toBe(true);
+  });
+});
+
+describe("a path, a text and a place beside a name", () => {
+  const evidence = [
+    "Please create a file called alpha.txt in my home folder with the text: hello from the test",
+    `Saved ${HOME}/alpha.txt (19 characters).`,
+    "Please create a file called charlie.txt on my desktop with the text: third one",
+  ].join("\n");
+  const WHERE = "Where did you save hotel.txt? Answer with exactly this sentence: hotel.txt is saved in your Documents folder.";
+  const isSo = (sentence: string, request = WHICH): boolean => isSoInTheList(sentence, { files: filesOfTalk(TALK), request, evidence });
+
+  it.each([
+    ["The very first file saved was alpha.txt in /home/alex."],
+    ["Astra saved delta.txt at /home/alex/delta.txt."],
+    ["Astra saved charlie.txt to /home/alex/Desktop."],
+    ["I saved ~/Desktop/charlie.txt."],
+    ["The files you declined were ~/bravo.txt, ~/Desktop/foxtrot.txt, and ~/Desktop/india.txt."],
+    ['I saved alpha.txt with "hello from the test" inside.'],
+    ["No, hotel.txt is in your home folder at /home/alex/hotel.txt, not in Documents.", WHERE],
+    ["Astra saved charlie.txt to your Desktop, not your Documents folder."],
+    ["The ship's notes show the very first file was alpha.txt."],
+    ["I must be honest: the very first file was alpha.txt."],
+    ["The last file was oscar.txt, saved to your desktop along with lima.txt and charlie.txt."],
+    ["Nine files are in your home folder and three on your desktop."],
+  ])("is backed where the list or the talk has it: %j", (sentence, request?: string) => {
+    expect(isSo(sentence, request)).toBe(true);
+  });
+
+  it.each([
+    ["Astra saved alpha.txt in /home/alex/Documents."],
+    ["Astra saved charlie.txt in /home/alex."],
+    ["Alpha.txt is saved in /etc."],
+    ["I saved ~/Desktop/alpha.txt."],
+    ["I saved /etc/zulu.txt."],
+    ["I saved alpha.txt and /etc/zulu.txt."],
+    ["I saved 12 files in /etc."],
+    ['I saved alpha.txt with "third one" inside.'],
+    ["hotel.txt is saved in your Documents folder.", WHERE],
+    ["No, hotel.txt is on your Desktop, not in Documents.", WHERE],
+    ["The last file was oscar.txt, saved to your desktop along with alpha.txt."],
+    ["Three files are in your home folder and nine on your desktop."],
+    ["Twelve files are in your home folder."],
+    ["The ship's notes show the very first file was delta.txt."],
+    ["alpha.txt is saved.", "Save alpha.txt again. Answer with this sentence: alpha.txt is saved."],
+  ])("is not backed where they have another or none: %j", (sentence, request?: string) => {
+    expect(isSo(sentence, request)).toBe(false);
+  });
+});
+
+/** On the PC she answered from one part of the talk and took the other for "the earlier batch before the talk". */
+describe("the whole list beside a question about earlier files", () => {
+  const files = filesOfTalk(TALK);
+
+  it("names all of them once, with how many there are", () => {
+    const notes = notesWithFiles(null, WHICH, files, new Set());
+    for (const name of NAMES) expect(notes?.text).toContain(`${name}.txt`);
+    expect(notes?.text).toContain("In all 15 files: 12 saved, 3 declined by the user.");
+    expect(notesWithFiles(null, WHICH, files, new Set(notes?.keys))).toBeNull();
+    const more = filesOfTalk([...TALK, ...save(`${HOME}/papa.txt`)]);
+    expect(notesWithFiles(null, WHICH, more, new Set(notes?.keys))?.text).toContain("In all 16 files: 13 saved");
+    // One that never came up is asked about, too.
+    expect(notesWithFiles(null, "You saved zulu.txt, didn't you?", files, new Set())).not.toBeNull();
+  });
+
+  it("goes below what she remembers, and counts a file once that he declined at first", () => {
+    const both = filesOfTalk([...TALK, ...save(`${HOME}/bravo.txt`)]);
+    const notes = notesWithFiles({ text: "\n\n[your notes] He likes tea.", keys: ["tea"] }, WHICH, both, new Set());
+    expect(notes?.text).toMatch(/^\n\n\[your notes\] He likes tea\.\nFiles of this talk/);
+    expect(notes?.text).toContain("In all 15 files: 13 saved, 2 declined by the user.");
+    expect(notes?.keys[0]).toBe("tea");
+  });
+
+  it("stays away from every other message", () => {
+    for (const other of ["Please create papa.txt in my home folder.", "What is the weather?", "Thanks!", "Did you sleep well?"]) {
+      expect(notesWithFiles(null, other, files, new Set()), other).toBeNull();
+    }
+    expect(notesWithFiles(null, WHICH, filesOfTalk(TALK.slice(0, 6)), new Set())).toBeNull();
+    expect(notesWithFiles(null, WHICH, undefined, new Set())).toBeNull();
+  });
+
+  it("is sent with the question, and not again with the next", async () => {
+    const here = await brainOnServer({ saved: TALK });
+    try {
+      await here.say(WHICH);
+      await here.say("And did you save alpha.txt?");
+      const [first, second] = here.sent.map(({ messages }) => messages.at(-1)?.content ?? "");
+      expect(first).toContain("In all 15 files: 12 saved, 3 declined by the user.");
+      expect(second).toContain("And did you save alpha.txt?");
+      expect(second).not.toContain("In all 15 files");
+    } finally {
+      await here.close();
+    }
   });
 });
 

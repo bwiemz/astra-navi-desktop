@@ -7,6 +7,7 @@ import {
 } from "./characterState.ts";
 import type { ParalinguisticCue, PostureHint } from "./multimodal.ts";
 import { findStreamingSentenceEnd, isPotentialClaimTriggerToken } from "./runtimeTruth.ts";
+import { withoutSaidAgain } from "./saidAgain.ts";
 
 /**
  * Synchronous pre-emission sentence verifier invoked at each complete sentence/line boundary
@@ -378,6 +379,9 @@ export class MoodStream {
   private watched = "";
   /** A thought was just dropped and nothing of the reply proper has followed it yet. */
   private afterThought = false;
+  /** Shown since the last call, and the sentences of this reply that stood before a call. */
+  private shownNow = "";
+  private readonly said = new Set<string>();
   /** Matches one of the app's own marks at the start of a line, with what may come before it. */
   private readonly sideLine: RegExp | null;
   private readonly longestSideMark: number;
@@ -686,6 +690,15 @@ export class MoodStream {
   commitHeldStepBoundary(): void {
     if (!this.holdingForVerification) return;
     this.drainHeld();
+    const committed = this.bufferedText.slice(0, this.committedBufferedTextLen);
+    const stretch = this.bufferedText.slice(this.committedBufferedTextLen);
+    const fresh = withoutSaidAgain(stretch, this.said);
+    if (fresh !== stretch) {
+      this.bufferedText = committed + fresh;
+      this.tookOutLine = true;
+    }
+    // The next step may begin with a thought again, also where its call gave no sign of itself.
+    this.watching = true;
     this.committedBufferedTextLen = this.bufferedText.length;
     this.committedMoodsLen = this.bufferedMoods.length;
     this.committedPosturesLen = this.bufferedPostures.length;
@@ -748,6 +761,8 @@ export class MoodStream {
     this.inlineBuf = "";
     this.lastEmittedChar = "";
     this.trimNextSpace = false;
+    this.shownNow = "";
+    this.said.clear();
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
     this.currentSentencePrefix = "";
@@ -770,6 +785,8 @@ export class MoodStream {
     if (this.sentenceVerifier !== null && !this.holdingForVerification) {
       this.drainSentenceGate(true);
     }
+    withoutSaidAgain(this.shownNow, this.said);
+    this.shownNow = "";
     this.watching = true;
     this.atStart = true;
   }
@@ -1070,6 +1087,11 @@ export class MoodStream {
     this.deliverScreened(all.slice(0, all.length - this.lineEnds.length));
   }
 
+  private show(text: string): void {
+    this.shownNow += text;
+    this.sink.text(text);
+  }
+
   private ensureFallbackMoodBeforeText(text: string): void {
     if (this.singleMoodPerTurn && !this.turnMoodEmitted && text.trim().length > 0) {
       this.sink.mood("neutral");
@@ -1156,7 +1178,7 @@ export class MoodStream {
           this.flushPendingSentenceMeta();
           this.ensureFallbackMoodBeforeText(safeChunk);
           this.emittedAnything = true;
-          this.sink.text(safeChunk);
+          this.show(safeChunk);
         }
         if (safeAdvance.triggerFound) {
           this.sentenceHoldActive = true;
@@ -1169,7 +1191,7 @@ export class MoodStream {
             this.flushPendingSentenceMeta();
             this.ensureFallbackMoodBeforeText(tail);
             this.emittedAnything = true;
-            this.sink.text(tail);
+            this.show(tail);
           }
           break;
         }
@@ -1190,7 +1212,7 @@ export class MoodStream {
       this.flushPendingSentenceMeta();
       this.ensureFallbackMoodBeforeText(segment);
       this.emittedAnything = true;
-      this.sink.text(segment);
+      this.show(segment);
     }
     if (final) {
       this.flushPendingSentenceMeta();
@@ -1266,7 +1288,7 @@ export class MoodStream {
     this.ensureFallbackMoodBeforeText(out);
     this.emittedAnything = true;
     this.lastEmittedChar = out[out.length - 1] ?? "";
-    this.sink.text(out);
+    this.show(out);
   }
 
   private drain(final: boolean): void {

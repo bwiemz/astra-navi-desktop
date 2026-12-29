@@ -29,14 +29,37 @@ const ASKS_RE =
 /** "You saved it in my home folder, didn't you?", "The very first file you saved was echo.txt, right?" */
 const CHECKS_WITH_HER_RE = /^(?:\W|(?:and|so|but|ok|okay|wait|hm+|then|astra|captain|und|also|aber|et|donc|y|entonces)\b)*(?:you|we|i|the|that|it|my|du|wir|ich|der|die|das|tu|vous|nous|je|j'|le|la|el|los|has|he)\b.*\?\s*$/iu;
 
+/** "Answer with exactly this sentence: a.txt is saved in your Documents folder." asks for no saving. */
+const GIVES_HER_THE_WORDS_RE = /^\W*(?:(?:and|please|just|bitte|und)\s+)*(?:answer|reply|respond|say|repeat|antworte|sag|réponds|dis|responde|di)\b[^:]{0,80}:/iu;
+
 /** Whether his message only asks about what was before: then no sentence of the answer tells of a deed of now. */
 export function onlyAsksAboutBefore(request: string): boolean {
   const said = normalizeTextForTruthChecks(request.slice(0, MAX_READ)).split(/(?<=[.!?])\s+|(?<=[。！？])|\n+/).filter((one) => /[\p{L}\p{N}]/u.test(one));
   const asksAbout = (one: string): boolean => LOOKS_BACK_RE.test(one) && (ASKS_RE.test(one) || CHECKS_WITH_HER_RE.test(one));
-  return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || asksAbout(one));
+  return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || asksAbout(one) || GIVES_HER_THE_WORDS_RE.test(one));
 }
 
 const OF_FILES_RE = /\b(?:files?|documents?|notes?\s+files?|datei(?:en)?|dokumente?|fichiers?|archivos?|ficheros?)\b|ファイル|文件|档案/iu;
+
+/** "What did I say no to?", "List all files from this talk.", "¿Qué archivos guardaste?" */
+const ASKS_FOR_ALL_RE = new RegExp(
+  [
+    String.raw`\bwhat\s+(?:did|have)\s+(?:i|we|you)\s+(?:say\s+no\s+to|said\s+no\s+to|decline|declined|refuse|refused|turn(?:ed)?\s+down|done?\s+(?:so\s+far|today|in\s+this\s+(?:talk|chat|conversation|session)))\b`,
+    String.raw`\bwhich\s+(?:ones?|of\s+them)\s+(?:did|have)\s+(?:i|we|you)\b`,
+    String.raw`\b(?:files?|documents?)\s+(?:from|of|in|during)\s+(?:this|our|the)\s+(?:whole\s+)?(?:talk|chat|conversation|session)\b|\bhow\s+many\s+files\s+(?:are|were)\s+there\b`,
+    String.raw`\bqu[ée]\s+archivos\s+(?:has\s+)?(?:guard|cre)|\bwas\s+habe\s+ich\s+abgelehnt\b|\bqu'ai-je\s+refusé`,
+    "ファイルを(?:保存|作成|作り|作っ)|(?:保存|创建|建立)了(?:哪|多少|几)[^？?]{0,6}(?:文件|档案)",
+  ].join("|"),
+  "iu",
+);
+
+/** Whether his message asks about files that came up before, also about one that never did. */
+export function asksAboutFiles(request: string, files: TalkFiles): boolean {
+  if (files.files.length === 0) return false;
+  const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ));
+  if (onlyAsksAboutBefore(request) && (namesIn(asked).length > 0 || OF_FILES_RE.test(asked))) return true;
+  return ASKS_FOR_ALL_RE.test(asked) && /[?？]|^\W*(?:list|show|name|give|tell)\b/i.test(asked);
+}
 
 /** Whether his message asks after files of this talk that the app has in its list, and for nothing else. */
 export function asksAfterEarlierFiles(request: string, files: TalkFiles | undefined): boolean {
@@ -77,6 +100,32 @@ const placesIn = (text: string): string[] => [
   ...new Set([...placesSaidIn(text), ...PLACES_IN_SHORT.filter(([re]) => re.test(text)).map(([, place]) => place)]),
 ];
 
+const PATH_RE = /(?<![\p{L}\p{N}\\/~])(?:~|[a-z]:)?[\\/][^\s,;:)"'`*|]*|(?<![\p{L}\p{N}])~(?=[\s,;.)]|$)/giu;
+
+/** A path in a text, written so that it can be compared, and where it stands. */
+function pathsIn(text: string): { path: string; at: number }[] {
+  return [...text.matchAll(PATH_RE)].flatMap(({ 0: said, index: at }) => {
+    // "a.txt / b.txt" holds no path, "in /" does.
+    if (said === "/" && !/\b(?:in|to|at|under)\s+$/i.test(text.slice(0, at))) return [];
+    const path = said.replace(/[.!?]+$/, "");
+    return [{ path: path === "/" || path === "~" ? path : normalizePathTarget(path).replace(/(?<=.)\/$/, ""), at }];
+  });
+}
+/** The files that are named, also where only a whole path names one. */
+function filesIn(text: string): string[] {
+  const inPaths = pathsIn(text).map(({ path }) => nameOfFile(path).toLowerCase());
+  return [...new Set([...namesIn(text), ...inPaths.filter((name) => /\.[a-z][a-z0-9]{0,4}$/.test(name))])];
+}
+const withoutPaths = (text: string): string => text.replace(PATH_RE, " ");
+
+/** Whether `real`, of the app's list, is the path that was said, also where that begins with "~". */
+function isThePath(real: string, said: string): boolean {
+  if (real === said || (said === "/" && real === "")) return true;
+  if (!said.startsWith("~")) return false;
+  const below = said.slice(1);
+  return real.endsWith(below) && isAt("home", real.slice(0, real.length - below.length));
+}
+
 const COUNTS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(" ");
 const ORDINALS: readonly (readonly [RegExp, number])[] = [
   [/\b(?:first|erste[nrs]?|premi[eè]re?|primer[ao]?)\b|最初|第一/iu, 0],
@@ -113,18 +162,36 @@ const namesAPlace = (rest: string): boolean => (rest.match(/\p{L}+/gu) ?? []).so
 
 /** Whether each word is known for what it says; nothing is asked of Japanese and Chinese ones. */
 function saysNoMore(rest: string): boolean {
-  const words = rest.toLowerCase().replace(/(?:~|\b[a-z]:)?[\\/][^\s,;)]*/g, " ").match(/\p{Script=Latin}[\p{Script=Latin}\p{M}]*(?:'\p{Script=Latin}+)?/gu) ?? [];
+  const words = withoutPaths(rest.toLowerCase()).match(/\p{Script=Latin}[\p{Script=Latin}\p{M}]*(?:'\p{Script=Latin}+)?/gu) ?? [];
   const isKnown = (word: string): boolean =>
     PLAIN_WORDS.has(word) || PLAIN_WORDS.has(word.replace(/^(?:[dljnst]|qu)'/, "")) || PLACE_WORD_RE.test(word) || COUNTS.includes(word) ||
     [SAVED_RE, DECLINED_RE, ASKED_RE, OTHER_ORDINAL_RE, ...ORDINALS.map(([re]) => re)].some((re) => re.test(word)) || /^(?:said|say|saying|told|came|up|mentioned)$/.test(word);
   return words.every(isKnown);
 }
 
+/** What may stand beside a text in quotes that is known to be the one of the file. */
+const OF_A_TEXT_RE = /\b(?:with|containing|contains|inside|reading|says|text|contents?|words?|mit|dem|text|inhalt|avec|texte|contenu|con|texto|contenido)\b/giu;
+
+/** Whether the talk has these words together with one of the names: in one line, or in the line after it. */
+function isTextOf(names: readonly string[], quote: string, evidence: string): boolean {
+  const lines = evidence.split("\n");
+  const letters = lettersOf(quote);
+  return lines.some((line, at) => {
+    if (letters === "" || !lettersOf(line).includes(letters)) return false;
+    const told = namesIn(line);
+    return names.length === 0 || (told.length > 0 ? told : namesIn(lines[at - 1] ?? "")).some((name) => names.includes(name));
+  });
+}
+
 /** "Only alpha.txt", "the files I saved were …": the names are all there are. */
 const NAMES_ALL_RE =
   /\b(?:only|just|all|every|everything|nur|alle|seul(?:e|s|ement)?|tous|toutes|solo|todos|todas)\b|\bthe\s+(?:\p{L}+\s+){0,3}(?:files|ones)\b[^:]*\b(?:were|are)\b|\bdie\s+(?:\p{L}+\s+){0,3}dateien\b[^:]*\b(?:waren|sind)\b/iu;
 /** "…, not delta.txt", "…, not in Documents". */
-const NOT_THE_OTHER_RE = /,?\s+(?:and\s+)?(?:not|nicht|pas|no)\s+((?:in|on|im|auf|dans|sur|en)\s+(?:(?:your|the|my|deine[mnr]|dem|ton|ta|le|tu|el|la)\s+)?)?(?=\S+(?:\s+(?:folder|desktop|directory|ordner|dossier|carpeta))?\s*[.!]?\s*$)/iu;
+const NOT_THE_OTHER_RE = /(?<!\b(?:said|say|saying)),?\s+(?:and\s+)?(?:not|nicht|pas|no)\s+((?:(?:in|on|to|im|auf|dans|sur|en)\s+)?(?:(?:your|the|my|deine[mnr]|dem|ton|ta|le|tu|el|la)\s+)?)(?=\S+(?:\s+(?:folder|desktop|directory|ordner|dossier|carpeta))?\s*[.!]?\s*$)/iu;
+const TOGETHER_RE = /\b(?:along|together)\s+with\b/gi;
+const ALONG_WITH_RE = /^(.+?),\s+((?:which\s+(?:is|was)\s+)?(?:saved|created|written|made)\b.*\b(?:along|together)\s+with\b.*)$/i;
+/** What only leads up to the sentence. */
+const LEADS_UP_RE = /^\W*(?:(?:according\s+to|from)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list)\s*,|(?:the\s+ship's|the|my)\s+(?:notes|records?|list)\s+(?:shows?|says?)(?:\s+that)?\b|(?:i|astra)\s+(?:must|has\s+to|have\s+to|should)\s+be\s+honest\s*[:,\u2013\u2014-])\s*/iu;
 const NAME_STOOD = " \uE000 ";
 const RANGE_RE = /\uE000\s*(?:(?:up\s+)?to|until|through|bis|à|jusqu'à|hasta|a|[-\u2013\u2014])\s*\uE000/iu;
 const ONLY_NOT_RE = /^\W*(?:not|nicht|pas|no)\b\W*(?:(?:and|or|und|oder|et|ou|y|o)\b\W*)*$/iu;
@@ -172,10 +239,19 @@ const every = (re: RegExp): RegExp => new RegExp(re.source, `${re.flags}g`);
  * A clause without a name: how many there are, the line above the list, or "and you said no to it"
  * after the names that `before` holds, clause by clause.
  */
-function isCountSo(clause: string, { files, folders }: EarlierFilesTold, before: readonly (readonly string[])[]): boolean {
+function isCountSo(clause: string, told: EarlierFilesTold, before: readonly (readonly string[])[]): boolean {
+  const { files, folders } = told;
   if (!saysNoMore(clause) || CHANGED_RE.test(clause)) return false;
+  // The list says nothing on a folder of another name; what is there is asked for by the name of a file.
+  if (pathsIn(clause).length > 0) return false;
   const places = placesIn(clause);
-  if (places.length > 1 || (places.length === 0 && /\p{L}/u.test(clause) && namesAPlace(clause))) return false;
+  if (places.length > 1) {
+    // "Seven files are in your home folder and five on your desktop."
+    const starts = countsIn(clause).map(({ at }) => at);
+    const parts = starts.map((at, index) => clause.slice(index === 0 ? 0 : at, starts[index + 1]));
+    return parts.length === places.length && parts.every((part) => placesIn(part).length === 1 && isCountSo(part, told, before));
+  }
+  if (places.length === 0 && namesAPlace(clause)) return false;
   const [isSaved, isDeclined] = [SAVED_RE.test(clause), DECLINED_RE.test(clause)];
   const counts = countsIn(clause);
   const isKnownInFull = files.isWhole && files.leftOut === 0;
@@ -207,7 +283,8 @@ function isCountSo(clause: string, { files, folders }: EarlierFilesTold, before:
   return counts.every(({ count, at }) => {
     if (OF_ALL_RE.test(clause.slice(0, at))) return count === there.length;
     const deed = comesFirst ? deeds.find((one) => one.at > at) : deeds.findLast((one) => one.at < at);
-    return count === (deed?.count ?? there.length);
+    // "Seven files are in your home folder" means those that were saved.
+    return count === (deed?.count ?? (places.length > 0 ? there.filter(wasSaved) : there).length);
   });
 }
 
@@ -219,20 +296,25 @@ function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonl
     const said = clause.slice(0, denied.index);
     const other = clause.slice(denied.index + denied[0].length);
     if (!isClauseSo(said, told, [])) return false;
-    const [name, ...more] = namesIn(said);
-    const [instead] = namesIn(other);
+    const [name, ...more] = filesIn(said);
+    const [instead] = filesIn(other);
     if (name === undefined || more.some((one) => one !== name)) return false;
     // The same said of the other one has to be false.
     if (instead !== undefined) return !isClauseSo(said.toLowerCase().replaceAll(name, instead), told, []);
-    const elsewhere = placesIn(`${denied[1] ?? "in "}${other}`);
-    const there = placesIn(said);
-    return there.length > 0 && elsewhere.length > 0 && !elsewhere.some((place) => there.includes(place));
+    const elsewhere = placesIn(`${/^(?:in|on|to|im|auf|dans|sur|en)\s/i.test(denied[1] ?? "") ? "" : "in "}${denied[1] ?? ""}${other}`);
+    const folderNow = files.files.filter((file) => wasSaved(file) && nameOfFile(file.path).toLowerCase() === name).map((file) => folderOf(normalizePathTarget(file.path)));
+    return elsewhere.length > 0 && folderNow.length > 0 && !folderNow.some((folder) => elsewhere.some((place) => isAt(place, folder, folders)));
   }
-  const names = [...new Set(namesIn(clause))];
+  // "The last file was o.txt, saved to your desktop along with l.txt": two things in one.
+  const [, first = "", more = ""] = ALONG_WITH_RE.exec(clause) ?? [];
+  if (more !== "") return isClauseSo(first, told, namedBefore) && isClauseSo(`${filesIn(first).at(-1) ?? ""} ${more.replace(TOGETHER_RE, "and")}`, told, namedBefore);
+  const names = filesIn(clause);
   let rest = clause.toLowerCase();
   for (const [quote] of clause.matchAll(QUOTED_RE)) {
-    if (!names.some((name) => lettersOf(name) === lettersOf(quote)) && !lettersOf(evidence).includes(lettersOf(quote))) return false;
+    const isName = names.some((name) => lettersOf(name) === lettersOf(quote));
+    if (!isName && !isTextOf(names, quote, evidence)) return false;
     rest = rest.replace(quote.toLowerCase(), " ");
+    if (!isName) rest = rest.replace(OF_A_TEXT_RE, " ");
   }
   for (const name of names) rest = rest.replaceAll(name, NAME_STOOD);
   // "From alpha.txt to oscar.txt" means those between them too.
@@ -249,27 +331,37 @@ function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonl
   if (!saysNoMore(rest)) return false;
   if (DENIES_RE.test(rest) && !DECLINED_RE.test(rest)) return false;
   // A place that is named and not understood.
-  if (placesIn(clause).length === 0 && namesAPlace(rest)) return false;
+  const words = withoutPaths(clause);
+  if (placesIn(words).length === 0 && namesAPlace(withoutPaths(rest))) return false;
   if ([...rest.matchAll(ANOTHER_DEED_RE)].length > 0 || CHANGED_RE.test(rest)) return false;
-  const placesOfAll = placesIn(clause);
+  const placesOfAll = placesIn(words);
+  const paths = pathsIn(clause);
   const hasOrder = ORDINALS.some(([re]) => re.test(rest)) || OTHER_ORDINAL_RE.test(rest);
   const isOfTheAsking = !SAVED_RE.test(rest) && (ASKED_RE.test(rest) || (hasOrder && placesOfAll.length === 0));
   const isSaid = DECLINED_RE.test(rest) ? missingAsSaidIn(rest) : isOfTheAsking ? () => true : wasSaved;
   const lower = clause.toLowerCase();
   const starts = names.map((name) => lower.indexOf(name));
-  const before = placesIn(clause.slice(0, Math.min(...starts)));
+  const firstName = Math.min(...starts);
+  const before = placesIn(withoutPaths(clause.slice(0, firstName)));
+  const isOfAFile = (path: string): boolean => names.includes(nameOfFile(path).toLowerCase());
   const areThere = names.every((name, at) => {
     const next = Math.min(...starts.filter((start) => start > (starts[at] ?? 0)), clause.length);
-    const own = placesIn(clause.slice(starts[at], next));
+    const own = placesIn(withoutPaths(clause.slice(starts[at], next)));
+    const ownPaths = paths.filter((one) => (isOfAFile(one.path) ? nameOfFile(one.path).toLowerCase() === name : one.at > (starts[at] ?? 0) && one.at < next));
+    const pathsToo = ownPaths.length > 0 ? ownPaths : paths.filter((one) => one.at < firstName && !isOfAFile(one.path));
     const places = own.length > 0 ? own : before.length > 0 ? before : placesOfAll;
     return files.files.some((file) => {
       if (nameOfFile(file.path).toLowerCase() !== name || !isSaid(file)) return false;
-      const folder = folderOf(normalizePathTarget(file.path));
-      return places.length === 0 || places.some((place) => isAt(place, folder, folders));
+      const path = normalizePathTarget(file.path);
+      const folder = folderOf(path);
+      return (
+        pathsToo.every((one) => isThePath(isOfAFile(one.path) ? path : folder, one.path)) &&
+        (places.length === 0 || places.some((place) => isAt(place, folder, folders)))
+      );
     });
   });
   if (!areThere) return false;
-  const numbers = numbersIn(rest.replace(/\/[^\s,;)]*/g, " "));
+  const numbers = numbersIn(withoutPaths(rest));
   if (numbers.some((count) => count !== names.length)) return false;
   const areAll = files.isWhole && files.leftOut === 0 && files.files.filter(isSaid).length === names.length;
   if (!areAll && !hasOrder && NAMES_ALL_RE.test(rest)) return false;
@@ -279,15 +371,15 @@ function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonl
 /** Whether all that a sentence tells of the files of this talk stands in the app's list of them. */
 export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   if (told.files.files.length === 0 || !onlyAsksAboutBefore(told.request)) return false;
-  const sentence = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "");
+  const sentence = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "");
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
-  const isOfTheList = namesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence);
+  const isOfTheList = filesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence) || (OF_FILES_RE.test(sentence) && placesIn(sentence).length > 0);
   if (!isOfTheList) return false;
   const before: string[][] = [];
   return sentence.split(NEXT_CLAUSE_RE).every((clause) => {
     if (!clause || !/[\p{L}\p{N}]/u.test(clause)) return true;
     const isSo = isClauseSo(clause, told, before);
-    const names = namesIn(clause);
+    const names = filesIn(clause);
     if (names.length > 0) before.push(names);
     return isSo;
   });

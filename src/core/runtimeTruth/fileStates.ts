@@ -4,7 +4,7 @@ import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthC
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import type { MovedFile } from "./movedFiles.ts";
 import { backedByItsWords, onlyLooked } from "./receiptMatching.ts";
-import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, normalizePathTarget } from "./receiptTargets.ts";
+import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, nameWithoutFolder, normalizePathTarget } from "./receiptTargets.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
 
 /**
@@ -114,6 +114,23 @@ export function isAt(place: string, folder: string, usual: UsualFolders = {}): b
   return folder.split("/").some((part) => onDisk.includes(part));
 }
 
+const AT_THE_TOP_RE = /\broot\b|\btop\s+of\s+(?:the|my)\s+(?:disk|drive)\b|(?:^|\s)(?:[a-z]:)?[\\/](?=[\s.,;!?]|$)/i;
+
+/**
+ * What she is told when she passes "/a.txt", which he did not write: she put the mark before a name
+ * alone, and he was asked for a file at the top of the disk, where nothing can be saved.
+ */
+function savesAtTheTop(given: string, home: string | undefined, request: string, usual: UsualFolders): string | undefined {
+  const name = nameWithoutFolder(given);
+  if (name === undefined || name === given.trim() || request === "") return undefined;
+  const wish = request.slice(0, MAX_READ).toLowerCase();
+  if (wish.includes(given.trim().toLowerCase()) || AT_THE_TOP_RE.test(wish)) return undefined;
+  const [place] = placesSaidIn(request);
+  const wished = place === "home" ? home : usual[place as keyof UsualFolders];
+  const meant = wished ? `with "${join(wished, name)}"` : `with the whole path that Captain wants, or with "${name}" for your own folder`;
+  return `That failed: nothing was saved. "${given.trim()}" is at the top of the disk, which Captain did not ask for. Call this again ${meant}.`;
+}
+
 /**
  * What she is told when she passes a bare file name, which lands in her own folder (`path`), though
  * he named another place ("in my home folder"). Undefined where the file goes where he wants it.
@@ -125,6 +142,8 @@ export function savesElsewhere(
   request: string,
   usual: UsualFolders = {},
 ): string | undefined {
+  const atTheTop = savesAtTheTop(given, home, request, usual);
+  if (atTheTop !== undefined) return atTheTop;
   if (/[\\/~:]/.test(given) || request === "" || !home) return undefined;
   const folder = folderOf(normalizePathTarget(path));
   const missed = placesSaidIn(request).find((place) => (place === "home" ? folder !== normalizePathTarget(home) : !isAt(place, folder, usual)));
@@ -204,6 +223,9 @@ function hasShortText(receipt: VerifiedToolReceipt): boolean {
   return chars !== undefined && Number(chars) <= 400;
 }
 
+/** "a.txt is in your Documents folder and I can't confirm …": the first half of it is a claim. */
+const DENIES_NEXT_RE = /,?\s+(?:and|but)\s+I\s+(?:can't|cannot|can\s+not|could\s+not|couldn't|did\s+not|didn't)\b.*$/i;
+
 /** What a sentence tells of a file, held against the calls of the turn. Undefined where it tells nothing that they decide. */
 export function fileVerdict(said: string, told: FileTold): FileVerdict | undefined {
   const movesDone = told.receipts.flatMap((r) => (r.postConditionStatus === "verified" ? (r.moves ?? []) : []));
@@ -212,7 +234,11 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
   const denied = endsAsQuestion(sentence) ? undefined : deniedWhereItIs(sentence, moved, told.folders);
   if (denied !== undefined && sentence.toLowerCase().includes(denied)) return { is: "different", name: denied, what: "place" };
   const unquoted = sentence.replace(QUOTED_RE, " ");
-  if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) return undefined;
+  if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) {
+    const first = sentence.replace(DENIES_NEXT_RE, "");
+    const verdict = first === sentence ? undefined : fileVerdict(first, told);
+    return verdict?.is === "different" ? verdict : undefined;
+  }
   const worked = told.receipts.filter((r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true);
   const wrote = worked.filter(writesFiles);
   const lower = sentence.toLowerCase();

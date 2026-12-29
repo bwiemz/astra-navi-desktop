@@ -9,6 +9,7 @@ import {
   extractServiceCommandsFromShell,
   hasDirectoryPrefix,
   isAbsolutePathTarget,
+  nameWithoutFolder,
   normalizePathTarget,
   normalizeTargetToken,
 } from "./receiptTargets.ts";
@@ -505,8 +506,8 @@ function putsRight(later: VerifiedToolReceipt, failed: VerifiedToolReceipt): boo
   if (!WRITES_WHOLE_FILE_RE.test(failed.tool)) return false;
   const now = later.filePaths ?? [];
   const names = now.map((path) => path.slice(path.lastIndexOf("/") + 1));
-  // Of `a/notes.txt` and `b/notes.txt`, one is not the other. A name alone may be either.
-  return (failed.filePaths ?? []).some((path) => (path.includes("/") ? now.includes(path) : names.includes(path)));
+  // Of `a/notes.txt` and `b/notes.txt`, one is not the other. A name alone, or right on the disk, may be either.
+  return (failed.filePaths ?? []).some((path) => now.includes(path) || names.includes(nameWithoutFolder(path) ?? ""));
 }
 
 /**

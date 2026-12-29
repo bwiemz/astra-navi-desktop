@@ -4,6 +4,7 @@ import { replaceInternalCaptain } from "./characterLayer.ts";
 import { EARLIER_MARK, estimateTextTokens } from "./contextFit.ts";
 import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.ts";
 import { withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { nameWithoutFolder } from "./runtimeTruth/receiptTargets.ts";
 import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "./talkFiles.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
 
@@ -190,16 +191,15 @@ function pathOf(params: unknown): string {
  */
 function wasPutRight(failed: Call, later: readonly Call[]): boolean {
   if (!cameToNothing(failed.result) || /^\s*The user said no\b/.test(String(failed.result))) return false;
-  const path = pathOf(failed.params);
+  const name = nameWithoutFolder(pathOf(failed.params));
   return later.some(
     (call) =>
       call.name === failed.name &&
       !cameToNothing(call.result) &&
       (JSON.stringify(call.params) === JSON.stringify(failed.params) ||
         (SAVES_A_FILE_RE.test(call.name) &&
-          path !== "" &&
-          !path.includes("/") &&
-          pathOf(call.params).endsWith(`/${path}`))),
+          name !== undefined &&
+          pathOf(call.params).endsWith(`/${name}`))),
   );
 }
 

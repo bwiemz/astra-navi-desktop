@@ -196,6 +196,26 @@ describe("what is said without a look, a receipt or against the evidence", () =>
     );
   });
 
+  it("leaves an explanation alone, and holds a claim about his computer against what is known", () => {
+    const nothing = new TurnEvidence("", []);
+    const isClaim = (said: string, request: string): boolean => whatItMayDeny(said, nothing, request, false) !== undefined;
+    const RAM = "RAM (Random Access Memory) is volatile computer memory that stores data the CPU needs quick access to while the system is running.";
+    for (const request of ["What is RAM? Answer in one sentence.", "Tell me about RAM.", "What's RAM?", "Define RAM briefly."]) {
+      expect(isClaim(RAM, request), request).toBe(false);
+    }
+    expect(isClaim("Updates are held back when the disk is full.", "Tell me about updates.")).toBe(false);
+    for (const [said, request] of [
+      ["The system is running fine.", "How is it going?"],
+      ["The disk is full.", "What is wrong?"],
+      ["The build is failing.", "What is up? Answer in one sentence."],
+      ["RAM is 80% full, and that is quite a lot for this hour.", "What is RAM usage like?"],
+      ["Memory is full.", "What is memory like right now?"],
+      ["Your RAM is almost full, so close a few of the windows you do not need.", "What is RAM?"],
+    ] as const) {
+      expect(isClaim(said, request), said).toBe(true);
+    }
+  });
+
   it("goes on below a list that he sees already", async () => {
     const outcome = await held("How is my computer?", "Your disk has 120 GB left.", { shown: "First:\n- Breathe.\n- Rest." });
     expect(outcome.candidateText).toMatch(/^\n\nI cannot confirm that detail/);
