@@ -67,6 +67,7 @@ describe("what she says between her calls", () => {
   it.each([
     ["one failed save", [step(null, NOWHERE), step(THOUGHT, HOME), step(DONE)]],
     ["two of them", [step(null, NOWHERE), step(THOUGHT, { path: join(process.execPath, "a", "alpha.txt") }), step("Now I try the home folder again.\n</think>", HOME), step(DONE)]],
+    ["one that worked, and the same call once more", [step(null, HOME), step(`${DONE}\n</think>`, HOME), step(DONE)]],
     ["no line break before the mark", [step(null, NOWHERE), step("Let me fix that.</think>", HOME), step(DONE)]],
   ])("has no thought in it after %s", async (_, steps) => {
     const { shown, kept } = await turn(steps);

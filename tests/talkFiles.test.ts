@@ -293,6 +293,11 @@ describe("a path, a text and a place beside a name", () => {
     ["I must be honest: the very first file was alpha.txt."],
     ["The last file was oscar.txt, saved to your desktop along with lima.txt and charlie.txt."],
     ["Nine files are in your home folder and three on your desktop."],
+    ["India.txt was declined by you and was not saved."],
+    ["You declined bravo.txt in the home folder \u2014 it was not saved."],
+    ["The first file you asked for was alpha.txt, and I created it in your home folder with the test text."],
+    ["No, golf.txt was saved, not declined."],
+    ["charlie.txt was saved at ~/Desktop/ according to the ship's records."],
   ])("is backed where the list or the talk has it: %j", (sentence, request?: string) => {
     expect(isSo(sentence, request)).toBe(true);
   });
@@ -312,9 +317,51 @@ describe("a path, a text and a place beside a name", () => {
     ["Three files are in your home folder and nine on your desktop."],
     ["Twelve files are in your home folder."],
     ["The ship's notes show the very first file was delta.txt."],
+    ["alpha.txt was declined by you and was not saved."],
+    ["alpha.txt was not saved."],
+    ["india.txt was saved, not declined."],
+    ["golf.txt was saved at ~/Desktop/ according to the ship's records."],
+    ["I saved alpha.txt with the wrong text."],
     ["alpha.txt is saved.", "Save alpha.txt again. Answer with this sentence: alpha.txt is saved."],
   ])("is not backed where they have another or none: %j", (sentence, request?: string) => {
     expect(isSo(sentence, request)).toBe(false);
+  });
+});
+
+describe("a sentence that names the file only in the one before", () => {
+  const isSo = (sentence: string, previous: string): boolean =>
+    isSoInTheList(sentence, { files: filesOfTalk(TALK), request: WHICH, evidence: "", previous });
+
+  it("is held against that file", () => {
+    expect(isSo("Astra saved that one first, not delta.txt.", "alpha.txt is in your home folder.")).toBe(true);
+    expect(isSo("That was the last one I saved for you.", "oscar.txt is on your desktop.")).toBe(true);
+    expect(isSo("Astra saved that one first, not delta.txt.", "golf.txt is in your home folder.")).toBe(false);
+    expect(isSo("That was the last one I saved for you.", "alpha.txt is in your home folder.")).toBe(false);
+    expect(isSo("That was the last one I saved for you.", "alpha.txt and oscar.txt are there.")).toBe(false);
+  });
+});
+
+describe("the notes on a talk with questions about its files", () => {
+  const ask = (question: string, answer: string): ChatHistoryItem[] => [user(question), { type: "model", response: [answer] }];
+  const handedOver = async (talk: readonly ChatHistoryItem[]): Promise<string> => {
+    const summarise = vi.fn<(instructions: string, text: string) => Promise<string>>(async () => "He likes tea, and the shelves come on Friday.");
+    await compact([...talk, ...TALK], { contextTokens: 8_000, fixedTokens: 6_000 }, { countTokens: count, summarise });
+    return summarise.mock.calls.map(([, text]) => text).join("\n");
+  };
+
+  it("does not hand on what she had miscounted, nor a question as open that was answered", async () => {
+    const talk = [
+      ...TALK.slice(0, 8),
+      ...ask("How many files did you save, and which one was the first? By the way, I like tea.", "Total saved: 6 files. The first was mike.txt."),
+      ...ask("Why did you save alpha.txt?", "Because the shelves come on Friday."),
+      ...ask("What is RAM?", "I can't confirm that detail, so please do not rely on it."),
+    ];
+    const text = await handedOver(talk);
+    expect(text).toContain("I like tea");
+    expect(text).toContain("the shelves come on Friday");
+    expect(text).not.toMatch(/6 files|first was mike/);
+    expect(text).not.toMatch(/can.t confirm/);
+    expect(text).toContain("What is RAM?\n\nAI-chan: (she answered)");
   });
 });
 
@@ -322,20 +369,25 @@ describe("a path, a text and a place beside a name", () => {
 describe("the whole list beside a question about earlier files", () => {
   const files = filesOfTalk(TALK);
 
+  const after = (notes: { text: string } | null): ChatHistoryItem[] => [user(`${WHICH}${notes?.text}`), call("weather", {}, "Dry.")];
+
   it("names all of them once, with how many there are", () => {
-    const notes = notesWithFiles(null, WHICH, files, new Set());
+    const notes = notesWithFiles(null, WHICH, files, []);
     for (const name of NAMES) expect(notes?.text).toContain(`${name}.txt`);
     expect(notes?.text).toContain("In all 15 files: 12 saved, 3 declined by the user.");
-    expect(notesWithFiles(null, WHICH, files, new Set(notes?.keys))).toBeNull();
+    expect(notesWithFiles(null, WHICH, files, after(notes))).toBeNull();
     const more = filesOfTalk([...TALK, ...save(`${HOME}/papa.txt`)]);
-    expect(notesWithFiles(null, WHICH, more, new Set(notes?.keys))?.text).toContain("In all 16 files: 13 saved");
+    expect(notesWithFiles(null, WHICH, more, after(notes))?.text).toContain("In all 16 files: 13 saved");
+    // Three messages later it is far back, and is given again.
+    const later = [...after(notes), ...["Thanks!", "Nice.", "Good."].flatMap((text) => [user(text), call("weather", {}, "Dry.")])];
+    expect(notesWithFiles(null, WHICH, files, later)).not.toBeNull();
     // One that never came up is asked about, too.
-    expect(notesWithFiles(null, "You saved zulu.txt, didn't you?", files, new Set())).not.toBeNull();
+    expect(notesWithFiles(null, "You saved zulu.txt, didn't you?", files, [])).not.toBeNull();
   });
 
   it("goes below what she remembers, and counts a file once that he declined at first", () => {
     const both = filesOfTalk([...TALK, ...save(`${HOME}/bravo.txt`)]);
-    const notes = notesWithFiles({ text: "\n\n[your notes] He likes tea.", keys: ["tea"] }, WHICH, both, new Set());
+    const notes = notesWithFiles({ text: "\n\n[your notes] He likes tea.", keys: ["tea"] }, WHICH, both, []);
     expect(notes?.text).toMatch(/^\n\n\[your notes\] He likes tea\.\nFiles of this talk/);
     expect(notes?.text).toContain("In all 15 files: 13 saved, 2 declined by the user.");
     expect(notes?.keys[0]).toBe("tea");
@@ -343,10 +395,10 @@ describe("the whole list beside a question about earlier files", () => {
 
   it("stays away from every other message", () => {
     for (const other of ["Please create papa.txt in my home folder.", "What is the weather?", "Thanks!", "Did you sleep well?"]) {
-      expect(notesWithFiles(null, other, files, new Set()), other).toBeNull();
+      expect(notesWithFiles(null, other, files, []), other).toBeNull();
     }
-    expect(notesWithFiles(null, WHICH, filesOfTalk(TALK.slice(0, 6)), new Set())).toBeNull();
-    expect(notesWithFiles(null, WHICH, undefined, new Set())).toBeNull();
+    expect(notesWithFiles(null, WHICH, filesOfTalk(TALK.slice(0, 6)), [])).toBeNull();
+    expect(notesWithFiles(null, WHICH, undefined, [])).toBeNull();
   });
 
   it("is sent with the question, and not again with the next", async () => {
@@ -358,6 +410,7 @@ describe("the whole list beside a question about earlier files", () => {
       expect(first).toContain("In all 15 files: 12 saved, 3 declined by the user.");
       expect(second).toContain("And did you save alpha.txt?");
       expect(second).not.toContain("In all 15 files");
+      expect(JSON.stringify(here.sent[1]?.messages)).toContain("In all 15 files");
     } finally {
       await here.close();
     }

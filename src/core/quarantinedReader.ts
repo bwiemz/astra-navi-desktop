@@ -605,7 +605,7 @@ function questionLines(question: string | undefined): string[] {
   return [
     `The owner's question, which is not part of the data and is to be answered from it: ${sanitizeVisualText(asked, MAX_QUESTION_CHARS)}`,
     asksForAll(asked)
-      ? "Go through the data from its start to its end and make one point of each item in it, with all that it says on that item: who, what, when, how much. Never spread an item over several points."
+      ? "Go through the data from its start to its end and make one point of each item in it, with all that it says on that item: who, what, when, how much. Never spread an item over several points. Where the data numbers its items, begin the point with that number. What is no such item, like a date, a place or who was there, goes into the summary and is no point."
       : "Begin the points with all that the data says on that, word for word and complete: who, what, when, how much, every name, number and date of it. If it says nothing on that, say so in the summary. Then the rest, shorter, and not one point for each item of a list.",
   ];
 }

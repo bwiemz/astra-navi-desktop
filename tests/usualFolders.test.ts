@@ -103,6 +103,28 @@ describe("a file for the desktop", () => {
     expect(top("~/a.txt", "Save a.txt in my home folder")).toBeUndefined();
   });
 
+  it("is sent there when she leaves out where the desktop is", () => {
+    const at = (given: string, request: string, usual: Partial<typeof folders> = folders): string | undefined =>
+      savesElsewhere(given, `/home/alex/Documents/Astra-Navi/${given}`, "/home/alex", request, usual);
+    expect(at("Desktop/a.txt", "Save a.txt on my desktop")).toContain(`Call this again with "${join(folders.desktop, "a.txt")}"`);
+    expect(at("Desktop/a.txt", "Save a.txt on my desktop", {})).toContain(`"${join("/home/alex", "Desktop", "a.txt")}"`);
+    expect(savesElsewhere("./Documents/Work/a.txt", "/home/alex/Documents/Astra-Navi/Documents/Work/a.txt", "/home/alex", "Save it")).toContain(
+      `"${join("/home/alex", "Documents", "Work", "a.txt")}"`,
+    );
+    // Her own folder is meant, or it is no folder of his.
+    expect(at("Desktop/a.txt", "Save a.txt in the Desktop folder of your own folder")).toBeUndefined();
+    expect(at("notes/a.txt", "Save a.txt on my desktop")).toBeUndefined();
+    expect(savesElsewhere("Desktop/a.txt", join(folders.desktop, "a.txt"), "/home/alex", "Save a.txt on my desktop", folders)).toBeUndefined();
+  });
+
+  it("is not on the desktop when it is in a folder of that name among the documents", () => {
+    const calls: TracedCall[] = [{ tool: "write_file", asked: false, input: '{"path":"Desktop/a.txt","content":"tea"}', outcome: "done", result: "Saved /home/alex/Documents/Astra-Navi/Desktop/a.txt (3 characters).", ms: 1 }];
+    const of = (said: string) => fileVerdict(said, { request: "Save a.txt on my desktop", receipts: buildToolReceiptsFromCalls(calls), evidence: "tea" })?.is;
+    expect(of("Done. a.txt is on your desktop now.")).toBe("different");
+    expect(of("Done. a.txt is in your Documents folder.")).not.toBe("different");
+    expect(of("Done. a.txt is in the Desktop folder of my own folder.")).not.toBe("different");
+  });
+
   it("does not count the try at the top of the disk as a failure once it is saved", () => {
     const write = (path: string, isSaved: boolean): TracedCall => ({
       tool: "write_file",

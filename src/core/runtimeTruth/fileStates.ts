@@ -4,7 +4,7 @@ import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthC
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import type { MovedFile } from "./movedFiles.ts";
 import { backedByItsWords, onlyLooked } from "./receiptMatching.ts";
-import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, nameWithoutFolder, normalizePathTarget } from "./receiptTargets.ts";
+import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, isBelowSomeFolder, nameWithoutFolder, normalizePathTarget } from "./receiptTargets.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
 
 /**
@@ -106,12 +106,18 @@ export function placesSaidIn(text: string): string[] {
   return [...(HOME_RE.test(read) ? ["home"] : []), ...FOLDERS.filter(([said]) => said.test(read)).map(([, onDisk]) => onDisk[0] ?? "")];
 }
 
+/** "desktop" for "Desktop" and "Schreibtisch". */
+function usualFolderCalled(name: string): string | undefined {
+  return FOLDERS.find(([, names]) => names.includes(name.toLowerCase()))?.[1][0];
+}
+
 export function isAt(place: string, folder: string, usual: UsualFolders = {}): boolean {
   if (place === "home") return AT_HOME_RE.test(folder);
   const real = normalizePathTarget(usual[place as keyof UsualFolders] ?? "");
   if (real !== "" && (folder === real || folder.startsWith(`${real}/`))) return true;
-  const onDisk = FOLDERS.find(([, names]) => names[0] === place)?.[1] ?? [];
-  return folder.split("/").some((part) => onDisk.includes(part));
+  // "Documents/Astra-Navi/Desktop" is in the documents, and not on the desktop.
+  const first = folder.split("/").find((part) => usualFolderCalled(part) !== undefined);
+  return first !== undefined && usualFolderCalled(first) === place;
 }
 
 const AT_THE_TOP_RE = /\broot\b|\btop\s+of\s+(?:the|my)\s+(?:disk|drive)\b|(?:^|\s)(?:[a-z]:)?[\\/](?=[\s.,;!?]|$)/i;
@@ -131,6 +137,21 @@ function savesAtTheTop(given: string, home: string | undefined, request: string,
   return `That failed: nothing was saved. "${given.trim()}" is at the top of the disk, which Captain did not ask for. Call this again ${meant}.`;
 }
 
+const HER_OWN_FOLDER_RE = /\b(?:your|deine[mnr]?|ton|votre|tu)\s+(?:own\s+)?(?:folder|ordner|dossier|carpeta)\b|\bastra-navi\b|\bworkspace\b/i;
+
+/**
+ * What she is told when she passes "Desktop/a.txt": that is a folder in her own (`path`), so the file
+ * was saved there without a word to him, and the desktop stayed empty.
+ */
+function savesBesideTheRealOne(given: string, path: string, home: string, request: string, usual: UsualFolders): string | undefined {
+  const [, top = "", rest = ""] = /^(?:\.[\\/])?([^\\/:~]+)[\\/](.+)$/.exec(given.trim()) ?? [];
+  const place = usualFolderCalled(top);
+  if (place === undefined || HER_OWN_FOLDER_RE.test(request)) return undefined;
+  const real = usual[place as keyof UsualFolders] ?? join(home, top);
+  if (normalizePathTarget(path) === normalizePathTarget(join(real, rest))) return undefined;
+  return `That failed: nothing was saved. "${given.trim()}" without a folder in front goes to your own folder, not to Captain's ${place} folder. Call this again with "${join(real, rest)}", or with "${path}" if your own folder is meant.`;
+}
+
 /**
  * What she is told when she passes a bare file name, which lands in her own folder (`path`), though
  * he named another place ("in my home folder"). Undefined where the file goes where he wants it.
@@ -144,7 +165,8 @@ export function savesElsewhere(
 ): string | undefined {
   const atTheTop = savesAtTheTop(given, home, request, usual);
   if (atTheTop !== undefined) return atTheTop;
-  if (/[\\/~:]/.test(given) || request === "" || !home) return undefined;
+  if (request === "" || !home) return undefined;
+  if (/[\\/~:]/.test(given)) return savesBesideTheRealOne(given, path, home, request, usual);
   const folder = folderOf(normalizePathTarget(path));
   const missed = placesSaidIn(request).find((place) => (place === "home" ? folder !== normalizePathTarget(home) : !isAt(place, folder, usual)));
   if (missed === undefined) return undefined;
@@ -180,7 +202,10 @@ function isWhereSaid(path: string, sentence: string, usual: UsualFolders | undef
   const parts = folder.split("/");
   const lower = sentence.toLowerCase();
   // "In your home folder, under Documents", "in my own folder, Astra-Navi".
-  const namesTheFolder = parts.length > 0 && lower.includes(parts.at(-1) ?? "") && !AT_HOME_RE.test(folder);
+  const last = parts.at(-1) ?? "";
+  const place = usualFolderCalled(last);
+  const isTheRealOne = place === undefined || isAt(place, folder, usual) || /\bown\s+folder\b|\bastra-navi\b/.test(lower);
+  const namesTheFolder = parts.length > 0 && lower.includes(last) && !AT_HOME_RE.test(folder) && isTheRealOne;
   if (namesTheFolder) return true;
   const hints = extractClaimDirectoryHints(sentence, []).map((hint) => normalizePathTarget(hint));
   if (hints.some((hint) => (AT_HOME_RE.test(hint) ? folder === hint : hint.startsWith("/") && (folder === hint || folder.startsWith(`${hint}/`))))) return true;
@@ -213,7 +238,11 @@ function deniedWhereItIs(sentence: string, moves: readonly MovedFile[], usual: U
 
 /** Where the files of a call are now: after a move, no longer where they came from. */
 function placesAfter({ moves, filePaths }: VerifiedToolReceipt): string[] {
-  if (!moves) return filePaths ?? [];
+  if (!moves) {
+    // What she passed as "Desktop/a.txt" is where the call says that it was saved.
+    const all = filePaths ?? [];
+    return all.filter((path) => !isBelowSomeFolder(path) || !all.some((whole) => whole.endsWith(`/${path}`)));
+  }
   return moves.flatMap(({ from, to, isCopy }) => (isCopy ? [to, from] : [to])).map(normalizePathTarget);
 }
 

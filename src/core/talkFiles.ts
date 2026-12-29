@@ -106,6 +106,14 @@ export function fileListText({ files, leftOut }: TalkFiles, fits: (text: string)
 }
 
 const LEADS_THERE_RE = /[\\/]/;
+const LEADS_FROM_THE_TOP_RE = /^(?:~|[a-z]:)?[\\/]/i;
+
+/** A call that was made once more is only answered with that, so its path may be the short one. */
+function isSameFile(one: string, other: string): boolean {
+  if (one === other) return true;
+  const [short, whole] = LEADS_FROM_THE_TOP_RE.test(one) ? [other, one] : [one, other];
+  return !LEADS_FROM_THE_TOP_RE.test(short) && LEADS_FROM_THE_TOP_RE.test(whole) && whole.replaceAll("\\", "/").endsWith(`/${short.replaceAll("\\", "/")}`);
+}
 
 /** The files that came up in `items`, after those of `before`. */
 export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFiles): TalkFiles {
@@ -123,9 +131,9 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
       // Put right: a file whose first try failed is there after all.
       const failed = was === "saved" ? files.findIndex((one) => one.was === "failed" && isOfName(name)(one)) : -1;
       if (failed !== -1) files.splice(failed, 1);
-      const known = files.findIndex((one) => one.path === path && (one.was === was || (was === "saved" && one.was === "touched")));
+      const known = files.findIndex((one) => isSameFile(one.path, path) && (one.was === was || (was === "saved" && one.was === "touched")));
       if (known === -1) files.push({ path, was });
-      else files[known] = { path, was };
+      else files[known] = { path: LEADS_FROM_THE_TOP_RE.test(path) ? path : (files[known]?.path ?? path), was };
       return;
     }
     const isCommand = RUNS_A_COMMAND_RE.test(call.name);
