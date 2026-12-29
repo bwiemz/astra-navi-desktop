@@ -86,7 +86,7 @@ describe("what a command moved", () => {
     ["a pattern", "mv *.txt ~/"],
     ["a first part that need not have worked", "mv a.txt b.txt; echo done"],
     ["one of two ways", "mv a.txt b.txt || true"],
-    ["a folder or a new name", "mv Photos Pictures/Summer"],
+    ["a place that is named first", String.raw`Move-Item -Destination C:\b.txt -Path C:\a.txt`],
     ["another deed beside it", "mv a.txt b.txt && ./sync.sh"],
     ["the folder first", "mv -t /tmp a.txt"],
     ["no move", "ls -l a.txt b.txt"],
@@ -126,6 +126,15 @@ describe("a sentence about a file she moved", () => {
     const said = await shown(reply, asked, moved, 0.02);
     expect(said).not.toContain(reply.replace("Done. ", ""));
     expect(said).toContain("What I did: moved move2.txt to /home/alex/move2.txt.");
+  });
+
+  it("is told in words that are true where the place may be a folder or a new name", async () => {
+    const calls = [ran(`mv ${HOME}/notes.txt ${HOME}/old`)];
+    expect(synthesizeCompletionFromReceipts(buildToolReceiptsFromCalls(calls)).text).toBe("What I did: moved notes.txt to /home/alex/old.");
+    for (const reply of ["Done. notes.txt is now in your old folder.", "Done. notes.txt is now at /home/alex/old.", "Moved notes.txt to old."]) {
+      expect(await shown(reply, "Move notes.txt from my home folder to old", calls), reply).toBe(reply);
+    }
+    expect(await shown("Done. notes.txt is now on your desktop.", "Move notes.txt to old", calls, 0.02)).toContain("moved notes.txt to /home/alex/old");
   });
 
   it("goes when another file was moved", async () => {

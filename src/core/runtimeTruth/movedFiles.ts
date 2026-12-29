@@ -5,6 +5,11 @@ export interface MovedFile {
   readonly from: string;
   readonly to: string;
   readonly isCopy: boolean;
+  /**
+   * The place as the command wrote it, where that may be a folder or the file's new name: after
+   * `mv notes.txt old`, "moved to old" is true either way. `to` then has it in the folder.
+   */
+  readonly told?: string;
 }
 
 const MOVERS = new Set(["mv", "move", "move-item", "ren", "rename-item"]);
@@ -28,7 +33,7 @@ function withoutQuotes(word: string): string {
 function isFolder(to: string, sources: readonly string[]): boolean | undefined {
   if (sources.length > 1 || /[\\/]$/.test(to) || /^(?:~|\.{1,2})$/.test(to) || USUAL_FOLDER_RE.test(lastPart(to))) return true;
   if (hasEnding(to)) return false;
-  return hasEnding(sources[0] ?? "") ? true : undefined;
+  return undefined;
 }
 
 function movesOf(command: string): MovedFile[] | undefined {
@@ -48,13 +53,19 @@ function movesOf(command: string): MovedFile[] | undefined {
     const [from = ""] = sources;
     return sources.length === 1 && !/[\\/]/.test(to) ? [{ from, to: from.slice(0, from.length - lastPart(from).length) + to, isCopy }] : undefined;
   }
+  // PowerShell takes the place first too, when it is named.
+  if (rest.some((word, at) => /^-dest/i.test(word) && at !== rest.length - 2)) return undefined;
   const goesInto = isFolder(to, sources);
-  if (goesInto === undefined) return undefined;
   const joint = /[\\/]$/.test(to) ? "" : to.includes("\\") ? "\\" : "/";
   return sources.map((from) => {
-    const place = goesInto ? `${to}${joint}${lastPart(from)}` : to;
     // `mv /home/alex/a.txt ~/b/`: where the file came from says what `~` is.
-    return { from, to: place.replace(/^~(?=[\\/])/, HIS_HOME_RE.exec(from)?.[0] ?? "~"), isCopy };
+    const inFull = (place: string): string => place.replace(/^~(?=[\\/])/, HIS_HOME_RE.exec(from)?.[0] ?? "~");
+    return {
+      from,
+      to: inFull(goesInto === false ? to : `${to}${joint}${lastPart(from)}`),
+      isCopy,
+      ...(goesInto === undefined ? { told: inFull(to) } : {}),
+    };
   });
 }
 
@@ -71,11 +82,17 @@ export function movedBy(command: string): MovedFile[] | undefined {
   if (moves.includes(undefined) || all.length === 0) return undefined;
   // After a `cd` only the names are certain.
   if (!parts.some((part) => /^cd\s/i.test(part))) return all;
-  return all.map(({ from, to, isCopy }) => ({ from: lastPart(from), to: lastPart(to), isCopy }));
+  return all.map(({ from, to, isCopy, told }) => ({
+    from: lastPart(from),
+    to: lastPart(to),
+    isCopy,
+    ...(told === undefined ? {} : { told: lastPart(told) }),
+  }));
 }
 
 /** "moved notes.txt to /home/alex/notes.txt", "renamed a.txt to b.txt". */
-export function moveInWords({ from, to, isCopy }: MovedFile): string {
+export function moveInWords({ from, to, isCopy, told }: MovedFile): string {
+  if (told !== undefined) return `${isCopy ? "copied" : "moved"} ${lastPart(from)} to ${told}`;
   const wasRenamed = !isCopy && from.slice(0, -lastPart(from).length) === to.slice(0, -lastPart(to).length);
   return `${isCopy ? "copied" : wasRenamed ? "renamed" : "moved"} ${lastPart(from)} to ${wasRenamed ? lastPart(to) : to}`;
 }
