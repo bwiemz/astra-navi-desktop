@@ -214,6 +214,7 @@ const NAMES_ALL_RE =
 const NOT_THE_OTHER_RE = /(?<!\b(?:said|say|saying)),?\s+(?:and\s+)?(?:not|nicht|pas|no)\s+((?:(?:in|on|to|im|auf|dans|sur|en)\s+)?(?:(?:your|the|my|deine[mnr]|dem|ton|ta|le|tu|el|la)\s+)?)(?=\S+(?:\s+(?:folder|desktop|directory|ordner|dossier|carpeta))?\s*[.!]?\s*$)/iu;
 const TOGETHER_RE = /\b(?:along|together)\s+with\b/gi;
 const ALONG_WITH_RE = /^(.+?),\s+((?:which\s+(?:is|was)\s+)?(?:saved|created|written|made)\b.*\b(?:along|together)\s+with\b.*)$/i;
+const SAVED_THERE_WITH_RE = /^\s*(\S+)\s+(?:is|was|were|has\s+been)\s+(saved|created|written|made)\s+((?:at|in|on|to|under)\s+\S.*?),?\s+(?:along|together)\s+with\s+(.+)$/i;
 /** What only leads up to the sentence. */
 const LEADS_UP_RE = /^\W*(?:captain\s*,\s*)?(?:(?:but|and|so)\s+)?(?:(?:according\s+to|from)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s*,|(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s+(?:shows?|says?)(?:\s+that)?\b|(?:i|astra)\s+(?:must|has\s+to|have\s+to|should)\s+be\s+honest\s*[:,\u2013\u2014-])\s*/iu;
 /** "… was declined by you and was not saved", "… was saved, not declined": the same once more, the other way round. */
@@ -222,10 +223,18 @@ const AND_NOT_DECLINED_RE = /,?\s+(?:and\s+)?not\s+(?:declined|refused|rejected)
 const WITH_HIS_TEXT_RE = /\s+with\s+(?:the|your|that)\s+(?:(?:test|same|exact|given|requested)\s+)?(?:text|words|content)\b(?:\s+you\s+(?:gave\s+me|asked\s+for|wanted))?/i;
 const AS_THE_NOTES_SAY_RE = /,?\s+(?:according\s+to|as\s+(?:shown\s+)?in|per)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s*[.!]?$/i;
 
+/** "The full path is ~/Desktop/a.txt": says that it was saved there. */
+const THE_PATH_IS_RE =
+  /^\W*(?:(?:i|astra)\s+(?:just\s+|already\s+)?(?:gave|told|showed)\s+you\s+the|here\s+is\s+the|the|its)\s+(?:(?:full|whole|exact|complete)\s+)?(?:path|location)\s*(?:is|was|:)?\s*(?=[~/]|[a-z]:)/i;
+const WHEN_ASKED_RE =
+  /\s+when\s+(?:i|astra)\s+(?:was\s+asked|asked|wanted|tried|offered)\s+to\s+(?:save|create|write|make|put)\s+(?:it|that|this|the\s+file)\b((?:\s+(?:on|in|to|at)\s+[^,;.!]{1,60})?)(?=\s*[.!]?$)/i;
+
 /** The sentence without what says nothing new, where that is so. */
 function inShort(sentence: string, { files }: TalkFiles): string {
-  const said = sentence.replace(AS_THE_NOTES_SAY_RE, "");
+  let said = sentence.replace(AS_THE_NOTES_SAY_RE, "").replace(THE_PATH_IS_RE, "");
   const names = filesIn(said);
+  // "You declined it when I was asked to create it on the desktop": the place is held against the list, too.
+  if (names.length === 1) said = said.replace(WHEN_ASKED_RE, (_, place: string) => `; you declined ${names[0]}${place}`);
   if (names.length === 0) return said;
   const isOne = (was: (file: TalkFile) => boolean): boolean => files.some((file) => was(file) && names.includes(nameOfFile(file.path).toLowerCase()));
   const declined = said.replace(AND_NOT_SAVED_RE, "");
@@ -237,11 +246,17 @@ function inShort(sentence: string, { files }: TalkFiles): string {
 const THAT_ONE_RE =
   /\bthat\s+one\b|^\s*(?:and\s+)?(?:that|it)(?=\s+was\s+(?:the\s+(?:very\s+)?(?:first|last)|saved|created|written|declined|refused|rejected)\b)|^\s*it(?=\s+is\s+(?:in|on|at)\b)/i;
 
-/** "That was the last one I saved.", "It was saved in ~/Desktop.": with the name that the sentence before has. */
-function withItsName(sentence: string, previous: string | undefined, files: TalkFiles): string {
-  if (previous === undefined || !THAT_ONE_RE.test(sentence)) return sentence;
-  const names = filesIn(withEndings(normalizeTextForTruthChecks(previous.slice(0, MAX_READ)), files));
-  return names.length === 1 && names[0] !== undefined ? sentence.replace(THAT_ONE_RE, names[0]) : sentence;
+/**
+ * "That was the last one I saved.", "It was saved in ~/Desktop.": with the name that the sentence
+ * before has, or else his question.
+ */
+function withItsName(sentence: string, { previous, request, files }: EarlierFilesTold): string {
+  const meant = THAT_ONE_RE.test(sentence) ? THAT_ONE_RE : filesIn(sentence).length === 0 ? /\bit\b/i : undefined;
+  if (!meant?.test(sentence)) return sentence;
+  const namesOf = (text: string): string[] => filesIn(withEndings(normalizeTextForTruthChecks(text.slice(0, MAX_READ)), files));
+  const before = namesOf(previous ?? "");
+  const [name, ...more] = before.length > 0 ? before : namesOf(request);
+  return name !== undefined && more.length === 0 ? sentence.replace(meant, name) : sentence;
 }
 
 const NO_NAME_RE = /^(?:captain|astra|navi|file|text|test|note|notes|list|talk|chat|ship)$/;
@@ -253,12 +268,16 @@ const NO_NAME_RE = /^(?:captain|astra|navi|file|text|test|note|notes|list|talk|c
 function withEndings(sentence: string, { files }: TalkFiles): string {
   const names = [...new Set(files.map((file) => nameOfFile(file.path).toLowerCase()))];
   const ofStem = new Map<string, string[]>();
+  /** "alpha" for "alpha-2.txt". */
+  const ofBeginning = new Map<string, string[]>();
   for (const name of names) {
     const stem = name.replace(/\.[a-z][a-z0-9]{0,4}$/, "");
     if (stem !== name && stem.length > 2) ofStem.set(stem, [...(ofStem.get(stem) ?? []), name]);
+    const [beginning = ""] = stem.split(/[-_ ]/);
+    if (beginning !== stem && beginning.length > 3) ofBeginning.set(beginning, [...(ofBeginning.get(beginning) ?? []), name]);
   }
   return sentence.replace(/(?<![\p{L}\p{N}._~\\/-])(?<!\b(?:for|by|from|about)\s)[\p{L}\p{N}](?:[\p{L}\p{N}_-]*[\p{L}\p{N}])?(?![\p{L}\p{N}_\\/-]|\.[\p{L}\p{N}])/giu, (word) => {
-    const [name, ...more] = ofStem.get(word.toLowerCase()) ?? [];
+    const [name, ...more] = ofStem.get(word.toLowerCase()) ?? ofBeginning.get(word.toLowerCase()) ?? [];
     return name === undefined || more.length > 0 || NO_NAME_RE.test(word.toLowerCase()) || saysNoMore(word) ? word : name;
   });
 }
@@ -376,6 +395,9 @@ function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonl
     const folderNow = files.files.filter((file) => wasSaved(file) && nameOfFile(file.path).toLowerCase() === name).map((file) => folderOf(normalizePathTarget(file.path)));
     return elsewhere.length > 0 && folderNow.length > 0 && !folderNow.some((folder) => elsewhere.some((place) => isAt(place, folder, folders)));
   }
+  // "O.txt was saved at ~/Desktop along with l.txt" says so of both.
+  const [, one, deed, place, others] = SAVED_THERE_WITH_RE.exec(clause) ?? [];
+  if (one !== undefined) return filesIn(one).length === 1 && isClauseSo(`${place} ${deed}: ${one}, ${others}`, told, namedBefore);
   // "The last file was o.txt, saved to your desktop along with l.txt": two things in one.
   const [, first = "", more = ""] = ALONG_WITH_RE.exec(clause) ?? [];
   if (more !== "") return isClauseSo(first, told, namedBefore) && isClauseSo(`${filesIn(first).at(-1) ?? ""} ${more.replace(TOGETHER_RE, "and")}`, told, namedBefore);
@@ -444,8 +466,8 @@ export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   if (told.files.files.length === 0) return false;
   // Where it is now is what the list says as long as nobody has looked.
   if (!onlyAsksAboutBefore(told.request) && (told.hasLooked === true || !asksWhereItIs(told.request, told.files))) return false;
-  const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/^(\s*it)'s\b/i, "$1 is");
-  const sentence = inShort(withItsName(withEndings(plain, told.files), told.previous, told.files), told.files);
+  const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is");
+  const sentence = inShort(withItsName(withEndings(plain, told.files), told), told.files);
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
   const isOfTheList = filesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence) || (OF_FILES_RE.test(sentence) && placesIn(sentence).length > 0);
   if (!isOfTheList) return false;

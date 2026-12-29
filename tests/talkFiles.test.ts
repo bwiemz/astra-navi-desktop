@@ -375,6 +375,42 @@ describe("a file that is named without its ending", () => {
     expect(isSoInTheList("Astra saved plan.", { files: two, request: WHICH, evidence: "" })).toBe(false);
   });
 
+  it("may be called by the beginning of its name, where only one begins so", () => {
+    const save = (name: string): ChatHistoryItem[] => [user("Save it"), call("write_file", { path: `/home/alex/${name}` }, `Saved /home/alex/${name}.`)];
+    const told = { files: filesOfTalk([...save("alpha-e.txt"), ...save("golf-1.txt"), ...save("golf-2.txt")]), request: WHICH, evidence: "" };
+    expect(isSoInTheList("Astra saved alpha in your home folder.", told)).toBe(true);
+    expect(isSoInTheList("Astra saved alpha on your desktop.", told)).toBe(false);
+    expect(isSoInTheList("Astra saved golf in your home folder.", told)).toBe(false);
+  });
+
+  it("is \"it\" where only his question or the sentence before has the name", () => {
+    const [WRONG, WHERE, NEVER] = ["charlie.txt is in my Documents folder, right?", "Where is charlie.txt?", "Where is bravo.txt?"];
+    for (const [request, said, previous] of [
+      [WRONG, "No, Astra saved it on your desktop, not in Documents."],
+      [NEVER, "bravo.txt was never saved \u2014 you declined the request when I was asked to create it in your home folder."],
+      [WHERE, "I gave you the full path: ~/Desktop/charlie.txt."],
+      [WHERE, "The full path is ~/Desktop/charlie.txt."],
+      [WHICH, "It was created at ~/Desktop/ along with charlie.txt and lima.txt.", "The last file requested in that batch was oscar.txt."],
+    ] as const) {
+      expect(isSo(said, previous, request), said).toBe(true);
+    }
+    for (const [request, said, previous] of [
+      [WRONG, "Yes, Astra saved it in Documents."],
+      [WRONG, "No, Astra saved it in your home folder, not in Documents."],
+      [NEVER, "bravo.txt was never saved \u2014 you declined the request when I was asked to create it on the desktop."],
+      [WHERE, "charlie.txt was never saved \u2014 you declined the request when I was asked to create it on the desktop."],
+      [WHERE, "The full path is ~/charlie.txt."],
+      [NEVER, "The full path is ~/bravo.txt."],
+      [WHERE, "Astra updated it on your desktop."],
+      [WHERE, "Astra deleted it."],
+      [WHERE, "Astra saved it on your desktop.", "alpha.txt is in your home folder."],
+      ["Where are alpha.txt and charlie.txt?", "Astra saved it on your desktop."],
+      [WHICH, "It was created at ~/Desktop/ along with alpha.txt and lima.txt.", "The last file requested in that batch was oscar.txt."],
+    ] as const) {
+      expect(isSo(said, previous, request), said).toBe(false);
+    }
+  });
+
   it("says where a file is as long as nobody has looked", () => {
     const WHERE = "Where is charlie.txt?";
     expect(isSo("charlie.txt is on your desktop, Captain.", undefined, WHERE)).toBe(true);

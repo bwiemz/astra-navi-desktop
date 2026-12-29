@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProviderCompletionRequest, ProviderResponse } from "../src/core/providers/types.ts";
 import { QuarantinedReader } from "../src/core/quarantinedReader.ts";
-import { inRanges, numberedText, readEachItem } from "../src/core/numberedItems.ts";
+import { askForItems, inRanges, numberedText, readEachItem, withoutCounts } from "../src/core/numberedItems.ts";
 import { asksForAll, textAfter } from "../src/core/readOn.ts";
 
 /**
@@ -67,10 +67,11 @@ describe("a full list of a long text", () => {
     expect(missing(result.summary)).toEqual([]);
     expect(result.summary).not.toContain(NOT_COMPLETE);
     expect(result.endsEarly ?? false).toBe(false);
-    expect(model.given).toHaveLength([1, 2, 3, 4][perItem - 1] ?? 0);
+    // One note alone has no cost in it, so those items are read once more.
+    expect(model.given).toHaveLength([2, 2, 3, 4][perItem - 1] ?? 0);
     // Each reading has only what was not read before, and hardly anything twice.
     const lengths = model.given.map((said) => said.length);
-    expect(lengths).toEqual([...lengths].sort((a, b) => b - a));
+    if (perItem > 1) expect(lengths).toEqual([...lengths].sort((a, b) => b - a));
     expect(result.data?.keyPoints.length).toBeLessThanOrEqual(30 * perItem);
   });
 
@@ -139,19 +140,19 @@ describe("a text that numbers its items", () => {
   const MEETING = `Notes of the club meeting on 12 May, 6 PM to 10 PM, in the old hall\n\n${THINGS.map((thing, at) => `Point ${at + 1}: the ${thing}. ${body(at)}`).join("\n\n")}\n\nThe next meeting is on 9 June at the lighthouse. Everybody brings cake.\n`;
   const itemsIn = (content: string): number[] => [...content.matchAll(/^Point (\d+):/gm)].map(([, digits]) => Number(digits) - 1);
   const note = (at: number): string => `The ${THINGS[at]}: ${PEOPLE[at]} reported costs of ${cost(at)} euros, ${PEOPLE[(at + 4) % 30]} takes care of it by ${DAYS[at % 5]}.`;
-  const readWith = async (model: (content: string) => string[]): Promise<{ points: string[]; missing: number[]; given: string[] }> => {
+  const readWith = async (model: (content: string, again: boolean) => string[]): Promise<{ points: string[]; missing: number[]; given: string[] }> => {
     const given: string[] = [];
-    const one = (content: string): { points: string[]; endsEarly: boolean } => {
+    const one = (content: string, again = false): { points: string[]; endsEarly: boolean } => {
       given.push(content);
-      const all = model(content);
+      const all = model(content, again);
       return { points: all.slice(0, 40), endsEarly: all.length >= 40 };
     };
     const text = numberedText(MEETING);
     if (!text) throw new Error("its items were not found");
-    return { ...(await readEachItem(text, one(MEETING), async (content) => one(content))), given };
+    return { ...(await readEachItem(text, one(MEETING), async (content, { again }) => one(content, again))), given };
   };
 
-  it.each<[string, (content: string) => string[], number]>([
+  it.each<[string, (content: string, again: boolean) => string[], number]>([
     ["one note on each", (content) => itemsIn(content).map((at) => `${at + 1}: ${note(at)}`), 1],
     ["its own words for the number", (content) => itemsIn(content).map((at) => `Point ${at + 1}: ${note(at)}`), 1],
     ["the date as the first point, and all numbers one too high", (content) => ["1: Meeting held 6 PM to 10 PM on 12 May.", ...itemsIn(content).map((at) => `${at + 2}: ${note(at)}`)], 1],
@@ -169,6 +170,16 @@ describe("a text that numbers its items", () => {
       4,
     ],
     ["one cost left out", (content) => itemsIn(content).map((at, _, all) => (at === 20 && all.length > 3 ? `21: The ${THINGS[at]}: it was talked about.` : `${at + 1}: ${note(at)}`)), 2],
+    ["names and days left out", (content, again) => itemsIn(content).map((at) => `${at + 1}: ${again ? note(at) : `concerns the ${THINGS[at]} with costs of ${cost(at)} euros.`}`), 2],
+    [
+      "remarks on all of them below the list",
+      (content) => [
+        ...itemsIn(content).map((at) => `${at + 1}: ${note(at)}`),
+        "All eight members of the choir were there.",
+        "For each point, somebody reported the costs since autumn.",
+      ],
+      1,
+    ],
     ["a dozen at a time", (content) => itemsIn(content).slice(0, 12).map((at) => `${at + 1}. ${note(at)}`), 3],
   ])("has each of them once, with its number and its cost, after %s", async (_, model, readings) => {
     const { points, missing: none, given } = await readWith(model);
@@ -178,6 +189,8 @@ describe("a text that numbers its items", () => {
       expect(point).toMatch(new RegExp(`^${at + 1}: `));
       expect(point).toContain(THINGS[at]);
       expect(point).toContain(`${cost(at)} euros`);
+      if (at !== 20) for (const said of [PEOPLE[(at + 4) % 30], DAYS[at % 5]]) expect(point).toContain(said);
+      expect(point).not.toMatch(/eight members|each point|Eighteen/);
     });
     expect(given).toHaveLength(readings);
     // An item is read again with its name, and never from the middle.
@@ -202,6 +215,20 @@ describe("a text that numbers its items", () => {
     }
     expect(inRanges([7, 28, 29, 30])).toBe("7, 28 to 30");
     expect(inRanges([3, 4])).toBe("3, 4");
+  });
+
+  it("does not pass on how many the reader counted", () => {
+    const text = numberedText(MEETING);
+    if (!text) throw new Error("its items were not found");
+    const without = (summary: string): string => withoutCounts(summary, text);
+    expect(without("Minutes of a meeting (six to ten, 29 agenda items, plus some notes).")).toBe("Minutes of a meeting (six to ten, agenda items, plus some notes).");
+    expect(without("Eighteen distinct items were discussed.")).toBe("Distinct items were discussed.");
+    expect(without("Twenty-nine points were on the list.")).toBe("Points were on the list.");
+    // What is right, and what the text itself says.
+    expect(without("It has 30 numbered items on 12 May.")).toBe("It has 30 numbered items on 12 May.");
+    expect(withoutCounts("Three points were put off.", { ...text, after: "Three points were put off." })).toBe("Three points were put off.");
+    expect(askForItems({ numbers: [7], again: true })).toMatch(/^An earlier reading left out who does what/);
+    expect(askForItems({ numbers: [7] })).toMatch(/^The data numbers its items/);
   });
 
   it("tells the reader which items there are, and her how many", async () => {

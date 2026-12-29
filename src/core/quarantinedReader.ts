@@ -29,7 +29,7 @@ import {
   type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
-import { aboutTheNumbers, askForItems, type NumberedText, numberedText, readEachItem } from "./numberedItems.ts";
+import { aboutTheNumbers, askForItems, type ItemsAsked, type NumberedText, numberedText, readEachItem, withoutCounts } from "./numberedItems.ts";
 import { asksForAll, eachOnce, notesOnly, ONE_POINT_EACH, textAfter, THE_ANSWER_FIRST } from "./readOn.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
@@ -53,8 +53,8 @@ export interface QuarantinedExtractRequest<T> {
   extractionGoal: string;
   /** What he asked, in his own words: never text of anybody else's. */
   question?: string;
-  /** The numbers of the items in `content`, where he wants all of them. */
-  items?: readonly number[];
+  /** The items in `content`, where he wants all of them. */
+  items?: ItemsAsked;
   /** Whether `content` is only the beginning of the text. */
   continues?: boolean;
   classification?: DataClassification;
@@ -602,7 +602,7 @@ export function formatStrictNonProseSummary(
 const MAX_QUESTION_CHARS = 600;
 
 /** What the reader is told of his question, so that it notes the answer and not only the drift. */
-function questionLines(question: string | undefined, items: readonly number[] | undefined): string[] {
+function questionLines(question: string | undefined, items: ItemsAsked | undefined): string[] {
   const asked = sanitizeExtractedValue(question ?? "").replace(/\s+/g, " ").trim();
   if (asked.length === 0) return [];
   return [
@@ -1185,7 +1185,7 @@ export class QuarantinedReader {
     request: QuarantinedExtractRequest<DefaultUntrustedSummary>,
     text: NumberedText,
   ): Promise<QuarantinedExtractResult<DefaultUntrustedSummary>> {
-    const first = await this.extract({ ...request, items: text.items.map(({ number }) => number) });
+    const first = await this.extract({ ...request, items: { numbers: text.items.map(({ number }) => number) } });
     if (!first.ok || !first.data) return first;
     let { containsSuspiciousInstructions } = first.data;
     const { points, missing } = await readEachItem(text, { points: first.data.keyPoints, endsEarly: first.endsEarly === true }, async (content, items) => {
@@ -1195,7 +1195,7 @@ export class QuarantinedReader {
       containsSuspiciousInstructions ||= next.data.containsSuspiciousInstructions;
       return { points: next.data.keyPoints, endsEarly: next.endsEarly === true };
     });
-    const data = { summary: first.data.summary, keyPoints: points, containsSuspiciousInstructions };
+    const data = { summary: withoutCounts(first.data.summary, text), keyPoints: points, containsSuspiciousInstructions };
     const most = request.maxContentChars ?? this.defaultMaxContentChars;
     return {
       ...first,

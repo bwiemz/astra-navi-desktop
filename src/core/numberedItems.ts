@@ -59,9 +59,15 @@ export function inRanges(numbers: readonly number[]): string {
   return ranges.map(([from, to]) => (from === to ? `${from}` : `${from}${to === from + 1 ? ", " : " to "}${to}`)).join(", ");
 }
 
+/** Which items the reader is asked for, and whether it left out much of them before. */
+export interface ItemsAsked {
+  readonly numbers: readonly number[];
+  readonly again?: boolean;
+}
+
 /** What the reader is told of them. They are numbers and nothing else of the text. */
-export function askForItems(numbers: readonly number[]): string {
-  return `The data numbers its items, and it holds these: ${inRanges(numbers)}. Go through them in that order and make one point of each item. Begin it with its number and a colon, as "7: ", then say what the item is about and all that the data says on it: who, what, when, how much. Never spread an item over several points, and make no point of anything else: a date, a place or who was there goes into the summary.`;
+export function askForItems({ numbers, again }: ItemsAsked): string {
+  return `${again ? "An earlier reading left out who does what, by which day and what it costs. " : ""}The data numbers its items, and it holds these: ${inRanges(numbers)}. Go through them in that order and make one point of each item. Begin it with its number and a colon, as "7: ", then say what the item is about and all that the data says on it: who, what, when, how much. Never spread an item over several points, and make no point of anything else: a date, a place or who was there goes into the summary.`;
 }
 
 const HAS_NUMBER_RE = /^[^\p{L}\p{N}]{0,6}(?:(\p{L}{2,12})[ \t]+)?(?:n[or]\.[ \t]?|#)?(\d{1,3})(?:[*_]{0,2}[ \t]*[.:)\]．、：）](?!\d)|[ \t]+[\u2013\u2014-][ \t]|(?=[ \t]))[*_ \t]*/iu;
@@ -87,6 +93,40 @@ const MOST_PASSES = 4;
 /** Numbers of two digits and more, "1,200" and "1200" as one: a cost, a date. */
 const figuresIn = (text: string): string[] => [...new Set((text.replace(/(?<=\d)[.,' ](?=\d{3}(?!\d))/g, "").match(/\d{2,}/g) ?? []))];
 
+const WORD_RE = /(?<![\p{L}\p{N}])\p{L}[\p{L}\p{M}'’-]+/gu;
+
+/**
+ * The names and days in a text: what is written with a capital also within a sentence, and nowhere
+ * without. In a language that writes every noun so, they cannot be told from the rest.
+ */
+function namesOf(text: string): ReadonlySet<string> {
+  const small = new Set<string>();
+  const within = new Set<string>();
+  let count = 0;
+  for (const { 0: word, index: at } of text.matchAll(WORD_RE)) {
+    count += 1;
+    if (!/^\p{Lu}/u.test(word)) small.add(word.toLowerCase());
+    else if (/[\p{L}\p{N},][ \t]$/u.test(text.slice(Math.max(0, at - 2), at))) within.add(word.toLowerCase());
+  }
+  const names = [...within].filter((word) => word.length > 2 && !small.has(word));
+  return new Set(names.length * 4 > small.size && count > 200 && names.length > 60 ? [] : names);
+}
+
+/** "29 agenda items", counted by the reader: the app knows how many there are. */
+const COUNT_OF_ITEMS_RE =
+  /\b(?:\d{1,3}|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen)\s+((?:[\p{L}-]+\s+){0,2}?(?:items|points|topics|entries|matters|tasks))\b/giu;
+
+/** The summary without a count of the items that the text itself does not give. */
+export function withoutCounts(summary: string, { items, before, after }: NumberedText): string {
+  const text = `${before}\n${items.map((item) => item.text).join("\n")}\n${after}`.toLowerCase();
+  return summary.replace(COUNT_OF_ITEMS_RE, (all, rest: string) => {
+    if (Number.parseInt(all, 10) === items.length || text.includes(all.toLowerCase())) return all;
+    return /^\p{Lu}/u.test(all) ? `${rest.charAt(0).toUpperCase()}${rest.slice(1)}` : rest;
+  });
+}
+/** A remark on all of them, which is said of none: "For each point, a member reported the costs." */
+const OF_ALL_ITEMS_RE = /\b(?:each|every|all)\s+(?:of\s+the\s+)?(?:\p{L}+\s+)?(?:points?|items?|topics?|entry|entries|matters?|tasks?)\b|\b(?:items|points|topics|matters)\s+(?:were|are)\b/iu;
+
 /** What a text says, to be compared: its words and its figures. */
 const saidIn = (text: string): Set<string> => new Set([...contentWords(text), ...figuresIn(text)]);
 
@@ -96,6 +136,8 @@ class NotesOnItems {
   private readonly words: Map<number, ReadonlySet<string>>;
   private readonly around: ReadonlySet<string>;
   private readonly heldBy = new Map<string, number>();
+  /** The names, days and figures of each item. */
+  private readonly details: Map<number, readonly string[]>;
   private readonly notes = new Map<number, string>();
   private readonly beside: string[] = [];
   /** The item that a list ended at when it was full: more may be said of it. */
@@ -105,6 +147,14 @@ class NotesOnItems {
     this.text = text;
     this.words = new Map(text.items.map((item) => [item.number, saidIn(item.text)]));
     this.around = saidIn(`${text.before}\n${text.after}`);
+    const names = namesOf(`${text.before}\n${text.items.map((item) => item.text).join("\n")}`);
+    this.details = new Map(
+      text.items.map((item) => {
+        const said = item.text.replace(BEGINS_ITEM_RE, "");
+        const words = [...new Set([...said.matchAll(WORD_RE)].map(([word]) => word.toLowerCase()))];
+        return [item.number, [...figuresIn(said), ...words.filter((word) => names.has(word))]];
+      }),
+    );
     for (const words of this.words.values()) for (const word of words) this.heldBy.set(word, (this.heldBy.get(word) ?? 0) + 1);
   }
 
@@ -136,9 +186,12 @@ class NotesOnItems {
   add(points: readonly string[], endsEarly: boolean): void {
     const read = new Map<number, string>();
     let last: number | undefined;
-    for (const point of points) {
-      const { number, said } = numberOf(point, this.text.label);
-      const item = this.itemOf(said, number);
+    const all = points.map((point) => numberOf(point, this.text.label));
+    // Where it gives the items their numbers, a point without one is a remark on the whole.
+    const givesNumbers = all.filter(({ number }) => number !== undefined).length * 2 >= all.length;
+    for (const { number, said } of all) {
+      const isRemark = number === undefined && (givesNumbers || OF_ALL_ITEMS_RE.test(said));
+      const item = isRemark ? undefined : this.itemOf(said, number);
       if (item === undefined) {
         if (this.isSaidAround(said) && !this.beside.includes(said)) this.beside.push(said);
         continue;
@@ -151,7 +204,7 @@ class NotesOnItems {
     this.cutAt = endsEarly ? last : undefined;
     for (const [item, said] of read) {
       const before = this.notes.get(item);
-      if (before === undefined || this.leftOut(item, said) <= this.leftOut(item, before)) this.notes.set(item, said);
+      if (before === undefined || this.leftOut(item, said).length <= this.leftOut(item, before).length) this.notes.set(item, said);
     }
   }
 
@@ -161,24 +214,27 @@ class NotesOnItems {
     return words.length > 1 && known / words.length >= 0.6 && figuresIn(said).every((figure) => this.around.has(figure));
   }
 
-  /** How many figures of the item are not in what was noted on it. */
-  private leftOut(item: number, said: string): number {
-    const text = this.text.items.find(({ number }) => number === item)?.text ?? "";
-    const held = figuresIn(said);
-    return figuresIn(text.replace(BEGINS_ITEM_RE, "")).filter((figure) => !held.includes(figure)).length;
+  /** The names, days and figures of the item that are not in what was noted on it. */
+  private leftOut(item: number, said: string): string[] {
+    const held = new Set([...figuresIn(said), ...[...said.matchAll(WORD_RE)].map(([word]) => word.toLowerCase().replace(/['’]s$/, ""))]);
+    return (this.details.get(item) ?? []).filter((detail) => !held.has(detail));
+  }
+
+  /** Whether a figure, or more than half of its names and days, are missing in the note on an item. */
+  private isShort(item: number): boolean {
+    const said = this.notes.get(item);
+    if (said === undefined) return false;
+    const left = this.leftOut(item, said);
+    return left.some((detail) => /^\d/.test(detail)) || left.length * 2 > (this.details.get(item)?.length ?? 0);
   }
 
   get missing(): NumberedItem[] {
     return this.text.items.filter(({ number }) => !this.notes.has(number));
   }
 
-  /** What is to be read again: the missing ones, and once those of which a figure was left out. */
-  toRead(withFigures: boolean): NumberedItem[] {
-    const { items } = this.text;
-    const short = withFigures ? items.filter(({ number }) => this.leftOut(number, this.notes.get(number) ?? "") > 0 && this.notes.has(number)) : [];
-    // Where most of them have none, the reader did not take them for a part of the answer.
-    const again = short.length * 3 <= items.length ? short : [];
-    return items.filter((item) => !this.notes.has(item.number) || item.number === this.cutAt || again.includes(item));
+  /** What is to be read again: the missing ones, and once those of which much was left out. */
+  toRead(withShort: boolean): NumberedItem[] {
+    return this.text.items.filter(({ number }) => !this.notes.has(number) || number === this.cutAt || (withShort && this.isShort(number)));
   }
 
   all(): string[] {
@@ -196,7 +252,7 @@ interface OneReading {
 export async function readEachItem(
   text: NumberedText,
   first: OneReading,
-  read: (content: string, numbers: readonly number[]) => Promise<OneReading | undefined>,
+  read: (content: string, items: ItemsAsked) => Promise<OneReading | undefined>,
 ): Promise<{ points: string[]; missing: number[] }> {
   const notes = new NotesOnItems(text);
   notes.add(first.points, first.endsEarly);
@@ -207,7 +263,7 @@ export async function readEachItem(
     const left = notes.missing.length;
     // What stands after the last item was not read either where the list ended before it.
     const tail = left > 0 && lastItem !== undefined && open.includes(lastItem) ? `\n\n${text.after}` : "";
-    const next = await read(`${open.map((item) => item.text.trim()).join("\n\n")}${tail}`, open.map(({ number }) => number));
+    const next = await read(`${open.map((item) => item.text.trim()).join("\n\n")}${tail}`, { numbers: open.map(({ number }) => number), again: open.length > left });
     if (next === undefined) break;
     notes.add(next.points, next.endsEarly);
     if (pass > 0 && notes.missing.length === left) break;
