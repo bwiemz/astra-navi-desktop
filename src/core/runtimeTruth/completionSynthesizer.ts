@@ -1,5 +1,6 @@
 import type { LanguageCode } from "../languages.ts";
 import { doingOfState } from "./deviceStates.ts";
+import { moveInWords } from "./movedFiles.ts";
 import {
   GUARD_LINES,
   countDistinctVerifiedEntities,
@@ -14,6 +15,7 @@ import {
   isServiceClaimKind,
   receiptMatchesClaimKindOnly,
   whatFailed,
+  withoutPutRight,
 } from "./receiptMatching.ts";
 import { withNote } from "./replyCut.ts";
 import type {
@@ -73,8 +75,11 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
 
   const clauses: string[] = [];
   for (const kind of order) {
-    const group = grouped.get(kind);
-    if (!group || group.length === 0) continue;
+    const all = grouped.get(kind) ?? [];
+    const moved = kind === "file_write" ? all.filter((r) => r.moves !== undefined) : [];
+    clauses.push(...new Set(moved.flatMap((r) => (r.moves ?? []).map(moveInWords))));
+    const group = all.filter((r) => !moved.includes(r));
+    if (group.length === 0) continue;
 
     if (kind === "file_write" || kind === "file_delete" || kind === "file_read") {
       const verb = kind === "file_delete" ? "deleted" : kind === "file_read" ? "read" : "saved";
@@ -457,9 +462,10 @@ function formatSingleUnverifiedClaimDenial(
  * unverified/mismatched claims are provided, appends explicit honest denials of what was NOT done.
  */
 export function synthesizeCompletionFromReceipts(
-  receipts: readonly ToolExecutionReceipt[],
+  allReceipts: readonly ToolExecutionReceipt[],
   options: SynthesizedCompletionOptions = {},
 ): SynthesizedCompletionResult {
+  const receipts = withoutPutRight(allReceipts);
   const language: LanguageCode = options.language ?? "en";
   const lines = GUARD_LINES[language];
   const verifiedReceipts = receipts.filter(

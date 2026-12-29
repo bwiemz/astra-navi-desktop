@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
+import type { MovedFile } from "./movedFiles.ts";
 import { backedByItsWords, onlyLooked } from "./receiptMatching.ts";
 import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, normalizePathTarget } from "./receiptTargets.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
@@ -52,24 +53,28 @@ const DENIES_RE = /\b(?:not|never|no|nicht|nie|kein\p{L}*|pas|jamais|nunca|non)\
 const ANOTHER_DEED_RE =
   /\b(?:delet|remov|eras|e?mail|sen[dt]|upload|shar(?:e|ing)|print|mov(?:e|ing)|cop(?:y|ie)|renam|encrypt|compress|zipp|sync|back(?:ed)?\s+up|push|commit|post|publish|open|ran|run|execut|install|translat|verif|check|test|schedul|remind)\p{L}*/giu;
 
+/** What a move or a copy is told as, beside where the file is now. */
+const MOVED_RE = /\b(?:mov(?:e|ing)|renam|transfer|verschob|umbenannt|déplac|renomm|mov(?:id|í)|movi)\p{L}*/giu;
+const COPIED_RE = /\b(?:cop(?:y|ie)|kopier|copi)\p{L}*/giu;
+
 const HOME_ROOT = String.raw`(?:~|(?:\/var)?\/(?:home|users)\/[^/]+|\/root|[a-z]:\/users\/[^/]+)`;
 const AT_HOME_RE = new RegExp(String.raw`^${HOME_ROOT}$`);
 const BELOW_HOME_RE = new RegExp(String.raw`^${HOME_ROOT}\/`);
 const LEADS_TO_A_PLACE = String.raw`\b(?:in|on|to|into|at|inside|under|im|ins|auf|dans|sur|en|nella?|sulla?)\s+(?:\p{L}+(?:'s)?\s+){0,2}["'*_]*`;
 
-function place(western: string, eastern: string): RegExp {
-  return new RegExp(`${LEADS_TO_A_PLACE}(?:${western})(?![\\p{L}\\p{N}_/\\\\-])|(?:${eastern})`, "iu");
+function place(western: string, eastern: string, mayGoOn = false): RegExp {
+  return new RegExp(`${LEADS_TO_A_PLACE}(?:${western})(?![\\p{L}\\p{N}_${mayGoOn ? "" : "/\\\\"}-])|(?:${eastern})`, "iu");
 }
 
 const HOME_RE = place(
   String.raw`home[\s-]*(?:folder|directory|dir|ordner|verzeichnis)|home|benutzerordner|dossier\s+personnel|carpeta\s+personal`,
   "ホームフォルダ|ホームディレクトリ|主目录|主文件夹",
 );
-/** The usual folders, by what they are called in a sentence and on the disk. */
+/** The usual folders, by what they are called in a sentence and on the disk. "Documents/Work" is one too. */
 const FOLDERS: readonly (readonly [said: RegExp, onDisk: readonly string[]])[] = [
-  [place("desktop|schreibtisch|bureau|escritorio|scrivania", "デスクトップ|桌面"), ["desktop", "schreibtisch", "bureau", "escritorio", "scrivania", "デスクトップ", "桌面"]],
-  [place("documents|dokumente|documentos|documenti", "ドキュメント|书类|文档"), ["documents", "dokumente", "documentos", "documenti", "ドキュメント", "文档"]],
-  [place("downloads|téléchargements|descargas", "ダウンロード|下载"), ["downloads", "téléchargements", "descargas", "ダウンロード", "下载"]],
+  [place("desktop|schreibtisch|bureau|escritorio|scrivania", "デスクトップ|桌面", true), ["desktop", "schreibtisch", "bureau", "escritorio", "scrivania", "デスクトップ", "桌面"]],
+  [place("documents|dokumente|documentos|documenti", "ドキュメント|书类|文档", true), ["documents", "dokumente", "documentos", "documenti", "ドキュメント", "文档"]],
+  [place("downloads|téléchargements|descargas", "ダウンロード|下载", true), ["downloads", "téléchargements", "descargas", "ダウンロード", "下载"]],
 ];
 
 function nameOf(path: string): string {
@@ -136,6 +141,29 @@ function writesFiles(receipt: VerifiedToolReceipt): boolean {
   return (receipt.actionKinds ?? []).includes("file_write");
 }
 
+const NO_LONGER_THERE_RE = /(?:\bis\s+)?\bno\s+longer\s+((?:in|on|at)\b[^;,.]{0,120})[;,]?/giu;
+
+/** "It is no longer in Downloads": said of the folder that a move took the file from, that is so. */
+function withoutWhereItWas(sentence: string, moves: readonly MovedFile[]): string {
+  const left = moves.map(({ from }) => nameOf(folderOf(normalizePathTarget(from))));
+  return sentence.replace(NO_LONGER_THERE_RE, (all, where: string) =>
+    left.some((folder) => folder !== "" && where.toLowerCase().includes(folder)) ? " " : all,
+  );
+}
+
+/** The file of which she says that it is no longer where a move has just put it. */
+function deniedWhereItIs(sentence: string, moves: readonly MovedFile[]): string | undefined {
+  const denied = [...sentence.matchAll(NO_LONGER_THERE_RE)].flatMap(([, where = ""]) => placesSaidIn(where));
+  const now = moves.map(({ to }) => normalizePathTarget(to)).find((path) => denied.some((place) => isAt(place, folderOf(path))));
+  return now === undefined ? undefined : nameOf(now);
+}
+
+/** Where the files of a call are now: after a move, no longer where they came from. */
+function placesAfter({ moves, filePaths }: VerifiedToolReceipt): string[] {
+  if (!moves) return filePaths ?? [];
+  return moves.flatMap(({ from, to, isCopy }) => (isCopy ? [to, from] : [to])).map(normalizePathTarget);
+}
+
 /** The text of the file is known in full only where it is short: a long one is cut in the notes on the call. */
 function hasShortText(receipt: VerifiedToolReceipt): boolean {
   const [, chars] = /\((\d+) characters\)/.exec(receipt.stateDiffSummary) ?? [];
@@ -144,13 +172,17 @@ function hasShortText(receipt: VerifiedToolReceipt): boolean {
 
 /** What a sentence tells of a file, held against the calls of the turn. Undefined where it tells nothing that they decide. */
 export function fileVerdict(said: string, told: FileTold): FileVerdict | undefined {
-  const sentence = normalizeTextForTruthChecks(said.slice(0, MAX_READ));
+  const movesDone = told.receipts.flatMap((r) => (r.postConditionStatus === "verified" ? (r.moves ?? []) : []));
+  const moved = movesDone.filter(({ isCopy }) => !isCopy);
+  const sentence = withoutWhereItWas(normalizeTextForTruthChecks(said.slice(0, MAX_READ)), moved);
+  const denied = endsAsQuestion(sentence) ? undefined : deniedWhereItIs(sentence, moved);
+  if (denied !== undefined && sentence.toLowerCase().includes(denied)) return { is: "different", name: denied, what: "place" };
   const unquoted = sentence.replace(QUOTED_RE, " ");
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) return undefined;
   const worked = told.receipts.filter((r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true);
   const wrote = worked.filter(writesFiles);
   const lower = sentence.toLowerCase();
-  const paths = wrote.flatMap((r) => (r.filePaths ?? []).map((path) => ({ path, receipt: r })));
+  const paths = wrote.flatMap((r) => placesAfter(r).map((path) => ({ path, receipt: r })));
   const known = [...new Set(paths.map(({ path }) => nameOf(path)))].filter((name) => name.length > 2 && lower.includes(name));
 
   const missing = missingFile(sentence, told, worked);
@@ -184,6 +216,8 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
   rest = rest.replace(/\b(\d+) files?\b/g, (words, count: string) => (Number(count) === only.size ? " " : words));
   if (namesIn(rest).some((name) => !told.evidence.toLowerCase().includes(name))) return undefined;
   if ((rest.match(/\d+/g) ?? []).some((number) => !new RegExp(String.raw`(?<!\d)${number}(?!\d)`).test(told.evidence))) return undefined;
+  if (moved.length > 0) rest = rest.replace(MOVED_RE, " ");
+  if (movesDone.length > moved.length) rest = rest.replace(COPIED_RE, " ");
   // A word of the text that he had her write tells of no deed.
   const written = new Set(wrote.flatMap((r) => r.words?.names ?? []));
   const tellsOfAnotherDeed = [...rest.matchAll(ANOTHER_DEED_RE)].some(([word]) => !written.has(word));
@@ -197,7 +231,7 @@ function missingFile(sentence: string, { request, receipts }: FileTold, worked: 
   const isWished = WANTS_IT_MADE_RE.test(wish) && !ASKS_ABOUT_IT_RE.test(wish);
   if (!isWished && !SAYS_YES_RE.test(wish)) return undefined;
   // A look, a command or a script may have shown it or made it under another name.
-  const isKnownWhatTheyDid = worked.every((r) => !onlyLooked(r) && (r.actionKinds ?? []).every((kind) => kind !== "command" && kind !== "unknown" && kind !== "read_only"));
+  const isKnownWhatTheyDid = worked.every((r) => r.moves !== undefined || !onlyLooked(r) && (r.actionKinds ?? []).every((kind) => kind !== "command" && kind !== "unknown" && kind !== "read_only"));
   if (!isKnownWhatTheyDid) return undefined;
   const asked = namesIn(wish);
   const touched = new Set(worked.flatMap((r) => (r.filePaths ?? []).map(nameOf)));

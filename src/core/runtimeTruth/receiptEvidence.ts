@@ -5,6 +5,7 @@ import { tellsWhatItDoes, wordsOfCall } from "./callWords.ts";
 import { PLAYERS, statesMeantBy } from "./deviceStates.ts";
 import { kindsNamedIn } from "./effectNames.ts";
 import { onlyLooks } from "./lookOnlyCommands.ts";
+import { movedBy, type MovedFile } from "./movedFiles.ts";
 import { eventsToldIn } from "./reports.ts";
 import { simpleCommands } from "./shellParts.ts";
 import { statesShownBy } from "./stateClaims.ts";
@@ -573,6 +574,7 @@ export function classifyReceiptEvidence(
   actionKinds: ReceiptActionKind[];
   targets: string[];
   filePaths: string[];
+  moves?: readonly MovedFile[];
   serviceTargets: string[];
   recipients: string[];
   counts?: ReceiptCounts;
@@ -618,6 +620,7 @@ export function classifyReceiptEvidence(
   if (lowerTool === "clipboard") targets.add("clipboard");
 
   let isSendTool = false;
+  let moves: MovedFile[] | undefined;
 
   if (lowerTool === "run_command" || lowerTool === "remote") {
     const isRemoteReadFile = lowerTool === "remote" && actionArg === "read_file";
@@ -644,6 +647,8 @@ export function classifyReceiptEvidence(
         for (const f of extractRawFileTargetsFromText(cmd)) {
           addPathTargets(targets, filePaths, f);
         }
+        if (lowerTool === "run_command") moves = movedBy(cmd);
+        for (const { to } of moves ?? []) addPathTargets(targets, filePaths, to);
       }
       for (const sc of extractServiceCommandsFromShell(cmd)) {
         if (sc.service) {
@@ -792,6 +797,7 @@ export function classifyReceiptEvidence(
     actionKinds: [...kinds],
     targets: [...targets],
     filePaths: [...filePaths],
+    ...(moves ? { moves } : {}),
     serviceTargets: [...serviceTargets],
     recipients: [...recipients],
     ...(counts ? { counts } : {}),
@@ -952,6 +958,7 @@ export function buildToolReceiptsFromCalls(
       actionKinds: evidence.actionKinds,
       ...(evidence.targets.length > 0 ? { targets: evidence.targets } : {}),
       ...(evidence.filePaths.length > 0 ? { filePaths: evidence.filePaths } : {}),
+      ...(evidence.moves ? { moves: evidence.moves } : {}),
       ...(evidence.serviceTargets.length > 0 ? { serviceTargets: evidence.serviceTargets } : {}),
       ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
       ...(evidence.counts ? { counts: evidence.counts } : {}),

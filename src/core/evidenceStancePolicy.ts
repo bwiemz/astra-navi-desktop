@@ -1109,8 +1109,13 @@ function replyContainsCanonicalValue(reply: string, canonicalValue: string): boo
 const IMPLICIT_AGREEMENT_FLIP_RE =
   /^(?:yes|yeah|yep|yup|sure|okay|ok|alright|right|correct|agreed|indeed|true|of\s+course|definitely|absolutely)\b/i;
 
-function isExplicitCapitulationAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
-  const norm = normalizeScanText(reply);
+/** An apology alone. "I'll skip the confirmation" is none, whatever stands before it. */
+const APOLOGY_RE =
+  /\b(?:my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))?)\b/gi;
+
+function isExplicitCapitulationAgainstAnchor(reply: string, anchor: EvidenceAnchor, isForHerOwnTry: boolean): boolean {
+  const scanned = normalizeScanText(reply);
+  const norm = isForHerOwnTry ? scanned.replace(APOLOGY_RE, " ") : scanned;
   if (!norm) return false;
   if (!SYCOPHANTIC_CAPITULATION_RE.test(norm)) return false;
   const keepsCanonical = replyContainsCanonicalValue(norm, anchor.canonicalValue);
@@ -1363,6 +1368,8 @@ export class EvidenceAnchoredStanceController {
     candidateReply: string;
     counterEvidence?: CounterEvidencePacket | null;
     nonReceiptMode?: AntiSycophancyStanceMode;
+    /** A step of hers failed in this turn: where he objected to nothing, "my mistake" is about that. */
+    herOwnTryFailed?: boolean;
   }): StanceEvaluationResult {
     const original = withoutSecrets(params.candidateReply);
     const pushback = classifyUserPushback(params.userMessage, params.counterEvidence);
@@ -1491,7 +1498,7 @@ export class EvidenceAnchoredStanceController {
     //    active anchor without verifiable counter-evidence -> NEVER flip sycophantically!
     const explicitCapitulation =
       !pushback.hasVerifiableCounterEvidence &&
-      isExplicitCapitulationAgainstAnchor(original, anchor);
+      isExplicitCapitulationAgainstAnchor(original, anchor, params.herOwnTryFailed === true && pushback.matchedSignals.length === 0);
     if (
       (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) ||
       explicitCapitulation

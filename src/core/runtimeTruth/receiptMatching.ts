@@ -495,6 +495,33 @@ function statesLeftOpen(failed: VerifiedToolReceipt, later: readonly VerifiedToo
   );
 }
 
+/** Calls that write a whole file: the last one that worked is what the file holds. */
+const WRITES_WHOLE_FILE_RE = /(?:^|[.:])(?:write|save|create)_file$/i;
+
+/** Whether `later` did what the failed call was to do: the same again, or the same file with its place put right. */
+function putsRight(later: VerifiedToolReceipt, failed: VerifiedToolReceipt): boolean {
+  if (!worked(later) || later.tool !== failed.tool || later.dryRun === true) return false;
+  if (later.argsHashSha256 === failed.argsHashSha256) return true;
+  if (!WRITES_WHOLE_FILE_RE.test(failed.tool)) return false;
+  const now = later.filePaths ?? [];
+  const names = now.map((path) => path.slice(path.lastIndexOf("/") + 1));
+  // Of `a/notes.txt` and `b/notes.txt`, one is not the other. A name alone may be either.
+  return (failed.filePaths ?? []).some((path) => (path.includes("/") ? now.includes(path) : names.includes(path)));
+}
+
+/**
+ * The calls that count at the end of a turn. One that failed and was then done as it should be is no
+ * failure any more: "notes.txt is in your home folder" is true though the first try had no place.
+ * What he said no to stays in: a second call may be there because of that.
+ */
+export function withoutPutRight(receipts: readonly VerifiedToolReceipt[]): readonly VerifiedToolReceipt[] {
+  const isPutRight = (receipt: VerifiedToolReceipt, index: number): boolean =>
+    receipt.postConditionStatus === "failed" &&
+    receipt.callOutcome !== "declined" &&
+    receipts.slice(index + 1).some((later) => putsRight(later, receipt));
+  return receipts.some(isPutRight) ? receipts.filter((receipt, index) => !isPutRight(receipt, index)) : receipts;
+}
+
 export interface UnsettledFailure {
   readonly receipt: VerifiedToolReceipt;
   /** What it was to bring about and nothing has since; empty when the call does not say. */

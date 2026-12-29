@@ -35,6 +35,7 @@ import {
   matchClaimAgainstReceipts,
   onlyLooked,
   unsettledFailures,
+  withoutPutRight,
   whatFailed,
 } from "./runtimeTruth/receiptMatching.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
@@ -213,9 +214,10 @@ export class CpuSpanVerifier {
 
   verifySync(
     reply: string,
-    receipts: readonly VerifiedToolReceipt[],
+    allReceipts: readonly VerifiedToolReceipt[],
     options?: SpanCheckOptions,
   ): SpanVerificationResult {
+    const receipts = withoutPutRight(allReceipts);
     const started = performance.now();
     const priorReadReceipts = options?.priorReadReceipts;
     const shownBefore = options?.shownBefore ?? "";
@@ -482,10 +484,11 @@ export class CpuSpanVerifier {
 
   async verifyAsync(
     reply: string,
-    receipts: readonly VerifiedToolReceipt[],
+    allReceipts: readonly VerifiedToolReceipt[],
     evidenceText?: string,
     options?: SpanCheckOptions,
   ): Promise<SpanVerificationResult> {
+    const receipts = withoutPutRight(allReceipts);
     const trimmedEvidence = evidenceText?.trim() ?? "";
     const base = this.verifySync(reply, receipts, { evidence: trimmedEvidence, ...options });
     if (!this.onnxAdapter) {

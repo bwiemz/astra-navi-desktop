@@ -801,6 +801,7 @@ export async function verifyAndCommitReplyPhase(
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateReply: candidateText,
         nonReceiptMode: ctx.probeEscalated ? "strict" : truthCfg?.antiSycophancyMode,
+        herOwnTryFailed: turnReceipts.some((r) => r.postConditionStatus === "failed" && r.callOutcome !== "declined"),
       });
       brain.lastStanceEvaluation = stanceEval;
       if (stanceEval.sycophanticFlipBlocked) {
