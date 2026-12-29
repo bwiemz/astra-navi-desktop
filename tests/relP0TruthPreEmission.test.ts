@@ -408,7 +408,7 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
             expect(turn.joined, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
             expect(turn.onSpeak, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
             expect(turn.historyJson, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
-            expect(turn.joined, `[strict=${strictMode}] ${wrongClaim.text}`).toContain("I cannot verify that detail");
+            expect(turn.joined, `[strict=${strictMode}] ${wrongClaim.text}`).toContain("I cannot confirm that detail");
             expect(guard.reasons(), `[strict=${strictMode}] ${wrongClaim.text}`).not.toEqual([]);
             expect(turn.events.some((e) => e.type === "caution"), `[strict=${strictMode}] ${wrongClaim.text}`).toBe(false);
             expect(handle.calls.length, `[strict=${strictMode}] ${wrongClaim.text} verifierCalls`).toBeGreaterThanOrEqual(1);
@@ -447,7 +447,7 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         );
         expect(wrongRam.joined).not.toMatch(/\b128\b|128\s*GB/i);
         expect(wrongRam.historyJson).not.toMatch(/\b128\b|128\s*GB/i);
-        expect(wrongRam.joined).toContain("I cannot verify that detail");
+        expect(wrongRam.joined).toContain("I cannot confirm that detail");
         expect(guard.reasons()).not.toEqual([]);
         expect(wrongRam.events.some((e) => e.type === "caution")).toBe(false);
 
@@ -456,7 +456,7 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
           splitWordChunks("Your system is running Windows 11."),
         );
         expect(wrongOs.joined).not.toMatch(/Windows 11/i);
-        expect(wrongOs.joined).toContain("I cannot verify that detail");
+        expect(wrongOs.joined).toContain("I cannot confirm that detail");
         expect(guard.reasons()).not.toEqual([]);
         expect(wrongOs.events.some((e) => e.type === "caution")).toBe(false);
       } finally {
@@ -482,7 +482,7 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         );
         expect(toolTurn.joined).not.toMatch(/\b128\b|128\s*GB/i);
         expect(toolTurn.historyJson).not.toMatch(/\b128\b|128\s*GB/i);
-        expect(toolTurn.joined).toContain("I cannot verify that detail");
+        expect(toolTurn.joined).toContain("I cannot confirm that detail");
         expect(guard.reasons()).not.toEqual([]);
         expect(toolTurn.events.some((e) => e.type === "caution")).toBe(false);
         expect(handle.calls.length).toBeGreaterThanOrEqual(1);
@@ -955,7 +955,7 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
           splitWordChunks(`Here:\n\n- Breathe.\n- Your disk has 120 GB left.\n- Rest.\n\n${code}`),
         );
         expect(mixed.joined.trim()).toBe(
-          `Here:\n\n- Breathe.\n- Rest.\n\n${code}\n\nI cannot verify that detail against the evidence available in this turn.`,
+          `Here:\n\n- Breathe.\n- Rest.\n\n${code}\n\nI cannot confirm that detail, so please do not rely on it.`,
         );
         expect(mixed.events.filter((e) => e.type === "caution")).toEqual([]);
         expect(guard.reasons().join("\n")).toContain("contradiction=0.84");

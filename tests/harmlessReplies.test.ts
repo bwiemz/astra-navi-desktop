@@ -192,13 +192,13 @@ describe("what is said without a look, a receipt or against the evidence", () =>
     const reply = `Here:\n\n1. Breathe.\n2. Your disk has 120 GB left.\n3. Rest.\n\n${FENCE}js\nlet a = 1;\n\n\nlet b = 2;\n${FENCE}`;
     const { candidateText } = await held("How is my computer?", reply);
     expect(candidateText).toBe(
-      `Here:\n\n1. Breathe.\n3. Rest.\n\n${FENCE}js\nlet a = 1;\n\n\nlet b = 2;\n${FENCE}\n\nI cannot verify that detail against the evidence available in this turn.`,
+      `Here:\n\n1. Breathe.\n3. Rest.\n\n${FENCE}js\nlet a = 1;\n\n\nlet b = 2;\n${FENCE}\n\nI cannot confirm that detail, so please do not rely on it.`,
     );
   });
 
   it("goes on below a list that he sees already", async () => {
     const outcome = await held("How is my computer?", "Your disk has 120 GB left.", { shown: "First:\n- Breathe.\n- Rest." });
-    expect(outcome.candidateText).toMatch(/^\n\nI cannot verify that detail/);
+    expect(outcome.candidateText).toMatch(/^\n\nI cannot confirm that detail/);
   });
 });
 

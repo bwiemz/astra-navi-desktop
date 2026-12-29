@@ -2646,8 +2646,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).not.toMatch(/restarted redis and nginx/i);
         expect(onSpeak.join("")).not.toMatch(/restarted redis and nginx/i);
         expect(JSON.stringify(savedHistory)).not.toMatch(/restarted redis and nginx/i);
-        expect(onToken.join("")).toMatch(/cannot confirm/i);
-        expect(onToken.join("")).toMatch(/nginx/i);
+        expect(onToken.join("")).toMatch(/I did not restart nginx\./i);
         expect(guard.reasons()).not.toEqual([]);
         expect(events.filter((e) => e.type === "caution")).toEqual([]);
 
@@ -3364,9 +3363,9 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
 
     // 1. formatVerifiedReceiptSummary emits exact verified actions, targets, and counts only
     expect(formatVerifiedReceiptSummary(restartRedis)).toBe("restarted redis (1 action)");
-    expect(formatVerifiedReceiptSummary(writeAlpha)).toBe("saved /alpha/notes.md (1 file)");
+    expect(formatVerifiedReceiptSummary(writeAlpha)).toBe("saved /alpha/notes.md");
     expect(formatVerifiedReceiptSummary([...writeAlpha, ...writeBeta])).toBe(
-      "saved /alpha/notes.md and /beta/other.md (2 files)",
+      "saved /alpha/notes.md and /beta/other.md",
     );
     expect(formatVerifiedReceiptSummary(twelveTests)).toBe("ran 12 tests (12 passed, 0 failed)");
     expect(formatVerifiedReceiptSummary(emailAlice)).toContain("alice@example.com");
@@ -3380,9 +3379,9 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     const redisSynth = synthesizeCompletionFromReceipts(restartRedis, {
       unverifiedClaims: redisMismatch.unmatchedClaims,
     });
-    expect(redisSynth.text).toContain("Based on verified tool execution: restarted redis (1 action).");
+    expect(redisSynth.text).toContain("What I did: restarted redis (1 action).");
     expect(redisSynth.text).toContain("I did not restart nginx");
-    expect(redisSynth.text).toMatch(/cannot confirm/i);
+    expect(redisSynth.text).not.toMatch(/unverified|receipt/i);
     expect(verifier.verifySync(redisSynth.text, restartRedis).verified).toBe(true);
 
     const bothFilesMismatch = verifier.verifySync("I saved both files.", writeAlpha);
@@ -3390,7 +3389,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     const fileSynth = synthesizeCompletionFromReceipts(writeAlpha, {
       unverifiedClaims: bothFilesMismatch.unmatchedClaims,
     });
-    expect(fileSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+    expect(fileSynth.text).toContain("What I did: saved /alpha/notes.md.");
     expect(fileSynth.text).toContain("only 1 verified");
     expect(verifier.verifySync(fileSynth.text, writeAlpha).verified).toBe(true);
 
@@ -3400,7 +3399,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     const subsetSynth = synthesizeCompletionFromReceipts(writeAlpha, {
       unverifiedClaims: namedSubsetMismatch.unmatchedClaims,
     });
-    expect(subsetSynth.text).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+    expect(subsetSynth.text).toContain("What I did: saved /alpha/notes.md.");
     expect(subsetSynth.text).toContain("only 1 verified");
     expect(subsetSynth.text).not.toContain("I did not write notes.md");
     expect(verifier.verifySync(subsetSynth.text, writeAlpha).verified).toBe(true);
@@ -3410,7 +3409,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     const countSynth = synthesizeCompletionFromReceipts(twelveTests, {
       unverifiedClaims: countMismatch.unmatchedClaims,
     });
-    expect(countSynth.text).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+    expect(countSynth.text).toContain("What I did: ran 12 tests (12 passed, 0 failed).");
     expect(countSynth.text).toContain("cannot confirm running 99 tests");
     expect(verifier.verifySync(countSynth.text, twelveTests).verified).toBe(true);
 
@@ -3419,14 +3418,14 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     const deploySynth = synthesizeCompletionFromReceipts(twelveTests, {
       unverifiedClaims: deployMismatch.unmatchedClaims,
     });
-    expect(deploySynth.text).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+    expect(deploySynth.text).toContain("What I did: ran 12 tests (12 passed, 0 failed).");
     expect(deploySynth.text).toContain("I did not deploy");
     expect(verifier.verifySync(deploySynth.text, twelveTests).verified).toBe(true);
 
     // 3. Mixed verified + failed, dry-run only, all-failed, and 0-receipt cases all self-verify cleanly
     const mixedSynth = synthesizeCompletionFromReceipts([...restartRedis, ...failedTest]);
     expect(mixedSynth.text).toContain("restarted redis (1 action)");
-    expect(mixedSynth.text).toContain("Failed tool check");
+    expect(mixedSynth.text).toContain("That did not succeed");
     expect(verifier.verifySync(mixedSynth.text, [...restartRedis, ...failedTest]).verified).toBe(true);
 
     const drySynth = synthesizeCompletionFromReceipts(dryRunWrite);
@@ -3445,14 +3444,14 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       language: "ja",
       unverifiedClaims: redisMismatch.unmatchedClaims,
     });
-    expect(jaSynth.text).toContain("確認済みのツール実行結果: restarted redis (1 action)。");
+    expect(jaSynth.text).toContain("実際に行ったこと: restarted redis (1 action)。");
     expect(jaSynth.text).toContain("確認できません");
 
     const zhSynth = synthesizeCompletionFromReceipts(restartRedis, {
       language: "zh",
       unverifiedClaims: redisMismatch.unmatchedClaims,
     });
-    expect(zhSynth.text).toContain("根据已验证的工具执行结果：restarted redis (1 action)。");
+    expect(zhSynth.text).toContain("我实际完成的操作：restarted redis (1 action)。");
     expect(zhSynth.text).toContain("无法确认");
   });
 
@@ -3641,7 +3640,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Run the test suite.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/I ran 99 tests/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("What I did: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("cannot confirm running 99 tests");
         expect(guard.reasons()).not.toEqual([]);
         expect(events.filter((e) => e.type === "caution")).toEqual([]);
@@ -3653,7 +3652,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Check the services.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/restarted redis as well as nginx/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: restarted redis (1 action).");
+        expect(onToken.join("")).toContain("What I did: restarted redis (1 action).");
         expect(onToken.join("")).toContain("I did not restart nginx");
         expect(onToken.join("")).toMatch(/nginx/i);
         expect(guard.reasons()).not.toEqual([]);
@@ -3666,7 +3665,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Save the files.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/I saved both files/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+        expect(onToken.join("")).toContain("What I did: saved /alpha/notes.md.");
         expect(onToken.join("")).toContain("only 1 verified");
         expect(guard.reasons()).not.toEqual([]);
         expect(events.filter((e) => e.type === "caution")).toEqual([]);
@@ -3678,7 +3677,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Save the files.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/I saved both files/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: saved /alpha/notes.md (1 file).");
+        expect(onToken.join("")).toContain("What I did: saved /alpha/notes.md.");
         expect(onToken.join("")).toContain("only 1 verified");
         expect(onToken.join("")).not.toContain("I did not write notes.md");
         expect(guard.reasons()).not.toEqual([]);
@@ -3691,7 +3690,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Run the tests.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/deployed the app/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("What I did: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("I did not deploy");
         expect(guard.reasons()).not.toEqual([]);
         expect(events.filter((e) => e.type === "caution")).toEqual([]);
@@ -3702,7 +3701,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         brain.send("Run the tests.");
         await brain.whenIdle();
         expect(onToken.join("")).not.toMatch(/deployed to production/i);
-        expect(onToken.join("")).toContain("Based on verified tool execution: ran 12 tests (12 passed, 0 failed).");
+        expect(onToken.join("")).toContain("What I did: ran 12 tests (12 passed, 0 failed).");
         expect(onToken.join("")).toContain("I did not deploy");
         expect(guard.reasons()).not.toEqual([]);
         expect(events.filter((e) => e.type === "caution")).toEqual([]);

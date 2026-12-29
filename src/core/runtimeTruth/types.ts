@@ -309,6 +309,10 @@ export interface HiddenStateProbeAdapter {
 export interface GuardLines {
   /** Every receipt failed its check. */
   failed: (failures: string) => string;
+  /** He said no to all that did not run. */
+  declined: string;
+  /** A rule of his or of hers stopped all that did not run. */
+  refused: string;
   /** Every receipt was a dry-run simulation. */
   dryRunOnly: string;
   /** Tools ran, but none of them backs what she said. */

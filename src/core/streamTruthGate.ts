@@ -719,6 +719,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
   const spanOptions = {
     request: input.userMessage,
     shownBefore,
+    evidence: evidenceForVerify,
     ...(input.hisMessages ? { hisMessages: input.hisMessages } : {}),
   };
   const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(

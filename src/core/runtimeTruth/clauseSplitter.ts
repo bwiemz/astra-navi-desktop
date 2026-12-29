@@ -30,6 +30,11 @@ export const CLAUSE_CONTRASTIVE_NO_COMMA_RE = new RegExp(
   "i",
 );
 
+/** A question mark, and after it nothing but marks and blanks. The time grows with the length only. */
+export function endsAsQuestion(sentence: string): boolean {
+  return /[?？]/.test(/(?<=[\p{L}\p{N}]|^)[^\p{L}\p{N}]+$/u.exec(sentence)?.[0] ?? "");
+}
+
 const CLAUSE_QUESTION_AFTER_COMMA_RE =
   /^(?:should|would|could|can|shall|will|may|might|do|does|did|don't|didn't|won't|wouldn't|can't|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|want\s+me\s+to|need\s+me\s+to|ready\s+to)\b|^(?:right|okay|ok|alright|huh|yes|no|cool|good)\s*[?？]/i;
 

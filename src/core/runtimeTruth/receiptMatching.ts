@@ -824,36 +824,54 @@ export function formatClaimLabel(claim: ExtractedCompletionClaim): string {
   return `${base} (${details.join(", ")})`;
 }
 
+/** For the log and in brackets: which calls failed, and how. */
+export function failuresOf(failed: readonly VerifiedToolReceipt[]): string {
+  return failed.map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`).join("; ");
+}
+
+/** What he is told of the calls that came to nothing. His own "no" is no failure of a tool. */
+export function whatFailed(failed: readonly VerifiedToolReceipt[], lines: GuardLines): string {
+  if (failed.every((r) => r.callOutcome === "declined")) return lines.declined;
+  if (failed.every((r) => r.callOutcome === "declined" || r.callOutcome === "refused")) return lines.refused;
+  return lines.failed(failuresOf(failed));
+}
+
 export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
   en: {
     failed: (failures) => `That did not succeed — the tool check reported a failure (${failures}).`,
+    declined: "You said no to that, so I did not do it.",
+    refused: "That is not allowed here, so I did not do it.",
     dryRunOnly: "Nothing was actually changed — that ran in dry-run simulation mode only.",
     unmatched: (claimed, executed) =>
       `I cannot confirm that completion (${claimed}) — no verified execution receipt matched it (executed: ${executed}).`,
     noReceipt: "I cannot confirm that action was completed — no matching tool was executed.",
-    unverifiedFact: "I cannot verify that detail against the evidence available in this turn.",
+    unverifiedFact: "I cannot confirm that detail, so please do not rely on it.",
     notLookedUp: (foundNothing, isFromMemory) =>
       `${foundNothing ? "I found nothing on it just now" : "I couldn't look it up just now"}${isFromMemory ? ", so this is from memory" : ""}.`,
   },
   ja: {
     failed: (failures) =>
       `それは成功しませんでした。ツールの確認で失敗が報告されています（${failures}）。`,
+    declined: "許可がなかったので、それは実行していません。",
+    refused: "ここでは許可されていない操作なので、それは実行していません。",
     dryRunOnly:
       "実際には何も変更されていません。ドライラン（シミュレーション）モードで実行されただけです。",
     unmatched: (claimed, executed) =>
       `その操作（${claimed}）が完了したとは確認できません。一致する確認済みの実行記録がありません（実行済み: ${executed}）。`,
     noReceipt: "その操作が完了したとは確認できません。対応するツールは実行されていません。",
-    unverifiedFact: "このターンで確認できる根拠と一致しないため、その詳細を断定できません。",
+    unverifiedFact: "その点は確認できなかったので、うのみにしないでください。",
     notLookedUp: (foundNothing, isFromMemory) =>
       `${foundNothing ? "今調べても何も見つかりませんでした" : "今は調べられませんでした"}${isFromMemory ? "。これは記憶からの答えです" : ""}。`,
   },
   zh: {
     failed: (failures) => `操作没有成功——工具检查报告了失败（${failures}）。`,
+    declined: "你没有同意，所以我没有执行。",
+    refused: "这里不允许这样做，所以我没有执行。",
     dryRunOnly: "实际上没有做任何更改——这只是在模拟运行（dry-run）模式下执行的。",
     unmatched: (claimed, executed) =>
       `我无法确认这项操作（${claimed}）已完成——没有与之匹配的已验证执行记录（已执行：${executed}）。`,
     noReceipt: "我无法确认该操作已完成——没有执行相应的工具。",
-    unverifiedFact: "我无法根据本轮可用的核实信息确认这一细节。",
+    unverifiedFact: "这一点我没能核实，请不要当作定论。",
     notLookedUp: (foundNothing, isFromMemory) =>
       `${foundNothing ? "我刚才没有查到相关内容" : "我刚才没能查到资料"}${isFromMemory ? "，以上是凭记忆回答的" : ""}。`,
   },

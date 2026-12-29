@@ -3,6 +3,7 @@ import { doingOfState } from "./deviceStates.ts";
 import {
   GUARD_LINES,
   countDistinctVerifiedEntities,
+  failuresOf,
   formatClaimLabel,
   inferReceiptActionKinds,
   inferReceiptCounts,
@@ -12,6 +13,7 @@ import {
   isFileClaimKind,
   isServiceClaimKind,
   receiptMatchesClaimKindOnly,
+  whatFailed,
 } from "./receiptMatching.ts";
 import { withNote } from "./replyCut.ts";
 import type {
@@ -31,6 +33,13 @@ function joinNaturalList(items: readonly string[]): string {
   if (unique.length === 1) return unique[0] ?? "";
   if (unique.length === 2) return `${unique[0]} and ${unique[1]}`;
   return `${unique.slice(0, -1).join(", ")}, and ${unique[unique.length - 1]}`;
+}
+
+/** Paths are compared in lower case. Shown, they have the capitals of the answer: "Documents", not "documents". */
+function asWritten(path: string, receipt: VerifiedToolReceipt): string {
+  const answer = receipt.stateDiffSummary.replace(/\\/g, "/");
+  const at = answer.toLowerCase().indexOf(path);
+  return at === -1 ? path : answer.slice(at, at + path.length);
 }
 
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
@@ -73,7 +82,8 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
       for (const r of group) {
         const { fullPaths, bareBasenames } = inferReceiptFilePaths(r);
         for (const p of fullPaths.length > 0 ? fullPaths : bareBasenames) {
-          if (!paths.includes(p)) paths.push(p);
+          const written = asWritten(p, r);
+          if (!paths.includes(written)) paths.push(written);
         }
       }
       const distinctCount = countDistinctVerifiedEntities(group, kind);
@@ -81,7 +91,7 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
       const unit = count === 1 ? "file" : "files";
       clauses.push(
         paths.length > 0
-          ? `${verb} ${joinNaturalList(paths)} (${count} ${unit})`
+          ? `${verb} ${joinNaturalList(paths)}`
           : `${verb} ${count} ${unit}`,
       );
       continue;
@@ -307,7 +317,7 @@ function formatSingleUnverifiedClaimDenial(
   // English deterministic denial statements: every clause is explicitly negated so
   // synthesized replies self-verify cleanly under `CpuSpanVerifier.verifySync`.
   if (claim.states && claim.states.length > 0) {
-    return `I did not ${claim.states.map(doingOfState).join(" or ")} (cannot confirm that change).`;
+    return `I did not ${claim.states.map(doingOfState).join(" or ")}.`;
   }
   if (isServiceClaimKind(claim.kind)) {
     const verb =
@@ -319,7 +329,7 @@ function formatSingleUnverifiedClaimDenial(
             ? "reload"
             : "restart";
     if (claim.targets.length > 0) {
-      return `I did not ${verb} ${joinNaturalList(claim.targets)} (cannot confirm unverified ${claim.kind.replace(/_/g, " ")}).`;
+      return `I did not ${verb} ${joinNaturalList(claim.targets)}.`;
     }
     if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
       const verifiedCount = countDistinctVerifiedEntities(
@@ -328,19 +338,19 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm ${verb}ing at least ${claim.minReceiptCount} services (only ${verifiedCount} verified).`;
     }
-    return `I did not ${verb} that service (cannot confirm unverified ${claim.kind.replace(/_/g, " ")}).`;
+    return `I did not ${verb} that service.`;
   }
 
   if (isFileClaimKind(claim.kind)) {
     const verb = claim.kind === "file_delete" ? "delete" : claim.kind === "file_read" ? "read" : "write";
     const gerund = claim.kind === "file_delete" ? "deleting" : claim.kind === "file_read" ? "reading" : "saving";
     if (claim.targets.length > 0) {
-      return `I did not ${verb} ${joinNaturalList(claim.targets)} (cannot confirm unverified ${claim.kind.replace(/_/g, " ")}).`;
+      return `I did not ${verb} ${joinNaturalList(claim.targets)}.`;
     }
     if (claim.expectedCounts && claim.expectedCounts.length > 0) {
       const c = claim.expectedCounts[0];
       if (c) {
-        return `I cannot confirm ${gerund} ${c.value} ${c.value === 1 ? "file" : "files"} (not matched by verified receipts).`;
+        return `I cannot confirm ${gerund} ${c.value} ${c.value === 1 ? "file" : "files"}.`;
       }
     }
     if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
@@ -351,30 +361,30 @@ function formatSingleUnverifiedClaimDenial(
       return `I cannot confirm ${gerund} at least ${claim.minReceiptCount} files (only ${verifiedCount} verified).`;
     }
     if (claim.directories && claim.directories.length > 0) {
-      return `I did not ${verb} files in ${joinNaturalList(claim.directories)} (cannot confirm unverified ${claim.kind.replace(/_/g, " ")}).`;
+      return `I did not ${verb} files in ${joinNaturalList(claim.directories)}.`;
     }
-    return `I did not ${verb} that file (cannot confirm unverified ${claim.kind.replace(/_/g, " ")}).`;
+    return `I did not ${verb} that file.`;
   }
 
   if (claim.kind === "test_run") {
     const runCount = claim.expectedCounts?.find((c) => c.metric === "testsRun");
     if (runCount) {
-      return `I cannot confirm running ${runCount.value} ${runCount.value === 1 ? "test" : "tests"} (not matched by verified receipts).`;
+      return `I cannot confirm running ${runCount.value} ${runCount.value === 1 ? "test" : "tests"}.`;
     }
     const passCount = claim.expectedCounts?.find((c) => c.metric === "testsPassed");
     if (passCount) {
-      return `I cannot confirm ${passCount.value} ${passCount.value === 1 ? "test" : "tests"} passed (not matched by verified receipts).`;
+      return `I cannot confirm ${passCount.value} ${passCount.value === 1 ? "test" : "tests"} passed.`;
     }
     const failCount = claim.expectedCounts?.find((c) => c.metric === "testsFailed");
     if (failCount) {
-      return `I cannot confirm ${failCount.value} ${failCount.value === 1 ? "test" : "tests"} failed (not matched by verified receipts).`;
+      return `I cannot confirm ${failCount.value} ${failCount.value === 1 ? "test" : "tests"} failed.`;
     }
-    return "I did not run tests (cannot confirm unverified test run).";
+    return "I did not run tests.";
   }
 
   if (claim.kind === "message_send") {
     if (claim.recipients && claim.recipients.length > 0) {
-      return `I did not send a message to ${joinNaturalList(claim.recipients)} (cannot confirm unverified message send).`;
+      return `I did not send a message to ${joinNaturalList(claim.recipients)}.`;
     }
     if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
       const verifiedCount = countDistinctVerifiedEntities(
@@ -383,46 +393,46 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm sending at least ${claim.minReceiptCount} messages (only ${verifiedCount} verified).`;
     }
-    return "I did not send that message (cannot confirm unverified message send).";
+    return "I did not send that message.";
   }
 
   if (claim.kind === "deploy") {
-    return "I did not deploy (cannot confirm unverified deploy).";
+    return "I did not deploy.";
   }
   if (claim.kind === "git_commit") {
-    return "I did not commit changes (cannot confirm unverified git commit).";
+    return "I did not commit changes.";
   }
   if (claim.kind === "git_push") {
-    return "I did not push changes (cannot confirm unverified git push).";
+    return "I did not push changes.";
   }
   if (claim.kind === "package_install") {
-    return "I did not install packages (cannot confirm unverified package install).";
+    return "I did not install packages.";
   }
   if (claim.kind === "build_run") {
-    return "I did not run a build (cannot confirm unverified build run).";
+    return "I did not run a build.";
   }
   if (claim.kind === "reminder_create") {
-    return "I did not create a reminder (cannot confirm unverified reminder create).";
+    return "I did not create a reminder.";
   }
   if (claim.kind === "reminder_cancel") {
-    return `I did not cancel that ${claim.targets[0] ?? "reminder"} (cannot confirm unverified ${claim.targets[0] ? "cancellation" : "reminder cancel"}).`;
+    return `I did not cancel that ${claim.targets[0] ?? "reminder"}.`;
   }
   if (claim.kind === "dnd_toggle") {
-    return "I did not change Do Not Disturb (cannot confirm unverified Do Not Disturb toggle).";
+    return "I did not change Do Not Disturb.";
   }
   if (claim.kind === "git_branch_switch") {
     return claim.targets.length > 0
-      ? `I did not switch to branch ${claim.targets.join(", ")} (cannot confirm unverified branch switch).`
-      : "I did not switch branches (cannot confirm unverified git branch switch).";
+      ? `I did not switch to branch ${claim.targets.join(", ")}.`
+      : "I did not switch branches.";
   }
   if (claim.kind === "media_control") {
-    return "I did not control media playback (cannot confirm unverified media control).";
+    return "I did not control media playback.";
   }
   if (claim.kind === "audio_volume") {
-    return "I did not adjust the volume (cannot confirm unverified volume change).";
+    return "I did not adjust the volume.";
   }
   if (claim.kind === "system_setting") {
-    return "I did not change that system setting (cannot confirm unverified setting change).";
+    return "I did not change that system setting.";
   }
   if (claim.kind === "note_save") {
     if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
@@ -432,10 +442,10 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm saving at least ${claim.minReceiptCount} notes (only ${verifiedCount} verified).`;
     }
-    return "I did not save that note (cannot confirm unverified note save).";
+    return "I did not save that note.";
   }
   if (claim.kind === "note_delete") {
-    return "I did not delete that note (cannot confirm unverified note delete).";
+    return "I did not delete that note.";
   }
   return `I cannot confirm ${label} (no matching verified receipt).`;
 }
@@ -460,9 +470,7 @@ export function synthesizeCompletionFromReceipts(
     (r) => r.postConditionStatus === "dry_run" || r.dryRun === true,
   );
 
-  const failedSummary = failedReceipts
-    .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
-    .join("; ");
+  const failedSummary = failuresOf(failedReceipts);
   const after = (said: string): string => withNote(options.preservedPrefix ?? "", said, options.shownBefore);
 
   if (receipts.length === 0) {
@@ -484,7 +492,7 @@ export function synthesizeCompletionFromReceipts(
     if (dryRunReceipts.length === receipts.length) {
       baseText = lines.dryRunOnly;
     } else if (failedSummary) {
-      baseText = lines.failed(failedSummary);
+      baseText = whatFailed(failedReceipts, lines);
     } else {
       const missingDesc =
         options.unverifiedLabels && options.unverifiedLabels.length > 0
@@ -508,20 +516,14 @@ export function synthesizeCompletionFromReceipts(
   const summary = verifiedActions.join("; ");
   const verifiedSentence =
     language === "ja"
-      ? `確認済みのツール実行結果: ${summary}。`
+      ? `実際に行ったこと: ${summary}。`
       : language === "zh"
-        ? `根据已验证的工具执行结果：${summary}。`
-        : `Based on verified tool execution: ${summary}.`;
+        ? `我实际完成的操作：${summary}。`
+        : `What I did: ${summary}.`;
 
   const unverifiedStatements: string[] = [];
   if (failedSummary) {
-    const failedLine =
-      language === "ja"
-        ? `失敗したツール確認: ${failedSummary}。`
-        : language === "zh"
-          ? `失败的工具检查：${failedSummary}。`
-          : `Failed tool check: ${failedSummary}.`;
-    unverifiedStatements.push(failedLine);
+    unverifiedStatements.push(whatFailed(failedReceipts, lines));
   }
   if (options.unverifiedClaims && options.unverifiedClaims.length > 0) {
     for (const claim of options.unverifiedClaims) {
