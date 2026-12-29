@@ -510,7 +510,7 @@ export function gate<Input>(
             return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
           }
           // Before he is asked: a yes would put the file where he did not want it.
-          const elsewhere = savesElsewhere(rawWritePath, resolvedWritePath, policySnapshot.home, host.currentOwnerMessage?.() ?? "");
+          const elsewhere = savesElsewhere(rawWritePath, resolvedWritePath, policySnapshot.home, host.currentOwnerMessage?.() ?? "", policySnapshot.folders);
           if (elsewhere !== undefined) {
             audit("failed", "refused", "a bare name, though he named a place");
             return adapt(elsewhere);

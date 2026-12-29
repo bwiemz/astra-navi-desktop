@@ -31,6 +31,7 @@ import {
 } from "./brainToolLoopHelpers.ts";
 import type { BrainTurnRuntime, PhaseOutcome, TurnRunContext } from "./brainTurnRuntime.ts";
 import type { TurnConsent } from "./brainTypes.ts";
+import { pointNotInNotes } from "./pointAsked.ts";
 import { toolsForTurn } from "./turnTools.ts";
 
 /**
@@ -635,6 +636,7 @@ export async function assembleToolsAndPromptPhase(
   const aside = [
     brain.clock.next(deps.lab?.now?.()),
     ctx.onScreen,
+    message.event ? "" : pointNotInNotes(message.text, deps.engine.getHistory()),
     savedTaskAside,
     repairAside,
     message.overReadOut === true

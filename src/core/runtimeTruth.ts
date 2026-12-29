@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
+import type { UsualFolders } from "./usualFolders.ts";
 import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
@@ -201,13 +202,15 @@ export interface SpanCheckOptions {
 export class CpuSpanVerifier {
   private readonly onnxAdapter: OnnxSpanVerifierAdapter | null;
   private readonly lines: GuardLines;
+  private readonly folders: UsualFolders | undefined;
 
   /**
    * `language` picks the language of the line that replaces a claim it cannot back: the one
    * she is set to speak. Without it the line is English. The caution notice and the span
    * reasons are not covered and stay English.
    */
-  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode }) {
+  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode; folders?: UsualFolders }) {
+    this.folders = options?.folders;
     this.onnxAdapter = options?.onnxAdapter ?? null;
     this.lines = GUARD_LINES[options?.language ?? "en"];
   }
@@ -255,7 +258,7 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      const file = fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: options?.evidence ?? "" });
+      const file = fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: options?.evidence ?? "", folders: this.folders });
       if (file && file.is !== "backed") {
         if (file.is === "missing") {
           const claim: ExtractedCompletionClaim = { kind: "file_write", targets: [file.name] };
@@ -650,7 +653,7 @@ export class CpuSpanVerifier {
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
       if (item.place === "program") continue;
-      if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence })?.is === "backed") continue;
+      if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
       const lowerSent = trimmedSent.toLowerCase();

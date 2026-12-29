@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { UsualFolders } from "../usualFolders.ts";
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import type { MovedFile } from "./movedFiles.ts";
@@ -24,6 +25,8 @@ export interface FileTold {
   readonly receipts: readonly VerifiedToolReceipt[];
   /** All that the turn has to go by: the calls with what they were given and answered, and his words. */
   readonly evidence: string;
+  /** Where his desktop and the like really are, where that is known. */
+  readonly folders?: UsualFolders | undefined;
 }
 
 const MAX_READ = 2_000;
@@ -100,8 +103,10 @@ export function placesSaidIn(text: string): string[] {
   return [...(HOME_RE.test(read) ? ["home"] : []), ...FOLDERS.filter(([said]) => said.test(read)).map(([, onDisk]) => onDisk[0] ?? "")];
 }
 
-function isAt(place: string, folder: string): boolean {
+function isAt(place: string, folder: string, usual: UsualFolders = {}): boolean {
   if (place === "home") return AT_HOME_RE.test(folder);
+  const real = normalizePathTarget(usual[place as keyof UsualFolders] ?? "");
+  if (real !== "" && (folder === real || folder.startsWith(`${real}/`))) return true;
   const onDisk = FOLDERS.find(([, names]) => names[0] === place)?.[1] ?? [];
   return folder.split("/").some((part) => onDisk.includes(part));
 }
@@ -110,17 +115,24 @@ function isAt(place: string, folder: string): boolean {
  * What she is told when she passes a bare file name, which lands in her own folder (`path`), though
  * he named another place ("in my home folder"). Undefined where the file goes where he wants it.
  */
-export function savesElsewhere(given: string, path: string, home: string | undefined, request: string): string | undefined {
+export function savesElsewhere(
+  given: string,
+  path: string,
+  home: string | undefined,
+  request: string,
+  usual: UsualFolders = {},
+): string | undefined {
   if (/[\\/~:]/.test(given) || request === "" || !home) return undefined;
   const folder = folderOf(normalizePathTarget(path));
-  const missed = placesSaidIn(request).find((place) => (place === "home" ? folder !== normalizePathTarget(home) : !isAt(place, folder)));
+  const missed = placesSaidIn(request).find((place) => (place === "home" ? folder !== normalizePathTarget(home) : !isAt(place, folder, usual)));
   if (missed === undefined) return undefined;
-  const meant = missed === "home" ? `"${join(home, given)}"` : `the whole path of the file in the ${missed} folder`;
+  const wished = missed === "home" ? home : usual[missed as keyof UsualFolders];
+  const meant = wished ? `"${join(wished, given)}"` : `the whole path of the file in the ${missed} folder`;
   return `That failed: nothing was saved. A name alone goes to your own folder, and Captain named another place. Call this again with ${meant}, or with "${path}" if your own folder is meant.`;
 }
 
 /** Whether a file at `path` is where the sentence says. True where nobody can tell. */
-function isWhereSaid(path: string, sentence: string): boolean {
+function isWhereSaid(path: string, sentence: string, usual: UsualFolders | undefined): boolean {
   const said = extractRawFileTargetsFromText(sentence).filter((p) => hasDirectoryPrefix(p) && nameOf(p) === nameOf(path));
   if (said.length > 0) return said.some((p) => path === p || (p.startsWith("~/") ? path.endsWith(p.slice(1)) : path.endsWith(`/${p}`)));
   const folder = folderOf(path);
@@ -134,7 +146,7 @@ function isWhereSaid(path: string, sentence: string): boolean {
   const misses = hints.some((hint) => hint.startsWith("/") && path.startsWith("/"));
   const places = placesSaidIn(sentence);
   if (places.length === 0 || !BELOW_HOME_RE.test(path)) return !misses;
-  return places.some((one) => isAt(one, folder));
+  return places.some((one) => isAt(one, folder, usual));
 }
 
 function writesFiles(receipt: VerifiedToolReceipt): boolean {
@@ -152,9 +164,9 @@ function withoutWhereItWas(sentence: string, moves: readonly MovedFile[]): strin
 }
 
 /** The file of which she says that it is no longer where a move has just put it. */
-function deniedWhereItIs(sentence: string, moves: readonly MovedFile[]): string | undefined {
+function deniedWhereItIs(sentence: string, moves: readonly MovedFile[], usual: UsualFolders | undefined): string | undefined {
   const denied = [...sentence.matchAll(NO_LONGER_THERE_RE)].flatMap(([, where = ""]) => placesSaidIn(where));
-  const now = moves.map(({ to }) => normalizePathTarget(to)).find((path) => denied.some((place) => isAt(place, folderOf(path))));
+  const now = moves.map(({ to }) => normalizePathTarget(to)).find((path) => denied.some((place) => isAt(place, folderOf(path), usual)));
   return now === undefined ? undefined : nameOf(now);
 }
 
@@ -175,7 +187,7 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
   const movesDone = told.receipts.flatMap((r) => (r.postConditionStatus === "verified" ? (r.moves ?? []) : []));
   const moved = movesDone.filter(({ isCopy }) => !isCopy);
   const sentence = withoutWhereItWas(normalizeTextForTruthChecks(said.slice(0, MAX_READ)), moved);
-  const denied = endsAsQuestion(sentence) ? undefined : deniedWhereItIs(sentence, moved);
+  const denied = endsAsQuestion(sentence) ? undefined : deniedWhereItIs(sentence, moved, told.folders);
   if (denied !== undefined && sentence.toLowerCase().includes(denied)) return { is: "different", name: denied, what: "place" };
   const unquoted = sentence.replace(QUOTED_RE, " ");
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) return undefined;
@@ -196,7 +208,7 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
 
   for (const name of meant) {
     const full = paths.filter(({ path }) => nameOf(path) === name && hasDirectoryPrefix(path));
-    if (full.length > 0 && !full.some(({ path }) => isWhereSaid(path, sentence))) return { is: "different", name, what: "place" };
+    if (full.length > 0 && !full.some(({ path }) => isWhereSaid(path, sentence, told.folders))) return { is: "different", name, what: "place" };
   }
   const evidence = lettersOf(told.evidence);
   let rest = lower;

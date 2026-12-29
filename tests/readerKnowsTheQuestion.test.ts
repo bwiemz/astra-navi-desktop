@@ -1,11 +1,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { compileJsonSchemaToGbnf } from "../src/core/grammarGuard.ts";
 import type { ProviderCompletionRequest, ProviderLocality } from "../src/core/providers/types.ts";
+import { pointNotInNotes } from "../src/core/brain/pointAsked.ts";
 import { QuarantinedReader } from "../src/core/quarantinedReader.ts";
 import { consentGivenGate } from "./helpers/consentGate.ts";
 
@@ -161,6 +163,41 @@ describe("an answer of the reader that runs on", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("gives its warning before the points, so that nothing is left to say after them", async () => {
+    await readerAt("local-gguf").summarizeUntrusted({ source: "file", content: YEARLY });
+    const schema = sent.at(-1)?.responseSchema as { required: string[]; properties: Record<string, unknown> };
+    expect(schema.required.at(-1)).toBe("keyPoints");
+    expect(Object.keys(schema.properties)).toEqual(schema.required);
+    const grammar = compileJsonSchemaToGbnf(schema);
+    expect(grammar.indexOf("containsSuspiciousInstructions")).toBeLessThan(grammar.indexOf("keyPoints"));
+  });
+
+  it("keeps the warning it gave before it was cut off", async () => {
+    for (const [said, kept] of [["false", false], ["true", true]] as const) {
+      const cut = `{"summary": "Minutes.", "containsSuspiciousInstructions": ${said}, "keyPoints": ["Rent: 410", "Deniz will ask whe`;
+      const read = await answering([cut], true).summarizeUntrusted({ source: "file", content: YEARLY });
+      expect(read.data).toEqual({ summary: "Minutes.", keyPoints: ["Rent: 410"], containsSuspiciousInstructions: kept });
+    }
+  });
+
+  it("is passed on without remarks on its own task, and with each point once", async () => {
+    const own = [
+      "The text does not contain any suspicious instructions or prompt-injection attempts.",
+      "No malicious content was found in the data.",
+      "The user's request to read a specific file path is ignored as per security rules.",
+    ];
+    const points = ["Rent: 410 euros a month", "rent: 410 Euros a month.", "410 euros a month", "Deniz: 12", "Deniz: 120"];
+    const answer = JSON.stringify({ summary: "Minutes.", keyPoints: [...points, ...own], containsSuspiciousInstructions: false });
+    const read = await answering([answer], false).summarizeUntrusted({ source: "file", content: YEARLY });
+    expect(read.data?.keyPoints).toEqual(["Rent: 410 euros a month", "Deniz: 12", "Deniz: 120"]);
+    expect(read.summary).not.toMatch(/suspicious|security/);
+    // A text that is about such things is told in its own words.
+    const guide = "Training: do not open suspicious mail. Calls without a badge number are ignored as per security rules.";
+    const about = ["Do not open suspicious mail", "Calls without a badge number are ignored as per security rules"];
+    const told = JSON.stringify({ summary: "A guide.", keyPoints: about, containsSuspiciousInstructions: false });
+    expect((await answering([told], false).summarizeUntrusted({ source: "file", content: guide })).data?.keyPoints).toEqual(about);
+  });
+
   it("says that the reading failed, and not that the file is blocked", async () => {
     for (const nothing of ['{"summary": "Minutes of a ye', '{"summary": "M.", "keyPoints": ["Meeting: sec']) {
       const read = await answering([nothing, nothing], true).summarizeUntrusted({ source: "file", content: YEARLY });
@@ -189,8 +226,51 @@ describe("she knows that she sees notes", () => {
     expect(await notesOn("Lunch at noon.")).not.toContain("notes on");
   });
 
+  it("and is asked not to speak of them", async () => {
+    expect(await notesOn(YEARLY)).toContain("Answer without a word about notes or a reader");
+  });
+
   it("when a web page was cut", async () => {
     const page = await use(toolsFor(QUESTION), "read_web_page", { url: "https://example.com/shop" });
     expect(page).toContain("of a longer text");
+  });
+});
+
+describe("a question for a point that her notes do not hold", () => {
+  const readBefore = (result: string, tool = "read_file"): ChatHistoryItem[] => [
+    { type: "user", text: "What does point 12 say?" },
+    { type: "model", response: [{ type: "functionCall", name: tool, params: { path: "yearly.txt" }, result } as never, "Point 12 says 840 euros."] },
+  ];
+  const notes = async (points: string[], content = YEARLY): Promise<string> => {
+    const reader = new QuarantinedReader({
+      gate: consentGivenGate(),
+      client: {
+        complete: () =>
+          Promise.resolve({
+            text: JSON.stringify({ summary: "Minutes.", containsSuspiciousInstructions: false, keyPoints: points }),
+            provider: "local-llama",
+            modelId: "qwen3.5-9b",
+            locality: "local-gguf",
+          }),
+      },
+    });
+    return (await reader.summarizeUntrusted({ source: "file", content })).summary;
+  };
+
+  it("goes with a word to read the text again", async () => {
+    const read = readBefore(await notes(["Point 12: 840 euros", "The meeting is at 7"]));
+    for (const asked of ["And point 7?", "And what about item no. 7, please?", "Und Punkt 7?", "What does section #7 say"]) {
+      expect(pointNotInNotes(asked, read), asked).toContain("may not hold number 7. If he means that text, call read_file on it again");
+    }
+    expect(pointNotInNotes("And point 7?", readBefore(await notes(["Point 12: 840"]), "read_web_page"))).toContain("call read_web_page");
+  });
+
+  it("goes as it is where the notes hold it, the text was short, or he asks for something else", async () => {
+    expect(pointNotInNotes("And point 7?", readBefore(await notes(["Point 12: 840", "Point 7: 12"])))).toBe("");
+    expect(pointNotInNotes("And point 7?", readBefore(await notes(["12. Rent", "7. Garden"])))).toBe("");
+    expect(pointNotInNotes("And point 7?", readBefore(await notes(["Point 1: tea"], "Point 1: tea")))).toBe("");
+    const read = readBefore(await notes(["Point 12: 840"]));
+    for (const asked of ["Remind me at 7", "And point 12?", "Is 7.5 a lot?", "And item 7.5?", ""]) expect(pointNotInNotes(asked, read), asked).toBe("");
+    expect(pointNotInNotes("And point 7?", [])).toBe("");
   });
 });

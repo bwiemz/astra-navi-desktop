@@ -1,6 +1,7 @@
 import { access, constants, readFile } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { delimiter, join } from "node:path";
+import { usualFolders, type UsualFolders } from "./usualFolders.ts";
 
 /** Programs the assistant's instructions mention when they are present on this machine. */
 const PROBED_COMMANDS = [
@@ -39,6 +40,8 @@ export interface EnvironmentFacts {
    * path would name the real user. Left out, she is told `workspace`.
    */
   toldWorkspace?: string;
+  /** Where his desktop, documents and downloads are. Left out, she knows only his home folder. */
+  folders?: UsualFolders;
   osName: string;
   desktop: string;
   commands: ReadonlySet<ProbedCommand>;
@@ -71,15 +74,18 @@ async function readOsName(): Promise<string> {
 }
 
 export async function detectEnvironment(workspace: string): Promise<EnvironmentFacts> {
-  const found = await Promise.all(
-    PROBED_COMMANDS.map(async (command) => ((await isOnPath(command)) ? command : null)),
-  );
+  const home = homedir();
+  const [folders, ...found] = await Promise.all([
+    usualFolders(home),
+    ...PROBED_COMMANDS.map(async (command) => ((await isOnPath(command)) ? command : null)),
+  ]);
   const session = process.env["XDG_SESSION_TYPE"];
   const desktop = process.env["XDG_CURRENT_DESKTOP"] ?? "unknown desktop";
   return {
     userName: userInfo().username,
-    home: homedir(),
+    home,
     workspace,
+    folders,
     osName: await readOsName(),
     desktop: session ? `${desktop} (${session})` : desktop,
     commands: new Set(found.filter((command): command is ProbedCommand => command !== null)),

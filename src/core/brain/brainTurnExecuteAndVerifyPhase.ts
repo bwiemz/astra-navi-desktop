@@ -125,6 +125,7 @@ export async function executePromptStreamPhase(
   const preFlushVerifier = new CpuSpanVerifier({
     ...(activeOnnxVerifier ? { onnxAdapter: activeOnnxVerifier } : {}),
     language: deps.config.value.language,
+    ...(deps.environment.folders ? { folders: deps.environment.folders } : {}),
   });
   ctx.preFlushVerifier = preFlushVerifier;
 

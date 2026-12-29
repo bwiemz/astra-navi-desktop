@@ -18,6 +18,7 @@ import type {
   ToolSequenceGuard,
 } from "../riskRules.ts";
 import type { IfcEnforcementMode, IfcValueLabel, ShadowIfcObserver } from "../shadowIfc.ts";
+import type { UsualFolders } from "../usualFolders.ts";
 
 export interface RequestSummary {
   title: string;
@@ -46,6 +47,8 @@ export type Verdict =
 export interface PolicyContext {
   workspace: string;
   home?: string;
+  /** Where his desktop, documents and downloads really are. */
+  folders?: UsualFolders;
   isKnownAddress?(url: string): boolean;
   readOutsideText?: boolean;
   onlyLocalReadOnlyOutsideText?: boolean;
