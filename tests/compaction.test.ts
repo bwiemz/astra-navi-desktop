@@ -7,6 +7,7 @@ import {
   itemText,
   OLD_RESULT_CHARS,
   splitForSummary,
+  SHORTEN_INSTRUCTIONS,
   SUMMARY_INSTRUCTIONS,
   summaryItems,
   trimOldResults,
@@ -405,17 +406,48 @@ describe("compact", () => {
     expect(result.did).toBe("summarised");
   });
 
-  it("carries an earlier summary into the next one", async () => {
-    const talk = [...summaryItems("Captain's game is called Emberfall."), ...chatty()];
-    const summarise = writer("The game is Emberfall; cave flicker fixed with more Lumen samples.");
+  it("keeps an earlier summary word for word and has only the new part written", async () => {
+    const before = "Created: alpha.txt, bravo.txt. Declined (not made): charlie.txt.";
+    const talk = [...summaryItems(before), ...chatty()];
+    const summarise = writer("Cave flicker fixed with more Lumen samples.");
     const size = count(historyText(talk));
-    await compact(
+    const result = await compact(
       talk,
       { contextTokens: 3000 + size + 500, fixedTokens: 3000 },
       { countTokens: count, summarise },
     );
-    expect(summarise.mock.calls[0]?.[1]).toContain("Emberfall");
-    expect(SUMMARY_INSTRUCTIONS).toContain(EARLIER_MARK);
+    expect(summarise).toHaveBeenCalledTimes(1);
+    expect(summarise.mock.calls[0]?.[1]).not.toContain("alpha.txt");
+    expect((result.items[0] as { text: string }).text).toBe(
+      (summaryItems(`${before}\nCave flicker fixed with more Lumen samples.`)[0] as { text: string }).text,
+    );
+  });
+
+  it("has notes that grew too long written shorter, and cuts the oldest lines where that fails", async () => {
+    const before = Array.from({ length: 150 }, (_, i) => `Saved file-${i}.txt in the home folder.`).join("\n");
+    const talk = [...summaryItems(before), ...chatty()];
+    const plan = { contextTokens: 3000 + count(historyText(talk)) + 500, fixedTokens: 3000 };
+    const folded = async (shorter: string | null) => {
+      const summarise = vi.fn((instructions: string, _text: string) =>
+        Promise.resolve(instructions === SHORTEN_INSTRUCTIONS ? shorter : "Cave flicker fixed with more samples."),
+      );
+      const result = await compact(talk, plan, { countTokens: count, summarise });
+      expect(result.did).toBe("summarised");
+      expect(result.tokensAfter).toBeLessThan(result.tokensBefore);
+      expect(summarise.mock.calls.map((call) => call[1].includes("file-0.txt"))).toEqual([false, true]);
+      return (result.items[0] as { text: string }).text;
+    };
+    const short = await folded("Saved file-0.txt to file-149.txt in the home folder.");
+    expect(short.split("\n").slice(1)).toEqual([
+      "Saved file-0.txt to file-149.txt in the home folder.",
+      "Cave flicker fixed with more samples.",
+    ]);
+    for (const useless of [null, "", `${before} and more`]) {
+      const cut = await folded(useless);
+      expect(count(cut)).toBeLessThanOrEqual(1050);
+      expect(cut).toContain("\nSaved file-149.txt in the home folder.\nCave flicker fixed with more samples.");
+      expect(cut.split("\n")[1]).toMatch(/^Saved file-\d+\.txt in the home folder\.$/);
+    }
   });
 
   it("keeps what the app itself reported, and what she wrote into files, out of the summariser's hands", async () => {
