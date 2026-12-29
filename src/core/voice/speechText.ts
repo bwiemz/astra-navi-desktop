@@ -24,9 +24,9 @@ const ECHOED_APP_MARKER_GLOBAL_RE = new RegExp(
   String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
   "gi",
 );
-/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. */
+/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. One line break and `\s*` hold all further ones. */
 const ECHOED_NEXT_TURN_BLOCK_RE =
-  /(?:\r?\n)+\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
+  /\r?\n\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
 
 /** True when a model reply accidentally echoes one of the app's own internal line markers. */
 export function hasEchoedAppMarker(text: string): boolean {
