@@ -11,6 +11,7 @@ import {
   classifyUserPushback,
   evaluateAiChaperoneReply,
   shouldHoldForNonReceiptStanceCheck,
+  withoutReceiptNumbers,
 } from "../evidenceStancePolicy.ts";
 import { StreamingJsonParamGuard } from "../grammarGuard.ts";
 import { isLoopbackProbeUrl } from "../llamaHiddenStateProbe.ts";
@@ -803,7 +804,7 @@ export async function verifyAndCommitReplyPhase(
       });
       brain.lastStanceEvaluation = stanceEval;
       if (stanceEval.sycophanticFlipBlocked) {
-        candidateText = stanceEval.replyText;
+        candidateText = withoutReceiptNumbers(stanceEval.replyText);
         ctx.verifiedMutated = true;
       }
       const chaperoneEval = evaluateAiChaperoneReply(candidateText, {

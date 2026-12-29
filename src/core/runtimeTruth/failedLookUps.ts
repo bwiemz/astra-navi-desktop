@@ -1,9 +1,11 @@
 import type { LanguageCode } from "../languages.ts";
+import { writtenIn, type WrittenIn } from "../writtenIn.ts";
 import { asksBack } from "../claims.ts";
 import { TOOLS_DEF } from "../permissions/toolsAndSets.ts";
 import { isDeclinedOrFailedToolResult, withoutConnectorHeader } from "../toolFailureWords.ts";
 import type { TracedCall } from "../trace.ts";
 import { straightApostrophes } from "./claimPatterns.ts";
+import { endsAsQuestion } from "./clauseSplitter.ts";
 import { GUARD_LINES } from "./receiptMatching.ts";
 import { classifyVerifiableSentences } from "./sentenceClassifier.ts";
 import { asksForAStory, contentWords } from "./turnEvidence.ts";
@@ -29,7 +31,7 @@ function isLookUp({ tool }: TracedCall): boolean {
   return words.some((word) => ON_THE_WEB.has(word.toLowerCase()));
 }
 
-const WITHHELD_RE = /^(?:\[QUARANTINED_DATA [^\]]*\] Quarantined extraction failed|Not searched\b)/;
+const WITHHELD_RE = /^(?:\[QUARANTINED_DATA [^\]]*\]\s+Reading it did not work\b|Not searched\b)/;
 const FOUND_NOTHING_RE =
   /^(?:no (?:[\w-]+ ){0,3}(?:results?|matches|pages?|hits|articles?|entries)\b|(?:0|zero) (?:results?|matches|hits)\b|nothing (?:was )?found\b|found (?:0|no|nothing)\b|\[\s*\]\s*$|\{[^{}[\]]{0,200}"(?:results|items|hits|data|organic)"\s*:\s*\[\s*\])/i;
 
@@ -44,6 +46,22 @@ const CANNOT = String.raw`(?:can't|cannot|can not|couldn't|could not|unable|not 
 const LOOKING = String.raw`(?:look|search|check|verif|confirm|find|found|reach|access|connect|open|load|fetch|browse|google|pull|read|retrieve|get (?:to|through|online|any|the|a|hold))`;
 const NOT_THERE = String.raw`(?:\b(?:down|offline|dropped|out of reach|unavailable|unreachable|blocked)|(?:\bnot|n't) (?:\w+ )?(?:available|possible|reachable|responding|answering|connected|loading|there|work\w*))\b`;
 const WENT_WRONG = String.raw`(?:${NOT_THERE}|\b(?:fail\w*|error\w*|didn't|did not|wasn't|weren't|won't|tim(?:ed|ing) out|time-?outs?|empty|nothing|zero|broken|refus\w*|turn\w* (?:me|us|astra) away))`;
+/** `\b` and `\w` as they are in "à", "échoué" and "falló" too. */
+const withAccents = (source: string): string =>
+  source
+    .replaceAll("\\b", String.raw`(?:(?<=[\p{L}\p{N}])(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?=[\p{L}\p{N}]))`)
+    .replaceAll("\\w", String.raw`[\p{L}\p{N}]`);
+const SAID_IN_ROMANCE_LANGUAGES: readonly string[] = [
+  // French
+  String.raw`\bde mémoire\b|\bà ma connaissance\b|\bd'après (?:ce que je sais|mes (?:souvenirs|connaissances))|\bsans (?:avoir (?:pu )?)?(?:vérifi|cherch|recherch|consult)\w*|\bnon vérifié\w*|\bhors ligne\b`,
+  String.raw`(?:\bn(?:e |')|\bpas\b|\baucune?\b|\brien\b|\bimpossible\b|\béch(?:ec|ou\w*))[^.!?\n]{0,60}(?:\b(?:re)?cherch\w*|\bvérifi\w*|\btrouv\w*|\bconsult\w*|\baccéd\w*|\bjoindre\b|\bconnexion\b|\bconnect\w*|\binternet\b|\ben ligne\b|\brésultats?\b)|\b(?:recherche|connexion|internet|réseau|page|site)\b[^.!?\n]{0,50}(?:\bn(?:e |')[^.!?\n]{0,30}\b(?:pas|rien|aucun)|\béch(?:ec|ou\w*)|\bindisponible|\binjoignable|\berreur|\bcoupée?)`,
+  // Spanish and Portuguese
+  String.raw`\bde (?:memoria|memória|cabeça)\b|\b(?:que|hasta donde) (?:yo )?(?:sé|recuerdo)\b|\b(?:que|até onde) (?:eu )?(?:sei|lembro)\b|\bsin (?:haberlo )?(?:comprob|verific|busc|consult)\w*|\bsem (?:ter )?(?:verific|confirm|pesquis|consult)\w*|\bsin conexión\b|\bsem (?:conexão|internet|ligação)\b|\b(?:sin|não) verifica\w*`,
+  String.raw`\b(?:no|não|ningún|ninguna|nenhum|nenhuma|nada|sin|sem|falló|falhou|error|erro)\b[^.!?\n]{0,60}\b(?:busc\w*|búsqueda|busca|pesquis\w*|consult\w*|encontr\w*|encontré|verific\w*|comprob\w*|confirmar|acced\w*|acess\w*|internet|conexión|conexão|conect\w*|en línea|online|resultados?)|\b(?:búsqueda|busca|pesquisa|conexión|conexão|internet|red|rede|página|sitio|site)\b[^.!?\n]{0,50}\b(?:no|não|falló|falhou|error|erro|caíd[ao]|indisponible|indisponível|fuera de servicio|fora do ar)\b`,
+  // Italian
+  String.raw`\ba memoria\b|\b(?:per quanto|da quel che|a quanto) (?:ne )?(?:so|ricordo)\b|\bsenza (?:aver(?:lo)? )?(?:verific|controll|cerc|consult)\w*|\bnon verificat\w*|\b(?:non|nessun[ao]?|niente|nulla|senza|fallit[ao]|errore)\b[^.!?\n]{0,60}\b(?:cerc\w*|ricerc\w*|trov\w*|verific\w*|controll\w*|consult\w*|acced\w*|raggiung\w*|internet|connession\w*|conness\w*|online|risultat\w*)|\b(?:ricerca|connessione|internet|rete|pagina|sito)\b[^.!?\n]{0,50}\b(?:non|fallit[ao]|errore|irraggiungibile|assente|giù)\b`,
+];
+
 /** Each looks at one sentence. */
 const SAID_RES: readonly RegExp[] = [
   // From memory, not checked
@@ -59,6 +77,7 @@ const SAID_RES: readonly RegExp[] = [
   // German
   String.raw`\baus dem (?:gedächtnis|kopf)\b|\b(?:soweit|soviel|so weit) (?:ich|astra) (?:\w+ )?(?:weiß|weiss)|\bmeines wissens\b|\bohne (?:(?:nachzu|es zu |das zu )?\w*(?:schauen|sehen|schlagen|prüfen|suchen)|internet|netz|verbindung)|\bungeprüft\b|\bnicht (?:geprüft|überprüft|nachgeschlagen|nachgeschaut|nachgesehen)\b`,
   String.raw`(?:\b(?:suchen?|suchanfragen?|websuchen?|nachschlagen|nachschauen|internet|netz|online|verbindung|seite|webseite)\b[^.!?\n]{0,60}(?:\bnicht\b|\bkein|fehlgeschlagen|gescheitert|erfolglos|fehler|\boffline\b|\bnichts\b)|(?:\bnicht\b|\bkeine?n?\b|\bnichts\b)[^.!?\n]{0,60}\b(?:suchen?|nach(?:schlagen|schauen|sehen|prüfen)|internet\w*|netz|online|verbindung|gefunden|finden|erreich\w*|(?:über)?prüfen))`,
+  ...SAID_IN_ROMANCE_LANGUAGES.map(withAccents),
   // Japanese and Chinese
   String.raw`記憶|覚えている(?:範囲|限り)|知っている(?:範囲|限り)|知識(?:で|から|だけ|に)|調べ(?:られ|きれ|がつか|が付か|ることが(?:でき|出来))|(?:検索|ネット|接続|通信|調べもの)[^。！？\n]{0,20}(?:失敗|でき|出来|ない|ません|なかった|エラー|つながら|繋がら|オフライン|うまくいか)|見つ(?:から|かり|けられ)(?:な|ま)|確認(?:でき|が取れ|できて)(?:な|ま|て)|未確認|オフライン`,
   String.raw`(?:凭|憑|根据|根據|靠)(?:着|著)?(?:我的|自己的)?(?:记忆|記憶|印象|已有知识|知识|知識)|[记記][忆憶](?:中|里|裡)|据我所知|據我所知|(?:搜索|搜寻|搜尋|查询|查詢|查找|联网|聯網|网络|網路|網絡|检索|檢索|连接|連線)[^。！？\n]{0,14}(?:失败|失敗|出错|出錯|不了|不通|不上|没有|沒有|没能|沒能|无法|無法|未能|不可用|超时|超時|断)|(?<![他她它][^。！？\n]{0,10})(?:没|沒|未|无法|無法|没有|沒有|没能|沒能|未能|不能|没法|沒法)[^。！？\n]{0,8}(?:查|搜|找到|联网|聯網|上网|上網|核实|核實|确认|確認|验证|驗證)|(?:查|搜|找|连|連|联|聯)不[到上]|上不了|[查搜][^。！？\n]{0,8}(?:失败|失敗)|离线|離線`,
@@ -81,7 +100,7 @@ function whatItStates(reply: string): string[] {
   return classifyVerifiableSentences(reply).flatMap(({ sentence, place }) => {
     if (place === "program") return [];
     const told = straightApostrophes(sentence).trim().replace(SMALL_TALK_RE, "");
-    return !/[\p{L}\p{N}]/u.test(told) || /[?？]\W*$/.test(told) || OFFERS_RE.test(told) ? [] : [told];
+    return !/[\p{L}\p{N}]/u.test(told) || endsAsQuestion(told) || OFFERS_RE.test(told) ? [] : [told];
   });
 }
 
@@ -105,11 +124,26 @@ function asksForFacts(request: string): boolean {
   return !asksForAStory(request) && !FOR_FUN_OR_IDEAS_RE.test(request) && !GREETS_RE.test(request);
 }
 
-/** The language she answered in, which need not be the one that is set. */
-function languageOf(reply: string, set: LanguageCode): LanguageCode {
-  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(reply)) return "ja";
-  if (/\p{Script=Han}/u.test(reply)) return set === "ja" ? "ja" : "zh";
-  return "en";
+type NotLookedUp = (foundNothing: boolean, isFromMemory: boolean) => string;
+
+/** Languages that she answers in when he writes them. */
+const ALSO_SPOKEN: Readonly<Record<Exclude<WrittenIn, LanguageCode>, NotLookedUp>> = {
+  de: (none, memory) =>
+    `${none ? "Ich habe eben nichts dazu gefunden" : "Ich konnte das eben nicht nachschlagen"}${memory ? ", das ist also aus dem Gedächtnis" : ""}.`,
+  fr: (none, memory) =>
+    `${none ? "Je n'ai rien trouvé à ce sujet" : "Je n'ai pas pu vérifier en ligne"}${memory ? ", je réponds donc de mémoire" : ""}.`,
+  es: (none, memory) =>
+    `${none ? "No he encontrado nada sobre esto" : "No he podido buscarlo ahora"}${memory ? ", así que respondo de memoria" : ""}.`,
+  it: (none, memory) =>
+    `${none ? "Non ho trovato nulla su questo" : "Non sono riuscita a cercarlo adesso"}${memory ? ", quindi rispondo a memoria" : ""}.`,
+  pt: (none, memory) =>
+    `${none ? "Não encontrei nada sobre isso" : "Não consegui pesquisar isso agora"}${memory ? ", por isso respondo de memória" : ""}.`,
+};
+
+/** The sentence in the language she answered in, which need not be the one that is set. */
+function noteIn(reply: string, set: LanguageCode): NotLookedUp {
+  const language = writtenIn(reply, set) ?? "en";
+  return language === "en" || language === "ja" || language === "zh" ? GUARD_LINES[language].notLookedUp : ALSO_SPOKEN[language];
 }
 
 /** What a call was made with, without the names of its fields. */
@@ -164,5 +198,5 @@ export function noteOfFailedLookUp(
   }
   // Nobody has today's weather in memory.
   const isFromMemory = stated.length > 0 && lookUps.some(({ tool }) => tool !== TOOLS_DEF.weather);
-  return GUARD_LINES[languageOf(reply, language)].notLookedUp(brought.every((what) => what === "nothing"), isFromMemory);
+  return noteIn(reply, language)(brought.every((what) => what === "nothing"), isFromMemory);
 }

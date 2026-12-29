@@ -629,6 +629,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     playMicroFiller,
     playVoicedFiller,
     scheduleVoicedActivityFiller,
+    fitFillersTo,
     isListenEcho,
     sayWord,
   } = fillerPlayer;
@@ -1656,6 +1657,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           replyWasInitiated = on;
         },
         scheduleVoicedActivityFiller,
+        fitFillersTo,
         cancelVoicedActivityFiller,
         flushBusPendingReplyText,
         resetBusTextBuffers,

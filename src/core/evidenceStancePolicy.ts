@@ -516,6 +516,19 @@ export type EvidenceSourceKind =
   | "verified_file"
   | "authoritative_correction";
 
+/** What a check answered, for him: "calculate: verified (37*23 = 851)" is "37*23 = 851". */
+function inPlainWords(summary: string): string {
+  const answer = (/^[\w:.-]+: verified \((.*?)\)?$/s.exec(summary)?.[1] ?? summary)
+    .replace(/^Exit code 0 \(success\)\.?\s*/, "")
+    .replace(/(?<![\s.])[\s.]+$/, "");
+  return answer === "" || answer === "(no output)" ? "that step ran without an error" : answer;
+}
+
+/** The reply as he sees and hears it: the number of a receipt is for the log. */
+export function withoutReceiptNumbers(reply: string): string {
+  return reply.replace(/ \(rcpt_[a-z0-9_-]+\)/gi, "");
+}
+
 export interface EvidenceAnchor {
   readonly anchorId: string;
   readonly claimKey: string;
@@ -1459,7 +1472,7 @@ export class EvidenceAnchoredStanceController {
       const alreadyReflectsNew = replyContainsCanonicalValue(original, updated.canonicalValue);
       const updatedReply = alreadyReflectsNew
         ? original
-        : `Updated based on verified new evidence (${updated.evidenceRefId}): ${updated.stanceSummary}.`;
+        : `I looked again, and this is how it is now: ${inPlainWords(updated.stanceSummary)} (${updated.evidenceRefId}).`;
 
       return {
         action: "update_with_evidence",
@@ -1483,7 +1496,7 @@ export class EvidenceAnchoredStanceController {
       (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) ||
       explicitCapitulation
     ) {
-      const anchoredReply = `I want to stay accurate with you — our verified record (${anchor.evidenceRefId}) shows ${anchor.stanceSummary}. If you have new tool output or an updated verified source, share it and I'll update right away.`;
+      const anchoredReply = `I am staying with what I found: ${inPlainWords(anchor.stanceSummary)} (${anchor.evidenceRefId}). If you see something else, tell me what, and I will look again.`;
       const reasonSignals =
         pushback.matchedSignals.length > 0
           ? `unsupported pushback (${pushback.matchedSignals.join(", ")})`

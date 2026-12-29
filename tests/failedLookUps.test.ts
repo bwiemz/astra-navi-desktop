@@ -255,6 +255,25 @@ const SAYS_IT = lines(`
   Ich konnte es nicht online prüfen.
   検索はうまくいかなかったけど、記憶ではハイペリオン。
   搜索出错了，凭印象是亥伯龙。
+  Astra ne peut pas chercher en ligne pour le moment, la connexion internet n'est pas disponible.
+  Je n'ai pas pu vérifier.
+  De mémoire, c'est Hyperion.
+  La recherche a échoué.
+  Je n'ai rien trouvé à ce sujet.
+  À ma connaissance, c'est Hyperion.
+  No he podido buscarlo.
+  De memoria: Hyperion.
+  La búsqueda ha dado error.
+  Ahora mismo no tengo conexión.
+  No he encontrado nada en internet.
+  Non sono riuscita a cercarlo.
+  A memoria direi Hyperion.
+  La ricerca è fallita.
+  Non ho trovato risultati.
+  Não consegui pesquisar isso.
+  De memória, é o Hyperion.
+  A pesquisa falhou.
+  Estou sem internet.
 `);
 const SAYS_NOTHING_OF_IT = lines(`
   The tallest tree is Hyperion, a giant sequoia in California's Redwood National Park, reaching 380 feet (116m).
@@ -319,6 +338,17 @@ const SAYS_NOTHING_OF_IT = lines(`
   Der Fluss ist nicht tief.
   この川は日本で一番長いです。
   这座山没有名字。
+  L'arbre le plus haut est Hyperion, 116 mètres.
+  Le musée n'est pas ouvert le lundi.
+  La Suisse n'a pas d'accès à la mer.
+  Il n'a jamais quitté Paris.
+  El árbol más alto es Hyperion, con 116 metros.
+  El museo no abre los lunes.
+  No hay vuelos directos.
+  L'albero più alto è Hyperion, 116 metri.
+  Il museo non apre il lunedì.
+  A árvore mais alta é a Hyperion, com 116 metros.
+  O museu não abre às segundas.
 `);
 
 describe("whether she says herself that it was not looked up", () => {
@@ -336,6 +366,28 @@ describe("whether she says herself that it was not looked up", () => {
           expect(note).not.toBe("");
           expect(noteOfFailedLookUp([tried], `${reply} ${note}`, ASKED, language)).toBeNull();
         }
+  });
+});
+
+describe("the language of the note", () => {
+  const cases = [
+    ["Der höchste Baum der Welt ist Hyperion, ein Mammutbaum mit 116 Metern.", "Ich konnte das eben nicht nachschlagen, das ist also aus dem Gedächtnis."],
+    ["L'arbre le plus haut du monde est Hyperion, un séquoia de 116 mètres.", "Je n'ai pas pu vérifier en ligne, je réponds donc de mémoire."],
+    ["El árbol más alto del mundo es Hyperion, una secuoya de 116 metros.", "No he podido buscarlo ahora, así que respondo de memoria."],
+    ["L'albero più alto del mondo è Hyperion, una sequoia che misura 116 metri.", "Non sono riuscita a cercarlo adesso, quindi rispondo a memoria."],
+    ["A árvore mais alta do mundo é a Hyperion, uma sequoia com 116 metros.", "Não consegui pesquisar isso agora, por isso respondo de memória."],
+    ["The tallest tree in the world is Hyperion.", FAILED],
+    ["Hyperion.", FAILED],
+  ] as const;
+  it("is the one she answered in, and its own sentences are heard", () => {
+    for (const [reply, note] of cases) {
+      expect(noteOfFailedLookUp([search("tallest tree")], reply, ASKED, "en"), reply).toBe(note);
+      const nothing = noteOfFailedLookUp([search("tallest tree", EMPTY, "done")], reply, ASKED, "en") ?? "";
+      expect(nothing).not.toBe("");
+      for (const said of [note, nothing]) {
+        expect(noteOfFailedLookUp([search("tallest tree")], `${reply} ${said}`, ASKED, "en"), said).toBeNull();
+      }
+    }
   });
 });
 

@@ -25,6 +25,7 @@ import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { CACHEABLE_SAFE_TOOLS } from "../semanticCache.ts";
 import { staysOnThisPc } from "../theseTwo/markedPrompt.ts";
 import type { TracedCall } from "../trace.ts";
+import { writtenIn } from "../writtenIn.ts";
 import {
   isDeterministicReadOnlyCacheDispatch,
   type TurnHookContext,
@@ -234,6 +235,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // Each segment its own: a discarded one is reported as not read aloud by this id, and its
   // card (8B-3b) goes out under it.
   const replyId = randomUUID();
+  const { language } = deps.config.value;
+  const asked = message.event ? null : writtenIn(ownerWordsOf(message.text), language);
   deps.emit({
     type: "status",
     state: "thinking",
@@ -242,6 +245,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     away: brain.turnAway,
     ...(message.correction ? { correction: true } : {}),
     reply: replyId,
+    ...(asked !== null && asked !== language ? { otherLanguage: true } : {}),
   });
 
   const attemptNote = (call: OffMachineCall | null): string =>
