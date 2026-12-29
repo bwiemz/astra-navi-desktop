@@ -58,6 +58,8 @@ export interface MissionsPanelExtraData {
   onSendWorkspaceInput?: (id: string, event: WorkspaceInputEvent) => Promise<void>;
   onDiffWorkflow?: (id: string, fromVersion: number, toVersion: number) => Promise<string>;
   onError?: (message: string) => void;
+  /** He begins a new task: what came of the one before is no longer said. */
+  onNewTask?: () => void;
 }
 
 /** False when what he asked for could not be done. */
@@ -138,7 +140,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
   };
   const list = createTaskList((key) => {
     chosen = true;
-    show(key);
+    show(key, true);
   });
   const newTask = button("New task", "btn btn-main", "plus");
   newTask.addEventListener("click", () => select(NEW));
@@ -208,7 +210,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
   };
 
   /** Shows one thing on the right; the others stay in the page, out of sight. */
-  const show = (key: string): void => {
+  const show = (key: string, isPicked = false): void => {
     const all = entries();
     const known = key === NEW || all.some((entry) => entry.key === key);
     if (!known) {
@@ -273,6 +275,8 @@ function createTasksPage(container: HTMLElement): TasksPage {
     goalHost.hidden = key !== NEW && !key.startsWith("goal:");
     emptyHost.hidden = key !== EMPTY;
     for (const name of PANES) hosts[name].hidden = key !== name;
+    // In a narrow window it opens below the list, which may be long. A question in it comes first.
+    if (isPicked) pane.scrollIntoView?.({ block: "nearest" });
     if (opened) detail?.view.showQuestion();
   };
 
@@ -375,8 +379,13 @@ function createTasksPage(container: HTMLElement): TasksPage {
     chosen = true;
     show(key);
     if (key !== NEW) return;
-    const field = Array.from(goalHost.querySelectorAll("textarea"))[0];
-    field?.focus();
+    extra.onNewTask?.();
+    // With large text the form is taller than the window: its button is to be seen, and the field above all.
+    const field = goalHost.querySelector("textarea");
+    for (const part of [pane, goalHost.querySelector(".goal-new .btn-main"), field]) {
+      part?.scrollIntoView?.({ block: "nearest" });
+    }
+    field?.focus({ preventScroll: true });
   };
 
   return {

@@ -321,6 +321,7 @@ function drawTasks(): void {
       workflows: lastMc.workflows,
       ...(lastMc.repairs ? { repairs: { log: lastMc.repairs, host: repairsHost } } : {}),
       onError: setStatus,
+      onNewTask: () => setStatus(""),
       onAnswer: async (questionId, allowed) => {
         const result = await bridge.everyday.answerQuestion(questionId, allowed);
         setStatus(result.message);
@@ -826,7 +827,10 @@ async function refresh(): Promise<void> {
   }
 }
 
-refreshBtn.addEventListener("click", () => void refresh());
+refreshBtn.addEventListener("click", () => {
+  setStatus("");
+  void refresh();
+});
 onPress(requireEl<HTMLButtonElement>("wb-away-again"), refresh);
 newTaskBtn.addEventListener("click", () => openNewTask(panelMap.missions));
 

@@ -1544,12 +1544,6 @@ input.switch:disabled {
   .task-list {
     overflow: visible;
   }
-  /* Only a long list scrolls by itself: it would push the task he reads off the page. */
-  /* Five of the lines are always there, whether she has a task or not. */
-  .task-list:has(.task:nth-of-type(n + 12)) {
-    overflow: hidden auto;
-    max-height: 60vh;
-  }
   .detail-head {
     padding: 16px 18px 10px;
   }
