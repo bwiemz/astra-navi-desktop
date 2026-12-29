@@ -149,7 +149,7 @@ describe("Tier 5 Adversarial — GAP-8A..8C Off-Machine Screening, Omitted Local
         const body = Buffer.concat(chunks).toString("utf8");
         cloudBodies.push(body);
         res.writeHead(200, { "content-type": "application/json" });
-        const replyText = body.includes('"max_tokens":900')
+        const replyText = body.includes("quarantined data-extraction reader")
           ? JSON.stringify({
               summary: "Cloud benign summary",
               keyPoints: [],
