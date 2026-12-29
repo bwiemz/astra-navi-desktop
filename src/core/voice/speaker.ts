@@ -22,6 +22,7 @@ import { sayable, SettledReply, settledText } from "./settledReply.ts";
 import {
   cleanForSpeech,
   DualLanguageSegmenter,
+  latinToSay,
   parseProsodyScript,
   SentenceSplitter,
   splitCodeBlocks,
@@ -416,7 +417,9 @@ export class Speaker {
     if (this.currentReply === null) return false;
     const { blocks } = splitCodeBlocks(this.replyText);
     // Judged as it is spoken: a lone "[sigh]", a mood tag or a tool call beside it says nothing.
-    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(sayable(this.replyText)));
+    const words = cleanForSpeech(sayable(this.replyText));
+    const said = this.sayableHere(words);
+    return (blocks.length > 0 || said !== words) && !/[\p{L}\p{N}]/u.test(said);
   }
 
   /**
@@ -677,6 +680,13 @@ export class Speaker {
   }
 
   /**
+   * What this voice can say of `text`: without the words in letters that it only knows the names of.
+   */
+  private sayableHere(text: string): string {
+    return this.options.backend.readsOnlyLatin?.(this.effectiveSpokenLanguage) === true ? latinToSay(text) : text;
+  }
+
+  /**
    * Queues sentences to speak; while paused they join the kept ones instead. `firstGoesOn`: the
    * first of them is only the start of its sentence.
    */
@@ -686,8 +696,10 @@ export class Speaker {
     const into = this.kept ?? this.queue;
     const turnId = this.queuedTurnIdOverride ?? this.currentTurnId ?? undefined;
     const utteranceKey = turnId ? `turn:${turnId}` : this.activeUtteranceKey;
-    for (const [i, sentence] of sentences.entries()) {
+    for (const [i, written] of sentences.entries()) {
       const continues = firstGoesOn && i === 0;
+      const sentence = this.sayableHere(written);
+      if (sentence !== written && !/[\p{L}\p{N}]/u.test(sentence)) continue;
       into.push({
         spokenText: sentence,
         spokenLanguage: lang,

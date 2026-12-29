@@ -66,6 +66,11 @@ export interface VoiceBackend {
   readonly isGpuBacked?: boolean;
   supports(language: LanguageCode): boolean;
   /**
+   * True for a voice that knows no other letters than Latin ones. Others it would call by their
+   * kind: "Chinese letter, Japanese letter, …", many seconds for one sentence.
+   */
+  readsOnlyLatin?(language: LanguageCode): boolean;
+  /**
    * Loads whatever is needed ahead of time, so the first sentence is not delayed. With
    * `primeInference` a voice that is slower the first time it speaks also gets that over with.
    */

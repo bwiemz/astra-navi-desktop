@@ -50,6 +50,27 @@ export function stripEchoedAppMarkers(text: string): string {
   return cleaned;
 }
 
+const OTHER_LETTERS_RE = /(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}/gu;
+const OTHER_SCRIPT_RUN_RE = /(?:(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}|[\u3000-\u303f\u30fb\u30fc\uff00-\uffef])+/gu;
+
+/**
+ * What a voice that knows only Latin letters can say of a sentence: a word in other letters is left
+ * out, and a sentence that is mostly in them is not said at all. It is there to be read.
+ */
+export function latinToSay(sentence: string): string {
+  const others = sentence.match(OTHER_LETTERS_RE)?.length ?? 0;
+  if (others === 0) return sentence;
+  const latin = sentence.match(/[\p{Script=Latin}\p{Script=Greek}]/gu)?.length ?? 0;
+  // One such letter says about as much as two Latin ones.
+  if (others * 2 >= latin) return "";
+  return sentence
+    .replace(OTHER_SCRIPT_RUN_RE, " ")
+    .replace(/[(["'“‘«][ \t]*[)\]"'”’»]/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/ (?=[.,;:!?])/g, "")
+    .trim();
+}
+
 /**
  * Strips prosody stage markers (`[pause 300ms]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]`)
  * from visible chat text while preserving normal markdown, links, and line breaks.
