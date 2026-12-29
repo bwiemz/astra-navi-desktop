@@ -164,6 +164,22 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     confirmBox.hidden = question === null;
     confirmSummary.textContent = question?.text ?? "";
   };
+  const whatWouldGo = async (pid: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> => {
+    if (typeof ops.projectGraph.previewEraseProject !== "function") {
+      return { ok: true, text: `Erase project "${pid}" by project ID/tag only?` };
+    }
+    const { ok, preview, error } = await ops.projectGraph.previewEraseProject({ projectId: pid });
+    if (!ok || !preview) return { ok: false, error: error ?? "Could not preview project erasure." };
+    const c = preview.counts;
+    return {
+      ok: true,
+      text:
+        `Erase project "${pid}" by project ID/tag only (unrelated memories are kept)? ` +
+        `${c.projectGraphFacts ?? 0} fact node(s), ${c.projectGraphSymbols ?? 0} AST symbol(s), ` +
+        `${c.projectGraphEpisodes ?? 0} resolution episode(s), ${c.projectGraphMastery ?? 0} mastery record(s), ` +
+        `${c.memoryFacts} project-scoped memory note(s), ${c.memoryOsNodes} Memory OS node(s).`,
+    };
+  };
   cancelEraseBtn.addEventListener("click", () => {
     askToErase(null);
     ops.setStatus("Project erasure canceled.");
@@ -173,6 +189,13 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     if (!pid) return;
     confirmEraseBtn.disabled = true;
     try {
+      // The question may have stood for a while: what he agrees to is what goes.
+      const now = await whatWouldGo(pid);
+      if (now.ok && now.text !== uiState.eraseQuestion?.text) {
+        askToErase({ projectId: pid, text: now.text });
+        ops.setStatus(`"${pid}" has changed since you were asked. Read the numbers again, then click Confirm Erase.`);
+        return;
+      }
       const res = await ops.projectGraph.eraseProject({
         projectId: pid,
         reason: `Workbench confirmed project erasure for ${pid}`,
@@ -202,25 +225,13 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     }
     eraseBtn.disabled = true;
     try {
-      if (typeof ops.projectGraph.previewEraseProject === "function") {
-        const previewRes = await ops.projectGraph.previewEraseProject({ projectId: pid });
-        if (!previewRes.ok || !previewRes.preview) {
-          ops.setStatus(previewRes.error ?? "Could not preview project erasure.");
-          return;
-        }
-        const c = previewRes.preview.counts;
-        askToErase({
-          projectId: pid,
-          text:
-            `Erase project "${pid}" by project ID/tag only (unrelated memories are kept)? ` +
-            `${c.projectGraphFacts ?? 0} fact node(s), ${c.projectGraphSymbols ?? 0} AST symbol(s), ` +
-            `${c.projectGraphEpisodes ?? 0} resolution episode(s), ${c.projectGraphMastery ?? 0} mastery record(s), ` +
-            `${c.memoryFacts} project-scoped memory note(s), ${c.memoryOsNodes} Memory OS node(s).`,
-        });
-        ops.setStatus(`Review erasure preview for "${pid}" and click Confirm Erase to proceed.`);
-      } else {
-        askToErase({ projectId: pid, text: `Erase project "${pid}" by project ID/tag only?` });
+      const asked = await whatWouldGo(pid);
+      if (!asked.ok) {
+        ops.setStatus(asked.error);
+        return;
       }
+      askToErase({ projectId: pid, text: asked.text });
+      ops.setStatus(`Read what would go from "${pid}", then click Confirm Erase.`);
     } finally {
       eraseBtn.disabled = snapshot.locked;
     }

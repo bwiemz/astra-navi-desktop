@@ -22,11 +22,13 @@ function page(): {
   press: (id: string) => Promise<void>;
   asks: () => string | null;
   erased: string[];
+  counts: { memoryFacts: number; memoryOsNodes: number };
 } {
   const erased: string[] = [];
+  const counts = { memoryFacts: 3, memoryOsNodes: 1 };
   const projectGraph = {
     previewEraseProject: () =>
-      Promise.resolve({ ok: true, preview: { counts: { memoryFacts: 3, memoryOsNodes: 1 } } }),
+      Promise.resolve({ ok: true, preview: { counts } }),
     eraseProject: ({ projectId }: { projectId: string }) => {
       erased.push(projectId);
       return Promise.resolve({ ok: false, error: "not in this test" });
@@ -75,6 +77,7 @@ function page(): {
       return box?.hidden === false ? box.textContent : null;
     },
     erased,
+    counts,
   };
 }
 
@@ -91,6 +94,17 @@ describe("erasing a project in the Workbench", () => {
     await her.press("pg-erase-confirm-btn");
     expect(her.erased).toEqual(["aetherfall"]);
     expect(her.asks()).toBeNull();
+  });
+
+  it("asks again when more would go by now than the question says", async () => {
+    const her = page();
+    await her.press("pg-erase-project-btn");
+    her.counts.memoryFacts = 9;
+    await her.press("pg-erase-confirm-btn");
+    expect(her.erased).toEqual([]);
+    expect(her.asks()).toContain("9 project-scoped memory note");
+    await her.press("pg-erase-confirm-btn");
+    expect(her.erased).toEqual(["aetherfall"]);
   });
 
   it("is over with Cancel, also after the page is drawn anew", async () => {

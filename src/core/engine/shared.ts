@@ -104,6 +104,8 @@ export interface DiskSpaceCheck {
   enough: boolean;
   label: string;
   alreadyDownloaded: boolean;
+  /** What is still to be fetched, where a download that was given up left a part of it here. */
+  leftToFetch?: number;
 }
 
 export interface EngineOptions {

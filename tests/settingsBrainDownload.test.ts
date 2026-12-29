@@ -33,6 +33,8 @@ const idle: ModelDownloadStatusView = { ...NO_BRAIN_DOWNLOAD, tier: "auto" };
 
 interface Disk {
   free: number;
+  /** What a download that was given up left here, in bytes. */
+  part?: number;
   readonly here: Set<string>;
 }
 
@@ -57,6 +59,7 @@ function engineOn(disk: Disk, config: ConfigStore, asked: string[] = []): LocalE
         enough: disk.free >= requiredBytes,
         label: tier,
         alreadyDownloaded,
+        ...(disk.part && !alreadyDownloaded ? { leftToFetch: requiredBytes - disk.part } : {}),
       });
     },
     downloadState: () => idle,
@@ -336,6 +339,22 @@ describe("Settings: a brain that is on its way", () => {
     expect(tagOf(settings, "standard")).toBe("Best for this PC, On this PC");
     expect(settings.isShown("brain-offer")).toBe(false);
     expect(settings.input("brain-get").disabled).toBe(false);
+  }, 60_000);
+
+  it("offers only what is still to come once he gave a download up half way", async () => {
+    const disk: Disk = { free: 50 * GB, here: new Set() };
+    const settings = await open(disk, { brain: "small", asked: [] });
+    settings.click(card(settings, "small"));
+    await settings.settle();
+    expect(settings.text("brain-get")).toBe("Download 2.7 GB");
+
+    settings.push("settings:download-progress", single("small", "downloading", 0.2));
+    await settings.settle();
+    disk.part = 0.54 * GB;
+    settings.push("settings:download-progress", idle);
+    await settings.settle();
+    expect(settings.text("brain-get")).toBe("Download the other 2.2 GB");
+    expect(settings.text("brain-choice-note")).toContain("2.2 GB of its 2.7 GB are still to come");
   }, 60_000);
 
   it("says of every brain that is here that it is, the chosen and the recommended one too", async () => {

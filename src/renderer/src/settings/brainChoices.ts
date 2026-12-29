@@ -26,7 +26,7 @@ interface Facts {
   hardware: HardwareRecommendationView | null;
   readonly tooBig: Set<string>;
   readonly here: Set<string>;
-  readonly freeBytes: Map<string, { readonly free: number; readonly enough: boolean }>;
+  readonly freeBytes: Map<string, { readonly free: number; readonly enough: boolean; readonly left?: number | undefined }>;
 }
 
 const facts: Facts = { hardware: null, tooBig: new Set(), here: new Set(), freeBytes: new Map() };
@@ -181,11 +181,15 @@ function drawOffer(): void {
     const bytes = view?.brains.find((brain) => brain.id === asked)?.bytes;
     const space = facts.freeBytes.get(asked);
     const size = bytes ? gigabytes(bytes) : "";
+    // A download he gave up leaves its part here, and the next one goes on from there.
+    const left = bytes && space?.left !== undefined && space.left < bytes ? gigabytes(space.left) : "";
     const which = CHOICES.some(({ id }) => id === asked)
       ? "This brain"
       : "The brain you chose under Technical details";
     note.textContent = [
-      `${which} is not on this PC yet${size ? `. It is ${size}, from Hugging Face` : ""}.`,
+      left
+        ? `${which} is not all here yet. ${left} of its ${size} are still to come, from Hugging Face.`
+        : `${which} is not on this PC yet${size ? `. It is ${size}, from Hugging Face` : ""}.`,
       space
         ? space.enough
           ? `${gigabytes(space.free)} are free.`
@@ -194,7 +198,7 @@ function drawOffer(): void {
     ]
       .filter(Boolean)
       .join(" ");
-    button.textContent = size ? `Download ${size}` : "Download it";
+    button.textContent = left ? `Download the other ${left}` : size ? `Download ${size}` : "Download it";
     button.disabled = space?.enough === false;
     offer.hidden = false;
     return;
@@ -225,7 +229,7 @@ function lookAtDisk(id: string): void {
     .then((space) => {
       if (space.alreadyDownloaded) facts.here.add(id);
       else facts.here.delete(id);
-      facts.freeBytes.set(id, { free: space.availableBytes, enough: space.enough });
+      facts.freeBytes.set(id, { free: space.availableBytes, enough: space.enough, left: space.leftToFetch });
       if (wanted === id && space.alreadyDownloaded) wanted = null;
       draw();
     })
@@ -285,8 +289,9 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
   });
   onDownload((now) => {
     const arrived = download !== null && now.arrived.length > download.arrived.length;
+    const isGivenUp = download !== null && download.state !== "idle" && now.state === "idle";
     download = now;
-    if (arrived) lookAtDisks();
+    if (arrived || isGivenUp) lookAtDisks();
     draw();
   });
   lookAtDisks();

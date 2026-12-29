@@ -1529,7 +1529,12 @@ input.switch:disabled {
     gap: var(--s-3);
   }
   .task-list {
-    max-height: 34vh;
+    overflow: visible;
+  }
+  /* Only a long list scrolls by itself: it would push the task he reads off the page. */
+  .task-list:has(.task:nth-of-type(n + 6)) {
+    overflow: hidden auto;
+    max-height: 50vh;
   }
   .detail-head {
     padding: 16px 18px 10px;
