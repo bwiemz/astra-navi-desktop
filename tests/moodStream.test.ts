@@ -38,6 +38,42 @@ describe("MoodStream", () => {
     expect(text).toBe("It is Hyperion. That is from memory.Hello.\n\nThat is all.");
   });
 
+  it("takes a tag in single brackets for one where she begins, and nowhere else", () => {
+    for (const [full, text, moods] of [
+      ["[neutral] It is off.", "It is off.", ["neutral"]],
+      ["\n[Happy]\nGladly.", "Gladly.", ["happy"]],
+      ["[happy](https://example.com) is a link.", "[happy](https://example.com) is a link.", []],
+      ["[sadly] It is off.", "[sadly] It is off.", []],
+      ["[x] Milk", "[x] Milk", []],
+      ["He looks [happy] here.", "He looks [happy] here.", []],
+    ] as const) {
+      for (let cut = 0; cut < full.length; cut++) {
+        expect(run([full.slice(0, cut), full.slice(cut)]), full).toEqual({ text, moods });
+      }
+    }
+  });
+
+  it("does not end a reply in empty lines, and keeps the ones between", () => {
+    for (const chunks of [["One.\n\n", "Two.\n", "\n\n"], ["One.\n", "\nTwo.\n\n  \n"]]) {
+      expect(run(chunks).text).toBe("One.\n\nTwo.");
+    }
+    expect(run(["```\na\n", "\n\n", "b\n```\n"]).text).toBe("```\na\n\n\nb\n```");
+    // The line that is taken out had empty lines around it.
+    let text = "";
+    const stream = new MoodStream({ text: (delta) => (text += delta), mood: () => undefined }, { sideMarks: ["[rapport]"] });
+    for (const piece of ["It is off.\n\n", "[rapport] Local continuity (3 days).\n", "\n\n"]) stream.push(piece);
+    stream.flush();
+    expect(text).toBe("It is off.");
+  });
+
+  it("knows of a sentence that it still watches when the next tool runs", () => {
+    const stream = new MoodStream({ text: () => undefined, mood: () => undefined });
+    expect(stream.hasBufferedText()).toBe(false);
+    stream.afterTool();
+    stream.push("I'll look it up.");
+    expect(stream.hasBufferedText()).toBe(true);
+  });
+
   it("handles a tag split across every possible chunk boundary", () => {
     const full = "[[surprised]]\nReally?";
     for (let cut = 1; cut < full.length; cut++) {
@@ -208,7 +244,7 @@ describe("thinking that slips out after a tool call", () => {
       ["Third."],
     ]);
     // What was on screen when each tool started: never the thought.
-    expect(shown).toEqual(["First.\n\n", "First.\n\nSecond.\n\n"]);
+    expect(shown).toEqual(["First.", "First.\n\nSecond."]);
     expect(text).toBe("First.\n\nSecond.\n\nThird.");
   });
 
@@ -302,7 +338,7 @@ describe("lines of hers that imitate the app's own lines", () => {
     stream.push("Hi");
     expect(text).toBe("Hi");
     stream.push(", Captain.\n[shi");
-    expect(text).toBe("Hi, Captain.\n");
+    expect(text).toBe("Hi, Captain.");
     stream.push("p happens]");
     stream.flush();
     expect(text).toBe("Hi, Captain.\n[ship happens]");

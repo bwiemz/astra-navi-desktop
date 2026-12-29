@@ -29,6 +29,7 @@ import {
   CpuSpanVerifier,
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
+import { goingOnAfter } from "../runtimeTruth/replyCut.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
 import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
@@ -858,6 +859,7 @@ export async function verifyAndCommitReplyPhase(
       ) {
         candidateText = `\n\n${candidateText}`;
       }
+      candidateText = goingOnAfter(brain.replyText, held.text, candidateText, brain.tracedCalls.length > 0);
       if (candidateText.length > 0) {
         brain.openReply();
         brain.moodStream.commitHold(

@@ -50,6 +50,9 @@ const ASKS_ABOUT_IT_RE = /^\W*(?:why|when|how|who|what|which|where|did|does|is|a
 /** "Yes please", "go ahead", "try again": it stands for what he asked before. */
 const SAYS_YES_RE = /^[^\p{L}\p{N}]*(?:yes|yeah|yep|ok(?:ay)?|sure|please|do\s+(?:it|that)|go\s+(?:ahead|for\s+it)|(?:try\s+)?again|ja|bitte|oui|sí|(?:はい|お願い|好的?|是的?)\p{L}{0,12})(?:[^\p{L}\p{N}]+\p{L}+){0,4}[^\p{L}\p{N}]*$/iu;
 
+/** "It contains exactly …", "Another file created.", "Astra's created it, Captain." */
+const IS_OF_IT_RE = /^\W*it\b|\b(?:file|datei|fichier|archivo)\b|\b(?:created|saved|written|made|wrote)\s+it\b/i;
+
 const DENIES_RE = /\b(?:not|never|no|nicht|nie|kein\p{L}*|pas|jamais|nunca|non)\b|n't\b|ない|ません|没有|不在/iu;
 
 /** Deeds that a saved file is no proof of. */
@@ -200,9 +203,9 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
   const missing = missingFile(sentence, told, worked);
   if (missing !== undefined) return { is: "missing", name: missing };
 
-  // "It contains exactly …", "Another file created.": of the one file there is.
+  // Of the one file there is.
   const only = new Set(paths.map(({ path }) => nameOf(path)));
-  const isOfTheOne = known.length === 0 && only.size === 1 && namesIn(sentence).length === 0 && /^\W*it\b|\b(?:file|datei|fichier|archivo)\b/i.test(sentence);
+  const isOfTheOne = known.length === 0 && only.size === 1 && namesIn(sentence).length === 0 && IS_OF_IT_RE.test(sentence);
   const meant = isOfTheOne ? [...only] : known;
   if (meant.length === 0) return undefined;
 

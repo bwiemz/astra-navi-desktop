@@ -428,7 +428,7 @@ describe("compact", () => {
     const talk = [...summaryItems(before), ...chatty()];
     const plan = { contextTokens: 3000 + count(historyText(talk)) + 500, fixedTokens: 3000 };
     const folded = async (shorter: string | null) => {
-      const summarise = vi.fn((instructions: string, _text: string) =>
+      const summarise = vi.fn((...[instructions]: [instructions: string, text: string]) =>
         Promise.resolve(instructions === SHORTEN_INSTRUCTIONS ? shorter : "Cave flicker fixed with more samples."),
       );
       const result = await compact(talk, plan, { countTokens: count, summarise });

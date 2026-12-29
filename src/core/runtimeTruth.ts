@@ -54,7 +54,7 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
-import { TurnEvidence, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { canBeCompared, isWishOrOffer, TurnEvidence, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -691,6 +691,7 @@ export class CpuSpanVerifier {
           mentionsFailedTargetOrAction &&
           !honestRefusalOrNegationRe.test(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
+      if (item.kind === "factual_claim" && (!canBeCompared(trimmedSent) || isWishOrOffer(trimmedSent))) continue;
       const mayDeny =
         item.kind === "factual_claim"
           ? whatItMayDeny(trimmedSent, evidence, options?.request, receipts.length > 0)

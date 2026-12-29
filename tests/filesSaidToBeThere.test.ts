@@ -199,3 +199,50 @@ describe("what the calls cannot decide", () => {
     }
   });
 });
+
+describe("a sentence that no call decides", () => {
+  const desktop = `${HOME}/Desktop/golf-c.txt`;
+  const request = "Create a file called golf-c.txt on my desktop. Pass only the name golf-c.txt, with no folder in front.";
+  const notSaved: TracedCall = {
+    ...write("golf-c.txt", "failed"),
+    result: `That failed: nothing was saved. Call this again with "${desktop}".`,
+  };
+
+  it("stays when it says that she created it, and one file was saved", async () => {
+    const reply = "Astra's created it, Captain. You're really filling up the desktop. Do we have enough now?";
+    expect(await shown(reply, [write(desktop)], request)).toBe(reply);
+    for (const calls of [[write(desktop, "declined")], [notSaved]]) {
+      expect(await shown("Astra's created it, Captain.", calls, request)).not.toContain("created it");
+    }
+    expect(await shown("Astra's created it and mailed it to Bob, Captain.", [write(desktop)], request)).not.toContain("Bob");
+  });
+
+  it("stays when it says what he wants, or offers what would help", async () => {
+    for (const reply of [
+      `You want "golf-c.txt" with no folder in front, but also on the desktop.`,
+      `A bare name goes to my folder, not yours. Use the absolute path "${desktop}" and I'll do it.`,
+      `Say the word and Astra uses ${desktop} instead.`,
+    ]) {
+      expect(await shown(reply, [notSaved], request)).toBe(reply);
+    }
+    for (const reply of ["golf-c.txt is on your desktop now.", `Use ${desktop}, it is saved there.`]) {
+      expect(await shown(reply, [notSaved], request)).not.toBe(reply);
+    }
+  });
+
+  it("stays in Japanese and Chinese, which the small model cannot read", async () => {
+    const read: TracedCall = {
+      tool: "read_file",
+      asked: false,
+      input: JSON.stringify({ path: `${HOME}/club.txt` }),
+      outcome: "done",
+      result: "The heating broke twice in December, and the landlord has promised a repair three times.",
+      ms: 1,
+    };
+    const asks = "What is in my file ~/club.txt?";
+    for (const reply of ["根据 club.txt，暖气在12月故障了两次。", "club.txt によると、暖房は12月に二度故障しました。"]) {
+      expect(await shown(reply, [read], asks)).toBe(reply);
+    }
+    expect(await shown("Your file ~/club.txt has 17 lines.", [read], asks)).not.toContain("17 lines");
+  });
+});

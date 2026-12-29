@@ -39,6 +39,9 @@ const MOOD_ALIASES: Record<string, Mood> = {
   angry: "worried",
   determined: "excited",
 };
+/** "[neutral] Of course." has a bracket less than her tag; "[happy](https://…)" is a link. */
+const LONE_MOOD_RE = new RegExp(`^\\s*\\[(${MOODS.join("|")})\\](?![(\\]])`, "i");
+const MAY_BE_LONE_MOOD_RE = /^\s*\[[a-z]{0,10}\]?$/i;
 /** The longest word taken for a mood she made up ("[[disappointed]]"). */
 const MAX_INVENTED_MOOD = 14;
 /**
@@ -355,6 +358,10 @@ export class MoodStateChannel {
 export class MoodStream {
   private readonly sink: MoodStreamSink;
   private held = "";
+  /** Nothing was written yet, or nothing since a tool ran. */
+  private atStart = true;
+  /** Line ends with nothing after them yet: a reply does not end in empty lines. */
+  private lineEnds = "";
   private emittedAnything = false;
   /** Text that might be the start of tool markup, kept back until it is clear which. */
   private unsure = "";
@@ -558,9 +565,10 @@ export class MoodStream {
     return this.holdingForVerification;
   }
 
-  /** True when non-empty sanitized text is currently held in the verification or sentence buffer. */
+  /** True when any of her text is still here, checked or not. */
   hasBufferedText(): boolean {
-    return this.bufferedText.length > 0 || this.sentenceBuf.length > 0;
+    const { bufferedText, sentenceBuf, inlineBuf, lineStart, watched, unsure, held } = this;
+    return [bufferedText, sentenceBuf, inlineBuf, lineStart, watched, unsure, held].some((text) => text.trim() !== "");
   }
 
   /** True once any reply text has been emitted downstream to `sink.text` in the current turn. */
@@ -608,6 +616,7 @@ export class MoodStream {
     if (this.holdingForVerification) {
       this.drainHeld();
     }
+    if (this.bufferedText !== "") this.lineEnds = "";
     const finalText = overrideText !== undefined ? overrideText : this.bufferedText;
     const moodsToEmit: Mood[] =
       options?.mood !== undefined
@@ -721,6 +730,8 @@ export class MoodStream {
 
   private resetTurnState(): void {
     this.held = "";
+    this.atStart = true;
+    this.lineEnds = "";
     this.unsure = "";
     this.muted = false;
     this.watching = false;
@@ -759,6 +770,7 @@ export class MoodStream {
       this.drainSentenceGate(true);
     }
     this.watching = true;
+    this.atStart = true;
   }
 
   push(delta: string): void {
@@ -804,6 +816,7 @@ export class MoodStream {
   }
 
   private emit(text: string): void {
+    if (this.atStart && text.trim() !== "") this.atStart = false;
     if (!this.hideToolMarkup) {
       this.send(text);
       return;
@@ -1047,7 +1060,10 @@ export class MoodStream {
 
   private deliverRaw(text: string): void {
     this.shownTail = (this.shownTail + text).slice(-40);
-    this.deliverScreened(text);
+    const all = this.lineEnds + text;
+    const written = all.trimEnd();
+    this.lineEnds = all.includes("\n", written.length) ? all.slice(written.length) : "";
+    this.deliverScreened(all.slice(0, all.length - this.lineEnds.length));
   }
 
   private ensureFallbackMoodBeforeText(text: string): void {
@@ -1250,6 +1266,10 @@ export class MoodStream {
   }
 
   private drain(final: boolean): void {
+    if (this.atStart) {
+      if (!final && MAY_BE_LONE_MOOD_RE.test(this.held)) return;
+      this.held = this.held.replace(LONE_MOOD_RE, "[[$1]]");
+    }
     for (;;) {
       const open = this.held.indexOf("[[");
       if (open === -1) {

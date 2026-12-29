@@ -161,6 +161,25 @@ function isAdvice(sentence: string): boolean {
   return !after.some((part) => SAYS_OF_HIS_THINGS_RE.test(part) || SAYS_OF_THE_THINGS_RE.test(part));
 }
 
+/** "You want it with no folder in front": his wish, which stands in his message. */
+const TELLS_HIS_WISH_RE = /^(?:(?:captain|but|so|and|now)[, ]+){0,2}you(?:'re|\s+are)?\s+(?:want|wanted|asked|asking|said|meant|told\s+me)\b/i;
+/** "Use the whole path and I'll do it", "Say the word and Astra saves it there instead." */
+const BEGINS_AN_OFFER_RE = /^(?:(?:captain|but|so|then|now|just|please)[, ]+){0,2}(?:use|give|say|tell|pass|name|pick|choose|send|try|call|let)\b/i;
+const AND_I_WILL_RE = /\b(?:and|then|so)\s+(?:i|astra)(?:'ll|\s+(?:will|can|shall)|\s+\p{L}+s)\b/iu;
+
+/** Words on a call that failed which say what he wants or what would help, and nothing of what was done. */
+export function isWishOrOffer(sentence: string): boolean {
+  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ)).trim();
+  return TELLS_HIS_WISH_RE.test(read) || (BEGINS_AN_OFFER_RE.test(read) && AND_I_WILL_RE.test(read));
+}
+
+/** The model that compares a sentence with the evidence reads no Japanese and no Chinese: it finds
+ * none of the false ones there, and cuts a true one now and then. */
+export function canBeCompared(sentence: string): boolean {
+  const eastern = sentence.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  return eastern * 2 < (sentence.match(/\p{L}/gu)?.length ?? 0) || eastern === 0;
+}
+
 /**
  * True for a sentence that says how his own computer, his files or his dates are, which no one knows
  * without a look. A tip, an explanation and a story say nothing of the kind. Without `request` every
