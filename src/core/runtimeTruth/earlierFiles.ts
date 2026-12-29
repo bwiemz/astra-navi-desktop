@@ -32,6 +32,17 @@ export function onlyAsksAboutBefore(request: string): boolean {
   return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || (LOOKS_BACK_RE.test(one) && ASKS_RE.test(one)));
 }
 
+const OF_FILES_RE = /\b(?:files?|documents?|notes?\s+files?|datei(?:en)?|dokumente?|fichiers?|archivos?|ficheros?)\b|ファイル|文件|档案/iu;
+
+/** Whether his message asks after files of this talk that the app has in its list, and for nothing else. */
+export function asksAfterEarlierFiles(request: string, files: TalkFiles | undefined): boolean {
+  if (!files || files.files.length === 0 || !onlyAsksAboutBefore(request)) return false;
+  const names = namesIn(normalizeTextForTruthChecks(request.slice(0, MAX_READ)));
+  if (names.length === 0) return OF_FILES_RE.test(request.slice(0, MAX_READ));
+  const known = new Set(files.files.map((file) => nameOfFile(file.path).toLowerCase()));
+  return names.every((name) => known.has(name));
+}
+
 const DECLINED_RE =
   /\b(?:declin|refus|reject|denied|deny|abgelehn|lehnt|verweiger|rechaz)\p{L}*|\bsa(?:id|ying)\s+no\b|\bturned\s+(?:it\s+|them\s+)?down\b|(?:\b(?:not|never|nicht|pas|no)\b|n't\b)[^,;]{0,30}\b(?:sav|creat|made|writ|gespeichert|erstellt|enregistr|cré|guard|cread)\p{L}*|断っ|断り|拒否|拒绝/iu;
 const SAVED_RE = /\b(?:sav|creat|made|wrote|writ|gespeichert|erstellt|enregistr|cré|guard|cread)\p{L}*|保存|作成|作り|作っ|创建/iu;

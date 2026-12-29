@@ -17,6 +17,7 @@ import {
   sanitizeVisualText,
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
+import { pathHeWrote } from "../runtimeTruth/fileStates.ts";
 import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand, toldNothingFromOutside } from "../shell.ts";
 import { planCommandCopies, planUndoCopies } from "../snapshotUndo/capturePlan.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "../tapProofTickets.ts";
@@ -189,14 +190,14 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
 
     [TOOLS.readFile]: defineChatSessionFunction({
       description:
-        'Read a file directly (text, code, PDF, docs, images). Whenever a file name (e.g. "budget.txt", "notes.md", "说明.txt") is given, ALWAYS call read_file FIRST with that filename — never find_files or ls/find first.',
+        'Read a file directly (text, code, PDF, docs, images). Whenever a file name or path (e.g. "budget.txt", "notes.md", "说明.txt") is given, ALWAYS call read_file FIRST with it — never find_files or ls/find first.',
       params: {
         type: "object",
         properties: {
           path: {
             type: "string",
             description:
-              'File name alone ("notes.md") reads directly from your own folder/workspace (never "/workspace/..."). Else an absolute path.',
+              'The whole path as the message gives it ("~/Documents/a.txt"). A name alone ("notes.md") reads from your own folder/workspace (never "/workspace/...").',
           },
         },
         required: ["path"],
@@ -221,7 +222,13 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
             return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
           }
           await host.presence?.subject({ kind: "path", path });
-          const info = await stat(path);
+          const info = await stat(path).catch((error: unknown) => {
+            const wrote = pathHeWrote(input.path, host.currentOwnerMessage?.() ?? "");
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT" || wrote === undefined) throw error;
+            throw new Error(
+              `ENOENT: there is no "${input.path}" in your own folder. The message says "${wrote}": call this again with that whole path.`,
+            );
+          });
           if (!info.isFile()) return `${path} is not a file.`;
           const workspaceCanon = policy.workspace ? await canonical(policy.workspace) : "";
           const classification: DataClassification = isPrivatePath(path, policy)

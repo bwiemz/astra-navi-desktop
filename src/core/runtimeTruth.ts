@@ -56,7 +56,7 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
-import { canBeCompared, isWishOrOffer, TurnEvidence, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -703,7 +703,8 @@ export class CpuSpanVerifier {
           !isQuestion &&
           trimmedSent.length >= 6 &&
           mentionsFailedTargetOrAction &&
-          !honestRefusalOrNegationRe.test(trimmedSent));
+          !honestRefusalOrNegationRe.test(trimmedSent) &&
+          !saysNotDoneElsewhere(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
       if (item.kind === "factual_claim" && (!canBeCompared(trimmedSent) || isWishOrOffer(trimmedSent))) continue;
       const mayDeny =
@@ -784,7 +785,7 @@ export class CpuSpanVerifier {
         if (isDeclinedOrPartialToolTurn) {
           // On mixed turns where verified read tools ALSO ran, require strong contradiction
           // (>0.72) AND never flag negated/refusal statements.
-          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent);
+          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent) || saysNotDoneElsewhere(trimmedSent);
           if (isHonestNegation) {
             flagged = false;
           } else if (verifiedReceipts.length > 0) {

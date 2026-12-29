@@ -11,6 +11,7 @@ import {
 import { NLI_DEBERTA_V3_XSMALL_PIN } from "./hubModelPins.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import type { OnnxSpanVerifierAdapter } from "./runtimeTruth.ts";
+import { numbersInDigits } from "./runtimeTruth/numbersInDigits.ts";
 
 /**
  * Phase v7.3 Track 2 — Real CPU ONNX Span Verifier (`onnx-community/nli-deberta-v3-xsmall-ONNX`).
@@ -1440,7 +1441,7 @@ export class OnnxSpanVerifier implements OnnxSpanVerifierAdapter {
     label?: NliSpanLabel | "unavailable";
     latencyMs?: number;
   }> {
-    const res = await this.scorePair(evidence, claim);
+    const res = await this.scorePair(numbersInDigits(evidence), numbersInDigits(claim));
     return {
       entailed: res.entailed,
       score: res.score ?? 0,

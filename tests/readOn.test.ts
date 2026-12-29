@@ -92,7 +92,7 @@ describe("a full list of a long text", () => {
 
   it("stops after five readings, and never goes past what may be read", async () => {
     const model = new ManyNotes(4);
-    const twice = `${PAGE}\n${PAGE.replaceAll(/^\d+\. /gm, "9. ").replaceAll("takes", "takes")}`;
+    const twice = `${PAGE}\n${PAGE.replaceAll(/^\d+\. /gm, "9. ")}`;
     const result = await read(model, "List all the points.", twice, { maxContentChars: 60_000 });
     expect(model.given.length).toBeLessThanOrEqual(5);
     expect(result.summary).toContain(NOT_COMPLETE);

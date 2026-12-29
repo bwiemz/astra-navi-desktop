@@ -17,6 +17,7 @@ import {
   type KeptAsideErasure,
 } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { speaksOfALanguage } from "./writtenIn.ts";
 
 const COMPANION_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
@@ -1859,7 +1860,8 @@ export class CompanionStateStore {
       `energy=${s.energy}`,
       `rapport=${s.trustTier}`,
     ];
-    if (s.recentTopic) details.push(`topic=${s.recentTopic}`);
+    // "One sentence in Japanese about cats" of the last talk made her answer the next one in Japanese.
+    if (s.recentTopic && !speaksOfALanguage(s.recentTopic)) details.push(`topic=${s.recentTopic}`);
     if (s.rapportStyle) details.push(`style=${s.rapportStyle}`);
     if (activeHighlights.length > 0) {
       const compactHighlights = activeHighlights

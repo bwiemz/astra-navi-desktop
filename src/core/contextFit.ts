@@ -29,7 +29,7 @@ import {
  * So the local sessions are given the way below instead. It measures exactly as the
  * library's check does, tools included, and sets things aside in this order:
  *  1. the tool results (and long tool arguments) of earlier turns, oldest first;
- *  2. earlier turns themselves, oldest first;
+ *  2. earlier turns themselves, oldest first, and the notes on what was before them last;
  *  3. this turn's earlier tool results and long arguments, oldest first;
  *  4. the end of this turn's newest tool result;
  *  5. the end of his message.
@@ -152,7 +152,10 @@ export function fitChatHistory(
   const fits = (): boolean => tokens(history) <= maxTokensCount;
   if (fits()) return history;
 
-  const first = history[0]?.type === "system" ? 1 : 0;
+  const start = history[0]?.type === "system" ? 1 : 0;
+  const noted = history[start];
+  const hasNotes = noted?.type === "user" && isTalkNotes(noted.text) && history[start + 1]?.type === "model";
+  const first = hasNotes ? start + 2 : start;
   const lastUser = (): number => history.findLastIndex((item) => item.type === "user");
 
   // 1. Earlier turns' tool results and long arguments, oldest first.
@@ -169,9 +172,13 @@ export function fitChatHistory(
     history.splice(first, end - first);
     if (fits()) return history;
   }
+  if (hasNotes) {
+    history.splice(start, first - start);
+    if (fits()) return history;
+  }
 
   // 3. This turn's earlier tool results and long arguments, oldest first; the newest stays whole.
-  const turn = history.slice(Math.max(first, lastUser()));
+  const turn = history.slice(Math.max(start, lastUser()));
   const thisTurnCalls = turn.flatMap((item) => calls(item));
   const newest = thisTurnCalls.at(-1);
   for (const call of thisTurnCalls.slice(0, -1)) {
@@ -561,6 +568,13 @@ export function estimateWireTokens(
   return Math.ceil(msgTokens + estimateToolSchemaTokens(tools));
 }
 
+/** What the notes on the older part of a talk begin with (`compaction.ts`). */
+export const EARLIER_MARK = "[earlier]";
+
+function isTalkNotes(text: string): boolean {
+  return text.startsWith(EARLIER_MARK);
+}
+
 function droppedNotice(turns: number): string {
   return `[Note: ${turns} earlier turn(s) were compacted to stay within the model context window.]`;
 }
@@ -604,7 +618,8 @@ function shortenEarlierMessage(m: WireContextMessage): boolean {
  *
  * Trimming hierarchy matches `fitChatHistory`:
  *  1. Earlier turns' bulky `role: "tool"` outputs, long assistant `tool_calls` arguments, and reasoning;
- *  2. Oldest complete non-system turn groups (leaving a concise omission notice);
+ *  2. Oldest complete non-system turn groups (leaving a concise omission notice), and the notes on
+ *     what was before them last;
  *  3. Current turn's earlier `role: "tool"` outputs and long arguments (keeping the newest tool whole);
  *  4. Binary-search trim of the newest `role: "tool"` output (down to `LEAST_KEEP_CHARS`);
  *  5. Binary-search trim of the active `user` message (down to `LEAST_KEEP_CHARS`).
@@ -662,7 +677,16 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
 
-  const first = workingMessages[0]?.role === "system" ? 1 : 0;
+  const start = workingMessages[0]?.role === "system" ? 1 : 0;
+  const noted = workingMessages[start];
+  const hasNotes =
+    noted?.role === "user" &&
+    typeof noted.content === "string" &&
+    isTalkNotes(noted.content) &&
+    workingMessages[start + 1]?.role === "assistant" &&
+    workingMessages.length > start + 2;
+  // The notes on the older part of the talk hold more of it than any one exchange after them.
+  let first = hasNotes ? start + 2 : start;
   const before = cut?.made ?? null;
   const sameCut =
     before !== null &&
@@ -797,6 +821,16 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
   rememberCut();
+  if (
+    hasNotes &&
+    tokens > budget &&
+    estimateWireTokens(wire.slice(start, first)) > COMPACTION_NOTICE_FLOOR_TOKENS
+  ) {
+    wire.splice(start, first - start);
+    first = start;
+    droppedTurns += 1;
+    trimmed = true;
+  }
   if (droppedTurns > 0) {
     const notice = droppedNotice(droppedTurns);
     const firstMsg = wire[first];

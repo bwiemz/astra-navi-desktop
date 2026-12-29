@@ -15,7 +15,7 @@ const SMALL_WORDS: readonly (readonly [Exclude<WrittenIn, "ja" | "zh">, Readonly
       please do does did who where when why which about there they we he she will would could should if or but as by
       one some any tell show make give find look write read search open much many more than up out no yes am its s t
       m re ve ll all into then so just let help get set put file folder see say said time use two three new old
-      come due per plus die hat sin bin son hay van tell`,
+      come due per plus die hat sin bin son hay van tell mean means good does cost costs`,
     ],
     [
       "de",
@@ -25,7 +25,9 @@ const SMALL_WORDS: readonly (readonly [Exclude<WrittenIn, "ja" | "zh">, Readonly
       durch gegen ohne um zum zur vom beim ins kein keine keinen haben habe hast bin bist sein seine ihr ihre wir uns
       kann können soll muss möchte gib zeig zeige sag sage such suche schau schreib schreibe mach mache fasse fass
       nenne erkläre erklär erzähl erzähle lies öffne lösche steht gibt heißt zwei drei heute morgen gestern jetzt mal
-      etwas alles diese dieser dieses diesen zusammen zehn stell stelle sätze sätzen danke guten`,
+      etwas alles diese dieser dieses diesen zusammen zehn stell stelle sätze sätzen danke guten kostet kosten sagt sagte sagen macht machen machte neue neuen neuer
+      neues geht gibts kommt kommen wohnt arbeitet passiert bedeutet laut wieso weshalb wessen wem wen heißen datei dateien
+      termin woche monat jahr uhr morgens abends eigentlich gerade immer nie jeder jede jedes welchem alle allen da klar geschrieben gesagt gemacht s`,
     ],
     [
       "fr",
@@ -33,7 +35,8 @@ const SMALL_WORDS: readonly (readonly [Exclude<WrittenIn, "ja" | "zh">, Readonly
       vos moi mon ma mes quel quelle quels quelles peux plaît en ou où je j qu y nous se sa ses leur mais donc si plus
       moins très bien comment combien pourquoi quand cherche donne dis écris résume montre trouve explique fais fait
       lis ouvre supprime être avoir suis deux trois demain hier maintenant cette cet ces par après avant peut tout
-      tous toi ça quoi a dix mets allume éteins raconte phrases merci beaucoup c' d' j' l' m' n' qu' s' t'`,
+      tous toi ça quoi a dix mets allume éteins raconte phrases merci beaucoup dit disent disait coûte coûtent fait font va vont vient habite travaille signifie
+      veut veux faut quelqu fichier réunion semaine année toujours jamais chaque ici là était lequel laquelle c' d' j' l' m' n' qu' s' t'`,
     ],
     [
       "es",
@@ -41,7 +44,9 @@ const SMALL_WORDS: readonly (readonly [Exclude<WrittenIn, "ja" | "zh">, Readonly
       cuál cuáles qué puedes favor cómo cuándo dónde quién cuánto cuánta cuántos cuántas tiene tienen tengo tienes haz
       hace hacen dame dime busca muéstrame escribe resume explica abre borra lee mejor dos tres muy también porque
       como cuando donde quien sin sobre entre hasta desde este esta esto estos yo él ella ya hoy mañana ayer ahora
-      todo todos unos unas ser soy eres puede a no si sí diez pon enciende apaga luz frases cuéntame muchas muchos gracias`,
+      todo todos unos unas ser soy eres puede a no si sí diez pon enciende apaga luz frases cuéntame muchas muchos gracias
+      cual cuales cuanto cuanta cuantos cuantas cuesta cuestan dice dicen dijo está estan esta va van viene vive trabaja significa
+      necesito quiero archivo reunión semana año siempre nunca cada ahí allí`,
     ],
     [
       "it",
@@ -49,17 +54,25 @@ const SMALL_WORDS: readonly (readonly [Exclude<WrittenIn, "ja" | "zh">, Readonly
       questa questi queste alla al mi mio mia miei qual quale quali puoi favore cosa chi dove quando perché quanto
       quanta quanti quante come sei hai ho fammi dimmi cerca mostrami scrivi riassumi spiega spiegami trova dammi apri
       cancella leggi due tre molto anche se o ed allo alle sul sulla dal dalla quello tutto tutti oggi domani ieri
-      adesso io tu lui lei noi i in da a ad file frasi accendi spegni raccontami metti grazie l' d' c' un'`,
+      adesso io tu lui lei noi i in da a ad file frasi accendi spegni raccontami metti grazie l' d' c' un' costa costano dice dicono ha detto fa fanno va viene vive lavora significa voglio
+      riunione settimana anno sempre mai ogni qui lì stai sta bene grazie mille`,
     ],
     [
       "pt",
       `o a os as é e uma um do da dos das de para que com em não no na nos nas são se mais mas foi você vocês ao me meu
       minha meus qual quais pode favor eu ele ela isso isto esse essa este esta muito também porque como quando onde
       quem quanto quanta quantos quantas tem têm tenho faça diga procure pesquise mostre escreva resuma explique abra
-      apague leia dê dois duas três melhor hoje amanhã ontem agora tudo todos ou seu sua pelo pela já está estão ser dez acenda apague luz frases conte obrigado obrigada`,
+      apague leia dê dois duas três melhor hoje amanhã ontem agora tudo todos ou seu sua pelo pela já está estão ser dez acenda apague luz frases conte obrigado obrigada custa custam diz dizem disse faz fazem vai vem mora trabalha
+      significa preciso quero arquivo reunião semana ano sempre nunca cada aqui ali tudo bem`,
     ],
   ] as const
 ).map(([language, words]) => [language, new Set(words.split(/\s+/))] as const);
+
+/** "Des Moines", "Los Angeles", "La Paz", "Van Gogh". */
+const PART_OF_A_NAME: ReadonlySet<string> = new Set(
+  "der die das des den dem von zu la le les los las el de del di da do dos du santa san van il lo al que se va".split(" "),
+);
+const ENGLISH: ReadonlySet<string> = SMALL_WORDS.find(([language]) => language === "en")?.[1] ?? new Set();
 
 /** Letters beside a to z. "Öffne Firefox" has one small word, and the Ö says the rest. */
 const OWN_LETTERS: Readonly<Partial<Record<WrittenIn, RegExp>>> = {
@@ -90,7 +103,14 @@ export function writtenIn(text: string, set: LanguageCode): WrittenIn | null {
   const [best, next] = [...counts].sort((a, b) => b.count - a.count);
   if (!best || best.count < 2 || best.count === next?.count) return null;
   const english = counts.find(({ language }) => language === "en")?.count ?? 0;
-  return best.language === "en" || english === 0 || best.count - english > 1 ? best.language : null;
+  if (best.language === "en" || english === 0 || best.count - english > 1) return best.language;
+  // "Was" is German as well as English: "Was sagt Bo?" has no word that is English only, and one
+  // that is no part of a name, as the "des" of "weather in Des Moines" is.
+  const hers = SMALL_WORDS.find(([language]) => language === best.language)?.[1];
+  const known = [...words].filter((word) => hers?.has(word) || ENGLISH.has(word));
+  return known.every((word) => hers?.has(word)) && known.some((word) => !ENGLISH.has(word) && !PART_OF_A_NAME.has(word))
+    ? best.language
+    : null;
 }
 
 const NAMES: Readonly<Record<WrittenIn, string>> = {
@@ -117,6 +137,10 @@ const EASTERN_LETTERS_RE = new RegExp(`[${EASTERN}]`, "gu");
 const SPEAKS_OF_A_LANGUAGE_RE =
   /(?<!\p{L})(?:translat|übersetz|tradu[cirz]|englis|anglais|inglés|ingles|inglês|deutsch|german|allemand|alemán|alemão|tedesc|french|französ|français|francés|francês|frances|spanis|español|espagnol|spagnol|espanhol|italian|italien|portug|japan|chines|chino|chinois|cinese|giappon|sprache|langue|language|idioma|lingua)|英語|英语|日本語|日语|中国語|中文|翻訳|翻译|ドイツ語|フランス語|德语|法语/iu;
 
+export function speaksOfALanguage(text: string): boolean {
+  return SPEAKS_OF_A_LANGUAGE_RE.test(text);
+}
+
 /**
  * The language he writes a message in, or null where too little of it tells. "What does 猫 mean?" is
  * English, and in "总结 ~/Documents/club.txt" the path is no English.
@@ -134,7 +158,7 @@ export function languageOfMessage(message: string, set: LanguageCode): WrittenIn
  * them although he asked in German. Set to Japanese or Chinese, she speaks that: he chose it.
  */
 export function answerInHisLanguage(message: string, set: LanguageCode): string {
-  if (set !== "en" || SPEAKS_OF_A_LANGUAGE_RE.test(message)) return "";
+  if (set !== "en" || speaksOfALanguage(message)) return "";
   const language = languageOfMessage(message, set);
   return language === null || language === "en" ? "" : ` This message is in ${NAMES[language]}: answer in ${NAMES[language]}.`;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
+import type { LanguageCode } from "../src/core/languages.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import { OsSpeechVoice } from "../src/core/voice/osSpeechVoice.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
@@ -12,15 +13,17 @@ import { latinToSay } from "../src/core/voice/speechText.ts";
 
 const LINE = "Astra has written it out for you.";
 
-function rig(readsOnlyLatin: boolean) {
+function rig(readsOnlyLatin: boolean, { set = "en", knows = ["en", "ja", "zh"] }: { set?: LanguageCode; knows?: LanguageCode[] } = {}) {
   const spoken: string[] = [];
+  const told: string[] = [];
   const backend: VoiceBackend = {
     label: "test",
-    supports: () => true,
+    supports: (language) => knows.includes(language),
     readsOnlyLatin: () => readsOnlyLatin,
     warm: async () => undefined,
-    synthesize: async (text) => {
+    synthesize: async (text, language) => {
       spoken.push(text);
+      told.push(language);
       return { samples: new Float32Array(16_000), sampleRate: 16_000 };
     },
     rest: async () => undefined,
@@ -28,7 +31,7 @@ function rig(readsOnlyLatin: boolean) {
   };
   const speaker = new Speaker({
     backend,
-    language: "en",
+    language: set,
     onAudio: () => undefined,
     onError: (message) => {
       throw new Error(message);
@@ -44,7 +47,7 @@ function rig(readsOnlyLatin: boolean) {
     await vi.waitFor(() => expect(speaker.quiet).toBe(true), { timeout: 4_000 });
     return spoken;
   };
-  return { say };
+  return { say, told };
 }
 
 describe("a voice that knows only Latin letters", () => {
@@ -82,5 +85,46 @@ describe("a voice that knows only Latin letters", () => {
     expect(generate).not.toHaveBeenCalled();
     expect((await voice.synthesize("The word 猫 means cat.", "en")).samples.length).toBeGreaterThan(0);
     expect(generate.mock.calls.map((call: unknown[]) => call[0])).toEqual(["The word means cat."]);
+  });
+});
+
+/**
+ * Told "English" for every sentence, the designed voice read 今日はとてもいい天気ですね as "Qat-Pedemo
+ * Itaengki desu ne"; told "Japanese", speech recognition understood it.
+ */
+describe("the language a voice is told", () => {
+  const CATS = "Here you are, Captain. 猫はとても静かに歩きます。 Cats walk very quietly.";
+
+  it("is that of each sentence", async () => {
+    const mixed = rig(false);
+    await mixed.say(CATS, 3);
+    expect(mixed.told).toEqual(["en", "ja", "en"]);
+    const chinese = rig(false);
+    await chinese.say("北京是中国的首都。", 1);
+    expect(chinese.told).toEqual(["zh"]);
+  });
+
+  it("is Japanese for kanji beside kana, and what she is set to for kanji alone", async () => {
+    const beside = rig(false);
+    await beside.say("今日はとてもいい天気ですね。東京都千代田区。", 2);
+    expect(beside.told).toEqual(["ja", "ja"]);
+    const set = rig(false, { set: "ja" });
+    await set.say("東京都千代田区。", 1);
+    expect(set.told).toEqual(["ja"]);
+    const japaneseInChinese = rig(false, { set: "zh" });
+    await japaneseInChinese.say("今日はとてもいい天気ですね。", 1);
+    expect(japaneseInChinese.told).toEqual(["ja"]);
+  });
+
+  it("stays the one she is set to where the voice knows no other, and for one foreign word", async () => {
+    const onlyEnglish = rig(false, { knows: ["en"] });
+    await onlyEnglish.say("猫はとても静かに歩きます。", 1);
+    expect(onlyEnglish.told).toEqual(["en"]);
+    const light = rig(true);
+    await light.say(CATS, 2);
+    expect(light.told).toEqual(["en", "en"]);
+    const word = rig(false);
+    await word.say("The word 猫 means cat in Japanese.", 1);
+    expect(word.told).toEqual(["en"]);
   });
 });

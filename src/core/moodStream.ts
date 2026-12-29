@@ -85,6 +85,7 @@ export const INLINE_INTERNAL_PROMPT_MARKS: ReadonlySet<string> = new Set([
   "[context-pulse]",
   "[verified outcome ledger",
   "[session context]",
+  "[earlier]",
 ]);
 
 /** The other lines that the app puts beside a message. In the middle of a sentence she may speak of one. */
@@ -846,6 +847,7 @@ export class MoodStream {
     if (!this.watching) {
       // Too late to take back what came before; at least the mark itself is not shown.
       let plain = text.replaceAll(THOUGHT_END, "").replaceAll(THOUGHT_START, "");
+      if (plain.length < text.length) this.tookOutLine = true;
       if (this.afterThought) {
         // The blank lines that followed the dropped thought belong to it.
         plain = plain.replace(/^\s+/, "");
@@ -857,7 +859,9 @@ export class MoodStream {
     this.watched += text;
     const end = this.watched.lastIndexOf(THOUGHT_END);
     if (end !== -1) {
-      // Everything up to the mark was thought. What follows is the reply proper.
+      // Everything up to the mark was thought, often the reply itself word for word. What follows
+      // is the reply proper, and the talk is kept with that alone.
+      this.tookOutLine = true;
       const rest = this.watched.slice(end + THOUGHT_END.length).replace(/^\s+/, "");
       this.watched = "";
       this.watching = false;

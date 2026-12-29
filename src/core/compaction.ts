@@ -1,6 +1,6 @@
 import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { replaceInternalCaptain } from "./characterLayer.ts";
-import { estimateTextTokens } from "./contextFit.ts";
+import { EARLIER_MARK, estimateTextTokens } from "./contextFit.ts";
 import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.ts";
 import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "./talkFiles.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
@@ -27,8 +27,7 @@ import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailure
  * full, and only between replies.
  */
 
-/** Starts the summary that stands in for the older part of a conversation. */
-export const EARLIER_MARK = "[earlier]";
+export { EARLIER_MARK };
 
 /** A tool result older than the recent exchanges keeps this much of its start. */
 export const OLD_RESULT_CHARS = 280;

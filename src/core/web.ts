@@ -238,17 +238,32 @@ interface PinnedAddress {
   family: 4 | 6;
 }
 
+/** Looking a name up takes no signal, and without a network it can go on far longer than a search may. */
+async function unlessStopped<T>(work: Promise<T>, stop: AbortSignal): Promise<T> {
+  let onStop = (): void => undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    onStop = () => reject(stop.reason instanceof Error ? stop.reason : new DOMException("The operation was aborted.", "AbortError"));
+    if (stop.aborted) onStop();
+    else stop.addEventListener("abort", onStop, { once: true });
+  });
+  try {
+    return await Promise.race([work, stopped]);
+  } finally {
+    stop.removeEventListener("abort", onStop);
+  }
+}
+
 /**
  * A public-looking name can still point at this computer or the local network
  * (`127.0.0.1.nip.io`). This looks the name up, refuses those, and returns the address
  * to connect to, so the connection cannot be sent somewhere else by a second lookup.
  */
-async function resolvePublicHost(url: URL, allowLocal = false): Promise<PinnedAddress> {
+async function resolvePublicHost(url: URL, stop: AbortSignal, allowLocal = false): Promise<PinnedAddress> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   const literal = isIP(host);
   const addresses = literal
     ? [{ address: host, family: literal }]
-    : await lookup(host, { all: true });
+    : await unlessStopped(lookup(host, { all: true }), stop);
   const first = addresses[0];
   if (!first || (!allowLocal && addresses.some((entry) => !isPublicIp(entry.address)))) {
     throw new Error(
@@ -379,7 +394,7 @@ async function fetchText(
     const response = await get(
       url,
       // A service the user runs themselves may be on this computer; nothing else may.
-      await resolvePublicHost(url, options.allowLocal === true && hop === 0),
+      await resolvePublicHost(url, stop, options.allowLocal === true && hop === 0),
       stop,
       hop === 0 ? options.headers : undefined,
     );

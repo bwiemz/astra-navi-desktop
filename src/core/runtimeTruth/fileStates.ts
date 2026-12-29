@@ -134,6 +134,25 @@ export function savesElsewhere(
   return `That failed: nothing was saved. A name alone goes to your own folder, and Captain named another place. Call this again with ${meant}, or with "${path}" if your own folder is meant.`;
 }
 
+/** The path in his message that `given` is only the end of: "club.txt" of "~/Documents/club.txt". */
+export function pathHeWrote(given: string, request: string): string | undefined {
+  const end = given.trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+  if (end === "" || /^[/~]|:|\.\.\//.test(end)) return undefined;
+  const said = request.slice(0, MAX_READ);
+  const read = said.replaceAll("\\", "/").toLowerCase();
+  const found = new Set<string>();
+  for (let at = read.indexOf(end); at !== -1; at = read.indexOf(end, at + 1)) {
+    if (read[at - 1] !== "/") continue;
+    // In quotes a path may hold blanks.
+    const quote = Math.max(...['"', "'", "`", "“", "„", "«", "「"].map((mark) => read.lastIndexOf(mark, at)));
+    const blank = Math.max(...[" ", "\n", "\t", "(", "　"].map((mark) => read.lastIndexOf(mark, at)));
+    const isRooted = (from: number): boolean => /^(?:~\/|\/|[a-z]:\/)/.test(read.slice(from, at + end.length));
+    const from = [quote + 1, blank + 1].find((start) => isRooted(start) && !read.slice(start, at).includes("\n"));
+    if (from !== undefined) found.add(said.slice(from, at + end.length));
+  }
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
 /** Whether a file at `path` is where the sentence says. True where nobody can tell. */
 function isWhereSaid(path: string, sentence: string, usual: UsualFolders | undefined): boolean {
   const said = extractRawFileTargetsFromText(sentence).filter((p) => hasDirectoryPrefix(p) && nameOf(p) === nameOf(path));

@@ -1,7 +1,8 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { describe, expect, it, vi } from "vitest";
 import { compact, filesSoFar, historyText, summaryItems } from "../src/core/compaction.ts";
-import { isSoInTheList, onlyAsksAboutBefore } from "../src/core/runtimeTruth/earlierFiles.ts";
+import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
+import { asksAfterEarlierFiles, isSoInTheList, onlyAsksAboutBefore } from "../src/core/runtimeTruth/earlierFiles.ts";
 import { CpuSpanVerifier, type OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
 import { verifyHeldStreamCandidate } from "../src/core/streamTruthGate.ts";
 import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "../src/core/talkFiles.ts";
@@ -221,5 +222,55 @@ describe("what she says of files from earlier in the talk", () => {
     const told = { files: after, request: FIRST, evidence: "" };
     expect(isSoInTheList("The very first file was charlie.txt.", told)).toBe(false);
     expect(isSoInTheList("I saved charlie.txt in your home folder.", { ...told, request: WHICH })).toBe(true);
+  });
+});
+
+/** Asked which files she had saved, she was sent back to "call the tool that does it", as if she had made it up. */
+describe("a question after the files of the talk", () => {
+  const files = filesOfTalk(TALK);
+  it("is known by the word or by their names, with nothing else asked for", () => {
+    for (const asked of [WHICH, FIRST, "Did you save alpha.txt?", "Welche Dateien hast du bisher gespeichert?"]) {
+      expect(asksAfterEarlierFiles(asked, files), asked).toBe(true);
+    }
+    for (const asked of [
+      "Did you set the reminder?",
+      "Did you save zebra.txt?",
+      "Which files did you save? Save one more called zebra.txt.",
+      "Save alpha.txt again.",
+      "Which files are in my home folder?",
+    ]) {
+      expect(asksAfterEarlierFiles(asked, files), asked).toBe(false);
+    }
+    expect(asksAfterEarlierFiles(WHICH, undefined)).toBe(false);
+  });
+
+  it("is not answered a second time, unless she says that she does something now", async () => {
+    const answered = (reply: string, more: Partial<FinishedReply> = {}): FinishedReply => ({
+      message: { text: WHICH, spoken: false, event: false },
+      reply,
+      saidBeforeLastTool: 0,
+      steps: 0,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused: false,
+      unmatchedCompletionClaim: true,
+      handsOff: false,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 99,
+      offeredFewer: false,
+      has: () => true,
+      offered: () => true,
+      offeredCount: 40,
+      aborted: () => false,
+      userWentOn: () => false,
+      secondLook: () => Promise.resolve(0.9),
+      ...more,
+    });
+    const reply = "I saved alpha.txt and charlie.txt for you, and you declined bravo.txt.";
+    expect((await checkReply(answered(reply))).followUps.map(({ found }) => found)).toContain("claimed");
+    const asksAfter = { asksAfterEarlierFiles: true };
+    expect((await checkReply(answered(reply, asksAfter))).followUps).toEqual([]);
+    expect((await checkReply(answered("Ringing your phone now.", asksAfter))).falseClaim).toBe(true);
   });
 });

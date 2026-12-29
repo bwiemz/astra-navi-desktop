@@ -359,7 +359,7 @@ describe("lines of hers that imitate the app's own lines", () => {
 });
 
 describe("a line of the app's that she begins in the middle of hers", () => {
-  const ALL = [...MARKS, "[rapport]", "[form]", "[tone]", "[when you were interrupted]", "[weather]"];
+  const ALL = [...MARKS, "[rapport]", "[form]", "[tone]", "[when you were interrupted]", "[weather]", "[earlier]"];
   const RAPPORT =
     "[rapport] Local continuity (mood=calm, energy=steady, rapport=new, topic=Search the web for how much sugar a banana has). Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.";
   const FORM = '[form] Answer as Astra, by name, never "I". One to three short sentences.';
@@ -409,6 +409,12 @@ describe("a line of the app's that she begins in the middle of hers", () => {
     expect(told(`It is off.\n${FORM}`)).toEqual([true, false]);
     expect(told("It is off.\n\n[ship's clock]")).toEqual([true, false]);
     expect(told("It is off. Anything else?")).toEqual([false, false]);
+    // Her thoughts are often the reply itself, word for word.
+    expect(told("It is off.</think>It is off.")).toEqual([true, false]);
+  });
+
+  it("goes without the app's name for the notes on a talk", () => {
+    expect(everyWay("The [earlier] summary is from before we met.")).toEqual(new Set(["The summary is from before we met."]));
   });
 });
 

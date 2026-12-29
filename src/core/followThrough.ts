@@ -167,6 +167,11 @@ export interface FinishedReply {
   hadNotes: boolean;
   /** Whether any saved notes exist in long-term memory (e.g. in the system prompt). */
   hasSavedNotes?: boolean;
+  /**
+   * He asks after files of earlier turns, which the app keeps a list of: "saved" and "created" then
+   * tell of those turns. Sent back to "call the tool that does it", she would do it all again.
+   */
+  asksAfterEarlierFiles?: boolean;
   /** The line about what is on screen that went with the message; "" when none did. */
   onScreen: string;
   /** How many of her replies ago a tool was last used. */
@@ -397,10 +402,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     (!turn.aborted() &&
       turn.actionsRun === 0 &&
       (!message.event || message.correction === true) &&
-      (claimsAction ||
-        (asked && flatClaim) ||
-        happeningNow ||
-        (asked && unmatchedReadOnlyActionClaim))) ||
+      (happeningNow ||
+        (turn.asksAfterEarlierFiles !== true &&
+          (claimsAction || (asked && (flatClaim || unmatchedReadOnlyActionClaim)))))) ||
     falseSaved;
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { pathHeWrote } from "../src/core/runtimeTruth/fileStates.ts";
 
 /**
  * A bare file name goes to her own folder. A small model passes one although he named a place, and the
@@ -95,5 +96,39 @@ describe("a move that printed nothing", () => {
     expect(outside).toBe(1);
     await call("Show it.", "run_command", { command: "cat a.txt" });
     expect(outside).toBe(2);
+  });
+});
+
+/** Asked about ~/Documents/club.txt she passed "club.txt", which is looked for in her own folder: 14 times of 25. */
+describe("a file to be read", () => {
+  it("is named with the path he wrote when only its name was passed", async () => {
+    for (const [request, path, wrote] of [
+      ["What does ~/Documents/club.txt say?", "club.txt", "~/Documents/club.txt"],
+      ["Que dit Bo dans ~/Documents/Club.txt ?", "Documents/club.txt", "~/Documents/Club.txt"],
+      ['Read "/data/My files/club.txt", please.', "club.txt", "/data/My files/club.txt"],
+      ["Lies „~/Meine Dateien/club.txt“ vor.", "./club.txt", "~/Meine Dateien/club.txt"],
+      ["総まとめ： ~/書類/club.txt", "club.txt", "~/書類/club.txt"],
+      [String.raw`Summarize C:\Users\alex\club.txt`, "club.txt", String.raw`C:\Users\alex\club.txt`],
+    ] as const) {
+      const told = await call(request, "read_file", { path });
+      expect(told, request).toMatch(/^That failed: /);
+      expect(told, request).toContain(`The message says "${wrote}": call this again`);
+    }
+  });
+
+  it("is only told as missing where he wrote no path, two of them, or another file", async () => {
+    for (const request of [
+      "What does club.txt say?",
+      "Compare ~/a/club.txt with ~/b/club.txt.",
+      "What does ~/Documents/myclub.txt say?",
+      "See https://example.com/club.txt",
+      null,
+    ]) {
+      const told = await call(request, "read_file", { path: "club.txt" });
+      expect(told, String(request)).toContain("ENOENT");
+      expect(told, String(request)).not.toContain("The message says");
+    }
+    expect(pathHeWrote("/etc/club.txt", "~/etc/club.txt")).toBeUndefined();
+    expect(pathHeWrote("../club.txt", "~/x/../club.txt")).toBeUndefined();
   });
 });

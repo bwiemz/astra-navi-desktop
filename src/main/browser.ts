@@ -14,6 +14,7 @@ import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSec
  */
 const LOAD_TIMEOUT_MS = 20_000;
 const SCRIPT_TIMEOUT_MS = 8_000;
+const LEAVE_TIMEOUT_MS = 3_000;
 const HUMAN_CHECK_TIMEOUT_MS = 120_000;
 const MAX_PAGE_CHARS = 6000;
 /** Chromium's code for a request that a filter stopped; the only one here is her own. */
@@ -107,7 +108,19 @@ export class BrowserDeck {
     const window = this.window;
     if (!window || window.isDestroyed()) return;
     window.hide();
-    await window.webContents.loadURL("about:blank").catch(() => undefined);
+    let timer: NodeJS.Timeout | undefined;
+    const isLeft = await Promise.race([
+      window.webContents.loadURL("about:blank").then(
+        () => true,
+        () => true,
+      ),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), LEAVE_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    // What she found is handed over only after this, so it may not wait for a page that never goes.
+    if (!isLeft && this.window === window) this.discardWindow();
   }
 
   /** Closes her browser for good unless another page is wanted first. Its session stays. */

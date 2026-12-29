@@ -71,6 +71,24 @@ export function latinToSay(sentence: string): string {
     .trim();
 }
 
+const KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const HAN_KANA_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+
+export function hasKana(text: string): boolean {
+  return KANA_RE.test(text);
+}
+
+/**
+ * The language a voice is told for a sentence. Told "English" for a Japanese one, the designed voice
+ * made sounds that nobody understands. Kanji alone are Japanese beside a sentence with kana.
+ */
+export function languageToSay(sentence: string, set: LanguageCode, besideKana: boolean): LanguageCode {
+  const eastern = sentence.match(HAN_KANA_RE)?.length ?? 0;
+  const latin = sentence.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  if (eastern === 0 || eastern * 2 < latin) return set;
+  return besideKana || hasKana(sentence) || set === "ja" ? "ja" : "zh";
+}
+
 /**
  * Strips prosody stage markers (`[pause 300ms]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]`)
  * from visible chat text while preserving normal markdown, links, and line breaks.
