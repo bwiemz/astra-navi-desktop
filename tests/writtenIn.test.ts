@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerInHisLanguage, writtenIn } from "../src/core/writtenIn.ts";
+import { answerInHisLanguage, languageOfMessage, writtenIn } from "../src/core/writtenIn.ts";
 
 describe("the language a text is written in", () => {
   it.each([
@@ -50,5 +50,49 @@ describe("what is said to her with a message in another language than English", 
       expect(answerInHisLanguage(text, "en"), text).toBe("");
     }
     for (const set of ["ja", "zh"] as const) expect(answerInHisLanguage("Was ist das für ein Baum und wie hoch ist er?", set)).toBe("");
+  });
+});
+
+describe("the language he writes a message in", () => {
+  it.each([
+    ["de", "Welche Stadt ist größer, Köln oder Bonn?"],
+    ["de", "Fasse ~/Documents/club.txt in zwei Sätzen zusammen."],
+    ["de", "Öffne Firefox"],
+    ["fr", "Cherche sur internet combien d’habitants a Marseille."],
+    ["fr", "Résume ~/Documents/club.txt en deux phrases."],
+    ["es", "Resume ~/Documents/club.txt en dos frases."],
+    ["es", "Dame tres consejos para dormir mejor."],
+    ["es", "Busca en internet cuántos habitantes tiene Valencia."],
+    ["it", "Riassumi ~/Documents/club.txt in due frasi."],
+    ["pt", "Resuma C:\\Users\\alex\\club.txt em duas frases."],
+    ["zh", "请用两句话总结 ~/Documents/club.txt。"],
+    ["ja", "https://example.com/the/museum/of/art を二文で要約して"],
+    ["en", "What does 猫 mean?"],
+    ["en", "Summarize ~/Documents/der/die/das.txt for me, please."],
+  ])("is %s: %s", (language, text) => {
+    expect(languageOfMessage(text, "en")).toBe(language);
+  });
+
+  it("is not guessed from the foreign name in an English request", () => {
+    for (const text of [
+      "who sang La Vie en Rose",
+      "la la land soundtrack",
+      "Van der Waals force explained",
+      "define die Zeitung",
+      "Payment due per invoice",
+      "Configure deployment target for CI E2E test.",
+      "Create es.json",
+    ]) {
+      expect([null, "en"], text).toContain(languageOfMessage(text, "en"));
+    }
+  });
+
+  it("takes no longer for a message that is one endless name, path or quote", () => {
+    for (const piece of ["a.", "a-", "~/", "www.", "/", "@", '"', "`", "“", "'", "d'", "é", "a:\\"]) {
+      const began = performance.now();
+      languageOfMessage(piece.repeat(60_000), "en");
+      languageOfMessage(`${piece.repeat(60_000)} `, "en");
+      expect(performance.now() - began, piece).toBeLessThan(500);
+    }
   });
 });

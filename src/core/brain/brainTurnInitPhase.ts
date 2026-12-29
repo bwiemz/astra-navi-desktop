@@ -25,7 +25,7 @@ import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { CACHEABLE_SAFE_TOOLS } from "../semanticCache.ts";
 import { staysOnThisPc } from "../theseTwo/markedPrompt.ts";
 import type { TracedCall } from "../trace.ts";
-import { writtenIn } from "../writtenIn.ts";
+import { languageOfMessage } from "../writtenIn.ts";
 import {
   isDeterministicReadOnlyCacheDispatch,
   type TurnHookContext,
@@ -236,7 +236,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // card (8B-3b) goes out under it.
   const replyId = randomUUID();
   const { language } = deps.config.value;
-  const asked = message.event ? null : writtenIn(ownerWordsOf(message.text), language);
+  const asked = message.event ? null : languageOfMessage(ownerWordsOf(message.text), language);
   deps.emit({
     type: "status",
     state: "thinking",
