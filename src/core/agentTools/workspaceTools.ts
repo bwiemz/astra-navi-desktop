@@ -17,7 +17,7 @@ import {
   sanitizeVisualText,
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
-import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand } from "../shell.ts";
+import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand, toldNothingFromOutside } from "../shell.ts";
 import { planCommandCopies, planUndoCopies } from "../snapshotUndo/capturePlan.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "../tapProofTickets.ts";
 import {
@@ -145,7 +145,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               await host.snapshotAfterChange(capturedSnapshotId).catch(() => undefined);
             }
           }
-          if (mayPrintOutsideText(input.command)) {
+          if (mayPrintOutsideText(input.command) && !toldNothingFromOutside(input.command, result.exitCode, result.output)) {
             if (isReadOnlyCommand(input.command) && host.noteReadOnlyShellOutput) {
               host.noteReadOnlyShellOutput();
             } else {
