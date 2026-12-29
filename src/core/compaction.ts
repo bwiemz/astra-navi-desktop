@@ -211,15 +211,22 @@ function saidInWords(said: string): string {
   return rest === "" && said.trim() !== "" ? "(she answered)" : rest;
 }
 
+const ONLY_OF_FILES = "- There were only questions about the files of this talk. The app's own list answers them.";
+
 /**
- * The talk without her answers to questions about its files. The app's list has what is so, and where
- * she had miscounted ("Total saved: 6 files") the notes said it to her again and again.
+ * The talk without questions about its files and her answers to them. The app's list has what is so.
+ * Where she had miscounted ("Total saved: 6 files") the notes said it to her again and again, and
+ * "The first one was delta.txt, right?" became "The first one was delta.txt".
  */
-function withoutAnswersOnFiles(items: readonly ChatHistoryItem[], tails: readonly string[], files: TalkFiles): ChatHistoryItem[] {
-  return items.map((item, at) => {
-    const asked = items[at - 1];
-    if (item.type !== "model" || asked?.type !== "user" || item.response.some(isCall)) return item;
-    return isAnsweredByTheList(withoutTails(asked.text, tails), files) ? { ...item, response: ["(answered from the app's list of the files)"] } : item;
+function withoutTalkOfFiles(items: readonly ChatHistoryItem[], tails: readonly string[], files: TalkFiles): ChatHistoryItem[] {
+  return items.flatMap((item, at) => {
+    const [asked, answer] = item.type === "user" ? [item, items[at + 1]] : [items[at - 1], item];
+    if (asked?.type !== "user" || answer?.type !== "model" || answer.response.some(isCall)) return [item];
+    const said = withoutTails(asked.text, tails);
+    if (!isAnsweredByTheList(said, files)) return [item];
+    const more = said.split(/(?<=[.!?。！？])\s+|\n+/).filter((one) => /[\p{L}\p{N}]/u.test(one) && !/[?？]\s*$/.test(one) && !isAnsweredByTheList(one, files));
+    if (more.length === 0) return [];
+    return [item.type === "user" ? { ...item, text: more.join(" ") } : { ...answer, response: ["(she answered)"] }];
   });
 }
 
@@ -533,7 +540,7 @@ export async function compact(
   const tails = typeof plan.notesMark === "string" ? [plan.notesMark] : (plan.notesMark ?? []);
   const folding = notesBefore ? split.old.slice(2) : split.old;
   let source = historyText(
-    withoutAnswersOnFiles(folding, tails, filesSoFar(trimmed)),
+    withoutTalkOfFiles(folding, tails, filesSoFar(trimmed)),
     false,
     plan.fromTheShip,
     tails,
@@ -560,7 +567,7 @@ export async function compact(
       ?.trim() ?? "";
   const room = Math.max(200, Math.min(MOST_NOTES, aim * NOTES_SHARE));
   const added = (
-    await underWay.step("added", () => written(withinWords(SUMMARY_INSTRUCTIONS, room * NEW_SHARE), source), signal)
+    source === "" ? ONLY_OF_FILES : await underWay.step("added", () => written(withinWords(SUMMARY_INSTRUCTIONS, room * NEW_SHARE), source), signal)
   ).slice(0, MAX_SUMMARY_CHARS);
   if (added.length < LEAST_NOTES_CHARS || signal?.aborted) return trimmedOnly;
   // An earlier summary is all that is left of what came before it. Asked to carry it over, a small

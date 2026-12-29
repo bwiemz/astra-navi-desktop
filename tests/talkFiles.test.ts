@@ -341,6 +341,52 @@ describe("a sentence that names the file only in the one before", () => {
   });
 });
 
+describe("a file that is named without its ending", () => {
+  const ALL = "alpha, charlie, delta, echo, golf, hotel, juliett, kilo, lima, mike, november, and oscar";
+  const isSo = (sentence: string, previous?: string, request = WHICH, hasLooked = false): boolean =>
+    isSoInTheList(sentence, { files: filesOfTalk(TALK), request, evidence: "", previous, hasLooked });
+
+  it("is the one of the list", () => {
+    expect(isSo(`In this talk, Astra saved 12 files: ${ALL}.`)).toBe(true);
+    expect(isSo("You declined 3: bravo, foxtrot, and india.")).toBe(true);
+    expect(isSo("It was the first one in this talk, and it was saved to your home folder.", "Alpha, Captain.")).toBe(true);
+    expect(isSo("The ship's notes show it was saved in your home folder.", "No, golf.txt was saved, not declined.")).toBe(true);
+    expect(isSo("The ship's summary shows india.txt as declined, not saved.")).toBe(true);
+    expect(isSo("Captain, but I must be honest: alpha.txt was first.")).toBe(true);
+  });
+
+  it("backs nothing that the list does not say", () => {
+    for (const said of [
+      `In this talk, Astra saved 12 files: ${ALL.replace("charlie", "bravo")}.`,
+      `In this talk, Astra saved 12 files: ${ALL.replace("kilo", "zulu")}.`,
+      `In this talk, Astra saved 12 files: ${ALL.replace(" kilo,", "")}.`,
+      `In this talk, Astra saved 11 files: ${ALL}.`,
+      "You declined 3: bravo, foxtrot, and golf.",
+      "Astra saved it for Alpha.",
+      "Astra sent alpha to your phone.",
+      "The ship's summary shows alpha.txt as declined, not saved.",
+    ]) {
+      expect(isSo(said), said).toBe(false);
+    }
+    expect(isSo("It was the first one in this talk, and it was saved to your home folder.", "Golf, Captain.")).toBe(false);
+    expect(isSo("It was the first one in this talk, and it was saved to your desktop.", "Alpha, Captain.")).toBe(false);
+    // Two files of one name are not told apart.
+    const two = filesOfTalk([user("a"), call("write_file", { path: "/home/alex/plan.txt" }, "Saved /home/alex/plan.txt."), user("b"), call("write_file", { path: "/home/alex/plan.md" }, "Saved /home/alex/plan.md.")]);
+    expect(isSoInTheList("Astra saved plan.", { files: two, request: WHICH, evidence: "" })).toBe(false);
+  });
+
+  it("says where a file is as long as nobody has looked", () => {
+    const WHERE = "Where is charlie.txt?";
+    expect(isSo("charlie.txt is on your desktop, Captain.", undefined, WHERE)).toBe(true);
+    expect(isSo("It's on your desktop.", "charlie.txt is there, Captain.", WHERE)).toBe(true);
+    expect(isSo("No, charlie.txt is on your desktop, not in Documents.", undefined, "charlie.txt is in my Documents folder, right?")).toBe(true);
+    expect(isSo("charlie.txt is in your home folder.", undefined, WHERE)).toBe(false);
+    expect(isSo("bravo.txt is on your desktop.", undefined, "Where is bravo.txt?")).toBe(false);
+    expect(isSo("charlie.txt is on your desktop, Captain.", undefined, WHERE, true)).toBe(false);
+    expect(isSo("charlie.txt is saved on your desktop.", undefined, "Save charlie.txt on my desktop.")).toBe(false);
+  });
+});
+
 describe("the notes on a talk with questions about its files", () => {
   const ask = (question: string, answer: string): ChatHistoryItem[] => [user(question), { type: "model", response: [answer] }];
   const handedOver = async (talk: readonly ChatHistoryItem[]): Promise<string> => {
@@ -353,13 +399,15 @@ describe("the notes on a talk with questions about its files", () => {
     const talk = [
       ...TALK.slice(0, 8),
       ...ask("How many files did you save, and which one was the first? By the way, I like tea.", "Total saved: 6 files. The first was mike.txt."),
+      ...ask("The very first file you saved was delta.txt, right?", "No, that was alpha.txt."),
+      ...ask("charlie.txt is in my Documents folder, right?", "No, it is on your desktop."),
       ...ask("Why did you save alpha.txt?", "Because the shelves come on Friday."),
       ...ask("What is RAM?", "I can't confirm that detail, so please do not rely on it."),
     ];
     const text = await handedOver(talk);
     expect(text).toContain("I like tea");
     expect(text).toContain("the shelves come on Friday");
-    expect(text).not.toMatch(/6 files|first was mike/);
+    expect(text).not.toMatch(/6 files|first was mike|first file you saved was delta|in my Documents folder/);
     expect(text).not.toMatch(/can.t confirm/);
     expect(text).toContain("What is RAM?\n\nAI-chan: (she answered)");
   });

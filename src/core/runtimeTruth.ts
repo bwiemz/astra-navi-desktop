@@ -220,9 +220,9 @@ export class CpuSpanVerifier {
   }
 
   /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
-  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, previous?: string): boolean {
+  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, hasLooked: boolean, previous?: string): boolean {
     const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
-    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous });
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous, hasLooked });
   }
 
   verifySync(
@@ -268,7 +268,7 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (this.isOfEarlierFiles(item.sentence, options, sentences[index - 1]?.sentence)) {
+      if (this.isOfEarlierFiles(item.sentence, options, allReceipts.length > 0, sentences[index - 1]?.sentence)) {
         verifiedClaimCount += 1;
         continue;
       }
@@ -666,7 +666,7 @@ export class CpuSpanVerifier {
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const [index, item] of sentences.entries()) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
-      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, sentences[index - 1]?.sentence)) continue;
+      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts.length > 0, sentences[index - 1]?.sentence)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");

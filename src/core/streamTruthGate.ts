@@ -744,7 +744,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       backed: (clause) =>
         backedByItsWords(clause, effectiveTurnReceipts) ||
         (input.earlierFiles !== undefined &&
-          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify })),
+          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true })),
     });
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)

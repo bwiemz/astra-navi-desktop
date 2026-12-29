@@ -29,7 +29,8 @@ import {
   type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
-import { asksForAll, eachOnce, notesOnly, textAfter } from "./readOn.ts";
+import { aboutTheNumbers, askForItems, type NumberedText, numberedText, readEachItem } from "./numberedItems.ts";
+import { asksForAll, eachOnce, notesOnly, ONE_POINT_EACH, textAfter, THE_ANSWER_FIRST } from "./readOn.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 
@@ -52,6 +53,8 @@ export interface QuarantinedExtractRequest<T> {
   extractionGoal: string;
   /** What he asked, in his own words: never text of anybody else's. */
   question?: string;
+  /** The numbers of the items in `content`, where he wants all of them. */
+  items?: readonly number[];
   /** Whether `content` is only the beginning of the text. */
   continues?: boolean;
   classification?: DataClassification;
@@ -599,14 +602,12 @@ export function formatStrictNonProseSummary(
 const MAX_QUESTION_CHARS = 600;
 
 /** What the reader is told of his question, so that it notes the answer and not only the drift. */
-function questionLines(question: string | undefined): string[] {
+function questionLines(question: string | undefined, items: readonly number[] | undefined): string[] {
   const asked = sanitizeExtractedValue(question ?? "").replace(/\s+/g, " ").trim();
   if (asked.length === 0) return [];
   return [
     `The owner's question, which is not part of the data and is to be answered from it: ${sanitizeVisualText(asked, MAX_QUESTION_CHARS)}`,
-    asksForAll(asked)
-      ? "Go through the data from its start to its end and make one point of each item in it, with all that it says on that item: who, what, when, how much. Never spread an item over several points. Where the data numbers its items, begin the point with that number. What is no such item, like a date, a place or who was there, goes into the summary and is no point."
-      : "Begin the points with all that the data says on that, word for word and complete: who, what, when, how much, every name, number and date of it. If it says nothing on that, say so in the summary. Then the rest, shorter, and not one point for each item of a list.",
+    items ? askForItems(items) : asksForAll(asked) ? ONE_POINT_EACH : THE_ANSWER_FIRST,
   ];
 }
 
@@ -705,7 +706,7 @@ export class QuarantinedReader {
     // would have its next line hidden: with these lines that is ours, never a tag.
     const userContent = [
       `Extraction goal: ${sanitizeVisualText(req.extractionGoal, 400)}`,
-      ...questionLines(req.question),
+      ...questionLines(req.question, req.items),
       ...(req.sourceRef ? [`Source reference: ${sanitizeVisualText(req.sourceRef, 240)}`] : []),
       "The data to read:",
       `<${tag}>`,
@@ -1171,8 +1172,40 @@ export class QuarantinedReader {
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.maxContentChars ? { maxContentChars: options.maxContentChars } : {}),
     };
+    if (!asksForAll(options.question)) return this.extract(request);
+    const most = options.maxContentChars ?? this.defaultMaxContentChars;
+    const text = numberedText(options.content.slice(0, most));
+    if (text) return this.readItems(request, text);
     const first = await this.extract(request);
-    return first.endsEarly && asksForAll(options.question) ? this.readOn(request, first) : first;
+    return first.endsEarly ? this.readOn(request, first) : first;
+  }
+
+  /** He asked for all of a text that numbers its items: until each of them has its note (`numberedItems.ts`). */
+  private async readItems(
+    request: QuarantinedExtractRequest<DefaultUntrustedSummary>,
+    text: NumberedText,
+  ): Promise<QuarantinedExtractResult<DefaultUntrustedSummary>> {
+    const first = await this.extract({ ...request, items: text.items.map(({ number }) => number) });
+    if (!first.ok || !first.data) return first;
+    let { containsSuspiciousInstructions } = first.data;
+    const { points, missing } = await readEachItem(text, { points: first.data.keyPoints, endsEarly: first.endsEarly === true }, async (content, items) => {
+      if (request.signal?.aborted === true) return undefined;
+      const next = await this.extract({ ...request, content, items });
+      if (!next.ok || !next.data) return undefined;
+      containsSuspiciousInstructions ||= next.data.containsSuspiciousInstructions;
+      return { points: next.data.keyPoints, endsEarly: next.endsEarly === true };
+    });
+    const data = { summary: first.data.summary, keyPoints: points, containsSuspiciousInstructions };
+    const most = request.maxContentChars ?? this.defaultMaxContentChars;
+    return {
+      ...first,
+      data,
+      endsEarly: missing.length > 0,
+      summary:
+        summarizeValidatedData(data, request.source, request.sourceRef, points.length) +
+        notesOnly(request.content.length, most, request.continues === true, missing.length > 0) +
+        aboutTheNumbers(text, missing),
+    };
   }
 
   /** He asked for all of it: what the list had no room for is read after it (`readOn.ts`). */
