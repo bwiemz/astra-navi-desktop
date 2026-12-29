@@ -362,6 +362,10 @@ export class Qwen3StreamingTtsBackend implements VoiceBackend {
     return language in LANGUAGES;
   }
 
+  readsOnlyLatin(language: LanguageCode): boolean {
+    return this.gpuYielded && this.yieldFallbackBackend?.readsOnlyLatin?.(language) === true;
+  }
+
   isGpuYielded(): boolean {
     return this.gpuYielded;
   }

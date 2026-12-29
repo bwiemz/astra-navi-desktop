@@ -1,5 +1,6 @@
 import type { LanguageCode } from "../../languages.ts";
 import type { VoiceBackend } from "../backend.ts";
+import { latinToSay } from "../speechText.ts";
 
 /** A pause longer than this after the last sound of a reply, and what comes next is another one. */
 const REPLY_PAUSE_MS = 1_500;
@@ -63,10 +64,15 @@ export class LightMeanwhile {
     );
   }
 
-  /** Whether the light voice is to speak what comes next. */
-  speaks(language: LanguageCode): boolean {
+  /** Whether the light voice is to speak `text`, which comes next. */
+  speaks(language: LanguageCode, text: string): boolean {
     if (!this.canStandIn(language)) return false;
-    const { chosen, now } = this.options;
+    const { chosen, light, now } = this.options;
+    // A sentence in letters that the light voice cannot read waits for the other, which then goes on.
+    if (light.readsOnlyLatin?.(language) === true && !/[\p{L}\p{N}]/u.test(latinToSay(text))) {
+      this.heardUntil = 0;
+      return false;
+    }
     if (chosen.isLoaded?.() !== true) {
       this.load();
       return true;

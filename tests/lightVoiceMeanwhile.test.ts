@@ -44,6 +44,7 @@ function voices(options: { lightIsHere?: boolean } = {}) {
   const light: VoiceBackend = {
     label: "light",
     supports: (language) => language !== "zh",
+    readsOnlyLatin: () => true,
     modelsMissing: () => (options.lightIsHere === false ? ["kokoro"] : []),
     warm: lightWarm,
     synthesize: speaks("light"),
@@ -130,6 +131,21 @@ describe("while the designed voice loads", () => {
       await v.says("Hello.", language);
       expect(v.said).toEqual(["designed: Hello."]);
     }
+  });
+
+  it("a sentence that the light one cannot read waits for it, and it goes on from there", async () => {
+    const v = voices();
+    await v.says("Gladly.");
+    expect(v.voice.readsOnlyLatin("en")).toBe(false);
+    await v.finishLoading();
+    v.pass(200);
+    await v.says("猫は独立心が強く、");
+    await v.says("That is about cats.");
+    expect(v.said).toEqual(["light: Gladly.", "designed: 猫は独立心が強く、", "designed: That is about cats."]);
+    const failed = voices();
+    await failed.says("Gladly.");
+    await failed.failLoading();
+    expect(failed.voice.readsOnlyLatin("en")).toBe(true);
   });
 
   it("one that fails is not tried again with every sentence, but after a while", async () => {

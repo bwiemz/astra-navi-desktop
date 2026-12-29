@@ -556,6 +556,13 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     return this.fallbackBackend.supports(language);
   }
 
+  /** The voice he chose reads other letters too; the light one that speaks without it does not. */
+  readsOnlyLatin(language: LanguageCode): boolean {
+    const isGone = this.runtimeFallback !== null && this.runtimeFallback.reason !== "loading";
+    if (this.evaluateSync().eligible && !isGone) return false;
+    return this.fallbackBackend.readsOnlyLatin?.(language) === true;
+  }
+
   modelsMissing(): readonly HelperModelKey[] {
     const eligibility = this.evaluateSync();
     if (eligibility.eligible) return [];

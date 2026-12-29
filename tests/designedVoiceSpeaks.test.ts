@@ -128,6 +128,18 @@ describe("a designed voice chosen in Settings", () => {
     expect(missing.controller.expressiveTtsStatus()?.gpuEligible ?? false).toBe(false);
   });
 
+  it("says that an answer only in Japanese is written down, where the light voice speaks, and else reads it", async () => {
+    setUpTheDesignedVoice();
+    for (const [engine, isDue] of [["light", true], ["full", false]] as const) {
+      const { controller } = await voiceOf({ engine });
+      const speaker = controller.speaker();
+      speaker?.beginReply("r1");
+      speaker?.push("猫は独立心が強く、よく眠ります。");
+      expect(speaker?.writtenLineDue(), engine).toBe(isDue);
+      speaker?.stop();
+    }
+  });
+
   it("gives way to the voice server he switched on, and comes back when it is off again", async () => {
     setUpTheDesignedVoice();
     const { controller, set } = await voiceOf({ engine: "full", expressiveGpuTts: ownServer });

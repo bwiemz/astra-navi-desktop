@@ -251,7 +251,7 @@ export async function *synthesizeExpressiveStreamImpl(
     eligibility.endpoint.host === "local-cached" &&
     hooks.localGpuBackend !== null;
   if (useLocalCached && hooks.localGpuBackend) {
-    if (hooks.meanwhile?.speaks(language)) {
+    if (hooks.meanwhile?.speaks(language, clean)) {
       for await (const chunk of streamFromFallbackImpl(
         hooks.fallbackBackend,
         hooks.stripTags,
