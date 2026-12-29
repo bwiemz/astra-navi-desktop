@@ -602,6 +602,8 @@ export interface LlamaServerCapabilities {
   supportsSpecDraftModel?: boolean;
   /** Probed `--checkpoint-min-step` support for recurrent checkpoint spacing. */
   supportsCheckpointMinStep?: boolean;
+  /** Probed `--cache-type-k-draft` and `--cache-type-v-draft` support (a draft's own KV types). */
+  supportsDraftCacheTypes?: boolean;
   /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
   supportsSpecDraftNMax?: boolean;
   /** Probed `--spec-draft-n-min` support (current upstream flag replacing removed `--draft-min`). */
@@ -681,6 +683,8 @@ export interface ManagedLlamaResourceFootprintInput {
   draftGpuLayers?: number | "all" | "auto" | "0" | null;
   /** `--spec-draft-n-ubatch` of the launch; null or absent when the draft inherits the main `-ub`. */
   draftUbatchSize?: number | null;
+  /** What the draft's own store is kept in; full size when absent. */
+  draftKvPrecision?: "f16" | "q8_0";
   /** `--ctx-checkpoints` of the launch: recurrent states kept in host RAM, per slot. */
   ctxCheckpoints?: number | null;
   /** Active speculative type (e.g. `"draft-mtp"`, `"draft-dflash"`, `"draft-simple"`, `"ngram-mod"`). */

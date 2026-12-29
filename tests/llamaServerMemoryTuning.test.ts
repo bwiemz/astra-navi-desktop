@@ -288,6 +288,36 @@ describe("what a draft is estimated to take on the card", () => {
   });
 });
 
+describe("the draft's own store", () => {
+  const capabilities = caps(
+    `${HELP_WITH_DRAFT_UBATCH}\n--cache-type-k-draft TYPE\n--cache-type-v-draft TYPE\n`,
+  );
+  const types = (built: ReturnType<typeof launch>): (string | null)[] =>
+    ["--cache-type-k-draft", "--cache-type-v-draft"].map((name) => flag(built.args, name));
+
+  it("is compressed like the brain's, and makes every restore point smaller", () => {
+    const small = launch("9b", { capabilities });
+    expect(types(small)).toEqual(["q8_0", "q8_0"]);
+    expect(small.draftKvPrecision).toBe("q8_0");
+    const full = launch("9b");
+    expect(types(full)).toEqual([null, null]);
+    expect(small.cacheRamMb).toBeLessThan(full.cacheRamMb);
+    const points = (draftKvPrecision: "f16" | "q8_0"): number =>
+      footprint("9b", { ctxCheckpoints: 1, draftModelPath: PAIRS["9b"].draft, draftKvPrecision })
+        .breakdown.ctxCheckpointRamBytes / 2 / MIB;
+    // Measured: 139.6 and 102.1 MiB.
+    expect(points("f16")).toBeGreaterThanOrEqual(139.6);
+    expect(points("q8_0")).toBeGreaterThanOrEqual(102.1);
+    expect(points("q8_0")).toBeLessThan(points("f16"));
+  });
+
+  it("stays full-size where the brain's is, and there is none without a draft", () => {
+    expect(types(launch("9b", { capabilities }, { flashAttention: false }))).toEqual([null, null]);
+    const alone = { capabilities, verifiedDraftModelPath: null, verifiedDraftSpecType: null };
+    expect(types(launch("9b", alone))).toEqual([null, null]);
+  });
+});
+
 describe("the prompt cache", () => {
   /** What the server stores of a prompt of the 9B, in MiB: figures of the real files. */
   const stored = (tokens: number, checkpoints: number, draft: boolean): number => {

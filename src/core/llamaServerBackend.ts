@@ -1416,6 +1416,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           draftModelPath: built.activeDraftModelPath,
           draftGpuLayers: cfg.draftGpuLayers ?? 99,
           draftUbatchSize: built.draftUbatchSize,
+          draftKvPrecision: built.draftKvPrecision,
           ctxCheckpoints: built.ctxCheckpoints,
           specType: built.activeSpecType,
           cpuMoeLayers: built.cpuMoeLayers,
@@ -1485,6 +1486,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     draftModelPath?: string | null;
     draftGpuLayers?: number | "all" | "auto" | "0" | null;
     draftUbatchSize?: number | null;
+    draftKvPrecision?: "f16" | "q8_0";
     ctxCheckpoints?: number | null;
     specType?: string | null;
     cpuMoeLayers: number | null;

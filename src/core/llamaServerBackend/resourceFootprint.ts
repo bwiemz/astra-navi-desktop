@@ -144,8 +144,11 @@ export function resolveLaunchVram(
   };
 }
 
-/** What a draft adds to each checkpoint: its own sliding window (measured 89 MiB for the 9B pair). */
-const DRAFT_CHECKPOINT_STATE_BYTES = 96 * MIB;
+/**
+ * What a draft adds to each checkpoint: its own sliding window, by the precision it is kept in
+ * (measured 89 and 52 MiB for the 9B pair).
+ */
+const DRAFT_CHECKPOINT_STATE_BYTES = { f16: 96 * MIB, q8_0: 56 * MIB } as const;
 
 const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
   f16: 1.0,
@@ -203,7 +206,7 @@ function promptCacheNeedMb(input: PromptCacheUse): number | null {
   const catalogModel = catalogModelForServer(config.modelId, config.modelPath);
   const state = catalogModel?.attentionLayout?.recurrentStateBytes ?? 0;
   if (catalogModel === null || state <= 0 || input.mtp) return null;
-  const draftState = input.draft ? DRAFT_CHECKPOINT_STATE_BYTES : 0;
+  const draftState = input.draft === null ? 0 : DRAFT_CHECKPOINT_STATE_BYTES[input.draft];
   const prompt = estimateKvBytesForPrecisions({
     catalogModel,
     modelBytes: catalogModel.sizeBytes,
@@ -223,7 +226,8 @@ interface PromptCacheUse {
   /** Of the keys and of the values. */
   readonly kvPrecisions: readonly [LlamaCliKvPrecision, LlamaCliKvPrecision];
   readonly ctxCheckpoints: number | null;
-  readonly draft: boolean;
+  /** The precision of the draft's own store; null without a draft. */
+  readonly draft: keyof typeof DRAFT_CHECKPOINT_STATE_BYTES | null;
 }
 
 /**
@@ -474,7 +478,10 @@ export function estimateManagedLlamaResourceFootprint(
     recurrentStateBytes > 0
       ? Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1))) *
         Math.max(0, Math.trunc(input.ctxCheckpoints ?? 0)) *
-        (recurrentStateBytes + (input.draftModelPath ? DRAFT_CHECKPOINT_STATE_BYTES : 0))
+        (recurrentStateBytes +
+          (input.draftModelPath
+            ? DRAFT_CHECKPOINT_STATE_BYTES[input.draftKvPrecision ?? "f16"]
+            : 0))
       : 0;
   const runtimeOverheadVramBytes = isCpu ? 0 : 384 * MIB;
   const runtimeOverheadRamBytes = 256 * MIB;

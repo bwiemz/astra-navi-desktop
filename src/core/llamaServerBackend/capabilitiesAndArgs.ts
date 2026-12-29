@@ -165,6 +165,8 @@ export function parseLlamaServerHelpOutput(
     supportsNgramMapK4v: kvSpecCaps.supportsNgramMapK4v,
     supportsSpecDraftModel: kvSpecCaps.supportsSpecDraftModel,
     supportsCheckpointMinStep: kvSpecCaps.supportsCheckpointMinStep,
+    supportsDraftCacheTypes:
+      hasHelpFlag(helpText, "--cache-type-k-draft") && hasHelpFlag(helpText, "--cache-type-v-draft"),
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
     supportsSpecDraftNMin: kvSpecCaps.supportsSpecDraftNMin === true,
     supportsSpecDraftPMin: kvSpecCaps.supportsSpecDraftPMin === true,
@@ -449,6 +451,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   activeDraftModelPath: string | null;
   /** `--spec-draft-n-ubatch` passed to the server; null when the draft inherits the main `-ub`. */
   draftUbatchSize: number | null;
+  /** What the draft's own store is kept in. */
+  draftKvPrecision: "f16" | "q8_0";
   batchSize: number | null;
   ubatchSize: number | null;
   cacheReuseTokens: number | null;
@@ -830,6 +834,22 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     executionEngineLaunchArgOverrides.push("--huginn-loops", "8");
   }
 
+  // A DFlash draft's own store, compressed like the brain's: it is part of every restore point, and
+  // full-size it is the larger part (measured with the 9B pair: 139.6 MiB a point, else 102.1, and
+  // 106 MiB less on the card, with as many of its guesses taken).
+  const draftKvPrecision =
+    activeDraftModelPath !== null &&
+    activeSpecType.startsWith("draft-dflash") &&
+    caps?.supportsDraftCacheTypes === true &&
+    flashAttention &&
+    kvKeyPrecision !== "f16" &&
+    kvValuePrecision !== "f16"
+      ? "q8_0"
+      : "f16";
+  if (draftKvPrecision !== "f16") {
+    baseArgs.push("--cache-type-k-draft", draftKvPrecision, "--cache-type-v-draft", draftKvPrecision);
+  }
+
   // Dual-slot isolation (`-np 2` + `--kv-unified` when probed supported and MTP does not force `-np 1`):
   // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
   const mtpForcesSingleSlot = effectiveMtpEnabled && !mtpAllowsDualSlot;
@@ -996,7 +1016,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     contextSize: effectiveContextSize,
     kvPrecisions: [kvKeyPrecision, kvValuePrecision],
     ctxCheckpoints,
-    draft: activeDraftModelPath !== null,
+    draft: activeDraftModelPath === null ? null : draftKvPrecision,
   });
 
   // Thinking & template parity: emit `--jinja` and `--reasoning-budget 256` when probed supported.
@@ -1151,6 +1171,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     activeSpecType,
     activeDraftModelPath,
     draftUbatchSize,
+    draftKvPrecision,
     batchSize: prefillTuning.batchSize,
     ubatchSize: prefillTuning.ubatchSize,
     cacheReuseTokens: prefillTuning.cacheReuseTokens,
