@@ -22,7 +22,7 @@ const USUAL_FOLDER_RE = /^(?:desktop|documents|downloads|pictures|music|videos|s
 
 const HIS_HOME_RE = /^(?:(?:\/var)?\/(?:home|Users)\/[^/]+|\/root|[a-z]:[\\/]Users[\\/][^\\/]+)(?=[\\/])/i;
 
-const lastPart = (path: string): string => path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? "";
+const lastPart = (path: string): string => path.replace(/(?<![\\/])[\\/]+$/, "").split(/[\\/]/).at(-1) ?? "";
 const hasEnding = (path: string): boolean => /[^.]\.[^.\s]+$/.test(lastPart(path));
 
 function withoutQuotes(word: string): string {
