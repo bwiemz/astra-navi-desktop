@@ -255,7 +255,8 @@ export interface ManagedLlamaServerConfig {
   moeCacheCpuShare?: number;
   /**
    * Explicit prompt-cache RAM ceiling in MiB (`--cache-ram <MiB>`).
-   * When omitted, it is what the cache is needed for (`fitCacheRam`), at most
+   * When omitted, it is `0` where a one-off call always fits beside the conversation
+   * (`resolveSharedCells`), else what the cache is needed for (`fitCacheRam`), at most
    * `1024` for `<= 16 GiB` of host RAM, `2048` for `<= 32 GiB` and `4096` above, so
    * `llama-server` never silently defaults to `8192 MiB`.
    */
@@ -602,6 +603,8 @@ export interface LlamaServerCapabilities {
   supportsSpecDraftModel?: boolean;
   /** Probed `--checkpoint-min-step` support for recurrent checkpoint spacing. */
   supportsCheckpointMinStep?: boolean;
+  /** Probed `--kv-unified-per-slot` support: more cells to share than one slot may use. */
+  supportsKvUnifiedPerSlot?: boolean;
   /** Probed `--cache-type-k-draft` and `--cache-type-v-draft` support (a draft's own KV types). */
   supportsDraftCacheTypes?: boolean;
   /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
@@ -848,6 +851,8 @@ export interface RunningConnection {
   supportsAudioInput: boolean;
   parallelSlots: number;
   kvUnified: boolean;
+  /** The cells all slots share, when they are more than the `contextSize` one may use. */
+  sharedCells?: number | null;
   /** The size of the server's prompt cache in RAM; 0 or absent when it was started without one. */
   cacheRamMb?: number;
   jinjaEnabled: boolean;

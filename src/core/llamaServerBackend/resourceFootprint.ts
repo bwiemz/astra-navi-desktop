@@ -6,6 +6,7 @@ import {
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
   findPinnedSpeculativeDraftByFileName,
+  SPECULATIVE_DRAFT_VRAM_RESERVE_GB,
   speculativeDraftVramGb,
   type BrainModel,
   type LlamaCliKvPrecision,
@@ -221,6 +222,8 @@ function promptCacheNeedMb(input: PromptCacheUse): number | null {
 
 interface PromptCacheUse {
   readonly config: Pick<ManagedLlamaServerConfig, "modelId" | "modelPath" | "cacheRamMb">;
+  /** Whether a one-off call and his conversation have room beside each other in any case. */
+  readonly bothFit: boolean;
   readonly mtp: boolean;
   readonly contextSize: number;
   /** Of the keys and of the values. */
@@ -230,14 +233,52 @@ interface PromptCacheUse {
   readonly draft: keyof typeof DRAFT_CHECKPOINT_STATE_BYTES | null;
 }
 
+/** What a one-off call takes at most: the longest text her reader is given, and its answer. */
+const ONE_OFF_CELLS = 6_144;
+
+/**
+ * How many cells the slots are to share so that a one-off call fits beside a full conversation.
+ * Neither then has to make room for the other, and the server needs no prompt cache in RAM to bring
+ * the conversation back from. That cache takes in every one-off prompt as well, so it always grew to
+ * its limit (measured with the 9B: 3.3 GB within 25 messages, against 154 MiB on the card).
+ * Null, which leaves all as it is, where the card has no such room, where part of the model runs on
+ * the processor and reading a conversation again would take minutes, and with a cache size chosen.
+ */
+export function resolveSharedCells(input: {
+  readonly config: Pick<ManagedLlamaServerConfig, "cacheRamMb">;
+  readonly capabilities: LlamaServerCapabilities | null;
+  readonly kvUnified: boolean;
+  readonly allOnCard: boolean;
+  readonly contextSize: number;
+  readonly freeVramBytes: number | null;
+  /** What the launch takes on the card with this many cells. */
+  readonly vramBytesFor: (cells: number) => number;
+}): number | null {
+  const { capabilities, freeVramBytes } = input;
+  if (
+    !input.kvUnified ||
+    !input.allOnCard ||
+    input.config.cacheRamMb !== undefined ||
+    capabilities?.supportsCacheRam !== true ||
+    capabilities.supportsKvUnifiedPerSlot !== true ||
+    freeVramBytes === null
+  ) {
+    return null;
+  }
+  const cells = input.contextSize + ONE_OFF_CELLS;
+  const reserve = SPECULATIVE_DRAFT_VRAM_RESERVE_GB * GIB;
+  return input.vramBytesFor(cells) + reserve <= freeVramBytes ? cells : null;
+}
+
 /**
  * The prompt cache's size for a launch, in MiB, written into its `args`: `limitMb`, or less where
- * the cache is of use for less and no setting says how large it is to be.
+ * the cache is of use for less and no setting says how large it is to be. None where a one-off call
+ * always fits beside the conversation (`resolveSharedCells`).
  */
 export function fitCacheRam(args: string[], limitMb: number, use: PromptCacheUse): number {
   const at = args.indexOf("--cache-ram");
   if (at < 0 || use.config.cacheRamMb !== undefined) return limitMb;
-  const size = Math.min(limitMb, promptCacheNeedMb(use) ?? limitMb);
+  const size = use.bothFit ? 0 : Math.min(limitMb, promptCacheNeedMb(use) ?? limitMb);
   args[at + 1] = String(size);
   return size;
 }
