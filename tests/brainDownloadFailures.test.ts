@@ -85,7 +85,8 @@ describe("a download of her brain that comes to nothing", () => {
   it("goes on where it stopped when the connection was lost", async () => {
     await download();
     await page.until(
-      () => readdirSync(modelsDir).some((name) => statSync(join(modelsDir, name)).size > 0),
+      // A small file of its own is written anew meanwhile: it may be gone once its name is read.
+      () => readdirSync(modelsDir).some((name) => (statSync(join(modelsDir, name), { throwIfNoEntry: false })?.size ?? 0) > 0),
       "its first bytes on the disk",
     );
     server.cut();

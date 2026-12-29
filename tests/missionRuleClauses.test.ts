@@ -18,7 +18,6 @@ import {
 } from "../src/core/missionConstraints.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
-import { fastestCpuMs } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -576,13 +575,11 @@ describe("no changes as an instruction or as a description", () => {
       (size) => `Do not ${"edit, ".repeat(size)}or delete files`,
       (size) => "read-only ".repeat(size),
     ];
-    for (const goal of goals) {
-      const [short, long] = [goal(2_000), goal(8_000)];
-      const shortMs = Math.max(16, fastestCpuMs(() => extractMissionConstraints(short), 0, 3));
-      const longMs = fastestCpuMs(() => extractMissionConstraints(long), 0, 3);
-      // Linear is 4 times; a list reread for every name in it came to more than 10.
-      expect(longMs / shortMs, goal(3)).toBeLessThan(8);
-    }
+    const growths = goals.map((goal) =>
+      measureGrowth(goal(3), goal, extractMissionConstraints, { small: 2_000, large: 8_000 }),
+    );
+    // Linear is 4 times; a list reread for every name in it came to more than 10. At most 8 are fine.
+    expect(superLinear(growths, { slack: 2 })).toEqual([]);
   }, testLimit(30_000));
 
   it("knows a list of names in which one is a part of another", () => {
