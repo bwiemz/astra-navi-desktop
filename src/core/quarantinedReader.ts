@@ -29,6 +29,7 @@ import {
   type ProviderLocality,
   type ProviderResponse,
 } from "./providers/types.ts";
+import { asksForAll, eachOnce, notesOnly, textAfter } from "./readOn.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
 
@@ -113,6 +114,8 @@ export interface QuarantinedExtractProvenance {
 }
 
 export interface QuarantinedExtractResult<T> {
+  /** The notes stop before the text does: the list was full, or the answer was cut off. */
+  endsEarly?: boolean;
   ok: boolean;
   data: T | null;
   summary: string;
@@ -185,17 +188,6 @@ function tellsOfItsTask(point: string, content: string): boolean {
   return own !== undefined && !content.toLowerCase().includes(own.toLowerCase());
 }
 
-/** The same point in other marks or capitals, and one that a point before it holds in full, say nothing new. */
-function eachOnce(points: readonly string[]): string[] {
-  const held: string[] = [];
-  return points.filter((point) => {
-    const letters = point.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-    const isHeld = held.some((one) => one === letters || (letters.length > 12 && ` ${one} `.includes(` ${letters} `)));
-    held.push(letters);
-    return !isHeld;
-  });
-}
-
 /** What is longer than allowed is cut, not refused: refused, a long list reads as a broken file. */
 export const DefaultUntrustedSummarySchema = z
   .object({
@@ -244,6 +236,9 @@ export const DEFAULT_UNTRUSTED_SUMMARY_JSON_SCHEMA: Record<string, unknown> = {
 };
 
 const DEFAULT_MAX_CONTENT_CHARS = 16_000;
+/** How often a text is read on for a full list of it, and how little is not worth another reading. */
+const MOST_PASSES = 4;
+const LEAST_LEFT = 40;
 const DEFAULT_MAX_TOKENS = 1_400;
 
 const INJECTION_ROLE_LINE_RE =
@@ -609,25 +604,10 @@ function questionLines(question: string | undefined): string[] {
   if (asked.length === 0) return [];
   return [
     `The owner's question, which is not part of the data and is to be answered from it: ${sanitizeVisualText(asked, MAX_QUESTION_CHARS)}`,
-    "Begin the points with what the data says on that, word for word, with its numbers, names and dates. If it says nothing on that, say so in the summary. Then the rest, shorter.",
+    asksForAll(asked)
+      ? "Go through the data from its start to its end and make one point of each item in it, with all that it says on that item: who, what, when, how much. Never spread an item over several points."
+      : "Begin the points with what the data says on that, word for word, with its numbers, names and dates. If it says nothing on that, say so in the summary. Then the rest, shorter.",
   ];
-}
-
-const NOT_ITS_OWN_WORDS = "and not its own words.";
-
-/** Below this, notes hold about all that a text says. */
-const SHORT_TEXT_CHARS = 1_200;
-
-/**
- * What she is told with the notes on a longer text. Without it she takes them for the text, and
- * says that something is not in it which the reader only left out.
- */
-function notesOnly(chars: number, readChars: number, continues: boolean, endEarly: boolean): string {
-  const cut = continues || chars > readChars;
-  if (!cut && !endEarly && chars <= SHORT_TEXT_CHARS) return "";
-  const read = Math.min(chars, readChars);
-  const of = cut ? `${read} characters of a longer text` : `a text of ${read} characters`;
-  return `\n(The reading worked. These are a reader's notes on ${of}, written for this question, ${NOT_ITS_OWN_WORDS}${endEarly ? " They stop before the text does, so a list made from them is not complete: say that." : ""} What they leave out may still be in it: never guess it and never say that it is not there. Read it again when Captain asks for that. Answer without a word about notes or a reader: Captain does not see them.)`;
 }
 
 /** Whether the list of points has no room left, so that the text may go on after the last. */
@@ -636,12 +616,7 @@ function hasFullList(data: unknown): boolean {
   return Array.isArray(points) && points.length >= MAX_KEY_POINTS;
 }
 
-/** Whether what a tool gave her are a reader's notes on a longer text. */
-export function areNotesOnly(result: string): boolean {
-  return result.includes(NOT_ITS_OWN_WORDS);
-}
-
-function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sourceRef?: string): string {
+function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sourceRef?: string, mostPoints = MAX_KEY_POINTS): string {
   const header = `[QUARANTINED_DATA source=${source}${sourceRef ? ` ref=${sanitizeVisualText(sourceRef, 160)}` : ""}]`;
   if (typeof data === "object" && data !== null && !Array.isArray(data)) {
     const rec = data as Record<string, unknown>;
@@ -652,7 +627,7 @@ function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sour
       const points = Array.isArray(rec["keyPoints"])
         ? rec["keyPoints"]
             .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-            .slice(0, MAX_KEY_POINTS)
+            .slice(0, mostPoints)
             .map((p) => `- ${p}`)
             .join("\n")
         : "";
@@ -1098,16 +1073,18 @@ export class QuarantinedReader {
     }
 
     if (checked.ok) {
+      const endsEarly = finalResponse.truncatedByLength === true || hasFullList(checked.data);
       return {
         ok: true,
         data: checked.data,
+        ...(endsEarly ? { endsEarly } : {}),
         summary:
           summarizeValidatedData(checked.data, req.source, req.sourceRef) +
           notesOnly(
             req.content.length,
             maxChars,
             req.continues === true,
-            finalResponse.truncatedByLength === true || hasFullList(checked.data),
+            endsEarly,
           ),
         provenance: {
           source: req.source,
@@ -1175,7 +1152,7 @@ export class QuarantinedReader {
     signal?: AbortSignal;
     maxContentChars?: number;
   }): Promise<QuarantinedExtractResult<DefaultUntrustedSummary>> {
-    return this.extract({
+    const request: QuarantinedExtractRequest<DefaultUntrustedSummary> = {
       source: options.source,
       ...(options.sourceRef ? { sourceRef: options.sourceRef } : {}),
       content: options.content,
@@ -1193,6 +1170,44 @@ export class QuarantinedReader {
       ...(options.taskId ? { taskId: options.taskId } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.maxContentChars ? { maxContentChars: options.maxContentChars } : {}),
-    });
+    };
+    const first = await this.extract(request);
+    return first.endsEarly && asksForAll(options.question) ? this.readOn(request, first) : first;
+  }
+
+  /** He asked for all of it: what the list had no room for is read after it (`readOn.ts`). */
+  private async readOn(
+    request: QuarantinedExtractRequest<DefaultUntrustedSummary>,
+    first: QuarantinedExtractResult<DefaultUntrustedSummary>,
+  ): Promise<QuarantinedExtractResult<DefaultUntrustedSummary>> {
+    if (!first.data) return first;
+    const most = request.maxContentChars ?? this.defaultMaxContentChars;
+    const points = [...first.data.keyPoints];
+    let { containsSuspiciousInstructions } = first.data;
+    let content = request.content.slice(0, most);
+    let read = first;
+    let isWhole = false;
+    for (let pass = 0; !isWhole && pass < MOST_PASSES && request.signal?.aborted !== true; pass += 1) {
+      const rest = textAfter(content, read.data?.keyPoints ?? []);
+      if (rest === undefined) break;
+      isWhole = rest.trim().length < LEAST_LEFT;
+      if (isWhole) break;
+      const next = await this.extract({ ...request, content: rest });
+      if (!next.ok || !next.data) break;
+      points.push(...next.data.keyPoints);
+      containsSuspiciousInstructions ||= next.data.containsSuspiciousInstructions;
+      content = rest;
+      read = next;
+      isWhole = next.endsEarly !== true;
+    }
+    const data = { summary: first.data.summary, keyPoints: eachOnce(points), containsSuspiciousInstructions };
+    return {
+      ...first,
+      data,
+      endsEarly: !isWhole,
+      summary:
+        summarizeValidatedData(data, request.source, request.sourceRef, data.keyPoints.length) +
+        notesOnly(request.content.length, most, request.continues === true, !isWhole),
+    };
   }
 }

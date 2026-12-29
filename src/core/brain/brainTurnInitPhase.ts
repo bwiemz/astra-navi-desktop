@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ClusterTurnLedger } from "../clusterTurnLedger.ts";
+import { filesSoFar } from "../compaction.ts";
 import {
   canClearContextPulseTaintForNextTurn,
   evaluateContextPulseTurnPolicy,
@@ -355,6 +356,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     whiteBoxProbeEvent: null,
     turnReceipts: [],
     earlierReceipts: [],
+    earlierFiles: undefined,
     guardReason: null,
     honestNote: null,
     preFlushGuarded: false,
@@ -403,6 +405,7 @@ export async function prepareTurnIngressPhase(
     await recordTold(brain, staysHere ? { taskId: turnTaskId, signal } : undefined);
   }
   ctx.exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
+  ctx.earlierFiles = filesSoFar(deps.engine.getHistory());
   ctx.taintBeforeTurn = {
     outsideText: brain.readOutsideText,
     externalOutsideText: brain.externalOutsideText,

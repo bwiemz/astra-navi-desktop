@@ -1,5 +1,5 @@
 import type { ChatHistoryItem, ChatModelFunctionCall } from "node-llama-cpp";
-import { areNotesOnly } from "../quarantinedReader.ts";
+import { areNotesOnly } from "../readOn.ts";
 
 const POINT_ASKED_RE =
   /\b(?:point|item|section|paragraph|article|clause|chapter|step|rule|question|punkt|abschnitt|absatz|kapitel|artikel|paragraphe?|chapitre|étape|punto|sección|capítulo|capitolo)\s+(?:no\.?\s*|number\s+|nr\.?\s*|#)?(\d{1,3})(?![\d.,]*\d|\p{L})/giu;

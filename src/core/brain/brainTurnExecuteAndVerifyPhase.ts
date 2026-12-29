@@ -744,6 +744,7 @@ export async function verifyAndCommitReplyPhase(
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
+        ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
         language: deps.config.value.language,
         hadPreToolText,
         existingReplyText: brain.replyText,
@@ -898,6 +899,7 @@ export async function verifyAndCommitReplyPhase(
         evidenceText: streamEvidence,
         request: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
+        ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;

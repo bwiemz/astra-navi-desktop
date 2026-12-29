@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { estimateTextTokens } from "./contextFit.ts";
 import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.ts";
+import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "./talkFiles.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
 
 /**
@@ -18,7 +19,8 @@ import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailure
  *
  * 1. Old tool results are cut down to their opening lines. Nothing is asked of the model.
  * 2. If that is not enough, the oldest exchanges are folded into a short summary that
- *    takes their place, so she keeps the thread of what was decided and why.
+ *    takes their place, so she keeps the thread of what was decided and why. The files that
+ *    were saved or declined stand above it in a list of the app's own (`talkFiles.ts`).
  *
  * Both change what is already in her working memory, so the next message costs a second
  * or two of re-reading. They are therefore done only when the conversation is getting
@@ -306,14 +308,32 @@ function earlierNotes(first: ChatHistoryItem | undefined): string {
   return text.trim();
 }
 
-/** The end of `notes` that fits, in whole lines (a line that is too long alone is cut). */
+/** Where a line or a sentence of the notes ends. */
+const NOTE_ENDS_RE = /\n|[.;!?]\s|[。；！？]/;
+
+/** The end of `notes` that fits, in whole sentences (one that is too long alone is cut). */
 function newestThatFits(notes: string, room: number, tokensOf: (text: string) => number): string {
   let kept = notes;
   while (tokensOf(kept) > room) {
-    const next = kept.indexOf("\n") + 1;
-    kept = next > 0 ? kept.slice(next) : kept.slice(Math.max(1, Math.ceil(kept.length / 10)));
+    const end = NOTE_ENDS_RE.exec(kept);
+    const next = end ? end.index + end[0].length : 0;
+    kept = next > 0 && next < kept.length ? kept.slice(next) : kept.slice(Math.max(1, Math.ceil(kept.length / 10)));
   }
   return kept.trim();
+}
+
+/** `instructions` with fewer words allowed where there is room for less: what is too long is cut. */
+function withinWords(instructions: string, tokens: number): string {
+  return instructions.replace(/At most (\d+) words/, (all, words: string) => {
+    const room = Math.max(LEAST_WORDS, Math.floor(tokens / TOKENS_PER_WORD / 10) * 10);
+    return room < Number(words) ? `At most ${room} words` : all;
+  });
+}
+
+/** The files of the talk so far: those of an earlier summary, and what her calls did since. */
+export function filesSoFar(items: readonly ChatHistoryItem[]): TalkFiles {
+  const earlier = earlierNotes(items[0]);
+  return earlier ? filesOfTalk(items.slice(2), takeFileList(earlier).list) : filesOfTalk(items);
 }
 
 export interface CompactionDeps {
@@ -358,6 +378,15 @@ const NOTES_SHARE = 0.4;
 const MOST_NOTES = 1000;
 /** The most of one new summary that is kept. */
 const MAX_SUMMARY_CHARS = 1600;
+/** What a new summary may take of the notes' room, so that the earlier ones keep the rest. */
+const NEW_SHARE = 0.6;
+const TOKENS_PER_WORD = 1.5;
+const LEAST_WORDS = 50;
+
+/** What the list of the talk's files may take beside the notes. */
+const FILES_SHARE = 0.25;
+const FEWEST_FOR_FILES = 150;
+const MOST_FOR_FILES = 400;
 
 /** From when on the talk is made smaller, and what to, in tokens. */
 export function talkLimits(
@@ -417,10 +446,11 @@ export async function compact(
   // Fold enough of the oldest exchanges to get under the aim, with a little to spare.
   const excessChars = Math.max(2000, Math.ceil((afterTrim - aim) * 4 * 1.2));
   // The notes on what came before stay, so they are no part of what is won.
-  const earlier = earlierNotes(trimmed[0]);
+  const notesBefore = earlierNotes(trimmed[0]);
+  const { list, rest: earlier } = takeFileList(notesBefore);
   const split = splitForSummary(
     trimmed,
-    excessChars + (earlier ? historyText(trimmed.slice(0, 2)).length : 0),
+    excessChars + (notesBefore ? historyText(trimmed.slice(0, 2)).length : 0),
   );
   const trimmedOnly: Compacted =
     trimmed === items
@@ -428,8 +458,9 @@ export async function compact(
       : { items: trimmed, did: "trimmed", tokensBefore: before, tokensAfter: afterTrim };
   if (!split) return trimmedOnly;
   const tails = typeof plan.notesMark === "string" ? [plan.notesMark] : (plan.notesMark ?? []);
+  const folding = notesBefore ? split.old.slice(2) : split.old;
   let source = historyText(
-    earlier ? split.old.slice(2) : split.old,
+    folding,
     false,
     plan.fromTheShip,
     tails,
@@ -454,19 +485,21 @@ export async function compact(
   const written = async (instructions: string, text: string): Promise<string> =>
     (await deps.summarise(replaceInternalCaptain(instructions, plan.userAddress), text, signal).catch(() => null))
       ?.trim() ?? "";
-  const added = (await written(SUMMARY_INSTRUCTIONS, source)).slice(0, MAX_SUMMARY_CHARS);
+  const room = Math.max(200, Math.min(MOST_NOTES, aim * NOTES_SHARE));
+  const added = (await written(withinWords(SUMMARY_INSTRUCTIONS, room * NEW_SHARE), source)).slice(0, MAX_SUMMARY_CHARS);
   if (added.length < 20 || signal?.aborted) return trimmedOnly;
   // An earlier summary is all that is left of what came before it. Asked to carry it over, a small
   // model left all of it out every second time, so it stays as it is and the new part comes below.
-  const room = Math.max(200, Math.min(MOST_NOTES, aim * NOTES_SHARE));
   let notes = earlier ? `${earlier}\n${added}` : added;
   if (earlier && tokensOf(notes) > room) {
-    const shorter = await written(SHORTEN_INSTRUCTIONS, earlier);
+    const shorter = await written(withinWords(SHORTEN_INSTRUCTIONS, room - tokensOf(added)), earlier);
     if (signal?.aborted) return trimmedOnly;
     if (shorter.length >= 20 && shorter.length < earlier.length) notes = `${shorter}\n${added}`;
     notes = newestThatFits(notes, room, tokensOf);
   }
-  const folded = [...summaryItems(notes), ...split.kept];
+  const roomForFiles = Math.max(FEWEST_FOR_FILES, Math.min(MOST_FOR_FILES, aim * FILES_SHARE));
+  const files = fileListText(filesOfTalk(folding, notesBefore ? list : undefined), (text) => tokensOf(text) <= roomForFiles);
+  const folded = [...summaryItems(files ? `${files}\n${notes}` : notes), ...split.kept];
   return {
     items: folded,
     did: "summarised",

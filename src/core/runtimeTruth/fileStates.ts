@@ -29,13 +29,13 @@ export interface FileTold {
   readonly folders?: UsualFolders | undefined;
 }
 
-const MAX_READ = 2_000;
+export const MAX_READ = 2_000;
 
 /** A name with an ending, which is no address of a site and no "e.g.". */
 const FILE_NAME_RE = /(?<![\p{L}\p{N}_@/\\.~-])((?:[\p{L}\p{N}_-]+\.)+[a-z][a-z0-9]{0,4})(?![\p{L}\p{N}_@-]|\.[\p{L}\p{N}])/giu;
 const SITE_END_RE = /\.(?:com|org|net|edu|gov|io|dev|app|ai|info|eu|de|fr|es|it|uk|us|jp|cn|co)$/i;
 
-const QUOTED_RE = /"([^"\n]{2,400})"|“([^”\n]{2,400})”|„([^“”\n]{2,400})[“”]|«\s?([^»\n]{2,400})»|「([^」\n]{2,400})」/gu;
+export const QUOTED_RE = /"([^"\n]{2,400})"|“([^”\n]{2,400})”|„([^“”\n]{2,400})[“”]|«\s?([^»\n]{2,400})»|「([^」\n]{2,400})」/gu;
 /** Right before a quote: what stands in the file, and not its title or what he said. */
 const SAYS_WHAT_IS_IN_IT_RE =
   /\b(?:with|contain(?:s|ing|ed)?|says?|saying|reads?|reading|holds?|holding|mit|enthält|avec|contient|con|contiene)\b[^"“„«「.]{0,40}$/i;
@@ -44,7 +44,7 @@ const IS_THERE_RE =
   /\b(?:is|are|lives?|sits?|sitting|exists?|waits?|waiting|stands?|rests?|ist|liegt|steht|befindet|est|se\s+trouve|está|se\s+encuentra|si\s+trova)\b|\w's\s+(?:now|in|on|there|here|ready|saved|waiting|sitting)\b|\b(?:created|saved|written)\s*:|(?:あります|できました|保存しました|作成しました)|(?:已经?|就)?(?:保存|创建|放)?在/iu;
 const SO_BEFORE_RE = /\b(?:already|still|was|were|earlier|before|yesterday|will|would|should|bereits|schon|noch|war|wird|déjà|encore|ya|todavía)\b|まだ|すでに|已有|还在/iu;
 
-const WANTS_IT_MADE_RE =
+export const WANTS_IT_MADE_RE =
   /\b(?:creat|mak|writ|sav|put|cop(?:y|ie)|mov|renam|export|generat|add|stor|download|draft|erstell|schreib|speicher|leg|verschieb|kopier|cré|écri|enregistr|mets|copi|cre|escrib|guard|pon)\p{L}*|作成|作って|保存|書いて|创建|写|新建|放/iu;
 const ASKS_ABOUT_IT_RE = /^\W*(?:why|when|how|who|what|which|where|did|does|is|are|was|were|has|have)\b/i;
 /** "Yes please", "go ahead", "try again": it stands for what he asked before. */
@@ -56,7 +56,7 @@ const IS_OF_IT_RE = /^\W*it\b|\b(?:file|datei|fichier|archivo)\b|\b(?:created|sa
 const DENIES_RE = /\b(?:not|never|no|nicht|nie|kein\p{L}*|pas|jamais|nunca|non)\b|n't\b|ない|ません|没有|不在/iu;
 
 /** Deeds that a saved file is no proof of. */
-const ANOTHER_DEED_RE =
+export const ANOTHER_DEED_RE =
   /\b(?:delet|remov|eras|e?mail|sen[dt]|upload|shar(?:e|ing)|print|mov(?:e|ing)|cop(?:y|ie)|renam|encrypt|compress|zipp|sync|back(?:ed)?\s+up|push|commit|post|publish|open|ran|run|execut|install|translat|verif|check|test|schedul|remind)\p{L}*/giu;
 
 /** What a move or a copy is told as, beside where the file is now. */
@@ -87,16 +87,16 @@ function nameOf(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
 
-function folderOf(path: string): string {
+export function folderOf(path: string): string {
   return path.slice(0, Math.max(0, path.lastIndexOf("/")));
 }
 
-function namesIn(text: string): string[] {
+export function namesIn(text: string): string[] {
   return [...text.matchAll(FILE_NAME_RE)].map((m) => (m[1] ?? "").toLowerCase()).filter((name) => !SITE_END_RE.test(name));
 }
 
 /** Only the letters and digits: how a text is quoted differs in marks, blanks and capitals. */
-function lettersOf(text: string): string {
+export function lettersOf(text: string): string {
   return text.replace(/\\[nrt"]/g, " ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
@@ -106,7 +106,7 @@ export function placesSaidIn(text: string): string[] {
   return [...(HOME_RE.test(read) ? ["home"] : []), ...FOLDERS.filter(([said]) => said.test(read)).map(([, onDisk]) => onDisk[0] ?? "")];
 }
 
-function isAt(place: string, folder: string, usual: UsualFolders = {}): boolean {
+export function isAt(place: string, folder: string, usual: UsualFolders = {}): boolean {
   if (place === "home") return AT_HOME_RE.test(folder);
   const real = normalizePathTarget(usual[place as keyof UsualFolders] ?? "");
   if (real !== "" && (folder === real || folder.startsWith(`${real}/`))) return true;

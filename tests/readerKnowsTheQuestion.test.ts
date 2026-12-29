@@ -237,7 +237,7 @@ describe("she knows that she sees notes", () => {
   });
 
   it("and is asked not to speak of them", async () => {
-    expect(await notesOn(YEARLY)).toContain("Answer without a word about notes or a reader");
+    expect(await notesOn(YEARLY)).toContain("Answer without a word about notes, a reader or a quarantine");
   });
 
   it("when a web page was cut", async () => {

@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
+import type { TalkFiles } from "./talkFiles.ts";
 import type { UsualFolders } from "./usualFolders.ts";
 import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
@@ -15,6 +16,7 @@ import {
 import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { fileVerdict } from "./runtimeTruth/fileStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
@@ -193,6 +195,8 @@ export interface SpanCheckOptions {
   evidence?: string;
   /** What he sees of this reply already, where `reply` is the rest of it. */
   shownBefore?: string;
+  /** The files of the talk before this turn. */
+  earlierFiles?: TalkFiles;
 }
 
 /**
@@ -213,6 +217,12 @@ export class CpuSpanVerifier {
     this.folders = options?.folders;
     this.onnxAdapter = options?.onnxAdapter ?? null;
     this.lines = GUARD_LINES[options?.language ?? "en"];
+  }
+
+  /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
+  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined): boolean {
+    const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders });
   }
 
   verifySync(
@@ -256,6 +266,10 @@ export class CpuSpanVerifier {
     for (const [index, item] of sentences.entries()) {
       if (item.place === "program") {
         banterSentenceCount += 1;
+        continue;
+      }
+      if (this.isOfEarlierFiles(item.sentence, options)) {
+        verifiedClaimCount += 1;
         continue;
       }
       const file = fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: options?.evidence ?? "", folders: this.folders });
@@ -652,7 +666,7 @@ export class CpuSpanVerifier {
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
-      if (item.place === "program") continue;
+      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
