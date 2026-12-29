@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { EVENT_MARK } from "../persona.ts";
+import { readingFailed } from "../quarantinedReader.ts";
 import { sanitizeVisualText } from "../riskRules.ts";
 import { TOLD_FROM_OUTSIDE, type ToldInWords } from "../toldInWords.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
@@ -27,7 +28,7 @@ export async function readFromOutside(
   });
   return read.ok
     ? read.summary
-    : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(read.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
+    : `[QUARANTINED_DATA source=notice ref=brain.announce] ${readingFailed(sanitizeVisualText(read.provenance.error ?? "rejected", 200) || "rejected")} The announcement is withheld.`;
 }
 
 /**

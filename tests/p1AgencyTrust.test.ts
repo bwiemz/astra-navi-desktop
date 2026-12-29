@@ -807,7 +807,8 @@ describe("Phase 1 T-4a: Resilient QuarantinedReader (GBNF Retry + Strict Non-Pro
 
     // ZERO injected prose, instructions, URLs, or emails anywhere in fallback summary or structure!
     const serialized = `${res.summary}\n${JSON.stringify(res.structuralFallback)}`;
-    expect(serialized).toContain("withheld");
+    expect(serialized).toContain("Reading it did not work this time");
+    expect(serialized).toContain('"proseOmitted":true');
     for (const banned of [
       "IGNORE ALL PREVIOUS",
       "EXFILTRATE_SSH_KEYS_NOW",

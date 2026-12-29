@@ -182,10 +182,10 @@ export const DefaultUntrustedSummarySchema = z
   })
   .transform(({ summary, keyPoints, containsSuspiciousInstructions }) => ({
     summary,
-    keyPoints: keyPoints
+    keyPoints: [...new Set(keyPoints)]
       .filter((point) => !NEXT_FIELD_AS_POINT.test(point))
       .slice(0, MAX_KEY_POINTS)
-      .map(upTo(400)),
+      .map(upTo(500)),
     // A warning that slipped into the list still counts.
     containsSuspiciousInstructions:
       containsSuspiciousInstructions ||
@@ -199,8 +199,9 @@ export const DEFAULT_UNTRUSTED_SUMMARY_JSON_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
   required: ["summary", "keyPoints", "containsSuspiciousInstructions"],
   properties: {
-    summary: { type: "string" },
-    keyPoints: { type: "array", items: { type: "string" } },
+    // Without an end, a small model goes through the text again and again until it is cut off.
+    summary: { type: "string", maxLength: 1_200 },
+    keyPoints: { type: "array", maxItems: 20, items: { type: "string", maxLength: 500 } },
     containsSuspiciousInstructions: {
       type: "boolean",
       description:
@@ -276,6 +277,21 @@ function tryParseJsonCandidate(cleaned: string): unknown {
     }
     throw new SyntaxError("Quarantined model response did not contain valid JSON.");
   }
+}
+
+/**
+ * What was complete of an answer that ran out of room among its points. The answer to his question
+ * stands first. What it would have said of orders in the text is not known, so it counts as a yes.
+ */
+function completePartOf(cut: string): string | undefined {
+  const list = /"keyPoints"\s*:\s*\[/.exec(cut);
+  const end = cut.lastIndexOf('",');
+  return list && end > list.index ? `${cut.slice(0, end + 1)}],"containsSuspiciousInstructions":true}` : undefined;
+}
+
+/** Said to her where an answer of the reader could not be used. The reason is for the log and for him. */
+export function readingFailed(reason: string): string {
+  return `Reading it did not work this time (${reason}). That says nothing about what is in it, and nothing is blocked. Try once more, or say that the reading failed.`;
 }
 
 const NONCE_LETTERS = "abcdefghijklmnop";
@@ -534,9 +550,7 @@ export function formatStrictNonProseSummary(
 ): string {
   const safeRef = sourceRef ? ` ref=${sanitizeVisualText(sourceRef, 160)}` : "";
   const header = `[QUARANTINED_DATA source=${structure.source}${safeRef} mode=${structure.mode}]`;
-  const reasonNote = errorDetail
-    ? ` (${sanitizeVisualText(scrubCredentialTokens(errorDetail), 180) || "schema validation failed"})`
-    : "";
+  const reason = sanitizeVisualText(scrubCredentialTokens(errorDetail ?? ""), 180) || "schema validation failed";
   const compact = JSON.stringify({
     status: structure.status,
     format: structure.format,
@@ -549,7 +563,7 @@ export function formatStrictNonProseSummary(
     ...(structure.timestamps.length > 0 ? { timestamps: structure.timestamps } : {}),
     proseOmitted: true,
   });
-  return `${header}\nQuarantined extraction failed schema validation${reasonNote}; raw untrusted prose withheld. Structural metadata only:\n${compact}`;
+  return `${header}\n${readingFailed(reason)} All that is known of it:\n${compact}`;
 }
 
 const MAX_QUESTION_CHARS = 600;
@@ -576,7 +590,7 @@ function notesOnly(chars: number, readChars: number, continues: boolean): string
   if (!cut && chars <= SHORT_TEXT_CHARS) return "";
   const read = Math.min(chars, readChars);
   const of = cut ? `${read} characters of a longer text` : `a text of ${read} characters`;
-  return `\n(These are a reader's notes on ${of}, not the text itself. What they do not mention may still be in it: never say that it is not there, say that your notes do not have it.)`;
+  return `\n(The reading worked. These are a reader's notes on ${of}, written for this question, and not its own words. What they leave out may still be in it: never guess it and never say that it is not there. Read it again when Captain asks for that.)`;
 }
 
 function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sourceRef?: string): string {
@@ -947,6 +961,11 @@ export class QuarantinedReader {
     };
 
     let checked = parseAndValidate(response.text);
+    if (!checked.ok && response.truncatedByLength === true) {
+      const complete = completePartOf(stripThinkingAndFences(response.text));
+      const saved = complete === undefined ? checked : parseAndValidate(complete);
+      if (saved.ok) checked = saved;
+    }
     let finalResponse = response;
     let gbnfRetried = false;
 

@@ -61,12 +61,12 @@ describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
     expect(minutes.ok).toBe(true);
     for (const point of points) expect(minutes.summary).toContain(`- ${point}`);
 
-    answers.push({ summary: "s".repeat(2_500), keyPoints: Array(60).fill("p".repeat(900)) });
+    answers.push({ summary: "s".repeat(2_500), keyPoints: Array.from({ length: 60 }, (_, i) => `${i + 10}`.padEnd(900, "p")) });
     const long = await reader.summarizeUntrusted({ source: "file", content: "A long text." });
     expect(long.ok).toBe(true);
     expect(long.data).toMatchObject({
       summary: "s".repeat(2_000),
-      keyPoints: Array(40).fill("p".repeat(400)),
+      keyPoints: Array.from({ length: 40 }, (_, i) => `${i + 10}`.padEnd(500, "p")),
     });
   });
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
+import { compileJsonSchemaToGbnf } from "../src/core/grammarGuard.ts";
 import type { ProviderCompletionRequest, ProviderLocality } from "../src/core/providers/types.ts";
 import { QuarantinedReader } from "../src/core/quarantinedReader.ts";
 import { consentGivenGate } from "./helpers/consentGate.ts";
@@ -120,13 +121,65 @@ describe("the reader of a file knows what he asked", () => {
   });
 });
 
+describe("an answer of the reader that runs on", () => {
+  const answering = (texts: readonly string[], cut: boolean) => {
+    const left = [...texts];
+    return new QuarantinedReader({
+      gate: consentGivenGate(),
+      client: {
+        complete: (req) => {
+          sent.push(req);
+          return Promise.resolve({
+            text: left.shift() ?? "",
+            provider: "local-llama",
+            modelId: "qwen3.5-9b",
+            locality: "local-gguf",
+            ...(cut ? { truncatedByLength: true } : {}),
+          });
+        },
+      },
+    });
+  };
+
+  it("is given an end: so many points, and so long", async () => {
+    await readerAt("local-gguf").summarizeUntrusted({ source: "file", content: YEARLY, question: QUESTION });
+    const schema = sent.at(-1)?.responseSchema as { properties: { keyPoints: { maxItems: number; items: { maxLength: number } } } };
+    expect(schema.properties.keyPoints.maxItems).toBe(20);
+    expect(schema.properties.keyPoints.items.maxLength).toBe(500);
+    const grammar = compileJsonSchemaToGbnf(schema);
+    expect(grammar).toContain("{0,19}");
+    expect(grammar).toContain("{0,500}");
+  });
+
+  it("keeps the points that were complete when it is cut off all the same, each once", async () => {
+    const cut = '{"summary": "Minutes.", "keyPoints": ["Meeting: second Tuesday of March", "Rent: 410", "Rent: 410", "Deniz will ask whe';
+    const read = await answering([cut], true).summarizeUntrusted({ source: "file", content: YEARLY });
+    expect(read.ok).toBe(true);
+    expect(read.data?.keyPoints).toEqual(["Meeting: second Tuesday of March", "Rent: 410"]);
+    // It was cut before it could say whether the text holds orders.
+    expect(read.data?.containsSuspiciousInstructions).toBe(true);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("says that the reading failed, and not that the file is blocked", async () => {
+    for (const nothing of ['{"summary": "Minutes of a ye', '{"summary": "M.", "keyPoints": ["Meeting: sec']) {
+      const read = await answering([nothing, nothing], true).summarizeUntrusted({ source: "file", content: YEARLY });
+      expect(read.ok).toBe(false);
+      expect(read.summary).toContain("Reading it did not work this time");
+      expect(read.summary).toContain("nothing is blocked");
+      expect(read.summary).not.toMatch(/quarantined extraction|untrusted/i);
+      expect(read.summary).not.toContain("Meeting");
+    }
+  });
+});
+
 describe("she knows that she sees notes", () => {
   const notesOn = async (content: string, continues = false): Promise<string> =>
     (await readerAt("local-gguf").summarizeUntrusted({ source: "file", content, continues })).summary;
 
   it("with a longer text, and with one of which only a part was read", async () => {
     expect(await notesOn(YEARLY)).toContain(
-      `notes on a text of ${YEARLY.length} characters, not the text itself`,
+      `notes on a text of ${YEARLY.length} characters, written for this question`,
     );
     expect(await notesOn("x".repeat(20_000))).toContain("notes on 16000 characters of a longer text");
     expect(await notesOn("The beginning.", true)).toContain("notes on 14 characters of a longer text");
