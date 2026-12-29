@@ -1133,9 +1133,15 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
     // Execute atomic revokeDeviceEverywhere and measure end-to-end latency (< 100 ms!).
     const wsClosePromise = wsConn.client.waitForClose();
     const t0 = performance.now();
-    const result = await station.revokeDeviceEverywhere(owner.deviceId, { reason: "lost-phone" });
+    const revoking = station.revokeDeviceEverywhere(owner.deviceId, { reason: "lost-phone" });
+    // Nothing of it waits for the disk: when the call comes back, the device has no way in left.
+    expect(station.devices().find((d) => d.id === owner.deviceId)).toBeUndefined();
+    expect(station.account.alive(owner.deviceId, owner.session)).toBe(false);
+    expect(station.account.hasUnlock(owner.deviceId)).toBe(false);
+    expect(station.activeStreamsForDevice(owner.deviceId)).toEqual({ sseCount: 0, voiceCount: 0 });
     await Promise.all([eventsSse.closed, moodSse.closed, wsClosePromise]);
-    const totalMs = performance.now() - t0;
+    const cutOffMs = performance.now() - t0;
+    const result = await revoking;
 
     expect(result.ok).toBe(true);
     expect(result.existed).toBe(true);
@@ -1145,9 +1151,9 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
     // Under 100 ms is the claim, and it is held to on a PC. On a shared CI runner a busy machine
     // can hold up any step (one run read 264 ms), so CI gets a looser bound; what is dropped,
     // purged and refused is checked as strictly everywhere.
-    const revokeLimitMs = process.env.CI ? 500 : 100;
-    expect(result.elapsedMs).toBeLessThan(revokeLimitMs);
-    expect(totalMs).toBeLessThan(revokeLimitMs);
+    expect(cutOffMs).toBeLessThan(process.env.CI ? 500 : 100);
+    // This one also counts two flushed files and their renames, which took a runner 673 ms.
+    expect(result.elapsedMs).toBeLessThan(process.env.CI ? 5_000 : 100);
 
     // Verify revocation gossip hook fired with exact metadata.
     expect(onDeviceRevoked).toHaveBeenCalledTimes(1);
@@ -1184,6 +1190,37 @@ describe("Phase 4 C-1 & C-2: Station WSS 20ms Opus Voice Stream, AudioWorklet, P
     expect(afterWss.upgraded).toBe(false);
     if (!afterWss.upgraded) expect(afterWss.status).toBe(401);
   });
+
+  it.each(["revoked everywhere", "forgotten"])(
+    "takes the pairing of a device that is %s off the disk even when its unlock key could not be saved",
+    async (how) => {
+      const onDeviceRevoked = vi.fn();
+      const { station, port, pairAndSignIn } = await setupStation({ onDeviceRevoked });
+      const phone = await pairAndSignIn("Lost phone", "owner", "owner-1");
+      const key = await httpsCall(port, "POST", "/unlock-key", {
+        token: phone.token,
+        session: phone.session,
+        body: {},
+      });
+      expect(key.status).toBe(200);
+      const { dir } = (station as unknown as { deps: { dir: string } }).deps;
+      const onDisk = async (): Promise<string> => readFile(join(dir, "devices.json"), "utf8");
+      expect(await onDisk()).toContain(phone.deviceId);
+
+      const save = vi
+        .spyOn(station.account as unknown as { save: () => Promise<void> }, "save")
+        .mockRejectedValueOnce(new Error("The disk is full."));
+      const ending =
+        how === "forgotten"
+          ? station.forget(phone.deviceId)
+          : station.revokeDeviceEverywhere(phone.deviceId, { reason: "lost-phone" });
+      // He is told that something could not be saved, and the pairing is gone all the same.
+      await expect(ending).rejects.toThrow("The disk is full.");
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(await onDisk()).not.toContain(phone.deviceId);
+      expect(onDeviceRevoked).toHaveBeenCalledTimes(how === "forgotten" ? 0 : 1);
+    },
+  );
 
   it("interoperates end-to-end with raw-Opus mobile clients (Android/iOS start -> raw binary -> end/interrupt -> reply-end & 65_535/65_536 RFC 6455 bounds)", async () => {
     const capturedTurns: Array<{ rawMode: boolean; payloads: Buffer[]; aborted: boolean }> = [];

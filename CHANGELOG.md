@@ -46,6 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **What she explains is not taken for a claim:** "If it is muted, press F10", "the light turns green once it is charged" and a state you told her yourself no longer turn into "I cannot confirm …". A sentence that does say she did or saw something is checked as before.
 - **When a look-up fails, she says so** in the language of her answer, with what she could not look up, unless she said it herself or you asked for no facts (a joke, a story, an idea).
 - **"We moved the server from Hetzner to OVH"** replaces what she knew, however you put it. In some wordings she took it for a guess of her own, and the older note came back in its place.
+- **Removing a lost phone:** It was cut off at once, as before, but when its fingerprint key could not be saved (a full disk, a busy file), its pairing stayed on the disk and counted again after a restart. Both are now written whatever becomes of the other, and your other PCs are told in any case.
 - **A model that is stuck on empty lines** no longer holds up the whole app while its answer is cleaned.
 - **Code in her answers stays as it was written** while it still arrives: brackets, blanks at the start of a line and names in a block of code are no longer "repaired".
 - **Asked for once, done once:** With a model that runs inside the app, a payment, a message or an order could go out up to three times when the model asked for the same step again. Now it goes out as often as you said, as with every other way to run a model.
