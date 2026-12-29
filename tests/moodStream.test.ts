@@ -322,6 +322,60 @@ describe("lines of hers that imitate the app's own lines", () => {
   });
 });
 
+describe("a line of the app's that she begins in the middle of hers", () => {
+  const ALL = [...MARKS, "[rapport]", "[form]", "[tone]", "[when you were interrupted]", "[weather]"];
+  const RAPPORT =
+    "[rapport] Local continuity (mood=calm, energy=steady, rapport=new, topic=Search the web for how much sugar a banana has). Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.";
+  const FORM = '[form] Answer as Astra, by name, never "I". One to three short sentences.';
+  /** Whole, letter by letter, and cut at every place. */
+  const everyWay = (full: string): Set<string> => {
+    const said = [reply([[full]], ALL).text, reply([[...full]], ALL).text];
+    for (let cut = 1; cut < full.length; cut++) said.push(reply([[full.slice(0, cut), full.slice(cut)]], ALL).text);
+    return new Set(said.map((text) => text.replace(/[ \t]+$/gm, "").trimEnd()));
+  };
+
+  it("goes with all that belongs to it, and what she says after it stays", () => {
+    const before = "Je ne parviens pas à accéder à internet actuellement.";
+    const after = "Laisse-moi chercher dans mes souvenirs.";
+    expect(everyWay(`${before} ${RAPPORT}\n${FORM}\n\n${after}`)).toEqual(new Set([`${before}\n\n${after}`]));
+    expect(everyWay(`${before} ${RAPPORT} ${after}`)).toEqual(new Set([before]));
+    expect(everyWay(`接続が切れています。${RAPPORT}`)).toEqual(new Set(["接続が切れています。"]));
+    expect(everyWay("Done, Captain! **[ship's clock]** Saturday 21 November 2026, 00:57 (late night)")).toEqual(new Set(["Done, Captain!"]));
+  });
+
+  it("goes in the middle of a sentence as well when it is word for word the app's", () => {
+    expect(everyWay(`One moment ${RAPPORT}`)).toEqual(new Set(["One moment"]));
+    expect(everyWay(`One moment ${FORM}\nHere it is.`)).toEqual(new Set(["One moment\nHere it is."]));
+    expect(everyWay("It is late [ship's clock] Saturday 21 November 2026, 00:57")).toEqual(new Set(["It is late"]));
+  });
+
+  it("leaves links, numbered lists and what she says of the marks", () => {
+    for (const text of [
+      "Sign up here. [form](https://example.com/form) is short.",
+      "- [weather](https://example.com/w)\n- [event](https://example.com/e)",
+      "[weather](https://example.com/w)",
+      "The time is in the line marked [ship's clock]. It is late.",
+      "She reads [on screen] and [voice] lines.",
+    ]) {
+      expect(everyWay(text), text).toEqual(new Set([text]));
+    }
+    expect(everyWay("1. [event] login failed\n2. [event] login worked")).toEqual(new Set(["1. login failed\n2. login worked"]));
+  });
+
+  it("is said to have been taken out, once, so that the talk is kept without it", () => {
+    const told = (text: string): boolean[] => {
+      const stream = new MoodStream({ text: () => undefined, mood: () => undefined }, { sideMarks: ALL });
+      stream.push(text);
+      stream.flush();
+      return [stream.takeCutLines(), stream.takeCutLines()];
+    };
+    expect(told(`It is off. ${RAPPORT}`)).toEqual([true, false]);
+    expect(told(`It is off.\n${FORM}`)).toEqual([true, false]);
+    expect(told("It is off.\n\n[ship's clock]")).toEqual([true, false]);
+    expect(told("It is off. Anything else?")).toEqual([false, false]);
+  });
+});
+
 describe("pre-emission verification hold", () => {
   it("buffers all tokens and moods across </think> and >600 chars until commitHold or discardHold", () => {
     const emittedText: string[] = [];

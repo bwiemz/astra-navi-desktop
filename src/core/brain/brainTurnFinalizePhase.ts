@@ -264,9 +264,11 @@ export async function runFollowThroughAndRecoveriesPhase(
     ctx.verifiedMutated = true;
   }
 
+  // A line of the app's that stays in the talk is copied again in the next reply.
+  const tookOutLines = brain.moodStream.takeCutLines();
   if (
     !signal.aborted &&
-    (ctx.verifiedMutated || ctx.spokenSanitized) &&
+    (ctx.verifiedMutated || ctx.spokenSanitized || tookOutLines) &&
     brain.replyText.trim().length > 0 &&
     typeof deps.engine.setHistory === "function"
   ) {

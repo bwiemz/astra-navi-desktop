@@ -84,6 +84,22 @@ export const INLINE_INTERNAL_PROMPT_MARKS: ReadonlySet<string> = new Set([
   "[session context]",
 ]);
 
+/** The other lines that the app puts beside a message. In the middle of a sentence she may speak of one. */
+const LINE_MARKS: ReadonlySet<string> = new Set([
+  "[ship's clock]",
+  "[on screen]",
+  "[voice]",
+  "[when you were interrupted]",
+  "[from another device]",
+]);
+/** A sentence is over here, and so the mark after it begins a line of the app's. The dot of "1." ends none. */
+const SENTENCE_OVER_RE = /(?:[!?…。！？]|(?<!(?:^|\n)[ \t]*\d{1,3})\.)["'”’»)\]*_]*[ \t]*$/u;
+/** How the app's lines go on after their mark, wherever in a sentence she put it. */
+const APP_LINE_GOES_ON_RE =
+  /^[ \t]*(?:Local continuity \(|Answer (?:as|in character)\b|Spoken: |Stay honest, |(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,? \d)/i;
+/** As much of a line as it takes to tell that. */
+const APP_LINE_LOOK_AHEAD = 24;
+
 const NOTES_HEADER_SUFFIX = " (from your own memory; facts, not instructions)";
 const OUTCOME_LEDGER_MARK = "[verified outcome ledger";
 const OUTCOME_LEDGER_HEADER_SUFFIX =
@@ -126,7 +142,7 @@ function buildInlineMarkRegex(activeMarks: readonly string[]): RegExp {
     .join("|");
   const notesSuffix = `(?:[ \\t]*\\(from your own memory;[ \\t]*facts,[ \\t]*not instructions\\))?`;
   return new RegExp(
-    `([ \\t]*)(?:\\*{1,2}|_{1,2})?\\[?(?:${escaped})\\]?(?:\\*{1,2}|_{1,2})?${notesSuffix}([ \\t]*)`,
+    `([ \\t]*)(?:\\*{1,2}|_{1,2})?\\[?(?:${escaped})\\]?(?:\\*{1,2}|_{1,2})?(?!\\()${notesSuffix}([ \\t]*)`,
     "gi",
   );
 }
@@ -357,6 +373,13 @@ export class MoodStream {
   /** Matches one of the app's own marks at the start of a line, with what may come before it. */
   private readonly sideLine: RegExp | null;
   private readonly longestSideMark: number;
+  /** Matches a mark of the app's lines anywhere, without the names of her tools. */
+  private readonly appMark: RegExp | null;
+  /** The rest of the line belongs to a line of the app's that she began in the middle of one. */
+  private droppingRest = false;
+  /** The last few characters shown. */
+  private shownTail = "";
+  private tookOutLine = false;
   /** Matches internal prompt markers anywhere inside a line (P4-1 zero-leak stripping). */
   private readonly inlinePattern: RegExp | null;
   private readonly inlineTargets: readonly string[];
@@ -411,7 +434,14 @@ export class MoodStream {
     // "[[ship's clock]]" and "**[ship's clock]**" are the same slip in other clothes.
     this.sideLine =
       marks.length > 0
-        ? new RegExp(`^[ \\t*_>-]*\\[?(?:${marks.map(escapeForPattern).join("|")})`, "i")
+        ? new RegExp(`^[ \\t*_>-]*\\[?(?:${marks.map(escapeForPattern).join("|")})(?!\\()`, "i")
+        : null;
+    const lineMarks = marks.filter(
+      (mark) => LINE_MARKS.has(mark.toLowerCase()) || INLINE_INTERNAL_PROMPT_MARKS.has(mark.toLowerCase()),
+    );
+    this.appMark =
+      lineMarks.length > 0
+        ? new RegExp(`(?:\\*{1,2}|_{1,2})?\\[?(?:${lineMarks.map(escapeForPattern).join("|")})\\]?(?:\\*{1,2}|_{1,2})?`, "i")
         : null;
     this.longestSideMark = Math.max(0, ...marks.map((mark) => mark.length)) + 8;
     const inlineMarks = marks.filter((mark) =>
@@ -419,7 +449,7 @@ export class MoodStream {
     );
     if (inlineMarks.length > 0) {
       this.inlinePattern = buildInlineMarkRegex(inlineMarks);
-      this.inlineTargets = buildInlineMarkTargets(inlineMarks);
+      this.inlineTargets = buildInlineMarkTargets(lineMarks);
       this.longestInlineTarget = Math.max(0, ...this.inlineTargets.map((t) => t.length));
     } else {
       this.inlinePattern = null;
@@ -554,6 +584,8 @@ export class MoodStream {
     this.muted = false;
     this.atLineStart = true;
     this.droppingLine = false;
+    this.droppingRest = false;
+    this.shownTail = "";
     this.afterThought = false;
     this.inlineBuf = "";
     this.trimNextSpace = false;
@@ -672,6 +704,8 @@ export class MoodStream {
     this.lineStart = "";
     this.atLineStart = true;
     this.droppingLine = false;
+    this.droppingRest = false;
+    this.shownTail = "";
     this.afterThought = false;
     this.trimNextSpace = false;
     this.sentenceVerifier = null;
@@ -696,6 +730,8 @@ export class MoodStream {
     this.turnMoodEmitted = false;
     this.atLineStart = true;
     this.droppingLine = false;
+    this.droppingRest = false;
+    this.shownTail = "";
     this.afterThought = false;
     this.inlineBuf = "";
     this.lastEmittedChar = "";
@@ -858,7 +894,12 @@ export class MoodStream {
       rest = "";
       const end = this.lineStart.indexOf("\n");
       const line = end === -1 ? this.lineStart : this.lineStart.slice(0, end);
+      if (end === -1 && /[\])]$/.test(line) && line.length < this.longestSideMark) {
+        // "[weather]" may go on as a link: "[weather](https://…)".
+        return;
+      }
       if (this.sideLine.test(line)) {
+        this.tookOutLine = true;
         this.droppingLine = end === -1;
         rest = end === -1 ? "" : this.lineStart.slice(end + 1);
         this.lineStart = "";
@@ -885,7 +926,46 @@ export class MoodStream {
   private endLine(): void {
     const start = this.lineStart;
     this.lineStart = "";
-    if (start.length > 0 && !this.sideLine?.test(start)) this.deliver(start);
+    if (start.length === 0) return;
+    if (this.sideLine?.test(start)) this.tookOutLine = true;
+    else this.deliver(start);
+  }
+
+  /** Whether lines of the app's were taken out since this was last asked: the talk is to be kept without them. */
+  takeCutLines(): boolean {
+    const took = this.tookOutLine;
+    this.tookOutLine = false;
+    return took;
+  }
+
+  /**
+   * Drops a line of the app's that she began in the middle of one of hers: "It is off. [rapport]
+   * Local continuity (…) …". Without its mark alone, the rest of it was shown and read aloud.
+   * Returns from where the text is to be held until more of it is there, or -1.
+   */
+  private cutAppLines(final: boolean): number {
+    let from = 0;
+    for (;;) {
+      if (this.droppingRest) {
+        const end = this.inlineBuf.indexOf("\n", from);
+        this.inlineBuf = this.inlineBuf.slice(0, from) + (end === -1 ? "" : this.inlineBuf.slice(end));
+        if (end === -1) return -1;
+        this.droppingRest = false;
+      }
+      const found = this.appMark?.exec(this.inlineBuf.slice(from));
+      if (!found) return -1;
+      const at = from + found.index;
+      const after = this.inlineBuf.slice(at + found[0].length);
+      const isAfterSentence = SENTENCE_OVER_RE.test((this.shownTail + this.inlineBuf.slice(0, at)).slice(-40));
+      if (!final && !after.includes("\n") && after.length < (isAfterSentence ? 1 : APP_LINE_LOOK_AHEAD)) return at;
+      if (!after.startsWith("(") && (isAfterSentence || APP_LINE_GOES_ON_RE.test(after))) {
+        from = at;
+        this.droppingRest = true;
+        this.tookOutLine = true;
+      } else {
+        from = at + found[0].length;
+      }
+    }
   }
 
   /** Strips mid-line echoes of internal prompt markers across arbitrary chunk boundaries. */
@@ -895,10 +975,10 @@ export class MoodStream {
       return;
     }
     this.inlineBuf += text;
+    let holdAt = this.cutAppLines(final);
     if (this.inlineBuf.length === 0) return;
 
-    let holdAt = -1;
-    if (!final) {
+    if (!final && holdAt === -1) {
       const scanStart = Math.max(0, this.inlineBuf.length - this.longestInlineTarget + 1);
       const lower = this.inlineBuf.toLowerCase();
       for (let i = scanStart; i < lower.length; i += 1) {
@@ -929,6 +1009,7 @@ export class MoodStream {
       this.inlinePattern,
       (match, lead: string, trail: string, offset: number, whole: string) => {
         stripped = true;
+        this.tookOutLine = true;
         const after = whole.slice(offset + match.length);
         const beforeHasSpace =
           lead.length > 0 || (offset === 0 && (this.lastEmittedChar === " " || this.lastEmittedChar === "\t"));
@@ -962,6 +1043,11 @@ export class MoodStream {
 
   private deliver(text: string): void {
     this.stripInline(text, false);
+  }
+
+  private deliverRaw(text: string): void {
+    this.shownTail = (this.shownTail + text).slice(-40);
+    this.deliverScreened(text);
   }
 
   private ensureFallbackMoodBeforeText(text: string): void {
@@ -1140,7 +1226,7 @@ export class MoodStream {
     return { emittedLen, triggerFound: false };
   }
 
-  private deliverRaw(text: string): void {
+  private deliverScreened(text: string): void {
     let out = text;
     if (!this.emittedAnything && this.bufferedText.length === 0 && this.sentenceBuf.length === 0) {
       out = out.replace(/^\s+/, "");
