@@ -13,6 +13,7 @@ import {
   declinesToSay,
   onlySaysSheWill,
   PLAY_TIME,
+  saysHeDeclined,
   saysItIsHappeningNow,
   saysItIsKept,
   saysSheHasNoWay,
@@ -73,6 +74,8 @@ export const CLAIM_THRESHOLD = 0.35;
 
 const CORRECTION =
   "Your last reply told Captain something was done, but you did not call the tool for it, so nothing actually happened. Put it right now: call the tool that does it (tools are allowed for this message). If you cannot, tell Captain plainly that it has not been done.";
+const NOT_ASKED_CORRECTION =
+  "Your last reply told Captain that Captain declined this, but this time nothing was put to Captain: that no belonged to an earlier request. Captain asks for it anew. Do it now: call the tool that does it (tools are allowed for this message), and Captain is asked where a yes is needed. If you cannot do it, say plainly why.";
 const LOOKUP_CORRECTION =
   "Your last reply said you had checked, looked or worked something out, but you called no tool, so what you reported was made up. Put it right now: call the tool that finds it out (tools are allowed for this message) and answer only from what it returns, saying first that your earlier answer was not checked. If you cannot find it out, tell Captain plainly that you have not checked.";
 const LIVE_CORRECTION =
@@ -99,6 +102,8 @@ const GUESSED_NOTICE =
   "She said she had checked, but nothing was looked up. Treat what she reported as a guess, or ask her again.";
 const UNDONE_NOTICE =
   "She said that was done, but no action was actually carried out. Nothing was set, saved or started. Ask her again or do it another way.";
+const NOT_ASKED_NOTICE =
+  "She said that you had declined that, but this time she did not ask you. Nothing was done. Ask her again.";
 const REPAIR_ASKED_NOTICE =
   "She has only asked for that repair to start or stop, so nothing says yet that the part works.";
 
@@ -217,6 +222,10 @@ const start = (reply: string): string => reply.slice(0, 70).replace(/\n/g, " ");
 
 const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
   /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
+
+/** He asks about an earlier no, or why something was not done: then "you declined it" is the answer. */
+const ABOUT_A_NO_RE =
+  /\b(?:why|what|which|tell me|declin\w*|refus\w*|said no|warum|wieso|was|welche\w*|abgelehnt|pourquoi|quoi|quel\w*|por qué|qué|rechaz\w*)\b|なぜ|どうして|断っ|断り|为什么|拒绝/i;
 
 const EXTRA_UNBACKED_ACTION_CLAIM_RE =
   /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b|\b(?:will|'ll)\s+(?:scrub|wipe|purge|erase|remove|delete|drop|clear|forget)\b[^.!?\n]{0,45}\b(?:note|memory|memories|record)\b|\b(?:records?|memory|notes?)\s+(?:are|is)\s+(?:now\s+)?clean\b|^\s*(?:(?:so|and|then)\s+)?(?:(?:i(?:'m|\s+am)|astra(?:\s+navi)?(?:'s|\s+is)|ai-chan(?:'s|\s+is))\s+(?:now\s+|just\s+)?)?(?:setting|creating|scheduling|adding)\s+(?:up\s+)?(?:a|an|the|your)\s+(?:[\w-]+\s+){0,2}(?:reminder|timer|alarm)\b/i;
@@ -459,6 +468,24 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         again("claimed", CORRECTION + callHint, false, false, hintTool);
       }
     }
+  }
+
+  // "I did not create that file because you declined it", said of an earlier no while this request was
+  // never put to him: she copies her last reply, and what he asks for now stays undone.
+  if (
+    !turn.aborted() &&
+    !falseClaim &&
+    !message.event &&
+    turn.steps === 0 &&
+    !turn.refused &&
+    saysHeDeclined(said) &&
+    soundsLikeARequest(message.text) &&
+    !ABOUT_A_NO_RE.test(message.text)
+  ) {
+    falseClaim = true;
+    debug(`said that he declined what he was not asked: ${start(reply)}`);
+    if (message.correction || turn.userWentOn() || noSecondGo) note("claimed", NOT_ASKED_NOTICE);
+    else again("claimed", NOT_ASKED_CORRECTION, false);
   }
 
   // "It's fixed!" off a repair she only asked for (G24): a retry checks the part and starts a

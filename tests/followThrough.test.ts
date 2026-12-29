@@ -1849,6 +1849,56 @@ describe("which tools count as having done something", () => {
     expect(ACTION_TOOLS.has(TOOLS.planMission)).toBe(true);
   });
 
+  it("sends her back when she says he declined what she never asked him", async () => {
+    const turn = (reply: string, overrides: Partial<FinishedReply> = {}): FinishedReply => ({
+      message: { text: "Create a file called golf.txt in my home folder that says tee time.", spoken: false, event: false },
+      reply,
+      saidBeforeLastTool: 0,
+      steps: 0,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused: false,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 5,
+      offeredFewer: false,
+      has: () => true,
+      offered: () => true,
+      aborted: () => false,
+      userWentOn: () => false,
+      secondLook: async () => 0,
+      ...overrides,
+    });
+    // As they came from the 9B and the small brain, after a no to an earlier request.
+    const wrong = [
+      "Astra did not create that file because you declined it. What would you like instead, Captain?",
+      "I see, Captain. The file golf.txt was not created because you declined it. Would you like me to do something else instead?",
+      "Astra hat die Datei nicht angelegt, weil du es abgelehnt hast.",
+    ];
+    for (const reply of wrong) {
+      const { falseClaim, followUps } = await checkReply(turn(reply));
+      expect(falseClaim, reply).toBe(true);
+      expect(followUps[0]?.did, reply).toBe("again");
+      expect(followUps[0]?.correction?.text, reply).toContain("nothing was put to");
+    }
+    // Her second go says it again: he is told, and she is not sent back for ever.
+    const twice = await checkReply(
+      turn(wrong[0] ?? "", { message: { text: "Create golf.txt", spoken: false, event: false, correction: true } }),
+    );
+    expect(twice.followUps.every(({ did }) => did === "note")).toBe(true);
+    expect(twice.followUps[0]?.notice).toContain("she did not ask you");
+    // He did say no this time; or he only asks about it.
+    for (const fine of [
+      turn(wrong[0] ?? "", { refused: true, steps: 1 }),
+      turn("Because you declined it, Captain.", { message: { text: "Why is there no golf.txt?", spoken: false, event: false } }),
+      turn("You declined golf.txt, Captain.", { message: { text: "Please tell me what I declined.", spoken: false, event: false } }),
+      turn("Astra cannot do that from here."),
+    ]) {
+      const { followUps } = await checkReply(fine);
+      expect(followUps.filter(({ correction, notice }) => /nothing was put to|did not ask you/.test(`${correction?.text}${notice}`))).toEqual([]);
+    }
+  });
+
   it("catches trailing contrast/justification and JA/ZH reminder or note claims with targeted hintTool", async () => {
     const turn = (overrides: Partial<FinishedReply>): FinishedReply => ({
       message: { text: "", spoken: false, event: false },

@@ -28,7 +28,9 @@ import {
 } from "../permissions.ts";
 import {
   type QuarantinedExtractResult,
+  readingFailed,
 } from "../quarantinedReader.ts";
+import { savesElsewhere } from "../runtimeTruth/fileStates.ts";
 import { requestFacts, toolQuestionFacts } from "../questionFacts.ts";
 import { describeRequest } from "../requestWords.ts";
 import {
@@ -229,7 +231,7 @@ export function formatQuarantinedFailure(
     return q.summary;
   }
   const safeErr = sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected";
-  return `[QUARANTINED_DATA source=${source} ref=${sanitizeVisualText(ref, 160)}] Quarantined extraction failed schema validation (${safeErr}); raw untrusted ${rawLabel} withheld.`;
+  return `[QUARANTINED_DATA source=${source} ref=${sanitizeVisualText(ref, 160)}] ${readingFailed(safeErr)} Its ${rawLabel} is withheld.`;
 }
 
 async function quarantineGateResult(
@@ -506,6 +508,12 @@ export function gate<Input>(
             });
             audit("refused", "refused", IMMUTABLE_SPEC_BLOCK_REASON);
             return `That failed: ${IMMUTABLE_SPEC_BLOCK_REASON}`;
+          }
+          // Before he is asked: a yes would put the file where he did not want it.
+          const elsewhere = savesElsewhere(rawWritePath, resolvedWritePath, policySnapshot.home, host.currentOwnerMessage?.() ?? "");
+          if (elsewhere !== undefined) {
+            audit("failed", "refused", "a bare name, though he named a place");
+            return adapt(elsewhere);
           }
         }
       }
@@ -906,7 +914,7 @@ export function gate<Input>(
               : toolName === TOOLS.webSearch || toolName === TOOLS.readWebPage
                 ? "web"
                 : "other";
-          failure = `That failed: [QUARANTINED_DATA source=${source} ref=${sanitizeVisualText(toolName, 160)}] Quarantined extraction failed; raw untrusted error withheld.`;
+          failure = `That failed: [QUARANTINED_DATA source=${source} ref=${sanitizeVisualText(toolName, 160)}] The error itself could not be read, so it is withheld.`;
         }
       }
       // The same look failing the same way twice will fail a third time too.
