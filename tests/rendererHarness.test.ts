@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import type { Element } from "happy-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -13,6 +13,12 @@ vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).e
  */
 
 let page: SettingsPage | null = null;
+
+// The first page of a file also loads the daemon's and the page's whole code. On a busy computer
+// that alone can take the 5 s one test has.
+beforeAll(async () => {
+  await (await openSettingsPage({ daemon: true })).close();
+}, 60_000);
 
 afterEach(async () => {
   const closing = page;
