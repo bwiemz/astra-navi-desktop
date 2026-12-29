@@ -176,6 +176,7 @@ export async function clearBrainContextTaintWithExcision(
   brain.toldAsleep = [];
   brain.turnsBegun += 1;
   brain.notesGiven.clear();
+  brain.notesUnderWay.drop();
   brain.allowedForChat.clear();
   if (excisedExchanges > 0) {
     brain.knownAddresses.clear();
@@ -233,6 +234,7 @@ export async function resetBrainNewConversation(
   brain.deps.onOffMachineConsentCleared?.();
   brain.knownAddresses.clear();
   brain.notesGiven.clear();
+  brain.notesUnderWay.drop();
   brain.toolsOfLate.length = 0;
   brain.pinnedBuiltinOrder.length = 0;
   brain.pinnedBuiltinSet.clear();

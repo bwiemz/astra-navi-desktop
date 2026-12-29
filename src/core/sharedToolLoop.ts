@@ -471,6 +471,19 @@ const SPECULATIVE_PRE_TOOL_NARRATION_RE =
 
 const LEADING_MOOD_TAG_RE = /^(?:\s*\[\[[a-z]{3,14}\]\]\s*)+/i;
 
+const THOUGHT_END = "</think>";
+
+/**
+ * Her words without a thought that ran over into them. It is never shown (`MoodStream`), and where it
+ * stayed in the talk she wrote the next one the same way. With nothing after it only the mark goes.
+ */
+function withoutThought(text: string, mayBeEmpty: boolean): string {
+  const end = text.lastIndexOf(THOUGHT_END);
+  if (end === -1) return text;
+  const rest = text.slice(end + THOUGHT_END.length).replace(/^\s+/, "");
+  return rest !== "" || mayBeEmpty ? rest : text.replaceAll(THOUGHT_END, "").trimEnd();
+}
+
 /**
  * Splits pre-tool text emitted in the same step as a declined/refused/failed tool call into
  * factual sentences worth retaining vs speculative pre-tool action narration that must be
@@ -582,11 +595,12 @@ export async function runSharedToolLoop(
     : null;
 
   const recordStepText = (stepResult: SharedModelStepResult): void => {
-    const cleanText = stripFoldedBranchMarkup(stepResult.text);
-    if (!cleanText) return;
+    const written = stripFoldedBranchMarkup(stepResult.text);
+    if (!written) return;
     if (!stepResult.textAlreadyStreamed) {
-      options.onTextChunk?.(cleanText);
+      options.onTextChunk?.(written);
     }
+    const cleanText = withoutThought(written, false);
     finalAssistantText += cleanText;
     modelResponseParts.push(cleanText);
     options.onStepTextCommitted?.(cleanText);
@@ -971,14 +985,15 @@ export async function runSharedToolLoop(
       });
     }
 
-    const cleanPreToolText = stripFoldedBranchMarkup(stepResult.text);
+    const written = stripFoldedBranchMarkup(stepResult.text);
+    const cleanPreToolText = withoutThought(written, true);
     const stepHadDeclinedOrRefused = executions.some((e) =>
       isDeclinedOrRefusedToolResult(e.resultText),
     );
     const stepAllDeclinedOrFailed =
       executions.length > 0 && executions.every((e) => isDeclinedOrFailedToolExecution(e));
     if (stepHadDeclinedOrRefused || stepAllDeclinedOrFailed) {
-      if (cleanPreToolText.trim().length > 0) {
+      if (written.trim().length > 0) {
         const { retained, discarded } = splitRetainedAndSpeculativePreToolText(cleanPreToolText);
         if (retained.length === 0) {
           options.onDeclinedToolStep?.(stepResult, executions);
@@ -997,12 +1012,12 @@ export async function runSharedToolLoop(
           options.onStepTextCommitted?.(retained);
         }
       }
-    } else if (cleanPreToolText) {
-      if (!stepResult.textAlreadyStreamed) {
+    } else if (written) {
+      if (!stepResult.textAlreadyStreamed && cleanPreToolText) {
         options.onTextChunk?.(cleanPreToolText);
       }
       finalAssistantText += cleanPreToolText;
-      modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
+      if (cleanPreToolText) modelResponseParts.splice(partsIdxBeforeTools, 0, cleanPreToolText);
       options.onStepTextCommitted?.(cleanPreToolText);
     }
 

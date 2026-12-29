@@ -271,7 +271,6 @@ export async function runFollowThroughAndRecoveriesPhase(
   if (
     !signal.aborted &&
     (ctx.verifiedMutated || ctx.spokenSanitized || tookOutLines) &&
-    brain.replyText.trim().length > 0 &&
     typeof deps.engine.setHistory === "function"
   ) {
     const hist = deps.engine.getHistory();
@@ -279,12 +278,13 @@ export async function runFollowThroughAndRecoveriesPhase(
     const lastItem = lastIdx >= 0 ? hist[lastIdx] : undefined;
     if (lastItem && lastItem.type === "model" && Array.isArray(lastItem.response)) {
       const nonStringParts = lastItem.response.filter((part) => typeof part !== "string");
-      const updated = [...hist];
-      updated[lastIdx] = {
-        ...lastItem,
-        response: [...nonStringParts, brain.replyText],
-      };
-      deps.engine.setHistory(updated);
+      const saw = brain.replyText.trim().length > 0 ? [brain.replyText] : [];
+      // Where all she wrote after a call was a thought, he saw nothing, and is answered anew.
+      if (saw.length > 0 || (tookOutLines && nonStringParts.length > 0)) {
+        const updated = [...hist];
+        updated[lastIdx] = { ...lastItem, response: [...nonStringParts, ...saw] };
+        deps.engine.setHistory(updated);
+      }
     }
   }
   if (!signal.aborted && message.event && !message.correction) {

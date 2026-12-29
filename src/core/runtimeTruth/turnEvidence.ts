@@ -136,16 +136,49 @@ const SAYS_OF_HIS_THINGS_RE = new RegExp(
   ].join("|"),
   "i",
 );
+/** "RAM stores data while the system is running" says nothing of how his is now. */
+const NOT_IF_OR_WHILE = String.raw`(?<!\b(?:while|when|whenever|if|once|until|unless|whether|as\s+long\s+as|während|wenn|falls|sobald|solange|ob)\s{1,3})`;
 /** "The build is failing", "the logs show 14 errors", "I found 12 files", "Memory: 12 GB used": his, unless he asked about such things in general. */
 const SAYS_OF_THE_THINGS_RE = new RegExp(
   [
-    String.raw`\b(?:the|der|die|das)\s+(?:[\w-]+\s+){0,2}?${THING}\b[^.!?\n]*?\s${IS_SO}\b`,
+    String.raw`${NOT_IF_OR_WHILE}\b(?:the|der|die|das)\s+(?:[\w-]+\s+){0,2}?${THING}\b[^.!?\n]*?\s${IS_SO}\b`,
     String.raw`^[\s>#*_\u2022-]*(?:[\w-]+\s+)?${THING}(?:\s+(?:usage|use|load|space|auslastung))?[*_]{0,2}\s*(?::|\s${IS_SO}\b)`,
     String.raw`\b(?:i|astra|ich)\s+(?:[a-z]+\s+)?(?:see|sees|found|count|counted|checked|looked|sehe|fand|habe)\b[^.!?\n]*\d`,
     String.raw`\bthere(?:'s|\s+(?:is|are))\b[^.!?\n]*\b${THING}\b|\b(?:installed|installiert|running|up\s+to\s+date)\b`,
   ].join("|"),
   "i",
 );
+
+/** "What is RAM?", "tell me about RAM": the word that he wants explained. */
+const WHAT_IS_IT_RE =
+  /\b(?:what(?:'s|\s+is|\s+are|\s+does)|tell\s+me\s+about|define|was\s+(?:ist|sind|bedeutet))\s+(?:an?\s+|eine?\s+)?(\p{L}(?:[\p{L}\p{N}.-]*[\p{L}\p{N}])?)(?=\s*(?:[?!.,;:]|$|(?:in|for|used|good|exactly|short|and|mean|means|stands?|again|please|\w+ly|genau|kurz|und|bitte)\b))/iu;
+const HIS_COMPUTER = String.raw`\b(?:your|dein(?:e[mnrs]?)?)\s+(?:computer|pc|laptop|machine|system|device|phone|cpu|gpu|processor|programs|apps|rechner|gerät|prozessor)`;
+/** "The memory your computer uses to hold …", "while your computer is running": his stands for any. */
+const AS_ANY_HAS_IT_RE = new RegExp(
+  [
+    String.raw`${HIS_COMPUTER}(?=\s+(?:uses?|needs?|keeps?|relies\s+on|nutzt|verwendet|braucht)(?:\s+it)?,?\s+(?:to|for|when|while|as|um|für|während)\b)`,
+    String.raw`(?<=\b(?:while|when|whenever|as\s+long\s+as|während|wenn|solange)\s+)${HIS_COMPUTER}(?=\s+(?:is|are|runs?)\b(?!\s+(?:low|full|slow|out)))`,
+    String.raw`(?<=\bwhat\s+)${HIS_COMPUTER}(?=\s+(?:is|are)\s+(?:working|doing|using|running)\b)`,
+    String.raw`${HIS_COMPUTER}'?s(?=\s+(?:[\w-]+\s+){0,3}?(?:memory|workspace|storage|space|brain|workbench|desk)\b)`,
+  ].join("|"),
+  "gi",
+);
+/** "RAM is nearly full", "RAM usage is high": how it is now, and not what it is. */
+const HOW_IT_IS_NOW_RE =
+  /\b(?:full|low|high|free|empty|left|installed|usage|load|nearly|almost|currently|now|today|too|fine|ok|okay|healthy|slow|bad|good|enough|busy|voll|frei|knapp|gerade|derzeit|aktuell)\b|\b(?:running|run)\s+out\b|\b(?:in\s+use|at\s+its)\b/i;
+const FEWEST_WORDS = 8;
+
+/** Whether the sentence is the explanation he asked for: "RAM is memory that …", and not "RAM is 80% full". */
+function explainsTheWord(sentence: string, request: string): boolean {
+  const [, word] = WHAT_IS_IT_RE.exec(request) ?? [];
+  if (word === undefined || /\d/.test(sentence) || sentence.split(/\s+/).length < FEWEST_WORDS) return false;
+  const general = sentence.replace(AS_ANY_HAS_IT_RE, "a computer");
+  if (/\byour?\b|\bdein(?:e[mnrs]?)?\b/i.test(general) || SAYS_OF_HIS_THINGS_RE.test(general)) return false;
+  // "RAM holds what it works on right now" is told of any, "RAM is low, …" of his.
+  if (HOW_IT_IS_NOW_RE.test(general.split(/,|\b(?:that|which|where|what|when|while)\b/i)[0] ?? "")) return false;
+  const start = general.toLowerCase().replace(/^[^\p{L}]*(?:(?:an?|the|eine?|der|die|das)\s+)?/u, "");
+  return start.startsWith(word.toLowerCase()) && !/^[\p{L}\p{N}]/u.test(start.slice(word.length).replace(/^(?:e?s|en?)\b/u, ""));
+}
 
 /** A bullet, a bold heading, "Tip 1:". */
 const LEADS_IN_RE = /^[\s>#*_•-]*(?:\d{1,3}[.)]\s*)?(?:[^\s:][^:\n]{0,40}:[*_]{0,2}\s+)?[*_]{0,2}/;
@@ -210,6 +243,7 @@ function tellsOfHisThings(said: string, request: string | undefined): boolean {
   if (request === undefined) return true;
   const sentence = said.slice(0, MAX_READ);
   if (STORY_RE.test(request)) return false;
+  if (explainsTheWord(sentence, request)) return false;
   if (SAYS_OF_HIS_THINGS_RE.test(sentence)) return true;
   const asksOfHis = ASKS_OF_HIS_THINGS_RE.test(request);
   if (!IN_GENERAL_RE.test(request)) return asksOfHis || SAYS_OF_THE_THINGS_RE.test(sentence);

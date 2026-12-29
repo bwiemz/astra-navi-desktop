@@ -752,6 +752,8 @@ export async function verifyAndCommitReplyPhase(
           ? { escalatedSentencePrefix: held.escalatedSentencePrefix }
           : {}),
       });
+      // The talk keeps what he saw, also where only a copied line went.
+      if (gateOutcome.candidateText !== candidateText) ctx.spokenSanitized = true;
       candidateText = gateOutcome.candidateText;
       if (gateOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (gateOutcome.verifiedMutated) ctx.verifiedMutated = true;

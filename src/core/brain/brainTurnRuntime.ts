@@ -16,6 +16,7 @@ import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import type { CoActTierSelection, PostActionHealthReport } from "../coactRouter.ts";
 import type { ConformalAbstentionDecision } from "../conformalCalibration.ts";
 import type { SemanticContextPulseAside } from "../contextPulse.ts";
+import type { NotesUnderWay } from "../compaction.ts";
 import type { CostAuditLog } from "../costAudit.ts";
 import type { TwoTierCounterfactualSimulator } from "../counterfactualWorldModel.ts";
 import type { DataRoutingPolicy } from "../dataRoutingPolicy.ts";
@@ -213,6 +214,7 @@ export interface BrainTurnRuntime {
   offeredFewer: boolean;
   pickedOut: string[];
   readonly notesGiven: Set<string>;
+  readonly notesUnderWay: NotesUnderWay;
   readonly clock: ClockTeller;
   readonly knownAddresses: Set<string>;
   readOutsideText: boolean;

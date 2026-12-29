@@ -25,6 +25,17 @@ export function normalizeTargetToken(raw: string): string {
     .toLowerCase();
 }
 
+/** "Desktop/a.txt": a path that does not say where its first folder is. */
+export function isBelowSomeFolder(path: string): boolean {
+  return /^[^\\/~:]+[\\/]/.test(path.trim());
+}
+
+/** The name of a file for which no folder was given: "a.txt", and also "/a.txt", right on the disk. */
+export function nameWithoutFolder(path: string): string | undefined {
+  const [, name] = /^(?:(?:[a-z]:)?[\\/])?([^\\/:~]+)$/i.exec(path.trim()) ?? [];
+  return name;
+}
+
 export function normalizePathTarget(raw: string): string {
   const norm = normalizeTargetToken(raw).replace(/\/{2,}/g, "/");
   if (!norm) return "";

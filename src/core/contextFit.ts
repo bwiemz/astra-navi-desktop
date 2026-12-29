@@ -14,6 +14,7 @@ import {
   foldChatHistorySubTrajectories,
   foldWireSubTrajectories,
 } from "./contextFolding.ts";
+import { FilesLeftOut, takeFileList, type TalkFiles } from "./talkFiles.ts";
 
 /**
  * Making a local conversation fit the model's context window when it has grown past it.
@@ -33,6 +34,7 @@ import {
  *  3. this turn's earlier tool results and long arguments, oldest first;
  *  4. the end of this turn's newest tool result;
  *  5. the end of his message.
+ * What is left of the talk says how many turns went, and which files came up in them.
  * Her instructions are never touched. Only the copy the model reads is shortened: the
  * conversation she keeps is left whole.
  */
@@ -64,6 +66,8 @@ const LEAST_KEEP_CHARS = 400;
 const EARLIER_RESULT_NOTE =
   "\n…[the rest of this earlier result was set aside to fit the context window]";
 const EARLIER_PARAMS = { _setAside: "long arguments set aside to fit the context window" };
+/** An argument up to this long stays: the path of a file whose text goes. */
+const SHORT_ARGUMENT_CHARS = 200;
 
 /** What the library hands a context-shift strategy. */
 export interface ContextFitRequest {
@@ -91,6 +95,22 @@ function calls(item: ChatHistoryItem | undefined): ChatModelFunctionCall[] {
   );
 }
 
+/** The arguments without the long ones. Without its path, nothing said which file a declined call was for. */
+function withoutLongArguments(params: unknown): Record<string, unknown> {
+  if (typeof params !== "object" || params === null || Array.isArray(params)) return { ...EARLIER_PARAMS };
+  const short = Object.entries(params).filter(([, value]) => asText(value).length <= SHORT_ARGUMENT_CHARS);
+  const kept = { ...Object.fromEntries(short), ...EARLIER_PARAMS };
+  return JSON.stringify(kept).length <= SHORTEN_ABOVE_CHARS ? kept : { ...EARLIER_PARAMS };
+}
+
+function parsedArguments(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Shortens one earlier call's result and long arguments. True if anything changed.
  * The arguments' raw text goes with them, so the call is written out again from what is kept.
@@ -103,7 +123,7 @@ function shortenEarlierCall(call: ChatModelFunctionCall): boolean {
     changed = true;
   }
   if (asText(call.params).length > SHORTEN_ABOVE_CHARS) {
-    call.params = { ...EARLIER_PARAMS };
+    call.params = withoutLongArguments(call.params) as ChatModelFunctionCall["params"];
     delete call.rawCall;
     changed = true;
   }
@@ -149,7 +169,8 @@ export function fitChatHistory(
       })
       .contextText.tokenize(tokenizer).length;
   const history: ChatHistoryItem[] = request.chatHistory.map((item) => structuredClone(item));
-  const fits = (): boolean => tokens(history) <= maxTokensCount;
+  let list = "";
+  const fits = (): boolean => tokens(history) + (list ? tokenizer(list).length : 0) <= maxTokensCount;
   if (fits()) return history;
 
   const start = history[0]?.type === "system" ? 1 : 0;
@@ -166,16 +187,38 @@ export function fitChatHistory(
   }
 
   // 2. Earlier turns themselves, oldest first. A turn runs from one of his messages to the next.
+  // The files are read from the calls as they were: the ones here may have lost their paths by now.
+  const whole = request.chatHistory;
+  const room = roomForList(maxTokensCount - tokens(history.slice(0, start)));
+  const fitsRoom = (text: string): boolean => tokenizer(text).length <= room;
+  let files = FilesLeftOut.after(hasNotes ? filesInNotes(noted.text) : null);
+  let turns = 0;
+  let gone = first;
+  const withNotice = (at: number): ChatHistoryItem[] => {
+    const item = history[at];
+    if (item?.type === "user") item.text = `${leftOutNotice(turns, list)}\n\n${item.text}`;
+    return history;
+  };
   while (lastUser() > first) {
     let end = first + 1;
     while (end < lastUser() && history[end]?.type !== "user") end += 1;
     history.splice(first, end - first);
-    if (fits()) return history;
+    files = files.and(whole.slice(gone, gone + end - first));
+    gone += end - first;
+    turns += 1;
+    list = files.text(fitsRoom);
+    if (fits()) return list ? withNotice(first) : history;
   }
-  if (hasNotes) {
+  // The notes hold more than the names of the files after them.
+  list = "";
+  if (hasNotes && !fits()) {
     history.splice(start, first - start);
-    if (fits()) return history;
+    list = files.andTheNotes().text(fitsRoom);
+    turns += 1;
+    if (fits()) return list ? withNotice(start) : history;
   }
+  list = "";
+  if (fits()) return history;
 
   // 3. This turn's earlier tool results and long arguments, oldest first; the newest stays whole.
   const turn = history.slice(Math.max(start, lastUser()));
@@ -579,11 +622,59 @@ function droppedNotice(turns: number): string {
   return `[Note: ${turns} earlier turn(s) were compacted to stay within the model context window.]`;
 }
 
+/** With `list`, the files that came up in them (`talkFiles.ts`). */
+function leftOutNotice(turns: number, list: string): string {
+  return list ? `${droppedNotice(turns)}\n${list}` : droppedNotice(turns);
+}
+
+/** What the list of files may take of the room for the talk, and at most, in tokens. */
+const LIST_SHARE = 1 / 8;
+const LEAST_FOR_LIST = 150;
+const MOST_FOR_LIST = 400;
+
+function roomForList(forTheTalk: number): number {
+  return Math.min(MOST_FOR_LIST, Math.max(LEAST_FOR_LIST, Math.floor(forTheTalk * LIST_SHARE)));
+}
+
+/** The app's own list at the head of the notes, or of a message that was told of dropped turns. */
+function filesInNotes(text: string): TalkFiles {
+  return takeFileList(text.slice(text.indexOf("\n") + 1)).list;
+}
+
+function textOf(message: WireContextMessage | undefined): string {
+  return typeof message?.content === "string" ? message.content : "";
+}
+
+/** The calls of some messages, as the talk keeps them. */
+function callsIn(messages: readonly WireContextMessage[]): ChatHistoryItem[] {
+  const answers = new Map(messages.map((message) => [message.role === "tool" ? message.tool_call_id : undefined, message.content]));
+  return messages.flatMap(({ tool_calls: made }) =>
+    made === undefined
+      ? []
+      : [
+          {
+            type: "model" as const,
+            response: made.map(({ id, function: { name, arguments: params } }) => ({
+              type: "functionCall" as const,
+              name,
+              params: parsedArguments(params) as ChatModelFunctionCall["params"],
+              result: answers.get(id) ?? "",
+            })),
+          },
+        ],
+  );
+}
+
 /** A message as it was before it was told how many turns were dropped ahead of it. */
 export function withoutDroppedNotice(text: string): string {
   const turns = /^\[Note: (\d+) earlier turn/.exec(text)?.[1];
-  const notice = turns === undefined ? "" : `${droppedNotice(Number(turns))}\n\n`;
-  return text.startsWith(notice) ? text.slice(notice.length) : text;
+  if (turns === undefined) return text;
+  const notice = droppedNotice(Number(turns));
+  if (text.startsWith(`${notice}\n\n`)) return text.slice(notice.length + 2);
+  // The list below it has no empty line in it.
+  const isListed = text.startsWith(`${notice}\n`) && takeFileList(text.slice(notice.length + 1)).list.files.length > 0;
+  const end = isListed ? text.indexOf("\n\n") : -1;
+  return end === -1 ? text : text.slice(end + 2);
 }
 
 /** Shortens an earlier message's tool output, long arguments and reasoning. True if anything changed. */
@@ -604,7 +695,7 @@ function shortenEarlierMessage(m: WireContextMessage): boolean {
       typeof tc.function?.arguments === "string" &&
       tc.function.arguments.length > SHORTEN_ABOVE_CHARS
     ) {
-      tc.function.arguments = JSON.stringify(EARLIER_PARAMS);
+      tc.function.arguments = JSON.stringify(withoutLongArguments(parsedArguments(tc.function.arguments)));
       changed = true;
     }
   }
@@ -710,7 +801,31 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   }
 
   const wire: T[] = workingMessages.map((msg) => structuredClone(msg));
-  const fits = (): boolean => count(wire, tools) <= budget;
+  // What is dropped is said with the files that came up in it, read from the calls as they were:
+  // the ones here may be folded or have lost their paths by now.
+  let room: number | undefined;
+  const fitsRoom = (text: string): boolean =>
+    estimateTextTokens(text) <= (room ??= roomForList(most - count(wire.slice(0, start), tools)));
+  const oldest = textOf(messages[first]);
+  let files = FilesLeftOut.after(
+    hasNotes ? filesInNotes(textOf(noted)) : null,
+    withoutDroppedNotice(oldest) === oldest ? undefined : filesInNotes(oldest),
+  );
+  let gone = first;
+  let list = "";
+  /** What stands in place of the exchanges dropped so far and the oldest `turns` that are left. */
+  const withoutOldest = (turns = 1): { files: FilesLeftOut; gone: number; list: string } => {
+    let end = gone;
+    for (let turn = 0; turn < turns; turn += 1) {
+      end += 1;
+      while (end < messages.length && messages[end]?.role !== "user") end += 1;
+    }
+    const more = files.and(callsIn(messages.slice(gone, end)));
+    return { files: more, gone: end, list: more.text(fitsRoom) };
+  };
+  const forList = (text: string): number => (text ? estimateTextTokens(leftOutNotice(droppedTurns, text)) + 2 : 0);
+  const size = (): number => count(wire, tools) + forList(list);
+  const fits = (): boolean => size() <= budget;
   let trimmed = folded;
   let droppedTurns = 0;
   const finishFit = (): WireContextFitResult<T> => ({
@@ -757,6 +872,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
     shortenedMessages = sameCut.shortened;
     while (droppedMessages < sameCut.dropped && lastUserIdx() > first) dropOldest();
+    ({ files, gone, list } = withoutOldest(droppedTurns));
   }
 
   // What a new cut comes down to. Only what is earlier than this turn can be cut for it. A message
@@ -768,7 +884,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   const muchSaid =
     activeStartsAt === wire.length - 1 && activeTokens - count(wire.slice(0, first), tools) > freed;
   const cutTo = cut === undefined || muchSaid ? budget : budget - freed;
-  const cutEnough = (): boolean => count(wire, tools) <= cutTo;
+  const cutEnough = (): boolean => size() <= cutTo;
   const rememberCut = (): void => {
     if (!cut) return;
     const far = Math.max(droppedMessages, shortenedMessages);
@@ -803,7 +919,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   // including a single Turn 0 with `[ship's clock]`/`[form]` or one short tool call on 16K+).
   const COMPACTION_NOTICE_FLOOR_TOKENS = budget >= 8_192 ? 220 : 92;
   // Counting goes through the whole conversation, so it is done once for each exchange dropped.
-  let tokens = count(wire, tools);
+  let tokens = size();
   if (tokens > budget) {
     while (tokens > cutTo) {
       const curLastUser = lastUserIdx();
@@ -813,14 +929,22 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
         const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
         if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
       }
-      const without = count([...wire.slice(0, first), ...wire.slice(oldestEnd())], tools);
+      const instead = withoutOldest();
+      const without =
+        count([...wire.slice(0, first), ...wire.slice(oldestEnd())], tools) + forList(instead.list);
       // A page he pasted, larger than all the cut is to free: it goes when it must.
       if (cut && tokens <= budget && tokens - without > freed) break;
       dropOldest();
+      ({ files, gone, list } = instead);
       tokens = without;
     }
   }
   rememberCut();
+  // The notes hold more than the names of the files after them.
+  if (hasNotes && tokens > budget && list) {
+    tokens -= forList(list);
+    list = "";
+  }
   if (
     hasNotes &&
     tokens > budget &&
@@ -830,9 +954,13 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     first = start;
     droppedTurns += 1;
     trimmed = true;
+    list = files.andTheNotes().text(fitsRoom);
   }
+  // What he says now goes before the names of old files.
+  if (list && !fits()) list = "";
   if (droppedTurns > 0) {
-    const notice = droppedNotice(droppedTurns);
+    const notice = leftOutNotice(droppedTurns, list);
+    list = "";
     const firstMsg = wire[first];
     if (firstMsg && firstMsg.role === "user") {
       if (typeof firstMsg.content === "string") {

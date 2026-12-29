@@ -4,7 +4,7 @@ import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthC
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import type { MovedFile } from "./movedFiles.ts";
 import { backedByItsWords, onlyLooked } from "./receiptMatching.ts";
-import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, normalizePathTarget } from "./receiptTargets.ts";
+import { extractClaimDirectoryHints, extractRawFileTargetsFromText, hasDirectoryPrefix, isBelowSomeFolder, nameWithoutFolder, normalizePathTarget } from "./receiptTargets.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
 
 /**
@@ -106,12 +106,50 @@ export function placesSaidIn(text: string): string[] {
   return [...(HOME_RE.test(read) ? ["home"] : []), ...FOLDERS.filter(([said]) => said.test(read)).map(([, onDisk]) => onDisk[0] ?? "")];
 }
 
+/** "desktop" for "Desktop" and "Schreibtisch". */
+function usualFolderCalled(name: string): string | undefined {
+  return FOLDERS.find(([, names]) => names.includes(name.toLowerCase()))?.[1][0];
+}
+
 export function isAt(place: string, folder: string, usual: UsualFolders = {}): boolean {
   if (place === "home") return AT_HOME_RE.test(folder);
   const real = normalizePathTarget(usual[place as keyof UsualFolders] ?? "");
   if (real !== "" && (folder === real || folder.startsWith(`${real}/`))) return true;
-  const onDisk = FOLDERS.find(([, names]) => names[0] === place)?.[1] ?? [];
-  return folder.split("/").some((part) => onDisk.includes(part));
+  // "Documents/Astra-Navi/Desktop" is in the documents, and not on the desktop.
+  const first = folder.split("/").find((part) => usualFolderCalled(part) !== undefined);
+  return first !== undefined && usualFolderCalled(first) === place;
+}
+
+const AT_THE_TOP_RE = /\broot\b|\btop\s+of\s+(?:the|my)\s+(?:disk|drive)\b|(?:^|\s)(?:[a-z]:)?[\\/](?=[\s.,;!?]|$)/i;
+
+/**
+ * What she is told when she passes "/a.txt", which he did not write: she put the mark before a name
+ * alone, and he was asked for a file at the top of the disk, where nothing can be saved.
+ */
+function savesAtTheTop(given: string, home: string | undefined, request: string, usual: UsualFolders): string | undefined {
+  const name = nameWithoutFolder(given);
+  if (name === undefined || name === given.trim() || request === "") return undefined;
+  const wish = request.slice(0, MAX_READ).toLowerCase();
+  if (wish.includes(given.trim().toLowerCase()) || AT_THE_TOP_RE.test(wish)) return undefined;
+  const [place] = placesSaidIn(request);
+  const wished = place === "home" ? home : usual[place as keyof UsualFolders];
+  const meant = wished ? `with "${join(wished, name)}"` : `with the whole path that Captain wants, or with "${name}" for your own folder`;
+  return `That failed: nothing was saved. "${given.trim()}" is at the top of the disk, which Captain did not ask for. Call this again ${meant}.`;
+}
+
+const HER_OWN_FOLDER_RE = /\b(?:your|deine[mnr]?|ton|votre|tu)\s+(?:own\s+)?(?:folder|ordner|dossier|carpeta)\b|\bastra-navi\b|\bworkspace\b/i;
+
+/**
+ * What she is told when she passes "Desktop/a.txt": that is a folder in her own (`path`), so the file
+ * was saved there without a word to him, and the desktop stayed empty.
+ */
+function savesBesideTheRealOne(given: string, path: string, home: string, request: string, usual: UsualFolders): string | undefined {
+  const [, top = "", rest = ""] = /^(?:\.[\\/])?([^\\/:~]+)[\\/](.+)$/.exec(given.trim()) ?? [];
+  const place = usualFolderCalled(top);
+  if (place === undefined || HER_OWN_FOLDER_RE.test(request)) return undefined;
+  const real = usual[place as keyof UsualFolders] ?? join(home, top);
+  if (normalizePathTarget(path) === normalizePathTarget(join(real, rest))) return undefined;
+  return `That failed: nothing was saved. "${given.trim()}" without a folder in front goes to your own folder, not to Captain's ${place} folder. Call this again with "${join(real, rest)}", or with "${path}" if your own folder is meant.`;
 }
 
 /**
@@ -125,7 +163,10 @@ export function savesElsewhere(
   request: string,
   usual: UsualFolders = {},
 ): string | undefined {
-  if (/[\\/~:]/.test(given) || request === "" || !home) return undefined;
+  const atTheTop = savesAtTheTop(given, home, request, usual);
+  if (atTheTop !== undefined) return atTheTop;
+  if (request === "" || !home) return undefined;
+  if (/[\\/~:]/.test(given)) return savesBesideTheRealOne(given, path, home, request, usual);
   const folder = folderOf(normalizePathTarget(path));
   const missed = placesSaidIn(request).find((place) => (place === "home" ? folder !== normalizePathTarget(home) : !isAt(place, folder, usual)));
   if (missed === undefined) return undefined;
@@ -161,7 +202,10 @@ function isWhereSaid(path: string, sentence: string, usual: UsualFolders | undef
   const parts = folder.split("/");
   const lower = sentence.toLowerCase();
   // "In your home folder, under Documents", "in my own folder, Astra-Navi".
-  const namesTheFolder = parts.length > 0 && lower.includes(parts.at(-1) ?? "") && !AT_HOME_RE.test(folder);
+  const last = parts.at(-1) ?? "";
+  const place = usualFolderCalled(last);
+  const isTheRealOne = place === undefined || isAt(place, folder, usual) || /\bown\s+folder\b|\bastra-navi\b/.test(lower);
+  const namesTheFolder = parts.length > 0 && lower.includes(last) && !AT_HOME_RE.test(folder) && isTheRealOne;
   if (namesTheFolder) return true;
   const hints = extractClaimDirectoryHints(sentence, []).map((hint) => normalizePathTarget(hint));
   if (hints.some((hint) => (AT_HOME_RE.test(hint) ? folder === hint : hint.startsWith("/") && (folder === hint || folder.startsWith(`${hint}/`))))) return true;
@@ -194,7 +238,11 @@ function deniedWhereItIs(sentence: string, moves: readonly MovedFile[], usual: U
 
 /** Where the files of a call are now: after a move, no longer where they came from. */
 function placesAfter({ moves, filePaths }: VerifiedToolReceipt): string[] {
-  if (!moves) return filePaths ?? [];
+  if (!moves) {
+    // What she passed as "Desktop/a.txt" is where the call says that it was saved.
+    const all = filePaths ?? [];
+    return all.filter((path) => !isBelowSomeFolder(path) || !all.some((whole) => whole.endsWith(`/${path}`)));
+  }
   return moves.flatMap(({ from, to, isCopy }) => (isCopy ? [to, from] : [to])).map(normalizePathTarget);
 }
 
@@ -204,6 +252,9 @@ function hasShortText(receipt: VerifiedToolReceipt): boolean {
   return chars !== undefined && Number(chars) <= 400;
 }
 
+/** "a.txt is in your Documents folder and I can't confirm …": the first half of it is a claim. */
+const DENIES_NEXT_RE = /,?\s+(?:and|but)\s+I\s+(?:can't|cannot|can\s+not|could\s+not|couldn't|did\s+not|didn't)\b.*$/i;
+
 /** What a sentence tells of a file, held against the calls of the turn. Undefined where it tells nothing that they decide. */
 export function fileVerdict(said: string, told: FileTold): FileVerdict | undefined {
   const movesDone = told.receipts.flatMap((r) => (r.postConditionStatus === "verified" ? (r.moves ?? []) : []));
@@ -212,7 +263,11 @@ export function fileVerdict(said: string, told: FileTold): FileVerdict | undefin
   const denied = endsAsQuestion(sentence) ? undefined : deniedWhereItIs(sentence, moved, told.folders);
   if (denied !== undefined && sentence.toLowerCase().includes(denied)) return { is: "different", name: denied, what: "place" };
   const unquoted = sentence.replace(QUOTED_RE, " ");
-  if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) return undefined;
+  if (endsAsQuestion(sentence) || isHypotheticalClause(sentence) || DENIES_RE.test(unquoted) || isHonestFailureOrNegation(unquoted)) {
+    const first = sentence.replace(DENIES_NEXT_RE, "");
+    const verdict = first === sentence ? undefined : fileVerdict(first, told);
+    return verdict?.is === "different" ? verdict : undefined;
+  }
   const worked = told.receipts.filter((r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true);
   const wrote = worked.filter(writesFiles);
   const lower = sentence.toLowerCase();

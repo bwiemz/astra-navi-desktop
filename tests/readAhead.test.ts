@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NotesUnderWay, SHORTEN_INSTRUCTIONS, summaryItems } from "../src/core/compaction.ts";
 import { makeRoomInHistoryHelper } from "../src/core/brain/brainPromptAssembly.ts";
 import type {
   ManagedLlamaServerBackend,
@@ -418,9 +419,13 @@ describe("making room in the conversation", () => {
     { type: "model", response: [`Answer ${n}: ${"It is much like the other. ".repeat(20)}`] },
   ]).flat();
 
-  async function makeRoom(meter: { held: number; fixed?: number; most?: number }) {
+  async function makeRoom(
+    meter: { held: number; fixed?: number; most?: number },
+    { talk = history, notesUnderWay, stopsWhenWritten = false }: { talk?: ChatHistoryItem[]; notesUnderWay?: NotesUnderWay; stopsWhenWritten?: boolean } = {},
+  ) {
     const done: string[] = [];
-    let kept: ChatHistoryItem[] = history;
+    const asked: string[] = [];
+    let kept: ChatHistoryItem[] = talk;
     let stop: AbortSignal | undefined;
     let making: AbortController | null = null;
     await makeRoomInHistoryHelper({
@@ -434,7 +439,12 @@ describe("making room in the conversation", () => {
             done.push("rewritten");
           },
           countTokens: () => null,
-          sideQuestion: async () => "Captain asked twelve times about much the same thing.",
+          sideQuestion: async (instructions: string) => {
+            asked.push(instructions === SHORTEN_INSTRUCTIONS ? "shorten" : "summarise");
+            // His next message comes while the last of the notes is written.
+            if (stopsWhenWritten && instructions === SHORTEN_INSTRUCTIONS) making?.abort();
+            return "Captain asked twelve times about much the same thing.";
+          },
           readAhead: async (signal?: AbortSignal) => {
             done.push("read ahead");
             stop = signal;
@@ -451,6 +461,7 @@ describe("making room in the conversation", () => {
         making = ctrl ?? making;
       },
       notesGiven: new Set(),
+      ...(notesUnderWay ? { notesUnderWay } : {}),
       getExchangeTaints: () => [],
       setExchangeTaints: () => undefined,
       getReadOutsideText: () => false,
@@ -459,8 +470,22 @@ describe("making room in the conversation", () => {
         done.push("saved");
       },
     });
-    return { done, kept, stop };
+    return { done, asked, kept, stop };
   }
+
+  it("commits the notes that his message had stopped, without writing them anew", async () => {
+    const notes = Array.from({ length: 120 }, (_, n) => `He asked about thing number ${n} and heard of it.`).join("\n");
+    const talk = [...summaryItems(notes), ...history];
+    const notesUnderWay = new NotesUnderWay();
+    const meter = { held: 16_000, fixed: 10_376 };
+    const first = await makeRoom(meter, { talk, notesUnderWay, stopsWhenWritten: true });
+    expect(first.asked).toEqual(["summarise", "shorten"]);
+    expect(first.kept).toBe(talk);
+    const second = await makeRoom(meter, { talk, notesUnderWay });
+    expect(second.asked).toEqual(["shorten"]);
+    expect(second.done.slice(0, 2)).toEqual(["rewritten", "saved"]);
+    expect(notesUnderWay.begunIn(talk)).toBeNull();
+  });
 
   it("has the rewritten conversation read at once, until he writes", async () => {
     const { done, kept, stop } = await makeRoom({ held: 14_000, fixed: 10_376 });

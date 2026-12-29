@@ -33,6 +33,7 @@ import {
 } from "./brainToolLoopHelpers.ts";
 import type { BrainTurnRuntime, PhaseOutcome, TurnRunContext } from "./brainTurnRuntime.ts";
 import type { TurnConsent } from "./brainTypes.ts";
+import { notesWithFiles } from "./filesAsked.ts";
 import { pointNotInNotes } from "./pointAsked.ts";
 import { toolsForTurn } from "./turnTools.ts";
 
@@ -514,7 +515,8 @@ export async function assembleToolsAndPromptPhase(
   await deps.engine.anchor(functions, signal);
   if (signal.aborted) return { earlyReturn: true };
 
-  const notes = notesPromise ? await notesPromise : null;
+  const recalled = notesPromise ? await notesPromise : null;
+  const notes = notesPromise ? notesWithFiles(recalled, message.text, ctx.earlierFiles, deps.engine.getHistory()) : null;
   if (signal.aborted) return { earlyReturn: true };
   if (hasNotesError) throw notesError;
   ctx.notes = notes;

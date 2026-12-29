@@ -37,7 +37,7 @@ import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
-import { backedByItsWords, GUARD_LINES } from "./runtimeTruth/receiptMatching.ts";
+import { backedByItsWords, GUARD_LINES, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TalkFiles } from "./talkFiles.ts";
 import type { TracedCall } from "./trace.ts";
@@ -637,10 +637,12 @@ export interface HeldStreamVerificationResult {
 export async function verifyHeldStreamCandidate(
   input: HeldStreamVerificationInput,
 ): Promise<HeldStreamVerificationResult> {
-  const candidateText = withoutLongBlanks(input.candidateText);
+  const said = withoutLongBlanks(input.candidateText);
+  const own = withoutGuardLines(said);
+  const candidateText = own.trim() === "" ? said : own;
   const result = await verifyCandidate({ ...input, candidateText });
   // What she says stays as she wrote it where nothing is wrong with it.
-  return result.candidateText === candidateText ? { ...result, candidateText: input.candidateText } : result;
+  return result.candidateText === said ? { ...result, candidateText: input.candidateText } : result;
 }
 
 async function verifyCandidate(input: HeldStreamVerificationInput): Promise<HeldStreamVerificationResult> {
@@ -742,7 +744,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       backed: (clause) =>
         backedByItsWords(clause, effectiveTurnReceipts) ||
         (input.earlierFiles !== undefined &&
-          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify })),
+          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true })),
     });
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)

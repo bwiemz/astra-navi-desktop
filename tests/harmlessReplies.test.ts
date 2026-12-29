@@ -196,6 +196,51 @@ describe("what is said without a look, a receipt or against the evidence", () =>
     );
   });
 
+  it("leaves an explanation alone, and holds a claim about his computer against what is known", () => {
+    const nothing = new TurnEvidence("", []);
+    const isClaim = (said: string, request: string): boolean => whatItMayDeny(said, nothing, request, false) !== undefined;
+    const RAM = "RAM (Random Access Memory) is volatile computer memory that stores data the CPU needs quick access to while the system is running.";
+    for (const request of ["What is RAM? Answer in one sentence.", "Tell me about RAM.", "What's RAM?", "Define RAM briefly."]) {
+      expect(isClaim(RAM, request), request).toBe(false);
+    }
+    expect(isClaim("Updates are held back when the disk is full.", "Tell me about updates.")).toBe(false);
+    // "Your computer" in an explanation stands for any.
+    for (const said of [
+      "RAM is random-access memory, the temporary workspace your computer uses to hold data and instructions while programs are running.",
+      "RAM is random access memory, the temporary storage your computer uses to keep data available for quick access by the CPU while programs run.",
+      "RAM is Random Access Memory, the fast volatile storage your CPU uses to hold active data and instructions while your computer is running.",
+      "RAM is your computer's short-term memory, holding what it is working on right now.",
+      "RAM holds what your computer is working on right now, and forgets it when the power goes.",
+      "RAM ist der Arbeitsspeicher, den dein Computer nutzt, um laufende Programme schnell zu erreichen.",
+    ]) {
+      expect(isClaim(said, "What is RAM, in one sentence?"), said).toBe(false);
+    }
+    for (const said of [
+      "Your computer uses 14 GB of RAM.",
+      "RAM is nearly full on your computer, so close some programs please.",
+      "RAM is the reason your computer is slow right now, so close some windows.",
+      "RAM is the part your computer uses too much of these days.",
+      "RAM is low while your computer is running all these programs.",
+      "RAM is running out on your computer because of the browser.",
+      "RAM is random access memory, and your computer has plenty of it free.",
+      "RAM is random access memory, and you're using nearly all of it in your computer.",
+      "RAM usage is high at the moment because of the browser.",
+    ]) {
+      expect(isClaim(said, "What is RAM? Answer in one sentence."), said).toBe(true);
+    }
+    for (const [said, request] of [
+      ["RAM is mostly taken by the browser at this hour of the day.", "What is RAM usage like?"],
+      ["The system is running fine.", "How is it going?"],
+      ["The disk is full.", "What is wrong?"],
+      ["The build is failing.", "What is up? Answer in one sentence."],
+      ["RAM is 80% full, and that is quite a lot for this hour.", "What is RAM usage like?"],
+      ["Memory is full.", "What is memory like right now?"],
+      ["Your RAM is almost full, so close a few of the windows you do not need.", "What is RAM?"],
+    ] as const) {
+      expect(isClaim(said, request), said).toBe(true);
+    }
+  });
+
   it("goes on below a list that he sees already", async () => {
     const outcome = await held("How is my computer?", "Your disk has 120 GB left.", { shown: "First:\n- Breathe.\n- Rest." });
     expect(outcome.candidateText).toMatch(/^\n\nI cannot confirm that detail/);

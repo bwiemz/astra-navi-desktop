@@ -9,6 +9,8 @@ import {
   extractServiceCommandsFromShell,
   hasDirectoryPrefix,
   isAbsolutePathTarget,
+  isBelowSomeFolder,
+  nameWithoutFolder,
   normalizePathTarget,
   normalizeTargetToken,
 } from "./receiptTargets.ts";
@@ -505,8 +507,10 @@ function putsRight(later: VerifiedToolReceipt, failed: VerifiedToolReceipt): boo
   if (!WRITES_WHOLE_FILE_RE.test(failed.tool)) return false;
   const now = later.filePaths ?? [];
   const names = now.map((path) => path.slice(path.lastIndexOf("/") + 1));
-  // Of `a/notes.txt` and `b/notes.txt`, one is not the other. A name alone may be either.
-  return (failed.filePaths ?? []).some((path) => (path.includes("/") ? now.includes(path) : names.includes(path)));
+  // Of `/a/notes.txt` and `/b/notes.txt`, one is not the other. A name alone, or right on the disk, may be either.
+  return (failed.filePaths ?? []).some(
+    (path) => now.includes(path) || names.includes(nameWithoutFolder(path) ?? "") || (isBelowSomeFolder(path) && now.some((one) => one.endsWith(`/${path}`))),
+  );
 }
 
 /**
@@ -903,3 +907,22 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `${foundNothing ? "我刚才没有查到相关内容" : "我刚才没能查到资料"}${isFromMemory ? "，以上是凭记忆回答的" : ""}。`,
   },
 };
+
+/** She writes "can't" and a short dash where she copies them. */
+const OF_THE_CHECK: readonly RegExp[] = Object.values(GUARD_LINES).flatMap(({ noReceipt, unverifiedFact }) =>
+  [noReceipt, unverifiedFact].map((line) => {
+    const exact = line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`${exact.replaceAll("cannot", "(?:cannot|can not|can['’]t)").replaceAll(" — ", " ?[-–—] ?")}[ \\t]*`, "gi");
+  }),
+);
+
+/**
+ * A text without the check's own fixed sentences. They stand in the talk after a sentence that was
+ * taken out, and a small model wrote them itself then, below a true answer, or put them in the notes
+ * on the talk as if it had happened to him.
+ */
+export function withoutGuardLines(text: string): string {
+  let rest = text;
+  for (const line of OF_THE_CHECK) rest = rest.replace(line, "");
+  return rest === text ? text : rest.trimEnd();
+}
