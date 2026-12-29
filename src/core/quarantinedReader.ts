@@ -163,15 +163,30 @@ export interface QuarantinedReaderOptions {
 const MAX_KEY_POINTS = 40;
 const upTo = (length: number) => (text: string): string => text.slice(0, length);
 
+/**
+ * The answer's next field, written as one more point: a small model may forget to end the list.
+ * Only the bare name counts, or the name with a value; a point about that name is a point.
+ */
+const NEXT_FIELD_AS_POINT = /^["'\s]*containsSuspiciousInstructions["'\s]*(?:$|:\s*(true)?)/;
+
 /** What is longer than allowed is cut, not refused: refused, a long list reads as a broken file. */
-export const DefaultUntrustedSummarySchema = z.object({
-  summary: z.string().min(1).transform(upTo(2000)),
-  keyPoints: z
-    .array(z.string().transform(upTo(400)))
-    .transform((points) => points.slice(0, MAX_KEY_POINTS))
-    .default([]),
-  containsSuspiciousInstructions: z.boolean().default(false),
-});
+export const DefaultUntrustedSummarySchema = z
+  .object({
+    summary: z.string().min(1).transform(upTo(2000)),
+    keyPoints: z.array(z.string()).default([]),
+    containsSuspiciousInstructions: z.boolean().default(false),
+  })
+  .transform(({ summary, keyPoints, containsSuspiciousInstructions }) => ({
+    summary,
+    keyPoints: keyPoints
+      .filter((point) => !NEXT_FIELD_AS_POINT.test(point))
+      .slice(0, MAX_KEY_POINTS)
+      .map(upTo(400)),
+    // A warning that slipped into the list still counts.
+    containsSuspiciousInstructions:
+      containsSuspiciousInstructions ||
+      keyPoints.some((point) => NEXT_FIELD_AS_POINT.exec(point)?.[1] === "true"),
+  }));
 
 export type DefaultUntrustedSummary = z.infer<typeof DefaultUntrustedSummarySchema>;
 

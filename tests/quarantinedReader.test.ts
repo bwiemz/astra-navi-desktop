@@ -21,6 +21,7 @@ import type {
   ProviderResponse,
 } from "../src/core/providers/types.ts";
 import {
+  DefaultUntrustedSummarySchema,
   preSanitizeUntrustedText,
   QuarantinedReader,
   readerNonce,
@@ -67,6 +68,28 @@ describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
       summary: "s".repeat(2_000),
       keyPoints: Array(40).fill("p".repeat(400)),
     });
+  });
+
+  it("leaves out the answer's next field when it was written as one more point", () => {
+    const read = (keyPoints: string[], containsSuspiciousInstructions = false) =>
+      DefaultUntrustedSummarySchema.parse({ summary: "Minutes.", keyPoints, containsSuspiciousInstructions });
+    // Both ways it came from the 9B on a real card.
+    expect(read(["Cake on Friday", "containsSuspiciousInstructions"])).toEqual({
+      summary: "Minutes.",
+      keyPoints: ["Cake on Friday"],
+      containsSuspiciousInstructions: false,
+    });
+    const ranOn = 'containsSuspiciousInstructions":false}\n{"summary":"The minutes again."';
+    expect(read([ranOn, "Cake on Friday"]).keyPoints).toEqual(["Cake on Friday"]);
+    // A warning in it is not lost, and what is about the name stays.
+    const warned = read(["containsSuspiciousInstructions: true"]);
+    expect(warned).toMatchObject({ keyPoints: [], containsSuspiciousInstructions: true });
+    expect(read(["Cake"], true).containsSuspiciousInstructions).toBe(true);
+    const about = "containsSuspiciousInstructions is a field of the reader's answer";
+    expect(read([about]).keyPoints).toEqual([about]);
+    // It takes no place in a list that is cut.
+    const many = Array.from({ length: 45 }, (_, i) => `Point ${i + 1}`);
+    expect(read(["containsSuspiciousInstructions", ...many]).keyPoints).toEqual(many.slice(0, 40));
   });
 
   it("invokes model strictly with tools: undefined, wraps untrusted content in nonce delimiters, and strips <think> blocks", async () => {
