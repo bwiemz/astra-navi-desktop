@@ -483,6 +483,26 @@ describe("compact", () => {
     expect(SUMMARY_INSTRUCTIONS).toContain("what Captain said no to and what failed");
   });
 
+  it("does not call a file failed that she then saved in its folder", () => {
+    const save = (path: string, result: string) =>
+      ({ type: "functionCall", name: "write_file", params: { path, content: "x" }, result }) as const;
+    const words = (...calls: ReturnType<typeof save>[]): string =>
+      itemText({ type: "model", response: [...calls, "Saved, Captain."] } as ChatHistoryItem, false);
+    const failed = "Could not run: give the whole path.";
+    const saved = (path: string) => save(path, `Saved ${path} (1 characters).`);
+    for (const path of ["/home/alex/foxtrot.txt", "C:\\Users\\alex\\foxtrot.txt"]) {
+      expect(words(save("foxtrot.txt", failed), saved(path)), path).toBe(
+        `AI-chan: (she used write_file: path: ${path})\nSaved, Captain.`,
+      );
+    }
+    expect(words(save("/a/n.txt", failed), saved("/a/n.txt"))).not.toContain("FAILED");
+    // Another file, another folder, an earlier one, or his no: it stays.
+    expect(words(save("foxtrot.txt", failed), saved("/home/alex/bigfoxtrot.txt"))).toContain("FAILED");
+    expect(words(save("/a/n.txt", failed), saved("/b/n.txt"))).toContain("FAILED");
+    expect(words(saved("/a/n.txt"), save("n.txt", failed))).toContain("FAILED");
+    expect(words(save("n.txt", "The user said no to this."), saved("/a/n.txt"))).toContain("NOT done, Captain said no");
+  });
+
   it("hands the summariser what Captain said, without the lines the app put after it", async () => {
     const form = '\n\n[form] Answer as AI-chan, by name, never "I". One to three short sentences.';
     const talk: ChatHistoryItem[] = [];

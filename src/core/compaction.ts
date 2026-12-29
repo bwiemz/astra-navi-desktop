@@ -160,6 +160,39 @@ function callInWords(name: string, params: unknown, result: unknown, him: string
   return `(she used ${call})`;
 }
 
+/** Whether the tool did what it was asked, as far as its answer tells. */
+const cameToNothing = (result: unknown): boolean =>
+  typeof result === "string" && (isDeclinedOrRefusedToolResult(result) || isFailedToolResult(result));
+
+const SAVES_A_FILE_RE = /(?:^|[.:])(?:write|save|create)_file$/i;
+
+type Call = Extract<ChatModelResponse["response"][number], { type: "functionCall" }>;
+
+function pathOf(params: unknown): string {
+  const path = typeof params === "object" && params !== null ? (params as { path?: unknown }).path : undefined;
+  return typeof path === "string" ? path.replaceAll("\\", "/") : "";
+}
+
+/**
+ * Whether a call that came to nothing was put right by a later one of the same answer: the same
+ * again, or a file saved under its name alone and then in its folder. Told as failed, the summary
+ * said that a file which is there could not be saved. What he said no to is always told.
+ */
+function wasPutRight(failed: Call, later: readonly Call[]): boolean {
+  if (!cameToNothing(failed.result) || /^\s*The user said no\b/.test(String(failed.result))) return false;
+  const path = pathOf(failed.params);
+  return later.some(
+    (call) =>
+      call.name === failed.name &&
+      !cameToNothing(call.result) &&
+      (JSON.stringify(call.params) === JSON.stringify(failed.params) ||
+        (SAVES_A_FILE_RE.test(call.name) &&
+          path !== "" &&
+          !path.includes("/") &&
+          pathOf(call.params).endsWith(`/${path}`))),
+  );
+}
+
 /**
  * One item as plain words. With `results`, everything is included, which is what its
  * size in her working memory depends on. Without, it is the form handed to the
@@ -167,7 +200,7 @@ function callInWords(name: string, params: unknown, result: unknown, him: string
  * because the summary is put back to her as part of the conversation:
  * - what her tools returned (a web page, a file, a program's output) is dropped, and
  *   only that she used the tool is said, with its arguments cut short, and whether he
- *   said no or it failed;
+ *   said no or it failed (a first try that she put right herself is left out);
  * - a message that came from the app itself (`outside` says which those are: a job's
  *   output, a research report, an alert) is replaced by a line saying only that one
  *   came. What she then told the user about it is kept, as her own words.
@@ -187,9 +220,10 @@ export function itemText(
   }
   if (item.type === "system") return "";
   const parts = item.response
-    .map((part) => {
+    .map((part, at) => {
       if (typeof part === "string") return part.trim();
       if (!isCall(part)) return "";
+      if (!results && wasPutRight(part, item.response.slice(at + 1).filter(isCall))) return "";
       if (!results) return callInWords(part.name, part.params, part.result, label);
       const result = typeof part.result === "string" ? part.result : JSON.stringify(part.result);
       return `(she used ${part.name} ${JSON.stringify(part.params)} and got: ${result})`;

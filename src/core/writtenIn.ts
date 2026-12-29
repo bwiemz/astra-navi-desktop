@@ -30,3 +30,36 @@ export function writtenIn(text: string, set: LanguageCode): WrittenIn | null {
   }
   return best.language;
 }
+
+const NAMES: Readonly<Record<WrittenIn, string>> = {
+  en: "English",
+  ja: "Japanese",
+  zh: "Chinese",
+  de: "German",
+  fr: "French",
+  es: "Spanish",
+  it: "Italian",
+  pt: "Portuguese",
+};
+
+/** Text that he quotes, pastes or names is not what he says himself. */
+const NOT_HIS_WORDS_RE = /```[\s\S]*?(?:```|$)|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”|„[^“”\n]*[“”]|«[^»\n]*»|「[^」\n]*」|『[^』\n]*』|\(quoted\)[\s\S]*$/gu;
+/** He speaks of a language, so he may want the answer in another than his own. */
+const SPEAKS_OF_A_LANGUAGE_RE =
+  /(?<!\p{L})(?:translat|übersetz|tradu[cirz]|englis|anglais|inglés|ingles|inglês|deutsch|german|allemand|alemán|alemão|tedesc|french|französ|français|francés|francês|frances|spanis|español|espagnol|spagnol|espanhol|italian|italien|portug|japan|chines|chino|chinois|cinese|giappon|sprache|langue|language|idioma|lingua)|英語|英语|日本語|日语|中国語|中文|翻訳|翻译|ドイツ語|フランス語|德语|法语/iu;
+
+/**
+ * What is said to her with a message in another language than English while English is only what she
+ * is set to from the start. Her instructions say English, and after a look-up a small model follows
+ * them although he asked in German. Set to Japanese or Chinese, she speaks that: he chose it.
+ */
+export function answerInHisLanguage(message: string, set: LanguageCode): string {
+  if (set !== "en" || SPEAKS_OF_A_LANGUAGE_RE.test(message)) return "";
+  const his = message.slice(0, 4_000).replace(NOT_HIS_WORDS_RE, " ");
+  const eastern = his.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  const latin = his.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  // "What does 猫 mean?" is an English question.
+  if (eastern > 0 && eastern * 2 < latin) return "";
+  const language = writtenIn(his, set);
+  return language === null || language === "en" ? "" : ` This message is in ${NAMES[language]}: answer in ${NAMES[language]}.`;
+}

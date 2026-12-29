@@ -581,52 +581,58 @@ input.switch:disabled {
   min-height: 0;
   container: page / inline-size;
 }
+/* What came of the last press takes the place of the line below the title, so that neither the
+   buttons nor the page move when it comes and goes. */
 .wb-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--s-2) var(--s-4);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  gap: 4px var(--s-2);
   padding: 24px 28px 16px 32px;
 }
-.wb-heading {
-  flex: 1 1 18rem;
-  min-width: 0;
+.wb-heading,
+.wb-header > .wb-actions {
+  display: contents;
 }
 .wb-heading h1 {
+  grid-area: 1 / 1;
   font-family: var(--font-display);
   font-size: var(--t-page);
 }
-.wb-subtitle {
-  margin-top: 4px;
+.wb-subtitle,
+.wb-status {
+  grid-area: 2 / 1 / auto / -1;
+  align-self: start;
   color: var(--text-2);
 }
-.wb-expert {
-  color: var(--text-3);
-  font-size: var(--t-meta);
+.wb-header:has(.wb-status:not(:empty)) .wb-subtitle {
+  visibility: hidden;
 }
-.wb-header > .wb-actions {
-  flex: 0 1 auto;
-  flex-wrap: nowrap;
-  justify-content: flex-end;
-  max-width: 100%;
-}
-/* What came of the last press. Two lines at most, so that the page never moves for it. */
 .wb-status {
   display: -webkit-box;
-  max-width: 22rem;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  color: var(--text-2);
+  color: var(--text);
   font-size: var(--t-small);
   line-height: 1.3;
 }
 .wb-status:hover {
   -webkit-line-clamp: unset;
 }
-.wb-header > .wb-actions > button {
-  flex: none;
+.wb-expert {
+  grid-area: 3 / 1 / auto / -1;
+  color: var(--text-3);
+  font-size: var(--t-meta);
+}
+#wb-coach-status {
+  grid-area: 1 / 2;
+  align-self: center;
+}
+#wb-new-task {
+  grid-area: 1 / 3;
+}
+#wb-refresh {
+  grid-area: 1 / 4;
 }
 .wb-main {
   min-height: 0;
@@ -1510,6 +1516,13 @@ input.switch:disabled {
   background: var(--field);
 }
 
+/* In a narrow window what came of the last press takes two lines: room is kept for both. */
+@container page (max-width: 56rem) {
+  .wb-header {
+    grid-template-rows: auto minmax(calc(2.6 * var(--t-small)), auto);
+  }
+}
+
 /* Not enough room for two columns at this text size: one below the other. */
 @container page (max-width: 46rem) {
   .wb-header {
@@ -1532,9 +1545,10 @@ input.switch:disabled {
     overflow: visible;
   }
   /* Only a long list scrolls by itself: it would push the task he reads off the page. */
-  .task-list:has(.task:nth-of-type(n + 6)) {
+  /* Five of the lines are always there, whether she has a task or not. */
+  .task-list:has(.task:nth-of-type(n + 12)) {
     overflow: hidden auto;
-    max-height: 50vh;
+    max-height: 60vh;
   }
   .detail-head {
     padding: 16px 18px 10px;
