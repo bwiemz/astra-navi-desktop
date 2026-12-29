@@ -29,7 +29,7 @@ import {
   refusalIfNoUndoCopies,
   refusalWithoutUndoCopy,
 } from "./constants.ts";
-import { formatQuarantinedFailure, guardedImpl, sha256Text } from "./gate.ts";
+import { askedNow, formatQuarantinedFailure, guardedImpl, sha256Text } from "./gate.ts";
 import type { ToolHost } from "./types.ts";
 
 export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionModelFunctions> {
@@ -249,6 +249,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
                 source: "ocr",
                 sourceRef: path,
                 content: body,
+                ...askedNow(host),
                 classification,
                 taskId: policy.taskId,
                 signal: host.signal(),
@@ -294,6 +295,8 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               source: "file",
               sourceRef: path,
               content: text,
+              ...askedNow(host),
+              continues: info.size > data.length,
               classification,
               taskId: policy.taskId,
               signal: host.signal(),
@@ -419,6 +422,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               source: "web",
               sourceRef: `search:${input.query}`,
               content: formatted,
+              ...askedNow(host),
               taskId: host.policy().taskId,
               signal: host.signal(),
             });
@@ -478,6 +482,8 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               source: "web",
               sourceRef: page.url,
               content: page.text,
+              ...askedNow(host),
+              continues: page.shortened,
               taskId: policy.taskId,
               signal: host.signal(),
             });

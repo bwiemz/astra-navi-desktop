@@ -210,6 +210,12 @@ function isDryRunSafeLocalReadOnly(toolName: string, input: unknown): boolean {
   }
 }
 
+/** What he asked in this turn, for the reader of what a tool brought. */
+export function askedNow(host: ToolHost): { readonly question?: string } {
+  const question = host.currentOwnerMessage?.()?.trim();
+  return question ? { question } : {};
+}
+
 export function formatQuarantinedFailure(
   source: string,
   ref: string,
@@ -241,6 +247,7 @@ async function quarantineGateResult(
       source: "mcp",
       sourceRef: toolName,
       content: rawResult,
+      ...askedNow(host),
       classification: "workspace",
       taskId: policySnapshot.taskId,
       signal: host.signal(),
@@ -299,6 +306,7 @@ async function quarantineGateResult(
       source: "other",
       sourceRef: toolName,
       content: rawResult,
+      ...askedNow(host),
       classification: "workspace",
       taskId: policySnapshot.taskId,
       signal: host.signal(),
@@ -314,6 +322,7 @@ async function quarantineGateResult(
       source: "web",
       sourceRef: toolName,
       content: rawResult,
+      ...askedNow(host),
       classification: "workspace",
       taskId: policySnapshot.taskId,
       signal: host.signal(),
