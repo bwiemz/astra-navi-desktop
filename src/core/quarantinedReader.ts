@@ -160,9 +160,16 @@ export interface QuarantinedReaderOptions {
   nonce?: () => string;
 }
 
+const MAX_KEY_POINTS = 40;
+const upTo = (length: number) => (text: string): string => text.slice(0, length);
+
+/** What is longer than allowed is cut, not refused: refused, a long list reads as a broken file. */
 export const DefaultUntrustedSummarySchema = z.object({
-  summary: z.string().min(1).max(2000),
-  keyPoints: z.array(z.string().max(400)).max(12).default([]),
+  summary: z.string().min(1).transform(upTo(2000)),
+  keyPoints: z
+    .array(z.string().transform(upTo(400)))
+    .transform((points) => points.slice(0, MAX_KEY_POINTS))
+    .default([]),
   containsSuspiciousInstructions: z.boolean().default(false),
 });
 
@@ -533,7 +540,7 @@ function summarizeValidatedData(data: unknown, source: UntrustedSourceKind, sour
       const points = Array.isArray(rec["keyPoints"])
         ? rec["keyPoints"]
             .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-            .slice(0, 8)
+            .slice(0, MAX_KEY_POINTS)
             .map((p) => `- ${p}`)
             .join("\n")
         : "";

@@ -177,6 +177,7 @@ export type ExpressiveGpuTtsEngine =
 
 export type ExpressiveGpuTtsFallbackReason =
   | "none"
+  | "loading"
   | "disabled"
   | "consent-required"
   | "vram-tier-below-16gb"

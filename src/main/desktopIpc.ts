@@ -189,7 +189,9 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     }
   });
   ipcMain.on("chat:soon", (event) => {
-    if (fromMainWindow(event)) deps.messageComing?.();
+    if (!fromMainWindow(event)) return;
+    deps.messageComing?.();
+    deps.voice.messageComing();
   });
   ipcMain.handle("brain:go-on-with-download", async (event) => {
     if (!fromMainWindow(event) || !deps.askBrainDownload) throw new Error("Not allowed from here.");

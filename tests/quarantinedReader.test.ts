@@ -40,6 +40,35 @@ afterEach(async () => {
 });
 
 describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
+  it("passes on a long list of points whole, and cuts what is too long instead of refusing it", async () => {
+    const answers: unknown[] = [];
+    const reader = new QuarantinedReader({
+      client: {
+        locality: "local-loopback",
+        complete: () =>
+          Promise.resolve({
+            text: JSON.stringify(answers.shift()),
+            provider: "local",
+            modelId: "astra",
+            locality: "local-loopback",
+          } as unknown as ProviderResponse),
+      } as unknown as ProviderAdapter,
+    });
+    const points = Array.from({ length: 14 }, (_, i) => `Decision ${i + 1}`);
+    answers.push({ summary: "Minutes.", keyPoints: points, containsSuspiciousInstructions: false });
+    const minutes = await reader.summarizeUntrusted({ source: "file", content: "Minutes of a meeting." });
+    expect(minutes.ok).toBe(true);
+    for (const point of points) expect(minutes.summary).toContain(`- ${point}`);
+
+    answers.push({ summary: "s".repeat(2_500), keyPoints: Array(60).fill("p".repeat(900)) });
+    const long = await reader.summarizeUntrusted({ source: "file", content: "A long text." });
+    expect(long.ok).toBe(true);
+    expect(long.data).toMatchObject({
+      summary: "s".repeat(2_000),
+      keyPoints: Array(40).fill("p".repeat(400)),
+    });
+  });
+
   it("invokes model strictly with tools: undefined, wraps untrusted content in nonce delimiters, and strips <think> blocks", async () => {
     const capturedRequests: ProviderCompletionRequest[] = [];
     const costAudit = new CostAuditLog({ file: join(root, "audit.jsonl") });

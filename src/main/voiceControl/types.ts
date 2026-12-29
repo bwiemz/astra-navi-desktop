@@ -476,6 +476,8 @@ export interface VoiceController {
   lastBargeIn(): BargeInSnapshot | null;
   captureSpatialForTurn(): Promise<SpatialContext | null>;
   beginShutdown(): void;
+  /** He is about to write to her: gets her voice ready if she will speak the answer. */
+  messageComing(): void;
   releaseIdleMemory(): Promise<void>;
   yieldForGame(game: string): Promise<void>;
   resumeAfterGame(): Promise<void>;

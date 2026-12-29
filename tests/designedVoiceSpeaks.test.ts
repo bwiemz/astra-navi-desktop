@@ -7,6 +7,8 @@ import { ConfigStore } from "../src/core/config.ts";
 import type { Config } from "../src/core/config.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { ExpressiveGpuTtsBackend } from "../src/core/voice/expressiveGpuTts.ts";
+import { FullVoice } from "../src/core/voice/fullVoice.ts";
+import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -81,6 +83,7 @@ beforeEach(async () => {
 afterEach(async () => {
   while (ended.length > 0) await ended.pop()?.();
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -136,5 +139,27 @@ describe("a designed voice chosen in Settings", () => {
     expect(controller.expressiveTtsStatus()).toMatchObject({ gpuEligible: true });
     await set({ expressiveGpuTts: ownServer });
     expect(speaksFrom()).toBe("127.0.0.1");
+  });
+
+  it("begins to load when a message is coming that she will answer aloud", async () => {
+    setUpTheDesignedVoice();
+    const designed = vi.spyOn(FullVoice.prototype, "warm").mockResolvedValue();
+    const light = vi.spyOn(OnnxVoice.prototype, "warm").mockResolvedValue();
+    vi.spyOn(OnnxVoice.prototype, "modelsMissing").mockReturnValue([]);
+    const { controller, set } = await voiceOf({ engine: "full", speak: "when-spoken-to" });
+    controller.messageComing();
+    await set({ speak: "always" });
+    expect(designed).not.toHaveBeenCalled();
+    controller.messageComing();
+    await vi.waitFor(() => expect(designed).toHaveBeenCalledTimes(1));
+    // The light one stands in for it until then.
+    await vi.waitFor(() => expect(light).toHaveBeenCalledWith({ primeInference: true }));
+  });
+
+  it("wakes the light voice where that is the one she speaks with", async () => {
+    const light = vi.spyOn(OnnxVoice.prototype, "warm").mockResolvedValue();
+    const { controller } = await voiceOf({ engine: "light", speak: "always" });
+    controller.messageComing();
+    await vi.waitFor(() => expect(light).toHaveBeenCalledWith({ primeInference: true }));
   });
 });
