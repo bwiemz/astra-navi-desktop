@@ -118,7 +118,7 @@ function pathsIn(text: string): { path: string; at: number }[] {
   return [...text.matchAll(PATH_RE)].flatMap(({ 0: said, index: at }) => {
     // "a.txt / b.txt" holds no path, "in /" does.
     if (said === "/" && !/\b(?:in|to|at|under)\s+$/i.test(text.slice(0, at))) return [];
-    const path = said.replace(/[.!?]+$/, "");
+    const path = said.replace(/(?<![.!?])[.!?]+$/, "");
     return [{ path: path === "/" || path === "~" ? path : normalizePathTarget(path).replace(/(?<=.)\/$/, ""), at }];
   });
 }
