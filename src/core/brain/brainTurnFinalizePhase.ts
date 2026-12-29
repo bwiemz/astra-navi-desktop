@@ -18,6 +18,7 @@ import { offMachineConsentKey, stripThinkingBlocks } from "../openaiBackend.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { APPROVAL_BUDGET_PAUSE_MESSAGE } from "../riskRules.ts";
 import { saveOfferLine, shouldOfferSave } from "../savedTasks.ts";
+import { asksAfterEarlierFiles } from "../runtimeTruth/earlierFiles.ts";
 import { noteOfFailedLookUp } from "../runtimeTruth/failedLookUps.ts";
 import { withNote } from "../runtimeTruth/replyCut.ts";
 import { classifyError } from "../selfRepair/signature.ts";
@@ -102,6 +103,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
         hasSavedNotes: deps.memory.all().length > 0,
+        asksAfterEarlierFiles: !message.event && asksAfterEarlierFiles(ctx.effectiveMessageText, ctx.earlierFiles),
         onScreen,
         turnsSinceTool: brain.turnsSinceTool,
         offeredFewer: brain.offeredFewer,
@@ -264,9 +266,11 @@ export async function runFollowThroughAndRecoveriesPhase(
     ctx.verifiedMutated = true;
   }
 
+  // A line of the app's that stays in the talk is copied again in the next reply.
+  const tookOutLines = brain.moodStream.takeCutLines();
   if (
     !signal.aborted &&
-    (ctx.verifiedMutated || ctx.spokenSanitized) &&
+    (ctx.verifiedMutated || ctx.spokenSanitized || tookOutLines) &&
     brain.replyText.trim().length > 0 &&
     typeof deps.engine.setHistory === "function"
   ) {

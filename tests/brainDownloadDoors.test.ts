@@ -88,6 +88,8 @@ describe("astra models brain", () => {
 
       expect(await cli("download", "small")).toContain("Downloading ");
       await until("downloading");
+      // She says so before her request has reached the other computer.
+      await vi.waitFor(() => expect(files.sending()).toBe(1), 10_000);
       expect(files.asked.map(({ id }) => id)).toEqual(["small"]);
 
       const paused = await cli("pause");

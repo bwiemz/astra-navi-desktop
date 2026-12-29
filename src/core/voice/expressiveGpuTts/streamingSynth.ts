@@ -25,6 +25,7 @@ import {
   SAFE_ENV_NAME_RE,
   scrubExpressiveText,
 } from "./errors.ts";
+import type { LightMeanwhile } from "./lightMeanwhile.ts";
 import type {
   ExpressiveGpuEligibility,
   OpenStreamingRequestFn,
@@ -34,6 +35,8 @@ import type {
 export interface ExpressiveSynthHooks {
   readonly fallbackBackend: VoiceBackend;
   readonly localGpuBackend: VoiceBackend | null;
+  /** Lets the light voice speak while `localGpuBackend` loads. */
+  readonly meanwhile: LightMeanwhile | null;
   readonly now: () => number;
   readonly openRequest: OpenStreamingRequestFn;
   readonly resolveProfile: (engine?: string, model?: string) => StreamingTtsProfileId;
@@ -134,7 +137,10 @@ export async function *streamFromFallbackImpl(
   };
 }
 
-export async function warmExpressiveGpuImpl(hooks: ExpressiveSynthHooks): Promise<void> {
+export async function warmExpressiveGpuImpl(
+  hooks: ExpressiveSynthHooks,
+  options?: { primeInference?: boolean },
+): Promise<void> {
   const eligibility = await hooks.evaluateAsync();
   const useLocalCached =
     eligibility.eligible &&
@@ -142,6 +148,12 @@ export async function warmExpressiveGpuImpl(hooks: ExpressiveSynthHooks): Promis
     eligibility.endpoint.host === "local-cached" &&
     hooks.localGpuBackend !== null;
   if (useLocalCached && hooks.localGpuBackend) {
+    if (hooks.meanwhile?.canStandIn() && hooks.localGpuBackend.isLoaded?.() === false) {
+      // Ready as soon as the light voice is: that one speaks until the other is loaded.
+      hooks.meanwhile.load();
+      await hooks.fallbackBackend.warm(options);
+      return;
+    }
     const started = hooks.now();
     try {
       await hooks.localGpuBackend.warm();
@@ -176,7 +188,7 @@ export async function warmExpressiveGpuImpl(hooks: ExpressiveSynthHooks): Promis
       lastLatencyMs: hooks.getLastLatencyMs(),
       eligibility,
     });
-    await hooks.fallbackBackend.warm();
+    await hooks.fallbackBackend.warm(options);
     return;
   }
 
@@ -239,6 +251,20 @@ export async function *synthesizeExpressiveStreamImpl(
     eligibility.endpoint.host === "local-cached" &&
     hooks.localGpuBackend !== null;
   if (useLocalCached && hooks.localGpuBackend) {
+    if (hooks.meanwhile?.speaks(language, clean)) {
+      for await (const chunk of streamFromFallbackImpl(
+        hooks.fallbackBackend,
+        hooks.stripTags,
+        clean,
+        language,
+        prosody,
+        context,
+      )) {
+        hooks.meanwhile.noteSpoken(chunk.samples.length, chunk.sampleRate);
+        yield chunk;
+      }
+      return;
+    }
     const started = hooks.now();
     let yieldedLocal = 0;
     try {

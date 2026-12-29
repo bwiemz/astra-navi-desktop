@@ -13,6 +13,7 @@ import type {
   VoiceBackend,
   VoiceBackendKind,
 } from "./backend.ts";
+import { latinToSay } from "./speechText.ts";
 
 const LINUX_ESPEAK_CANDIDATES = [
   "/usr/bin/espeak-ng",
@@ -536,6 +537,10 @@ export class OsSpeechVoice implements VoiceBackend {
     return language === "en" || language === "ja" || language === "zh";
   }
 
+  readsOnlyLatin(language: LanguageCode): boolean {
+    return language !== "ja" && language !== "zh";
+  }
+
   modelsMissing(): readonly never[] {
     return [];
   }
@@ -563,7 +568,7 @@ export class OsSpeechVoice implements VoiceBackend {
     if (this.disposed) {
       throw new Error("OsSpeechVoice has been disposed.");
     }
-    const clean = sentence.replace(/\0/g, " ").trim();
+    const clean = (this.readsOnlyLatin(language) ? latinToSay(sentence) : sentence).replace(/\0/g, " ").trim();
     if (!clean) {
       return { samples: new Float32Array(0), sampleRate: 22_050 };
     }

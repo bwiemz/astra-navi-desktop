@@ -1128,10 +1128,22 @@ export class Station {
     }
     this.voiceStreamServer.dropDevice(id, "revoked", VOICE_WS_CLOSE_UNAUTHORIZED);
     this.continuityHubInstance.dropDevice(id, "revoked");
-    await this.account.forgetDevice(id);
-    if (this.stored.length === before) return;
-    await this.saveDevices();
-    this.deps.onDevicesChanged?.();
+    const notSaved = await this.saveWithout(id, this.stored.length !== before);
+    if (notSaved) throw notSaved.reason;
+  }
+
+  /**
+   * Ends the sessions and the unlock key of a device that is no longer in the list, and writes both
+   * files. Each is written whatever becomes of the other: with a key that could not be saved, the
+   * pairing of a lost phone would otherwise still be on the disk and count again after a restart.
+   */
+  private async saveWithout(deviceId: string, wasPaired: boolean): Promise<PromiseRejectedResult | undefined> {
+    const saves = await Promise.allSettled([
+      this.account.forgetDevice(deviceId),
+      ...(wasPaired ? [this.saveDevices()] : []),
+    ]);
+    if (wasPaired) this.deps.onDevicesChanged?.();
+    return saves.find((save) => save.status === "rejected");
   }
 
   /**
@@ -1169,16 +1181,11 @@ export class Station {
     );
     this.continuityHubInstance.dropDevice(deviceId, "revoked");
 
-    // 2. Purge all StationAccount sessions + biometric unlock keys for this device.
-    await this.account.forgetDevice(deviceId);
+    // 2. Purge all StationAccount sessions + biometric unlock keys for this device (at once, in
+    //    memory), persist both removals and notify local listeners.
+    const notSaved = await this.saveWithout(deviceId, existed);
 
-    // 3. Persist removed credential and notify local listeners.
-    if (existed) {
-      await this.saveDevices();
-      this.deps.onDevicesChanged?.();
-    }
-
-    // 4. Invoke optional revocation gossip hook (never rolls back local revocation on failure).
+    // 3. Invoke optional revocation gossip hook (never rolls back local revocation on failure).
     let hookNotified = false;
     if (this.deps.onDeviceRevoked) {
       try {
@@ -1193,6 +1200,8 @@ export class Station {
         console.warn("[station] onDeviceRevoked hook failed:", error);
       }
     }
+    // Told last: her other PCs refuse the device by now, and this one does until it is restarted.
+    if (notSaved) throw notSaved.reason;
 
     return {
       ok: true,

@@ -62,6 +62,7 @@ interface Header {
 interface Server {
   child: ChildProcess;
   ready: Promise<void>;
+  loaded: boolean;
   waiting: Map<number, Waiting>;
   buffered: Buffer;
   header: Header | null;
@@ -125,6 +126,10 @@ export class FullVoice implements VoiceBackend {
     if (this.options.modelDir && existsSync(this.options.modelDir)) return [];
     const mayDownload = (this.options.mayDownload ?? NEVER_DOWNLOAD)("qwenTts");
     return mayDownload || helperModelOnDisk("qwenTts", this.options.modelCache) ? [] : ["qwenTts"];
+  }
+
+  isLoaded(): boolean {
+    return this.server?.loaded === true;
   }
 
   async warm(): Promise<void> {
@@ -270,6 +275,7 @@ export class FullVoice implements VoiceBackend {
     const server: Server = {
       child,
       ready,
+      loaded: false,
       waiting: new Map(),
       buffered: Buffer.alloc(0),
       header: null,
@@ -319,6 +325,7 @@ export class FullVoice implements VoiceBackend {
         }
         server.buffered = server.buffered.subarray(end + 1);
         if (header.ready !== undefined) {
+          server.loaded = header.ready;
           settle(
             header.ready
               ? null

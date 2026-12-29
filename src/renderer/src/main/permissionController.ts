@@ -637,6 +637,11 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (isAnswerButton(event.target)) permissionButtonFocusedAt = performance.now();
   });
   permissionCard.addEventListener("keydown", (event) => {
+    // A key held down from before must not run on into an answer.
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      return;
+    }
     if (isAnswerButton(event.target) && (event.key === "Enter" || event.key === " ")) {
       lastPermissionKey = event.key;
       window.setTimeout(() => {

@@ -167,7 +167,7 @@ describe("Tier 5 Adversarial — GAP-7A..7D Off-Machine Screening & Policy Wirin
         const body = Buffer.concat(chunks).toString("utf8");
         cloudBodies.push(body);
         res.writeHead(200, { "content-type": "application/json" });
-        const replyText = body.includes('"max_tokens":900')
+        const replyText = body.includes("quarantined data-extraction reader")
           ? JSON.stringify({
               summary: "Benign quarantined summary",
               keyPoints: [],

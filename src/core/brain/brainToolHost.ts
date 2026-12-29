@@ -53,6 +53,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     policy: () => ({
       workspace: deps.environment.workspace,
       home: deps.environment.home,
+      ...(deps.environment.folders ? { folders: deps.environment.folders } : {}),
       isKnownAddress: (url) => brain.knownAddresses.has(normalizeKnownAddressKey(url)),
       readOutsideText: brain.readOutsideText,
       ...(brain.readOutsideText ? { onlyLocalReadOnlyOutsideText: !brain.externalOutsideText } : {}),

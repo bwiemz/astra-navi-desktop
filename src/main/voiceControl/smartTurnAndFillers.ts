@@ -126,6 +126,7 @@ export function createFillerAndWordPlayer(deps: FillerAndWordPlayerDeps) {
   let lastVoicedFillerAtMs = Number.NEGATIVE_INFINITY;
   let activeFillerEndMs = 0;
   let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
+  let fillersFit = true;
   /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
   let listenChunkId = 0;
   /** The newest Listen clip's window and the forms of its word, as echo words. One at a time. */
@@ -168,7 +169,13 @@ export function createFillerAndWordPlayer(deps: FillerAndWordPlayerDeps) {
     return true;
   }
 
+  /** Her fillers were made in the language she is set to. Before an answer in another one she says none. */
+  function fitFillersTo(otherLanguage: boolean): void {
+    fillersFit = !otherLanguage;
+  }
+
   function playVoicedFiller(kind: VoicedFillerKind): boolean {
+    if (!fillersFit && kind === "activity-voiced") return false;
     if (deps.isVoiceMuted()) return false;
     if (deps.getCallHushingSignalState().active && !deps.isExplicitPushToTalk()) return false;
     if (deps.config.value.voice.speak === "never") return false;
@@ -254,6 +261,7 @@ export function createFillerAndWordPlayer(deps: FillerAndWordPlayerDeps) {
   }
 
   return {
+    fitFillersTo,
     cancelVoicedActivityFiller,
     playMicroFiller,
     playVoicedFiller,

@@ -1,6 +1,6 @@
 import { classifyToolSequenceRole } from "../riskRules.ts";
 import { withoutSecrets } from "../secrets.ts";
-import { isReadOnlyCommand, mayPrintOutsideText } from "../shell.ts";
+import { isReadOnlyCommand, mayPrintOutsideText, toldNothingFromOutside } from "../shell.ts";
 import {
   createTrustedSystemLabel,
   createUntrustedLabel,
@@ -181,7 +181,9 @@ export function labelToolResultImpl(
   }
   if (toolName === "run_command") {
     const cmd = getArgString(args, "command");
-    if (mayPrintOutsideText(cmd)) {
+    // The answer as `run_command` writes it when nothing was printed.
+    const wasSilent = resultPreview.startsWith("Exit code 0 (success).\n(no output)") && toldNothingFromOutside(cmd, 0, "");
+    if (mayPrintOutsideText(cmd) && !wasSilent) {
       return createUntrustedLabel(
         isReadOnlyCommand(cmd) ? "run_command" : "run_command_external",
         resultHasSecret ? "secret_credential" : "public",

@@ -133,11 +133,11 @@ export async function checkDiskSpaceFor(
   const { modelsDir } = host.getOptions();
   const chosen = await resolveModelForSetup(host, choice);
   const alreadyDownloaded = await isDownloaded(chosen);
-  const needed = alreadyDownloaded
-    ? 0
-    : await stillToFetch(chosen.path, chosen.download?.sizeBytes ?? 0);
+  const whole = chosen.download?.sizeBytes ?? 0;
+  const needed = alreadyDownloaded ? 0 : await stillToFetch(chosen.path, whole);
   const disk = await probeDiskSpace(modelsDir, needed);
-  return { ...disk, label: chosen.label, alreadyDownloaded };
+  const isPartHere = needed > 0 && needed < whole;
+  return { ...disk, label: chosen.label, alreadyDownloaded, ...(isPartHere ? { leftToFetch: needed } : {}) };
 }
 
 /** How fast it comes in lately, so that a break does not count for the rest of the download. */

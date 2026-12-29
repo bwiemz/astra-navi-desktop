@@ -50,6 +50,7 @@ import type {
   RequestSummary,
 } from "../permissions.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
+import type { TalkFiles } from "../talkFiles.ts";
 import type { QuarantinedReader } from "../quarantinedReader.ts";
 import type {
   PermissionRiskLevel,
@@ -604,6 +605,8 @@ export interface TurnRunContext {
   probeEscalated: boolean;
   whiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null;
   turnReceipts: VerifiedToolReceipt[];
+  /** The files of the talk before this turn. */
+  earlierFiles: TalkFiles | undefined;
   /** Receipts of `message.earlierCalls`, for a second go at the same request. */
   earlierReceipts: VerifiedToolReceipt[];
 

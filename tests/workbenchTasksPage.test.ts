@@ -112,6 +112,7 @@ interface ListModule {
 }
 interface PageModule {
   showOpenQuestion(host: HTMLElementLike): void;
+  openNewTask(host: HTMLElementLike): void;
   renderMissionsPanel(
     host: HTMLElementLike,
     tasks: readonly MissionDagView[],
@@ -249,6 +250,29 @@ describe("the Tasks page", () => {
     expect(shownTitle()).toBe("Task later");
   });
 
+  it("brings the form for a new task into sight with its button, and what he chose below a long list", async () => {
+    const { openNewTask } = await rendererModule<PageModule>("mission-control/missions.ts");
+    const storage = { sealedFile: "", persisted: true, sealedBytes: 0, missionCount: 0, totalSideEffectsLogged: 0, totalIdempotencyKeys: 0 };
+    const lookaheadCalibration = { rollingBrierScore: null, sampleCount: 0, windowSize: 20, threshold: 0.25, pruningAutoDisabled: false, disableReason: null, calibrationConfidence: 1 };
+    const onNewTask = vi.fn();
+    await draw([task("one"), task("two")], {
+      durableHtn: { vaultLocked: false, handsOff: false, storage, missions: [], lookaheadCalibration, lastLookaheadPreview: null, lastSelfTestSummary: null, lastUpdatedAtMs: 0 },
+      durableHtnActions: { createMission: vi.fn() },
+      onNewTask,
+    });
+    const scrolls = noteScrolls(page);
+    openNewTask(page.root);
+    // The field comes last: where not both fit, that is what he sees.
+    expect(scrolls).toEqual(["task-pane", "btn btn-main", "input"]);
+    expect(page.win.document.activeElement?.tagName).toBe("TEXTAREA");
+    expect(onNewTask).toHaveBeenCalledTimes(1);
+
+    scrolls.length = 0;
+    page.root.querySelectorAll(".task")[1]?.click();
+    expect(scrolls).toEqual(["task-pane"]);
+    expect(onNewTask).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps what he reads, his place and the same elements while updates arrive", async () => {
     const screen = watchTheScreen();
     await draw([task("one"), asking("two")]);
@@ -348,6 +372,7 @@ describe("the Tasks page", () => {
     expect(seen, "an update moves nothing").toHaveLength(1);
 
     page.root.querySelectorAll(".task")[1]?.click();
+    expect(seen.splice(1), "what he chose").toEqual(["task-pane"]);
     await draw([asking("one"), asking("two")]);
     expect(shownTitle()).toBe("Task one");
     expect(seen, "nor does a question that comes while he reads").toHaveLength(1);
@@ -356,6 +381,8 @@ describe("the Tasks page", () => {
     const { showOpenQuestion } = await rendererModule<PageModule>("mission-control/missions.ts");
     showOpenQuestion(page.root);
     expect(seen).toHaveLength(2);
+    page.root.querySelectorAll(".task")[1]?.click();
+    expect(seen.slice(2).map((name) => name.split(" ")[0]), "the question after the page").toEqual(["task-pane", "question"]);
   });
 
   it("offers to go back wherever that does something, and says what it does", async () => {

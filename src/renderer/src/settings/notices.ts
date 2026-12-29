@@ -4,7 +4,8 @@ import { bridge, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts"
 /**
  * What stands above every page until it is settled: memories that are locked, a careful start,
  * damaged files, a key to keep, a download. Only the most urgent one is open; the rest wait
- * behind one button. Their order is the order in `settings.html`.
+ * behind one button, but for the download: its bar and its Pause are looked for while it runs.
+ * Their order is the order in `settings.html`.
  */
 
 let allOpen = false;
@@ -14,14 +15,15 @@ export function arrangeNotices(): void {
   const active = [...element("notices").querySelectorAll<HTMLElement>(".banner")].filter(
     (notice) => notice.parentElement?.id === "notices" && !notice.hidden,
   );
-  if (active.length < 2) allOpen = false;
-  active.forEach((notice, at) => notice.classList.toggle("notice-later", at > 0 && !allOpen));
+  const later = active.filter((notice, at) => at > 0 && notice.id !== "download-banner");
+  if (later.length === 0) allOpen = false;
+  for (const notice of active) notice.classList.toggle("notice-later", later.includes(notice) && !allOpen);
   const more = element<HTMLButtonElement>("notices-more");
-  more.hidden = active.length < 2;
+  more.hidden = later.length === 0;
   more.setAttribute("aria-expanded", String(allOpen));
   more.textContent = allOpen
     ? "Show only the first"
-    : `${active.length - 1} more ${active.length === 2 ? "thing" : "things"} to know`;
+    : `${later.length} more ${later.length === 1 ? "thing" : "things"} to know`;
 }
 
 function showLocked(view: SettingsView): void {

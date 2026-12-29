@@ -31,6 +31,7 @@ import {
 import { loadKokoro } from "./kokoroProcess.ts";
 import { SpeechPace } from "./speechCuts.ts";
 import { pauseAfterMs, trimSilence } from "./speechEdges.ts";
+import { latinToSay } from "./speechText.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 export type { KokoroLikeEngine, KokoroQuantization } from "./kokoroModel.ts";
@@ -281,6 +282,10 @@ export class OnnxVoice implements VoiceBackend {
     );
   }
 
+  readsOnlyLatin(language: LanguageCode): boolean {
+    return language !== "ja" && language !== "zh";
+  }
+
   /** True when the ONNX session is already loaded or shared in memory (hot worker reuse). */
   isWarm(): boolean {
     return this.engine !== null || (this.usesSharedEngine && SHARED_KOKORO_ENGINES.has(this.cacheKey));
@@ -355,7 +360,8 @@ export class OnnxVoice implements VoiceBackend {
         `${this.label} does not bundle voices for "${language}"; route JA/ZH to Qwen3StreamingTtsBackend or FullVoice.`,
       );
     }
-    const uncut = splitStreamingClauses(sentence, { firstClauseEarly: false });
+    const toSay = this.readsOnlyLatin(language) ? latinToSay(sentence) : sentence;
+    const uncut = splitStreamingClauses(toSay, { firstClauseEarly: false });
     if (uncut.length === 0) return;
     this.synthesizing = true;
     const pool = this.resolveOnnxPool();
@@ -363,7 +369,7 @@ export class OnnxVoice implements VoiceBackend {
       const tts = await this.getEngine();
       // Asked only now: loading takes time, and what she still has to say runs out meanwhile.
       const clauses = runsOutBefore(tts, uncut[0] ?? "", context)
-        ? splitStreamingClauses(sentence)
+        ? splitStreamingClauses(toSay)
         : uncut;
       const runGenerate = async (
         clause: string,

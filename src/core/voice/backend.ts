@@ -65,8 +65,18 @@ export interface VoiceBackend {
   /** True when the primary path uses GPU VRAM (local or LAN). */
   readonly isGpuBacked?: boolean;
   supports(language: LanguageCode): boolean;
-  /** Loads whatever is needed ahead of time, so the first sentence is not delayed. */
-  warm(): Promise<void>;
+  /**
+   * True for a voice that knows no other letters than Latin ones. Others it would call by their
+   * kind: "Chinese letter, Japanese letter, …", many seconds for one sentence.
+   */
+  readsOnlyLatin?(language: LanguageCode): boolean;
+  /**
+   * Loads whatever is needed ahead of time, so the first sentence is not delayed. With
+   * `primeInference` a voice that is slower the first time it speaks also gets that over with.
+   */
+  warm(options?: { primeInference?: boolean }): Promise<void>;
+  /** Whether it could speak at once. Only a voice that takes long to load says so. */
+  isLoaded?(): boolean;
   synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio>;
   /**
    * Optional clause-by-clause or PCM-chunk streaming synthesis so the first audio starts

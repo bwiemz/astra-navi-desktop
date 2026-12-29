@@ -36,8 +36,10 @@ import {
 import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
+import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { backedByItsWords, GUARD_LINES } from "./runtimeTruth/receiptMatching.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
+import type { TalkFiles } from "./talkFiles.ts";
 import type { TracedCall } from "./trace.ts";
 import {
   globalUnifiedActionVerificationAudit,
@@ -611,6 +613,8 @@ export interface HeldStreamVerificationInput {
   readonly existingReplyText: string;
   /** What he said, this time and before. A request in it is no evidence that anything is so. */
   readonly hisMessages?: readonly string[];
+  /** The files of the talk before this turn. */
+  readonly earlierFiles?: TalkFiles;
   /** Optional already-emitted leading prefix of a mid-sentence escalation (read-only verification context). */
   readonly escalatedSentencePrefix?: string;
 }
@@ -719,7 +723,9 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
   const spanOptions = {
     request: input.userMessage,
     shownBefore,
+    evidence: evidenceForVerify,
     ...(input.hisMessages ? { hisMessages: input.hisMessages } : {}),
+    ...(input.earlierFiles ? { earlierFiles: input.earlierFiles } : {}),
   };
   const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(
     (r, idx) =>
@@ -733,7 +739,10 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
   if (effectiveTracedCalls.length > 0) {
     const preLedger = OutcomeLedger.fromTracedCalls(effectiveTracedCalls);
     const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger, {
-      backed: (clause) => backedByItsWords(clause, effectiveTurnReceipts),
+      backed: (clause) =>
+        backedByItsWords(clause, effectiveTurnReceipts) ||
+        (input.earlierFiles !== undefined &&
+          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify })),
     });
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)
@@ -875,6 +884,7 @@ export async function verifyEmittedStreamTail(input: {
   readonly evidenceText: string;
   readonly request?: string;
   readonly hisMessages?: readonly string[];
+  readonly earlierFiles?: TalkFiles;
 }): Promise<EmittedTailVerificationResult> {
   if (input.replyText.trim().length === 0) {
     return {
@@ -885,8 +895,8 @@ export async function verifyEmittedStreamTail(input: {
       verifierCalls: 0,
     };
   }
-  const { priorReadReceipts, request, hisMessages } = input;
-  const spanOptions = { priorReadReceipts, request, hisMessages };
+  const { priorReadReceipts, request, hisMessages, earlierFiles } = input;
+  const spanOptions = { priorReadReceipts, request, hisMessages, earlierFiles };
   const zeroSpan = input.activeOnnxVerifier
     ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, spanOptions)
     : input.preFlushVerifier.verifySync(input.replyText, [], spanOptions);

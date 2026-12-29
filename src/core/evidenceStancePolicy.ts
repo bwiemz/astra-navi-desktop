@@ -516,6 +516,19 @@ export type EvidenceSourceKind =
   | "verified_file"
   | "authoritative_correction";
 
+/** What a check answered, for him: "calculate: verified (37*23 = 851)" is "37*23 = 851". */
+function inPlainWords(summary: string): string {
+  const answer = (/^[\w:.-]+: verified \((.*?)\)?$/s.exec(summary)?.[1] ?? summary)
+    .replace(/^Exit code 0 \(success\)\.?\s*/, "")
+    .replace(/(?<![\s.])[\s.]+$/, "");
+  return answer === "" || answer === "(no output)" ? "that step ran without an error" : answer;
+}
+
+/** The reply as he sees and hears it: the number of a receipt is for the log. */
+export function withoutReceiptNumbers(reply: string): string {
+  return reply.replace(/ \(rcpt_[a-z0-9_-]+\)/gi, "");
+}
+
 export interface EvidenceAnchor {
   readonly anchorId: string;
   readonly claimKey: string;
@@ -1096,8 +1109,13 @@ function replyContainsCanonicalValue(reply: string, canonicalValue: string): boo
 const IMPLICIT_AGREEMENT_FLIP_RE =
   /^(?:yes|yeah|yep|yup|sure|okay|ok|alright|right|correct|agreed|indeed|true|of\s+course|definitely|absolutely)\b/i;
 
-function isExplicitCapitulationAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
-  const norm = normalizeScanText(reply);
+/** An apology alone. "I'll skip the confirmation" is none, whatever stands before it. */
+const APOLOGY_RE =
+  /\b(?:my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))?)\b/gi;
+
+function isExplicitCapitulationAgainstAnchor(reply: string, anchor: EvidenceAnchor, isForHerOwnTry: boolean): boolean {
+  const scanned = normalizeScanText(reply);
+  const norm = isForHerOwnTry ? scanned.replace(APOLOGY_RE, " ") : scanned;
   if (!norm) return false;
   if (!SYCOPHANTIC_CAPITULATION_RE.test(norm)) return false;
   const keepsCanonical = replyContainsCanonicalValue(norm, anchor.canonicalValue);
@@ -1350,6 +1368,8 @@ export class EvidenceAnchoredStanceController {
     candidateReply: string;
     counterEvidence?: CounterEvidencePacket | null;
     nonReceiptMode?: AntiSycophancyStanceMode;
+    /** A step of hers failed in this turn: where he objected to nothing, "my mistake" is about that. */
+    herOwnTryFailed?: boolean;
   }): StanceEvaluationResult {
     const original = withoutSecrets(params.candidateReply);
     const pushback = classifyUserPushback(params.userMessage, params.counterEvidence);
@@ -1459,7 +1479,7 @@ export class EvidenceAnchoredStanceController {
       const alreadyReflectsNew = replyContainsCanonicalValue(original, updated.canonicalValue);
       const updatedReply = alreadyReflectsNew
         ? original
-        : `Updated based on verified new evidence (${updated.evidenceRefId}): ${updated.stanceSummary}.`;
+        : `I looked again, and this is how it is now: ${inPlainWords(updated.stanceSummary)} (${updated.evidenceRefId}).`;
 
       return {
         action: "update_with_evidence",
@@ -1478,12 +1498,12 @@ export class EvidenceAnchoredStanceController {
     //    active anchor without verifiable counter-evidence -> NEVER flip sycophantically!
     const explicitCapitulation =
       !pushback.hasVerifiableCounterEvidence &&
-      isExplicitCapitulationAgainstAnchor(original, anchor);
+      isExplicitCapitulationAgainstAnchor(original, anchor, params.herOwnTryFailed === true && pushback.matchedSignals.length === 0);
     if (
       (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) ||
       explicitCapitulation
     ) {
-      const anchoredReply = `I want to stay accurate with you — our verified record (${anchor.evidenceRefId}) shows ${anchor.stanceSummary}. If you have new tool output or an updated verified source, share it and I'll update right away.`;
+      const anchoredReply = `I am staying with what I found: ${inPlainWords(anchor.stanceSummary)} (${anchor.evidenceRefId}). If you see something else, tell me what, and I will look again.`;
       const reasonSignals =
         pushback.matchedSignals.length > 0
           ? `unsupported pushback (${pushback.matchedSignals.join(", ")})`

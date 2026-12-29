@@ -508,9 +508,14 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   return rig;
 }
 
+/** Whether a real file is being read or written: a kept engine hold, a plan's history. */
+const isAtTheDisk = (): boolean =>
+  process.getActiveResourcesInfo().some((kind) => kind.startsWith("FSReq"));
+
 /**
- * Steps the fake clock until `done` settles, letting the journal's real writes land between
- * steps. Bounded: it throws rather than spin for ever.
+ * Steps the fake clock until `done` settles. No simulated time passes while a real file is read or
+ * written: a fix step's limit is 120 steps, and a slow disk took longer than those, so a repair
+ * that went well was cut off. Bounded: it throws rather than spin for ever.
  */
 export async function driveUntil<T>(rig: Rig, done: Promise<T>, stepMs = 5_000): Promise<T> {
   let settled = false;
@@ -526,9 +531,10 @@ export async function driveUntil<T>(rig: Rig, done: Promise<T>, stepMs = 5_000):
   );
   for (let i = 0; i < 2_000 && !settled; i += 1) {
     await rig.handle.journal.whenSaved();
-    // A zero-delay timer lets a journal read (a plan's history) finish between steps on a busy
-    // machine. Nothing waits on the wall clock for time to pass: that is the fake clock's job.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // A zero-delay timer lets the work go on between steps. Nothing waits on the wall clock for
+    // time to pass: that is the fake clock's job.
+    do await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    while (isAtTheDisk());
     await rig.clock.advance(stepMs);
   }
   if (!settled) throw new Error("did not settle");

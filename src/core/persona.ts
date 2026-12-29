@@ -6,6 +6,7 @@ import { SCREEN_MARK } from "./watch.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import { LANGUAGES, type LanguageCode } from "./languages.ts";
 import { sanitizePersonaText } from "./personaCard.ts";
+import { foldersInWords } from "./usualFolders.ts";
 
 /** Marks a message that was spoken aloud rather than typed. */
 export const VOICE_MARK = "[voice]";
@@ -593,7 +594,7 @@ ${agencyModeDirective && agencyModeDirective.trim().length > 0 ? `${agencyModeDi
       : `OS login: ${env.userName}, home folder ${env.home} (do not use "${env.userName}" as a title or form of address)`
     : `User: ${env.userName}, home folder ${env.home}`
 }
-- System: ${env.osName}, ${env.desktop} (this PC; if saved notes describe a workstation or other machine, answer from the newest note directly without running commands)
+${env.folders && foldersInWords(env.folders) ? `- ${userPossessiveCap} folders on it: ${foldersInWords(env.folders)}\n` : ""}- System: ${env.osName}, ${env.desktop} (this PC; if saved notes describe a workstation or other machine, answer from the newest note directly without running commands)
 - Your own folder for files you make: ${ownFolder(env)}
 - Today is ${today}
 - This is day ${daysTogether} since you came aboard this PC. On a round-number day (7, 30, 100, 365) you may mention it, once.`;

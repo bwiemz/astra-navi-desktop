@@ -258,6 +258,8 @@ export interface SettingsView {
   voices: string[];
   /** The designed voices have been set up on this computer. */
   designedVoicesReady: boolean;
+  /** A designed voice is chosen, but her graphics card is too small for it: the light one speaks. */
+  designedVoiceTooLarge?: boolean;
   /** Optional >= 16 GB local / pinned-LAN Expressive GPU Voice settings (write-only token never returned). */
   expressiveGpuTts?: ExpressiveGpuTtsSettingsView;
   speed: number;
@@ -1923,6 +1925,8 @@ export interface DiskSpaceCheckView {
   enough: boolean;
   label: string;
   alreadyDownloaded: boolean;
+  /** What is still to be fetched, where a download that was given up left a part of it here. */
+  leftToFetch?: number;
 }
 
 /** One pairing code, as it is typed and as the two QR codes that carry it. */

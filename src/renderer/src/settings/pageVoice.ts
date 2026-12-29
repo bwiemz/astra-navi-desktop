@@ -4,7 +4,7 @@ import type { SettingsView } from "../../../shared/settings.ts";
 import {
   speakingVoice,
   voiceChoices,
-  voiceLanguageNote,
+  voiceNotes,
   voiceSetting,
 } from "../../../shared/voiceNames.ts";
 import { bridge, element, fill } from "./dom.ts";
@@ -73,7 +73,7 @@ export const buildVoice: BuildPage = (page) => {
     fill(element<HTMLSelectElement>("voice"), voiceChoices(view), voice);
     const language = view.languages.find(({ code }) => code === view.language);
     element("voice-note").textContent = [
-      language ? voiceLanguageNote(voice, language) : "",
+      ...voiceNotes(view, language),
       view.designedVoicesReady
         ? "She says a line in it when you choose one."
         : 'More voices are an extra download. You find them in "Run set-up again".',

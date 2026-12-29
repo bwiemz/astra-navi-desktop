@@ -24,9 +24,9 @@ const ECHOED_APP_MARKER_GLOBAL_RE = new RegExp(
   String.raw`\[(?:ship's clock|on screen|your notes|event|voice|from another device)\]|${PROVENANCE_BADGE_ECHO_SOURCE}`,
   "gi",
 );
-/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. */
+/** Hallucinated trailing next-turn continuation starting with a speaker label + internal app marker. One line break and `\s*` hold all further ones. */
 const ECHOED_NEXT_TURN_BLOCK_RE =
-  /(?:\r?\n)+\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
+  /\r?\n\s*(?:(?:captain|user|owner)\s*:?\s*)?\[(?:ship's clock|on screen|your notes|event|voice|from another device)\][\s\S]*$/i;
 
 /** True when a model reply accidentally echoes one of the app's own internal line markers. */
 export function hasEchoedAppMarker(text: string): boolean {
@@ -48,6 +48,45 @@ export function stripEchoedAppMarkers(text: string): string {
     .replace(/\n[ \t]+/g, "\n")
     .trim();
   return cleaned;
+}
+
+const OTHER_LETTERS_RE = /(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}/gu;
+const OTHER_SCRIPT_RUN_RE = /(?:(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}|[\u3000-\u303f\u30fb\u30fc\uff00-\uffef])+/gu;
+
+/**
+ * What a voice that knows only Latin letters can say of a sentence: a word in other letters is left
+ * out, and a sentence that is mostly in them is not said at all. It is there to be read.
+ */
+export function latinToSay(sentence: string): string {
+  const others = sentence.match(OTHER_LETTERS_RE)?.length ?? 0;
+  if (others === 0) return sentence;
+  const latin = sentence.match(/[\p{Script=Latin}\p{Script=Greek}]/gu)?.length ?? 0;
+  // One such letter says about as much as two Latin ones.
+  if (others * 2 >= latin) return "";
+  return sentence
+    .replace(OTHER_SCRIPT_RUN_RE, " ")
+    .replace(/[(["'“‘«][ \t]*[)\]"'”’»]/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/ (?=[.,;:!?])/g, "")
+    .trim();
+}
+
+const KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const HAN_KANA_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+
+export function hasKana(text: string): boolean {
+  return KANA_RE.test(text);
+}
+
+/**
+ * The language a voice is told for a sentence. Told "English" for a Japanese one, the designed voice
+ * made sounds that nobody understands. Kanji alone are Japanese beside a sentence with kana.
+ */
+export function languageToSay(sentence: string, set: LanguageCode, besideKana: boolean): LanguageCode {
+  const eastern = sentence.match(HAN_KANA_RE)?.length ?? 0;
+  const latin = sentence.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  if (eastern === 0 || eastern * 2 < latin) return set;
+  return besideKana || hasKana(sentence) || set === "ja" ? "ja" : "zh";
 }
 
 /**

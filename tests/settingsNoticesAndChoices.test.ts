@@ -1,6 +1,7 @@
 import type { Element } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GAMING_PC } from "./helpers/gamingPcHardware.ts";
+import { NO_BRAIN_DOWNLOAD } from "../src/shared/brainDownload.ts";
 import {
   openSettingsPage,
   type SettingsPage,
@@ -66,6 +67,15 @@ describe("Settings: what stands above every page", () => {
     expect(settings.byId("notices-more").getAttribute("aria-expanded")).toBe("true");
     settings.click("notices-more");
     expect(inSight()).toEqual(["safe-mode-banner"]);
+
+    // A download that runs stays in sight below it: its Pause is looked for.
+    const coming = { ...NO_BRAIN_DOWNLOAD, tier: "standard", state: "downloading", received: 1e9, total: 5.7e9 } as const;
+    settings.push("settings:download-progress", coming);
+    await settings.settle();
+    expect(inSight()).toEqual(["safe-mode-banner", "download-banner"]);
+    expect(settings.text("notices-more")).toBe("1 more thing to know");
+    settings.push("settings:download-progress", { ...NO_BRAIN_DOWNLOAD, tier: "auto" });
+    await settings.settle();
 
     // They stand above every page, and go once they are settled.
     settings.click("cc-tab-memory");

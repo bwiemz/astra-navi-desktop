@@ -873,6 +873,7 @@ export class DesktopDuplexSpeechChannel {
         return base.isGpuBacked;
       },
       supports: (language) => base.supports(language),
+      readsOnlyLatin: (language) => base.readsOnlyLatin?.(language) === true,
       warm: () => base.warm(),
       synthesize: (sentence, language) => runDuplexSynthesize(sentence, language),
       rest: () => base.rest(),

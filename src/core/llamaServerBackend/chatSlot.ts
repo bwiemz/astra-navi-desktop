@@ -112,7 +112,7 @@ export class ChatSlot {
   roomBeside(conn: RunningConnection): number | null {
     return conn.parallelSlots < 2 || !conn.kvUnified || this.held === null
       ? null
-      : conn.contextSize - this.held.tokens;
+      : (conn.sharedCells ?? conn.contextSize) - this.held.tokens;
   }
 
   /**

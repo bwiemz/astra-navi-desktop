@@ -49,6 +49,7 @@ import type {
   SmartTurnV3EndpointDetector,
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
+import { ExpressiveGpuTtsBackend } from "../core/voice/expressiveGpuTts.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
@@ -546,8 +547,30 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (out.type === "state" && out.state === "hearing" && out.forHer === true)
     ) {
       deps.onSpeechForHer?.();
+      if (deps.config.value.voice.speak !== "never") wakeVoice();
     }
     deps.sendToWindow("voice:event", out);
+  }
+
+  // Put away after a quiet while, the light voice takes about a second to come back, a designed one
+  // about twenty. Of that it saves what passes until the first words are there: nothing for an
+  // answer that comes at once, all of it for one that is thought about. In a game it waits until it
+  // is needed.
+  function wakeVoice(): void {
+    const voice = voiceBackend;
+    if (!voice?.supports(deps.config.value.language) || voiceMuted) return;
+    if (gameModeActive || deps.isGameModeActive?.() === true) return;
+    let woken: Promise<void> | undefined;
+    if (voice instanceof ExpressiveGpuTtsBackend) woken = voice.wake();
+    else if (voice instanceof OnnxVoice) woken = voice.warm({ primeInference: true });
+    // One that does not load is told of by the sentence that needs it.
+    void woken?.catch(() => undefined);
+  }
+
+  /** He is about to write to her. Only then is it known that she will speak the answer. */
+  function messageComing(): void {
+    const { voice, handsOff } = deps.config.value;
+    if (voice.speak === "always" && handsOff !== true) wakeVoice();
   }
 
   /**
@@ -606,6 +629,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     playMicroFiller,
     playVoicedFiller,
     scheduleVoicedActivityFiller,
+    fitFillersTo,
     isListenEcho,
     sayWord,
   } = fillerPlayer;
@@ -1175,7 +1199,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Eagerly warm & prime Kokoro-82M CPU ONNX inference once listening turns on so the first
     // spoken clause avoids cold ONNX Runtime JIT graph compile latency (zero boot-time cost!).
     const warmVoice = (
-      voiceBackend instanceof OnnxVoice && voiceBackend.modelsMissing().length === 0
+      (voiceBackend instanceof OnnxVoice || voiceBackend instanceof ExpressiveGpuTtsBackend) &&
+        voiceBackend.modelsMissing().length === 0
         ? voiceBackend.warm({ primeInference: true })
         : speaker.warm()
     ).catch((error: unknown) => {
@@ -1632,6 +1657,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           replyWasInitiated = on;
         },
         scheduleVoicedActivityFiller,
+        fitFillersTo,
         cancelVoicedActivityFiller,
         flushBusPendingReplyText,
         resetBusTextBuffers,
@@ -1643,16 +1669,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         takeBusReplyText,
-        // Put away after a quiet while, the light voice takes about a second to come back. Of that
-        // it saves what passes until the first words are there: nothing for an answer that comes
-        // at once, all of it for one that is thought about. In a game it waits until it is needed.
-        wakeVoice: () => {
-          const voice = voiceBackend;
-          if (!(voice instanceof OnnxVoice) || !voice.supports(deps.config.value.language)) return;
-          if (gameModeActive || deps.isGameModeActive?.() === true) return;
-          // One that does not load is told of by the sentence that needs it.
-          void voice.warm({ primeInference: true }).catch(() => undefined);
-        },
+        wakeVoice,
         beginDuplexSpeechTurn: (turnId) => {
           desktopDuplexChannel.beginReplyTurn(turnId);
           // Connect live verified incremental speech queue through `ReceiptBoundUtteranceBus`
@@ -1865,6 +1882,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     lastBargeIn: () => lastBargeInSnapshot,
     captureSpatialForTurn,
     beginShutdown,
+    messageComing,
     releaseIdleMemory,
     yieldForGame,
     resumeAfterGame,

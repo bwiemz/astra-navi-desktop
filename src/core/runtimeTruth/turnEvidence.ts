@@ -161,6 +161,46 @@ function isAdvice(sentence: string): boolean {
   return !after.some((part) => SAYS_OF_HIS_THINGS_RE.test(part) || SAYS_OF_THE_THINGS_RE.test(part));
 }
 
+/** "You want it with no folder in front": his wish, which stands in his message. */
+const TELLS_HIS_WISH_RE = /^(?:(?:captain|but|so|and|now)[, ]+){0,2}you(?:'re|\s+are)?\s+(?:want|wanted|asked|asking|said|meant|told\s+me)\b/i;
+/** "Use the whole path and I'll do it", "Say the word and Astra saves it there instead." */
+const BEGINS_AN_OFFER_RE = /^(?:(?:captain|but|so|then|now|just|please)[, ]+){0,2}(?:use|give|say|tell|pass|name|pick|choose|send|try|call|let)\b/i;
+const AND_I_WILL_RE = /\b(?:and|then|so)\s+(?:i|astra)(?:'ll|\s+(?:will|can|shall)|\s+\p{L}+s)\b/iu;
+
+/** Words on a call that failed which say what he wants or what would help, and nothing of what was done. */
+export function isWishOrOffer(sentence: string): boolean {
+  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ)).trim();
+  return TELLS_HIS_WISH_RE.test(read) || (BEGINS_AN_OFFER_RE.test(read) && AND_I_WILL_RE.test(read));
+}
+
+/**
+ * "No pude encontrar el archivo", "ich konnte die Datei nicht finden": that something was not done or
+ * not found. Only with the verb beside the "no": "Kein Problem, es ist gespeichert" says that it was.
+ */
+const NOT_DONE_ELSEWHERE_RE = new RegExp(
+  [
+    String.raw`(?<!\p{L})(?:no\s+(?:(?:lo|la|se|te|me)\s+)?(?:pud[eo]|puedo|puede|he|ha|encontr\p{L}+|logr\p{L}+|fue|existe|hay|est[áa]|guard[éó]|cre[éó]|tengo)`,
+    String.raw`n(?:e\s+|['’]\s?)(?:l['’]|la\s+|le\s+)?(?:ai|a|est|existe|y\s+a|peux|peut|trouve|parviens)(?:\s+\p{L}+){0,2}\s+(?:pas|rien|aucune?)`,
+    String.raw`non\s+(?:l['’]\s?)?(?:ho|ha|sono|è|esiste|c['’]è|posso|riesco|trovo)`,
+    String.raw`não\s+(?:consegui|consigo|encontrei|foi|existe|há|pude|posso|achei|est[áa])`,
+    String.raw`(?:konnte|konnten|kann|habe|haben|wurde|wurden|ist|war|liegt|gibt)(?:[ \t]+[^\s!?;,]+){0,8}[ \t]+nicht`,
+    String.raw`(?:finde|gefunden|habe|gibt\s+es|gab\s+es|es\s+gibt|es\s+gab)[ \t]+(?:leider[ \t]+)?keine?[nrms]?)(?!\p{L})`,
+    String.raw`(?:見つかり|見つけられ|でき|読め|開け)(?:ません|なかった|ない)|没有?找到|找不到|没能|未能|无法|不存在`,
+  ].join("|"),
+  "iu",
+);
+
+export function saysNotDoneElsewhere(sentence: string): boolean {
+  return NOT_DONE_ELSEWHERE_RE.test(sentence.slice(0, MAX_READ));
+}
+
+/** The model that compares a sentence with the evidence reads no Japanese and no Chinese: it finds
+ * none of the false ones there, and cuts a true one now and then. */
+export function canBeCompared(sentence: string): boolean {
+  const eastern = sentence.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  return eastern * 2 < (sentence.match(/\p{L}/gu)?.length ?? 0) || eastern === 0;
+}
+
 /**
  * True for a sentence that says how his own computer, his files or his dates are, which no one knows
  * without a look. A tip, an explanation and a story say nothing of the kind. Without `request` every

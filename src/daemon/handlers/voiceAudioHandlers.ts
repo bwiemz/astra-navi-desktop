@@ -203,7 +203,10 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         supports: () => true,
         warm: () => Promise.resolve(),
         synthesize: async (sentence, language) => {
-          const spoken = await liveVoice.speak({ text: sentence, language });
+          const spoken = await liveVoice.speak({ text: sentence, language }).catch((error: unknown) => {
+            if ((error as { code?: unknown } | null)?.code !== "empty_text") throw error;
+            return { samples: new Float32Array(0), sampleRate: 24_000 };
+          });
           return { samples: spoken.samples, sampleRate: spoken.sampleRate };
         },
         synthesizeStream: async function* (sentence, language, _prosody, context) {
@@ -215,9 +218,14 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
             ...(context?.continues ? { continues: true } : {}),
             ...(context?.signal ? { signal: context.signal } : {}),
           });
-          for await (const part of parts) {
-            yield { chunkIndex, ...part };
-            chunkIndex += 1;
+          try {
+            for await (const part of parts) {
+              yield { chunkIndex, ...part };
+              chunkIndex += 1;
+            }
+          } catch (error) {
+            // A sentence that this voice cannot read (Japanese for the English one) is only shown.
+            if ((error as { code?: unknown } | null)?.code !== "empty_text") throw error;
           }
         },
         rest: () => Promise.resolve(),

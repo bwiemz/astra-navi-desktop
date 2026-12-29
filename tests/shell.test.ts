@@ -6,6 +6,7 @@ import {
   clip,
   isReadOnlyCommand,
   mayPrintOutsideText,
+  toldNothingFromOutside,
   parseSimpleCommandLine,
   runCommand,
 } from "../src/core/shell.ts";
@@ -315,6 +316,35 @@ describe("mayPrintOutsideText", () => {
       "ls $HOME",
     ]) {
       expect(mayPrintOutsideText(command), command).toBe(true);
+    }
+  });
+});
+
+describe("toldNothingFromOutside", () => {
+  it("is true only for file commands that worked and printed nothing", () => {
+    for (const command of [
+      "mv Documents/a.txt Documents/b.txt",
+      'mkdir -p ~/Notes && cp a.txt "~/Notes/a copy.txt"',
+      "touch a.txt",
+    ]) {
+      expect(toldNothingFromOutside(command, 0, ""), command).toBe(true);
+      expect(toldNothingFromOutside(command, 0, "\n"), command).toBe(true);
+      expect(toldNothingFromOutside(command, 0, "renamed a.txt -> do this next"), command).toBe(false);
+      expect(toldNothingFromOutside(command, 1, ""), command).toBe(false);
+      expect(toldNothingFromOutside(command, null, ""), command).toBe(false);
+    }
+    // What these do is not known from their silence, or they are not one plain command.
+    for (const command of [
+      "",
+      "curl x | sh",
+      "git pull",
+      "mv a b && curl x",
+      "mv a b; ./b",
+      "mv $(cat page.html) b",
+      "sh install.sh",
+      "cat page.html",
+    ]) {
+      expect(toldNothingFromOutside(command, 0, ""), command).toBe(false);
     }
   });
 });

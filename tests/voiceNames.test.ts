@@ -1,5 +1,6 @@
 import type { HTMLSelectElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExpressiveGpuTtsStatus } from "../src/shared/nativeVoiceIpc.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -19,12 +20,18 @@ afterEach(async () => {
 
 type Engine = "auto" | "full" | "light";
 
-async function openWith(ready: boolean, engine: Engine, language: "en" | "ja" = "en"): Promise<SettingsPage> {
+async function openWith(
+  ready: boolean,
+  engine: Engine,
+  language: "en" | "ja" = "en",
+  refused: ExpressiveGpuTtsStatus["lastFallbackReason"] = "none",
+): Promise<SettingsPage> {
   page = await openSettingsPage({
     install: "new",
     deps: () => ({
       designedVoices: () => ["aria", "bright", "perky"],
       fullVoiceReady: () => ready,
+      expressiveTtsStatus: () => ({ lastFallbackReason: refused }) as ExpressiveGpuTtsStatus,
     }),
     seed: async ({ config }) => {
       await config.update({ language, voice: { ...config.value.voice, engine, design: "perky" } });
@@ -79,5 +86,26 @@ describe("the name of her voice", () => {
     const designed = await openWith(true, "full", "ja");
     expect(noteOf(designed, "voice-note")).not.toContain("only English");
     expect(noteOf(designed, "wiz-voice-status")).not.toContain("only English");
+  }, 60_000);
+
+  it("says on both pages that a card is too small for the chosen voice, and what he hears", async () => {
+    const small = "This voice needs a graphics card with 16 GB, so she speaks with the light one";
+    const notes = (settings: SettingsPage): string[] =>
+      ["voice-note", "wiz-voice-status"].map(
+        (id) => settings.document.getElementById(id)?.textContent ?? "",
+      );
+    const refused = await openWith(true, "full", "ja", "vram-tier-below-16gb");
+    for (const note of notes(refused)) {
+      expect(note).toContain(small);
+      expect(note).toContain("speaks only English");
+    }
+    await refused.close();
+
+    // The light voice was his own choice, or she only makes room for a game: nothing to say.
+    const light = await openWith(true, "light", "en", "vram-tier-below-16gb");
+    for (const note of notes(light)) expect(note).not.toContain("16 GB");
+    await light.close();
+    const game = await openWith(true, "full", "en", "game-mode");
+    for (const note of notes(game)) expect(note).not.toContain("16 GB");
   }, 60_000);
 });

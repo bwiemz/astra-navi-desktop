@@ -13,6 +13,7 @@ import type { HelperModelKey } from "../helperModels.ts";
 import { certDerSha256, fingerprintsEqual } from "../lanOffload.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
 import type { ResourceGovernor } from "../resourceGovernor.ts";
+import { withoutSecrets } from "../secrets.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type {
   ProsodyHints,
@@ -36,6 +37,7 @@ import {
   readBoundedErrorBody,
   scrubExpressiveText,
 } from "./expressiveGpuTts/errors.ts";
+import { LightMeanwhile } from "./expressiveGpuTts/lightMeanwhile.ts";
 import {
   mergeSpokenChunks,
   resolveAuthTokenImpl,
@@ -430,6 +432,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   private configSource: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
   private readonly fallbackBackend: VoiceBackend;
   private readonly localGpuBackend: VoiceBackend | null;
+  private readonly meanwhile: LightMeanwhile | null;
   private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
   private readonly getFreeVramBytes?: ExpressiveGpuTtsBackendOptions["getFreeVramBytes"];
   private readonly isGameModeActive?: () => boolean;
@@ -460,6 +463,14 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     this.explicitAuthToken = options.authToken;
     this.now = options.now ?? (() => Date.now());
     this.onStatusChange = options.onStatusChange;
+    this.meanwhile = this.localGpuBackend
+      ? new LightMeanwhile({
+          chosen: this.localGpuBackend,
+          light: this.fallbackBackend,
+          now: this.now,
+          onLoading: (state) => this.noteLoading(state),
+        })
+      : null;
 
     this.lastStatus = this.buildStatus({
       activeBackend: "onnx-fallback",
@@ -545,14 +556,45 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     return this.fallbackBackend.supports(language);
   }
 
+  /** The voice he chose reads other letters too; the light one that speaks without it does not. */
+  readsOnlyLatin(language: LanguageCode): boolean {
+    const isGone = this.runtimeFallback !== null && this.runtimeFallback.reason !== "loading";
+    if (this.evaluateSync().eligible && !isGone) return false;
+    return this.fallbackBackend.readsOnlyLatin?.(language) === true;
+  }
+
   modelsMissing(): readonly HelperModelKey[] {
     const eligibility = this.evaluateSync();
     if (eligibility.eligible) return [];
     return this.fallbackBackend.modelsMissing?.() ?? [];
   }
 
+  /** The chosen voice began to load, is loaded, or could not be. */
+  private noteLoading(state: "loading" | "loaded" | Error): void {
+    if (state === "loaded") this.runtimeFallback = null;
+    else if (state === "loading") this.runtimeFallback = { reason: "loading", error: null };
+    else {
+      this.runtimeFallback = {
+        reason: "offline-or-unreachable",
+        error: withoutSecrets(state.message),
+      };
+    }
+    this.status();
+  }
+
+  /**
+   * She is about to speak: gets the voice on this computer ready that will. A voice server he runs
+   * himself is left alone.
+   */
+  async wake(): Promise<void> {
+    const { eligible, endpoint } = this.evaluateSync();
+    if (eligible && endpoint.url) return;
+    await this.warm({ primeInference: true });
+  }
+
   async yieldForGame(): Promise<void> {
     this.gameModeYielded = true;
+    this.meanwhile?.notePutAway();
     if (this.localGpuBackend) {
       if (typeof this.localGpuBackend.yieldForGame === "function") {
         await this.localGpuBackend.yieldForGame().catch(() => undefined);
@@ -579,6 +621,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     return {
       fallbackBackend: this.fallbackBackend,
       localGpuBackend: this.localGpuBackend,
+      meanwhile: this.meanwhile,
       now: this.now,
       openRequest: openStreamingRequest,
       resolveProfile: resolveStreamingTtsProfile,
@@ -595,8 +638,8 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     };
   }
 
-  async warm(): Promise<void> {
-    await warmExpressiveGpuImpl(this.synthHooks());
+  async warm(options?: { primeInference?: boolean }): Promise<void> {
+    await warmExpressiveGpuImpl(this.synthHooks(), options);
   }
 
   async synthesize(sentence: string, language: LanguageCode): Promise<SpokenAudio> {
@@ -617,6 +660,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   }
 
   async rest(): Promise<void> {
+    this.meanwhile?.notePutAway();
     await this.localGpuBackend?.rest().catch(() => undefined);
     await this.fallbackBackend.rest();
   }
@@ -627,6 +671,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   }
 
   async dispose(): Promise<void> {
+    this.meanwhile?.notePutAway();
     await this.localGpuBackend?.dispose().catch(() => undefined);
     await this.fallbackBackend.dispose();
   }

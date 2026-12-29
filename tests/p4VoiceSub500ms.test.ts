@@ -1270,6 +1270,20 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
       const fastFillers = events.filter(isAudioEvent).filter((e) => e.isFiller && e.voiced);
       expect(fastFillers).toHaveLength(0);
 
+      // He asked in German while she is set to English: her English "One second..." stays unsaid,
+      // for this answer and for her second go at it.
+      for (const other of [{ otherLanguage: true }, { correction: true }]) {
+        clockMs += VOICED_FILLER_COOLDOWN_MS + 1_000;
+        vi.setSystemTime(clockMs);
+        events.length = 0;
+        controller.onBrainEvent({ ...thinkingEvent, ...other });
+        controller.onBrainEvent({ type: "activity", label: "Looking it up" });
+        clockMs += VOICED_FILLER_GRACE_MS + 60;
+        await vi.advanceTimersByTimeAsync(VOICED_FILLER_GRACE_MS + 60);
+        expect(events.filter(isAudioEvent).filter((e) => e.voiced)).toHaveLength(0);
+        controller.onBrainEvent({ type: "status", state: "idle" });
+      }
+
       // 4. Slow cold-KV / tool wait crossing >= 650 ms -> voiced filler fires, then 25 ms crossfade abort on TTS frame 0!
       clockMs += VOICED_FILLER_COOLDOWN_MS + 1_000;
       vi.setSystemTime(clockMs);

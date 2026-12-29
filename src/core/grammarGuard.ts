@@ -213,6 +213,11 @@ function gbnfLiteral(text: string): string {
   return `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
+/** A limit that llama.cpp's grammars take: it refuses to repeat a rule more than 2,000 times. */
+function isCount(limit: unknown): limit is number {
+  return typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 1_500;
+}
+
 /**
  * Compiles a JSON Schema object into a llama.cpp GBNF grammar string for constrained
  * token generation of valid nested JSON payloads.
@@ -291,6 +296,10 @@ export function compileJsonSchemaToGbnf(schema: unknown, rootRule = "root"): str
         return id;
       }
     }
+    if (typ === "string" && isCount(clean["maxLength"])) {
+      rules.set(id, `"\\"" ([^"\\\\\\x00-\\x1f] | "\\\\" (["\\\\/bfnrt] | "u" [0-9a-fA-F]{4})){0,${clean["maxLength"]}} "\\"" ws`);
+      return id;
+    }
     if (typ === "string") return "json-string";
     if (typ === "integer") return "json-integer";
     if (typ === "number") return "json-number";
@@ -298,7 +307,8 @@ export function compileJsonSchemaToGbnf(schema: unknown, rootRule = "root"): str
     if (typ === "null") return "json-null";
     if (typ === "array") {
       const itemRule = clean["items"] ? emitRule(clean["items"], `${hint}-item`) : "json-value";
-      rules.set(id, `"[" ws (${itemRule} ("," ws ${itemRule})*)? "]" ws`);
+      const more = isCount(clean["maxItems"]) ? `{0,${clean["maxItems"] - 1}}` : "*";
+      rules.set(id, `"[" ws (${itemRule} ("," ws ${itemRule})${more})? "]" ws`);
       return id;
     }
 

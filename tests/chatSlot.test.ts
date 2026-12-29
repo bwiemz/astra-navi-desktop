@@ -69,6 +69,17 @@ describe("the slot for a request that is no part of his conversation", () => {
     ).toBe(1);
   });
 
+  it("counts all cells the slots share, not only those one of them may use", () => {
+    const guard = new Slot0ThinkingFlushGuard();
+    const roomy = connection({ sharedCells: 22_528, cacheRamMb: 0 });
+    const slot = holding(0, 16_000);
+    expect(slot.forOther(roomy, guard, A_FILE)).toBe(1);
+    expect(slot.holdsConversation()).toBe(true);
+    // More than was planned for: the server clears the conversation, and it is read again.
+    expect(slot.forOther(roomy, guard, 6_600)).toBe(1);
+    expect(slot.holdsConversation()).toBe(false);
+  });
+
   it("does not use the conversation's slot when the server keeps no prompts in RAM", () => {
     const guard = new Slot0ThinkingFlushGuard();
     const slot = holding(0, 12_000);

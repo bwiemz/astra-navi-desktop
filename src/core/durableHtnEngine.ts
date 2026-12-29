@@ -872,13 +872,13 @@ export class DurableHtnEngine {
             : row.state === "NEEDS_CLEARER_GOAL"
               ? "needs_clearer_goal"
               : "no_ready_node";
-      return { missionId, state: row.state, executedNodeId: null, outcome, message: `This mission has ended (${row.state}).${row.halt_reason ? ` ${row.halt_reason}` : ""}`, mission: this.buildMissionView(missionId) };
+      return { missionId, state: row.state, executedNodeId: null, outcome, message: `This task has ended (${row.state}).${row.halt_reason ? ` ${row.halt_reason}` : ""}`, mission: this.buildMissionView(missionId) };
     }
 
     if (envelope.payload.thermalGameModeAutoPause && this.isGameModeOrThermalActive()) {
       db.prepare("UPDATE missions SET state = 'PAUSED_THERMAL_GAME_MODE', updated_at_ms = ? WHERE mission_id = ?").run(this.now(), missionId);
       await this.persist();
-      return { missionId, state: "PAUSED_THERMAL_GAME_MODE", executedNodeId: null, outcome: "paused_thermal_game_mode", message: "Mission auto-paused due to active Game Mode or thermal throttle.", mission: this.buildMissionView(missionId) };
+      return { missionId, state: "PAUSED_THERMAL_GAME_MODE", executedNodeId: null, outcome: "paused_thermal_game_mode", message: "Paused while a game runs or the computer is too warm.", mission: this.buildMissionView(missionId) };
     }
 
     const budgetCheck = checkMissionEnvelopeBudgets(envelope, { elapsedDurationMs: row.elapsed_virtual_ms, tokensUsed: row.tokens_used, lanCallsUsed: row.lan_calls_used });

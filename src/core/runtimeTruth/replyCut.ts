@@ -149,3 +149,13 @@ export function withNote(kept: string, note: string, shownBefore = ""): string {
   const isOneLine = !kept.includes("\n") && MARKER_RE.exec(kept)?.[0].trim() === "" && !FENCE_RE.test(kept);
   return isOneLine ? `${kept} ${note}` : `${kept}\n\n${note}`;
 }
+
+/**
+ * `said`, which was `written` before it was checked and put in form, as it goes on after what he sees.
+ * The blank before it is gone by then: "I'll look it up.The internet is …".
+ */
+export function goingOnAfter(shown: string, written: string, said: string, hasRunATool: boolean): string {
+  if (shown === "" || said === "" || /\s$/.test(shown) || /^\s/.test(said)) return said;
+  const blank = /^\s+/.exec(written)?.[0] ?? "";
+  return `${blank === "" && hasRunATool ? "\n\n" : blank}${said}`;
+}

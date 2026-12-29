@@ -215,13 +215,13 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
     if (deps.isLocked()) return lockedResult();
     const goal = str(request?.goal, Number.MAX_SAFE_INTEGER);
     if (!goal) {
-      return { ok: false, code: "GOAL_REQUIRED", message: `Say what the mission should do. ${GOAL_HELP}`, snapshot: await getSnapshot() };
+      return { ok: false, code: "GOAL_REQUIRED", message: `Say what the task should do. ${GOAL_HELP}`, snapshot: await getSnapshot() };
     }
     if (goal.length > MAX_GOAL_CHARS) {
       return {
         ok: false,
         code: "GOAL_TOO_LONG",
-        message: `The goal has ${goal.length.toLocaleString("en-US")} characters; ${MAX_GOAL_CHARS.toLocaleString("en-US")} is the most a mission takes. Split it into several missions.`,
+        message: `The goal has ${goal.length.toLocaleString("en-US")} characters; ${MAX_GOAL_CHARS.toLocaleString("en-US")} is the most a task takes. Split it into several tasks.`,
         snapshot: await getSnapshot(),
       };
     }
@@ -267,7 +267,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         code: ended ? ended.outcome.toUpperCase() : "MISSION_CREATED",
         message: ended
           ? ended.message
-          : `Mission created with ${steps} step${steps === 1 ? "" : "s"}. I ask before each step that changes a file or runs a command.`,
+          : `Task created with ${steps} step${steps === 1 ? "" : "s"}. I ask before each step that changes a file or runs a command.`,
         missionId: mission.missionId,
         snapshot: await getSnapshot(),
       };
@@ -334,8 +334,8 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         code: decision === "approve" ? "GATE_APPROVED" : "GATE_REJECTED",
         message:
           decision === "approve"
-            ? "Approved. The step runs when the mission goes on."
-            : "Rejected. The mission is stopped, and this step was not done.",
+            ? "Approved. The step runs when the task goes on."
+            : "Rejected. The task is stopped, and this step was not done.",
         missionId: mission.missionId,
         snapshot: await getSnapshot(),
       };

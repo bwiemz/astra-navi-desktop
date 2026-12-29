@@ -10,9 +10,13 @@ import { fetchJson } from "../src/core/web.ts";
 const NO_WAY = "127.255.255.255";
 
 // The name is still known, the way there is not: what a lost connection looks like.
+const names = vi.hoisted(() => {
+  const known = (): Promise<unknown> => Promise.resolve([{ address: "127.255.255.255", family: 4 }]);
+  return { known, lookup: known };
+});
 vi.mock("node:dns/promises", async (load) => ({
   ...(await load<object>()),
-  lookup: () => Promise.resolve([{ address: "127.255.255.255", family: 4 }]),
+  lookup: () => names.lookup(),
 }));
 
 describe("a connection to an address that was checked before", () => {
@@ -66,6 +70,19 @@ describe("a connection to an address that was checked before", () => {
       await expect(fetchJson(address, { allowLocal: true })).rejects.toThrow(/^connect E/);
     }
     expect(uncaught).toEqual([]);
+  });
+
+  it("does not hold a search up when a name is looked up without end", async () => {
+    names.lookup = () => new Promise(() => undefined);
+    try {
+      await expect(fetchJson("https://localhost/", { allowLocal: true, timeoutMs: 40 })).rejects.toThrow(/timeout|aborted/i);
+      const stop = new AbortController();
+      const asked = fetchJson("https://localhost/", { allowLocal: true, signal: stop.signal });
+      stop.abort(new Error("he said stop"));
+      await expect(asked).rejects.toThrow("he said stop");
+    } finally {
+      names.lookup = names.known;
+    }
   });
 
   it("is made by nothing in her program that answers within the call", async () => {

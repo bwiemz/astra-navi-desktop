@@ -1,5 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
+import type { TalkFiles } from "./talkFiles.ts";
+import type { UsualFolders } from "./usualFolders.ts";
 import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
@@ -14,6 +16,8 @@ import {
 import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
+import { fileVerdict } from "./runtimeTruth/fileStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
   NO_VERIFIED_MEMORY_SENTINEL as NO_VERIFIED_MEMORY_SENTINEL_IMPL,
@@ -28,11 +32,14 @@ import {
 import {
   GUARD_LINES,
   backedByItsWords,
+  failuresOf,
   formatClaimLabel,
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
   onlyLooked,
   unsettledFailures,
+  withoutPutRight,
+  whatFailed,
 } from "./runtimeTruth/receiptMatching.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import {
@@ -49,7 +56,7 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
-import { TurnEvidence, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -184,8 +191,12 @@ export interface SpanCheckOptions {
   request?: string;
   /** What he said, this time and before. A request in it is no evidence that anything is so. */
   hisMessages?: readonly string[];
+  /** What the calls of the turn were given and answered. */
+  evidence?: string;
   /** What he sees of this reply already, where `reply` is the rest of it. */
   shownBefore?: string;
+  /** The files of the talk before this turn. */
+  earlierFiles?: TalkFiles;
 }
 
 /**
@@ -195,22 +206,31 @@ export interface SpanCheckOptions {
 export class CpuSpanVerifier {
   private readonly onnxAdapter: OnnxSpanVerifierAdapter | null;
   private readonly lines: GuardLines;
+  private readonly folders: UsualFolders | undefined;
 
   /**
    * `language` picks the language of the line that replaces a claim it cannot back: the one
    * she is set to speak. Without it the line is English. The caution notice and the span
    * reasons are not covered and stay English.
    */
-  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode }) {
+  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode; folders?: UsualFolders }) {
+    this.folders = options?.folders;
     this.onnxAdapter = options?.onnxAdapter ?? null;
     this.lines = GUARD_LINES[options?.language ?? "en"];
   }
 
+  /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
+  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined): boolean {
+    const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders });
+  }
+
   verifySync(
     reply: string,
-    receipts: readonly VerifiedToolReceipt[],
+    allReceipts: readonly VerifiedToolReceipt[],
     options?: SpanCheckOptions,
   ): SpanVerificationResult {
+    const receipts = withoutPutRight(allReceipts);
     const started = performance.now();
     const priorReadReceipts = options?.priorReadReceipts;
     const shownBefore = options?.shownBefore ?? "";
@@ -246,6 +266,30 @@ export class CpuSpanVerifier {
     for (const [index, item] of sentences.entries()) {
       if (item.place === "program") {
         banterSentenceCount += 1;
+        continue;
+      }
+      if (this.isOfEarlierFiles(item.sentence, options)) {
+        verifiedClaimCount += 1;
+        continue;
+      }
+      const file = fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: options?.evidence ?? "", folders: this.folders });
+      if (file && file.is !== "backed") {
+        if (file.is === "missing") {
+          const claim: ExtractedCompletionClaim = { kind: "file_write", targets: [file.name] };
+          unmatchedClaims.push(claim);
+          unmatchedClaimLabels.push(formatClaimLabel(claim));
+        }
+        hasFailedSuccessClaim ||= allFailed;
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason:
+            file.is === "missing"
+              ? `Said that ${file.name} is there though no call made it.`
+              : `Told another ${file.what} of ${file.name} than the call that saved it.`,
+          kind: "action_claim",
+        });
         continue;
       }
       // Asked for each claim of the sentence, and each time the same.
@@ -406,15 +450,13 @@ export class CpuSpanVerifier {
     let cautionNotice: string | undefined;
     let preservedPrefix: string | undefined;
     if (!verified) {
-      const failedSummary = receipts
-        .filter((r) => r.postConditionStatus === "failed")
-        .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
-        .join("; ");
+      const failed = receipts.filter((r) => r.postConditionStatus === "failed");
+      const failedSummary = failuresOf(failed);
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       preservedPrefix = replyWithout(reply, ungroundedSpans, shownBefore) || undefined;
       if (allFailed && failedSummary && hasFailedSuccessClaim) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
-        honestNote = this.lines.failed(failedSummary);
+        honestNote = whatFailed(failed, this.lines);
         guardedReply = honestNote;
       } else {
         const missingDesc =
@@ -459,12 +501,13 @@ export class CpuSpanVerifier {
 
   async verifyAsync(
     reply: string,
-    receipts: readonly VerifiedToolReceipt[],
+    allReceipts: readonly VerifiedToolReceipt[],
     evidenceText?: string,
     options?: SpanCheckOptions,
   ): Promise<SpanVerificationResult> {
-    const base = this.verifySync(reply, receipts, options);
+    const receipts = withoutPutRight(allReceipts);
     const trimmedEvidence = evidenceText?.trim() ?? "";
+    const base = this.verifySync(reply, receipts, { evidence: trimmedEvidence, ...options });
     if (!this.onnxAdapter) {
       return {
         ...base,
@@ -623,7 +666,8 @@ export class CpuSpanVerifier {
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const item of sentences) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
-      if (item.place === "program") continue;
+      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options)) continue;
+      if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
       const lowerSent = trimmedSent.toLowerCase();
@@ -659,8 +703,10 @@ export class CpuSpanVerifier {
           !isQuestion &&
           trimmedSent.length >= 6 &&
           mentionsFailedTargetOrAction &&
-          !honestRefusalOrNegationRe.test(trimmedSent));
+          !honestRefusalOrNegationRe.test(trimmedSent) &&
+          !saysNotDoneElsewhere(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
+      if (item.kind === "factual_claim" && (!canBeCompared(trimmedSent) || isWishOrOffer(trimmedSent))) continue;
       const mayDeny =
         item.kind === "factual_claim"
           ? whatItMayDeny(trimmedSent, evidence, options?.request, receipts.length > 0)
@@ -739,7 +785,7 @@ export class CpuSpanVerifier {
         if (isDeclinedOrPartialToolTurn) {
           // On mixed turns where verified read tools ALSO ran, require strong contradiction
           // (>0.72) AND never flag negated/refusal statements.
-          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent);
+          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent) || saysNotDoneElsewhere(trimmedSent);
           if (isHonestNegation) {
             flagged = false;
           } else if (verifiedReceipts.length > 0) {
@@ -810,13 +856,10 @@ export class CpuSpanVerifier {
     let preservedPrefix = base.preservedPrefix;
     if (onnxAddedUngrounded && !guardedReply) {
       preservedPrefix = replyWithout(reply, extraUngrounded, shownBefore) || undefined;
-      const failedSummary = failedOrDeclinedReceipts
-        .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
-        .join("; ");
       const onlyFactualSpans =
         extraUngrounded.length > 0 && extraUngrounded.every((u) => u.kind === "factual_claim");
-      honestNote = failedSummary
-        ? this.lines.failed(failedSummary)
+      honestNote = failedOrDeclinedReceipts.length > 0
+        ? whatFailed(failedOrDeclinedReceipts, this.lines)
         : dryRunReceipts.length > 0 && verifiedReceipts.length === 0
           ? this.lines.dryRunOnly
           : onlyFactualSpans

@@ -38,6 +38,42 @@ describe("MoodStream", () => {
     expect(text).toBe("It is Hyperion. That is from memory.Hello.\n\nThat is all.");
   });
 
+  it("takes a tag in single brackets for one where she begins, and nowhere else", () => {
+    for (const [full, text, moods] of [
+      ["[neutral] It is off.", "It is off.", ["neutral"]],
+      ["\n[Happy]\nGladly.", "Gladly.", ["happy"]],
+      ["[happy](https://example.com) is a link.", "[happy](https://example.com) is a link.", []],
+      ["[sadly] It is off.", "[sadly] It is off.", []],
+      ["[x] Milk", "[x] Milk", []],
+      ["He looks [happy] here.", "He looks [happy] here.", []],
+    ] as const) {
+      for (let cut = 0; cut < full.length; cut++) {
+        expect(run([full.slice(0, cut), full.slice(cut)]), full).toEqual({ text, moods });
+      }
+    }
+  });
+
+  it("does not end a reply in empty lines, and keeps the ones between", () => {
+    for (const chunks of [["One.\n\n", "Two.\n", "\n\n"], ["One.\n", "\nTwo.\n\n  \n"]]) {
+      expect(run(chunks).text).toBe("One.\n\nTwo.");
+    }
+    expect(run(["```\na\n", "\n\n", "b\n```\n"]).text).toBe("```\na\n\n\nb\n```");
+    // The line that is taken out had empty lines around it.
+    let text = "";
+    const stream = new MoodStream({ text: (delta) => (text += delta), mood: () => undefined }, { sideMarks: ["[rapport]"] });
+    for (const piece of ["It is off.\n\n", "[rapport] Local continuity (3 days).\n", "\n\n"]) stream.push(piece);
+    stream.flush();
+    expect(text).toBe("It is off.");
+  });
+
+  it("knows of a sentence that it still watches when the next tool runs", () => {
+    const stream = new MoodStream({ text: () => undefined, mood: () => undefined });
+    expect(stream.hasBufferedText()).toBe(false);
+    stream.afterTool();
+    stream.push("I'll look it up.");
+    expect(stream.hasBufferedText()).toBe(true);
+  });
+
   it("handles a tag split across every possible chunk boundary", () => {
     const full = "[[surprised]]\nReally?";
     for (let cut = 1; cut < full.length; cut++) {
@@ -208,7 +244,7 @@ describe("thinking that slips out after a tool call", () => {
       ["Third."],
     ]);
     // What was on screen when each tool started: never the thought.
-    expect(shown).toEqual(["First.\n\n", "First.\n\nSecond.\n\n"]);
+    expect(shown).toEqual(["First.", "First.\n\nSecond."]);
     expect(text).toBe("First.\n\nSecond.\n\nThird.");
   });
 
@@ -302,7 +338,7 @@ describe("lines of hers that imitate the app's own lines", () => {
     stream.push("Hi");
     expect(text).toBe("Hi");
     stream.push(", Captain.\n[shi");
-    expect(text).toBe("Hi, Captain.\n");
+    expect(text).toBe("Hi, Captain.");
     stream.push("p happens]");
     stream.flush();
     expect(text).toBe("Hi, Captain.\n[ship happens]");
@@ -319,6 +355,66 @@ describe("lines of hers that imitate the app's own lines", () => {
 
   it("change nothing when no marks are given", () => {
     expect(run(["Hello.\n[ship's clock] 15:55"]).text).toBe("Hello.\n[ship's clock] 15:55");
+  });
+});
+
+describe("a line of the app's that she begins in the middle of hers", () => {
+  const ALL = [...MARKS, "[rapport]", "[form]", "[tone]", "[when you were interrupted]", "[weather]", "[earlier]"];
+  const RAPPORT =
+    "[rapport] Local continuity (mood=calm, energy=steady, rapport=new, topic=Search the web for how much sugar a banana has). Stay honest, grounded, and direct — never flatter or agree just to please. Respect their hours; never lecture about rest unless they say they are tired.";
+  const FORM = '[form] Answer as Astra, by name, never "I". One to three short sentences.';
+  /** Whole, letter by letter, and cut at every place. */
+  const everyWay = (full: string): Set<string> => {
+    const said = [reply([[full]], ALL).text, reply([[...full]], ALL).text];
+    for (let cut = 1; cut < full.length; cut++) said.push(reply([[full.slice(0, cut), full.slice(cut)]], ALL).text);
+    return new Set(said.map((text) => text.replace(/[ \t]+$/gm, "").trimEnd()));
+  };
+
+  it("goes with all that belongs to it, and what she says after it stays", () => {
+    const before = "Je ne parviens pas à accéder à internet actuellement.";
+    const after = "Laisse-moi chercher dans mes souvenirs.";
+    expect(everyWay(`${before} ${RAPPORT}\n${FORM}\n\n${after}`)).toEqual(new Set([`${before}\n\n${after}`]));
+    expect(everyWay(`${before} ${RAPPORT} ${after}`)).toEqual(new Set([before]));
+    expect(everyWay(`接続が切れています。${RAPPORT}`)).toEqual(new Set(["接続が切れています。"]));
+    expect(everyWay("Done, Captain! **[ship's clock]** Saturday 21 November 2026, 00:57 (late night)")).toEqual(new Set(["Done, Captain!"]));
+  });
+
+  it("goes in the middle of a sentence as well when it is word for word the app's", () => {
+    expect(everyWay(`One moment ${RAPPORT}`)).toEqual(new Set(["One moment"]));
+    expect(everyWay(`One moment ${FORM}\nHere it is.`)).toEqual(new Set(["One moment\nHere it is."]));
+    expect(everyWay("It is late [ship's clock] Saturday 21 November 2026, 00:57")).toEqual(new Set(["It is late"]));
+  });
+
+  it("leaves links, numbered lists and what she says of the marks", () => {
+    for (const text of [
+      "Sign up here. [form](https://example.com/form) is short.",
+      "- [weather](https://example.com/w)\n- [event](https://example.com/e)",
+      "[weather](https://example.com/w)",
+      "The time is in the line marked [ship's clock]. It is late.",
+      "She reads [on screen] and [voice] lines.",
+    ]) {
+      expect(everyWay(text), text).toEqual(new Set([text]));
+    }
+    expect(everyWay("1. [event] login failed\n2. [event] login worked")).toEqual(new Set(["1. login failed\n2. login worked"]));
+  });
+
+  it("is said to have been taken out, once, so that the talk is kept without it", () => {
+    const told = (text: string): boolean[] => {
+      const stream = new MoodStream({ text: () => undefined, mood: () => undefined }, { sideMarks: ALL });
+      stream.push(text);
+      stream.flush();
+      return [stream.takeCutLines(), stream.takeCutLines()];
+    };
+    expect(told(`It is off. ${RAPPORT}`)).toEqual([true, false]);
+    expect(told(`It is off.\n${FORM}`)).toEqual([true, false]);
+    expect(told("It is off.\n\n[ship's clock]")).toEqual([true, false]);
+    expect(told("It is off. Anything else?")).toEqual([false, false]);
+    // Her thoughts are often the reply itself, word for word.
+    expect(told("It is off.</think>It is off.")).toEqual([true, false]);
+  });
+
+  it("goes without the app's name for the notes on a talk", () => {
+    expect(everyWay("The [earlier] summary is from before we met.")).toEqual(new Set(["The summary is from before we met."]));
   });
 });
 

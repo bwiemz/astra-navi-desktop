@@ -11,6 +11,7 @@ import {
   classifyUserPushback,
   evaluateAiChaperoneReply,
   shouldHoldForNonReceiptStanceCheck,
+  withoutReceiptNumbers,
 } from "../evidenceStancePolicy.ts";
 import { StreamingJsonParamGuard } from "../grammarGuard.ts";
 import { isLoopbackProbeUrl } from "../llamaHiddenStateProbe.ts";
@@ -28,6 +29,7 @@ import {
   CpuSpanVerifier,
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
+import { goingOnAfter } from "../runtimeTruth/replyCut.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
 import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
@@ -124,6 +126,7 @@ export async function executePromptStreamPhase(
   const preFlushVerifier = new CpuSpanVerifier({
     ...(activeOnnxVerifier ? { onnxAdapter: activeOnnxVerifier } : {}),
     language: deps.config.value.language,
+    ...(deps.environment.folders ? { folders: deps.environment.folders } : {}),
   });
   ctx.preFlushVerifier = preFlushVerifier;
 
@@ -741,6 +744,7 @@ export async function verifyAndCommitReplyPhase(
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
+        ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
         language: deps.config.value.language,
         hadPreToolText,
         existingReplyText: brain.replyText,
@@ -800,10 +804,11 @@ export async function verifyAndCommitReplyPhase(
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateReply: candidateText,
         nonReceiptMode: ctx.probeEscalated ? "strict" : truthCfg?.antiSycophancyMode,
+        herOwnTryFailed: turnReceipts.some((r) => r.postConditionStatus === "failed" && r.callOutcome !== "declined"),
       });
       brain.lastStanceEvaluation = stanceEval;
       if (stanceEval.sycophanticFlipBlocked) {
-        candidateText = stanceEval.replyText;
+        candidateText = withoutReceiptNumbers(stanceEval.replyText);
         ctx.verifiedMutated = true;
       }
       const chaperoneEval = evaluateAiChaperoneReply(candidateText, {
@@ -855,6 +860,7 @@ export async function verifyAndCommitReplyPhase(
       ) {
         candidateText = `\n\n${candidateText}`;
       }
+      candidateText = goingOnAfter(brain.replyText, held.text, candidateText, brain.tracedCalls.length > 0);
       if (candidateText.length > 0) {
         brain.openReply();
         brain.moodStream.commitHold(
@@ -893,6 +899,7 @@ export async function verifyAndCommitReplyPhase(
         evidenceText: streamEvidence,
         request: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
+        ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;

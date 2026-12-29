@@ -288,6 +288,36 @@ describe("what a draft is estimated to take on the card", () => {
   });
 });
 
+describe("the draft's own store", () => {
+  const capabilities = caps(
+    `${HELP_WITH_DRAFT_UBATCH}\n--cache-type-k-draft TYPE\n--cache-type-v-draft TYPE\n`,
+  );
+  const types = (built: ReturnType<typeof launch>): (string | null)[] =>
+    ["--cache-type-k-draft", "--cache-type-v-draft"].map((name) => flag(built.args, name));
+
+  it("is compressed like the brain's, and makes every restore point smaller", () => {
+    const small = launch("9b", { capabilities });
+    expect(types(small)).toEqual(["q8_0", "q8_0"]);
+    expect(small.draftKvPrecision).toBe("q8_0");
+    const full = launch("9b");
+    expect(types(full)).toEqual([null, null]);
+    expect(small.cacheRamMb).toBeLessThan(full.cacheRamMb);
+    const points = (draftKvPrecision: "f16" | "q8_0"): number =>
+      footprint("9b", { ctxCheckpoints: 1, draftModelPath: PAIRS["9b"].draft, draftKvPrecision })
+        .breakdown.ctxCheckpointRamBytes / 2 / MIB;
+    // Measured: 139.6 and 102.1 MiB.
+    expect(points("f16")).toBeGreaterThanOrEqual(139.6);
+    expect(points("q8_0")).toBeGreaterThanOrEqual(102.1);
+    expect(points("q8_0")).toBeLessThan(points("f16"));
+  });
+
+  it("stays full-size where the brain's is, and there is none without a draft", () => {
+    expect(types(launch("9b", { capabilities }, { flashAttention: false }))).toEqual([null, null]);
+    const alone = { capabilities, verifiedDraftModelPath: null, verifiedDraftSpecType: null };
+    expect(types(launch("9b", alone))).toEqual([null, null]);
+  });
+});
+
 describe("the prompt cache", () => {
   /** What the server stores of a prompt of the 9B, in MiB: figures of the real files. */
   const stored = (tokens: number, checkpoints: number, draft: boolean): number => {
@@ -328,6 +358,65 @@ describe("the prompt cache", () => {
       const other = launch("9b", plain, { modelPath: `/models/${file}`, modelId: undefined });
       expect(other.cacheRamMb, file).toBe(4096);
     }
+  });
+});
+
+describe("room for a one-off call beside the conversation", () => {
+  const capabilities = caps(`${HELP_WITH_DRAFT_UBATCH}\n--kv-unified-per-slot N\n`);
+  const room = (
+    overrides: Partial<ManagedLlamaServerArgsInput> = {},
+    config: Partial<ManagedLlamaServerConfig> = {},
+  ): ReturnType<typeof launch> => launch("9b", { capabilities, ...overrides }, config);
+  /** What a server without that room is started with. */
+  const expectAsBefore = (built: ReturnType<typeof launch>, cacheRamMb: number): void => {
+    expect(built.sharedCells).toBeNull();
+    expect(built.args).not.toContain("--kv-unified-per-slot");
+    expect(flag(built.args, "-c")).toBe("16384");
+    expect(built.cacheRamMb).toBe(cacheRamMb);
+    expect(cacheRamMb).toBeGreaterThan(0);
+  };
+
+  it("replaces the prompt cache in RAM, and one slot may use no more than before", () => {
+    const built = room();
+    expect(flag(built.args, "-c")).toBe(String(16_384 + 6_144));
+    expect(flag(built.args, "--kv-unified-per-slot")).toBe("16384");
+    expect(flag(built.args, "--cache-ram")).toBe("0");
+    expect(built).toMatchObject({ sharedCells: 22_528, cacheRamMb: 0, parallelSlots: 2 });
+    const large = room({}, { contextSize: 32_768 });
+    expect(flag(large.args, "-c")).toBe(String(32_768 + 6_144));
+    expect(flag(large.args, "--kv-unified-per-slot")).toBe("32768");
+  });
+
+  it("costs little on the card", () => {
+    const more = footprint("9b", { contextSize: 22_528 }).vramBytes - footprint("9b").vramBytes;
+    expect(more / MIB).toBeGreaterThan(90);
+    expect(more / MIB).toBeLessThan(130);
+  });
+
+  it("is made only where the card has it to spare", () => {
+    const draft = PAIRS["9b"].draft;
+    const need =
+      footprint("9b", { contextSize: 22_528, draftModelPath: draft, draftUbatchSize: 128 })
+        .vramBytes +
+      1.5 * GIB;
+    const card = { totalVramBytes: 16 * GIB };
+    expect(room({ ...card, freeVramBytes: need + MIB }).sharedCells).toBe(22_528);
+    const before = launch("9b").cacheRamMb;
+    expectAsBefore(room({ ...card, freeVramBytes: need - MIB }), before);
+    expectAsBefore(room({ totalVramBytes: null, freeVramBytes: null }), room({ totalVramBytes: null, freeVramBytes: null, capabilities: WITH }).cacheRamMb);
+  });
+
+  it("changes nothing where it does not help or was not asked for", () => {
+    const before = launch("9b").cacheRamMb;
+    expectAsBefore(launch("9b"), before);
+    // Reading the conversation again on the processor would take minutes.
+    for (const config of [{ gpuLayers: 0 }, { gpuLayers: 20 }]) {
+      expectAsBefore(room({}, config), launch("9b", {}, config).cacheRamMb);
+    }
+    // One slot has nothing to share.
+    expectAsBefore(room({}, { parallelSlots: 1 }), launch("9b", {}, { parallelSlots: 1 }).cacheRamMb);
+    expectAsBefore(room({}, { cacheRamMb: 2048 }), 2048);
+    expect(room({}, { cacheRamMb: 0 }).sharedCells).toBeNull();
   });
 });
 

@@ -127,6 +127,13 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
     );
     expect(jsonWorkspaceLabel.integrity).toBe("derived_trusted");
     expect(jsonWorkspaceLabel.taintSources).toEqual([]);
+
+    // A move that printed nothing brought her no text; one that printed something, or a script, did.
+    const ran = (command: string, printed: string) =>
+      labelToolResult(TOOLS.runCommand, { command }, `Exit code 0 (success).\n${printed}`, ctx).integrity;
+    expect(ran("mv a.txt b.txt", "(no output)")).toBe("derived_trusted");
+    expect(ran("mv -v a.txt b.txt", "renamed 'a.txt' -> 'b.txt'")).toBe("untrusted_external");
+    expect(ran("sh install.sh", "(no output)")).toBe("untrusted_external");
   });
 
   it("parses JSON call inputs in live Brain.traced and ignores refused/failed outcomes in ShadowIfcTracker", async () => {

@@ -1519,6 +1519,24 @@ function printsOnlySystemFacts(name: string, args: readonly string[]): boolean {
   return false;
 }
 
+/** Commands that move, copy and make files and folders, and say nothing when it worked. */
+const SILENT_FILE_COMMANDS = new Set([
+  "mv", "cp", "mkdir", "touch", "rmdir", "rm", "ln", "chmod",
+  "move-item", "copy-item", "rename-item", "remove-item",
+]); // prettier-ignore
+
+/**
+ * True when a command of this kind worked and printed nothing at all, so that she read no text of
+ * anybody's: only that it worked. `printed` is all of its output.
+ */
+export function toldNothingFromOutside(command: string, exitCode: number | null, printed: string): boolean {
+  if (exitCode !== 0 || printed.trim() !== "") return false;
+  const parsed = parseSimpleCommandLine(command.trim());
+  return parsed !== null && parsed.commands.length > 0 && parsed.commands.every(
+    ([name, ...args]) => name !== undefined && (SILENT_FILE_COMMANDS.has(name.toLowerCase()) || printsOnlySystemFacts(name, args)),
+  );
+}
+
 /**
  * True when a command's output may contain text written by someone else: file contents,
  * file names, media tags, anything a download or a web page could have put there.

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ensureSingleLeadingMoodTag, formatDeterministicVoiceAndPlainReply } from "../src/core/moodGrammarFormatter.ts";
 import { sayable } from "../src/core/voice/settledReply.ts";
 import {
   cleanForSpeech,
@@ -426,5 +427,19 @@ describe("spoken reply sanitizer (hasSpokenInlineMarkup & sanitizeSpokenReply)",
     const normal = "Plain companion reply with [normal brackets] untouched.";
     expect(hasEchoedAppMarker(normal)).toBe(false);
     expect(stripEchoedAppMarkers(normal)).toBe(normal);
+  });
+
+  it("takes no time over the thousands of empty lines of a model that is stuck", () => {
+    const empty = "\n".repeat(4_000);
+    const began = performance.now();
+    // Neither ends the way the patterns look for, so every way to read the lines was tried.
+    const said = `[voice] All done.${empty}Good night.`;
+    expect(stripEchoedAppMarkers(said)).toContain("Good night.");
+    expect(ensureSingleLeadingMoodTag(`[[happy]] All done.${empty}Good night.`).text).toContain("Good night.");
+    expect(formatDeterministicVoiceAndPlainReply(said).text).toContain("Good night.");
+    expect(performance.now() - began).toBeLessThan(3_000);
+
+    // What follows the empty lines is cut off as before.
+    expect(stripEchoedAppMarkers(`Done.\r\n\r\n \n\nCaptain: [voice] And now?`)).toBe("Done.");
   });
 });

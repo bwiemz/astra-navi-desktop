@@ -357,5 +357,7 @@ describe("the room a brain needs", () => {
     expect(rest.alreadyDownloaded).toBe(false);
     expect(whole.requiredBytes).toBeGreaterThanOrEqual(BRAIN_MODELS.small.sizeBytes);
     expect(whole.requiredBytes - rest.requiredBytes).toBeGreaterThanOrEqual(3_000_000);
+    expect(whole.leftToFetch).toBeUndefined();
+    expect(rest.leftToFetch).toBe(BRAIN_MODELS.small.sizeBytes - 3_000_000);
   });
 });

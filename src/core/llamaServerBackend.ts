@@ -1369,6 +1369,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
+          sharedCells: built.sharedCells,
           cacheRamMb: built.cacheRamMb,
           jinjaEnabled: built.jinjaEnabled,
           reasoningBudget: built.reasoningBudget,
@@ -1407,7 +1408,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           unifiedVision: built.unifiedVision,
           audioInputActive:
             built.supportsAudioInput || isQwen3OmniThinkerModel(cfg.modelMeta, cfg.modelId, modelPath),
-          contextSize: cfg.contextSize ?? 16_384,
+          contextSize: built.sharedCells ?? cfg.contextSize ?? 16_384,
           kvKeyPrecision: built.kvKeyPrecision,
           kvValuePrecision: built.kvValuePrecision,
           parallelSlots: built.parallelSlots,
@@ -1416,6 +1417,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           draftModelPath: built.activeDraftModelPath,
           draftGpuLayers: cfg.draftGpuLayers ?? 99,
           draftUbatchSize: built.draftUbatchSize,
+          draftKvPrecision: built.draftKvPrecision,
           ctxCheckpoints: built.ctxCheckpoints,
           specType: built.activeSpecType,
           cpuMoeLayers: built.cpuMoeLayers,
@@ -1485,6 +1487,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     draftModelPath?: string | null;
     draftGpuLayers?: number | "all" | "auto" | "0" | null;
     draftUbatchSize?: number | null;
+    draftKvPrecision?: "f16" | "q8_0";
     ctxCheckpoints?: number | null;
     specType?: string | null;
     cpuMoeLayers: number | null;

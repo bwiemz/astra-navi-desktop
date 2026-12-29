@@ -10,6 +10,7 @@ import {
 } from "../exclusionPolicy.ts";
 import { hardenFunctionsForGrammar, ToolLoopGuard } from "../grammarGuard.ts";
 import { scrubTextForCloud } from "../hybridPipeline.ts";
+import { ownerWordsOf } from "../memoryProvenance.ts";
 import { buildInterruptionRecord } from "../interruptionRecord.ts";
 import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
 import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
@@ -24,6 +25,7 @@ import {
   staysOnThisPc,
 } from "../theseTwo/markedPrompt.ts";
 import { formatVocalToneAside } from "../voice/expressiveAudio.ts";
+import { answerInHisLanguage } from "../writtenIn.ts";
 import { alreadyDone, READ_OUT_HEARD_BACK } from "./brainHelpers.ts";
 import {
   createBeforeModelStepHelper,
@@ -31,6 +33,7 @@ import {
 } from "./brainToolLoopHelpers.ts";
 import type { BrainTurnRuntime, PhaseOutcome, TurnRunContext } from "./brainTurnRuntime.ts";
 import type { TurnConsent } from "./brainTypes.ts";
+import { pointNotInNotes } from "./pointAsked.ts";
 import { toolsForTurn } from "./turnTools.ts";
 
 /**
@@ -635,6 +638,7 @@ export async function assembleToolsAndPromptPhase(
   const aside = [
     brain.clock.next(deps.lab?.now?.()),
     ctx.onScreen,
+    message.event ? "" : pointNotInNotes(message.text, deps.engine.getHistory()),
     savedTaskAside,
     repairAside,
     message.overReadOut === true
@@ -652,7 +656,7 @@ export async function assembleToolsAndPromptPhase(
   const promptTier = brain.resolvePromptTier(activeLocality ?? undefined);
   const form = message.event
     ? ""
-    : `\n\n${formLine(message.spoken, characterOverride, promptTier)}`;
+    : `\n\n${formLine(message.spoken, characterOverride, promptTier)}${answerInHisLanguage(ownerWordsOf(message.text), deps.config.value.language)}`;
   const record = interrupted
     ? buildInterruptionRecord({
         ...interrupted,

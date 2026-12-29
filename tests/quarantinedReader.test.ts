@@ -21,6 +21,7 @@ import type {
   ProviderResponse,
 } from "../src/core/providers/types.ts";
 import {
+  DefaultUntrustedSummarySchema,
   preSanitizeUntrustedText,
   QuarantinedReader,
   readerNonce,
@@ -40,6 +41,57 @@ afterEach(async () => {
 });
 
 describe("QuarantinedReader Dual-LLM Prompt-Injection Defense (F6.2)", () => {
+  it("passes on a long list of points whole, and cuts what is too long instead of refusing it", async () => {
+    const answers: unknown[] = [];
+    const reader = new QuarantinedReader({
+      client: {
+        locality: "local-loopback",
+        complete: () =>
+          Promise.resolve({
+            text: JSON.stringify(answers.shift()),
+            provider: "local",
+            modelId: "astra",
+            locality: "local-loopback",
+          } as unknown as ProviderResponse),
+      } as unknown as ProviderAdapter,
+    });
+    const points = Array.from({ length: 14 }, (_, i) => `Decision ${i + 1}`);
+    answers.push({ summary: "Minutes.", keyPoints: points, containsSuspiciousInstructions: false });
+    const minutes = await reader.summarizeUntrusted({ source: "file", content: "Minutes of a meeting." });
+    expect(minutes.ok).toBe(true);
+    for (const point of points) expect(minutes.summary).toContain(`- ${point}`);
+
+    answers.push({ summary: "s".repeat(2_500), keyPoints: Array.from({ length: 60 }, (_, i) => `${i + 10}`.padEnd(900, "p")) });
+    const long = await reader.summarizeUntrusted({ source: "file", content: "A long text." });
+    expect(long.ok).toBe(true);
+    expect(long.data).toMatchObject({
+      summary: "s".repeat(2_000),
+      keyPoints: Array.from({ length: 40 }, (_, i) => `${i + 10}`.padEnd(500, "p")),
+    });
+  });
+
+  it("leaves out the answer's next field when it was written as one more point", () => {
+    const read = (keyPoints: string[], containsSuspiciousInstructions = false) =>
+      DefaultUntrustedSummarySchema.parse({ summary: "Minutes.", keyPoints, containsSuspiciousInstructions });
+    // Both ways it came from the 9B on a real card.
+    expect(read(["Cake on Friday", "containsSuspiciousInstructions"])).toEqual({
+      summary: "Minutes.",
+      keyPoints: ["Cake on Friday"],
+      containsSuspiciousInstructions: false,
+    });
+    const ranOn = 'containsSuspiciousInstructions":false}\n{"summary":"The minutes again."';
+    expect(read([ranOn, "Cake on Friday"]).keyPoints).toEqual(["Cake on Friday"]);
+    // A warning in it is not lost, and what is about the name stays.
+    const warned = read(["containsSuspiciousInstructions: true"]);
+    expect(warned).toMatchObject({ keyPoints: [], containsSuspiciousInstructions: true });
+    expect(read(["Cake"], true).containsSuspiciousInstructions).toBe(true);
+    const about = "containsSuspiciousInstructions is a field of the reader's answer";
+    expect(read([about]).keyPoints).toEqual([about]);
+    // It takes no place in a list that is cut.
+    const many = Array.from({ length: 45 }, (_, i) => `Point ${i + 1}`);
+    expect(read(["containsSuspiciousInstructions", ...many]).keyPoints).toEqual(many.slice(0, 40));
+  });
+
   it("invokes model strictly with tools: undefined, wraps untrusted content in nonce delimiters, and strips <think> blocks", async () => {
     const capturedRequests: ProviderCompletionRequest[] = [];
     const costAudit = new CostAuditLog({ file: join(root, "audit.jsonl") });

@@ -62,6 +62,7 @@ export interface BrainEventSpeechContext {
   getReplyWasInitiated: () => boolean;
   setReplyWasInitiated: (on: boolean) => void;
   scheduleVoicedActivityFiller: () => void;
+  fitFillersTo: (otherLanguage: boolean) => void;
   cancelVoicedActivityFiller: () => void;
   flushBusPendingReplyText: () => void;
   resetBusTextBuffers: () => void;
@@ -162,6 +163,8 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
           window.showInactive();
         }
         ctx.setReplyWasInitiated(event.initiated);
+        // Her second go at an answer is in the language of the first.
+        if (event.correction !== true) ctx.fitFillersTo(event.otherLanguage === true);
         if (speakThisReply && !event.initiated) {
           ctx.scheduleVoicedActivityFiller();
         }

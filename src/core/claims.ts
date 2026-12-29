@@ -564,6 +564,13 @@ export function acknowledgesNo(reply: string): boolean {
   );
 }
 
+/** "Because you declined it", "you said no": her reason for not doing it is a no of his. */
+export function saysHeDeclined(reply: string): boolean {
+  return /\b(?:you|captain)(?:'ve| have| had| just)? (?:declined|refused|rejected|denied|said no|turned (?:it|that|this) down|did(?:n't| not) (?:allow|approve|want|agree|confirm))\b|\b(?:du|sie) (?:hast|haben) (?:es |das |dies )?(?:abgelehnt|verweigert|nein gesagt|nicht erlaubt)|\b(?:abgelehnt|nein gesagt|verweigert) (?:hast|haben)\b|\bvous (?:l')?avez refusé|\btu (?:l')?as refusé|\blo (?:rechazaste|has rechazado)\b|(?:断られ|拒否され|許可され(?:ません|な))|你(?:已经?|刚才?)?(?:拒绝|没有同意|不同意)/i.test(
+    straight(reply),
+  );
+}
+
 /** "Astra can't ring your phone from here", "I don't have a tool for that". */
 const LACKS_A_WAY = new RegExp(
   String.raw`\b(?:i|${NAVI_NAME})\s+(?:really |simply |just )?(?:can't|cannot|can not|am not able to|is not able to|isn't able to|am unable to|is unable to|don't have (?:a|any|the) (?:way|tool|means|ability|access)|doesn't have (?:a|any|the) (?:way|tool|means|ability|access)|have no (?:way|tool|means)|has no (?:way|tool|means))\b(?!\s+(?:believe|wait|imagine|promise|recommend|agree|decide|help but|stress|thank|stop (?:thinking|laughing)|say (?:for sure|which|what|whether)|tell (?:you )?(?:which|what|whether|for sure)|be sure))`,

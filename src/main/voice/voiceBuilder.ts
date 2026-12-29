@@ -43,6 +43,7 @@ import {
   StreamingVoiceCascade,
 } from "../../core/voice/streamingVoiceCascade.ts";
 import type { HoldListenerState, VoiceEvent, VoiceHoldRelease } from "../../shared/ipc.ts";
+import type { ExpressiveGpuTtsConfig } from "../../shared/nativeVoiceIpc.ts";
 import type {
   BargeInSnapshot,
   StreamingVoiceRuntimeConfig,
@@ -199,18 +200,33 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
       mayDownload: mayDownloadHelper,
       resourceGovernor: ctx.resolveResourceGovernor,
     });
-  const configExpressive = voice.expressiveGpuTts;
-  const effectiveExpressiveGetter =
-    deps.expressiveGpuTtsConfig ??
-    (configExpressive?.enabled ? () => deps.config.value.voice.expressiveGpuTts : undefined);
-  const useCachedLocalQwen3FullVoice =
-    !useLegacyPython &&
-    !qwenTtsUrl &&
-    !effectiveExpressiveGetter &&
-    voice.engine === "full" &&
-    full !== null &&
-    programReady &&
-    cachedLocalQwen3.found;
+  /** How a designed voice speaks when it is chosen and set up: from its model on this computer. */
+  const designedVoice: Partial<ExpressiveGpuTtsConfig> | undefined =
+    voice.engine === "full" && full !== null && programReady && cachedLocalQwen3.found
+      ? {
+          enabled: true,
+          userConsented: true,
+          mode: "local-gpu",
+          engine: "qwen3-tts",
+          endpointUrl: "local-cached",
+          model: "qwen3-tts-0.6b",
+          voice: voice.design || voice.name || "astra",
+          minVramGb: 16,
+          minFreeVramGb: 2.0,
+        }
+      : undefined;
+  // Read again for every sentence: a voice server he switches on in Settings goes first at once,
+  // and the app always hands over the getter of that setting, also while it is off.
+  const ownVoiceServer = (): Partial<ExpressiveGpuTtsConfig> | undefined =>
+    deps.expressiveGpuTtsConfig?.() ?? deps.config.value.voice.expressiveGpuTts;
+  const expressiveConfig = (): Partial<ExpressiveGpuTtsConfig> | undefined => {
+    const own = ownVoiceServer();
+    return own?.enabled === true ? own : (designedVoice ?? own);
+  };
+  const usesExpressive =
+    deps.expressiveGpuTtsConfig !== undefined ||
+    designedVoice !== undefined ||
+    voice.expressiveGpuTts?.enabled === true;
   const voiceBackend: VoiceBackend = deps.createBackendOverride
     ? deps.createBackendOverride()
     : useLegacyPython
@@ -226,9 +242,9 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
             speaker: voice.design || voice.name,
             yieldFallbackBackend: createOnnxFallback(),
           })
-        : effectiveExpressiveGetter
+        : usesExpressive
           ? new ExpressiveGpuTtsBackend({
-              config: effectiveExpressiveGetter,
+              config: expressiveConfig,
               fallbackBackend: createOnnxFallback(),
               localGpuBackend: createLocalCachedQwen3Backend(),
               resourceGovernor: ctx.resolveResourceGovernor,
@@ -241,32 +257,7 @@ export async function buildDesktopVoiceStack(ctx: VoiceBuilderContext): Promise<
               authToken: deps.expressiveAuthToken,
               onStatusChange: deps.onExpressiveTtsStatusChange,
             })
-          : useCachedLocalQwen3FullVoice
-            ? new ExpressiveGpuTtsBackend({
-                config: {
-                  enabled: true,
-                  userConsented: true,
-                  mode: "local-gpu",
-                  engine: "qwen3-tts",
-                  endpointUrl: "local-cached",
-                  model: "qwen3-tts-0.6b",
-                  voice: voice.design || voice.name || "astra",
-                  minVramGb: 16,
-                  minFreeVramGb: 2.0,
-                },
-                fallbackBackend: createOnnxFallback(),
-                localGpuBackend: createLocalCachedQwen3Backend(),
-                resourceGovernor: ctx.resolveResourceGovernor,
-                getFreeVramBytes: deps.getFreeVramBytes,
-                isGameModeActive: () =>
-                  ctx.isGameModeActive() || deps.isGameModeActive?.() === true,
-                isOffline: deps.isOffline,
-                isHandsOff: () =>
-                  deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
-                getCoResidentBrainParamsB: ctx.resolveCoResidentBrainParamsB,
-                onStatusChange: deps.onExpressiveTtsStatusChange,
-              })
-            : createOnnxFallback();
+          : createOnnxFallback();
 
   fillerCache.refreshCharacter({
     language,

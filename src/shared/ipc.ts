@@ -451,6 +451,7 @@ export type BrainEvent =
   /** `away` is true when the message came from one of the user's other devices. */
   /** `correction` is true when she is putting right a reply of her own, not telling of an event. */
   /** `reply` names this reply segment, so her voice and the window agree on what went unspoken. */
+  /** `otherLanguage` is true when he wrote or spoke in another language than the one she is set to. */
   | {
       type: "status";
       state: "thinking";
@@ -459,6 +460,7 @@ export type BrainEvent =
       away?: boolean;
       correction?: boolean;
       reply?: string;
+      otherLanguage?: boolean;
     }
   /**
    * Getting her language model ready: fetching it, then loading it. "none": the download was

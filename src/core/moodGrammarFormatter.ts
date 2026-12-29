@@ -50,11 +50,13 @@ export function buildPrefixMoodGbnfGrammar(options: PrefixMoodGbnfOptions = {}):
 const LEADING_VALID_MOOD_RE = /^\s*\[\[([a-z]{3,12})\]\](?:\s+|$)/i;
 const ANY_MOOD_TAG_GLOBAL_RE = /\[\[[a-z]{3,14}\]\]/gi;
 const STRAY_DOUBLE_BRACKET_RE = /\[\[|\]\]/g;
+// One line break and `\s*` hold every further one. `(?:\r?\n)+\s*` tried all ways to share them out,
+// which took most of a minute for a few thousand empty lines of a model that was stuck.
 const HALLUCINATED_NEXT_TURN_RE =
-  /(?:\r?\n){1,}\s*(?:captain|user|owner)\s*:\s*[\s\S]*$/i;
+  /\r?\n\s*(?:captain|user|owner)\s*:\s*[\s\S]*$/i;
 const LINE_START_SPEAKER_TURN_RE = /^\s*(?:captain|user|owner)\s*:/i;
 const META_COMMENTARY_LINE_RE =
-  /(?:\r?\n)+\s*[（(][^）)\n]{4,100}(?:トーン|返して|おやすみ|note to self|meta note)[^）)\n]{0,40}[）)]\s*$/iu;
+  /\r?\n\s*[（(][^）)\n]{4,100}(?:トーン|返して|おやすみ|note to self|meta note)[^）)\n]{0,40}[）)]\s*$/iu;
 const LINE_META_COMMENTARY_RE =
   /^\s*[（(][^）)\n]{4,100}(?:トーン|返して|おやすみ|note to self|meta note)[^）)\n]{0,40}[）)]\s*$/iu;
 const COMPACT_GREETING_OR_FAREWELL_RE =

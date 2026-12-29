@@ -74,6 +74,11 @@ export function worldEnvironment(
     ...detected,
     userName: user.userName,
     home: user.home,
+    folders: {
+      desktop: `${user.home}/Desktop`,
+      documents: `${user.home}/Documents`,
+      downloads: `${user.home}/Downloads`,
+    },
     toldWorkspace: user.workspace,
   };
 }
