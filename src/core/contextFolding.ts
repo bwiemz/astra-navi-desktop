@@ -442,6 +442,9 @@ export interface ChatHistoryFoldResult {
 
 // --- Token Estimation & Signal Extraction ----------------------------------
 
+/** What she can use again for the rest of a text. A command could do something twice. */
+export const READING_TOOLS: ReadonlySet<string> = new Set(["read_file", "read_web_page"]);
+
 const TAINT_PRODUCING_TOOLS: ReadonlySet<string> = new Set([
   "read_file",
   "search_files",
@@ -602,6 +605,9 @@ export function formatFoldedBranchDigest(input: {
   bodyParts.push(`Tools: ${uniqueTools.join(", ") || "none"}`);
   if (uniqueFiles.length > 0) {
     bodyParts.push(`Files: ${uniqueFiles.join(", ")}`);
+  }
+  if (uniqueTools.some((tool) => READING_TOOLS.has(tool))) {
+    bodyParts.push("Only what his question needed was taken from what was read; for anything else in it, read it again.");
   }
   if (errors.length > 0) {
     bodyParts.push(`Errors: ${errors.join(" | ")}`);

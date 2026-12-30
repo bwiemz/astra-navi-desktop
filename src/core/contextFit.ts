@@ -14,6 +14,7 @@ import {
   foldChatHistorySubTrajectories,
   foldWireSubTrajectories,
 } from "./contextFolding.ts";
+import { inPlaceOf, shortExchange } from "./lastExchange.ts";
 import { FilesLeftOut, takeFileList, type TalkFiles } from "./talkFiles.ts";
 
 /**
@@ -203,11 +204,11 @@ export function fitChatHistory(
     let end = first + 1;
     while (end < lastUser() && history[end]?.type !== "user") end += 1;
     if (end === lastUser() && saysMoreThanCalls(history.slice(first, end))) {
-      // "How much is that together?" is on what she just answered. The file she read for it can go.
-      const whole = history.slice(first, end);
-      history.splice(first, end - first, ...whole.map((item) => (item.type === "model" ? { ...item, response: item.response.filter((part) => typeof part === "string") } : item)));
-      if (fits()) return history;
-      history.splice(first, end - first, ...whole);
+      // "How much is that together?" is on what she just answered. The text she read for it can go.
+      for (const call of history.slice(first, end).flatMap((item) => calls(item))) {
+        call.result = inPlaceOf(asText(call.result), call.name);
+      }
+      if (fits()) return list ? withNotice(first) : history;
     }
     history.splice(first, end - first);
     files = files.and(whole.slice(gone, gone + end - first));
@@ -654,14 +655,6 @@ function filesInNotes(text: string): TalkFiles {
 
 const noticeTokens = (turns: number, list: string): number => estimateTextTokens(leftOutNotice(turns, list)) + 2;
 
-/** What he asked and what she answered, without the tools she used for it; null where there were none or she said nothing. */
-function wordsOfExchange<T extends WireContextMessage>(exchange: readonly T[]): T[] | null {
-  const [his, ...hers] = exchange;
-  const said = hers.flatMap(({ role, content }) => (role === "assistant" && typeof content === "string" && content.trim() !== "" ? [content.trim()] : []));
-  if (his?.role !== "user" || said.length === 0 || !hers.some(({ role }) => role === "tool")) return null;
-  return [his, { role: "assistant", content: said.join("\n\n") } as T];
-}
-
 function textOf(message: WireContextMessage | undefined): string {
   return typeof message?.content === "string" ? message.content : "";
 }
@@ -867,7 +860,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
 
   let droppedMessages = 0;
   let shortenedMessages = 0;
-  let isWithoutCalls = false;
+  /** 1 once only the last call of the exchange before this one is left. */
+  let shortTurns = 0;
   const lastExchangeStart = (): number => {
     for (let i = lastUserIdx() - 1; i > first; i -= 1) if (wire[i]?.role === "user") return i;
     return first;
@@ -950,19 +944,25 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
         if (tokens <= budget) break;
         const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
         if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
-        // "How much is that together?" is on what she just answered. The file she read for it can go.
-        const said = wordsOfExchange(wire.slice(first, curLastUser));
-        if (said) {
-          const rest = [...wire.slice(0, first), ...said, ...wire.slice(curLastUser)];
-          const told = withoutOldest().list;
-          const named = [told, ""].find((names) => count(rest, tools) + noticeTokens(droppedTurns + 1, names) <= budget);
-          if (named !== undefined) {
-            wire.splice(first, curLastUser - first, ...said);
-            list = named;
-            isWithoutCalls = true;
-            trimmed = true;
-            break;
-          }
+        // "How much is that together?" is on what she just answered. The text she read for it can go.
+        // Room that is only kept free for his next words does not cost it either.
+        const short = shortExchange(wire.slice(first, curLastUser));
+        const ways = [
+          ...(short ? [{ exchange: short.all, turns: 0, names: list }] : []),
+          ...(short?.last ? [withoutOldest().list, ""].map((names) => ({ exchange: short.last ?? [], turns: 1, names })) : []),
+        ];
+        const way = ways.find(({ exchange, turns, names }) => {
+          const notice = droppedTurns + turns > 0 ? noticeTokens(droppedTurns + turns, names) : 0;
+          return count([...wire.slice(0, first), ...exchange, ...wire.slice(curLastUser)], tools) + notice <= most;
+        });
+        if (way) {
+          wire.splice(first, curLastUser - first, ...way.exchange);
+          list = way.names;
+          shortTurns = way.turns;
+          trimmed = true;
+          budget = most;
+          tokens = size();
+          break;
         }
       }
       const instead = withoutOldest();
@@ -976,7 +976,6 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
   rememberCut();
-  if (isWithoutCalls) tokens = size();
   // The notes hold more than the names of the files after them.
   if (hasNotes && tokens > budget && list) {
     tokens -= forList(list);
@@ -995,8 +994,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   }
   // What he says now goes before the names of old files.
   if (list && !fits()) list = "";
-  if (droppedTurns > 0 || isWithoutCalls) {
-    const notice = leftOutNotice(droppedTurns + (isWithoutCalls ? 1 : 0), list);
+  if (droppedTurns + shortTurns > 0) {
+    const notice = leftOutNotice(droppedTurns + shortTurns, list);
     list = "";
     const firstMsg = wire[first];
     if (firstMsg && firstMsg.role === "user") {

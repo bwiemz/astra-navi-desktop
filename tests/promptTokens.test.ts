@@ -14,6 +14,7 @@ import {
 } from "../src/core/contextFit.ts";
 import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import type { ManagedLlamaSessionPromptOptions } from "../src/core/llamaServerBackend.ts";
+import { fitRequest } from "../src/core/llamaServerBackend/fitRequest.ts";
 import { PromptTokens, promptTokensOf } from "../src/core/llamaServerBackend/promptTokens.ts";
 import type { RunningConnection, WireMessage } from "../src/core/llamaServerBackend/types.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
@@ -425,6 +426,75 @@ describe("cutting a conversation that has grown too long", () => {
     const cut = fitWireMessagesToContext(short as WireContextMessage[], [], 1_024, { mostForTurn: 9_000 });
     expect(full).toBeLessThan(1_024);
     expect(cut.trimmed).toBe(false);
+  });
+});
+
+/**
+ * On a real computer `save_task` came on offer in the middle of a talk about a file. The server had
+ * not counted that tool list, so the request was held to the lower limit of an estimate, room for his
+ * next words was kept free besides, and the last three exchanges went. At "How much do points 1, 2
+ * and 3 cost together?" neither the file nor her answer with the three costs was there.
+ */
+describe("a tool that comes on offer in the middle of a talk", () => {
+  const CONTEXT = 16_384;
+  const FIXED = 12_300;
+  const tool = (name: string, words = 38) => ({ type: "function", function: { name, description: "Looks something up in the notes. ".repeat(words) } });
+  const tools = Array.from({ length: 47 }, (_, n) => tool(`tool_${n}`));
+  const more = [...tools, tool("save_task", 45)];
+  const sizeOf = (messages: readonly WireMessage[]): number =>
+    messages.slice(1).reduce((sum, { content, tool_calls }) => sum + 5 + tokensIn(String(content ?? "")) + (tool_calls ? 24 + tokensIn(JSON.stringify(tool_calls)) : 0), 0);
+  const COSTS = "Point 1 costs 540 euros, point 2 costs 720 euros and point 3 costs 110 euros.";
+  const reading = (at: number, question: string, answer: string, words = 400): WireMessage[] => [
+    user(question),
+    { role: "assistant", content: null, tool_calls: [{ id: `c${at}`, type: "function", function: { name: "read_file", arguments: '{"path":"/home/alex/yearly.txt"}' } }] },
+    { role: "tool", tool_call_id: `c${at}`, content: "a point about the garden and what it costs ".repeat(words / 8) },
+    reply(answer),
+  ];
+  const talk: WireMessage[] = [
+    system,
+    user("How do I sharpen a knife?"),
+    reply("With a stone, slowly and at the same angle. ".repeat(20)),
+    ...reading(1, "What is in /home/alex/yearly.txt?", "Thirty points of the house meeting. ".repeat(16)),
+    ...reading(2, "What does point 7 cost?", "Point 7, the garden beds, costs 840 euros. ".repeat(6)),
+    ...reading(3, "And points 1 to 5, with their costs and days?", COSTS),
+  ];
+  const LATER = user("How much do points 1, 2 and 3 cost together?");
+
+  async function asked({ counted, ahead, words = 0 }: { counted: boolean; ahead: boolean; words?: number }) {
+    const tokens = new PromptTokens(async (text) => tokensIn(text));
+    const said = words === 0 ? talk : [...talk.slice(0, -1), reply(`${COSTS} ${"It was a long evening. ".repeat(words / 5)}`)];
+    const noted = said.slice(0, 7);
+    tokens.note(noted, tools, FIXED + sizeOf(noted));
+    if (counted) tokens.note(noted, more, FIXED + 380 + sizeOf(noted));
+    const limits = { contextTokens: CONTEXT };
+    if (ahead) await fitRequest(tokens, said, more, { ...limits, spare: 360 });
+    const fitted = await fitRequest(tokens, [...said, LATER], more, limits);
+    return { ...fitted, text: fitted.messages.map(({ content }) => String(content)).join("\n"), size: FIXED + 380 + sizeOf(fitted.messages) };
+  }
+
+  it.each([
+    { counted: false, ahead: true },
+    { counted: false, ahead: false },
+    { counted: true, ahead: true },
+    { counted: true, ahead: false },
+  ])("keeps what he goes on from: counted $counted, read ahead $ahead", async (how) => {
+    const { text, size, messages, droppedTurns } = await asked(how);
+    // A tool more is no reason to let go of more than had to go once the server counted it.
+    expect(droppedTurns).toBeLessThanOrEqual((await asked({ ...how, counted: true })).droppedTurns);
+    expect(text).toContain(COSTS);
+    expect(JSON.stringify(messages)).toContain("yearly.txt");
+    expect(text).toContain(String(LATER.content));
+    // The least that is kept for her reply.
+    expect(size).toBeLessThan(CONTEXT * 0.9);
+  });
+
+  it("lets go of the text she read, and not of her answer, where that is as much as fits", async () => {
+    for (const words of [800, 900, 1_000, 1_100]) {
+      const { text, size, messages } = await asked({ counted: false, ahead: true, words });
+      expect(text, String(words)).toContain(COSTS);
+      expect(JSON.stringify(messages), String(words)).toContain("yearly.txt");
+      expect(size, String(words)).toBeLessThan(CONTEXT * 0.9);
+    }
   });
 });
 

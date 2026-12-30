@@ -170,8 +170,10 @@ describe("the files of the turns that a request has no room for", () => {
       expect(texts(messages)).toContain(SAID);
       expect(texts(messages).join("\n")).toContain("yearly.txt");
       expect(texts(messages).at(-1)).toBe(LATER);
-      expect(messages.map(({ role }) => role).join()).toBe("system,user,assistant,user,assistant,user");
-      expect(messages.some((message) => message.tool_calls !== undefined)).toBe(false);
+      // Without the call she would take it that she can answer the next question without a look, too.
+      expect(messages.map(({ role }) => role).join()).toBe("system,user,assistant,user,assistant,tool,assistant,user");
+      expect(messages[4]?.tool_calls?.[0]?.function.arguments).toContain("yearly.txt");
+      expect(texts(messages)[5]).toContain("read it again");
       expect(texts(withRoom(chat, 160, { cut }))).toEqual(texts(messages));
     });
 
@@ -196,8 +198,11 @@ describe("the files of the turns that a request has no room for", () => {
       { type: "user", text: "What do points 1 to 5 say?" },
       { type: "model", response: [{ type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, "Point 1 costs 540 euros."] },
     ];
+    const callOf = (items: readonly ChatHistoryItem[]): string => JSON.stringify(items.at(-2));
     const later = (most: number): ChatHistoryItem[] => fitChatHistory({ chatHistory: [{ type: "system", text: words(1_000) }, ...talk(), ...read, { type: "user", text: "And together?" }], maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() });
-    expect(later(500).slice(-2)).toEqual([{ type: "model", response: ["Point 1 costs 540 euros."] }, { type: "user", text: "And together?" }]);
+    expect(callOf(later(560))).toContain("yearly.txt");
+    expect(callOf(later(560))).toContain("read it again");
+    expect(callOf(later(560))).toContain("Point 1 costs 540 euros.");
     const last = words(6_400);
     const tight = JSON.stringify(inApp(last, 2_000));
     expect(tight).toContain(last);

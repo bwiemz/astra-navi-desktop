@@ -105,7 +105,7 @@ async function stepThatFits(
   const fixed = promptTokens.fixed(step.messages, step.tools);
   const instructions = step.messages.slice(0, 1);
   const room =
-    mostOfRequest(limits, fixed !== null) -
+    mostOfRequest(limits, promptTokens.knows(step.messages, step.tools)) -
     (fixed ?? promptTokens.count(instructions, step.tools));
   const spare = spareForHisWords(start.history ?? [], room);
   const { messages, estimatedTokens } = await fitRequest(
