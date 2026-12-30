@@ -600,7 +600,9 @@ export type OwnedRowsTable =
   | "memory_words"
   | "memory_trigrams"
   | "connector_words"
-  | "episode_words";
+  | "episode_words"
+  | "entity_edges"
+  | "synonymy_edges";
 
 /**
  * Another program (the app, the background service or the `astra` command) held her.db for

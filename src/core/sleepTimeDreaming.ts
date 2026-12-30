@@ -96,6 +96,36 @@ export interface Tier1CoreBriefResult {
   readonly generatedAt: string;
 }
 
+/** Whether a note may be told in the core brief. */
+function mayBeInBrief(m: Memory, exclusionPolicy?: ExclusionPolicy | null): boolean {
+  if (!isActiveMemory(m) || isHeldForReview(m)) return false;
+  if (m.quarantined === true) return false;
+  if (exclusionPolicy?.isMemoryExcluded(m) === true) return false;
+  const prov = inferProvenanceClass(m);
+  if (prov !== "owner_direct" && prov !== "agent_inferred") return false;
+  if (!isTurnZeroTaintForSleepTime(m)) return false;
+  return !detectMemoryPoisoning(m.text, m.points).poisoned;
+}
+
+/** What the core brief says of a note; null for one with a secret in it. */
+function briefLineOf(note: Memory): string | null {
+  const cleanText = withoutSecrets(note.text).replace(/\s+/g, " ").trim();
+  if (!cleanText || cleanText !== note.text.replace(/\s+/g, " ").trim()) return null;
+  return `- (${note.kind}) ${cleanText} ${formatProvenanceBadge(deriveProvenanceEnvelope(note))}`;
+}
+
+/** Whether every line of a brief is what one of `notes` says now. */
+export function isBriefCurrent(
+  brief: string,
+  notes: readonly Memory[],
+  exclusionPolicy?: ExclusionPolicy | null,
+): boolean {
+  const lines = new Set(
+    notes.filter((note) => mayBeInBrief(note, exclusionPolicy)).map(briefLineOf),
+  );
+  return brief.split("\n").every((line) => lines.has(line));
+}
+
 /**
  * Pre-computes a compact, secret-scrubbed, zero-taint Tier-1 Core working brief during idle
  * dreaming so interactive turns can read core owner profile/preferences at `0 ms` cost.
@@ -113,16 +143,7 @@ export function buildTier1PrecomputedCoreBrief(
   const maxItems = Math.max(1, options.maxItems ?? 18);
   const maxChars = Math.max(256, options.maxChars ?? 2800);
 
-  const eligible = memories.filter((m) => {
-    if (!isActiveMemory(m) || isHeldForReview(m)) return false;
-    if (m.quarantined === true) return false;
-    if (options.exclusionPolicy?.isMemoryExcluded(m) === true) return false;
-    const prov = inferProvenanceClass(m);
-    if (prov !== "owner_direct" && prov !== "agent_inferred") return false;
-    if (!isTurnZeroTaintForSleepTime(m)) return false;
-    if (detectMemoryPoisoning(m.text, m.points).poisoned) return false;
-    return true;
-  });
+  const eligible = memories.filter((m) => mayBeInBrief(m, options.exclusionPolicy));
 
   const sorted = [...eligible].sort((a, b) => {
     const provA = inferProvenanceClass(a) === "owner_direct" ? 1 : 0;
@@ -143,10 +164,8 @@ export function buildTier1PrecomputedCoreBrief(
   let charCount = 0;
   for (const item of sorted) {
     if (includedIds.length >= maxItems) break;
-    const cleanText = withoutSecrets(item.text).replace(/\s+/g, " ").trim();
-    if (!cleanText || cleanText !== item.text.replace(/\s+/g, " ").trim()) continue;
-    const badge = formatProvenanceBadge(deriveProvenanceEnvelope(item));
-    const line = `- (${item.kind}) ${cleanText} ${badge}`;
+    const line = briefLineOf(item);
+    if (line === null) continue;
     if (charCount + line.length + 1 > maxChars) break;
     lines.push(line);
     includedIds.push(item.id);

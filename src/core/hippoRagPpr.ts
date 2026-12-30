@@ -1223,7 +1223,6 @@ export class EncryptedHippoRagSqliteIndex {
   ): PersistentEntityEdge[] {
     if (edges.length === 0 || !this.db.isOpen || !this.db.hasTable("entity_edges")) return [];
     this.ensureHydrated();
-    const enc = this.enc;
     const written: PersistentEntityEdge[] = [];
     this.db.together(() => {
       for (const raw of edges) {
@@ -1239,27 +1238,7 @@ export class EncryptedHippoRagSqliteIndex {
           validFrom: raw.validFrom,
           validUntil: raw.validUntil ?? null,
         };
-        const srcHash = lookupKey(enc, "entity-edge-src", edge.sourceEntity);
-        const dstHash = lookupKey(enc, "entity-edge-dst", edge.targetEntity);
-        const factHash = edge.factId ? lookupKey(enc, "entity-edge-fact", edge.factId) : "";
-        const sealedPayload = sealText(
-          enc,
-          JSON.stringify(edge),
-          SEALED_CONTEXT.entityEdgePayload(id),
-        );
-        const sealedMeta = sealMeta(enc, "entity_edges", [id], {
-          validFrom: edge.validFrom,
-          validUntil: edge.validUntil,
-        });
-        this.db.run(
-          "INSERT OR REPLACE INTO entity_edges (id, source_hash, target_hash, fact_id, payload, meta) VALUES (?, ?, ?, ?, ?, ?)",
-          id,
-          srcHash,
-          dstHash,
-          factHash || null,
-          sealedPayload,
-          sealedMeta,
-        );
+        this.writeEntityEdge(edge);
         this.indexEntityEdge(edge);
         written.push(edge);
       }
@@ -1273,7 +1252,6 @@ export class EncryptedHippoRagSqliteIndex {
   ): SynonymyEdge[] {
     if (edges.length === 0 || !this.db.isOpen || !this.db.hasTable("synonymy_edges")) return [];
     this.ensureHydrated();
-    const enc = this.enc;
     const written: SynonymyEdge[] = [];
     const nowIso = new Date().toISOString();
     this.db.together(() => {
@@ -1288,27 +1266,98 @@ export class EncryptedHippoRagSqliteIndex {
           cosine: Number(raw.cosine.toFixed(5)),
           updatedAt,
         };
-        const hashA = lookupKey(enc, "syn-node", normalizeHippoEntity(syn.nodeA) || syn.nodeA);
-        const hashB = lookupKey(enc, "syn-node", normalizeHippoEntity(syn.nodeB) || syn.nodeB);
-        const sealedPayload = sealText(
-          enc,
-          JSON.stringify({ nodeA: syn.nodeA, nodeB: syn.nodeB, cosine: syn.cosine }),
-          SEALED_CONTEXT.synonymyEdgePayload(id),
-        );
-        const sealedMeta = sealMeta(enc, "synonymy_edges", [id], { updatedAt });
-        this.db.run(
-          "INSERT OR REPLACE INTO synonymy_edges (id, node_a_hash, node_b_hash, payload, meta) VALUES (?, ?, ?, ?, ?)",
-          id,
-          hashA,
-          hashB,
-          sealedPayload,
-          sealedMeta,
-        );
+        this.writeSynonymyEdge(syn);
         this.indexSynonymyEdge(syn);
         written.push(syn);
       }
     });
     return written;
+  }
+
+  private writeEntityEdge(edge: PersistentEntityEdge): void {
+    const enc = this.enc;
+    this.db.run(
+      "INSERT OR REPLACE INTO entity_edges (id, source_hash, target_hash, fact_id, payload, meta) VALUES (?, ?, ?, ?, ?, ?)",
+      edge.id,
+      lookupKey(enc, "entity-edge-src", edge.sourceEntity),
+      lookupKey(enc, "entity-edge-dst", edge.targetEntity),
+      edge.factId ? lookupKey(enc, "entity-edge-fact", edge.factId) : null,
+      sealText(enc, JSON.stringify(edge), SEALED_CONTEXT.entityEdgePayload(edge.id)),
+      sealMeta(enc, "entity_edges", [edge.id], {
+        validFrom: edge.validFrom,
+        validUntil: edge.validUntil,
+      }),
+    );
+  }
+
+  private writeSynonymyEdge({ id, nodeA, nodeB, cosine, updatedAt }: SynonymyEdge): void {
+    const enc = this.enc;
+    this.db.run(
+      "INSERT OR REPLACE INTO synonymy_edges (id, node_a_hash, node_b_hash, payload, meta) VALUES (?, ?, ?, ?, ?)",
+      id,
+      lookupKey(enc, "syn-node", normalizeHippoEntity(nodeA) || nodeA),
+      lookupKey(enc, "syn-node", normalizeHippoEntity(nodeB) || nodeB),
+      sealText(
+        enc,
+        JSON.stringify({ nodeA, nodeB, cosine }),
+        SEALED_CONTEXT.synonymyEdgePayload(id),
+      ),
+      sealMeta(enc, "synonymy_edges", [id], { updatedAt }),
+    );
+  }
+
+  /**
+   * Leaves these links between her notes and no others: an earlier dream's that do not hold any
+   * more go, as do links of notes she no longer has. A link that is there already is not written
+   * again, which is told by its id alone: with thousands of notes most of them are.
+   */
+  replaceNoteLinks(
+    links: readonly Omit<PersistentEntityEdge, "id">[],
+    synonyms: readonly Pick<SynonymyEdge, "nodeA" | "nodeB" | "cosine">[],
+  ): void {
+    if (!this.db.isOpen || !this.db.hasTable("entity_edges")) return;
+    const idOf = (prefix: string, link: object): string => {
+      const key = lookupKey(this.enc, "note-link", JSON.stringify(link));
+      return `${prefix}-${createHash("sha256").update(key, "utf8").digest("hex").slice(0, 12)}`;
+    };
+    const updatedAt = new Date().toISOString();
+    const named = (entity: string): string => normalizeHippoEntity(entity) || entity;
+    const edges = new Map(
+      links.map((link) => [
+        idOf("ee", link),
+        { ...link, sourceEntity: named(link.sourceEntity), targetEntity: named(link.targetEntity) },
+      ]),
+    );
+    const pairs = new Map(
+      synonyms.map(({ nodeA, nodeB, cosine: raw }) => {
+        const pair = { nodeA, nodeB, cosine: Number(raw.toFixed(5)) };
+        return [idOf("sy", pair), pair];
+      }),
+    );
+    /** Those to write, once the rows of all others are gone. */
+    const missing = <Link>(
+      table: "entity_edges" | "synonymy_edges",
+      wanted: ReadonlyMap<string, Link>,
+    ): [string, Link][] => {
+      const there = new Set(
+        this.db.all<{ id: string }>(`SELECT id FROM ${table}`).map((row) => row.id),
+      );
+      this.db.deleteRowsOf(
+        table,
+        "id",
+        [...there].filter((id) => !wanted.has(id)),
+      );
+      return [...wanted].filter(([id]) => !there.has(id));
+    };
+    this.db.together(() => {
+      for (const [id, link] of missing("entity_edges", edges)) {
+        this.writeEntityEdge({ id, ...link });
+      }
+      for (const [id, pair] of missing("synonymy_edges", pairs)) {
+        this.writeSynonymyEdge({ id, ...pair, updatedAt });
+      }
+    });
+    this.clear();
   }
 
   listSynonymyEdges(): SynonymyEdge[] {

@@ -1482,3 +1482,35 @@ describe("PlaceEraser", () => {
     expect(all).toEqual([]);
   });
 });
+
+describe("a note he has her forget after she dreamt of it", () => {
+  it(
+    "is nowhere on the disk any more, word for word",
+    async () => {
+      const { rig, daemon } = await rigged();
+      const memory = present(daemon.getMemoryStore());
+      const texts = ["He is allergic to Quillonuts", "His sister is called Clara", "He sails"];
+      for (const text of texts) await memory.save({ kind: "fact", text });
+      // Each its own numbers: she takes notes with the same ones for one.
+      const { embedder } = daemon.getRecall() as unknown as {
+        embedder: { embed(all: string[]): Promise<Float32Array[]> };
+      };
+      embedder.embed = (all) =>
+        Promise.resolve(
+          all.map((text) => Float32Array.from(texts, (own) => (text.includes(own) ? 1 : 0.4))),
+        );
+      const report = await present(daemon.getMemoryDreamer()).dream({
+        ...{ enabled: true, localOnly: true, inferenceLocalityLeavesMachine: false },
+        ...{ userAway: true, gameActive: false },
+      });
+      expect(report).toMatchObject({ ran: true, tier1BriefPrecomputed: true, mergedGroups: [] });
+      expect((await whereOnDisk(rig, "Quillonuts")).files.sort()).toEqual(["memory", "memory-os"]);
+
+      const [goes] = memory.all().filter(({ text }) => text.includes("Quillonuts"));
+      expect(await memory.forget(present(goes).id)).toBe(true);
+      expect(await whereOnDisk(rig, "Quillonuts")).toEqual({ files: [], tables: [] });
+      expect((await whereOnDisk(rig, "Clara")).files).toContain("memory");
+    },
+    testLimit(60_000),
+  );
+});

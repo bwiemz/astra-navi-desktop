@@ -92,6 +92,33 @@ export const RECALL_MODEL_NAME = HELPER_MODELS.recall.name;
 /** What fetching the recall model costs (its pinned files, added up), for the words that ask. */
 export const RECALL_MODEL_SIZE_MB = helperModelSizeMb("recall");
 
+/** What of a text the model is given. */
+const MAX_TEXT_CHARS = 1200;
+/** How many texts it is given at once, and how many when they are as long as they may be. */
+const MAX_BATCH = 64;
+const MAX_BATCH_OF_LONGEST = 16;
+
+/**
+ * Which of the texts of these lengths go to the model together, by their places. It fills each up
+ * to the longest of its batch and its memory grows with their number times that length squared:
+ * 5,000 notes at once with one long one among them took more than Electron gives out, which ended
+ * the app. Texts of about the same length also leave little to fill up.
+ */
+export function embedBatches(lengths: readonly number[]): number[][] {
+  const most = MAX_BATCH_OF_LONGEST * MAX_TEXT_CHARS ** 2;
+  const batches: number[][] = [];
+  let batch: number[] = [];
+  for (const [place, length] of [...lengths.entries()].sort(([, a], [, b]) => a - b)) {
+    const isFull = batch.length >= MAX_BATCH || (batch.length + 1) * length ** 2 > most;
+    if (isFull && batch.length > 0) {
+      batches.push(batch);
+      batch = [];
+    }
+    batch.push(place);
+  }
+  return batch.length > 0 ? [...batches, batch] : batches;
+}
+
 /** Thrown instead of fetching the recall model when the user has not allowed it. */
 export class RecallModelNotDownloadedError extends Error {
   constructor() {
@@ -356,14 +383,19 @@ export class LocalEmbedder implements Embedder {
       poolAcquired = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_EMBEDDER_ID) ?? false;
       this.lastUsedMs = Date.now();
       // This model was trained with these two prefixes and matches poorly without them.
-      const output = await extract(
-        texts.map((text) => `${kind}: ${text.slice(0, 1200)}`),
-        { pooling: "mean", normalize: true },
-      );
-      const width = output.dims[1] ?? 0;
-      return texts.map((_text, index) =>
-        this.applyAdapter(output.data.slice(index * width, (index + 1) * width)),
-      );
+      const given = texts.map((text) => `${kind}: ${text.slice(0, MAX_TEXT_CHARS)}`);
+      const vectors: Float32Array[] = given.map(() => new Float32Array(0));
+      for (const batch of embedBatches(given.map((text) => text.length))) {
+        const output = await extract(
+          batch.map((place) => given[place] ?? ""),
+          { pooling: "mean", normalize: true },
+        );
+        const width = output.dims[1] ?? 0;
+        batch.forEach((place, row) => {
+          vectors[place] = this.applyAdapter(output.data.slice(row * width, (row + 1) * width));
+        });
+      }
+      return vectors;
     } finally {
       if (poolAcquired) {
         this.resourceGovernor?.onnxPool.release(ONNX_POOL_EMBEDDER_ID);

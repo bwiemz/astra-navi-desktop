@@ -324,6 +324,14 @@ interface Stored {
   vector: Float32Array;
 }
 
+/** A note whose vector is missing, or of what it said before. */
+interface StaleNote {
+  readonly id: string;
+  readonly text: string;
+  readonly hash: string;
+  readonly active: boolean;
+}
+
 interface TextDigest {
   text: string;
   /** The digest of an empty text: another one means that the key of the digests has changed. */
@@ -333,6 +341,8 @@ interface TextDigest {
 
 /** On a large store, how many notes that share a word with the question are looked at. */
 const MAX_WORD_HITS = 96;
+/** How many notes get their vectors before those are kept. */
+const NOTES_AT_ONCE = 256;
 
 /** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
 function isRecallModelNotDownloaded(error: unknown): boolean {
@@ -359,6 +369,8 @@ export class Recall {
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
   private readonly statements = new Map<string, Stored>();
+  /** The model works on one part of the notes at a time. */
+  private embedding: Promise<void> = Promise.resolve();
   /** The digest last worked out for each note. Weak: the text in it goes when the note does. */
   private readonly digests = {
     passage: new WeakMap<Memory, TextDigest>(),
@@ -482,7 +494,7 @@ export class Recall {
       }
     }
 
-    const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
+    const stale: StaleNote[] = [];
     const keyMark = hashOf("", vectorKey);
     const digests = this.digests[cacheKind];
     for (const memory of memories) {
@@ -568,20 +580,49 @@ export class Recall {
       }
     }
 
+    // One part after the other, each kept once it is done: nothing of it is lost when she closes
+    // meanwhile, and two of these at the same time share the work instead of doing all of it twice.
+    for (let at = 0; at < stale.length; at += NOTES_AT_ONCE) {
+      const part = stale.slice(at, at + NOTES_AT_ONCE);
+      const work = this.embedding.then(() =>
+        this.embedStale(
+          part.filter((entry) => cache.get(entry.id)?.hash !== entry.hash),
+          cache,
+          kind,
+          cacheKind,
+        ),
+      );
+      this.embedding = work.catch(() => undefined);
+      await work;
+    }
+  }
+
+  private async embedStale(
+    stale: readonly StaleNote[],
+    cache: Map<string, Stored>,
+    kind: "query" | "passage",
+    cacheKind: "passage" | "statement",
+  ): Promise<void> {
     if (stale.length === 0) return;
+    const db = this.db;
+    const vectorKey = db?.isOpen
+      ? (this.store.getEncryptedStore() ?? db.getEncryptedStore())
+      : null;
     const vectors = await this.embedder.embed(
       stale.map((entry) => entry.text),
       kind,
     );
+    // Forgotten meanwhile: nothing of it is kept.
+    const present = new Set(this.store.allHistory().map((memory) => memory.id));
     const updated: { id: string; hash: string; vector: Float32Array }[] = [];
     stale.forEach((entry, index) => {
       const vector = vectors[index];
-      if (!vector) return;
+      if (!vector || !present.has(entry.id)) return;
       cache.set(entry.id, { hash: entry.hash, vector });
       if (cacheKind === "passage") this.passageVectorIndex.upsert(entry.id, vector);
       updated.push({ id: entry.id, hash: entry.hash, vector });
     });
-    if (db && db.isOpen && updated.length > 0) {
+    if (db?.isOpen && updated.length > 0) {
       db.together(() => {
         for (const entry of updated) {
           db.run(

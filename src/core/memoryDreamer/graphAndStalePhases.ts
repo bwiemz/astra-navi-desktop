@@ -146,30 +146,30 @@ export async function runAmemAndSynonymyPhase(ctx: {
         });
       }
     }
-    if (aMemEdges.length > 0 && sqliteHippo) {
-      sqliteHippo.upsertEntityEdgesBatch(aMemEdges);
-    }
-    aMemNeighborLinksAdded = aMemEdges.length;
   }
   if (shouldHalt()) return { halted: true, aMemNeighborLinksAdded, synonymyEdgesMaterialized };
 
   // Phase 4c (v7.1): Materialize dense HippoRAG-2 synonymy edges (`cos >= 0.84`) into sealed SQLite.
   const synonymyThreshold = synonymyMinCosine ?? DEFAULT_SYNONYMY_COSINE;
-  if (activeVecIndex.size >= 2) {
-    const synPairs = activeVecIndex.computeSynonymyPairs({
-      minCosine: synonymyThreshold,
-      maxNeighborsPerNode: 4,
-      maxPairs: 1024,
-      shouldAbort: shouldHalt,
-    });
-    if (shouldHalt()) return { halted: true, aMemNeighborLinksAdded, synonymyEdgesMaterialized };
-    if (synPairs.length > 0 && sqliteHippo) {
-      const written = sqliteHippo.upsertSynonymyEdgesBatch(synPairs);
-      synonymyEdgesMaterialized += written.length;
-    } else {
-      synonymyEdgesMaterialized += synPairs.length;
-    }
+  const synPairs =
+    activeVecIndex.size >= 2
+      ? activeVecIndex.computeSynonymyPairs({
+          minCosine: synonymyThreshold,
+          maxNeighborsPerNode: 4,
+          maxPairs: 1024,
+          shouldAbort: shouldHalt,
+        })
+      : [];
+  if (shouldHalt()) return { halted: true, aMemNeighborLinksAdded, synonymyEdgesMaterialized };
+  // Notes without vectors are not notes without links: those of an earlier dream stay then.
+  if (activeVecIndex.size >= 2 || cleanActiveForGraph.length < 2) {
+    sqliteHippo?.replaceNoteLinks(
+      aMemEdges,
+      synPairs.filter(({ cosine }) => cosine >= DEFAULT_SYNONYMY_COSINE),
+    );
   }
+  aMemNeighborLinksAdded = aMemEdges.length;
+  synonymyEdgesMaterialized = synPairs.length;
   if (memoryOs && !shouldHalt()) {
     try {
       const syncRes = await memoryOs.syncHotIndexToSqlite(vectors, {

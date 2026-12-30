@@ -848,7 +848,11 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     tier1BriefIncludedCount = coreBrief.includedIds.length;
     if (deps.memoryOs) {
       try {
-        await deps.memoryOs.upsertPrecomputedCoreBrief(coreBrief.brief, nowIso);
+        await deps.memoryOs.upsertPrecomputedCoreBrief(
+          coreBrief.brief,
+          nowIso,
+          coreBrief.includedIds,
+        );
       } catch {
         // Non-fatal: Memory OS write skipped cleanly if locked/unattached.
       }

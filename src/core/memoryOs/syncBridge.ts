@@ -4,6 +4,7 @@ import {
   type EncryptedHippoRagSqliteIndex,
 } from "../hippoRagPpr.ts";
 import { isUntrustedOrLocalOnlyMemory, type MemoryStore } from "../memory.ts";
+import { isBriefCurrent } from "../sleepTimeDreaming.ts";
 import { pruneDanglingReferences } from "./erasure.ts";
 import {
   cloneProceduralSkill,
@@ -23,6 +24,7 @@ import {
   type MemoryOsState,
   type ProceduralSkillRecord,
 } from "./schemas.ts";
+import { coreBriefIn, dropCoreBrief, mirrorIdOf } from "./noteMirror.ts";
 import type { MemoryOsIndexes, MemoryOsPortableExportSnapshot } from "./types.ts";
 
 /**
@@ -104,7 +106,7 @@ export function syncFromMemoryStoreMutation(
     const attribute = clampStr(mem.field, 160, clampStr(mem.kind, 160, "fact"));
     activeSlotWinner.set(
       slotKey(compId, entity, attribute),
-      clampStr(`mem-${mem.id}`, 128, "mem-unknown"),
+      mirrorIdOf(mem.id),
     );
   }
 
@@ -125,7 +127,7 @@ export function syncFromMemoryStoreMutation(
     if (isUntrustedOrLocalOnlyMemory(mem) || exclusionPolicy?.isMemoryExcluded(mem)) continue;
     const compId = clampStr(mem.namespace, 96, DEFAULT_COMPARTMENT_ID);
     if (isErased(mem.id, compId)) continue;
-    const mirrorId = clampStr(`mem-${mem.id}`, 128, "mem-unknown");
+    const mirrorId = mirrorIdOf(mem.id);
     const provenanceParent = clampStr(mem.id, 128, mirrorId);
     const invalidatedAt =
       mem.validUntil !== undefined && mem.validUntil !== null
@@ -313,6 +315,15 @@ export function syncFromMemoryStoreMutation(
 
   if (removedIds.size > 0) {
     pruneDanglingReferences(state, removedIds);
+  }
+  const brief = coreBriefIn(state);
+  if (brief) {
+    const madeOf = new Set(brief.provenanceParents);
+    const notes = history.filter((note) => madeOf.has(note.id));
+    if (!isBriefCurrent(brief.value, notes, exclusionPolicy)) {
+      dropCoreBrief(state);
+      mutated = true;
+    }
   }
   if (needsReindex) {
     rebuildMemoryOsIndexes(indexes, state);
