@@ -38,7 +38,7 @@ import {
   toIsoTimestamp,
   tokenizeMemoryText,
 } from "./memoryOs/helpers.ts";
-import { CORE_BRIEF_KEY, MEMORY_OS_SEALED_FILE } from "./memoryOs/noteMirror.ts";
+import { CORE_BRIEF_KEY } from "./memoryOs/noteMirror.ts";
 import {
   attachBidirectionalLink,
   buildInspectionSnapshot,
@@ -111,8 +111,10 @@ import type {
  *    so shredding a compartment key cryptographically destroys its encrypted payload.
  */
 
+/** Sealed Memory OS filename inside `dataDir` (registered in `zpDataDir.ts` & `profileBackup.ts`). */
+export const MEMORY_OS_SEALED_FILE = "memory-os.enc" as const;
+
 export {
-  MEMORY_OS_SEALED_FILE,
   DEFAULT_COMPARTMENT_ID,
   CoreWorkingFactSchema,
   WorkingScratchpadItemSchema,

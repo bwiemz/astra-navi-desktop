@@ -1,9 +1,6 @@
 import { pruneDanglingReferences } from "./erasure.ts";
 import { MemoryOsStateSchema, type MemoryOsState } from "./schemas.ts";
 
-/** Sealed Memory OS filename inside `dataDir` (registered in `zpDataDir.ts` & `profileBackup.ts`). */
-export const MEMORY_OS_SEALED_FILE = "memory-os.enc" as const;
-
 const MIRROR = "mem-";
 const MAX_ID = 128;
 

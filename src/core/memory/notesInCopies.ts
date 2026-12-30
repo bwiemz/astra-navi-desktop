@@ -7,12 +7,7 @@ import { z } from "zod";
 import { lazySchema } from "../../shared/lazySchema.ts";
 import { assertDataDirWritable } from "../dataDirFreeze.ts";
 import { KeyUnavailableError, type EncryptedStore } from "../encryptedStore.ts";
-import {
-  MEMORY_OS_SEALED_FILE,
-  notesMirroredIn,
-  parseMemoryOs,
-  takeNotesOutOf,
-} from "../memoryOs/noteMirror.ts";
+import { notesMirroredIn, parseMemoryOs, takeNotesOutOf } from "../memoryOs/noteMirror.ts";
 import {
   MAX_SEALED_COPY_BYTES,
   readRegularFileBounded,
@@ -198,7 +193,7 @@ const lookIntoMemoryOs: Look = (contents, _enc, ids) => {
 /** The copies beside that of her notes which have them too, told apart by their ids alone. */
 const BY_IDS: ReadonlyMap<string, Look> = new Map([
   ["her.db", lookIntoDatabase],
-  [MEMORY_OS_SEALED_FILE, lookIntoMemoryOs],
+  ["memory-os.enc", lookIntoMemoryOs],
 ]);
 
 export interface NotesInCopiesOptions {
