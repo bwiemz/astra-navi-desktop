@@ -37,7 +37,7 @@ const isNear = (said: number, real: number, isAbout: boolean): boolean => (isAbo
 function isAsLong(count: string, what: string, isAbout: boolean, text: string | undefined): boolean {
   if (text === undefined) return false;
   const said = Number(count.replace(/[,.]/g, ""));
-  const real = /^w/i.test(what) ? (text.match(/\S+/g) ?? []).length : /^li/i.test(what) ? text.replace(/\n+$/, "").split("\n").length : /^le/i.test(what) ? (text.match(/\p{L}/gu) ?? []).length : text.length;
+  const real = /^w/i.test(what) ? (text.match(/\S+/g) ?? []).length : /^li/i.test(what) ? text.replace(/(?<!\n)\n+$/, "").split("\n").length : /^le/i.test(what) ? (text.match(/\p{L}/gu) ?? []).length : text.length;
   return isNear(said, real, isAbout);
 }
 

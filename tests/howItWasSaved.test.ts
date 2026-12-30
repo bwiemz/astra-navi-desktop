@@ -28,6 +28,7 @@ describe("a true sentence on how a file was saved", () => {
     "Astra saved the news summary as summary.txt in your Documents folder.",
     `Astra saved it, about ${LONG + 6} characters in summary.txt.`,
     "Astra saved it, 26 words in summary.txt.",
+    "Astra saved it, 1 line in summary.txt.",
   ])("stays: %s", (reply) => {
     expect(stays(reply)).toBe(true);
   });
