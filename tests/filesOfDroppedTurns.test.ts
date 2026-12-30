@@ -11,6 +11,8 @@ import {
   type WireContextFitOptions,
   type WireContextMessage,
 } from "../src/core/contextFit.ts";
+import { foldWireSubTrajectories } from "../src/core/contextFolding.ts";
+import { shortExchange } from "../src/core/lastExchange.ts";
 import { historyToWireMessages } from "../src/core/llamaServerBackend/wireAndThinking.ts";
 
 /**
@@ -180,6 +182,44 @@ describe("the files of the turns that a request has no room for", () => {
     it("go whole where not even that fits", () => {
       const long = [...chat.slice(0, -1), { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: {}, result: words(9_000) }, words(6_000)] }];
       expect(JSON.stringify(withRoom(long, 160))).not.toContain("What do points 1 to 5");
+    });
+  });
+
+  /**
+   * In one of eight talks on a real computer she answered "And points 1 to 5?" from this note, which
+   * had only what his question before needed, and made the costs up.
+   */
+  describe("whose steps were folded into his message", () => {
+    const finished = (name: string, args: object, result: string): WireContextMessage[] => {
+      const calls = [{ type: "functionCall" as const, name, params: args, result }, "Point 7 costs 840 euros."];
+      const items: ChatHistoryItem[] = [{ type: "user", text: "What does point 7 say?" }, { type: "model", response: calls }];
+      return [...foldWireSubTrajectories(wire(items, "And points 1 to 5?"), { forceFold: true }).messages].slice(1, 3);
+    };
+    const read = finished("read_file", { path: `${HOME}/yearly.txt` }, words(4_000));
+    const ran = finished("run_command", { command: "make clean" }, words(4_000));
+
+    it("say that only a part of a file is there, and never to run a command again", () => {
+      expect(texts(read)[0]).toContain("Only what his question needed was taken from what was read; for anything else in it, read it again.");
+      expect(texts(ran)[0]).toContain("Tools: run_command");
+      expect(texts(ran)[0]).not.toContain("again");
+    });
+
+    it("keep the tool, the file and her answer once what they gave is set aside", () => {
+      const [his = "", hers] = texts(shortExchange(read)?.all ?? []);
+      expect(his).toMatch(/^What does point 7 say\?/);
+      expect(his).toContain("Tools: read_file");
+      expect(his).toContain("yearly.txt");
+      expect(his).toContain("for anything not said below, read it again]\n</folded_branch>");
+      expect(his).not.toContain("a word or two");
+      expect(hers).toBe("Point 7 costs 840 euros.");
+      const [command = ""] = texts(shortExchange(ran)?.all ?? []);
+      expect(command).toContain("[set aside to fit the context window]\n</folded_branch>");
+      expect(command).not.toContain("again");
+    });
+
+    it("are left as they are where nothing can go", () => {
+      expect(shortExchange(wire([{ type: "user", text: "Hello." }, { type: "model", response: ["Hello, Captain."] }]).slice(1, 3))).toBeUndefined();
+      expect(shortExchange(read.slice(0, 1))).toBeUndefined();
     });
   });
 
