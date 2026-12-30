@@ -488,6 +488,20 @@ describe("a tool that comes on offer in the middle of a talk", () => {
     expect(size).toBeLessThan(CONTEXT * 0.9);
   });
 
+  it("keeps the beginning of an answer that is too long for the room", async () => {
+    for (const words of [1_500, 2_000, 6_000]) {
+      const { text, size, messages } = await asked({ counted: false, ahead: true, words });
+      expect(text, String(words)).toContain(`${COSTS} It was a long evening.`);
+      expect(text, String(words)).toMatch(/more characters cut to fit the context window\]/);
+      expect(text, String(words)).toContain("for anything not said below, read it again");
+      expect(JSON.stringify(messages), String(words)).toContain("yearly.txt");
+      expect(text, String(words)).toContain(String(LATER.content));
+      expect(size, String(words)).toBeLessThan(CONTEXT * 0.9);
+      // All the room there is, and not only a line of it.
+      expect(size, String(words)).toBeGreaterThan(CONTEXT * 0.85);
+    }
+  });
+
   it("lets go of the text she read, and not of her answer, where that is as much as fits", async () => {
     for (const words of [800, 900, 1_000, 1_100]) {
       const { text, size, messages } = await asked({ counted: false, ahead: true, words });

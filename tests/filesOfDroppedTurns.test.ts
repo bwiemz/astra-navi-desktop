@@ -179,9 +179,12 @@ describe("the files of the turns that a request has no room for", () => {
       expect(texts(withRoom(chat, 160, { cut }))).toEqual(texts(messages));
     });
 
-    it("go whole where not even that fits", () => {
-      const long = [...chat.slice(0, -1), { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: {}, result: words(9_000) }, words(6_000)] }];
-      expect(JSON.stringify(withRoom(long, 160))).not.toContain("What do points 1 to 5");
+    it("keep the beginning of a long answer, and go whole where not even that fits", () => {
+      const long = [...chat.slice(0, -1), { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, `${SAID} ${words(6_000)}`] }];
+      const messages = withRoom(long, 400);
+      expect(texts(messages).at(-2)).toMatch(/^Point 1 costs 540 euros[^]*more characters cut to fit the context window\]$/);
+      expect(JSON.stringify(messages[4]?.tool_calls)).toContain("yearly.txt");
+      expect(JSON.stringify(withRoom(long, 100))).not.toContain("What do points 1 to 5");
     });
   });
 
@@ -234,15 +237,18 @@ describe("the files of the turns that a request has no room for", () => {
     const kept = JSON.stringify(inApp(LAST, 2_500));
     for (const name of NAMES) expect(kept, name).toContain(`${name}.txt`);
     expect(kept).toContain("not saved, declined by the user");
-    const read: ChatHistoryItem[] = [
-      { type: "user", text: "What do points 1 to 5 say?" },
-      { type: "model", response: [{ type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, "Point 1 costs 540 euros."] },
-    ];
-    const callOf = (items: readonly ChatHistoryItem[]): string => JSON.stringify(items.at(-2));
-    const later = (most: number): ChatHistoryItem[] => fitChatHistory({ chatHistory: [{ type: "system", text: words(1_000) }, ...talk(), ...read, { type: "user", text: "And together?" }], maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() });
-    expect(callOf(later(560))).toContain("yearly.txt");
-    expect(callOf(later(560))).toContain("read it again");
-    expect(callOf(later(560))).toContain("Point 1 costs 540 euros.");
+    const later = (most: number, answer = "Point 1 costs 540 euros."): string => {
+      const read: ChatHistoryItem[] = [
+        { type: "user", text: "What do points 1 to 5 say?" },
+        { type: "model", response: [{ type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, answer] },
+      ];
+      const chatHistory: ChatHistoryItem[] = [{ type: "system", text: words(1_000) }, ...talk(), ...read, { type: "user", text: "And together?" }];
+      return JSON.stringify(fitChatHistory({ chatHistory, maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() }).at(-2));
+    };
+    expect(later(560)).toContain("yearly.txt");
+    expect(later(560)).toContain("read it again");
+    expect(later(560)).toContain("Point 1 costs 540 euros.");
+    expect(later(900, `Point 1 costs 540 euros. ${words(6_000)}`)).toMatch(/yearly\.txt.*Point 1 costs 540 euros\. a word .*more characters cut to fit the context window/);
     const last = words(6_400);
     const tight = JSON.stringify(inApp(last, 2_000));
     expect(tight).toContain(last);

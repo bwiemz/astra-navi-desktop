@@ -209,6 +209,15 @@ export function fitChatHistory(
         call.result = inPlaceOf(asText(call.result), call.name);
       }
       if (fits()) return list ? withNotice(first) : history;
+      const hers = history.slice(first, end).findLast((item) => item.type === "model");
+      const answer = hers?.response.findLastIndex((part) => typeof part === "string" && part.trim() !== "") ?? -1;
+      if (hers && answer !== -1) {
+        cutToFit(asText(hers.response[answer]), (candidate) => {
+          hers.response[answer] = candidate;
+          return fits();
+        });
+      }
+      if (fits()) return list ? withNotice(first) : history;
     }
     history.splice(first, end - first);
     files = files.and(whole.slice(gone, gone + end - first));
@@ -951,10 +960,22 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
           ...(short ? [{ exchange: short.all, turns: 0, names: list }] : []),
           ...(short?.last ? [withoutOldest().list, ""].map((names) => ({ exchange: short.last ?? [], turns: 1, names })) : []),
         ];
-        const way = ways.find(({ exchange, turns, names }) => {
+        const fitsSo = ({ exchange, turns, names }: (typeof ways)[number]): boolean => {
           const notice = droppedTurns + turns > 0 ? noticeTokens(droppedTurns + turns, names) : 0;
           return count([...wire.slice(0, first), ...exchange, ...wire.slice(curLastUser)], tools) + notice <= most;
-        });
+        };
+        let way = ways.find(fitsSo);
+        const [shortest] = ways.slice(-1);
+        const answer = way || !shortest ? -1 : shortest.exchange.findLastIndex((m) => m.role === "assistant" && textOf(m).trim() !== "");
+        // "Ten points with all it says on them": as much of a long answer as there is room for.
+        if (shortest && answer !== -1) {
+          cutToFit(textOf(shortest.exchange[answer]), (content) => {
+            const shorter = { ...shortest, exchange: shortest.exchange.map((m, at) => (at === answer ? { ...m, content } : m)) };
+            const isFitting = fitsSo(shorter);
+            if (isFitting) way = shorter;
+            return isFitting;
+          });
+        }
         if (way) {
           wire.splice(first, curLastUser - first, ...way.exchange);
           list = way.names;
