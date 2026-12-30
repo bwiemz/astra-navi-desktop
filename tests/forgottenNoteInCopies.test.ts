@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -24,7 +26,9 @@ import {
 } from "../src/core/profileBackup/preRestoreCopies.ts";
 import { ensureLocalCopyKey, localCopySealer } from "../src/core/snapshotVault.ts";
 import { HerStore } from "../src/core/store.ts";
+import { windowsSystemProgram } from "../src/core/windowsPrograms.ts";
 import { EVERYTHING } from "../src/core/wordsKept.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { judgeFile } from "./helpers/zpDataDir.ts";
 
 /**
@@ -56,6 +60,26 @@ vi.mock("../src/core/noFollowOpen.ts", async (original) => {
         : real.openNoFollow(file, ...rest),
   };
 });
+
+/** Has another program keep `file` open on this Windows, and returns how it lets go of it. */
+async function heldOpen(file: string, shared: "None" | "Read"): Promise<() => Promise<void>> {
+  const script =
+    `$f = [IO.File]::Open($env:HELD_FILE, "Open", "Read", "${shared}"); ` +
+    `[Console]::Out.WriteLine("held"); [void][Console]::In.ReadLine(); $f.Close()`;
+  const holder = spawn(
+    windowsSystemProgram("powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { env: { ...process.env, HELD_FILE: file }, stdio: ["pipe", "pipe", "inherit"] },
+  );
+  const ended = once(holder, "exit");
+  cleanups.push(() => holder.kill());
+  const [told] = (await Promise.race([once(holder.stdout, "data"), ended])) as [unknown];
+  if (!String(told).includes("held")) throw new Error(`Nothing holds ${file}: ${String(told)}`);
+  return async () => {
+    holder.stdin.end("\n");
+    await ended;
+  };
+}
 
 const embedder = {
   embed: (texts: string[]) => Promise.resolve(texts.map(() => Float32Array.from([1, 0]))),
@@ -323,6 +347,43 @@ describe("a forgotten note and the copies from before a restore", () => {
       expect((await copied(next)).rows["memory_facts"]).toHaveLength(1);
       expect(existsSync(leftFile(next))).toBe(false);
     },
+  );
+
+  // The two above only pretend. Here Windows itself refuses to read the file, or to replace it.
+  it.runIf(process.platform === "win32").each([
+    ["memory.enc", "None"],
+    ["memory.enc", "Read"],
+    ["her.db", "None"],
+    ["her.db", "Read"],
+  ] as const)(
+    "goes once another program lets go of the copy of %s (sharing: %s)",
+    async (name, shared) => {
+      const rig = await newRig();
+      const goes = await fact(rig.memory, "He is allergic to peanuts");
+      const stays = await fact(rig.memory, "His sister is called Clara");
+      await restore(rig);
+      const letGo = await heldOpen(
+        join(rig.dir, "pre-restore-backups", FOLDER, `${name}.copy.enc`),
+        shared,
+      );
+
+      expect(await rig.memory.forget(goes.id)).toBe(true);
+
+      expect(rig.memory.all().map((note) => note.id)).toEqual([stays.id]);
+      expect(warned.join()).toContain("is not out of every older copy yet");
+      expect(existsSync(leftFile(rig))).toBe(true);
+      await letGo();
+      const held = await copied(rig);
+      expect(name === "her.db" ? held.rows["memory_facts"] : held.notes).toHaveLength(2);
+
+      rig.db.close();
+      const next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+      expect((await copied(next)).rows["memory_facts"]).toEqual([stays.id]);
+      expect(existsSync(leftFile(next))).toBe(false);
+    },
+    testLimit(60_000),
   );
 
   it("goes with the next forget when the copy was busy, and only once", async () => {
