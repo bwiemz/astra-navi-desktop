@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Memory } from "../src/core/memory.ts";
 import { brainOnServer } from "./helpers/brainOnServer.ts";
 
 /**
@@ -22,15 +23,24 @@ const uses = (name: string, params: object): Record<string, unknown> => ({
   finish_reason: "tool_calls",
 });
 
+/** What a note says of where it came from. */
+type Marks = Pick<Memory, "trust" | "tainted" | "provenanceClass" | "classification" | "source" | "tags">;
+
 /** What came of her calls of `remember`, after she read `text`. */
-async function kept(text: string, note: string): Promise<{ results: string[]; notes: string[] }> {
+async function kept(
+  text: string,
+  note: string,
+  inFirstGo = false,
+): Promise<{ results: string[]; notes: string[]; marks: Marks[] }> {
   const dir = await mkdtemp(join(homedir(), "astra-note-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "bill.txt");
   await writeFile(path, text);
   const steps = [
     uses("read_file", { path }),
-    says("Der neue Abschlag beträgt 85,00 € und gilt ab dem 02.01.2027. Ich merke mir das für dich."),
+    ...(inFirstGo
+      ? []
+      : [says("Der neue Abschlag beträgt 85,00 € und gilt ab dem 02.01.2027. Ich merke mir das für dich.")]),
     uses("remember", { kind: "fact", text: note }),
     says("Erledigt, Captain."),
   ];
@@ -41,10 +51,19 @@ async function kept(text: string, note: string): Promise<{ results: string[]; no
   const here = await brainOnServer({ deps: { emit } as never, server: { answer: () => steps[at++] ?? says("There is no step left.") } });
   cleanups.push(here.close);
   await here.say(`Lies bitte ${path}. Wie hoch ist der neue Abschlag, und ab wann gilt er? Merk dir das bitte, mit dem Datum.`);
-  const { deps } = here.brain as unknown as { deps: { engine: { getHistory: () => unknown[] }; memory: { all: () => { text: string }[] } } };
+  const { deps } = here.brain as unknown as { deps: { engine: { getHistory: () => unknown[] }; memory: { all: () => Memory[] } } };
   const items = deps.engine.getHistory() as { type: string; response?: (string | { name?: string; result?: unknown })[] }[];
   const results = items.flatMap((item) => (item.response ?? []).flatMap((part) => (typeof part === "object" && part.name === "remember" ? [String(part.result)] : [])));
-  return { results, notes: deps.memory.all().map((one) => one.text) };
+  const saved = deps.memory.all();
+  const marks = saved.map(({ trust, tainted, provenanceClass, classification, source, tags }) => ({
+    trust,
+    tainted,
+    provenanceClass,
+    classification,
+    source,
+    tags,
+  }));
+  return { results, notes: saved.map((one) => one.text), marks };
 }
 
 const BILL = "Ihr neuer monatlicher Abschlag beträgt 85,00 €. Er gilt erstmals ab dem 02.01.2027.";
@@ -56,6 +75,14 @@ describe("a note of her second go", () => {
     expect(results).toHaveLength(1);
     expect(results[0]).toContain("Saved");
     expect(notes).toEqual([NOTE]);
+  });
+
+  it("is marked as one of the first go is, which came from a file as well", async () => {
+    const first = await kept(BILL, NOTE, true);
+    const second = await kept(BILL, NOTE);
+    expect(first.notes).toEqual([NOTE]);
+    expect(second.marks).toEqual(first.marks);
+    expect(second.marks[0]?.provenanceClass).toBe("agent_inferred");
   });
 
   it("may have them from the end of a longer text", async () => {
