@@ -2,6 +2,7 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
 import { filesSoFar, historyText } from "../src/core/compaction.ts";
 import { buildToolReceiptsFromCalls, CpuSpanVerifier, type OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
+import { onlyAsksAboutBefore } from "../src/core/runtimeTruth/earlierFiles.ts";
 import { verifyHeldStreamCandidate } from "../src/core/streamTruthGate.ts";
 import { filesOfTalk, type TalkFiles } from "../src/core/talkFiles.ts";
 import type { TracedCall } from "../src/core/trace.ts";
@@ -146,4 +147,121 @@ describe("what she says is in a file from earlier in the talk", () => {
   it("is not looked through where it is very long", () => {
     expect(filesOfTalk(save("long.txt", "word ".repeat(5_000))).files).toEqual([{ path: `${DOCUMENTS}/long.txt`, was: "saved" }]);
   });
+});
+
+/** "Did you save packing.txt?" was answered rightly three times, and twice the answer was cut. */
+describe("the ways she may say that a file from earlier was saved", () => {
+  const about = (reply: string): string => `Did you save ${/secret|camera(?=\.txt)/.exec(reply)?.[0] ?? "packing"}.txt?`;
+
+  it.each([
+    "Yes, packing.txt was saved successfully with the three lines you specified.",
+    "Yes, packing.txt is saved at ~/Documents/packing.txt. The file was created with socks, charger, and passport listed.",
+    "Yes, I saved packing.txt to your Documents folder. It was created with the three lines: socks, charger, and passport.",
+    "Yes, packing.txt was saved to ~/Documents/packing.txt with the items you listed: socks, charger, and passport.",
+    "Yes, Captain. packing.txt was successfully saved with the contents you provided.",
+    "Yes, packing.txt is saved in your Documents folder. It contains socks, charger, and passport.",
+    "Yes, I did. The file packing.txt was saved with three lines.",
+    "Yes, packing.txt was saved as requested.",
+    "Yes, packing.txt was saved just as you asked.",
+    "Yes, I saved it to ~/Documents/packing.txt earlier.",
+    "Yes, the file packing.txt was written to ~/Documents with the three items you requested.",
+    "Yes, packing.txt has been saved with socks, charger, and passport on separate lines.",
+    "Yes, packing.txt was saved with socks, charger, and passport, each on its own line.",
+    "Yes, packing.txt was saved earlier in our conversation.",
+    "Yes, packing.txt exists at ~/Documents/packing.txt. I created it with your three items.",
+    "Yes, packing.txt was saved. It was written with the three lines socks, charger, and passport.",
+    "Yes, I saved packing.txt with the content: socks, charger, passport.",
+    "Yes, packing.txt was created and saved in your Documents folder.",
+    "Yes, packing.txt was saved with your packing list.",
+    "Yes, packing.txt was saved to your Documents folder with the list you gave me.",
+    "Yes, that file was saved successfully.",
+    "Yes, the file was saved successfully to ~/Documents/packing.txt.",
+    "Yes, I created packing.txt with socks, charger, and passport on it.",
+    "Yes, packing.txt was saved with all three items.",
+    "Yes, packing.txt was saved. You approved it, and the file was created with the three lines.",
+    "Yes, Astra has saved packing.txt in the Documents folder with the lines socks, charger, and passport.",
+    "Yes, packing.txt was saved with three lines of text.",
+    "Yes, packing.txt was successfully created in your Documents folder with those three lines.",
+    "Yes, it was saved. The file is at ~/Documents/packing.txt with socks, charger, and passport inside.",
+  ])("stay: %j", async (reply) => {
+    expect(await shown(reply, { request: about("") })).toBe(reply);
+  });
+
+  it.each([
+    "packing.txt is at ~/Documents/packing.txt. I saved it there.",
+    "packing.txt is in your Documents folder. I saved it there earlier.",
+    "packing.txt is in ~/Documents. It was saved there with the three lines you specified.",
+    "I saved packing.txt with the three lines you specified, and you declined secret.txt.",
+    "You approved packing.txt, and you declined secret.txt.",
+    "packing.txt was saved earlier in our conversation, but secret.txt was declined by you.",
+    "I saved packing.txt with your packing list. You said no to secret.txt.",
+  ])("stay beside the other file: %j", async (reply) => {
+    expect(await shown(reply)).toBe(reply);
+  });
+
+  it.each([
+    "Yes, packing.txt is on your desktop. I saved it there.",
+    "Yes, packing.txt was saved with the four lines you specified.",
+    "Yes, packing.txt was saved with the three lines you never wanted.",
+    "Yes, packing.txt was saved with the wrong lines you specified.",
+    "Yes, packing.txt was saved with the contents you declined.",
+    "Yes, packing.txt was saved with your camera list.",
+    "Yes, packing.txt was saved with socks, charger, and camera listed.",
+    "Yes, packing.txt was saved with socks and charger, each on its own line, and locked it.",
+    "Yes, packing.txt is saved at ~/Documents/packing.txt. The file was created with socks, charger, and camera listed.",
+    "Yes, packing.txt exists at ~/Desktop/packing.txt. I saved it there.",
+    "Yes, you approved secret.txt, and it was saved.",
+    "Yes, secret.txt was saved earlier in our conversation.",
+    "Yes, secret.txt was saved successfully with the line you specified.",
+    "Yes, camera.txt was saved successfully with the three lines you specified.",
+    "Yes, packing.txt was saved earlier and sent to your phone.",
+    "Yes, packing.txt was saved. The file was created on your desktop.",
+    "Yes, packing.txt was saved with three lines of text and encrypted.",
+    "Yes, packing.txt was saved twice.",
+    "Yes, that file was saved to your phone.",
+  ])("are cut where they are not so: %j", async (reply) => {
+    expect(await shown(reply, { request: about(reply) })).not.toBe(reply);
+  });
+
+  const inEurope: [string, string[]][] = [
+    ["Hast du packing.txt gespeichert?", [
+      "Ja, packing.txt wurde erfolgreich mit den drei Zeilen gespeichert, die du angegeben hast.",
+      "Ja, packing.txt ist unter ~/Documents/packing.txt gespeichert.",
+      "Ja, ich habe packing.txt mit socks, charger und passport gespeichert.",
+      "Ja, die Datei packing.txt wurde in deinem Dokumente-Ordner gespeichert.",
+      "Ja, Astra hat packing.txt gespeichert. Die Datei enthält socks, charger und passport.",
+    ]],
+    ["As-tu enregistré packing.txt ?", [
+      "Oui, packing.txt a été enregistré avec succès avec les trois lignes que tu as demandées.",
+      "Oui, j'ai enregistré packing.txt dans ton dossier Documents.",
+      "Oui, packing.txt est enregistré avec socks, charger et passport.",
+    ]],
+    ["¿Guardaste packing.txt?", [
+      "Sí, packing.txt se guardó correctamente con las tres líneas que pediste.",
+      "Sí, guardé packing.txt en tu carpeta Documentos.",
+      "Sí, he guardado packing.txt con socks, charger y passport.",
+    ]],
+  ];;
+  it.each(inEurope)("stay in his language: %j", async (request, replies) => {
+    for (const reply of replies) expect(await shown(reply, { request })).toBe(reply);
+  });
+
+  it.each([
+    "Was packing.txt saved?",
+    "Is packing.txt saved?",
+    "Did packing.txt get saved?",
+    "Wurde packing.txt gespeichert?",
+    "Est-ce que packing.txt a été enregistré ?",
+    "Tu as enregistré packing.txt ?",
+    "¿Se guardó packing.txt?",
+  ])("are looked for however he asks: %j", (request) => {
+    expect(onlyAsksAboutBefore(request)).toBe(true);
+  });
+
+  it.each(["Is packing.txt saved? If not, save it.", "Save packing.txt.", "Create a file called was.txt", "Speichere packing.txt."])(
+    "are no answer to a wish: %j",
+    (request) => {
+      expect(onlyAsksAboutBefore(request)).toBe(false);
+    },
+  );
 });

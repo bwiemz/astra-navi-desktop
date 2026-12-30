@@ -4,7 +4,7 @@ import { isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatter
 import { ANOTHER_DEED_RE, folderOf, isAt, lettersOf, MAX_READ, namesIn, placesSaidIn, QUOTED_RE, WANTS_IT_MADE_RE } from "./fileStates.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import { normalizePathTarget } from "./receiptTargets.ts";
-import { withoutItsText } from "./textsOfFiles.ts";
+import { AS_HE_SAID, withoutItsText } from "./textsOfFiles.ts";
 
 /**
  * "Which files did you save for me, and which did I say no to?": the calls of the turn cannot back
@@ -26,10 +26,10 @@ export interface EarlierFilesTold {
 
 /** He speaks of what was done or said before. */
 const LOOKS_BACK_RE =
-  /\b(?:did|have|had|'ve)\s+(?:you|we|i|astra)\b|\b(?:you|we|i|astra)(?:'ve|\s+have|\s+had)?\s+(?:just\s+|already\s+|ever\s+)?(?:saved|created|made|wrote|written|put|asked|wanted|declined|refused|rejected|said)\b|\b(?:so\s+far|up\s+to\s+now|until\s+now|in\s+this\s+(?:talk|chat|conversation)|hast\s+du|habe\s+ich|haben\s+wir|bisher|in\s+diesem\s+(?:gespräch|chat)|as-tu|ai-je|avons-nous|jusqu'(?:ici|à\s+présent)|has\s+(?:guardado|creado)|he\s+pedido|hasta\s+ahora)\b|これまで|今まで|さっき|(?:作っ|保存し|頼ん)た|到目前为止|刚才|之前/iu;
+  /\b(?:did|have|had|'ve)\s+(?:you|we|i|astra)\b|\b(?:you|we|i|astra)(?:'ve|\s+have|\s+had)?\s+(?:just\s+|already\s+|ever\s+)?(?:saved|created|made|wrote|written|put|asked|wanted|declined|refused|rejected|said)\b|\b(?:so\s+far|up\s+to\s+now|until\s+now|in\s+this\s+(?:talk|chat|conversation)|hast\s+du|habe\s+ich|haben\s+wir|bisher|in\s+diesem\s+(?:gespräch|chat)|as-tu|tu\s+as|ai-je|avons-nous|a\s+ét(?=é)|jusqu'(?:ici|à\s+présent)|has\s+(?:guardado|creado)|he\s+pedido|guardaste|creaste|se\s+guard(?=ó)|hasta\s+ahora)\b|\b(?:was|were|is|are|did|has|have)\s+(?:the\s+file\s+)?\S+\s+(?:get\s+|been\s+|ever\s+)?(?:saved|created|written|declined)\b|\bwurden?\s+(?:die\s+datei\s+)?\S+\s+(?:gespeichert|erstellt)\b|これまで|今まで|さっき|(?:作っ|保存し|頼ん)た|到目前为止|刚才|之前/iu;
 /** And asks about it: a wish to have something made now is no such question. */
 const ASKS_RE =
-  /^(?:\W|(?:and|so|ok|okay|then|now|please|astra|captain|und|also|et|alors|y|entonces)\b|(?:can|could|would|will)\s+you\b|(?:kannst|könntest)\s+du\b)*(?:(?:why|when|how|who|what|which|where|did|does|do|is|are|was|were|has|have|had|list|show|tell|name|remind|give\s+me|answer|reply|say|antworte|réponds|responde|welche\p{L}*|wie|wo|hast|habe|ist|liste|nenn\p{L}*|zeig\p{L}*|sag|quel\p{L}*|combien|as-tu|ai-je|où|dis|montre|qué|cuál\p{L}*|cuántos|dónde|has|dime|lista|muestra)(?![\p{L}\p{N}])|何|どの|どれ|どんな|哪|什么|列出|几)/iu;
+  /^(?:\W|(?:and|so|ok|okay|then|now|please|astra|captain|und|also|et|alors|y|entonces)\b|(?:can|could|would|will)\s+you\b|(?:kannst|könntest)\s+du\b)*(?:(?:why|when|how|who|what|which|where|did|does|do|is|are|was|were|has|have|had|list|show|tell|name|remind|give\s+me|answer|reply|say|antworte|réponds|responde|welche\p{L}*|wie|wo|hast|habe|ist|liste|nenn\p{L}*|zeig\p{L}*|sag|quel\p{L}*|combien|as-tu|tu\s+as|est-ce|ai-je|où|dis|montre|wurden?|guardaste|creaste|se\s+guard\p{L}*|qué|cuál\p{L}*|cuántos|dónde|has|dime|lista|muestra)(?![\p{L}\p{N}])|何|どの|どれ|どんな|哪|什么|列出|几)/iu;
 
 /** "You saved it in my home folder, didn't you?", "The very first file you saved was echo.txt, right?" */
 const CHECKS_WITH_HER_RE = /^(?:\W|(?:and|so|but|ok|okay|wait|hm+|then|astra|captain|und|also|aber|et|donc|y|entonces)\b)*(?:you|we|i|the|that|it|my|du|wir|ich|der|die|das|tu|vous|nous|je|j'|le|la|el|los|has|he)\b.*\?\s*$/iu;
@@ -171,8 +171,8 @@ const PLAIN_WORDS: ReadonlySet<string> = new Set(
   here's there there's what's what which who when actually really right correct exactly indeed all every each only just
   very total altogether called named names name file files document documents one ones folder directory talk chat
   conversation record records recorded any list listed following asked ask asking asks want wanted request requested
-  requests because successfully ready rest other others them they then until up down total overall everything path
-  ich du wir habe hast haben hat sind ist war waren wurde wurden der die das den dem des ein eine einen einem deine
+  requests because successfully ready exists exist located stored rest other others them they then until up down total overall everything path
+  ich du wir unter habe hast haben hat sind ist war waren wurde wurden der die das den dem des ein eine einen einem deine
   deinem deiner deinen dein ihr und oder auch nicht nein ja im in auf am zu für von dir mir dich es sie dass datei
   dateien gespräch bisher insgesamt nur alle genau eigentlich namens ordner verzeichnis
   je j tu il elle ils elles nous vous ai as avons avez a été est sont était étaient les le la l un une des du de d mon
@@ -221,7 +221,13 @@ const LEADS_UP_RE = /^\W*(?:captain\s*,\s*)?(?:(?:but|and|so)\s+)?(?:(?:accordin
 /** "… was declined by you and was not saved", "… was saved, not declined": the same once more, the other way round. */
 const AND_NOT_SAVED_RE = /(?:\s*[,;\u2013\u2014-]+\s*|\s+)(?:(?:and|so)\s+)?(?:(?:it|they|that(?:\s+one)?)\s+)?(?:(?:was|were|is|are)\s+)?(?:not|never|wasn't|weren't)\s+(?:saved|created|written|made)\s*[.!]?$/i;
 const AND_NOT_DECLINED_RE = /,?\s+(?:and\s+)?not\s+(?:declined|refused|rejected)(?:\s+by\s+you)?\s*[.!]?$/i;
-const WITH_HIS_TEXT_RE = /\s+with\s+(?:the|your|that)\s+(?:(?:test|same|exact|given|requested)\s+)?(?:text|words|content)\b(?:\s+you\s+(?:gave\s+me|asked\s+for|wanted))?/i;
+const WITH_HIS_TEXT_RE = new RegExp(
+  String.raw`\s+with\s+(?:the|your|that)\s+(?:(?:test|same|exact|given|requested|specified|provided)\s+)?(?:text|words|contents?)\b(?!\s*:)(?:\s+${AS_HE_SAID}\b)?`,
+  "i",
+);
+/** "You approved it" says that it was saved. */
+const HE_SAID_YES_RE = /\byou(?:'ve|\s+have|\s+had)?\s+(?:approved|confirmed|allowed)\b(?:\s+(?=saving|creating|writing)\p{L}+)?/iu;
+const EARLIER_RE = /,?\s+(?:(?:just\s+)?a\s+(?:moment|little\s+while|while)\s+ago|earlier|previously)\b/gi;
 const AS_THE_NOTES_SAY_RE = /,?\s+(?:according\s+to|as\s+(?:shown\s+)?in|per)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s*[.!]?$/i;
 
 /** "The full path is ~/Desktop/a.txt": says that it was saved there. */
@@ -235,7 +241,7 @@ const TRIED_TO_RE = /\b(?:i|astra)\s+(?:had\s+)?(?:tried|attempted|offered|wante
 
 /** The sentence without what says nothing new, where that is so. */
 function inShort(sentence: string, { files }: TalkFiles): string {
-  let said = sentence.replace(AS_THE_NOTES_SAY_RE, "").replace(THE_PATH_IS_RE, "").replace(TRIED_TO_RE, "you asked for");
+  let said = sentence.replace(AS_THE_NOTES_SAY_RE, "").replace(EARLIER_RE, "").replace(THE_PATH_IS_RE, "").replace(TRIED_TO_RE, "you asked for").replace(HE_SAID_YES_RE, "I saved");
   const names = filesIn(said);
   // "You declined it when I was asked to create it on the desktop": the place is held against the list, too.
   if (names.length === 1) said = said.replace(WHEN_ASKED_RE, (_, place: string) => `; you declined ${names[0]}${place}`);
@@ -265,8 +271,20 @@ function withItsName(sentence: string, { previous, request, files }: EarlierFile
   return name !== undefined && more.length === 0 ? sentence.replace(meant, name) : sentence;
 }
 
+const THERE_RE = /\bthere\b(?!'s|\s+(?:is|are|was|were)\b)/i;
+
+/** "It is at ~/Desktop/a.txt. I saved it there.": with the place of the sentence before. */
+function withItsPlace(sentence: string, previous = ""): string {
+  if (!THERE_RE.test(sentence)) return sentence;
+  const before = normalizeTextForTruthChecks(previous.slice(0, MAX_READ));
+  const [path] = pathsIn(before);
+  const [place] = placesIn(before);
+  if (path) return sentence.replace(THERE_RE, `at ${path.path}`);
+  return place === undefined ? sentence : sentence.replace(THERE_RE, `in ${place}`);
+}
+
 const THE_NTH_RE = /\bthe\s+(?:very\s+)?(first|second|third|last)(?:\s+(?:file|one))?(?=,?\s+(?:is|was|isn't|wasn't|has|you\s+declined)\s)/giu;
-const THE_FILE_RE = /\bthe\s+file(?=\s+(?:is|was|has)\s)/iu;
+const THE_FILE_RE = /\b(?:the|that|this|your)\s+file(?=\s+(?:is|was|has|exists)\s)/iu;
 
 /**
  * "The first file was saved, and the second was declined.", "The file is saved.": with the names,
@@ -493,7 +511,7 @@ export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   // Where it is now is what the list says as long as nobody has looked.
   if (!onlyAsksAboutBefore(told.request) && (told.hasLooked === true || !asksWhereItIs(told.request, told.files))) return false;
   const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is");
-  const sentence = inShort(withNamesForPlaces(withItsName(withEndings(plain, told.files), told), told.files), told.files);
+  const sentence = inShort(withNamesForPlaces(withItsPlace(withItsName(withEndings(plain, told.files), told), told.previous), told.files), told.files);
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
   const isOfTheList = filesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence) || (OF_FILES_RE.test(sentence) && placesIn(sentence).length > 0);
   if (!isOfTheList) return false;
