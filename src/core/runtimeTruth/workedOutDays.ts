@@ -1,0 +1,259 @@
+import { ALL_MONTHS, countOf, COUNT_WORDS, monthOf, type SaidDate } from "./datesAndAmounts.ts";
+
+/**
+ * A day that no text writes and that follows from what it writes: "by Friday", "in two weeks",
+ * "within 24 months of the purchase", "until the end of January". It is worked out again from the
+ * days that are given. A word such as "week" alone lets no other day be.
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NO_LETTER_BEFORE = String.raw`(?<![\p{L}\p{M}])`;
+const NO_LETTER_AFTER = String.raw`(?![\p{L}\p{M}])`;
+const words = (names: string, flags = "iu"): RegExp => new RegExp(`${NO_LETTER_BEFORE}(?:${names})${NO_LETTER_AFTER}`, flags);
+
+/** Sunday first. In Japanese and Chinese a single sign: "24日(木)", "木 大掃除", "星期四". */
+const WEEKDAYS: readonly RegExp[] = [
+  ["sun(?:day)?s?|sonntags?|dimanche|domingo|domenica", "[日天]"],
+  ["mon(?:day)?s?|montags?|lundi|lunes|lunedì|segunda", "[月一]"],
+  ["tue(?:s(?:day)?)?s?|dienstags?|mardi|martes|martedì|terça", "[火二]"],
+  ["wed(?:nesday)?s?|mittwochs?|mercredi|miércoles|mercoledì|quarta", "[水三]"],
+  ["thu(?:rs(?:day)?)?s?|donnerstags?|jeudi|jueves|giovedì|quinta", "[木四]"],
+  ["fri(?:day)?s?|freitags?|vendredi|viernes|venerdì|sexta", "[金五]"],
+  ["sat(?:urday)?s?|samstags?|sonnabends?|samedi|sábado|sabato", "[土六]"],
+].map(([names = "", sign = ""]) => {
+  const inJapanese = sign.slice(0, 2).concat("]");
+  return new RegExp(String.raw`${NO_LETTER_BEFORE}(?:${names})${NO_LETTER_AFTER}|${inJapanese}曜|(?:星期|周|週|礼拜)${sign}|(?<![\p{Script=Han}\dかヶカケ])${inJapanese}(?![\p{Script=Han}\d])`, "giu");
+});
+
+const MONTH_WORD = String.raw`(?:${ALL_MONTHS})(?!\p{L})`;
+const NEAR_BY = 14;
+/** The month that is set beside a weekday, as in "the first Saturday in March". */
+const OF_MONTH_RE = new RegExp(String.raw`^[ \t,]*(?:in|of|im|des|de|en|di|a|em|du)?[ \t]*(${MONTH_WORD})`, "iu");
+/** A day of the month directly beside the weekday: "Thursday 21st", "Do 24.", "24日(木)". */
+const DAY_AFTER_RE = /^[,. \t]*(?:the |den |der |dem |le |el |il |dia )?\d{1,2}(?![\d:]|[ \t]?(?:[ap]m|uhr|h)(?!\p{L}))/iu;
+const DAY_BEFORE_RE = /(?:\d{1,2}(?:st|nd|rd|th|日|\.)?|\d{4})[,. \t]{0,2}[（(]?$/iu;
+
+const UNITS: readonly (readonly [names: string, days: number, months: number])[] = [
+  ["days?|tage?n?|jours?|días?|giorni?|dias?", 1, 0],
+  ["weeks?|wochen?|semaines?|semanas?|settiman[ae]", 7, 0],
+  ["fortnights?|quinzaine|quincena", 14, 0],
+  ["months?|monate?n?|mois|mes(?:es)?|mes[ei]|mês", 0, 1],
+  ["quarters?|quartale?n?|trimestres?|trimestr[ei]", 0, 3],
+  ["years?|jahre?n?|ans?|années?|años?|ann[oi]|anos?", 0, 12],
+];
+const UNIT = UNITS.map(([names]) => `(${names})`).join("|");
+const COUNT = String.raw`\d{1,3}|${COUNT_WORDS}|an?|eine?[mnrs]?|une?|una|uno|uma?|half an?|halbe[ns]?|demi|medio|mezzo|meio`;
+const STEP_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{M}\d.,:/])(?:(${COUNT})(?:[ \t]?[-–][ \t]?|[ \t](?:to|or|bis|oder|à|ou|a|o|e)[ \t]))?(${COUNT})[ \t-]{1,2}(?:(?!${UNIT})\p{L}+[ \t]+)?(?:${UNIT})${NO_LETTER_AFTER}`,
+  "giu",
+);
+const HOURS_RE = /(?<![\d.,:])(24|48|72|96)[ \t-]?(?:h|hrs?|hours?|stunden|heures?|horas?|ore|時間|小时)(?![\p{L}])/giu;
+const HAN_STEP_RE = /(?<!\d)(\d{1,3}|[一二三四五六七八九十两半])(?:([かヶカケ个個箇])?(月)|(日|天|週|周|年)(間|间|以内|内|後|后|前|くらい|ほど|目)?)/gu;
+/** "A month before", "three weeks ago", "vor 3 Wochen": back from there. */
+const BACK_AFTER_RE = /^[ \t]?(?:\p{L}+[ \t])?(?:before|earlier|ago|prior|vorher|davor|zuvor|avant|plus tôt|antes|atrás|prima|fa|mais cedo)(?!\p{L})|^前/iu;
+const BACK_BEFORE_RE = /(?<!\p{L})(?:vor|il y a|hace|há|ago)[ \t]$/iu;
+/** "Up 12 days", "for three weeks": it can be until now, or from now on. */
+const FOR_SO_LONG_RE = /(?<!\p{L})(?:up|for|since|last|past|already|seit|schon|lang|depuis|pendant|desde|durante|por|da|per|há|ya|già)[ \t]$/iu;
+/** Days that are worked days only. */
+const WORKED_RE = /(?<!\p{L})(?:working|business|work|werktag|arbeitstag|ouvr|lavorativ|hábil|labor|úte|útil)|営業日|工作日/iu;
+
+const HOLIDAYS: readonly (readonly [RegExp, readonly (readonly [month: number, from: number, to: number])[]])[] = [
+  [words("christmas|xmas|weihnacht\\p{L}*|heiligabend|noël|navidad|nochebuena|natale|natal|vigilia"), [[12, 24, 26]]],
+  [words("boxing day|santo stefano|stephanstag"), [[12, 26, 26]]],
+  [words("new year\\p{L}*(?:'s)?|silvester|neujahr\\p{L}*|nouvel an|saint-sylvestre|año nuevo|nochevieja|capodanno|ano novo|réveillon"), [[12, 31, 31], [1, 1, 2]]],
+  [words("easter|ostern|oster\\p{L}+|pâques|pascua|semana santa|pasqua|páscoa"), [[3, 20, 31], [4, 1, 27]]],
+  [words("pentecost|whitsun|pfingst\\p{L}*|pentecôte|ascension|himmelfahrt"), [[4, 30, 30], [5, 1, 31], [6, 1, 15]]],
+  [words("valentine\\p{L}*(?:'s)?|valentinstag|saint-valentin|san valentín|san valentino"), [[2, 14, 14]]],
+  [words("halloween"), [[10, 31, 31]]],
+  [words("thanksgiving"), [[11, 22, 28], [10, 8, 14]]],
+  [/クリスマス|圣诞|聖誕/u, [[12, 24, 25]]],
+  [/大晦日|大みそか/u, [[12, 31, 31]]],
+  [/元日|元旦|正月|新年/u, [[12, 31, 31], [1, 1, 3]]],
+  [/春节|春節/u, [[1, 20, 31], [2, 1, 21]]],
+]; // prettier-ignore
+const TODAY_RE = new RegExp(
+  `${words("today|tonight|tomorrow|yesterday|day after|day before|heute|morgen|übermorgen|gestern|vorgestern|aujourd'hui|demain|hier|lendemain|veille|hoy|mañana|ayer|oggi|domani|ieri|dopodomani|hoje|amanhã|ontem").source}|今日|明日|昨日|明後日|翌日|今天|明天|昨天|后天|次日`,
+  "iu",
+);
+const WEEKEND_RE = new RegExp(`${words("week-?ends?|wochenendes?|fin de semana|fine settimana|fim de semana").source}|週末|周末`, "iu");
+/** "At the end of the month", "Ende Januar", "early March", "月末". */
+const EDGE = String.raw`(?:end|start|beginning|middle|mid|early|late|ende|anfang|mitte|fin|fine|début|milieu|finales?|principios|mediados|inizio|metà|fim|início|meados)`;
+const EDGE_OF_MONTH_RE = new RegExp(
+  String.raw`${NO_LETTER_BEFORE}${EDGE}[ \t-]+(?:\p{L}{1,3}[ \t]+){0,2}(?:(${MONTH_WORD})|\p{L}{0,8}[ \t]?(?:month|monats?|mois|mes|mese|mês)${NO_LETTER_AFTER})|(\d{1,2})月[ \t]?(?:末|初|上旬|中旬|下旬)|[月]末|月底|月初`,
+  "giu",
+);
+const EDGE_OF_QUARTER_RE = /(?<!\p{L})(?:quarter|quartal\p{L}*|trimestre)(?!\p{L})|季度|四半期/iu;
+const QUARTER_ENDS: readonly string[] = ["1-1", "3-31", "4-1", "6-30", "7-1", "9-30", "10-1", "12-31"];
+/** Again and again: on the same day of each month, or on the same weekday. */
+const MONTHLY_RE = new RegExp(
+  `${words("(?:every|each|per|a|jede[nmrs]?|chaque|par|cada|al|ogni|por)[ \\t]+(?:month|monat|mois|mes|mese|mês)|monthly|monatlich\\p{L}*|mensuel\\p{L}*|mensual\\p{L}*|mensil\\p{L}*|mensal|mensais|mensalmente|instal\\p{L}*|raten").source}|毎月|每月`,
+  "iu",
+);
+const WEEKLY_RE = new RegExp(`${words("(?:every|each|jede[nmrs]?|chaque|cada|ogni|tous les|todos los|tutti i|todas as)[ \\t]+\\p{L}+|weekly|wöchentlich|hebdomadaire|semanal\\p{L}*|settimanal\\p{L}*").source}|毎週|每周|每星期`, "iu");
+/** Up to and with that day, so from the next one on; or from it, so the last one before. */
+const UP_TO_RE = new RegExp(
+  `${words("until|till|til|through|thru|to|by|before|from|closed|closes|away|bis|vor|ab|geschlossen|jusqu'?\\p{L}*|au|avant|dès|fermé\\p{L}*|hasta|al|antes|desde|cerrad[oa]|fino|entro|chius[oa]|dal|até|desde|fechad[oa]").source}|まで|から|至|到|[–-]`,
+  "iu",
+);
+
+const DAY_NUMBER_RE = /(?<![\d.,])\d{1,2}(?![\d%]|[.,]\d)/g;
+
+export interface Day {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+}
+
+const asDate = ({ year, month, day }: Day): Date => new Date(year, month - 1, day, 12);
+const asDay = (date: Date): Day => ({ year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() });
+const keyOf = ({ year, month, day }: Day): string => `${year}-${month}-${day}`;
+
+/** So many days or months from a day on. */
+export interface Step {
+  readonly days: number;
+  readonly months: number;
+  readonly areWorked: boolean;
+}
+
+/** What a line says of days, without the days that it writes out. */
+export class DaysOfLine {
+  readonly text: string;
+  private held: readonly Step[] | undefined;
+
+  /** `text` with its numbers in digits. */
+  constructor(text: string) {
+    this.text = text;
+  }
+
+  get steps(): readonly Step[] {
+    this.held ??= stepsIn(this.text);
+    return this.held;
+  }
+
+  /** "By Friday" gives a day near by, "Thursday 21st January" only that one, "the first Monday in April" one of April. */
+  fitsWeekday(date: Date, isNear: boolean): boolean {
+    const { text } = this;
+    for (const { 0: named, index: at } of text.matchAll(WEEKDAYS[date.getDay()] ?? /$^/g)) {
+      const after = text.slice(at + named.length, at + named.length + 24);
+      const before = text.slice(Math.max(0, at - 8), at);
+      if (WEEKLY_RE.test(text.slice(Math.max(0, at - 12), at + named.length))) return true;
+      if (DAY_AFTER_RE.test(after) || DAY_BEFORE_RE.test(before)) continue;
+      const month = OF_MONTH_RE.exec(after)?.[1];
+      if (month === undefined ? isNear : monthOf(month) === date.getMonth() + 1) return true;
+    }
+    return false;
+  }
+
+  isMonthlyOn(day: number): boolean {
+    return MONTHLY_RE.test(this.text) && [...this.text.matchAll(DAY_NUMBER_RE)].some(([number]) => Number(number) === day);
+  }
+
+  /** A holiday, the end of a month, the same day of each month. */
+  names({ month, day }: Omit<Day, "year">, ofBases: ReadonlySet<number>): boolean {
+    const { text } = this;
+    if (HOLIDAYS.some(([re, days]) => days.some(([m, from, to]) => m === month && day >= from && day <= to) && re.test(text))) return true;
+    if (day <= 2 || (day >= 14 && day <= 16) || day >= 28) {
+      for (const [, name, number] of text.matchAll(EDGE_OF_MONTH_RE)) {
+        const isOf = name === undefined ? (number === undefined ? undefined : Number(number)) : monthOf(name);
+        if (isOf === undefined || isOf === month) return true;
+      }
+    }
+    if (QUARTER_ENDS.includes(`${month}-${day}`) && EDGE_OF_QUARTER_RE.test(text)) return true;
+    return ofBases.has(day) && MONTHLY_RE.test(text);
+  }
+}
+
+function stepsIn(text: string): Step[] {
+  const steps: Step[] = [];
+  const add = (count: number, days: number, months: number, at: number, end: number, areWorked = false): void => {
+    if (count <= 0) return;
+    const before = text.slice(Math.max(0, at - 10), at);
+    const isBack = BACK_AFTER_RE.test(text.slice(end, end + 24)) || BACK_BEFORE_RE.test(before);
+    for (const way of isBack ? [-1] : FOR_SO_LONG_RE.test(before) ? [1, -1] : [1]) steps.push({ days: way * count * days, months: way * count * months, areWorked });
+  };
+  for (const found of text.matchAll(STEP_RE)) {
+    const at = found.index;
+    const end = at + found[0].length;
+    // Two counts, then the group for each unit; the units within the look-ahead never match.
+    const units = found.slice(-UNITS.length);
+    const unit = UNITS[units.findIndex((one) => one !== undefined)];
+    if (!unit) continue;
+    for (const count of [found[1], found[2]]) if (count !== undefined) add(countOf(count), unit[1], unit[2], at, end, WORKED_RE.test(found[0]));
+  }
+  for (const { 0: all, 1: hours, index: at } of text.matchAll(HOURS_RE)) add(Number(hours) / 24, 1, 0, at, at + all.length);
+  for (const { 0: all, 1: count = "", 2: isCounted, 3: month, 4: unit, 5: after, index: at } of text.matchAll(HAN_STEP_RE)) {
+    const back = after === "前" ? at + all.length - 1 : at + all.length;
+    if (month !== undefined) {
+      if (isCounted !== undefined) add(countOf(count), 0, 1, at, back);
+    } else if (unit === "年") add(countOf(count), 0, 12, at, back);
+    else if (unit !== "日" || after !== undefined) add(countOf(count), unit === "日" || unit === "天" ? 1 : 7, 0, at, back);
+  }
+  return steps;
+}
+
+/** The days to which these steps lead from there. The day before is the last one of such a time. */
+function reached(from: Day, { days, months, areWorked }: Step): Day[] {
+  const start = asDate(from);
+  if (months !== 0) {
+    const whole = Math.trunc(months);
+    const to = new Date(start.getFullYear(), start.getMonth() + whole, 1, 12);
+    const last = new Date(to.getFullYear(), to.getMonth() + 1, 0).getDate();
+    to.setDate(Math.min(start.getDate(), last));
+    const more = Math.round((months - whole) * 30);
+    return [0, -1].map((off) => asDay(new Date(to.getTime() + (off + more) * DAY_MS)));
+  }
+  const most = areWorked ? Math.sign(days) * Math.ceil(Math.abs(days) / 5) * 2 : 0;
+  const offs = [0, -1, ...Array.from({ length: Math.abs(most) }, (_, at) => Math.sign(most) * (at + 1))];
+  return offs.map((off) => asDay(new Date(start.getTime() + (days + off) * DAY_MS)));
+}
+
+/** From so many days times so many steps on nobody can say that a day does not come of them. */
+const MOST_REACHED = 400;
+
+export interface DaysToGoOn {
+  /** The lines that name a day: a weekday, a holiday, the end of a month. */
+  readonly lines: readonly DaysOfLine[];
+  /** How far on they lead, those of her own sentence among them. */
+  readonly steps: readonly Step[];
+  /** Those of the whole text: "24 months" stands in one line, "three more years" in the next. */
+  readonly allSteps: readonly Step[];
+  /** Whether a line of the text sets that day of each month: "on the 1st of every month". */
+  readonly isMonthly?: (day: number) => boolean;
+  /** The days that are given: today, those of the text that are near by, and those that she said rightly. */
+  readonly from: readonly Day[];
+}
+
+const MOST_STEPS = 4;
+const MOST_BASES = 8;
+const isSameStep = (one: Step, other: Step): boolean => one.days === other.days && one.months === other.months;
+const eachOnce = (steps: readonly Step[]): Step[] => steps.filter((step, at) => steps.findIndex((other) => isSameStep(step, other)) === at);
+
+/** Whether she can have worked that date out of what is given. */
+export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSteps, from, isMonthly }: DaysToGoOn): boolean {
+  const bases = [...new Map(from.map((day) => [keyOf(day), day])).values()];
+  const times = bases.map((day) => asDate(day).getTime());
+  const daysOfMonth = new Set([...bases.map(({ day }) => day), ...lines.flatMap((line) => [...line.text.matchAll(DAY_NUMBER_RE)].map(Number))]);
+  const steps = eachOnce(nearSteps);
+  if (steps.length * bases.length > MOST_REACHED) return true;
+  const once = steps.flatMap((step) => bases.flatMap((day) => reached(day, step)));
+  const others = eachOnce([...nearSteps, ...allSteps.filter(({ months }) => months !== 0)]);
+  const isMany = others.length > MOST_STEPS || bases.length > MOST_BASES;
+  const twice = isMany ? [] : steps.flatMap((step) => others.flatMap((other) => (isSameStep(step, other) ? [] : bases.flatMap((day) => reached(day, step)).flatMap((day) => reached(day, other)))));
+  const all = [...once, ...twice];
+  return date.days.some(([month, day]) => {
+    if (day === undefined) return all.some((one) => one.month === month && (date.year === undefined || one.year === date.year));
+    if (all.some((one) => one.month === month && one.day === day && (date.year === undefined || one.year === date.year))) return true;
+    if (isMonthly?.(day) || lines.some((line) => line.names({ month, day }, daysOfMonth))) return true;
+    const years = date.year === undefined ? [...new Set(bases.map(({ year }) => year))].flatMap((year) => [year, year + 1]) : [date.year];
+    return years.some((year) => {
+      const said = asDate({ year, month, day });
+      const away = times.map((time) => Math.round((said.getTime() - time) / DAY_MS));
+      const isWithin = (most: number): boolean => away.some((days) => Math.abs(days) <= most);
+      if (isWithin(1) && lines.some((line) => UP_TO_RE.test(line.text))) return true;
+      if (isWithin(2) && lines.some((line) => TODAY_RE.test(line.text))) return true;
+      if ([0, 6].includes(said.getDay()) && isWithin(NEAR_BY) && lines.some((line) => WEEKEND_RE.test(line.text))) return true;
+      const isNear = isWithin(steps.length > 0 ? 2 * NEAR_BY : NEAR_BY);
+      return lines.some((line) => line.fitsWeekday(said, isNear));
+    });
+  });
+}

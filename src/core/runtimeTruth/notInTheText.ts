@@ -1,0 +1,417 @@
+import type { ChatHistoryItem } from "node-llama-cpp";
+import type { LanguageCode } from "../languages.ts";
+import { TOOLS_DEF } from "../permissions/toolsAndSets.ts";
+import { isDeclinedOrFailedToolResult } from "../toolFailureWords.ts";
+import { writtenIn, type WrittenIn } from "../writtenIn.ts";
+import { ALL_MONTHS, countOf, datesIn, Given, nearestYear, readingsOf, type SaidDate, type SaidSum, SHORT_MONTH, sumsIn, THOUSANDS_IN_WORDS_RE, withoutDays } from "./datesAndAmounts.ts";
+import { numbersInDigits } from "./numbersInDigits.ts";
+import { asksForAStory, contentWords } from "./turnEvidence.ts";
+import { DaysOfLine, followsFromDays } from "./workedOutDays.ts";
+import { followsFromSums, isOfTwo, sharesIn, type SumsToGoOn, timesIn, wayOfSaying } from "./workedOutSums.ts";
+
+/**
+ * "The meeting was on 24 December 2026", said of minutes that give no date. What a document says is
+ * his to rely on, and nothing compared it: a date or a sum of money that she has from nowhere looked
+ * as good as the others. No sentence is taken out for it. He is told below the answer which of them
+ * the text does not have, and only where neither the text, nor he, nor anything else in the talk
+ * gives it and she did not work it out either.
+ */
+
+const READS_A_TEXT: ReadonlySet<string> = new Set([TOOLS_DEF.readFile, TOOLS_DEF.readWebPage]);
+/** So many of his messages back a text still counts as the one that was just read. */
+const MESSAGES_BACK = 3;
+const MOST_NAMED = 3;
+const MOST_READ = 12_000;
+/** A list of forty points has a date and a sum in each. Nobody reads more. */
+const MOST_FIGURES = 200;
+/** "Two hours at 65 are 130, with the part 590, with the tax 708, without the deposit 558." */
+const MOST_STEPS_OF_HERS = 4;
+
+/** She says what it would be, what she would do, or that it is not so. */
+const HER_OWN_THOUGHT_RE =
+  /(?<![\p{L}\p{M}])(?:would|could|might|maybe|perhaps|probably|guess\w*|estimat\w*|suggest\w*|propos\w*|if|for example|for instance|e\.g|such as|let's|let us|i'll|i will|i can|i'd|shall|should i|you should|want me|würden?|könnten?|vielleicht|wahrscheinlich|schätz\w*|wenn|falls|beispielsweise|zum beispiel|z\.b|soll ich|peut-être|probablement|environ|si|par exemple|quizás?|probablemente|por ejemplo|forse|probabilmente|se|per esempio|ad esempio|talvez|provavelmente|por exemplo)(?![\p{L}\p{M}])|たぶん|おそらく|もし|例えば|たとえば|もしかし|也许|可能|如果|例如|比如|估计/iu;
+/** Not the month. */
+const MAY_RE = /(?<![\p{L}\p{M}])may (?!\d)/u;
+const SAYS_NOT_RE =
+  /(?<![\p{L}\p{M}])(?:not|no|never|nor|neither|nothing|none|cannot|nowhere|nicht|nichts|kein\p{L}*|weder|nirgends|pas|aucune?|rien|ni|ningun[ao]?|ningún|nada|nunca|non|nessun[ao]?|niente|não|nenhuma?)(?![\p{L}\p{M}])|n't(?![\p{L}])|ない|ません|なし|[没沒不无無]/iu;
+/** "Not including the bills", "no later than 5 May", and "no" is "in the" in Portuguese: all of them give the figure. */
+const GIVES_IT_YET_RE = /(?<!\p{L})(?:not (?:including|included|incl|only|until|before|later)|no (?:later|less|more|fewer) than|nicht (?:inbegriffen|enthalten|nur|vor|später)|non (?:compris|inclus|incluso|incluse|solo|oltre)|pas (?:compris|inclus)|no (?:incluid[oa]s?|más tarde|solo)|não (?:incluíd[oa]s?|só))(?!\p{L})/giu;
+const saysNot = (sentence: string): boolean => {
+  const said = sentence.replace(GIVES_IT_YET_RE, " ");
+  return SAYS_NOT_RE.test(said) && SAYS_NOT_RE.test(writtenIn(said, "en") === "pt" ? said.replace(/(?<!\p{L})no(?!\p{L})/giu, " ") : said);
+};
+/** "Over 500 euros", "30 more than that", "at that rate": no figure of the text. */
+const COMPARES_RE =
+  /(?<![\p{L}\p{M}])(?:more|less|fewer|extra|over|under|above|below|at least|at most|up to|sav\p{L}+|differences?|converted|exchange|at (?:that|the|this|today's) rate|mehr|weniger|mindestens|höchstens|über|unter|umgerechnet|kurs|differenz|différence|moins|au moins|jusqu|diferencia|menos|más de|hasta|differenza|cambio|tasso|meno|almeno|fino a|diferença|até)(?![\p{L}\p{M}])|差額|以上|以下|超え|未満|相差|超过|至少/iu;
+const IS_ABOUT_RE =
+  /(?<![\p{L}\p{M}])(?:about|around|roughly|approximately|approx|nearly|almost|some|ca|circa|etwa|ungefähr|rund|knapp|fast|environ|presque|unos|casi|alrededor|aproximadamente|quasi|cerca)(?![\p{L}\p{M}])|[~≈]|約|およそ|くらい|ぐらい|ほど|约|大约|左右|差不多/iu;
+/** Something new is to be made of the text: its dates and sums may be her own. */
+const IS_TO_BE_MADE_RE =
+  /(?:^|[.!?,;:]|(?<!\p{L})(?:please|and|then|to|you|me|bitte|und|dann))\s*(?:draft|compose|plan|schedule|suggest|propose|calculate|compute|convert|estimate|invent|imagine|brainstorm|forecast|predict|make up|entwirf|plane|berechne|rechne|schätze|schlag\p{L}* vor|erfinde|formuliere|verfasse)(?!\p{L})/iu;
+const WRITE_RE = /(?<!\p{L})(?:write|schreib(?:e|en)?)(?!\p{L})/iu;
+const OF_THE_SAME_RE = /(?<!\p{L})(?:summar|overview|list|points?|down|zusammenfassung|übersicht|punkte|auf(?!\p{L}))/iu;
+const isToBeMade = (request: string): boolean =>
+  asksForAStory(request) || IS_TO_BE_MADE_RE.test(request) || (WRITE_RE.test(request) && !OF_THE_SAME_RE.test(request));
+
+const SENTENCE_END_RE = new RegExp(
+  [
+    String.raw`(?<=[\p{L})"'”’*_%€$£][.!?]["'”’)*_]{0,3})(?<!(?<!\p{L})(?:no|nr|st|approx|ca|dr|mr|mrs|ms|vs)\.)(?:(?<!(?<!\p{L})(?:${SHORT_MONTH})\.)|(?=[ \t]+\D))[ \t]+`,
+    // "24. Dezember" goes on.
+    String.raw`(?<=\d[.!?]["'”’)*_]{0,3})[ \t]+(?!(?:${ALL_MONTHS})(?!\p{L})|\d)`,
+    // After a call her words go on without a blank.
+    String.raw`(?<=\p{L}{2}[.!?])(?=\p{L}{2,}['’ ])`,
+    String.raw`(?<=[。！？])|\n+`,
+  ].join("|"),
+  "iu",
+);
+const inSentences = (text: string): string[] => text.split(SENTENCE_END_RE).filter((sentence) => sentence.trim() !== "");
+/** A program that she wrote, an address and a path are no statements. */
+const withoutCode = (reply: string): string =>
+  reply.replace(/^[ \t]*(```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*\1|$(?![\s\S]))/gm, "\n").replace(/`[^`\n]*`|\bhttps?:\/\/\S+|(?<![\p{L}\d.])(?:~|[a-z]:)?[\\/][\p{L}\d._-]+[\\/]\S*|(?<![\p{L}\d_-])[\p{L}\d_-]+\.(?:txt|md|pdf|docx?|xlsx?|csv|json|ics|html?|log)\b/giu, " ");
+
+/** The line below what the reader noted. The figures stand as the reader wrote them. */
+const NOT_WRITTEN = "(Not in the text itself, so leave out or say so: ";
+const NOT_WRITTEN_RE = /\n?\(Not in the text itself, so leave out or say so: ([^\n]{1,400})\)/g;
+const BETWEEN = "; ";
+
+export interface Compared {
+  /** What the text says, line by line. */
+  readonly text: string;
+  /** Whatever else gives a date or a sum: his words, her instructions, the rest of the talk. */
+  readonly others?: () => string;
+  readonly request?: string;
+  readonly now?: Date;
+  /** Her answer is on that text only: a sentence that shares no word with it is on it as well. */
+  readonly isAllOnIt?: boolean;
+}
+
+/** One figure in what she said, with the sentence and the one before it. */
+interface Figure {
+  readonly said: string;
+  readonly date?: SaidDate;
+  readonly sum?: SaidSum;
+  readonly sentence: string;
+  readonly around: string;
+}
+
+/** "Your closing balance is 3,617.56", said of a table that writes its sums without a sign of money too. */
+const BARE_SUM_RE = /(?<![\p{L}\d.,:/€$£¥-])(\d{1,3}(?:[., ]\d{3})+[.,]\d\d|\d{2,}[.,]\d\d)(?![\d€$£¥%°²³]|[.,:/]\d|[ \t]?(?:%|°|uhr|h|[ap]\.?m|[kmcg]?[mg]²?|kwh?|[kmgt]i?b|[mg]hz|l|ml|km\/h|mph|percent|prozent|points?|times|x)(?!\p{L}))/giu;
+const COULD_BE_A_TIME_RE = /^(?:[01]?\d|2[0-4])[.,][0-5]\d$/;
+const isTable = (text: string): boolean => sumsIn(text).length < LEAST_IN_A_TABLE && [...text.matchAll(/\d[.,]\d\d(?![\d.,/:]\d|\d)/g)].length >= LEAST_IN_A_TABLE;
+const LEAST_IN_A_TABLE = 4;
+function bareSumsIn(sentence: string): SaidSum[] {
+  const rest = sumsIn(sentence).reduce((text, { said }) => text.replaceAll(said, " "), sentence);
+  return [...rest.matchAll(BARE_SUM_RE)].flatMap(([said]) => (COULD_BE_A_TIME_RE.test(said) ? [] : [{ said, currency: "", values: readingsOf(said) }]));
+}
+
+function figuresIn(reply: string, isOnATable: boolean): Figure[] {
+  const sentences = inSentences(withoutCode(reply.normalize("NFKC").replaceAll("’", "'")).slice(0, MOST_READ));
+  return sentences.flatMap((sentence, at) => {
+    if (!/\d/.test(sentence) || /[?]["')*_ ]*$/.test(sentence) || saysNot(sentence) || HER_OWN_THOUGHT_RE.test(sentence) || MAY_RE.test(sentence)) return [];
+    const around = `${sentences[at - 1] ?? ""} ${sentence}`;
+    return [
+      ...datesIn(sentence).map((date) => ({ said: date.said, date, sentence, around })),
+      ...[...sumsIn(sentence), ...(isOnATable ? bareSumsIn(sentence) : [])].map((sum) => ({ said: sum.said, sum, sentence, around })),
+    ];
+  });
+}
+
+const OF_A_DATE_RE = new RegExp(String.raw`^(?:${SHORT_MONTH}|date|time|euro|dollar|pound|cost|price)$`, "iu");
+/** What a sentence is about, without the words that every sentence with a date or a sum has. */
+function aboutIn(text: string): Set<string> {
+  const words = contentWords(text);
+  for (const word of words) if (/^\d/.test(word) || OF_A_DATE_RE.test(word)) words.delete(word);
+  return words;
+}
+
+/** "The old one was put in on 3 Oct 1998. A new one costs 2,500 euros." */
+const GOES_ON_RE =
+  /^\W*(?:it|its|this|that|they|these|those|he|she|his|her|their|one|er|sie|es|das|dies\p{L}*|sein\p{L}*|ihr\p{L}*|il|elle|ils|elles|ce|cela|son|sa|ses|leur|él|ella|su|sus|esto|eso|lui|lei|suo|sua|questo|ele|ela|seu|isso)(?!\p{L})|(?<!\p{L})(?:one|ones)(?!\p{L})/iu;
+
+/** A sentence of the text. What is read of it is kept: every figure of hers asks for it. */
+class Line {
+  readonly text: string;
+  readonly words: ReadonlySet<string>;
+  readonly days: DaysOfLine;
+  private readonly known = new Map<string, unknown>();
+
+  constructor(text: string, before = "") {
+    this.text = numbersInDigits(text);
+    this.words = contentWords(GOES_ON_RE.test(text) ? `${before} ${text}` : text);
+    this.days = new DaysOfLine(this.text);
+  }
+
+  private once<T>(what: string, read: () => T): T {
+    if (!this.known.has(what)) this.known.set(what, read());
+    return this.known.get(what) as T;
+  }
+
+  /** The sums with their currency. */
+  get sums(): readonly SaidSum[] {
+    return this.once("sums", () => sumsIn(this.text));
+  }
+
+  /** Its other numbers: a receipt and a table give their sums so, "2 hours at 65" what is to be multiplied. */
+  get bare(): readonly number[] {
+    return this.once("bare", () => bareIn(this.sums.reduce((text, { said }) => text.replaceAll(said, " "), this.text)));
+  }
+
+  /** What can be a sum of money in it. */
+  get prices(): readonly number[] {
+    return this.once("prices", () => [...this.sums.map(valueOf), ...timesIn(this.text), ...this.bare.filter((one) => one >= LEAST_PRICE)]);
+  }
+
+  dates(now: Date): ReturnType<Given["dates"]> {
+    return this.once("dates", () => new Given(this.text).dates(now));
+  }
+}
+
+/** Without a sign of money a smaller number is how many of them. */
+const LEAST_PRICE = 13;
+const valueOf = ({ values }: SaidSum): number => values[0] ?? 0;
+const MOST_COUNTS = 60;
+/** The day of the letter stands at its top, the day of the purchase soon after. */
+const DAYS_AT_THE_TOP = 4;
+
+/** A day or a sum that is not in the text and comes of what is. */
+class WorkedOut {
+  readonly lines: readonly Line[];
+  private readonly request: Line;
+  private readonly now: Date;
+  private readonly language: WrittenIn | null;
+  private readonly currencies: ReadonlySet<string>;
+  private readonly sums: readonly number[];
+  /** "Cost" and "bill" in a list of what everything costs: they tell no line from another. */
+  private readonly common: ReadonlySet<string>;
+  private readonly shares: readonly number[];
+  private readonly hers = new Map<string, Line>();
+  /** What she said rightly goes on: "that is 590, with the tax 708". */
+  private readonly saidDays: ReturnType<Given["dates"]> = [];
+  private readonly saidSums = new Set<number>();
+
+  constructor({ text, request = "", now = new Date() }: Compared) {
+    this.language = writtenIn(text.slice(0, MOST_READ), "en");
+    this.lines = text.normalize("NFKC").split(/\n+/).flatMap((line) => {
+      const sentences = inSentences(line);
+      return sentences.map((sentence, at) => new Line(sentence, sentences[at - 1]));
+    });
+    this.request = new Line(request);
+    this.now = now;
+    const sums = this.lines.flatMap((line) => line.sums);
+    this.currencies = new Set(sums.map((one) => one.currency));
+    this.sums = [...new Set(sums.map(valueOf))];
+    this.shares = [...new Set(sharesIn(`${numbersInDigits(text)}\n${request}`))].slice(0, MOST_COUNTS);
+    const inLines = new Map<string, number>();
+    for (const line of this.lines) for (const word of line.words) inLines.set(word, (inLines.get(word) ?? 0) + 1);
+    this.common = new Set(this.lines.length < 6 ? [] : [...inLines].flatMap(([word, count]) => (count * 3 > this.lines.length ? [word] : [])));
+  }
+
+  /** The lines that speak of the same thing. In another language no words can be compared: all of them. */
+  linesOn({ around }: Figure): readonly Line[] {
+    const words = [...aboutIn(around)];
+    const withOneOf = (some: readonly string[]): readonly Line[] => this.lines.filter((line) => some.some((word) => line.words.has(word)));
+    const own = withOneOf(words.filter((word) => !this.common.has(word)));
+    const same = own.length > 0 ? own : withOneOf(words);
+    const isForeign = same.length === 0 && this.language !== null && ![null, this.language].includes(writtenIn(around, "en"));
+    return isForeign ? this.lines : same;
+  }
+
+  /** What is right in her answer can be gone on from. */
+  add({ date, sum }: Figure): void {
+    if (sum) this.saidSums.add(valueOf(sum));
+    for (const [month, day] of date?.days ?? []) {
+      if (day !== undefined) this.saidDays.push({ year: date?.year ?? nearestYear(this.now, month, day), month, day });
+    }
+  }
+
+  date({ around }: Figure, date: SaidDate, lines: readonly Line[]): boolean {
+    const hers = new DaysOfLine(datesIn(around).reduce((text, { said }) => text.replaceAll(said, " "), numbersInDigits(around)));
+    const near = [...lines, this.request].map((line) => line.days);
+    return followsFromDays(date, {
+      lines: near,
+      steps: [...near, hers].flatMap((line) => line.steps),
+      allSteps: this.lines.flatMap((line) => line.days.steps),
+      isMonthly: (day) => this.lines.some((line) => line.days.isMonthlyOn(day)),
+      from: [
+        { year: this.now.getFullYear(), month: this.now.getMonth() + 1, day: this.now.getDate() },
+        ...[...lines, this.request].flatMap((line) => line.dates(this.now)),
+        ...this.lines.flatMap((line) => line.dates(this.now)).slice(0, DAYS_AT_THE_TOP),
+        ...this.saidDays,
+      ],
+    });
+  }
+
+  sum({ sentence }: Figure, sum: SaidSum, lines: readonly Line[]): boolean {
+    if (COMPARES_RE.test(sentence)) return true;
+    // In a currency that the text does not have: it was changed into that.
+    if (this.currencies.size > 0 && sum.currency !== "" && !this.currencies.has(sum.currency)) return true;
+    const near = [...lines, this.request];
+    if (sum.values.some((value) => value % 100 === 0) && near.some((line) => THOUSANDS_IN_WORDS_RE.test(line.text) && line.prices.every((one) => one < 1000))) return true;
+    const hers = this.hers.get(sentence) ?? new Line(sentence);
+    this.hers.set(sentence, hers);
+    const way = wayOfSaying(sentence);
+    const ways = lines.map((line) => wayOfSaying(line.text));
+    const givenBy = (some: readonly Line[], how: typeof way): SumsToGoOn => ({
+      rows: some.map((line) => [...line.sums.map(valueOf), ...line.bare]),
+      near: [...some.flatMap((line) => line.prices), ...this.saidSums],
+      all: this.sums,
+      counts: [...new Set([...some, hers].flatMap((line) => line.bare))].slice(0, MOST_COUNTS),
+      shares: [...this.shares, ...sharesIn(sentence)],
+      isAbout: IS_ABOUT_RE.test(sentence),
+      isDoubled: [sentence, ...some.map((line) => line.text)].some(isOfTwo),
+      way: how,
+    });
+    if (followsFromSums(sum, givenBy(near, way === "plain" && ways.includes("several") && lines.length <= FEW_LINES ? "several" : way))) return true;
+    // "The whole job", and no line of that call says "job".
+    return way === "several" && this.sums.length <= FEW_SUMS && followsFromSums(sum, givenBy([...this.lines, this.request], way));
+  }
+}
+
+/** "The rest is raised by its friends": the text itself says of these lines that one is to be added up. */
+const FEW_LINES = 4;
+const FEW_SUMS = 6;
+const TIME_OR_SHARE_RE = /\d{1,2}[:h]\d\d(?::\d\d)?|\d{1,2}[ \t]?(?:[ap]\.?m\b|uhr|h\b|°)|(?<!\d)\d+(?:[.,]\d+)?[ \t]?(?:%|percent)/giu;
+/** "rope,18.5,130": the commas stand between the fields. */
+const isRow = (line: string): boolean => /[,;][^,;]+[,;]/.test(line) && !/[,;][ \t]/.test(line);
+const BARE_RE = /(?<![\p{L}\d.,/:-])\d{1,3}(?:[.,' ]\d{3})+(?:[.,]\d{1,2})?(?![\d.,]*\d)|(?<![\p{L}\d/:-]|\d[.,])\d+(?:[.,]\d{1,2})?(?![\d/:-])/gu;
+/** The numbers of a line that belong to no date and no time, small ones in words too. */
+function bareIn(line: string): number[] {
+  const rest = withoutDays(isRow(line) ? line.replace(/[,;]/g, " ; ") : line).replace(TIME_OR_SHARE_RE, " ");
+  const inWords = [...rest.matchAll(/\p{L}+/gu)].map(([word]) => (/^(?:an?|ein\p{L}*|un[aeo]?|uma?|[seo]|se[it]|si|die[zc]i?)$/iu.test(word) ? 0 : countOf(word)));
+  return [...[...rest.matchAll(BARE_RE)].map(([written]) => readingsOf(written)[0] ?? 0), ...inWords].filter((value) => value > 0);
+}
+
+/** "The Eiffel Tower was finished on 31 March 1889": from what she knows. */
+const isHistory = ({ date }: Figure, now: Date): boolean => date?.year !== undefined && date.year < now.getFullYear() - 1;
+
+/** The dates and sums in `reply` that the text does not have, nor anything else, as she wrote them. */
+export function notInTheText(reply: string, compared: Compared): string[] {
+  const { request = "", now = new Date() } = compared;
+  if (compared.text.trim() === "" || isToBeMade(request)) return [];
+  const figures = figuresIn(reply, isTable(compared.text)).slice(0, MOST_FIGURES);
+  if (figures.length === 0) return [];
+  const isGiven = (given: Given) => ({ date, sum, sentence }: Figure): boolean =>
+    date ? given.hasDate(date) : sum !== undefined && given.hasSum(sum, IS_ABOUT_RE.test(sentence));
+  const inText = new Given(compared.text);
+  // "£23 a seat", and the club meets on the 23rd.
+  const pricesInText = new Given(withoutDays(compared.text));
+  const isInText = (figure: Figure): boolean => isGiven(figure.date ? inText : pricesInText)(figure) || (figure.sum !== undefined && isWrittenSum(figure.sum));
+  const written = sumsIn(compared.text.normalize("NFKC"));
+  const isWrittenSum = (sum: SaidSum): boolean => written.some((one) => one.values.some((value) => sum.values.includes(value)));
+  let missing = figures.filter((figure) => !isInText(figure));
+  if (missing.length === 0) return [];
+  const workedOut = new WorkedOut(compared);
+  for (const figure of figures) if (!missing.includes(figure)) workedOut.add(figure);
+  // One step of hers can be the ground of another, which may stand before it.
+  for (let round = 0; round < MOST_STEPS_OF_HERS && missing.length > 0; round += 1) {
+    const found = missing.filter((figure) => {
+      const same = workedOut.linesOn(figure);
+      if (same.length === 0 && (!compared.isAllOnIt || isHistory(figure, now))) return true;
+      const lines = same.length === 0 ? workedOut.lines : same;
+      return figure.date ? workedOut.date(figure, figure.date, lines) : figure.sum !== undefined && workedOut.sum(figure, figure.sum, lines);
+    });
+    for (const figure of found) workedOut.add(figure);
+    if (found.length === 0) break;
+    missing = missing.filter((figure) => !found.includes(figure));
+  }
+  if (missing.length === 0) return [];
+  const others = new Given(compared.others?.() ?? "");
+  for (const days of [-1, 0, 1]) others.addDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + days));
+  return [...new Set(missing.filter((figure) => !isGiven(others)(figure)).map(({ said }) => said))];
+}
+
+/** What the reader noted of a text, and below it which of its dates and sums the text does not have. */
+export function withWhatIsNotWritten(notes: string, content: string, question?: string | null): string {
+  const missing = notInTheText(notes, { text: content, others: () => question ?? "", isAllOnIt: true });
+  return missing.length === 0 ? notes : `${notes}\n${NOT_WRITTEN}${missing.slice(0, 8).join(BETWEEN)})`;
+}
+
+/** The notes without that line and without what it names: neither says that the text has it. */
+function asWritten(notes: string): string {
+  let text = notes.replace(NOT_WRITTEN_RE, "");
+  if (text === notes) return notes;
+  for (const [, named = ""] of notes.matchAll(NOT_WRITTEN_RE)) for (const figure of named.split(BETWEEN)) text = text.normalize("NFKC").replaceAll(figure, " ");
+  return text;
+}
+
+type Note = (figures: readonly string[], isOne: boolean) => string;
+
+const joined = (figures: readonly string[], and: string): string =>
+  figures.length < 2 ? (figures[0] ?? "") : `${figures.slice(0, -1).join(", ")} ${and} ${figures.at(-1)}`;
+
+const NOTES: Readonly<Record<WrittenIn, Note>> = {
+  en: (figures, isOne) => `I can't find ${joined(figures, "or")} in the text I read, so please check ${isOne ? "that" : "those"}.`,
+  de: (figures) => `In dem Text, den ich gelesen habe, finde ich ${joined(figures, "und")} nicht, prüf das also bitte nach.`,
+  fr: (figures) => `Je ne trouve pas ${joined(figures, "ni")} dans le texte que j'ai lu, vérifie donc ce point.`,
+  es: (figures) => `No encuentro ${joined(figures, "ni")} en el texto que he leído, así que compruébalo, por favor.`,
+  it: (figures) => `Non trovo ${joined(figures, "né")} nel testo che ho letto, quindi ricontrolla, per favore.`,
+  pt: (figures) => `Não encontro ${joined(figures, "nem")} no texto que li, por isso confirma, por favor.`,
+  ja: (figures) => `読んだ文章に「${figures.join("」「")}」は見当たらないので、確認してください。`,
+  zh: (figures) => `我读到的文本里没有找到“${figures.join("”“")}”，请核对一下。`,
+};
+
+/** The sentence as it stands in the talk, and what it names. */
+const NOTE_RES: readonly RegExp[] = Object.values(NOTES).flatMap((note) =>
+  [true, false].map((isOne) => new RegExp(note(["\u0001"], isOne).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace("\u0001", "([^\\n]{1,300}?)"), "u")),
+);
+/** An earlier answer of hers. What he was told of it that no text has it is not known by it. */
+function saidBefore(answer: string): string {
+  const named = NOTE_RES.map((note) => note.exec(answer)?.[1]).find((names) => names !== undefined);
+  if (named === undefined) return answer;
+  return [...datesIn(named), ...sumsIn(named)].reduce((text, { said }) => text.replaceAll(said, " "), answer.normalize("NFKC"));
+}
+
+const textOfUser = (item: ChatHistoryItem | undefined): string => (item?.type === "user" ? item.text : "");
+const asText = (value: unknown): string => (typeof value === "string" ? value : value === undefined ? "" : (JSON.stringify(value) ?? ""));
+
+/** The texts that were read for his last messages, and all the rest that the talk holds. */
+function heldBy(history: readonly ChatHistoryItem[]): { readonly read: string[]; readonly rest: string[]; readonly isReadNow: boolean } {
+  const read: string[] = [];
+  const rest: string[] = [];
+  const his = history.flatMap((item, at) => (item.type === "user" ? [at] : []));
+  const recent = his.at(-MESSAGES_BACK) ?? 0;
+  const current = his.at(-1) ?? 0;
+  let isReadNow = false;
+  for (const [at, item] of history.entries()) {
+    if (item.type !== "model") {
+      rest.push(textOfUser(item));
+      continue;
+    }
+    for (const part of item.response) {
+      if (typeof part === "string") {
+        // What she says now is what is compared.
+        if (at < current) rest.push(saidBefore(part));
+      } else if (part.type === "functionCall") {
+        const result = asText(part.result);
+        rest.push(asText(part.params));
+        const isRead = at >= recent && READS_A_TEXT.has(part.name) && !isDeclinedOrFailedToolResult(result);
+        (isRead ? read : rest).push(isRead ? asWritten(result) : result);
+        isReadNow ||= isRead && at >= current;
+      }
+    }
+  }
+  return { read, rest, isReadNow };
+}
+
+/** The sentence below an answer that gives a date or a sum which what she read does not have. */
+export function noteOnWhatIsNotInTheText(
+  reply: string,
+  {
+    history,
+    instructions,
+    request,
+    language,
+  }: {
+    readonly history: readonly ChatHistoryItem[];
+    readonly instructions: () => string;
+    readonly request: string;
+    readonly language: LanguageCode;
+  },
+): string | null {
+  if (!/\d/.test(reply)) return null;
+  const { read, rest, isReadNow } = heldBy(history);
+  if (read.length === 0) return null;
+  const missing = notInTheText(reply, { text: read.join("\n"), others: () => [...rest, request, instructions()].join("\n"), request, isAllOnIt: isReadNow });
+  if (missing.length === 0) return null;
+  return NOTES[writtenIn(reply, language) ?? "en"](missing.slice(0, MOST_NAMED), missing.length === 1);
+}
