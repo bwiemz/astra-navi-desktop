@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-30T06:44:32.337Z",
-  "attestedCommit": "b202b73956b4f6404aefa076f94837b103337bf3",
+  "generatedAt": "2026-12-30T07:10:23.768Z",
+  "attestedCommit": "ffd45096caa1a64d2149ae8ce51e89f12170f583",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2755,8 +2755,8 @@
       "claimId": "CLM-123",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "8c93c8ecb879ba89fd05cc43827b1f19d66cf429",
-      "attestedAt": "2026-12-28T03:37:11.423Z",
+      "attestedCommit": "ffd45096caa1a64d2149ae8ce51e89f12170f583",
+      "attestedAt": "2026-12-30T07:10:23.768Z",
       "rowDigest": "41c37b92d30c62e6455a16f7c2165a78fe17140b3b75a2856fa3c2c27ee86d77",
       "citedFiles": {
         "src/core/buildWatcher.ts": "6cebc4b43b154df78e85dae0b50911b7b682af05a9235a0b42cb66c7efedf3c0",
@@ -2773,12 +2773,12 @@
         "src/main/settingsIpc.ts": "2e140f31bf4e1521578ae7d6879eb0e66a5f3aba34f438464086b60101db7aef",
         "src/renderer/src/settings/memory.ts": "e9c89a281b3899cafeec6a7a11ae8aeaa36c060ee0ee10d46ca289c32129a948",
         "tests/buildWatchDaemon.test.ts": "aa35bee76b8d257dff9fdbce9dbac1aa6356297d889c559c283a0c17e2ca5875",
-        "tests/buildWatchSupervisor.test.ts": "eb2ddd90a35e362877f2aea3ebd63f28d529fb82ae5e8a2134832429a64afc26",
+        "tests/buildWatchSupervisor.test.ts": "5024d765dd105fef5690b1d7d414c40692985f500c5afb73fd4c00369035688c",
         "tests/commitments.test.ts": "9339be0e0477862a7a3fb4c01a7130e7fff31e31982d4dc4ff17ec47015a0870",
         "tests/skyProjectWatchLedger.test.ts": "69ee10ae48cc0941b2f1b401963d653f684d77b9b04a59ebc88da0a0120a3941",
         "tests/unrealBuildWatch.test.ts": "b1a5ee0ffac164b7fcf9fc2693bccc2f65970b0dfbc99a9f3f5a2471030357be"
       },
-      "attestationDigest": "d4fd30dd0dc9ec451aefaf9aa80be5a4b3e2e34e3cd0557e577f0a3adb7d896f"
+      "attestationDigest": "7d321abce850c0128e62125a077ec91fe21084cfae0eb19ecede74e0d36c95ce"
     },
     "CLM-124": {
       "claimId": "CLM-124",
