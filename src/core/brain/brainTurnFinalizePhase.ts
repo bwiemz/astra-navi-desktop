@@ -101,6 +101,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         repairActed: [...brain.turnRepairActed],
         repairDeclined: [...brain.turnRepairDeclined],
         answeredSaveOffer: offerSaveTask,
+        language: deps.config.value.language,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
         hasSavedNotes: deps.memory.all().length > 0,
@@ -444,7 +445,7 @@ export async function runFollowThroughAndRecoveriesPhase(
   ) {
     brain.savedTasks.noteLatches(brain.currentLatchState());
     if (shouldOfferSave(brain.savedTasks)) {
-      const line = `\n\n${saveOfferLine(deps.config.value.language)}`;
+      const line = `\n\n${saveOfferLine(deps.config.value.language, brain.replyText)}`;
       brain.replyHasText = true;
       brain.replyText += line;
       deps.emit({ type: "text", delta: line });

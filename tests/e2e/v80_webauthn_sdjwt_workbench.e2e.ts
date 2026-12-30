@@ -565,6 +565,10 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
           "Live kb+jwt sd_hash preview rendered",
         );
 
+        const firstNonce = await wbCdp.eval<string>(
+          `document.getElementById('sdjwt-nonce-input')?.value`,
+        );
+        expect(firstNonce).toMatch(/^nonce_/);
         await wbCdp.eval(`document.getElementById('sdjwt-present-btn').click()`);
         await wbCdp.waitFor<boolean>(
           `document.getElementById('sdjwt-leak-audit-badge')?.dataset?.wireLeakClean === 'true'`,
@@ -577,6 +581,24 @@ describe("Phase v8.0 Track 2 Dual-Mode E2E: Workbench Credentials & Presence (We
           `document.getElementById('sdjwt-verify-badge')?.dataset?.sdjwtVerified === 'true'`,
           10_000,
           "Presented RFC 9901 SD-JWT + kb+jwt verified live in Electron Workbench",
+        );
+
+        // A nonce counts once. The page has another one ready, so a second round passes as well.
+        const secondNonce = await wbCdp.eval<string>(
+          `document.getElementById('sdjwt-nonce-input')?.value`,
+        );
+        expect(secondNonce).not.toBe(firstNonce);
+        await wbCdp.eval(`document.getElementById('sdjwt-present-btn').click()`);
+        await wbCdp.waitFor<boolean>(
+          `document.getElementById('sdjwt-result-card') !== null && document.getElementById('sdjwt-verify-badge') === null`,
+          10_000,
+          "Second presentation, not verified yet",
+        );
+        await wbCdp.eval(`document.getElementById('sdjwt-verify-btn').click()`);
+        await wbCdp.waitFor<boolean>(
+          `document.getElementById('sdjwt-verify-badge')?.dataset?.sdjwtVerified === 'true'`,
+          10_000,
+          "Second presentation verified too",
         );
 
         // 6. Run full adversarial WebAuthn + SD-JWT self-test in UI

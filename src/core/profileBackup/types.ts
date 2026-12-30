@@ -41,13 +41,6 @@ export interface ProfileRestoreMixedStateWarning {
   readonly recoveryCopiesDir: string | null;
 }
 
-export interface BackupFileEntry {
-  name: string;
-  sha256: string;
-  bytes: number;
-  dataBase64: string;
-}
-
 export interface DecodedBackupFile {
   name: string;
   bytes: Buffer;

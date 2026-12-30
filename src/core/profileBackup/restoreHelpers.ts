@@ -17,6 +17,7 @@ import { withoutSecrets } from "../secrets.ts";
 import { PRE_RESTORE_BACKUPS_DIR } from "../snapshotVault.ts";
 import {
   assertNotSymlinkIfExists,
+  MAX_RESEALED_BY_RESTORE_BYTES,
   MAX_SEALED_COPY_BYTES,
   MAX_SINGLE_FILE_BYTES,
   opensWith,
@@ -270,7 +271,7 @@ export async function assertKeptAsSealedImpl(
     // A profile state file has been read whole by now and is kept as a sealed copy.
     if (withCopies.has(name)) continue;
     const full = resolve(realTargetDir, name);
-    if ((await lstat(full)).size <= MAX_SINGLE_FILE_BYTES) continue;
+    if ((await lstat(full)).size <= MAX_RESEALED_BY_RESTORE_BYTES) continue;
     try {
       const raw = await readRegularFileBounded(full, MAX_SEALED_COPY_BYTES, "stale state file");
       sealWith.unseal(raw.toString("utf8"), name);

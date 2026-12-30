@@ -683,6 +683,10 @@ export function renderWorkbenchCredentialDisclosurePanel(
             expectedNonce: lastPres.nonce,
           });
           deps.setStatus(res.message);
+          // A nonce counts once: the next credential to be shown needs another one.
+          const checked = res.snapshot.lastVerification;
+          const spent = checked?.valid === true || checked?.errorCode === "SDJWT_NONCE_REPLAYED";
+          if (spent && uiState.nonce === lastPres.nonce) uiState.nonce = randomNonce();
           renderWorkbenchCredentialDisclosurePanel(container, res.snapshot, uiState, deps);
         } catch (error) {
           deps.setStatus(error instanceof Error ? error.message : String(error));

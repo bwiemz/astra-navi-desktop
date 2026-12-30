@@ -8,7 +8,7 @@ import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
-  MAX_SINGLE_FILE_BYTES,
+  MAX_RESEALED_BY_RESTORE_BYTES,
   PRE_RESTORE_UNDER_DATA_KEY_SUFFIX,
   readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
@@ -78,7 +78,7 @@ function contents(dir: string): Map<string, string> {
 /** Readable, and larger than a restore re-seals: it must never be kept under a sealed name. */
 function writeReadableLargeFile(path: string): void {
   const line = `{"note":"${CANARY}"}\n`;
-  writeFileSync(path, line.repeat(Math.ceil((MAX_SINGLE_FILE_BYTES + 1024) / line.length)));
+  writeFileSync(path, line.repeat(Math.ceil((MAX_RESEALED_BY_RESTORE_BYTES + 1024) / line.length)));
 }
 
 describe("a stale file too large to be re-sealed during a restore", () => {

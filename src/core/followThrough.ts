@@ -30,10 +30,13 @@ import {
   type EpistemicDecisionRecorder,
   type PolicyScorer,
 } from "./epistemicPolicySeam.ts";
+import type { LanguageCode } from "./languages.ts";
+import { ownerWordsOf } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { detectClaimWithoutRememberSave, splitAssertionClauses } from "./runtimeTruth.ts";
 import { describeWrongSums, sumsIn } from "./sums.ts";
 import type { TracedCheck } from "./trace.ts";
+import { answerInHisLanguage } from "./writtenIn.ts";
 
 /**
  * Follow-through: what is done about a reply whose words have nothing behind them.
@@ -161,6 +164,8 @@ export interface FinishedReply {
   repairDeclined?: readonly string[];
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
+  /** The language she is set to. A second go is asked for in the language he wrote in. */
+  language?: LanguageCode;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
@@ -273,6 +278,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
+  // Her second go is asked for in English: without this a small model answers in English too.
+  const inHisLanguage =
+    turn.language && !message.event
+      ? answerInHisLanguage(ownerWordsOf(message.text), turn.language)
+      : "";
   const again = (
     found: FollowUp["found"],
     text: string,
@@ -285,7 +295,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       found,
       did: "again",
       correction: {
-        text: adapted + spokenToo,
+        text: adapted + spokenToo + inHisLanguage,
         lookup,
         ...(keep ? { keep: true } : {}),
         ...(hintTool ? { hintTool } : {}),

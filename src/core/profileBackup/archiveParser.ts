@@ -12,6 +12,7 @@ import {
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
   MAX_SINGLE_FILE_BYTES,
   PROFILE_BACKUP_MAGIC,
+  readEnvelope,
 } from "./cryptoAndFiles.ts";
 import type {
   DecodedBackupFile,
@@ -51,8 +52,9 @@ export async function parseAndVerifyArchiveImpl(
     );
   }
   let rawJson: unknown;
+  let sealed: Buffer | null;
   try {
-    rawJson = JSON.parse(plain.toString("utf8"));
+    ({ json: rawJson, sealed } = readEnvelope(plain));
   } catch {
     throw new Error("Invalid profile archive: corrupted JSON manifest.");
   }
@@ -68,7 +70,7 @@ export async function parseAndVerifyArchiveImpl(
 
   const encCheck = EncryptedProfileSchema.safeParse(rawJson);
   if (encCheck.success) {
-    rawJson = decryptBackupJson(encCheck.data, options.passphrase);
+    rawJson = decryptBackupJson(encCheck.data, options.passphrase, sealed);
   } else {
     const legacyCheck = ProfileBackupSchema.safeParse(rawJson);
     if (legacyCheck.success && options.allowUnencryptedLegacy !== true) {
