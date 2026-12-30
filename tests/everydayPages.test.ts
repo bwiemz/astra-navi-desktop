@@ -36,10 +36,12 @@ function entry(change: Partial<ActionEntry>): ActionEntry {
 describe("the everyday pages' own RPCs", () => {
   let dir: string;
   let stores: ReminderStore[];
+  let logs: ActionLog[];
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "astra-everyday-"));
     stores = [];
+    logs = [];
   });
   afterEach(async () => {
     vi.useRealTimers();
@@ -47,6 +49,8 @@ describe("the everyday pages' own RPCs", () => {
       store.stop();
       await store.flush();
     }
+    // What a log was given last is still being written, into the folder that goes now.
+    for (const log of logs) await log.flush();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -65,6 +69,12 @@ describe("the everyday pages' own RPCs", () => {
     });
     return (method: keyof typeof handlers, params: Record<string, unknown> = {}): Promise<unknown> =>
       Promise.resolve(handlers[method](params, CTX));
+  }
+
+  function actionLog(file = "actions.jsonl"): ActionLog {
+    const log = new ActionLog(join(dir, file));
+    logs.push(log);
+    return log;
   }
 
   function reminderStore(onDue: (reminder: Reminder) => void = () => undefined): ReminderStore {
@@ -366,7 +376,7 @@ describe("the everyday pages' own RPCs", () => {
     async function withOneChange() {
       const home = join(dir, "home");
       await mkdir(home, { recursive: true });
-      const log = new ActionLog(join(dir, "actions.jsonl"));
+      const log = actionLog();
       const undo = new SnapshotUndoManager({
         snapshotRoot: join(dir, "snapshots"),
         unsealedForTestsOnly: true,
@@ -389,7 +399,7 @@ describe("the everyday pages' own RPCs", () => {
     }
 
     it("shows her record newest first, a page at a time, and says when there is more", async () => {
-      const log = new ActionLog(join(dir, "actions.jsonl"));
+      const log = actionLog();
       for (let n = 1; n <= 5; n += 1) log.add(entry({ detail: `file ${n}` }));
       const call = rpc({ getActionLog: () => log });
       const page = (await call("activity.list", { limit: 2 })) as {
@@ -553,7 +563,7 @@ describe("the everyday pages' own RPCs", () => {
 
     it("undoes nothing that is not on her record", async () => {
       const { undo, file, snapshotId } = await withOneChange();
-      const empty = new ActionLog(join(dir, "other.jsonl"));
+      const empty = actionLog("other.jsonl");
       const call = rpc({ getActionLog: () => empty, getSnapshotUndo: () => undo });
       expect(await call("activity.undo", { id: snapshotId })).toMatchObject({ ok: false });
       expect(await call("activity.undo", { id: "../../etc" })).toMatchObject({ ok: false });
