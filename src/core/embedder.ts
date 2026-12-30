@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { setTimeout as setTimeoutAsync } from "node:timers/promises";
 import type * as TransformersModule from "@huggingface/transformers";
 import { z } from "zod";
 import { HELPER_MODELS, helperModelOnDisk, helperModelSizeMb } from "./helperModels.ts";
@@ -27,10 +28,22 @@ export const ESTIMATED_EMBEDDER_RAM_BYTES = 220 * 1024 * 1024;
  */
 export type EmbedderStatus = "ready" | "downloading" | "unavailable" | "not-downloaded";
 
+/** How a long piece of work is done while she goes on with everything else. */
+export interface EmbedPace {
+  /** Asked after each batch: true while nobody waits for the result, so it may rest. */
+  readonly gently: () => boolean;
+  /** Aborted, the rest of the work is left. */
+  readonly signal?: AbortSignal;
+}
+
 /** Turns text into a list of numbers such that texts with similar meaning get similar lists. */
 export interface Embedder {
   /** @param kind Whether the texts are things to be found ("passage") or what is being looked for ("query"). */
-  embed(texts: readonly string[], kind: "query" | "passage"): Promise<Float32Array[]>;
+  embed(
+    texts: readonly string[],
+    kind: "query" | "passage",
+    pace?: EmbedPace,
+  ): Promise<Float32Array[]>;
   /** Optional readiness status surfaced in Settings for semantic MCP routing. */
   status?(): EmbedderStatus;
   /** Why the model last failed to load (a download that failed, a file that did not match). */
@@ -97,6 +110,14 @@ const MAX_TEXT_CHARS = 1200;
 /** How many texts it is given at once, and how many when they are as long as they may be. */
 const MAX_BATCH = 64;
 const MAX_BATCH_OF_LONGEST = 16;
+/**
+ * The model runs on the thread that does everything else. 5,000 notes in batches of 64 were 80
+ * times 90 ms with one turn for the rest of the app in between: her first words came 7 seconds
+ * late. At rest it is given fewer at once, and after each batch nothing for twice as long.
+ */
+const GENTLE_BATCH = 16;
+const REST_PER_WORK = 2;
+const MAX_REST_MS = 400;
 
 /**
  * Which of the texts of these lengths go to the model together, by their places. It fills each up
@@ -104,12 +125,12 @@ const MAX_BATCH_OF_LONGEST = 16;
  * 5,000 notes at once with one long one among them took more than Electron gives out, which ended
  * the app. Texts of about the same length also leave little to fill up.
  */
-export function embedBatches(lengths: readonly number[]): number[][] {
+export function embedBatches(lengths: readonly number[], maxBatch = MAX_BATCH): number[][] {
   const most = MAX_BATCH_OF_LONGEST * MAX_TEXT_CHARS ** 2;
   const batches: number[][] = [];
   let batch: number[] = [];
   for (const [place, length] of [...lengths.entries()].sort(([, a], [, b]) => a - b)) {
-    const isFull = batch.length >= MAX_BATCH || (batch.length + 1) * length ** 2 > most;
+    const isFull = batch.length >= maxBatch || (batch.length + 1) * length ** 2 > most;
     if (isFull && batch.length > 0) {
       batches.push(batch);
       batch = [];
@@ -335,7 +356,11 @@ export class LocalEmbedder implements Embedder {
     return scores;
   }
 
-  async embed(texts: readonly string[], kind: "query" | "passage"): Promise<Float32Array[]> {
+  async embed(
+    texts: readonly string[],
+    kind: "query" | "passage",
+    pace?: EmbedPace,
+  ): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     // Deduplicate and cache single-query embeddings across concurrent pre-LLM callers
     // (ToolRouter.route + Recall.relevant + skill planning) so ONNX runs once per unique query.
@@ -368,12 +393,13 @@ export class LocalEmbedder implements Embedder {
         }
       }
     }
-    return this.embedUncached(texts, kind);
+    return this.embedUncached(texts, kind, pace);
   }
 
   private async embedUncached(
     texts: readonly string[],
     kind: "query" | "passage",
+    pace?: EmbedPace,
   ): Promise<Float32Array[]> {
     this.inFlight += 1;
     this.clearIdleTimer();
@@ -385,7 +411,10 @@ export class LocalEmbedder implements Embedder {
       // This model was trained with these two prefixes and matches poorly without them.
       const given = texts.map((text) => `${kind}: ${text.slice(0, MAX_TEXT_CHARS)}`);
       const vectors: Float32Array[] = given.map(() => new Float32Array(0));
-      for (const batch of embedBatches(given.map((text) => text.length))) {
+      const lengths = given.map((text) => text.length);
+      for (const batch of embedBatches(lengths, pace?.gently() ? GENTLE_BATCH : MAX_BATCH)) {
+        pace?.signal?.throwIfAborted();
+        const began = performance.now();
         const output = await extract(
           batch.map((place) => given[place] ?? ""),
           { pooling: "mean", normalize: true },
@@ -394,6 +423,10 @@ export class LocalEmbedder implements Embedder {
         batch.forEach((place, row) => {
           vectors[place] = this.applyAdapter(output.data.slice(row * width, (row + 1) * width));
         });
+        if (pace?.gently()) {
+          const restMs = Math.min(MAX_REST_MS, (performance.now() - began) * REST_PER_WORK);
+          await setTimeoutAsync(restMs, undefined, pace.signal ? { signal: pace.signal } : {});
+        }
       }
       return vectors;
     } finally {

@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import type { TalkFiles } from "../talkFiles.ts";
 import type { TracedCall } from "../trace.ts";
 import type { MovedFile } from "./movedFiles.ts";
 
@@ -340,6 +341,8 @@ export interface SynthesizedCompletionOptions {
   preservedPrefix?: string;
   /** What he sees of the reply already, before `preservedPrefix`. */
   shownBefore?: string;
+  /** The files of the talk so far: of one saved earlier it is not said that it was not written. */
+  earlierFiles?: TalkFiles;
 }
 
 export interface SynthesizedCompletionResult {

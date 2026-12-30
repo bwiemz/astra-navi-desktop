@@ -4,6 +4,7 @@ import { isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatter
 import { ANOTHER_DEED_RE, folderOf, isAt, lettersOf, MAX_READ, namesIn, placesSaidIn, QUOTED_RE, WANTS_IT_MADE_RE } from "./fileStates.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
 import { normalizePathTarget } from "./receiptTargets.ts";
+import { withoutItsText } from "./textsOfFiles.ts";
 
 /**
  * "Which files did you save for me, and which did I say no to?": the calls of the turn cannot back
@@ -106,7 +107,7 @@ const SAVED_RE = /\b(?:sav|creat|made|wrote|writ|gespeichert|erstellt|enregistr|
 const CHANGED_RE = /\b(?:updat|edit|chang|append|add(?:ed|ing)|overwr|replac|fix|correct|again|anew|just\s+now|re-?(?:sav|creat|wr))\p{L}*|\b(?:aktualisier|geänder|ergänz|modifi|actualiz|cambi)\p{L}*/iu;
 /** "The first file you asked for": that may be one he then said no to. */
 const ASKED_RE = /\b(?:ask|want|request|verlang|gewünscht|gebeten|demand|pedi)\p{L}*|頼|お願い|要求/iu;
-const NEXT_CLAUSE_RE = /;|\n|[.!?](?=\s|$)|[。！？]|\s[\u2013\u2014]\s|,?\s+(?:but|while|whereas|aber|mais|pero)\s+|,\s+(?:and\s+)?(?=you\s+\p{L})/iu;
+const NEXT_CLAUSE_RE = /;|\n|[.!?](?=\s|$)|[。！？]|\s[\u2013\u2014]\s|,?\s+(?:but|while|whereas|aber|mais|pero)\s+|,\s+(?:and\s+)?(?=you\s+\p{L})|,?\s+and\s+(?=(?:the\s+file\s+)?[^\s,]{1,200}\.[a-z][a-z0-9]{0,4}\s+(?:is|was|isn't|wasn't|has|hasn't)\s)/iu;
 
 /** "(desktop)" and "in Documents", which `placesSaidIn` does not take for one. */
 const PLACES_IN_SHORT: readonly (readonly [RegExp, string])[] = [
@@ -170,7 +171,7 @@ const PLAIN_WORDS: ReadonlySet<string> = new Set(
   here's there there's what's what which who when actually really right correct exactly indeed all every each only just
   very total altogether called named names name file files document documents one ones folder directory talk chat
   conversation record records recorded any list listed following asked ask asking asks want wanted request requested
-  requests because rest other others them they then until up down total overall everything path
+  requests because successfully ready rest other others them they then until up down total overall everything path
   ich du wir habe hast haben hat sind ist war waren wurde wurden der die das den dem des ein eine einen einem deine
   deinem deiner deinen dein ihr und oder auch nicht nein ja im in auf am zu für von dir mir dich es sie dass datei
   dateien gespräch bisher insgesamt nur alle genau eigentlich namens ordner verzeichnis
@@ -218,7 +219,7 @@ const SAVED_THERE_WITH_RE = /^\s*(\S+)\s+(?:is|was|were|has\s+been)\s+(saved|cre
 /** What only leads up to the sentence. */
 const LEADS_UP_RE = /^\W*(?:captain\s*,\s*)?(?:(?:but|and|so)\s+)?(?:(?:according\s+to|from)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s*,|(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s+(?:shows?|says?)(?:\s+that)?\b|(?:i|astra)\s+(?:must|has\s+to|have\s+to|should)\s+be\s+honest\s*[:,\u2013\u2014-])\s*/iu;
 /** "… was declined by you and was not saved", "… was saved, not declined": the same once more, the other way round. */
-const AND_NOT_SAVED_RE = /(?:\s*[,;\u2013\u2014-]+\s*|\s+)(?:(?:and|so)\s+)?(?:(?:it|they)\s+)?(?:(?:was|were|is|are)\s+)?(?:not|never|wasn't|weren't)\s+(?:saved|created|written|made)\s*[.!]?$/i;
+const AND_NOT_SAVED_RE = /(?:\s*[,;\u2013\u2014-]+\s*|\s+)(?:(?:and|so)\s+)?(?:(?:it|they|that(?:\s+one)?)\s+)?(?:(?:was|were|is|are)\s+)?(?:not|never|wasn't|weren't)\s+(?:saved|created|written|made)\s*[.!]?$/i;
 const AND_NOT_DECLINED_RE = /,?\s+(?:and\s+)?not\s+(?:declined|refused|rejected)(?:\s+by\s+you)?\s*[.!]?$/i;
 const WITH_HIS_TEXT_RE = /\s+with\s+(?:the|your|that)\s+(?:(?:test|same|exact|given|requested)\s+)?(?:text|words|content)\b(?:\s+you\s+(?:gave\s+me|asked\s+for|wanted))?/i;
 const AS_THE_NOTES_SAY_RE = /,?\s+(?:according\s+to|as\s+(?:shown\s+)?in|per)\s+(?:the\s+ship's|the|my)\s+(?:notes|records?|list|summary)\s*[.!]?$/i;
@@ -229,9 +230,12 @@ const THE_PATH_IS_RE =
 const WHEN_ASKED_RE =
   /\s+when\s+(?:i|astra)\s+(?:was\s+asked|asked|wanted|tried|offered)\s+to\s+(?:save|create|write|make|put)\s+(?:it|that|this|the\s+file)\b((?:\s+(?:on|in|to|at)\s+[^,;.!]{1,60})?)(?=\s*[.!]?$)/i;
 
+/** "I attempted to save secret.txt, but you declined it": of the first half, any file of the list is one she tried to save. */
+const TRIED_TO_RE = /\b(?:i|astra)\s+(?:had\s+)?(?:tried|attempted|offered|wanted)\s+to\s+(?:save|create|write|make)\b/i;
+
 /** The sentence without what says nothing new, where that is so. */
 function inShort(sentence: string, { files }: TalkFiles): string {
-  let said = sentence.replace(AS_THE_NOTES_SAY_RE, "").replace(THE_PATH_IS_RE, "");
+  let said = sentence.replace(AS_THE_NOTES_SAY_RE, "").replace(THE_PATH_IS_RE, "").replace(TRIED_TO_RE, "you asked for");
   const names = filesIn(said);
   // "You declined it when I was asked to create it on the desktop": the place is held against the list, too.
   if (names.length === 1) said = said.replace(WHEN_ASKED_RE, (_, place: string) => `; you declined ${names[0]}${place}`);
@@ -252,11 +256,31 @@ const THAT_ONE_RE =
  */
 function withItsName(sentence: string, { previous, request, files }: EarlierFilesTold): string {
   const meant = THAT_ONE_RE.test(sentence) ? THAT_ONE_RE : filesIn(sentence).length === 0 ? /\bit\b/i : undefined;
-  if (!meant?.test(sentence)) return sentence;
+  const at = meant?.exec(sentence)?.index;
+  // "I tried to save b.txt, but you declined it, so that one was not created": it has the name itself.
+  if (meant === undefined || at === undefined || filesIn(sentence.slice(0, at)).length > 0) return sentence;
   const namesOf = (text: string): string[] => filesIn(withEndings(normalizeTextForTruthChecks(text.slice(0, MAX_READ)), files));
   const before = namesOf(previous ?? "");
   const [name, ...more] = before.length > 0 ? before : namesOf(request);
   return name !== undefined && more.length === 0 ? sentence.replace(meant, name) : sentence;
+}
+
+const THE_NTH_RE = /\bthe\s+(?:very\s+)?(first|second|third|last)(?:\s+(?:file|one))?(?=,?\s+(?:is|was|isn't|wasn't|has|you\s+declined)\s)/giu;
+const THE_FILE_RE = /\bthe\s+file(?=\s+(?:is|was|has)\s)/iu;
+
+/**
+ * "The first file was saved, and the second was declined.", "The file is saved.": with the names,
+ * where the list has all files of the talk, and for "the file" only one that was saved.
+ */
+function withNamesForPlaces(sentence: string, { files, leftOut, isWhole }: TalkFiles): string {
+  if (!isWhole || leftOut > 0 || filesIn(sentence).length > 0) return sentence;
+  const said = sentence.replace(THE_NTH_RE, (words, nth: string) => {
+    const at = ORDINALS.find(([re]) => re.test(nth))?.[1];
+    const file = at === undefined ? undefined : files.at(at);
+    return file ? nameOfFile(file.path).toLowerCase() : words;
+  });
+  const [only, ...more] = files.filter(wasSaved);
+  return said === sentence && only && more.length === 0 ? sentence.replace(THE_FILE_RE, nameOfFile(only.path).toLowerCase()) : said;
 }
 
 const NO_NAME_RE = /^(?:captain|astra|navi|file|text|test|note|notes|list|talk|chat|ship)$/;
@@ -378,8 +402,10 @@ function isCountSo(clause: string, told: EarlierFilesTold, before: readonly (rea
   });
 }
 
-function isClauseSo(clause: string, told: EarlierFilesTold, namedBefore: readonly (readonly string[])[]): boolean {
+function isClauseSo(whole: string, told: EarlierFilesTold, namedBefore: readonly (readonly string[])[]): boolean {
   const { files, evidence, folders } = told;
+  const [itsName, ...moreNames] = filesIn(whole);
+  const clause = itsName !== undefined && moreNames.length === 0 ? withoutItsText(whole, itsName, files.files) : whole;
   if (NOT_DECLINED_RE.test(clause)) return false;
   const denied = NOT_THE_OTHER_RE.exec(clause);
   if (denied) {
@@ -467,7 +493,7 @@ export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   // Where it is now is what the list says as long as nobody has looked.
   if (!onlyAsksAboutBefore(told.request) && (told.hasLooked === true || !asksWhereItIs(told.request, told.files))) return false;
   const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is");
-  const sentence = inShort(withItsName(withEndings(plain, told.files), told), told.files);
+  const sentence = inShort(withNamesForPlaces(withItsName(withEndings(plain, told.files), told), told.files), told.files);
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
   const isOfTheList = filesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence) || (OF_FILES_RE.test(sentence) && placesIn(sentence).length > 0);
   if (!isOfTheList) return false;

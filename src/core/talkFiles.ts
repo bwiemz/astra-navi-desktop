@@ -15,6 +15,8 @@ export interface TalkFile {
   readonly path: string;
   /** `touched`: saved, and then a command named it, so nobody knows how it is now. */
   readonly was: "saved" | "declined" | "failed" | "touched";
+  /** What was to be written into it, where the talk still has the call. It does not go into the list. */
+  readonly text?: string;
 }
 
 export interface TalkFiles {
@@ -46,6 +48,8 @@ const SAVES_A_FILE_RE = /(?:^|[.:])(?:write|save|create)_file$/i;
 const RUNS_A_COMMAND_RE = /(?:^|[.:])run_command$/i;
 /** Other tools that may change, move or delete a file whose name they were given or told of. */
 const MAY_CHANGE_A_FILE_RE = /delet|remov|mov|renam|edit|writ|patch|organize|repl|worker|scout|operate|remote|mission/i;
+/** A longer text is not looked through for what she says is in it. */
+const LONGEST_TEXT = 20_000;
 const SAVED_AS_RE = /^Saved (.+) \(\d+ characters\)/;
 
 type Call = Extract<ChatModelResponse["response"][number], { type: "functionCall" }>;
@@ -122,18 +126,20 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
 
   const saw = (call: Call): void => {
     const result = textOf(call.result);
-    const params = (call.params ?? {}) as { path?: unknown; command?: unknown };
+    const params = (call.params ?? {}) as { path?: unknown; command?: unknown; content?: unknown };
     if (SAVES_A_FILE_RE.test(call.name)) {
       const path = plain(SAVED_AS_RE.exec(result)?.[1] ?? textOf(params.path), 300);
       if (path === "") return;
       const was = isDeclinedOrRefusedToolResult(result) ? "declined" : result === "" || isFailedToolResult(result) ? "failed" : "saved";
+      const content = textOf(params.content);
+      const text = content !== "" && content.length <= LONGEST_TEXT ? { text: content } : {};
       const name = nameOfFile(path);
       // Put right: a file whose first try failed is there after all.
       const failed = was === "saved" ? files.findIndex((one) => one.was === "failed" && isOfName(name)(one)) : -1;
       if (failed !== -1) files.splice(failed, 1);
       const known = files.findIndex((one) => isSameFile(one.path, path) && (one.was === was || (was === "saved" && one.was === "touched")));
-      if (known === -1) files.push({ path, was });
-      else files[known] = { path: LEADS_FROM_THE_TOP_RE.test(path) ? path : (files[known]?.path ?? path), was };
+      if (known === -1) files.push({ path, was, ...text });
+      else files[known] = { path: LEADS_FROM_THE_TOP_RE.test(path) ? path : (files[known]?.path ?? path), was, ...text };
       return;
     }
     const isCommand = RUNS_A_COMMAND_RE.test(call.name);
@@ -147,7 +153,7 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
       const move = moves?.find(({ from }) => isOfName(nameOfFile(from))(file));
       const isWell = move !== undefined && LEADS_THERE_RE.test(move.to) && !move.to.startsWith("~");
       if (move?.isCopy) continue;
-      files[at] = isWell ? { path: plain(move.to, 300), was: "saved" } : { ...file, was: "touched" };
+      files[at] = isWell ? { ...file, path: plain(move.to, 300), was: "saved" } : { ...file, was: "touched" };
     }
   };
 

@@ -775,6 +775,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
                   : {}),
                 ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
                 shownBefore,
+                ...(input.earlierFiles ? { earlierFiles: input.earlierFiles } : {}),
               }).text
             : spanCheck.guardedReply;
         if (replacementReply) {

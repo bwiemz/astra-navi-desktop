@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import type { TalkFiles } from "../talkFiles.ts";
 import { doingOfState } from "./deviceStates.ts";
 import { moveInWords } from "./movedFiles.ts";
 import {
@@ -301,10 +302,20 @@ export function formatVerifiedReceiptSummary(
   return synthesizeVerifiedActionClauses(receipts).join("; ");
 }
 
+/** "I did not write ~/documents/packing.txt." was said of a file saved two messages before. */
+function isSavedEarlier(target: string, earlier: TalkFiles | undefined): boolean {
+  const said = target.toLowerCase().replaceAll("\\", "/").replace(/^~/, "");
+  return (earlier?.files ?? []).some(({ path, was }) => {
+    const real = path.toLowerCase().replaceAll("\\", "/");
+    return (was === "saved" || was === "touched") && (real === said || real.endsWith(said.startsWith("/") ? said : `/${said}`));
+  });
+}
+
 function formatSingleUnverifiedClaimDenial(
   claim: ExtractedCompletionClaim,
   receipts: readonly VerifiedToolReceipt[],
   language: LanguageCode,
+  earlierFiles: TalkFiles | undefined,
 ): string {
   const label = formatClaimLabel(claim);
   if (language === "ja") {
@@ -350,7 +361,12 @@ function formatSingleUnverifiedClaimDenial(
     const verb = claim.kind === "file_delete" ? "delete" : claim.kind === "file_read" ? "read" : "write";
     const gerund = claim.kind === "file_delete" ? "deleting" : claim.kind === "file_read" ? "reading" : "saving";
     if (claim.targets.length > 0) {
-      return `I did not ${verb} ${joinNaturalList(claim.targets)}.`;
+      const wasSaved = (target: string): boolean => verb === "write" && isSavedEarlier(target, earlierFiles);
+      const [before, never] = [claim.targets.filter(wasSaved), claim.targets.filter((target) => !wasSaved(target))];
+      return [
+        ...(never.length > 0 ? [`I did not ${verb} ${joinNaturalList(never)}.`] : []),
+        ...(before.length > 0 ? [`I did not write ${joinNaturalList(before)} just now, only earlier in this talk.`] : []),
+      ].join(" ");
     }
     if (claim.expectedCounts && claim.expectedCounts.length > 0) {
       const c = claim.expectedCounts[0];
@@ -533,7 +549,7 @@ export function synthesizeCompletionFromReceipts(
   }
   if (options.unverifiedClaims && options.unverifiedClaims.length > 0) {
     for (const claim of options.unverifiedClaims) {
-      const denial = formatSingleUnverifiedClaimDenial(claim, receipts, language);
+      const denial = formatSingleUnverifiedClaimDenial(claim, receipts, language, options.earlierFiles);
       if (!unverifiedStatements.includes(denial)) {
         unverifiedStatements.push(denial);
       }

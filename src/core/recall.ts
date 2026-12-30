@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
+import { setImmediate as setImmediateAsync } from "node:timers/promises";
 import {
   CausalMemoryInterventionGate,
   type CmiCandidateInput,
 } from "./causalMemoryIntervention.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { contentWords, deriveProvenanceEnvelope, provenanceMark } from "./memoryProvenance.ts";
-import type { Embedder } from "./embedder.ts";
+import type { Embedder, EmbedPace } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -343,10 +344,24 @@ interface TextDigest {
 const MAX_WORD_HITS = 96;
 /** How many notes get their vectors before those are kept. */
 const NOTES_AT_ONCE = 256;
+/** With more than this many still without vectors, a question does not wait for them. */
+const MOST_WAITED_FOR = 1000;
+/** How long "remember that" waits for them, before the note it may replace is looked for by words. */
+const CLOSEST_PATIENCE_MS = 5000;
 
 /** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
 function isRecallModelNotDownloaded(error: unknown): boolean {
   return error instanceof Error && error.name === "RecallModelNotDownloadedError";
+}
+
+/** What `work` comes to, or undefined when that takes longer. The work goes on. */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  work.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  const tooSlow = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return await Promise.race([work, tooSlow]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -371,6 +386,11 @@ export class Recall {
   private readonly statements = new Map<string, Stored>();
   /** The model works on one part of the notes at a time. */
   private embedding: Promise<void> = Promise.resolve();
+  /** How many wait for all of the notes, so that the work on them does not rest. */
+  private waitingForAll = 0;
+  private readonly closing = new AbortController();
+  /** As which hash the words of a note were last written, so that no question writes them again. */
+  private readonly worded = new Map<string, string>();
   /** The digest last worked out for each note. Weak: the text in it goes when the note does. */
   private readonly digests = {
     passage: new WeakMap<Memory, TextDigest>(),
@@ -396,6 +416,11 @@ export class Recall {
     this.episodeProvider = options.episodeProvider ?? null;
     this.cmiGate = options.cmiGate ?? null;
     this.sqliteAssociativeIndex = db ? new EncryptedHippoRagSqliteIndex(db, store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
+  }
+
+  /** She closes: notes still without vectors get them at the next start. */
+  stop(): void {
+    this.closing.abort();
   }
 
   setCmiGate(gate: CausalMemoryInterventionGate | null): void {
@@ -437,6 +462,7 @@ export class Recall {
     for (const id of ids) {
       this.passages.delete(id);
       this.statements.delete(id);
+      this.worded.delete(id);
       this.passageVectorIndex.delete(id);
     }
     const db = this.db && this.db.isOpen ? this.db : null;
@@ -464,6 +490,15 @@ export class Recall {
 
   /** Loads the meaning model and prepares every active memory, so the first real question is quick. */
   async warm(): Promise<void> {
+    // The words of thousands of notes at one go held everything else up for more than a second.
+    const ids = this.store.all().map((memory) => memory.id);
+    for (let at = 0; ids.length > NOTES_AT_ONCE && at < ids.length; at += NOTES_AT_ONCE) {
+      const part = new Set(ids.slice(at, at + NOTES_AT_ONCE));
+      const now = this.store.all().filter((memory) => part.has(memory.id));
+      this.staleNotes(this.passages, now, searchableText, "passage");
+      await setImmediateAsync();
+      if (this.closing.signal.aborted) return;
+    }
     await this.refresh(this.passages, this.store.all(), searchableText, "passage", "passage");
   }
 
@@ -475,6 +510,16 @@ export class Recall {
     kind: "query" | "passage",
     cacheKind: "passage" | "statement",
   ): Promise<void> {
+    await this.embedInParts(this.staleNotes(cache, memories, textOf, cacheKind), cache, kind, cacheKind);
+  }
+
+  /** The memories without numbers of their text as it is now. Their words can be searched from here on. */
+  private staleNotes(
+    cache: Map<string, Stored>,
+    memories: readonly Memory[],
+    textOf: (memory: Memory) => string,
+    cacheKind: "passage" | "statement",
+  ): StaleNote[] {
     const db = this.db && this.db.isOpen ? this.db : null;
     const hasTrigrams = db ? db.hasTable("memory_trigrams") : false;
     const vectorKey = db ? (this.store.getEncryptedStore() ?? db.getEncryptedStore()) : null;
@@ -516,6 +561,8 @@ export class Recall {
         if (cacheKind === "passage") this.passageVectorIndex.delete(id);
       }
     }
+    // One that comes back, by undoing, gets its words again.
+    for (const id of [...this.worded.keys()]) if (!allPresent.has(id)) this.worded.delete(id);
 
     if (db) {
       const vectorOrphans = db
@@ -551,13 +598,18 @@ export class Recall {
         });
         db.settle();
       }
-      if (stale.length > 0 && cacheKind === "passage") {
+      const markOf = (entry: StaleNote): string => `${entry.active ? "+" : "-"}${entry.hash}`;
+      const unworded =
+        cacheKind === "passage"
+          ? stale.filter((entry) => this.worded.get(entry.id) !== markOf(entry))
+          : [];
+      if (unworded.length > 0) {
         const enc = this.store.getEncryptedStore() ?? db.getEncryptedStore();
         db.together(() => {
-          const staleIds = stale.map((entry) => entry.id);
+          const staleIds = unworded.map((entry) => entry.id);
           db.deleteRowsOf("memory_words", "id", staleIds);
           if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", staleIds);
-          for (const entry of stale) {
+          for (const entry of unworded) {
             if (!entry.active) continue;
             const ftsWords = enc
               ? tokenize(entry.text)
@@ -577,12 +629,28 @@ export class Recall {
             }
           }
         });
+        for (const entry of unworded) this.worded.set(entry.id, markOf(entry));
       }
     }
+    return stale;
+  }
 
+  private async embedInParts(
+    stale: readonly StaleNote[],
+    cache: Map<string, Stored>,
+    kind: "query" | "passage",
+    cacheKind: "passage" | "statement",
+  ): Promise<void> {
     // One part after the other, each kept once it is done: nothing of it is lost when she closes
     // meanwhile, and two of these at the same time share the work instead of doing all of it twice.
+    // A few are done in a moment. With many, she goes on with everything else meanwhile.
+    const isMany = stale.length > NOTES_AT_ONCE;
+    const pace: EmbedPace = {
+      gently: () => isMany && this.waitingForAll === 0,
+      signal: this.closing.signal,
+    };
     for (let at = 0; at < stale.length; at += NOTES_AT_ONCE) {
+      this.closing.signal.throwIfAborted();
       const part = stale.slice(at, at + NOTES_AT_ONCE);
       const work = this.embedding.then(() =>
         this.embedStale(
@@ -590,6 +658,7 @@ export class Recall {
           cache,
           kind,
           cacheKind,
+          pace,
         ),
       );
       this.embedding = work.catch(() => undefined);
@@ -602,6 +671,7 @@ export class Recall {
     cache: Map<string, Stored>,
     kind: "query" | "passage",
     cacheKind: "passage" | "statement",
+    pace: EmbedPace,
   ): Promise<void> {
     if (stale.length === 0) return;
     const db = this.db;
@@ -611,6 +681,7 @@ export class Recall {
     const vectors = await this.embedder.embed(
       stale.map((entry) => entry.text),
       kind,
+      pace,
     );
     // Forgotten meanwhile: nothing of it is kept.
     const present = new Set(this.store.allHistory().map((memory) => memory.id));
@@ -642,26 +713,36 @@ export class Recall {
     pool: readonly Memory[],
     patienceMs: number | undefined,
   ): Promise<Float32Array | undefined> {
-    const work = (async (): Promise<Float32Array | undefined> => {
-      await this.refresh(this.passages, pool, searchableText, "passage", "passage");
-      return (await this.embedder.embed([query], "query"))[0];
-    })();
+    let waits = 0;
     try {
-      if (patienceMs === undefined) return await work;
-      // Still finishes in the background when it loses the race, so the next question is quick.
-      work.catch(() => undefined);
-      let timer: NodeJS.Timeout | undefined;
-      const tooSlow = new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), patienceMs);
-      });
-      return await Promise.race([work, tooSlow]).finally(() => clearTimeout(timer));
+      const stale = this.staleNotes(this.passages, pool, searchableText, "passage");
+      const notes = this.embedInParts(stale, this.passages, "passage", "passage");
+      // It still goes on in the background, so the next question is quick.
+      notes.catch(() => undefined);
+      const ask = (): Promise<Float32Array[]> => this.embedder.embed([query], "query");
+      if (patienceMs !== undefined && stale.length > MOST_WAITED_FOR) {
+        // Not worth waiting for: she goes by those that have their vectors by now.
+        const vectors = await within(ask(), patienceMs);
+        return this.passages.size > 0 ? vectors?.[0] : undefined;
+      }
+      waits = 1;
+      this.waitingForAll += waits;
+      const work = notes.then(ask);
+      return (await (patienceMs === undefined ? work : within(work, patienceMs)))?.[0];
     } catch (error) {
       // Without the recall model (not allowed to fetch it) this is every question: no warning.
-      if (!isRecallModelNotDownloaded(error)) {
+      if (!this.isExpected(error)) {
         console.warn("[recall] matching by meaning is unavailable:", error);
       }
       return undefined;
+    } finally {
+      this.waitingForAll -= waits;
     }
+  }
+
+  /** Without the model there, or while she closes, nothing is wrong: notes are found by words. */
+  private isExpected(error: unknown): boolean {
+    return this.closing.signal.aborted || isRecallModelNotDownloaded(error);
   }
 
   /**
@@ -1342,15 +1423,18 @@ export class Recall {
           !activeExclusion?.isMemoryExcluded(memory),
       );
     if (candidates.length === 0) return [];
+    // He asked her to remember something, and waits for it.
+    this.waitingForAll += 1;
     try {
-      await this.refresh(
+      const notes = this.refresh(
         this.statements,
         this.store.all(),
         (memory) => memory.text,
         "query",
         "statement",
       );
-      const [vector] = await this.embedder.embed([text], "query");
+      const work = notes.then(() => this.embedder.embed([text], "query"));
+      const vector = (await within(work, CLOSEST_PATIENCE_MS))?.[0];
       if (vector) {
         const ranked: Recalled[] = [];
         for (const memory of candidates) {
@@ -1364,9 +1448,11 @@ export class Recall {
         }
       }
     } catch (error) {
-      if (!isRecallModelNotDownloaded(error)) {
+      if (!this.isExpected(error)) {
         console.warn("[recall] could not rank top-K notes by meaning:", error);
       }
+    } finally {
+      this.waitingForAll -= 1;
     }
     const queryTokens = new Set(tokenize(text));
     const lexicalRanked: Recalled[] = candidates
@@ -1418,7 +1504,7 @@ export class Recall {
       }
       return best;
     } catch (error) {
-      if (!isRecallModelNotDownloaded(error)) {
+      if (!this.isExpected(error)) {
         console.warn("[recall] could not compare notes by meaning:", error);
       }
       return null;

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { embedBatches, LocalEmbedder, type Embedder } from "../src/core/embedder.ts";
+import { embedBatches, LocalEmbedder, type EmbedPace, type Embedder } from "../src/core/embedder.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
@@ -57,20 +57,69 @@ describe("what the recall model is given at once", () => {
     expect(given.length).toBeGreaterThan(4);
     expect(Math.max(...given.map((batch) => batch.length))).toBeLessThanOrEqual(64);
   });
+
+  it("is less at rest, with time for everything else after it, until somebody waits for it", async () => {
+    const given: { many: number; at: number }[] = [];
+    let isWaitedFor = false;
+    const embedder = new LocalEmbedder(tmpdir(), {
+      idleEvictMs: 0,
+      loader: () =>
+        Promise.resolve(async (texts: string[]) => {
+          given.push({ many: texts.length, at: performance.now() });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          if (given.length === 3) isWaitedFor = true;
+          return { dims: [texts.length, 1], data: new Float32Array(texts.length) };
+        }),
+    });
+    cleanups.push(() => embedder.dispose());
+    const texts = Array.from({ length: 160 }, (_, i) => `note ${i}`);
+    const vectors = await embedder.embed(texts, "passage", { gently: () => !isWaitedFor });
+    expect(vectors).toHaveLength(160);
+    expect(given.map(({ many }) => many)).toEqual(Array.from({ length: 10 }, () => 16));
+    const between = given.slice(1).map(({ at }, i) => at - (given[i]?.at ?? 0));
+    // 20 ms of work and 40 ms of rest, twice, and then no more rest.
+    expect(Math.min(...between.slice(0, 2))).toBeGreaterThan(45);
+    expect(Math.min(...between.slice(2))).toBeLessThan(45);
+
+    given.length = 0;
+    await embedder.embed(texts, "passage", { gently: () => false });
+    expect(given.map(({ many }) => many)).toEqual([64, 64, 32]);
+  });
+
+  it("is nothing more once she closes, and that is not waited for", async () => {
+    const closing = new AbortController();
+    let batches = 0;
+    const embedder = new LocalEmbedder(tmpdir(), {
+      idleEvictMs: 0,
+      loader: () =>
+        Promise.resolve((texts: string[]) => {
+          batches += 1;
+          if (batches === 2) setTimeout(() => closing.abort(), 0);
+          return Promise.resolve({ dims: [texts.length, 1], data: new Float32Array(texts.length) });
+        }),
+    });
+    cleanups.push(() => embedder.dispose());
+    const texts = Array.from({ length: 1_600 }, (_, i) => `note ${i}`);
+    const pace = { gently: () => true, signal: closing.signal };
+    await expect(embedder.embed(texts, "passage", pace)).rejects.toThrow(/abort/i);
+    expect(batches).toBeLessThan(10);
+    await expect(embedder.embed(texts, "passage", pace)).rejects.toThrow(/abort/i);
+  });
 });
 
 describe("many notes without vectors", () => {
-  const notes = 600;
   interface Rig {
     readonly memory: MemoryStore;
     readonly db: HerStore;
     readonly recall: Recall;
     readonly asked: string[][];
+    readonly paces: (EmbedPace | undefined)[];
     /** What happens to a part before it is worked out. */
     before: (part: number) => Promise<void> | void;
   }
 
-  async function newRig(): Promise<Rig> {
+  const notes = 600;
+  async function newRig(notes = 600): Promise<Rig> {
     const dir = await mkdtemp(join(tmpdir(), "parts-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const encryptedStore = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
@@ -93,9 +142,11 @@ describe("many notes without vectors", () => {
     const memory = await open();
     expect(memory.all()).toHaveLength(notes);
     const asked: string[][] = [];
+    const paces: Rig["paces"] = [];
     const embedder: Embedder = {
-      embed: async (texts) => {
+      embed: async (texts, _kind, pace) => {
         asked.push([...texts]);
+        paces.push(pace);
         await rig.before(asked.length);
         return texts.map((_, i) => Float32Array.from([1, i]));
       },
@@ -104,6 +155,7 @@ describe("many notes without vectors", () => {
       memory,
       db,
       asked,
+      paces,
       recall: new Recall(memory, embedder, db),
       before: () => {},
     };
@@ -147,5 +199,80 @@ describe("many notes without vectors", () => {
     expect(rig.asked.flat()).toHaveLength(notes);
     expect(kept(rig)).toBe(notes - 1);
     expect(rig.db.one("SELECT id FROM memory_vectors WHERE id = ?", goes.id)).toBeUndefined();
+  });
+
+  it("get them at rest, but at once while a question waits for them", async () => {
+    const rig = await newRig();
+    const gently: boolean[] = [];
+    rig.before = async () => {
+      gently.push(rig.paces.at(-1)?.gently() ?? false);
+      if (gently.length === 1) void rig.recall.relevant("What fact of his?", { patienceMs: 60_000 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      gently.push(rig.paces.at(-1)?.gently() ?? false);
+    };
+    await rig.recall.warm();
+    // Told before the question came, and after.
+    expect(gently.slice(0, 4)).toEqual([true, false, false, false]);
+  });
+
+  it("do not keep a question waiting when they are very many", async () => {
+    const rig = await newRig(1_400);
+    let isHeld = true;
+    rig.before = async (part) => {
+      // The first part is done, and the second goes on for longer than anybody waits.
+      while (isHeld && part > 1 && (rig.asked[part - 1]?.length ?? 0) > 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    const warm = rig.recall.warm();
+    await vi.waitFor(() => expect(kept(rig)).toBe(256));
+    const began = performance.now();
+    const found = await rig.recall.relevant("Which fact of his was it, Fact 3?", { patienceMs: 20_000 });
+    expect(performance.now() - began).toBeLessThan(10_000);
+    // Only of those that have their numbers by now: a wrong note is worse than none.
+    for (const { memory } of found) expect(rig.asked[0]?.some((text) => text.includes(memory.text))).toBe(true);
+    isHeld = false;
+    await warm;
+    expect(kept(rig)).toBe(1_400);
+  });
+
+  it("have their words written once, and not again with every question", async () => {
+    const rig = await newRig();
+    rig.before = (part) => (part === 1 ? new Promise<void>(() => {}) : undefined);
+    const wrote = vi.spyOn(rig.db, "run");
+    const words = (): number => wrote.mock.calls.filter(([sql]) => sql.includes("INTO memory_words")).length;
+    await rig.recall.relevant("Which fact of his?", { patienceMs: 5 });
+    expect(words()).toBe(notes);
+    await rig.recall.relevant("Which fact of his?", { patienceMs: 5 });
+    expect(words()).toBe(notes);
+    const [first] = rig.memory.all();
+    if (!first) throw new Error("There is no note.");
+    await rig.memory.update(first.id, "Another fact of his");
+    wrote.mockClear();
+    await rig.recall.relevant("Which fact of his?", { patienceMs: 5 });
+    expect(wrote.mock.calls.filter(([sql, id]) => sql.includes("INTO memory_words") && id !== first.id)).toEqual([]);
+    expect(rig.db.one<{ c: number }>("SELECT count(*) AS c FROM memory_words")?.c).toBe(notes);
+  });
+
+  it("wait for the next start when she closes", async () => {
+    const rig = await newRig();
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    rig.before = (part) => {
+      if (part === 1) rig.recall.stop();
+    };
+    await expect(rig.recall.warm()).rejects.toThrow(/abort/i);
+    expect(rig.asked).toHaveLength(1);
+    expect(kept(rig)).toBe(256);
+    expect(await rig.recall.relevant("Which fact of his?", { patienceMs: 1_000 })).toEqual([]);
+    expect(warned).not.toHaveBeenCalled();
+  });
+
+  it("do not hold up what he asks her to remember", async () => {
+    const rig = await newRig();
+    await rig.memory.save({ kind: "fact", text: "Clara lives in Hamburg" });
+    rig.before = () => new Promise<void>(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    cleanups.push(() => vi.useRealTimers());
+    const closest = rig.recall.closestTopK("Clara moved from Hamburg to Bremen", ["fact"], 1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await closest).map(({ memory }) => memory.text)).toEqual(["Clara lives in Hamburg"]);
   });
 });
