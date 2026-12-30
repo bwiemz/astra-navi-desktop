@@ -361,6 +361,13 @@ export function applyStoreRotationSnapshotToStore(
   const hasConnectorWords = store.hasTable("connector_words");
 
   const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
+  // The same words come again and again: each is digested once.
+  const blinded = new Map<string, string>();
+  const blind = (word: string): string => {
+    const known = blinded.get(word) ?? ops.blindToken(word);
+    blinded.set(word, known);
+    return known;
+  };
 
   store.together(() => {
     if (snap.extra) applyExtraColumns(store, ops, snap.extra);
@@ -374,7 +381,7 @@ export function applyStoreRotationSnapshotToStore(
       if (hasTurnWords) {
         store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
         const fts = tokenize(`${turn.said} ${turn.reply}`)
-          .map((t) => ops.blindToken(t))
+          .map(blind)
           .filter(Boolean)
           .join(" ");
         if (fts) {
@@ -404,7 +411,7 @@ export function applyStoreRotationSnapshotToStore(
           ? searchableText(memObj)
           : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
         const fts = tokenize(rawText)
-          .map((t) => ops.blindToken(t))
+          .map(blind)
           .filter(Boolean)
           .join(" ");
         if (fts) {
@@ -482,7 +489,7 @@ export function applyStoreRotationSnapshotToStore(
           .filter(Boolean)
           .join(" ");
         const words = tokenize(rawText)
-          .map((t) => ops.blindToken(t))
+          .map(blind)
           .filter(Boolean)
           .join(" ");
         if (words) {
@@ -513,7 +520,7 @@ export function applyStoreRotationSnapshotToStore(
       if (hasConnectorWords) {
         const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
         const words = tokenize(rawForIndex)
-          .map((t) => ops.blindToken(t))
+          .map(blind)
           .filter(Boolean)
           .join(" ");
         if (words) {

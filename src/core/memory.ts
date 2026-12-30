@@ -252,8 +252,11 @@ export class MemoryStore {
   private readonly copies = new NotesInCopies({
     dataDir: () => this.dataDir(),
     encryptedStore: () => this.encryptedStore,
+    ownNotes: () => this.encryptedFilePath(),
     current: (id) => this.memories.find((note) => note.id === id),
   });
+  /** The notes he had her forget as she was closed in the middle of it. */
+  private cutShort: readonly string[] = [];
   private readonly listeners: (() => void)[] = [];
   private readonly afterPersistListeners: (() => Promise<void> | void)[] = [];
   private loaded = false;
@@ -424,6 +427,8 @@ export class MemoryStore {
   }
 
   async load(): Promise<void> {
+    // First: loading may save her notes, and what was cut short is told by their file.
+    this.cutShort = await this.copies.cutShort();
     return loadMemoryStore(this.host);
   }
 
@@ -452,8 +457,20 @@ export class MemoryStore {
     this.isJournalTidy = true;
   }
 
-  /** At the start: takes what an earlier run could not out of the copies a restore kept. */
+  /**
+   * At the start: a forget that she was closed in the middle of is done, and what an earlier run
+   * could not take out of the copies a restore kept is.
+   */
   async finishForgetting(): Promise<void> {
+    const ids = this.cutShort;
+    this.cutShort = [];
+    try {
+      // It is written down already.
+      await this.forgetIds(ids, { byHerself: true });
+    } catch (error) {
+      console.warn("[memory] a note he had her forget can't be taken out yet:", error);
+      return;
+    }
     await this.copies.finish();
   }
 

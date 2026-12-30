@@ -450,6 +450,62 @@ describe("a forgotten note and the copies from before a restore", () => {
     expect(await textsIn(next)).toEqual([]);
   });
 
+  describe("when she ended before her own notes were saved without it", () => {
+    const own = ({ memory }: Rig): string[] => memory.allHistory().map((note) => note.text);
+    async function endedInTheMiddle(): Promise<Rig> {
+      const rig = await newRig();
+      const older = await fact(rig.memory, "He is allergic to nuts");
+      await rig.memory.update(older.id, "He is allergic to peanuts", { ownerConfirmed: true });
+      await fact(rig.memory, "His sister is called Clara");
+      await restore(rig);
+      const save = vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValue(new Error("ended"));
+      const { id } = rig.memory.all().find((note) => note.text.includes("peanuts")) ?? older;
+      await expect(rig.memory.forget(id)).rejects.toThrow("ended");
+      save.mockRestore();
+      rig.db.close();
+      return rig;
+    }
+
+    it("is gone from both after the next start, and stays gone", async () => {
+      let next = await open(await endedInTheMiddle());
+      expect(own(next)).toContain("He is allergic to peanuts");
+      await next.memory.finishForgetting();
+      for (const texts of [own(next), await textsIn(next)]) {
+        expect(texts).toEqual(["His sister is called Clara"]);
+      }
+      expect((await copied(next)).rows["memory_facts"]).toHaveLength(1);
+      expect(existsSync(leftFile(next))).toBe(false);
+      next.db.close();
+      next = await open(next);
+      expect(own(next)).toEqual(["His sister is called Clara"]);
+    });
+
+    it("stays with her when he put a backup with it back meanwhile", async () => {
+      const rig = await endedInTheMiddle();
+      await rig.enc.writeEncrypted("memory.enc", await rig.enc.readEncrypted("memory.enc"));
+      const next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(own(next)).toContain("He is allergic to peanuts");
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+      expect(existsSync(leftFile(next))).toBe(false);
+    });
+
+    it("is tried again at the start after that while her notes can't be saved", async () => {
+      const rig = await endedInTheMiddle();
+      let next = await open(rig);
+      const save = vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValue(new Error("EBUSY"));
+      await next.memory.finishForgetting();
+      save.mockRestore();
+      expect(warned.join()).toContain("a note he had her forget can't be taken out yet");
+      expect(existsSync(leftFile(next))).toBe(true);
+      next.db.close();
+      next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(own(next)).toEqual(["His sister is called Clara"]);
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+    });
+  });
+
   it("forgets her own note although a copy is damaged, and says so once", async () => {
     const rig = await newRig();
     const one = await fact(rig.memory, "He is allergic to peanuts");

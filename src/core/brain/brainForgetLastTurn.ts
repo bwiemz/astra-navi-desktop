@@ -442,6 +442,8 @@ export function finishForgets(brain: BrainTurnRuntime, state: ForgetState): Prom
       }
     };
     const isRead = await attempt("what was left of it", () => takeUpForgetsLeft(brain, state));
+    // First: she may be closed in the middle of it.
+    if (isRead) await keepForgetsLeft(state).catch(() => undefined);
     for (const { steps } of state.forgets) {
       for (const [step, work] of steps) {
         if (await attempt(nameOfStep(step), work)) steps.delete(step);

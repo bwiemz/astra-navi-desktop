@@ -1,7 +1,8 @@
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import {
   EncryptedStore,
   KEY_SLOTS_FILE,
@@ -777,7 +778,8 @@ export async function exportProfileBackup(
       `Exported profile envelope exceeds ${MAX_ARCHIVE_ENVELOPE_JSON_BYTES} byte safety limit.`,
     );
   }
-  const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
+  // Beside everything else: a large profile takes seconds, and the window would stand still.
+  const compressed = await promisify(gzip)(jsonText, { level: 6 });
   if (compressed.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
     throw new Error(
       `Exported compressed profile archive exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} byte safety limit.`,
@@ -811,10 +813,11 @@ export async function inspectProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileBackupSummary> {
   const rawGzip = await readArchiveBounded(archivePath);
-  return parseAndVerifyArchiveImpl(rawGzip, options, {
+  const { summary } = await parseAndVerifyArchiveImpl(rawGzip, options, {
     isAllowedStateFile,
     maxArchiveEntries: MAX_ARCHIVE_ENTRIES,
-  }).summary;
+  });
+  return summary;
 }
 
 /**
@@ -852,7 +855,7 @@ export async function importProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileRestoreResult> {
   const rawGzip = await readArchiveBounded(archivePath);
-  const parsedArchive = parseAndVerifyArchiveImpl(rawGzip, options, {
+  const parsedArchive = await parseAndVerifyArchiveImpl(rawGzip, options, {
     isAllowedStateFile,
     maxArchiveEntries: MAX_ARCHIVE_ENTRIES,
   });

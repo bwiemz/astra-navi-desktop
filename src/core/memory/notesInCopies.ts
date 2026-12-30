@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { rm, stat } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -41,6 +41,8 @@ interface Forgotten {
   readonly history: boolean;
   /** Notes in whose place another stands, by id: the same one as it is now, or what he typed. */
   readonly now: Readonly<Record<string, string>>;
+  /** Digest of the file of her own notes, which still had them: it changes when that is saved. */
+  readonly before?: string | undefined;
 }
 const FileSchema = lazySchema(() =>
   z.object({
@@ -51,6 +53,7 @@ const FileSchema = lazySchema(() =>
         marks: z.array(z.string()),
         history: z.boolean(),
         now: z.record(z.string(), z.string()),
+        before: z.string().optional(),
       }),
     ),
   }),
@@ -199,6 +202,8 @@ const BY_IDS: ReadonlyMap<string, Look> = new Map([
 export interface NotesInCopiesOptions {
   readonly dataDir: () => string;
   readonly encryptedStore: () => EncryptedStore | null;
+  /** The file of her own notes. */
+  readonly ownNotes: () => string;
   /** The note of that id as it is now. */
   readonly current: (id: string) => Memory | undefined;
 }
@@ -240,8 +245,32 @@ export class NotesInCopies {
       marks: outright ? [...new Set(gone.map(markOf))].filter((mark) => !said.has(mark)) : [],
       history: outright,
       now: Object.fromEntries([...(now ?? [])].map(([id, note]) => [id, note.id])),
+      before: outright ? await this.ownNotesAsTheyAre() : undefined,
     });
     await this.next(() => this.keep(enc));
+  }
+
+  /**
+   * The notes he had her forget as she was closed in the middle of it: that is written down, and
+   * the file of her own notes is still the one that has them. One he put back since is another.
+   */
+  async cutShort(): Promise<string[]> {
+    const enc = this.options.encryptedStore();
+    if (!enc || !existsSync(join(this.root(), FORGET_IN_COPIES_FILE))) return [];
+    let ids: string[] = [];
+    await this.next(async () => {
+      await this.readLeft(enc);
+      const own = await this.ownNotesAsTheyAre();
+      ids = this.forgotten
+        .filter(({ before }) => own !== undefined && before === own)
+        .flatMap((one) => one.ids);
+    });
+    return ids;
+  }
+
+  private async ownNotesAsTheyAre(): Promise<string | undefined> {
+    const contents = await readFile(this.options.ownNotes()).catch(() => null);
+    return contents ? createHash("sha256").update(contents).digest("hex") : undefined;
   }
 
   /** Takes out what was written down, now or by an earlier run. What is busy is left for later. */

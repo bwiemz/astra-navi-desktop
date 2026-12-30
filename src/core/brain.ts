@@ -192,6 +192,7 @@ import {
   holdBrainForWords,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
+  hasSavedConversation,
   previewBrainConversationErasure,
   purgeBrainConversationForErasure,
   resetBrainNewConversation,
@@ -1968,6 +1969,11 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */
   saveHistory(): Promise<void> {
     return saveBrainHistory(this);
+  }
+
+  /** Whether the saved conversation is in hers: it is read with her first turn. */
+  hasSavedConversation(): boolean {
+    return hasSavedConversation(this);
   }
 
   /** Previews whole-term matches inside live conversation history without mutating. */

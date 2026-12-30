@@ -44,7 +44,7 @@ const OWN_KINDS = ["profile", "preference", "project", "fact", "episode"] as con
 
 /** Exactly what is gone and what is not: nothing else may be promised here. */
 export const FORGET_NOTE_WORDS =
-  "She forgets this for good: the note, its older versions and what it was linked to. It can't be brought back. It can still be in a backup file you saved, and in the copy she keeps from before you restored one. What you said in the chat stays there until you clear the chat.";
+  "She forgets this for good: the note, its older versions and what it was linked to, also in the copies she keeps from before you restored a backup. It can't be brought back. It can still be in a backup file you saved. What you said in the chat stays there until you clear the chat.";
 const FORGET_EVENT_WORDS = "She forgets this moment for good. It can't be brought back.";
 
 interface MemoryData {

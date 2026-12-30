@@ -1,5 +1,6 @@
 import { basename } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { z } from "zod";
 import {
   BackupFileSchema,
@@ -19,14 +20,14 @@ import type {
   ProfileBackupSummary,
 } from "./types.ts";
 
-export function parseAndVerifyArchiveImpl(
+export async function parseAndVerifyArchiveImpl(
   rawGzip: Buffer,
   options: ProfileBackupCryptoOptions,
   policy: {
     isAllowedStateFile: (name: string) => boolean;
     maxArchiveEntries: number;
   },
-): ParsedProfileArchive {
+): Promise<ParsedProfileArchive> {
   if (rawGzip.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
     throw new Error(
       `Invalid profile archive: compressed size exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} bytes.`,
@@ -34,7 +35,7 @@ export function parseAndVerifyArchiveImpl(
   }
   let plain: Buffer;
   try {
-    plain = gunzipSync(rawGzip, { maxOutputLength: MAX_ARCHIVE_ENVELOPE_JSON_BYTES });
+    plain = await promisify(gunzip)(rawGzip, { maxOutputLength: MAX_ARCHIVE_ENVELOPE_JSON_BYTES });
   } catch (error) {
     throw new Error(
       `Invalid profile archive: could not decompress cleanly (${error instanceof Error ? error.message : String(error)}).`,

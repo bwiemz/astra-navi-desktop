@@ -361,9 +361,10 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const [note] = memory?.all().filter((one) => one.text.includes(CANARY_MEMORY)) ?? [];
     if (!memory || !note) throw new Error("The restored profile does not have the note.");
     const enc = storeOf(rig);
-    const inside = async (): Promise<string> => {
-      const notes = await readPreRestoreBackupFile(enc, backupDir, "memory.enc");
-      return enc.unseal(notes.toString("utf8"), "memory.enc").toString("utf8");
+    const WITH_NOTES = ["memory.enc", "memory-os.enc"];
+    const inside = async (name: string): Promise<string> => {
+      const notes = await readPreRestoreBackupFile(enc, backupDir, name);
+      return enc.unseal(notes.toString("utf8"), name).toString("utf8");
     };
     const rowsOf = async (): Promise<unknown> => {
       const db = databaseFromBytes(await readPreRestoreBackupFile(enc, backupDir, "her.db"));
@@ -371,21 +372,21 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
       db.close();
       return rows;
     };
-    expect(await inside()).toContain(CANARY_MEMORY);
+    for (const name of WITH_NOTES) expect(await inside(name), name).toContain(CANARY_MEMORY);
     expect(await rowsOf()).toEqual({ n: 1 });
 
     await memory.forget(note.id);
     await daemon.stop();
 
-    expect(await inside()).not.toContain(CANARY_MEMORY);
+    for (const name of WITH_NOTES) expect(await inside(name), name).not.toContain(CANARY_MEMORY);
     expect(await rowsOf()).toEqual({ n: 0 });
     expectNothingReadable(rig);
     const others = [...replaced].filter(
-      ([name]) => !["memory.enc", "her.db", ...SIDE_FILES].includes(name),
+      ([name]) => ![...WITH_NOTES, "her.db", ...SIDE_FILES].includes(name),
     );
     await expectCopiesOpen(enc, backupDir, new Map(others));
     expect(readdirSync(backupDir).sort()).toEqual(
-      [...others.map(([name]) => name), "memory.enc", "her.db"]
+      [...others.map(([name]) => name), ...WITH_NOTES, "her.db"]
         .map((name) => `${name}.copy.enc`)
         .sort(),
     );

@@ -102,7 +102,7 @@ describe("the Memory page", () => {
     expect(first.textContent).toContain(forgetWords);
     expect(forgetWords).toMatch(/can't be brought back/);
     expect(forgetWords, "what forgetting does not reach").toMatch(/backup file you saved/);
-    expect(forgetWords).toMatch(/before you restored one/);
+    expect(forgetWords).toMatch(/also in the copies she keeps from before you restored a backup\./);
     expect(active()?.textContent, "the harmless answer has the keyboard").toBe("Keep it");
     active()?.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(first.querySelector(".confirm")).toBeNull();
