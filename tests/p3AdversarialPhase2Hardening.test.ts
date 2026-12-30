@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
@@ -594,6 +594,9 @@ describe("Phase 3 Track 3: Adversarial Phase 0–2 Hardening", () => {
     });
     expect(okTurn.included).toBe(true);
     expect(okTurn.auditSeq).toBeTypeOf("number");
+    // The line is written behind the answer; on Windows its folder cannot be removed until it is.
+    await costAudit.flush();
+    expect(await readFile(join(dir, "cost-audit.jsonl"), "utf8")).toContain(`"seq":${okTurn.auditSeq}`);
   });
 
   it("T-6b: defeats community Ed25519 WASM trust-tier spoofing, non-PC mutations, and native JS signature bypasses", async () => {
