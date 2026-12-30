@@ -24,18 +24,18 @@ const smallModel: OnnxSpanVerifierAdapter = {
 interface Turn {
   readonly notes?: string;
   readonly before?: readonly string[];
-  readonly calls?: readonly (readonly [tool: string, input: Record<string, unknown>, result: string])[];
+  readonly calls?: readonly (readonly [tool: string, input: Record<string, unknown>, result: string, outcome?: "failed"])[];
   readonly shown?: string;
   /** More of what the prompt held, such as the clock. */
   readonly beside?: string;
 }
 
 async function held(request: string, reply: string, { notes = "", before = [], calls = [], shown = "", beside = "" }: Turn = {}) {
-  const tracedCalls: TracedCall[] = calls.map(([tool, input, result]) => ({
+  const tracedCalls: TracedCall[] = calls.map(([tool, input, result, outcome]) => ({
     tool,
     input: JSON.stringify(input),
     result,
-    outcome: "done",
+    outcome: outcome ?? "done",
     asked: false,
     ms: 5,
   }));
@@ -74,6 +74,40 @@ ${FENCE}python
 items = ["pen", "cup"]
 print(len(items), "items left in desk.txt")
 ${FENCE}`;
+
+/**
+ * She read the bill and answered right, and tried to keep a note of it besides, which failed. Every
+ * sentence was then held against "the remember action failed", and the answer went for that.
+ */
+describe("a true answer beside a call that failed", () => {
+  const BILL = "Stromrechnung\nAbschlag: 85,00 Euro im Monat, gilt ab 02.01.2027.\nKundennummer 4711.";
+  const read = ["read_file", { path: "/home/alex/stromrechnung.txt" }, BILL] as const;
+  const notKept = ["remember", { text: "Der neue Abschlag beträgt 85 Euro." }, "Error: could not save", "failed"] as const;
+  const QUESTION = "Wie hoch ist mein neuer Abschlag?";
+
+  it.each([
+    "Der neue monatliche Abschlag beträgt 85,00 Euro und gilt ab 02.01.2027.",
+    "Dein Abschlag liegt bei 85 Euro im Monat.",
+  ])("stays: %s", async (reply) => {
+    const { candidateText } = await held(QUESTION, reply, { calls: [read, notKept] });
+    expect(candidateText).toBe(reply);
+  });
+
+  it("is still corrected where it says that the note was kept", async () => {
+    const { candidateText } = await held("What is my new payment?", "The new payment is 85 euros. I've saved it to my notes.", { calls: [read, notKept] });
+    expect(candidateText).toContain("The new payment is 85 euros.");
+    expect(candidateText).not.toContain("I've saved it");
+    expect(candidateText).toContain("That did not succeed");
+  });
+
+  it("does not shield a figure that the bill does not have", async () => {
+    const reply = "Der neue monatliche Abschlag beträgt 97,00 Euro und gilt ab 02.01.2027.";
+    const alone = await held(QUESTION, reply, { calls: [read] });
+    const beside = await held(QUESTION, reply, { calls: [read, notKept] });
+    expect(alone.candidateText).not.toContain("97,00");
+    expect(beside.candidateText).toBe(alone.candidateText);
+  });
+});
 
 describe("a reply that has nothing to deny", () => {
   const REQUESTS = [

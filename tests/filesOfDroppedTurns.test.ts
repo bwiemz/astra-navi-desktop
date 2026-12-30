@@ -186,6 +186,34 @@ describe("the files of the turns that a request has no room for", () => {
       expect(JSON.stringify(messages[4]?.tool_calls)).toContain("yearly.txt");
       expect(JSON.stringify(withRoom(long, 100))).not.toContain("What do points 1 to 5");
     });
+
+    /** On a real computer an answer she gave without a look went whole, and she knew nothing of points 1 to 3. */
+    it("keep an answer that she gave without a look, too", () => {
+      const told = [...chat.slice(0, -1), { type: "model" as const, response: [`${SAID} ${words(6_000)}`] }];
+      const messages = withRoom(told, 400);
+      expect(texts(messages).at(-3)).toContain("What do points 1 to 5");
+      expect(texts(messages).at(-2)).toMatch(/^Point 1 costs 540 euros[^]*more characters cut to fit the context window\]$/);
+    });
+
+    /** She read "costs 9" where 920 was cut, and made the rest up. */
+    it("are never cut through a figure or a word", () => {
+      const lines = Array.from({ length: 200 }, (_, n) => `- Point ${n}: the garden gate, costs ${1000 + n} euros`);
+      const sentences = Array.from({ length: 200 }, (_, n) => `Point ${n} costs ${1000 + n} euros.`);
+      const spaced = Array.from({ length: 300 }, (_, n) => `point ${n} for 1 ${100 + n},50 euros`);
+      const cutOf = (answer: string, room: number): string => {
+        const told = [...chat.slice(0, -1), { type: "model" as const, response: [answer] }];
+        const said = texts(withRoom(told, room)).at(-2) ?? "";
+        expect(said).toContain("more characters cut to fit the context window]");
+        return said.slice(0, said.lastIndexOf("\n…["));
+      };
+      for (let room = 300; room < 420; room += 7) {
+        expect(cutOf(lines.join("\n"), room), String(room)).toMatch(/costs 1\d{3} euros$/);
+        expect(cutOf(sentences.join(" "), room), String(room)).toMatch(/costs 1\d{3} euros\.$/);
+        const kept = cutOf(spaced.join(" "), room);
+        expect(spaced.join(" ").startsWith(`${kept} `), String(room)).toBe(true);
+        expect(kept, String(room)).not.toMatch(/for 1$/);
+      }
+    });
   });
 
   /**
@@ -237,10 +265,10 @@ describe("the files of the turns that a request has no room for", () => {
     const kept = JSON.stringify(inApp(LAST, 2_500));
     for (const name of NAMES) expect(kept, name).toContain(`${name}.txt`);
     expect(kept).toContain("not saved, declined by the user");
-    const later = (most: number, answer = "Point 1 costs 540 euros."): string => {
+    const later = (most: number, answer = "Point 1 costs 540 euros.", hasLooked = true): string => {
       const read: ChatHistoryItem[] = [
         { type: "user", text: "What do points 1 to 5 say?" },
-        { type: "model", response: [{ type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, answer] },
+        { type: "model", response: [...(hasLooked ? [{ type: "functionCall" as const, name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }] : []), answer] },
       ];
       const chatHistory: ChatHistoryItem[] = [{ type: "system", text: words(1_000) }, ...talk(), ...read, { type: "user", text: "And together?" }];
       return JSON.stringify(fitChatHistory({ chatHistory, maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() }).at(-2));
@@ -249,6 +277,7 @@ describe("the files of the turns that a request has no room for", () => {
     expect(later(560)).toContain("read it again");
     expect(later(560)).toContain("Point 1 costs 540 euros.");
     expect(later(900, `Point 1 costs 540 euros. ${words(6_000)}`)).toMatch(/yearly\.txt.*Point 1 costs 540 euros\. a word .*more characters cut to fit the context window/);
+    expect(later(900, `Point 1 costs 540 euros. ${words(6_000)}`, false)).toMatch(/Point 1 costs 540 euros\. a word .*more characters cut to fit the context window/);
     const last = words(6_400);
     const tight = JSON.stringify(inApp(last, 2_000));
     expect(tight).toContain(last);

@@ -131,6 +131,16 @@ function shortenEarlierCall(call: ChatModelFunctionCall): boolean {
   return changed;
 }
 
+/** Where to cut `text` so that at most `most` stays: after a line or a sentence, or else a word. "costs 9" of "costs 920" is a figure nobody gave. */
+function cleanCut(text: string, most: number): number {
+  const least = Math.floor(most * 0.8);
+  const after = Math.max(...["\n", ". ", "! ", "? ", "。"].map((end) => text.lastIndexOf(end, most - 1) + end.trimEnd().length));
+  if (after >= least && after <= most) return after;
+  let at = text.lastIndexOf(" ", most);
+  while (at >= least && /\d \d/.test(text.slice(at - 1, at + 2))) at = text.lastIndexOf(" ", at - 1);
+  return at >= least ? at : most;
+}
+
 /**
  * The longest start of `text` that still fits, at least `LEAST_KEEP_CHARS`, found by halving.
  * `fitsWith` is told the text to try; the last text tried that fits is left in place.
@@ -146,7 +156,7 @@ function cutToFit(text: string, fitsWith: (candidate: string) => boolean): void 
     if (fitsWith(keeping(middle))) low = middle;
     else high = middle - 1;
   }
-  fitsWith(keeping(low));
+  if (!fitsWith(keeping(cleanCut(text, low)))) fitsWith(keeping(low));
 }
 
 /**
@@ -203,7 +213,7 @@ export function fitChatHistory(
   while (lastUser() > first) {
     let end = first + 1;
     while (end < lastUser() && history[end]?.type !== "user") end += 1;
-    if (end === lastUser() && saysMoreThanCalls(history.slice(first, end))) {
+    if (end === lastUser() && hasAnswer(history.slice(first, end))) {
       // "How much is that together?" is on what she just answered. The text she read for it can go.
       for (const call of history.slice(first, end).flatMap((item) => calls(item))) {
         call.result = inPlaceOf(asText(call.result), call.name);
@@ -265,8 +275,7 @@ export function fitChatHistory(
   return history;
 }
 
-const saysMoreThanCalls = (exchange: readonly ChatHistoryItem[]): boolean =>
-  exchange.some((item) => calls(item).length > 0) &&
+const hasAnswer = (exchange: readonly ChatHistoryItem[]): boolean =>
   exchange.some((item) => item.type === "model" && item.response.some((part) => typeof part === "string" && part.trim() !== ""));
 
 /** The strategy given to the local sessions, in place of the library's own. */
@@ -957,7 +966,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
         // Room that is only kept free for his next words does not cost it either.
         const short = shortExchange(wire.slice(first, curLastUser));
         const ways = [
-          ...(short ? [{ exchange: short.all, turns: 0, names: list }] : []),
+          { exchange: short?.all ?? wire.slice(first, curLastUser), turns: 0, names: list },
           ...(short?.last ? [withoutOldest().list, ""].map((names) => ({ exchange: short.last ?? [], turns: 1, names })) : []),
         ];
         const fitsSo = ({ exchange, turns, names }: (typeof ways)[number]): boolean => {

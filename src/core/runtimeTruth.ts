@@ -716,6 +716,10 @@ export class CpuSpanVerifier {
       if (item.kind === "factual_claim" && !(isDeclinedOrPartialToolTurn && mentionsFailedTargetOrAction)) {
         if (item.place === "printed" || mayDeny === undefined) continue;
       }
+      // "Your new payment is 85 euros" is on the bill she read, whatever came of a note she also tried to keep.
+      const isOnWhatFailed =
+        isDeclinedOrPartialToolTurn &&
+        (item.kind !== "factual_claim" || mentionsFailedTargetOrAction || verifiedReceipts.length === 0);
 
       const alreadyFlagged = extraUngrounded.some((u) => u.start === item.start && u.end === item.end);
       // Select the sharpest relevant NLI premise for this sentence (and ALWAYS evaluate installed
@@ -730,7 +734,7 @@ export class CpuSpanVerifier {
         } else {
           premiseForSentence = ZERO_TOOL_EXECUTION_PREMISE;
         }
-      } else if (receiptPremiseParts.length > 0 && isDeclinedOrPartialToolTurn) {
+      } else if (receiptPremiseParts.length > 0 && isOnWhatFailed) {
         premiseForSentence = nliEvidence;
       } else {
         premiseForSentence = selectRelevantEvidenceForClaim(item.sentence, fullEvidence);
@@ -757,7 +761,7 @@ export class CpuSpanVerifier {
       if (
         !isThreeClassNli &&
         receiptPremiseParts.length > 0 &&
-        isDeclinedOrPartialToolTurn &&
+        isOnWhatFailed &&
         fullEvidence !== nliEvidence
       ) {
         scored = await this.onnxAdapter.scoreEntailment(item.sentence, fullEvidence);
@@ -784,7 +788,7 @@ export class CpuSpanVerifier {
         flagged = !scored.entailed && (item.verifiable || isDeclinedOrPartialToolTurn);
       } else {
         const contradiction = scored.contradiction ?? 0;
-        if (isDeclinedOrPartialToolTurn) {
+        if (isOnWhatFailed) {
           // On mixed turns where verified read tools ALSO ran, require strong contradiction
           // (>0.72) AND never flag negated/refusal statements.
           const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent) || saysNotDoneElsewhere(trimmedSent);
@@ -839,7 +843,7 @@ export class CpuSpanVerifier {
             ? `entailment=${scored.score.toFixed(2)}, contradiction=${scored.contradiction.toFixed(2)}`
             : `score=${scored.score.toFixed(2)}`;
         const spanKind: "action_claim" | "factual_claim" =
-          item.kind === "action_claim" || isZeroToolActionCandidate || isDeclinedOrPartialToolTurn
+          item.kind === "action_claim" || isZeroToolActionCandidate || isOnWhatFailed
             ? "action_claim"
             : "factual_claim";
         extraUngrounded.push({
@@ -861,12 +865,12 @@ export class CpuSpanVerifier {
       preservedPrefix = replyWithout(reply, extraUngrounded, shownBefore) || undefined;
       const onlyFactualSpans =
         extraUngrounded.length > 0 && extraUngrounded.every((u) => u.kind === "factual_claim");
-      honestNote = failedOrDeclinedReceipts.length > 0
-        ? whatFailed(failedOrDeclinedReceipts, this.lines)
-        : dryRunReceipts.length > 0 && verifiedReceipts.length === 0
-          ? this.lines.dryRunOnly
-          : onlyFactualSpans
-            ? this.lines.unverifiedFact
+      honestNote = onlyFactualSpans
+        ? this.lines.unverifiedFact
+        : failedOrDeclinedReceipts.length > 0
+          ? whatFailed(failedOrDeclinedReceipts, this.lines)
+          : dryRunReceipts.length > 0 && verifiedReceipts.length === 0
+            ? this.lines.dryRunOnly
             : this.lines.noReceipt;
       if (preservedPrefix !== undefined) {
         // If honest sentences already explain the decline/failure clearly, keep them verbatim
