@@ -25,6 +25,22 @@ describe.each(Object.entries(TEXTS_WITH_FIGURES))("a date or a sum in what she s
   });
 });
 
+describe("a sum that she misread", () => {
+  const PLANS = "Meal plans per semester: 14 a week $2,185, 10 a week $1,865.\nBooks: about $300. Printing: $180.";
+
+  it("is noticed, though some calculation comes to it", () => {
+    // 1,865 - 180
+    expect(missingIn("The 10-meal plan is $1,685.", PLANS)).toEqual(["$1,685"]);
+    expect(missingIn("The 14-meal plan is $2,785.", PLANS)).toEqual(["$2,785"]);
+  });
+
+  it("is not every sum that looks like one of the text", () => {
+    // 1,865 + 300, one digit away from 2,185
+    expect(missingIn("The books and the smaller of the meal plans make $2,165.", PLANS)).toEqual([]);
+    expect(missingIn("The rent goes up by $100, to $1,350.", "The rent is $1,250. From May it is $100 more.")).toEqual([]);
+  });
+});
+
 describe("what the reader noted of a text", () => {
   const content = "Minutes of the board meeting. The garden beds cost 840 euros so far.";
 

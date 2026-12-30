@@ -6,8 +6,8 @@ import { writtenIn, type WrittenIn } from "../writtenIn.ts";
 import { ALL_MONTHS, countOf, datesIn, Given, nearestYear, readingsOf, type SaidDate, type SaidSum, SHORT_MONTH, sumsIn, THOUSANDS_IN_WORDS_RE, withoutDays } from "./datesAndAmounts.ts";
 import { numbersInDigits } from "./numbersInDigits.ts";
 import { asksForAStory, contentWords } from "./turnEvidence.ts";
-import { DaysOfLine, followsFromDays } from "./workedOutDays.ts";
-import { followsFromSums, isOfTwo, sharesIn, type SumsToGoOn, timesIn, wayOfSaying } from "./workedOutSums.ts";
+import { DaysOfLine, followsFromDays, weekdayBefore } from "./workedOutDays.ts";
+import { centsIn, followsFromSums, isMisread, isOfTwo, isTwice, sharesIn, type SumsToGoOn, timesIn, wayOfSaying } from "./workedOutSums.ts";
 
 /**
  * "The meeting was on 24 December 2026", said of minutes that give no date. What a document says is
@@ -29,7 +29,7 @@ const MOST_STEPS_OF_HERS = 4;
 
 /** She says what it would be, what she would do, or that it is not so. */
 const HER_OWN_THOUGHT_RE =
-  /(?<![\p{L}\p{M}])(?:would|could|might|maybe|perhaps|probably|guess\w*|estimat\w*|suggest\w*|propos\w*|if|for example|for instance|e\.g|such as|let's|let us|i'll|i will|i can|i'd|shall|should i|you should|want me|würden?|könnten?|vielleicht|wahrscheinlich|schätz\w*|wenn|falls|beispielsweise|zum beispiel|z\.b|soll ich|peut-être|probablement|environ|si|par exemple|quizás?|probablemente|por ejemplo|forse|probabilmente|se|per esempio|ad esempio|talvez|provavelmente|por exemplo)(?![\p{L}\p{M}])|たぶん|おそらく|もし|例えば|たとえば|もしかし|也许|可能|如果|例如|比如|估计/iu;
+  /(?<![\p{L}\p{M}])(?:would|could|might|maybe|perhaps|probably|guess|i (?:estimate|suggest|propose)|my (?:estimate|suggestion|proposal|guess)|rough estimate|for example|for instance|e\.g|such as|let's|let us|i'll|i will|i can|i'd|shall|should i|you should|want me|würden?|könnten?|vielleicht|wahrscheinlich|schätz\w*|beispielsweise|zum beispiel|z\.b|soll ich|peut-être|probablement|environ|par exemple|quizás?|probablemente|por ejemplo|forse|probabilmente|per esempio|ad esempio|talvez|provavelmente|por exemplo)(?![\p{L}\p{M}])|たぶん|おそらく|もし|例えば|たとえば|もしかし|也许|可能|如果|例如|比如|估计/iu;
 /** Not the month. */
 const MAY_RE = /(?<![\p{L}\p{M}])may (?!\d)/u;
 const SAYS_NOT_RE =
@@ -92,6 +92,7 @@ interface Figure {
   readonly sum?: SaidSum;
   readonly sentence: string;
   readonly around: string;
+  readonly after: string;
 }
 
 /** "Your closing balance is 3,617.56", said of a table that writes its sums without a sign of money too. */
@@ -108,15 +109,22 @@ function figuresIn(reply: string, isOnATable: boolean): Figure[] {
   const sentences = inSentences(withoutCode(reply.normalize("NFKC").replaceAll("’", "'")).slice(0, MOST_READ));
   return sentences.flatMap((sentence, at) => {
     if (!/\d/.test(sentence) || /[?]["')*_ ]*$/.test(sentence) || saysNot(sentence) || HER_OWN_THOUGHT_RE.test(sentence) || MAY_RE.test(sentence)) return [];
-    const around = `${sentences[at - 1] ?? ""} ${sentence}`;
+    // "£450. That's the excess for water": the next one says what it is.
+    const after = sentences[at + 1] ?? "";
+    const next = aboutIn(sentence).size === 0 ? after : "";
+    const around = `${sentences[at - 1] ?? ""} ${sentence} ${next}`;
     return [
-      ...datesIn(sentence).map((date) => ({ said: date.said, date, sentence, around })),
-      ...[...sumsIn(sentence), ...(isOnATable ? bareSumsIn(sentence) : [])].map((sum) => ({ said: sum.said, sum, sentence, around })),
+      ...datesIn(sentence).map((date) => ({ said: date.said, date, sentence, around, after })),
+      ...[...sumsIn(sentence), ...(isOnATable ? bareSumsIn(sentence) : [])].map((sum) => ({ said: sum.said, sum, sentence, around, after })),
     ];
   });
 }
 
 const OF_A_DATE_RE = new RegExp(String.raw`^(?:${SHORT_MONTH}|date|time|euro|dollar|pound|cost|price)$`, "iu");
+/** The clause that says on what condition: "If the meeting was on 24 December, …". */
+const isInAnIf = (sentence: string, said: string): boolean =>
+  /(?:(?<!\p{L})(?:if|when|wenn|falls|sollten?|si|se|quando|cuando)(?!\p{L})|もし|如果|要是)[^,;:，、]*$/iu.test(sentence.slice(0, Math.max(0, sentence.indexOf(said))).replace(/,[ \t]*(?:the|dem|den|der|le|el|il)?[ \t]*$/iu, " "));
+
 /** What a sentence is about, without the words that every sentence with a date or a sum has. */
 function aboutIn(text: string): Set<string> {
   const words = contentWords(text);
@@ -125,6 +133,7 @@ function aboutIn(text: string): Set<string> {
 }
 
 /** "The old one was put in on 3 Oct 1998. A new one costs 2,500 euros." */
+const MOST_LINES_OF_ALL = 60;
 const GOES_ON_RE =
   /^\W*(?:it|its|this|that|they|these|those|he|she|his|her|their|one|er|sie|es|das|dies\p{L}*|sein\p{L}*|ihr\p{L}*|il|elle|ils|elles|ce|cela|son|sa|ses|leur|él|ella|su|sus|esto|eso|lui|lei|suo|sua|questo|ele|ela|seu|isso)(?!\p{L})|(?<!\p{L})(?:one|ones)(?!\p{L})/iu;
 
@@ -158,7 +167,7 @@ class Line {
 
   /** What can be a sum of money in it. */
   get prices(): readonly number[] {
-    return this.once("prices", () => [...this.sums.map(valueOf), ...timesIn(this.text), ...this.bare.filter((one) => one >= LEAST_PRICE)]);
+    return this.once("prices", () => [...this.sums.map(valueOf), ...timesIn(this.text), ...centsIn(this.text), ...this.bare.filter((one) => one >= LEAST_PRICE)]);
   }
 
   dates(now: Date): ReturnType<Given["dates"]> {
@@ -170,8 +179,11 @@ class Line {
 const LEAST_PRICE = 13;
 const valueOf = ({ values }: SaidSum): number => values[0] ?? 0;
 const MOST_COUNTS = 60;
+/** "The next one is on 7 January": a month or a year after that. */
+const NEXT_RE = /(?<!\p{L})(?:next|again|nächste\p{L}*|wieder|prochaine?s?|próxim[ao]s?|prossim[aoie]|di nuovo)(?!\p{L})|次|下一|下次|再/iu;
 /** The day of the letter stands at its top, the day of the purchase soon after. */
 const DAYS_AT_THE_TOP = 4;
+const MOST_DAYS = 200;
 
 /** A day or a sum that is not in the text and comes of what is. */
 class WorkedOut {
@@ -185,6 +197,7 @@ class WorkedOut {
   private readonly common: ReadonlySet<string>;
   private readonly shares: readonly number[];
   private readonly hers = new Map<string, Line>();
+  private daysOfText: ReturnType<Given["dates"]> | undefined;
   /** What she said rightly goes on: "that is 590, with the tax 708". */
   private readonly saidDays: ReturnType<Given["dates"]> = [];
   private readonly saidSums = new Set<number>();
@@ -210,10 +223,19 @@ class WorkedOut {
   linesOn({ around }: Figure): readonly Line[] {
     const words = [...aboutIn(around)];
     const withOneOf = (some: readonly string[]): readonly Line[] => this.lines.filter((line) => some.some((word) => line.words.has(word)));
+    const said = writtenIn(around, "en");
+    const isForeign = this.language !== null && said !== null && said !== this.language;
+    // Of two languages they have only names in common.
+    if (isForeign && this.lines.length <= MOST_LINES_OF_ALL) return this.lines;
     const own = withOneOf(words.filter((word) => !this.common.has(word)));
     const same = own.length > 0 ? own : withOneOf(words);
-    const isForeign = same.length === 0 && this.language !== null && ![null, this.language].includes(writtenIn(around, "en"));
-    return isForeign ? this.lines : same;
+    return isForeign && same.length === 0 ? this.lines : same;
+  }
+
+  /** What he asked about, and what she says of it after that: "£450. That's the excess for water." */
+  linesAround(figure: Figure, lines: readonly Line[]): readonly Line[] {
+    const same = new Set([...lines, ...this.linesOn({ ...figure, around: this.request.text }), ...this.linesOn({ ...figure, around: figure.after })]);
+    return same.size === lines.length ? [] : this.lines.filter((line) => same.has(line));
   }
 
   /** What is right in her answer can be gone on from. */
@@ -224,41 +246,75 @@ class WorkedOut {
     }
   }
 
-  date({ around }: Figure, date: SaidDate, lines: readonly Line[]): boolean {
+  /** With the line before and the one after each: a heading, "winter" above "summer". */
+  private withNext(lines: readonly Line[]): readonly Line[] {
+    const taken = new Set(lines);
+    return this.lines.filter((line, at) => taken.has(line) || [this.lines[at - 1], this.lines[at + 1]].some((other) => other !== undefined && taken.has(other)));
+  }
+
+  private get days(): ReturnType<Given["dates"]> {
+    this.daysOfText ??= this.lines.flatMap((line) => line.dates(this.now)).slice(0, MOST_DAYS);
+    return this.daysOfText;
+  }
+
+  date({ around, sentence }: Figure, date: SaidDate, lines: readonly Line[]): boolean {
     const hers = new DaysOfLine(datesIn(around).reduce((text, { said }) => text.replaceAll(said, " "), numbersInDigits(around)));
-    const near = [...lines, this.request].map((line) => line.days);
-    return followsFromDays(date, {
+    const near = [...this.withNext(lines), this.request].map((line) => line.days);
+    const isNext = NEXT_RE.test(around);
+    const isOf = (month: number, day: number): boolean => {
+      const named = weekdayBefore(sentence, date.said);
+      const years = date.year === undefined ? [-1, 0, 1].map((off) => this.now.getFullYear() + off) : [date.year];
+      return named === null || years.some((year) => named === new Date(year, month - 1, day).getDay());
+    };
+    const days = date.days.filter(([month, day]) => day === undefined || isOf(month, day));
+    if (days.length === 0) return false;
+    const onIt = lines.flatMap((line) => line.dates(this.now));
+    if (isNext && days.some(([month, day]) => onIt.some((one) => one.day === day && (month - one.month + 12) % 12 <= 1))) return true;
+    return followsFromDays({ ...date, days }, {
       lines: near,
-      steps: [...near, hers].flatMap((line) => line.steps),
+      ends: this.withNext(lines).filter((line) => line.days.isUpTo).flatMap((line) => line.dates(this.now)),
+      steps: [...lines.map((line) => line.days), this.request.days, hers].flatMap((line) => line.steps),
       allSteps: this.lines.flatMap((line) => line.days.steps),
+      all: this.days,
+      hers,
+      isFortnightly: this.lines.some((line) => line.days.isFortnightly),
       isMonthly: (day) => this.lines.some((line) => line.days.isMonthlyOn(day)),
       from: [
         { year: this.now.getFullYear(), month: this.now.getMonth() + 1, day: this.now.getDate() },
-        ...[...lines, this.request].flatMap((line) => line.dates(this.now)),
-        ...this.lines.flatMap((line) => line.dates(this.now)).slice(0, DAYS_AT_THE_TOP),
+        ...[...this.withNext(lines), this.request].flatMap((line) => line.dates(this.now)),
+        ...this.days.slice(0, DAYS_AT_THE_TOP),
         ...this.saidDays,
       ],
     });
   }
 
-  sum({ sentence }: Figure, sum: SaidSum, lines: readonly Line[]): boolean {
+  sum({ sentence, around }: Figure, sum: SaidSum, lines: readonly Line[]): boolean {
     if (COMPARES_RE.test(sentence)) return true;
     // In a currency that the text does not have: it was changed into that.
     if (this.currencies.size > 0 && sum.currency !== "" && !this.currencies.has(sum.currency)) return true;
     const near = [...lines, this.request];
     if (sum.values.some((value) => value % 100 === 0) && near.some((line) => THOUSANDS_IN_WORDS_RE.test(line.text) && line.prices.every((one) => one < 1000))) return true;
-    const hers = this.hers.get(sentence) ?? new Line(sentence);
-    this.hers.set(sentence, hers);
+    const hers = this.hers.get(around) ?? new Line(around);
+    this.hers.set(around, hers);
     const way = wayOfSaying(sentence);
+    // She says what stands there, and it stands there otherwise.
+    if (way !== "several" || !Number.isInteger(valueOf(sum))) {
+      const there = [...new Set(lines.flatMap((line) => line.sums.map(valueOf)))];
+      if (isMisread(valueOf(sum), there.filter((one) => !this.saidSums.has(one)))) return isOfTwo(valueOf(sum), [...there, ...this.saidSums]);
+    }
     const ways = lines.map((line) => wayOfSaying(line.text));
     const givenBy = (some: readonly Line[], how: typeof way): SumsToGoOn => ({
       rows: some.map((line) => [...line.sums.map(valueOf), ...line.bare]),
-      near: [...some.flatMap((line) => line.prices), ...this.saidSums],
+      near: some.flatMap((line) => line.prices),
+      his: this.request.prices,
+      said: [...this.saidSums],
+      together: this.lines.map((line) => line.sums.map(valueOf)).filter((sums) => sums.length > 1 && sums.length <= FEW_SUMS),
       all: this.sums,
-      counts: [...new Set([...some, hers].flatMap((line) => line.bare))].slice(0, MOST_COUNTS),
+      counts: [...new Set(some.flatMap((line) => line.bare))].filter((count) => Number.isInteger(count)).slice(0, MOST_COUNTS),
+      herCounts: hers.bare,
       shares: [...this.shares, ...sharesIn(sentence)],
       isAbout: IS_ABOUT_RE.test(sentence),
-      isDoubled: [sentence, ...some.map((line) => line.text)].some(isOfTwo),
+      isDoubled: [sentence, ...some.map((line) => line.text)].some(isTwice),
       way: how,
     });
     if (followsFromSums(sum, givenBy(near, way === "plain" && ways.includes("several") && lines.length <= FEW_LINES ? "several" : way))) return true;
@@ -272,7 +328,7 @@ const FEW_LINES = 4;
 const FEW_SUMS = 6;
 const TIME_OR_SHARE_RE = /\d{1,2}[:h]\d\d(?::\d\d)?|\d{1,2}[ \t]?(?:[ap]\.?m\b|uhr|h\b|°)|(?<!\d)\d+(?:[.,]\d+)?[ \t]?(?:%|percent)/giu;
 /** "rope,18.5,130": the commas stand between the fields. */
-const isRow = (line: string): boolean => /[,;][^,;]+[,;]/.test(line) && !/[,;][ \t]/.test(line);
+const isRow = (line: string): boolean => !/[\t|]/.test(line) && /[,;][^,;]+[,;]/.test(line) && !/[,;][ \t]/.test(line);
 const BARE_RE = /(?<![\p{L}\d.,/:-])\d{1,3}(?:[.,' ]\d{3})+(?:[.,]\d{1,2})?(?![\d.,]*\d)|(?<![\p{L}\d/:-]|\d[.,])\d+(?:[.,]\d{1,2})?(?![\d/:-])/gu;
 /** The numbers of a line that belong to no date and no time, small ones in words too. */
 function bareIn(line: string): number[] {
@@ -295,7 +351,7 @@ export function notInTheText(reply: string, compared: Compared): string[] {
   const inText = new Given(compared.text);
   // "£23 a seat", and the club meets on the 23rd.
   const pricesInText = new Given(withoutDays(compared.text));
-  const isInText = (figure: Figure): boolean => isGiven(figure.date ? inText : pricesInText)(figure) || (figure.sum !== undefined && isWrittenSum(figure.sum));
+  const isInText = (figure: Figure): boolean => isInAnIf(figure.sentence, figure.said) || isGiven(figure.date ? inText : pricesInText)(figure) || (figure.sum !== undefined && isWrittenSum(figure.sum));
   const written = sumsIn(compared.text.normalize("NFKC"));
   const isWrittenSum = (sum: SaidSum): boolean => written.some((one) => one.values.some((value) => sum.values.includes(value)));
   let missing = figures.filter((figure) => !isInText(figure));
@@ -307,8 +363,11 @@ export function notInTheText(reply: string, compared: Compared): string[] {
     const found = missing.filter((figure) => {
       const same = workedOut.linesOn(figure);
       if (same.length === 0 && (!compared.isAllOnIt || isHistory(figure, now))) return true;
-      const lines = same.length === 0 ? workedOut.lines : same;
-      return figure.date ? workedOut.date(figure, figure.date, lines) : figure.sum !== undefined && workedOut.sum(figure, figure.sum, lines);
+      const isWorkedOut = (lines: readonly Line[]): boolean =>
+        figure.date ? workedOut.date(figure, figure.date, lines) : figure.sum !== undefined && workedOut.sum(figure, figure.sum, lines);
+      if (isWorkedOut(same.length === 0 ? workedOut.lines : same)) return true;
+      const wider = figure.date || same.length === 0 ? workedOut.linesAround(figure, same) : [];
+      return wider.length > 0 && isWorkedOut(wider);
     });
     for (const figure of found) workedOut.add(figure);
     if (found.length === 0) break;

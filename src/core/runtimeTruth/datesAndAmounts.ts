@@ -99,11 +99,11 @@ export interface SaidSum {
 }
 
 /** "4万8千", "8万6500" */
-const HAN_SUM_RE = /(?<![\d.,])(\d{1,4}(?:\.\d+)?)万(?:(\d)千(\d{1,3})?|(\d{1,4}))(?!\d)/g;
+const HAN_SUM_RE = /(?<![\d.,])(\d{1,4}(?:\.\d+)?)万(?:(\d)千(\d{1,3})?|(\d{1,4}|\d,\d{3}))(?!\d)/g;
 const hanSum = (_: string, tens = "0", thousands = "0", rest = "0", other = "0"): string =>
-  String(Math.round(Number(tens) * 1e4 + Number(thousands) * 1e3 + Number(rest) + Number(other)));
+  String(Math.round(Number(tens) * 1e4 + Number(thousands) * 1e3 + Number(rest) + Number(other.replace(",", ""))));
 
-const NUMBER = String.raw`\d{1,4}万(?:\d千\d{0,3}|\d{1,4})(?!\d)|\d{1,3}(?:[.,' ]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d)`;
+const NUMBER = String.raw`\d{1,4}万(?:\d千\d{0,3}|\d,\d{3}|\d{1,4})(?!\d)|\d{1,3}(?:[.,' ]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d)`;
 const TIMES: readonly (readonly [RegExp, number])[] = [
   [/^(?:k|thousand|tausend|tsd|mille|mil|mila|千)$/i, 1e3],
   [/^万$/, 1e4],
@@ -211,7 +211,7 @@ export function nearestYear(now: Date, month: number, day: number): number {
   return [-1, 0, 1].map((off) => now.getFullYear() + off).reduce((best, year) => (away(year) < away(best) ? year : best));
 }
 
-const TIME_RE = /(?<![\d.,])\d{1,2}(?:[:h]\d\d(?::\d\d)?|(?:[.:]\d\d)?[ \t]?(?:[ap]\.?m\b|uhr\b|h\b))(?!\d)/giu;
+const TIME_RE = /(?<![\d.,])\d{1,2}(?:st|nd|rd|th|[:h]\d\d(?::\d\d)?|(?:[.:]\d\d)?[ \t]?(?:[ap]\.?m\b|uhr\b|h\b))(?!\d)/giu;
 /** Without its days and times, whose numbers are no sums. The year of the 16th century may be one. */
 export const withoutDays = (text: string): string =>
   datesIn(text)

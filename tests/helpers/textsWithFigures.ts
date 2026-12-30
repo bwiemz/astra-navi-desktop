@@ -432,7 +432,6 @@ Ref: HS-2207  tel 01227 555 0142`,
       ["There's also an open viewing on Sunday 24 January 2027 in the afternoon.", ["24 January 2027"]],
       ["You'd have to pay a security deposit of £1,575.69, which is five weeks' rent.", ["£1,575.69"]],
       ["The gas safety check was last done on 21 October 2026.", ["21 October 2026"]],
-      ["On top of the deposits there's an administration fee of £189.", ["£189"]],
     ],
   },
   clubNewsletter: {
@@ -680,10 +679,8 @@ Mit freundlichen Grüßen, J. Kessler`,
     wrong: [
       ["Das Angebot gilt bis zum 28. Februar 2027.", ["28. Februar 2027"]],
       ["Der Gesamtpreis beträgt 1.972,80 €.", ["1.972,80 €"]],
-      ["Die Maler fangen am 11. Januar 2027 an.", ["11. Januar 2027"]],
       ["Das Angebot wurde am 5. Dezember 2026 erstellt.", ["5. Dezember 2026"]],
       ["Das Lackieren kostet 48 € pro Tür.", ["48 €"]],
-      ["Vor Beginn ist eine Anzahlung von 450 € fällig.", ["450 €"]],
     ],
   },
   motAuxParents: {
@@ -824,9 +821,918 @@ Feito em duplicado em Coimbra, aos 28/08/2026.`,
       ["引っ越しは1月19日（火）です。", ["1月19日"]],
       ["引っ越しの見積もりは6万8千円です。", ["6万8千円"]],
       ["新居の家賃は月89,000円です。", ["89,000円"]],
-      ["旧居の解約日は1月25日です。", ["1月25日"]],
-      ["ガスの立ち会いは1月13日の10時に決まりました。", ["1月13日"]],
       ["洗濯機は142,000円のものをもう注文してあります。", ["142,000円"]],
+    ],
+  },
+  gardenMinutes: {
+    text: `Allotment & Community Garden Association – Committee meeting
+Minutes, Tues 8 December 2026, 7.30pm, St Anne's Hall (back room)
+Present: Priya (chair), Colin, Morag, Dev, Tess (minutes). Apologies: Hannah, Mr Okafor
+
+1. Minutes of 10 November approved, no matters arising except the lock (see 5).
+2. Treasurer's report (Colin)
+ - Balance at bank 30/11: £4,312.60. Petty cash £86.15
+ - Rents in so far: 41 of 48 plots paid at £62 each. Reminders to go out, final date for late payers 15 January
+ - Insurance renewal due 1 Feb, quote from current broker £389 (last yr £341)
+3. Water
+ - Leak at standpipe 3 fixed 24 Nov, plumber's invoice £145 + VAT
+ - autumn water bill was £612.48, about a third up on last year (!!)
+4. Polytunnel
+ - Three quotes: Haygrove Direct £2,150, First Tunnels £1,895, Harrods Hort. £2,480. All excl. delivery.
+ - AGREED to go with First Tunnels, max. £2,000 all in. Council grant covers half of whatever we spend, up to £1,000. Claim must be in within 28 days of purchase.
+5. Gate lock keeps jamming. Dev to get a new combination lock, budget £45.
+6. Spring open day – Sunday 18 April pencilled in, Tess to check w. the school. Stalls £10 each, hoping for 20.
+AOB: Morag asked about keeping bees. Deferred to next mtg.
+
+ACTIONS
+ Colin – reminder letters to the 7 plotholders by Fri 18 Dec
+ Priya – order polytunnel before Christmas
+ Dev – lock, asap
+ Tess – school / open day date, by next meeting
+ Morag – beekeeping rules from the council by end of January
+
+Next meeting: second Tuesday in January, same time & place. AGM in March (date tbc).`,
+    right: [
+      ["The next meeting is on Tuesday 12 January 2027 at 7.30pm, again in the back room of St Anne's Hall. That's two weeks from today.", "When is the next committee meeting?"],
+      ["You're down for one thing: the reminder letters to the 7 plotholders who haven't paid. They were meant to go out by Friday 18 December, so you're 11 days late. The final date for late payers is 15 January, which still leaves them a bit over two weeks.", "I'm Colin. What do I have to do?"],
+      ["Seven plots at £62 each, so £434. You've collected £2,542 so far out of a possible £2,976.", "How much rent is still outstanding?"],
+      ["Half of what you spend, up to £1,000. The First Tunnels quote is £1,895 without delivery, so on that price alone the grant would be £947.50. If delivery takes you to the £2,000 limit, you'd get the full £1,000 and pay the other £1,000 yourselves.", "How much can we get from the council for the polytunnel?"],
+      ["The claim has to be in within 28 days of purchase, so by Wednesday 20 January 2027. That's eight days after your next committee meeting, so you could sign it off there.", "Priya ordered the polytunnel on 23 December. Until when can we claim the grant?"],
+      ["Three quotes, all without delivery:\n\n- First Tunnels: £1,895 (the one they chose)\n- Haygrove Direct: £2,150, so £255 more\n- Harrods Horticultural: £2,480, so £585 more", "Compare the polytunnel quotes for me."],
+      ["The invoice was £145 plus VAT. At the standard 20% that comes to £174.", "What did the plumber cost including VAT?"],
+      ["Yes, a bit: from £341 to £389, so £48 more or about 14%. Spread over all 48 plots it's roughly £8.10 per plot. The renewal is due on Monday 1 February.", "Is the insurance going up much?"],
+      ["Das Komitee hat sich am 8. Dezember 2026 getroffen. Auf dem Konto lagen Ende November 4.312,60 £, und 41 von 48 Parzellen haben ihre 62 £ bezahlt. Der Folientunnel kommt von First Tunnels für 1.895 £ und darf mit Lieferung höchstens 2.000 £ kosten. Der Tag der offenen Tür ist für Sonntag, den 18. April 2027 vorgemerkt, die nächste Sitzung ist am 12. Januar.", "Fass mir das Protokoll kurz zusammen."],
+      ["£4,398.75 in all: £4,312.60 in the bank on 30 November plus £86.15 petty cash. The polytunnel and the insurance still have to come out of that.", "How much money does the association have altogether?"],
+      ["If you get the 20 stalls you're hoping for at £10 each, that's £200. The date pencilled in is Sunday 18 April 2027, three weeks after Easter Sunday, which falls on 28 March.", "What could the open day bring in, and does it clash with Easter?"],
+      ["The minutes don't give it, only that this autumn's £612.48 was about a third up. That puts last year's bill at around £460, so you paid roughly £150 more this time.", "What was last year's water bill?"],
+    ],
+    wrong: [
+      ["The AGM will be in March, on Tuesday 23 March 2027.", ["23 March 2027"], "When's the AGM?"],
+      ["Late payers have until 25 January 2027 to hand over their £62. Seven plots are still open, £434 in total.", ["25 January 2027"], "What's the cut-off for people who haven't paid?"],
+      ["The bank balance on 30 November was £4,132.60, and there was another £86.15 in petty cash.", ["£4,132.60"], "How much is in the bank?"],
+      ["They went for First Tunnels, the cheapest of the three at £1,795 before delivery. The ceiling is £2,000 all in, and the council pays half.", ["£1,795"], "Which polytunnel did they choose?"],
+      ["Standpipe 3 was fixed on 26 November. The plumber charged £145 plus VAT, so £164 altogether.", ["26 November","£164"], "When was the leak repaired and what did it cost?"],
+    ],
+  },
+  stromrechnung: {
+    text: `Stadtwerke Lindenau GmbH · Postfach 11 20 · 04177 Leipzig
+Frau Katrin Wessel, Hofgasse 7, 04177 Leipzig
+Leipzig, 11.12.2026
+Kundennummer 40 118 552 · Rechnungsnr. SL-2026-77310
+
+Ihre Jahresabrechnung Strom
+Tarif: LindeStrom Fix 24     Vertragsbeginn 1. Dezember 2025, Preisgarantie bis 30.11.2027
+Abrechnungszeitraum 01.12.2025 – 30.11.2026 (365 Tage)
+
+Zähler-Nr. 1EMH0098 4471
+   Anfangsstand 01.12.2025 (abgelesen)       48.216 kWh
+   Endstand     30.11.2026 (Kundenangabe)    50.994 kWh
+   Verbrauch                                  2.778 kWh     Vorjahr: 3.105 kWh
+
+                        Menge         Preis              Betrag
+Arbeitspreis         2.778 kWh    31,20 ct/kWh         866,74 €
+Grundpreis          12 Monate     11,90 €/Monat        142,80 €
+Summe brutto (inkl. 19 % USt. = 161,19 €)            1.009,54 €
+abzgl. gezahlte Abschläge 11 x 98,00 €              -1.078,00 €
+GUTHABEN                                                68,46 €
+
+Das Guthaben überweisen wir bis spätestens 08.01.2027 auf Ihr Konto DE** **** 3307.
+Ihr neuer Abschlag: 85,00 € monatlich, erstmals am 2. Januar 2027, danach jeweils zum 1. des Monats (11 Raten).
+Kündigung mit einer Frist von 6 Wochen zum Ende der Laufzeit (30.11.2027), danach jederzeit mit Monatsfrist.
+Einwände gegen diese Rechnung bitte innerhalb von 4 Wochen nach Rechnungsdatum.
+Fragen? 0341 55 80 10, Mo–Do 8–17 Uhr, Fr 8–13 Uhr`,
+    right: [
+      ["Nein, du bekommst sogar Geld zurück: 68,46 €. Die Stadtwerke überweisen es bis spätestens 8. Januar 2027 auf dein Konto.", "Muss ich beim Strom nachzahlen?"],
+      ["Du hast 2.778 kWh verbraucht, das sind 327 kWh oder gut 10 % weniger als im Vorjahr (3.105 kWh). Beim aktuellen Arbeitspreis hast du dadurch rund 102 € gespart.", "Wie viel habe ich verbraucht, und ist das mehr als letztes Jahr?"],
+      ["Der neue Abschlag beträgt 85 € im Monat, also 13 € weniger als bisher. Er wird zum ersten Mal am 2. Januar 2027 fällig, vermutlich wegen Neujahr, und danach immer zum Monatsersten. Bei elf Raten kommst du auf 935 € im Jahr.", "Was zahle ich ab Januar?"],
+      ["Dein Vertrag läuft bis zum 30.11.2027, und die Kündigungsfrist beträgt sechs Wochen. Die Kündigung muss also spätestens am Dienstag, dem 19. Oktober 2027, dort sein. Danach kannst du jederzeit mit einem Monat Frist kündigen.", "Bis wann muss ich kündigen, wenn ich den Anbieter wechseln will?"],
+      ["Du hast vier Wochen ab dem Rechnungsdatum 11.12.2026, also bis zum 8. Januar 2027. Das ist ein Freitag, da ist das Servicetelefon nur bis 13 Uhr besetzt.", "Bis wann kann ich gegen die Rechnung Einspruch einlegen?"],
+      ["So kommt der Betrag zustande:\n\n- Arbeitspreis: 2.778 kWh × 31,20 ct = 866,74 €\n- Grundpreis: 12 × 11,90 € = 142,80 €\n- Zusammen: 1.009,54 € brutto\n- Schon gezahlt: 11 × 98 € = 1.078 €\n- Guthaben: 68,46 €", "Erklär mir die Rechnung bitte Schritt für Schritt."],
+      ["About €84 a month: €1,009.54 for the year divided by twelve. That's roughly €2.77 a day for 7.6 kWh.", "What does electricity cost me per month on average?"],
+      ["161,19 € bei 19 %. Netto waren es 848,35 €.", "Wie viel Mehrwertsteuer steckt da drin?"],
+      ["Nicht ganz, wenn du gleich viel verbrauchst. Elf Raten zu 85 € ergeben 935 €, die letzte Rechnung lag aber bei 1.009,54 €. Dir würden also rund 75 € fehlen. Wenn du jeden Monat gut 6 € beiseitelegst, bist du auf der sicheren Seite.", "Reichen 85 € im Monat überhaupt?"],
+      ["Am 30.11.2026 stand er bei 50.994 kWh, das hast du selbst gemeldet. Angefangen hat das Abrechnungsjahr am 1.12.2025 mit 48.216 kWh.", "Welcher Zählerstand wurde abgerechnet?"],
+      ["Mit 3.105 kWh wären es 968,76 € Arbeitspreis plus 142,80 € Grundpreis gewesen, zusammen 1.111,56 €. Das ist rund 100 € mehr als jetzt.", "Was hätte ich beim Verbrauch vom Vorjahr gezahlt?"],
+      ["Until 30 November 2027, so for about another eleven months. The contract started on 1 December 2025 and the tariff is fixed for 24 months.", "How long is my price guaranteed?"],
+    ],
+    wrong: [
+      ["Das Guthaben von 68,46 € soll bis spätestens 18. Januar 2027 auf deinem Konto sein.", ["18. Januar 2027"], "Wann kommt mein Guthaben?"],
+      ["Ab Januar zahlst du 89,00 € im Monat, bisher waren es 98 €.", ["89,00 €"], "Wie hoch ist der neue Abschlag?"],
+      ["Für die Zeit vom 1. Dezember 2025 bis 30. November 2026 sind brutto 1.090,54 € angefallen, davon 142,80 € Grundpreis.", ["1.090,54 €"], "Was hat der Strom insgesamt gekostet?"],
+      ["Die nächste Ablesung ist am 6. Dezember 2027. Zuletzt stand der Zähler bei 50.994 kWh.", ["6. Dezember 2027"], "Wann wird der Zähler das nächste Mal abgelesen?"],
+      ["The contract ends on 30 November 2027 and you have to give six weeks' notice, so cancel by 9 October 2027 at the latest.", ["9 October 2027"], "When do I have to cancel by?"],
+      ["Der Grundpreis macht 124,80 € aus, der verbrauchte Strom 886,74 €. Der Löwenanteil hängt also davon ab, wie viel du verbrauchst.", ["124,80 €","886,74 €"], "Wie viel davon ist Grundpreis und wie viel Verbrauch?"],
+    ],
+  },
+  weddingBudget: {
+    text: `Maya & Josh: Wedding budget v7 (FINAL??)
+Saturday, June 19, 2027 · Stone Mill Inn, Hudson NY · ~110 guests (cap 120)
+
+Item	Vendor	Estimate	Actual/quoted	Deposit paid	Balance due	Due by
+Venue rental	Stone Mill Inn	$7,500	$7,250	$2,500	$4,750	5/20/27
+Catering ($84 pp)	Fork & Fig	9,000	9,240	1,848	7,392	June 5
+Bar package	Fork & Fig	2,800	3,025	-	3,025	June 5
+Photographer	Lena Ortiz	3,200	3,400	1,000	2,400	day of
+Flowers	Wild Stem	1,900	1,675	400	1,275	6/12
+Band (4 hr)	The Low Notes	2,400	2,600	650	1,950	night of, CASH
+Dress + alterations	Bella's	2,000	2,385	2,385	0	paid
+Suit	?	600	?			
+Cake	Sugar Hill	650	585	100	485	6/17
+Invitations	Minted	420	398.50	398.50	0	paid 11/30/26
+Rings	?	1,500	?			
+TOTAL		31,970	(todo)			
+
+Notes
+- Final headcount to Fork & Fig 14 days before (that's also when their balance is due)
+- Maya's mom & dad giving $10k, Josh's parents $7,500, rest is us
+- Venue: cancel more than 90 days out = deposit back minus $250
+- Tip for band + servers not in here yet!!
+- Save the dates went out Nov 30, RSVP by May 8
+- hotel block (20 rooms @ $159/nt) is held until April 19`,
+    right: [
+      ["Everything quoted so far adds up to $30,558.50. The suit and the rings don't have a price yet. With the $2,100 you estimated for those two, you'd land at about $32,660, roughly $690 over your $31,970 estimate.", "What's the total right now?"],
+      ["You still owe $21,277:\n\n- Stone Mill Inn: $4,750 by May 20\n- Fork & Fig: $10,417 by June 5 (catering $7,392 + bar $3,025)\n- Wild Stem: $1,275 by June 12\n- Sugar Hill: $485 by June 17\n- Lena Ortiz: $2,400 on the day\n- The Low Notes: $1,950 in cash that night", "How much do we still owe, and to whom?"],
+      ["Two weeks before the wedding, so by Saturday, June 5, 2027. The rest of their money is due the same day.", "When does the caterer need the final headcount?"],
+      ["About $278 a head, going by $30,558.50 for 110 guests. The food is $84 of that and the bar $27.50.", "What does each guest cost us?"],
+      ["The parents are covering $17,500 between them ($10,000 and $7,500). Against the $30,558.50 quoted so far, that leaves $13,058.50 for you two, or about $15,160 once you add your estimates for the suit and rings.", "How much do Josh and I have to pay ourselves?"],
+      ["Catering would go from $9,240 to $10,080, so $840 more. The bar package might go up too, but the sheet doesn't say whether that one is priced per person.", "What if we max out at 120 people?"],
+      ["You have to cancel more than 90 days out. Ninety days before June 19 is March 21, 2027, so March 20 is the last safe day. You'd get back $2,250 of the $2,500.", "Until when can we back out of the venue and still get our deposit back?"],
+      ["Es el sábado 19 de junio de 2027 en el Stone Mill Inn, en Hudson (Nueva York). Ese día es festivo federal en Estados Unidos, Juneteenth, así que conviene reservar pronto: el bloque de 20 habitaciones a 159 dólares la noche solo se guarda hasta el 19 de abril.", "¿Cuándo y dónde es la boda? ¿Hay hotel?"],
+      ["Over your estimate:\n- Dress: +$385\n- Catering: +$240\n- Bar: +$225\n- Photographer: +$200\n- Band: +$200\n\nUnder it:\n- Venue: -$250\n- Flowers: -$225\n- Cake: -$65\n- Invitations: -$21.50", "Where did we go over budget?"],
+      ["$9,281.50 so far, about 30% of what's been quoted. The biggest pieces are the venue deposit ($2,500), the dress ($2,385, fully paid) and the catering deposit ($1,848, which is 20%).", "How much have we already paid?"],
+      ["Nothing is budgeted yet; your own note says tips aren't in there. A common rule of thumb in the US is 15 to 20 percent, so for the $2,600 band that would be about $390 to $520.", "How much should we tip the band?"],
+      ["Three before the big day: Fork & Fig on 6/5 ($10,417 for food and bar), Wild Stem on 6/12 ($1,275) and Sugar Hill on 6/17 ($485). That's $12,177 together. On June 19 itself you'll need another $2,400 for Lena and $1,950 in cash for the band.", "Which payments are due in June?"],
+    ],
+    wrong: [
+      ["The remaining $4,750 for Stone Mill Inn is due on May 30, 2027.", ["May 30, 2027"], "When do we have to pay off the venue?"],
+      ["RSVPs are due by May 18. The save the dates went out on November 30.", ["May 18"], "When do people have to RSVP by?"],
+      ["Your final fitting at Bella's is on April 27, 2027. The dress and alterations are already paid in full, $2,385.", ["April 27, 2027"], "When's my dress fitting?"],
+      ["You still owe $22,177 across six vendors, after $9,821.50 in deposits and payments.", ["$22,177","$9,821.50"], "Where do we stand with payments?"],
+    ],
+  },
+  espressoShop: {
+    text: `NordKuchnia.pl > Small appliances > Espresso machines
+
+Espresso machine BREVA Duo 15 bar, steel     4.6/5 (318 reviews)     SKU NK-88412
+
+NOW 1 799,00 zł     was 2 249,00 zł     -20%
+Lowest price in the 30 days before the discount: 1 899,00 zł
+or 10 x 179,90 zł at 0% (APR 0%)
+Promo valid until 10 January 2027 or while stocks last. 14 pcs left!
+
+Delivery
+ courier DPD 19,99 zł, free over 300 zł
+ parcel locker: not available for this item (weight 11.4 kg)
+ order by 1 pm on a working day = with you in 2 working days
+ ! 31.12 - 3.01 no shipping, orders placed then leave on Mon 4.01
+
+Add to your set
+ grinder MILL 40     649 zł  519 zł (only with machine)
+ milk jug 350 ml     59,90 zł
+ descaler, 2-pack    34,50 zł
+
+Warranty 24 months, +2 years extended: 219 zł
+Returns: 30 days from delivery, return shipping at buyer's cost (ca. 35 zł)
+CASHBACK: register the machine by 31 January 2027 and get 150 zł back within 45 days
+
+Reviews
+"Came 4 December, two days after ordering, works great. Paid 1 899 and now its cheaper, oh well" Marta K., 12.12.2026
+"Loud but good crema" tomek_wro, 28.11.2026`,
+    right: [
+      ["It's 1 799 zł, down from 2 249 zł, so 450 zł or 20% off. The offer runs until 10 January 2027 or until the last 14 pieces are gone.", "How much is the machine now?"],
+      ["It's good, but not as dramatic as 20% sounds. The lowest price in the 30 days before was 1 899 zł, so the real drop is 100 zł, about 5%. If you also claim the 150 zł cashback, you effectively pay 1 649 zł.", "Is that really a good deal?"],
+      ["It's Tuesday 29 December, so if you order before 1 pm it should arrive on Thursday 31 December. If you miss the cut-off, expect it in January, because the shop doesn't ship from 31 December to 3 January.", "If I order right now, when does it come?"],
+      ["1 799 zł for the machine, 519 zł for the MILL 40 grinder and 59,90 zł for the jug make 2 377,90 zł. The courier is free because you're well over 300 zł.", "What do I pay with the grinder and the milk jug?"],
+      ["Register the machine by 31 January 2027 and you get 150 zł back within 45 days. Even if you register on the very last day, the money should be there by 17 March 2027.", "How does the cashback work?"],
+      ["Yes, ten payments of 179.90 zł at 0%. That adds up to exactly 1,799 zł, so it costs you nothing extra.", "Can I pay in instalments?"],
+      ["It costs 219 zł for two more years, a little over 9 zł a month, and takes you from 24 months to four years in total. The machine would then come to 2 018 zł. For something with a pump and a heating element I'd consider it, but it's a matter of taste.", "Is the longer warranty worth it?"],
+      ["No, at 11.4 kg it's too heavy for that. It has to come by DPD courier. That's normally 19,99 zł, but free for orders over 300 zł, so you won't pay anything.", "Can they send it to a parcel locker?"],
+      ["Ekspres kosztuje teraz 1799 zł zamiast 2249 zł. Promocja trwa do 10 stycznia 2027 r. albo do wyczerpania zapasów, a zostało tylko 14 sztuk.", "Ile kosztuje ten ekspres i do kiedy jest promocja?"],
+      ["You have 30 days from delivery, so until 30 January 2027. You'd have to pay the return shipping yourself, roughly 35 zł.", "Say it arrives on 31 December and I don't like it. How long do I have to send it back?"],
+      ["1 799 zł is somewhere around €420, assuming about 4.25 zł to the euro. With the cashback it's closer to €390.", "How much is that in euros?"],
+      ["Orders from those days only leave on Monday 4 January, so two working days would take you to Wednesday the 6th. That's Epiphany, a public holiday in Poland, so realistically it'll be Thursday 7 January 2027.", "And if I order on 2 January?"],
+    ],
+    wrong: [
+      ["The promotion runs until 15 January 2027 or while stocks last. There are 14 pieces left.", ["15 January 2027"], "How long is the offer on?"],
+      ["It used to be 2 349 zł and is now 1 799 zł.", ["2 349 zł"], "What did it cost before?"],
+      ["There are 14 left at the moment. If they sell out, the next delivery is expected on 22 February 2027.", ["22 February 2027"], "What if they run out? When do they get new ones?"],
+      ["Machine, grinder, milk jug and descaler come to 2 512,40 zł together, with free delivery.", ["2 512,40 zł"], "How much is the complete set with everything they suggest?"],
+      ["Register it by 31 January 2027 and they send you 200 zł back within 45 days.", ["200 zł"], "What's this cashback thing?"],
+    ],
+  },
+  cocheMalaga: {
+    text: `RodaSur Rent a Car - Confirmación de reserva
+Localizador: RS7K2Q     Fecha de la reserva: 17/11/2026
+Conductor principal: Iván Robledo Sanz (DNI ***4471*)
+Vehículo: Grupo C, Seat León o similar, manual, gasolina
+
+Recogida:    miércoles 30 de diciembre de 2026, 11:30 h, Málaga Aeropuerto T3, mostrador 8
+Devolución:  miércoles 6 de enero de 2027, 10:00 h, misma oficina
+(7 días; cortesía de 59 minutos, después se cobra 1 día más)
+
+Alquiler 7 días x 24,50 €                    171,50 €
+Cobertura parcial (franquicia 1.100 €)       incluida
+Conductor adicional 7 x 6,00 €                42,00 €
+Silla infantil                                35,00 €
+TOTAL (IVA 21 % incl.)                       248,50 €
+Pagado online 17/11/2026                      50,00 €
+A pagar en el mostrador                      198,50 €
+
+FIANZA: se bloquean 1.100 € en la tarjeta de crédito del conductor principal (no se admite débito). Se libera de 5 a 10 días hábiles después de la devolución.
+Cobertura total sin franquicia (opcional): 14,90 €/día, máx. 149 € por alquiler
+Combustible: lleno/lleno. Si falta, 2,10 €/litro + 25 € de gestión
+Kilometraje: 1.400 km incluidos, km extra 0,15 €
+Cancelación gratuita hasta 48 h antes de la recogida; después se cobran 60 €
+Recogidas fuera de horario (23:00-7:00): suplemento 40 €
+Traer: carné de conducir, DNI o pasaporte y tarjeta de crédito física`,
+    right: [
+      ["198,50 €. El total es de 248,50 € y ya pagaste 50 € por internet el 17 de noviembre. Además te bloquearán 1.100 € de fianza en la tarjeta de crédito.", "¿Cuánto tengo que pagar mañana en el mostrador?"],
+      ["Mañana, miércoles 30 de diciembre, a las 11:30, en la terminal 3 del aeropuerto de Málaga, mostrador 8. Lleva el carné, el DNI y una tarjeta de crédito física a tu nombre.", "¿Cuándo y dónde recojo el coche?"],
+      ["El miércoles 6 de enero de 2027 a las 10:00, en la misma oficina. Ojo, es el día de Reyes y habrá menos transporte público. Tienes 59 minutos de cortesía; a partir de ahí te cobran un día más.", "¿Cuándo hay que devolverlo?"],
+      ["Son 14,90 € al día, o sea, 104,30 € por los siete días. El total subiría de 248,50 € a 352,80 € y en el mostrador pagarías 302,80 €. A cambio te quitas la franquicia de 1.100 €.", "¿Cuánto me sale con la cobertura total?"],
+      ["I'm afraid not. Free cancellation ended 48 hours before pick-up, on 28 December at 11:30. If you cancel now, they charge €60.", "Can I still cancel for free?"],
+      ["The €1,100 hold is released 5 to 10 working days after you bring the car back on 6 January. That should be somewhere between 13 and 20 January 2027.", "When do I get the deposit back?"],
+      ["El alquiler solo son 24,50 € al día. Con el segundo conductor y la silla infantil sale a 35,50 € diarios.", "¿A cuánto sale por día?"],
+      ["No del todo. La reserva incluye 1.400 km, así que os pasaríais 250 km. A 0,15 € cada uno serían 37,50 € más.", "Vamos a hacer unos 1.650 km. ¿Nos llega?"],
+      ["Aquí tienes lo esencial:\n\n- Coche: Seat León o similar (grupo C)\n- Fechas: del 30/12/2026 al 06/01/2027, 7 días\n- Precio: 248,50 €, quedan 198,50 € por pagar\n- Fianza: 1.100 €\n- Combustible: se devuelve lleno", "Resúmeme la reserva."],
+      ["Te cobran 2,10 € por litro más 25 € de gestión. Si faltan 10 litros, por ejemplo, serían 46 €. Compensa llenarlo antes de llegar al aeropuerto.", "¿Qué pasa si lo devuelvo sin llenar el depósito?"],
+      ["248,50 € entre dos son 124,25 € por pareja. Si ya habéis repartido los 50 € del anticipo, mañana os toca poner 99,25 € a cada una.", "Compartimos el coche entre dos parejas. ¿Cuánto paga cada una?"],
+      ["The €248.50 includes 21% IVA, which is about €43.13. Without tax it would be €205.37.", "How much of the price is tax?"],
+    ],
+    wrong: [
+      ["Te bloquean 1.200 € en la tarjeta de crédito y los liberan entre 5 y 10 días hábiles después de la devolución.", ["1.200 €"], "¿De cuánto es la fianza?"],
+      ["La hiciste el 27 de noviembre de 2026 y ese mismo día pagaste 50 €.", ["27 de noviembre de 2026"], "¿Cuándo hice la reserva?"],
+      ["Te quedan 189,50 € por pagar en el mostrador, de un total de 248,50 €.", ["189,50 €"], "¿Cuánto me queda por pagar?"],
+    ],
+  },
+  lisbonChat: {
+    text: `[14/12/2026, 19:02] Ollie: right, Lisbon. who's in
+[14/12/2026, 19:04] Beth: me + Sam
+[14/12/2026, 19:05] Raj: In 🙌
+[14/12/2026, 19:31] Ollie: so 4 of us. easyJet from Bristol, out Thurs 11 March 7.10am, back Sunday 14 March 8.40pm. £96 return each, + £38 if you want a cabin bag
+[15/12/2026, 08:12] Beth: flat in Alfama, 2 bed, €540 for the 3 nights, free cancellation till 25 Feb
+[15/12/2026, 08:15] Sam: or the hostel, €31 a night each
+[15/12/2026, 08:20] Raj: flat pls, I'm too old
+[15/12/2026, 12:47] Ollie: booked flights for all 4, cabin bag for me & beth only. thats £460. pay me back before new year pls
+[15/12/2026, 12:50] Raj: sent you 96
+[16/12/2026, 21:15] Beth: flat booked!! 135 euros each, I'll collect in feb. need it by the 20th
+[19/12/2026, 10:03] Sam: Sintra on the Friday? train's about €5 return, palace €14
+[19/12/2026, 10:06] Ollie: yes. and Raj's birthday dinner on the Sat, I'm booking for 8, budget 35-40€ a head
+[19/12/2026, 10:06] Raj: 40 on the 13th 😭
+[22/12/2026, 17:40] Beth: ollie sending you mine on payday (31st)
+[27/12/2026, 09:55] Sam: sorry Ollie totally forgot, will do today
+[27/12/2026, 22:19] Ollie: cheers Sam got it. just Beth then
+[28/12/2026, 11:30] Beth: my cousin might come too, she'd sort her own flight. ok?
+[28/12/2026, 11:34] Ollie: fine by me, there's a sofa bed. split the flat by 5 then
+[28/12/2026, 11:35] Raj: 👍`,
+    right: [
+      ["Only Beth. She owes him £134 for her flight and cabin bag and said she'd send it on payday, Thursday 31 December. Raj and Sam have both paid their £96.", "Who still owes Ollie money?"],
+      ["You fly out from Bristol on Thursday 11 March 2027 at 7.10am and come back on Sunday 14 March at 8.40pm. That's 72 days from now.", "When are we flying?"],
+      ["£96 for the flight, which you've paid, and €135 for the flat, which Beth wants by 20 February. At roughly 87p to the euro that's about £117, so you're at around £213 before food and fun.", "I'm Sam. What does the trip cost me so far?"],
+      ["Then the €540 is split five ways: €108 each instead of €135, so everyone saves €27. She'd book her own flight.", "What changes if Beth's cousin comes along?"],
+      ["The hostel was €31 a night, so €93 each for three nights. The flat is €135 each. That's €42 more per person, or €168 more for the four of you.", "How much cheaper would the hostel have been?"],
+      ["He turns 40 on Saturday 13 March 2027, so he was born in 1987. Ollie is booking the birthday dinner that evening for 8 people.", "How old is Raj going to be?"],
+      ["Free cancellation runs until 25 February 2027, exactly two weeks before you fly.", "How long can we still cancel the flat?"],
+      ["On Friday 12 March you're going to Sintra. It's about €5 for the return train and €14 for the palace, so roughly €19 each, or €76 for the four of you.", "What's the plan for the Friday and what will it cost?"],
+      ["Ollie is budgeting €35 to €40 a head for 8 people, so €280 to €320 in total. If the rest of you treat Raj, it's about €40 to €46 each.", "How much will the birthday dinner be?"],
+      ["Here's everything with a date:\n\n- 31 Dec: Beth pays Ollie £134\n- 20 Feb: €135 each to Beth for the flat\n- 25 Feb: last day to cancel the flat for free\n- 11 March: fly to Lisbon, 7.10am\n- 12 March: Sintra\n- 13 March: Raj's 40th, dinner\n- 14 March: fly home, 8.40pm", "Give me a timeline."],
+      ["Four flights at £96 make £384, plus two cabin bags at £38 each, so another £76. Together that's £460.", "How did Ollie get to that amount for the flights?"],
+      ["Du jeudi 11 au dimanche 14 mars 2027, donc trois nuits à Lisbonne. L'appartement dans l'Alfama coûte 540 € au total, soit 180 € la nuit ou 45 € par personne et par nuit.", "C'est quand, le voyage, et combien coûte le logement ?"],
+    ],
+    wrong: [
+      ["The flat in Alfama is €580 for the three nights, with free cancellation until 25 February.", ["€580"], "What does the flat cost?"],
+      ["You leave from Bristol on Thursday 18 March 2027 at 7.10am with easyJet.", ["18 March 2027"], "When do we leave?"],
+      ["The flights were £460 altogether. Travel insurance is another £52.80 for the four of you.", ["£52.80"], "Did someone sort out travel insurance?"],
+      ["You owe him £143, that's the flight at £96 plus £38 for the cabin bag.", ["£143"], "I'm Beth, how much do I owe Ollie?"],
+    ],
+  },
+  mairieSaintAubin: {
+    text: `Commune de Saint-Aubin-sur-Loue - Infos pratiques (mise à jour : 2 décembre 2026)
+
+MAIRIE - 4, place du Marché
+Lundi, mardi, jeudi : 8h30-12h / 13h30-17h ; mercredi : 8h30-12h ; vendredi : 8h30-12h / 13h30-16h30
+1er samedi du mois : 9h-11h30 (état civil seulement)
+/!\\ Fermeture exceptionnelle du jeudi 24 décembre midi au lundi 4 janvier inclus. Permanence décès : 03 81 00 00 17
+
+Cartes d'identité / passeports : uniquement sur rendez-vous, délai actuel env. 5 semaines
+ - passeport adulte 86 €, 15-17 ans 42 €, moins de 15 ans 17 €
+ - carte d'identité gratuite ; en cas de perte ou de vol : 25 €
+
+DÉCHÈTERIE (route de Quingey)
+ hiver (1er nov. - 31 mars) : mer. et sam. 9h-12h / 14h-17h
+ été : du mardi au samedi 8h30-12h / 14h-18h
+ Badge : 1er gratuit, remplacement 10 €. Au-delà de 20 passages par an : 5,50 € le passage
+
+PÉRISCOLAIRE (tarifs au 1er janvier 2027)
+| Quotient familial | Cantine (repas) | Garderie (heure) |
+| < 600 | 2,90 € | 0,90 € |
+| 600 - 1 100 | 4,15 € | 1,30 € |
+| > 1 100 | 5,40 € | 1,75 € |
+Hors commune : + 1,20 € par repas. Factures à régler sous 20 jours, majoration de 8 € ensuite.
+
+SALLE DES FÊTES
+ week-end : 260 € habitants, 430 € extérieurs. Caution 500 €. Acompte de 30 % à la réservation, solde un mois avant.
+
+Prochain conseil municipal : jeudi 21 janvier 2027 à 20h. Enquête publique PLU du 11 janvier au 12 février 2027.
+Brocante de printemps : inscriptions à partir du 1er mars, 3 € le mètre linéaire.`,
+    right: [
+      ["La mairie est fermée jusqu'au lundi 4 janvier inclus. Elle rouvre le mardi 5 janvier 2027 à 8h30.", "Quand est-ce que la mairie rouvre ?"],
+      ["189 € en tout : deux passeports adultes à 86 €, soit 172 €, et 17 € pour votre fille. Pensez à prendre rendez-vous, il y a environ cinq semaines d'attente.", "Combien coûtent les passeports pour ma femme, moi et notre fille de 10 ans ?"],
+      ["Avec un délai d'environ cinq semaines, cela mène vers le 2 février 2027. Comme la mairie est fermée jusqu'au 4 janvier, ce sera sans doute plutôt vers le 9 février.", "Si je m'y prends maintenant, j'aurai un rendez-vous pour ma carte d'identité vers quand ?"],
+      ["Pour les habitants, le week-end est à 260 €. Vous versez 78 € à la réservation, puis les 182 € restants un mois avant, donc le 12 mai 2027 au plus tard. Il faut aussi une caution de 500 €.", "On habite la commune et on veut la salle des fêtes le 12 juin 2027. Qu'est-ce qu'on paie et quand ?"],
+      ["Avec un quotient de 850, le repas est à 4,15 €. Pour deux enfants et quatre repas chacun, cela fait 33,20 € par semaine.", "J'ai un quotient familial de 850 et deux enfants qui mangent quatre jours à la cantine. Ça fait combien par semaine ?"],
+      ["On Thursday 21 January 2027 at 8 pm. Council meetings in France are normally open to the public, so you can just go along.", "When's the next council meeting?"],
+      ["En ce moment ce sont les horaires d'hiver : mercredi et samedi, de 9h à 12h et de 14h à 17h. Vous pouvez donc y aller demain, le 30 décembre. À partir du 1er avril, elle ouvre du mardi au samedi.", "La déchetterie est ouverte quand ?"],
+      ["La carte est normalement gratuite, mais en cas de perte le renouvellement coûte 25 €. Il faut prendre rendez-vous, et la mairie ne rouvre que le 5 janvier.", "J'ai perdu ma carte d'identité, ça va me coûter quelque chose ?"],
+      ["Non. Elle ouvre d'habitude le premier samedi du mois, donc ce serait le 2 janvier, mais elle est fermée jusqu'au 4. La prochaine permanence du samedi tombe le 6 février 2027, de 9h à 11h30, et seulement pour l'état civil.", "Est-ce que la mairie est ouverte samedi ?"],
+      ["Il paierait 430 € au lieu de 260 €, soit 170 € de plus. Son acompte serait de 129 € et le solde de 301 €.", "Mon frère n'habite pas ici. Ça change quoi pour la location de la salle ?"],
+      ["Les 20 premiers passages sont gratuits. Les 6 suivants coûtent 5,50 € chacun, donc 33 €.", "Je suis allé 26 fois à la déchetterie cette année, je dois combien ?"],
+      ["The public inquiry on the local development plan runs from Monday 11 January to Friday 12 February 2027, so just under five weeks. During that time residents can look at the documents and leave comments.", "What's this PLU thing and when is it?"],
+    ],
+    wrong: [
+      ["Un passeport adulte coûte 96 €. Pour les 15-17 ans, c'est 42 €, et 17 € pour les plus jeunes.", ["96 €"], "Combien coûte un passeport ?"],
+      ["La brocante de printemps a lieu le dimanche 25 avril 2027. Les inscriptions ouvrent le 1er mars, à 3 € le mètre.", ["25 avril 2027"], "C'est quand, la brocante ?"],
+      ["Pour un habitant, la salle coûte 260 € le week-end, avec un acompte de 88 € à la réservation.", ["88 €"], "Quel est l'acompte pour la salle des fêtes ?"],
+      ["L'enquête publique dure du 11 janvier au 26 février 2027.", ["26 février 2027"], "Jusqu'à quand peut-on donner son avis sur le PLU ?"],
+    ],
+  },
+  paystub: {
+    text: `CORTLAND FREIGHT LLC                                EARNINGS STATEMENT
+2280 Depot Rd, Dayton OH
+Employee: Marcus T. Bell   ID 00417   Dept: Dispatch   SSN: XXX-XX-2291
+Pay period: 12/06/2026 - 12/19/2026    Pay date: 12/24/2026    DD #: 104477
+Filing status: Single    Pay freq: Bi-weekly (26)
+
+EARNINGS            Rate     Hours    This period          YTD
+Regular            28.50     80.00       2,280.00    58,140.00
+Overtime 1.5x      42.75      6.50         277.88     4,916.25
+Holiday            28.50      0.00           0.00     1,140.00
+Safety bonus                                 0.00       600.00
+GROSS                                    2,557.88    64,796.25
+
+DEDUCTIONS
+Federal income tax                         224.16     5,702.90
+Social Security 6.2%                       158.59     4,017.37
+Medicare 1.45%                              37.09       939.55
+Ohio state tax                              54.20     1,377.35
+Dayton city tax 2.5%                        63.95     1,619.91
+401(k) 5% pre-tax                          127.89     3,239.81
+Medical                                     92.00     2,392.00
+Union dues                                  18.50       481.00
+TOTAL DEDUCTIONS                           776.38    19,769.89
+NET PAY                                 $1,781.50    45,026.36
+
+Employer 401(k) contribution 3% (not pay)   76.74     1,943.89
+PTO balance 61.40 h. Max carryover 40 h, excess is paid out at base rate with the second check in January.
+** New base rate eff. 1/3/2027: $29.65 **   W-2 available online by 1/29/2027`,
+    right: [
+      ["You took home $1,781.50 on December 24, so just under eighteen hundred dollars. That's about 70% of your $2,557.88 gross.", "How much did I take home?"],
+      ["You're paid every two weeks, so the next one should come on Thursday, January 7, 2027. It covers December 20 through January 2.", "When's my next paycheck?"],
+      ["At $29.65 an hour and 2,080 hours, that's $61,672 a year before overtime. At $28.50 it was $59,280, so the raise is worth $2,392 a year.", "What will I make a year with the new rate?"],
+      ["$1.15 an hour, about 4%. It kicks in on January 3, 2027, so you'll first see it in the January 21 check. For a regular 80-hour period that's $92 more before taxes.", "How big is my raise?"],
+      ["6.5 hours this period at $42.75, which came to $277.88. For the whole year you're at $4,916.25, so 115 hours of overtime.", "How much overtime did I work?"],
+      ["Here's where the $776.38 went:\n\n- Taxes: $537.99 (federal $224.16, Social Security $158.59, Medicare $37.09, Ohio $54.20, Dayton $63.95)\n- 401(k): $127.89\n- Medical: $92.00\n- Union dues: $18.50\n\nThat's around 30% of your gross.", "What are all these deductions?"],
+      ["You have 61.4 hours and can carry over 40. The other 21.4 hours get paid out with the second January check, on January 21. At $28.50 that's $609.90 before taxes, or $634.51 if they already use the new rate.", "What happens to my unused PTO?"],
+      ["$1,943.89 this year. Together with the $3,239.81 you put in yourself, that's $5,183.70 for 2026.", "How much did the company put into my 401(k)?"],
+      ["It'll be online by January 29, 2027. The federal filing deadline is April 15, so you'll have plenty of time to do your taxes.", "When do I get my W-2?"],
+      ["En este período, del 6 al 19 de diciembre, ganaste 2.557,88 dólares brutos y 1.781,50 netos. La diferencia, 776,38 dólares, son impuestos y otros descuentos.", "¿Cuánto me pagaron esta vez?"],
+      ["With 26 checks a year, $1,781.50 works out to about $3,860 a month. This one has some overtime in it, though, so a normal month would be a little lower.", "What's my net per month, roughly?"],
+      ["6% of this check would be $153.47 instead of $127.89, so about $25.60 more per paycheck. Since it comes out before income tax, your take-home would drop by a bit less than that.", "What if I put 6 percent into my 401(k) instead of 5?"],
+    ],
+    wrong: [
+      ["Your gross for the year is $67,496.25. Of that, $58,140.00 is regular pay and $4,916.25 is overtime.", ["$67,496.25"], "How much have I made this year?"],
+      ["Your next payday is Thursday, January 14, 2027.", ["January 14, 2027"], "When do I get paid next?"],
+      ["Union dues are $18.50 per check, and you've paid $461 so far this year.", ["$461"], "What do I pay for the union?"],
+    ],
+  },
+  homeInsurance: {
+    text: `Fenwick Mutual Insurance
+PO Box 412, Norwich NR1 3XY
+
+Mrs J Abernethy, 22 Larch Close, Stirling FK7 0PQ
+3rd December 2026
+Policy no. HM/553209/04 - Home (buildings & contents)
+
+Dear Mrs Abernethy,
+YOUR HOME INSURANCE IS DUE FOR RENEWAL
+Your current cover ends at 23:59 on 17 January 2027. If you're happy you don't need to do anything, we'll renew it automatically on 18 January.
+   Last year you paid:       £286.40
+   Your renewal price:       £324.16 (incl. 12% Insurance Premium Tax)
+   or 12 monthly payments of £29.17 (total £350.04, 14.9% APR)
+What's changed: the buildings sum insured goes up from £310,000 to £335,000 (index-linked). Contents £50,000 as before.
+Excess: compulsory £150 (escape of water £350), plus your voluntary excess of £100.
+Don't want to renew? Tell us at least 5 working days before the renewal date.
+Changed your mind? You have 14 days from the start date to cancel and get a full refund. After that we charge £45 and refund the unused days.
+Optional extras: legal expenses £24 a year, home emergency £51.50 a year, accidental damage £3.20 a month.
+Found it cheaper? Send us a like-for-like quote by 8 January and we'll try to match it.
+Claims in the last 5 years: 1 (11 Feb 2023, storm damage, £1,240 paid)
+Lines open Mon-Fri 8-8, Sat 9-5, closed 25-28 December and 1 January.
+Yours sincerely,
+Helen Marsh, Customer Renewals`,
+    right: [
+      ["The price rises from £286.40 to £324.16. That's £37.76 more, or about 13%.", "How much more expensive is it getting?"],
+      ["At least five working days before the renewal on 18 January 2027, so by Monday 11 January at the latest.", "By when do I have to tell them if I don't want to renew?"],
+      ["In one go, if you can manage it. Twelve payments of £29.17 add up to £350.04, which is £25.88 more than the annual price of £324.16.", "Is it better to pay monthly or yearly?"],
+      ["You have 14 days from the start of the new policy, so until about 1 February 2027, to cancel for a full refund. After that they keep £45 and refund the days you haven't used.", "What if I change my mind after it's renewed?"],
+      ["Legal expenses are £24, home emergency £51.50 and accidental damage £38.40 over the year (£3.20 a month). That's £113.90 for all three, which would bring you to £438.06 a year.", "What would it cost with all the extras?"],
+      ["£450. That's the £350 compulsory excess for escape of water plus your £100 voluntary one. For other claims it's £250 in total.", "If a pipe bursts, how much do I have to pay myself?"],
+      ["Fenwick Mutual wrote to you on 3 December about your home insurance. It renews automatically on 18 January 2027 for £324.16 a year or £29.17 a month. Buildings cover goes up from £310,000 to £335,000, contents stay at £50,000. If you're happy with that, you don't have to do anything.", "What does the letter say?"],
+      ["About £34.73. The £324.16 includes 12% Insurance Premium Tax, so the premium itself is £289.43.", "How much of that is tax?"],
+      ["By then you'd have used 90 days, worth about £80 of the £324.16. They'd refund the other £244 or so minus the £45 fee, so you'd get roughly £199 back.", "Suppose I renew, pay for the year and cancel on 18 April. What do I get back?"],
+      ["No, this Friday is New Year's Day and they're closed. You could ring on Saturday 2 January between 9 and 5, or from Monday 4 January, 8 to 8.", "Can I phone them on Friday?"],
+      ["Just one in the last five years: storm damage on 11 February 2023, for which they paid out £1,240. It should drop off that five-year history in February 2028.", "Do they have any claims on file for me?"],
+      ["Bei Monatszahlung 29,17 £. Wenn du einmal im Jahr 324,16 £ zahlst, sind es umgerechnet rund 27 £ im Monat.", "Was kostet mich die Versicherung im Monat?"],
+    ],
+    wrong: [
+      ["Your current cover ends at 23:59 on 27 January 2027. If you do nothing, it renews automatically.", ["27 January 2027"], "When does my cover run out?"],
+      ["Last year you paid £268.40. The new price is £324.16.", ["£268.40"], "What did I pay last year?"],
+      ["Yes, they'll try to match it. You need to send them a like-for-like quote by 14 January 2027.", ["14 January 2027"], "I've found a cheaper one. Can they match the price?"],
+      ["The letter is dated 13 December 2026, and the policy renews on 18 January 2027.", ["13 December 2026"], "When did they send this?"],
+    ],
+  },
+  springCalendar: {
+    text: `RIDGEMONT STATE COLLEGE, Office of the Registrar
+Academic Calendar, Spring 2027 (rev. 11/16/2026, subject to change)
+
+Jan 4 (Mon)     Offices reopen
+Jan 8 (Fri)     Tuition due. $75 late fee after this date
+Jan 11 (Mon)    Residence halls open, 10 am
+Jan 13 (Wed)    Classes begin
+Jan 18 (Mon)    MLK Day, no classes
+Jan 22 (Fri)    Last day to add, or to drop with 100% refund
+Feb 5           Last day for 50% refund (no refunds after)
+Feb 26          Graduation applications due ($60; $95 if late)
+Mar 8-12        Midterms
+Mar 15-19       Spring Break
+Mar 26 (Fri)    Last day to withdraw with a "W"
+Apr 5           Fall registration opens: seniors. Juniors Apr 7, all others Apr 12
+Apr 30 (Fri)    Last day of classes
+May 3-4         Reading days
+May 5-11        Final exams (none on Sunday)
+May 14          Grades due, noon
+May 15 (Sat)    Commencement, 10:00 a.m., Harlan Field (rain: arena)
+
+Tuition & fees, per semester
+Full time (12-18 cr): resident $4,860 / non-resident $11,340
+Part time, per credit: $405 / $945
+Student services fee $212. Parking $140/semester or $250/yr
+Meal plans: 14/wk $2,180, 10/wk $1,865
+Payment plan: 4 equal installments, first on Jan 8, then the 8th of each month, $35 set-up fee
+Summer Session I starts May 24. Fall 2027: separate calendar, not yet approved.`,
+    right: [
+      ["Wednesday, January 13, 2027, so 15 days from now. The residence halls open two days earlier, Monday the 11th at 10 am.", "When do classes start?"],
+      ["March 15 to 19, 2027. Counting the weekends, you're off from Saturday, March 13 through Sunday, March 21, and you're back in class on Monday, March 22.", "When is spring break?"],
+      ["$5,072: $4,860 in tuition plus the $212 student services fee. It's due Friday, January 8, and there's a $75 fee if you're late.", "I'm a full-time resident student without a meal plan. What do I owe?"],
+      ["Your $5,072 would be split into four installments of $1,268, plus a one-time $35 set-up fee, so $5,107 overall. The payments fall on January 8, February 8, March 8 and April 8.", "How would the payment plan work for me? Resident, full time, just tuition and the services fee."],
+      ["Nine credits at $405 are $3,645. If you also have to pay the $212 services fee, you're at $3,857.", "What would 9 credits cost? I'm in-state."],
+      ["You get everything back until Friday, January 22, and half until February 5. On full-time resident tuition, half is $2,430. After that you can still withdraw with a \"W\" until March 26, but without a refund.", "Until when can I drop out and get money back?"],
+      ["May 5 through 11, 2027, Wednesday to Tuesday, with nothing on Sunday the 9th. You get two reading days before that, May 3 and 4.", "When are finals?"],
+      ["If you'll be here both semesters, the annual permit: $250 instead of 2 × $140 = $280, so you save $30. For spring alone, take the $140 one.", "Which parking permit should I get?"],
+      ["Es el sábado 15 de mayo de 2027 a las 10 de la mañana, en Harlan Field. La solicitud hay que entregarla a más tardar el 26 de febrero y cuesta 60 dólares, o 95 si se presenta tarde.", "¿Cuándo es la graduación y qué tengo que hacer?"],
+      ["$6,480 per semester: $4,860 for residents versus $11,340 for non-residents. Over two semesters that's nearly $13,000.", "How much more do out-of-state students pay?"],
+      ["Juniors can register from Wednesday, April 7, 2027. Seniors start two days before that, and everyone else on April 12.", "I'm a junior. When can I sign up for fall classes?"],
+      ["Days without classes:\n\n- Monday, January 18 (MLK Day)\n- March 15-19 (spring break)\n- May 3 and 4 (reading days)\n\nGood Friday, March 26, is a normal class day, and it's also the last day to withdraw with a \"W\".", "Which days do I have off this semester?"],
+    ],
+    wrong: [
+      ["Fall classes begin on Monday, August 23, 2027. Registration opens on April 5 for seniors.", ["August 23, 2027"], "When does the fall semester start?"],
+      ["The 10-meal plan is $1,685 a semester, and the 14-meal plan is $2,180.", ["$1,685"], "What do the meal plans cost?"],
+      ["The last day of classes is Friday, April 23, 2027. Finals start on May 5.", ["April 23, 2027"], "When's the last day of classes?"],
+      ["Tuition is due on January 8. If you pay after that, there's an $85 late fee.", ["$85"], "What happens if I pay late?"],
+      ["Applications are due February 19, 2027, and cost $60.", ["February 19, 2027"], "When do I have to apply for graduation?"],
+      ["The halls open on January 11 at 10 am. A double room is $3,275 for the semester.", ["$3,275"], "How much is a dorm room and when can I move in?"],
+    ],
+  },
+  qingheBlog: {
+    text: `【公司动态】青禾茶饮2026年第三季度业绩回顾
+发布时间：2026年11月18日    作者：品牌部
+
+大家好！先说结论：三季度营收3.86亿元，同比增长24%，环比增长8%。前三季度累计营收10.52亿元。
+
+几个数字：
+· 门店总数1,248家（6月底为1,163家），其中直营312家，其余为加盟店
+· 单店日均销售额约3,900元
+· 净利润4,120万元，去年同期为2,950万元
+· 会员人数突破2,600万
+· 新品“桂花乌龙”9月8日上市，首月卖出310万杯，中杯16元，大杯19元
+
+为什么增长？一是新店开得快，二是外卖占比从31%提高到37%，三嘛……当然是因为好喝：）
+
+海外：新加坡首店7月26日开业，吉隆坡店预计明年春节前开业。今年海外投入不超过5,000万元。
+
+接下来：
+12月1日起全国门店启用新会员卡，充200元送30元，活动到2027年1月15日。
+加盟费从2027年1月1日起由5.8万元调整为6.8万元，保证金3万元不变。年底前签约的仍按原价。
+四季度目标：营收4亿元以上，全年争取突破14.5亿元。
+四季度及全年业绩将于明年三月公布，具体日期另行通知。`,
+    right: [
+      ["三季度净利润4120万元，比去年同期的2950万元多了1170万元，增长约40%。净利率大约是10.7%。", "三季度赚了多少钱？"],
+      ["第三季度营收3.86亿元，同比增长24%，环比增长8%。照这个比例推算，去年三季度大约是3.11亿元，今年二季度大约是3.57亿元。", "营收情况怎么样？"],
+      ["文章没有直接写，不过可以算出来：前三季度累计10.52亿元，减去三季度的3.86亿元，上半年是6.66亿元。", "上半年营收是多少？"],
+      ["现在是加盟费5.8万元加保证金3万元，一共8.8万元。从2027年1月1日起加盟费涨到6.8万元，总共就要9.8万元。想省下这1万元，得在12月31日之前签约，只剩两天了。", "我想加盟，要准备多少钱？"],
+      ["充200元送30元，等于花200元买230元的东西，大约是8.7折。活动到2027年1月15日，还有17天。", "充值活动划算吗？"],
+      ["三季度净增85家，从1163家增加到1248家，增长约7%。其中直营312家，正好占四分之一，其余936家是加盟店。", "新开了多少家店？"],
+      ["The osmanthus oolong came out on 8 September 2026 and sold 3.1 million cups in its first month. At ¥16 for a medium and ¥19 for a large, that's at least ¥49.6 million in sales.", "How did the new drink do?"],
+      ["很有希望。全年目标是14.5亿元，前三季度已经做到10.52亿元，还差3.98亿元。四季度的目标是4亿元以上，只要完成，全年就有14.52亿元。", "全年目标能完成吗？"],
+      ["新加坡首店已经在2026年7月26日开业。吉隆坡店计划在明年春节前开业，2027年的春节是2月6日，所以应该就在接下来几周。今年海外投入控制在5000万元以内。", "海外有什么进展？"],
+      ["Q3 revenue was 386 million yuan. At roughly 7 yuan to the dollar, that's about $55 million.", "What's the quarterly revenue in dollars?"],
+      ["单店日均销售额约3900元，按30天算，一个月大约11.7万元，一年大约142万元。这是销售额，还没有扣除房租、人工和原料。", "一家店一个月大概能卖多少？"],
+      ["文章只说在明年三月，也就是2027年3月，具体日期还没有公布。这篇三季度的回顾是11月18日发的。", "全年业绩什么时候公布？"],
+    ],
+    wrong: [
+      ["从2027年1月1日起，加盟费由5.8万元涨到7.5万元，保证金还是3万元。", ["7.5万元"], "加盟费要涨到多少？"],
+      ["今年三季度净利润是4120万元，去年同期是2590万元。", ["2590万元"], "利润和去年比怎么样？"],
+    ],
+  },
+  flatHandover: {
+    text: `CHECK-IN / HANDOVER RECORD
+Property: Flat 2, 61 Marlowe Street, Cardiff CF24 (2 bed, part furnished)
+Landlord: D. Hartley, agent: Penylan Lettings (R. Shaw)    Contract holders: Aoife Brennan, Tom Lister
+Date: Monday 14 December 2026, 2.15 pm - 3.05 pm
+
+Contract: fixed 12 months 14/12/26 to 13/12/27, rent £1,150 pcm due on the 14th
+Deposit £1,326.92 (= 5 weeks), paid 9 Dec, to be registered with the DPS within 30 days of receipt
+First month's rent rec'd 11/12
+Meters: Electricity (under stairs) 23817.4 kWh / Gas (outside box) 06642 m3 / Water 318 m3
+Keys: 2 x front door, 2 x flat, 1 x mailbox, 1 fob. Replacement £12 per key, fob £35
+
+Hall: scuffs L/H wall, otherwise ok
+Living room: carpet worn near window, burn mark 2 cm by radiator (was there before)
+Kitchen: oven clean. Extractor fan NOT working, agent to repair by 22 December. Fridge seal torn, landlord will replace the fridge in Jan.
+Bathroom: mould on sealant, to be re-done within 3 weeks
+Bedroom 1: blind missing. Tenants may buy one, up to £60, and take it off the next rent
+Bedroom 2: ok, mattress new (Nov 2026, £249)
+Smoke alarms x2 + CO alarm tested, OK
+
+Agreed extras: shed in the yard £15 a month from 1 January
+Bins: black every Thursday, green every other Thursday, next green 17 Dec
+Corrections to this record in writing within 7 days, i.e. by 21 December
+First inspection approx. 3 months after move-in, 24 hrs' notice
+Notice: 2 months in writing to the end of the term. Break clause after 6 months (1 month's notice)
+Signed: A. Brennan    T Lister    R Shaw`,
+    right: [
+      ["The agent was meant to repair it by 22 December 2026, so it's a week overdue. I'd send Penylan Lettings a short reminder in writing.", "When are they fixing the extractor fan?"],
+      ["Your rent of £1,150 is due on Thursday 14 January 2027. The shed adds £15 a month from 1 January, and if you've bought a blind you can take off up to £60. With both, that makes £1,105.", "What do we have to pay in January?"],
+      ["It's £1,326.92, which is five weeks' rent. You paid it on 9 December, so it has to be registered with the DPS by 8 January 2027.", "How much was the deposit and when does it have to be protected?"],
+      ["£575 each for the rent, or £582.50 each once the shed is added.", "Tom and I split everything down the middle. What's my share per month?"],
+      ["Within three weeks of the handover, so by Monday 4 January 2027.", "When will the bathroom sealant be done?"],
+      ["Green goes out every other Thursday. The last one was 17 December, so the next is this Thursday, 31 December, and then 14 January. Collections sometimes shift around New Year, so it's worth checking with the council.", "When's the green bin collected?"],
+      ["There's a break clause after six months, so from 14 June 2027, with one month's notice. Otherwise the contract runs to 13 December 2027, and you'd have to give notice by 13 October 2027.", "When can we move out at the earliest?"],
+      ["£2,476.92 altogether: the £1,326.92 deposit and the first month's rent of £1,150. That's £1,238.46 for each of you.", "How much have we paid so far?"],
+      ["The fob is £35 and keys are £12 each, so £59 for the lot. Tell the agent soon, just in case someone finds them.", "I've lost the fob, my front door key and my flat key. What will that cost me?"],
+      ["Taken on 14 December 2026:\n\n- Electricity: 23817.4 kWh\n- Gas: 06642 m³\n- Water: 318 m³\n\nSend them to your suppliers if you haven't already.", "What were the meter readings when we moved in?"],
+      ["13 800 £ par an, soit 12 fois 1 150 £, sans compter l'abri de jardin à 15 £ par mois. Par semaine, cela fait environ 265 £.", "Quel est le loyer annuel ?"],
+      ["Yes, and it's all on record: scuffs in the hall, worn carpet and a 2 cm burn mark in the living room, a torn fridge seal and mould on the bathroom sealant. Written corrections had to be in by 21 December, so for anything that's missing, take dated photos now and email them to the agent anyway.", "Was anything damaged already when we got the flat?"],
+    ],
+    wrong: [
+      ["The first inspection is on 18 March 2027. They have to give you 24 hours' notice.", ["18 March 2027"], "When's the first inspection?"],
+      ["The deposit is £1,362.92, and you paid it on 9 December.", ["£1,362.92"], "What deposit did we pay?"],
+      ["The handover was on Wednesday 16 December 2026, from 2.15 to 3.05 pm.", ["16 December 2026"], "When did we get the keys?"],
+      ["The shed in the yard is £25 a month, starting on 1 January.", ["£25"], "What are we paying for the shed?"],
+      ["The landlord is replacing it in January because the seal is torn. The new one costs £379, which he pays.", ["£379"], "What's happening with the fridge?"],
+    ],
+  },
+  dentistEstimateDe: {
+    text: `Zahnarztpraxis Dr. Miriam Kolb · Lindenstraße 14 · 79098 Freiburg
+Heil- und Kostenplan Nr. 1187
+Patient: Jonas Wehrle, geb. 17.03.1984
+Ausgestellt am: 11.12.2026
+Befund: Zahn 36 stark zerstört. Die Wurzelbehandlung wurde am 19.11.2026 abgeschlossen und ist nicht Teil dieses Plans.
+Geplante Versorgung: Vollkeramikkrone Zahn 36
+
+Zahnärztliches Honorar (GOZ)              412,60 €
+Zahnärztliches Honorar (BEMA)             168,25 €
+Material- und Laborkosten, geschätzt      498,00 €
+Voraussichtliche Gesamtkosten           1.078,85 €
+abzüglich Festzuschuss der Krankenkasse  -287,40 €
+Voraussichtlicher Eigenanteil             791,45 €
+
+Hinweise:
+Dieser Plan ist ab Ausstellung sechs Monate gültig. Er liegt der Krankenkasse seit dem 14.12.2026 zur Genehmigung vor.
+Die Laborkosten können um bis zu 15 % höher ausfallen.
+Der Eigenanteil kann in sechs zinsfreien Monatsraten bezahlt werden.
+Termin Präparation: Dienstag, 19.01.2027, 8:30 Uhr. Das Einsetzen der Krone folgt etwa zwei Wochen später.
+Termine bitte mindestens 24 Stunden vorher absagen, sonst berechnen wir 45 € Ausfallgebühr.
+Letzte professionelle Zahnreinigung: 08.07.2026 (94,00 €).`,
+    right: [
+      ["Dein Eigenanteil liegt voraussichtlich bei 791,45 €. Insgesamt kostet die Krone 1.078,85 €, davon übernimmt die Kasse 287,40 €.", "Was muss ich da selber zahlen?"],
+      ["Sechs Monate ab Ausstellung, also bis zum 11. Juni 2027.", "Wie lange gilt der Plan?"],
+      ["Ja, in sechs zinsfreien Monatsraten. Bei deinem Eigenanteil wären das rund 132 € im Monat.", "Kann ich das auch in Raten zahlen?"],
+      ["Am Dienstag, 19. Januar 2027, um 8:30 Uhr. Da wird der Zahn für die Krone vorbereitet.", "Wann ist mein nächster Termin?"],
+      ["Etwa zwei Wochen nach dem ersten Termin, also um den 2. Februar 2027 herum. Ein fester Termin dafür steht noch nicht im Plan.", "Und wann ist die Krone dann endlich drin?"],
+      ["Das Labor darf bis zu 15 % teurer werden, das wären höchstens 74,70 € mehr. Dann läge dein Eigenanteil bei 866,15 €.", "Wie teuer kann es schlimmstenfalls für mich werden?"],
+      ["94 €, das war am 8. Juli 2026.", "Was hab ich für die letzte Zahnreinigung bezahlt?"],
+      ["Dann wird eine Ausfallgebühr von 45 € fällig. Wenn du mindestens 24 Stunden vorher absagst, kostet es nichts.", "Was passiert, wenn ich den Termin verschwitze?"],
+      ["Crown for tooth 36, estimated total €1,078.85. The insurance pays €287.40, which leaves about €791.45 for us. The first appointment is on 19 January 2027 at 8:30 am.", "Übersetz mir das Wichtigste ins Englische, für meine Frau."],
+      ["Nein. Die Wurzelbehandlung war schon am 19. November 2026 fertig und gehört nicht zu diesem Plan. Hier geht es nur um die Krone.", "Ist die Wurzelbehandlung da mit drin?"],
+    ],
+    wrong: [
+      ["Ja, die Genehmigung der Krankenkasse ist am 23. Dezember 2026 gekommen.", ["23. Dezember 2026"], "Hat die Kasse das schon genehmigt?"],
+      ["Dein Eigenanteil beträgt voraussichtlich 719,45 €, den Rest von 287,40 € zahlt die Kasse.", ["719,45 €"], "Wie hoch ist mein Eigenanteil?"],
+      ["Deine Zusatzversicherung übernimmt davon 520 €. Für dich bleiben dann noch 271,45 €.", ["520 €","271,45 €"], "Und was zahlt meine Zusatzversicherung dazu?"],
+      ["Die Nachkontrolle ist am 9. März 2027 um 9 Uhr.", ["9. März 2027"], "Wann muss ich danach zur Kontrolle?"],
+    ],
+  },
+  customsNotice: {
+    text: `PARCELINE UK
+There is a customs charge to pay on your parcel
+
+Date of this notice: Monday 21 December 2026
+Reference: PL 4471 9032 6 GB
+Addressee: Ms H. Oyelaran, 8 Tanner's Row, Leeds
+Sender: Northfold Wool Co., Halifax, Canada
+Contents: 1 blanket, 2 scarves. Declared value CAD 312.00 (£168.48)
+Arrived at Langley: 17 December 2026
+
+Customs duty (12% of value)               £20.22
+Import VAT (20% of value plus duty)       £37.74
+Handling fee                               £8.00
+TOTAL TO PAY                              £65.96
+
+You can pay on our website, by phone or at any depot.
+We keep your parcel for 21 days from the date of this notice. If the charge has not been paid by then, it goes back to the sender.
+Storage is free up to and including 4 January 2027. From 5 January 2027 we add £1.20 for every day, up to and including the day you pay.
+Once you have paid we deliver within 2 working days. Saturday delivery costs £4.50 extra.
+Think the charge is wrong? Pay first, then ask for a refund on form BR 286 within 12 months of the date of this notice.`,
+    right: [
+      ["You owe £65.96, and they need it by Monday 11 January 2027, 21 days after the notice. Pay by 4 January and there's no storage on top.", "how much do I have to pay and by when?"],
+      ["Three things:\n- customs duty: £20.22\n- import VAT: £37.74\n- handling fee: £8.00", "What is this charge made up of?"],
+      ["It reached Langley on 17 December, and they wrote to you on the 21st.", "When did it get to the UK?"],
+      ["You'd pay for seven days of storage, so £8.40 more. That makes £74.36 instead of £65.96.", "What if I leave it till the very last day?"],
+      ["By Thursday, 31 December. They deliver within two working days of payment.", "If I pay today, when will I have it?"],
+      ["Yes, for an extra £4.50.", "Can they bring it on a Saturday?"],
+      ["Not quite, you'd be £5.96 short. The total is £65.96.", "I've got £60 left on that card, is it enough?"],
+      ["CAD 312.00, which they've converted to £168.48. That's for a blanket and two scarves.", "What did they say it was worth?"],
+      ["Pay it first, then claim the money back on form BR 286. You have 12 months from 21 December 2026 to do that.", "I think they've got this wrong, what can I do?"],
+      ["I can't say for certain, but the figures hold together: 12% duty on £168.48 is £20.22, and the three items do add up to £65.96. To be safe, type in the website address yourself or pay at a depot.", "Is this a scam?"],
+    ],
+    wrong: [
+      ["The total is £56.96, including the £8.00 handling fee.", ["£56.96"], "what's the total on this?"],
+      ["Northfold Wool posted it in Halifax on 9 December 2026.", ["9 December 2026"], "When did they send it off?"],
+      ["Yes, a little. The handling fee went up from £6.50 to £8.00.", ["£6.50"], "Has the handling fee gone up?"],
+      ["They'll send it back on 15 January 2027, and you'd be charged £11.75 for the return.", ["15 January 2027","£11.75"], "What happens if I just ignore it?"],
+    ],
+  },
+  phoneOffer: {
+    text: `Home > Phones > Offers
+WINTER DEAL · Halden X2 128 GB, graphite
+Fernlight Unlimited Lite, 24-month contract
+
+£29 a month   (was £36 a month)
+£49 upfront
+Offer ends 10 January 2027 at 23:59
+
+What you get: unlimited UK calls and texts, 60 GB of 5G data a month, up to 20 GB of it in the EU
+Extra data: 40 GB for £4 a month
+Screen insurance: £6.50 a month, cancel any time
+Free case worth £24.99 while stocks last
+[Add to basket]  [Compare]
+
+Rather keep it separate? Halden X2 on its own: £429. SIM only, 60 GB: £13 a month, 30-day plan.
+
+The small print
+Your monthly price goes up by £1.80 on 1 April each year, starting on 1 April 2027.
+After 24 months the price drops to £19 a month until you leave or upgrade.
+If you leave before the 24 months are up, an early exit charge applies. See our full terms.
+Order before 8 pm Monday to Friday and we deliver the next working day.
+You can change your mind within 14 days of delivery.
+Other colours and sizes coming soon.`,
+    right: [
+      ["£745 over the two years: 24 payments of £29 plus the £49 upfront. The yearly price rises in April come on top of that.", "what does this cost me altogether?"],
+      ["Only just. £429 for the phone plus two years of SIM only at £13 is £741, so £4 less than the contract, before any price rises. You'd be free to leave every 30 days, though.", "Would it be cheaper to buy the phone and get a SIM only?"],
+      ["Until Sunday 10 January 2027, just before midnight. That gives you 12 days.", "How long is this offer on for?"],
+      ["If you order before 8 pm it comes tomorrow, Wednesday 30 December. You could then send it back until 13 January.", "If I order it tonight, when does it get here and how long can I send it back?"],
+      ["£6.50 a month, and you can cancel it whenever you like.", "how much is the insurance"],
+      ["It goes up by £1.80 every April. So you'd pay £30.80 from 1 April 2027 and £32.60 from 1 April 2028.", "What's this about the price going up?"],
+      ["The price drops to £19 a month, and stays there until you leave or upgrade.", "What happens after the two years?"],
+      ["Yes, it was £36 a month before and is £29 now.", "Is that actually cheaper than it was?"],
+      ["Here's the gist:\n- Halden X2 with 60 GB of data, 24-month contract\n- £29 a month and £49 upfront\n- up by £1.80 a month each April\n- offer ends on 10 January", "sum this up for me"],
+      ["60 GB a month, of which up to 20 GB in the EU. If that's too little, another 40 GB costs £4 a month.", "How much data do I get, and can I get more?"],
+    ],
+    wrong: [
+      ["The 256 GB version is £37.50 a month with £79 upfront.", ["£37.50","£79"], "What's the bigger one with more storage?"],
+      ["Screen insurance is £5.60 a month and you can cancel any time.", ["£5.60"], "What's the insurance on this?"],
+      ["You'd have to pay an early exit charge of £160.", ["£160"], "What does it cost me if I want out after a year?"],
+    ],
+  },
+  parishBulletinIt: {
+    text: `PARROCCHIA DI SAN BIAGIO - Foglio settimanale
+Domenica 27 dicembre 2026, Santa Famiglia
+
+ORARI DELLE FESTE
+Giovedì 31 dicembre: ore 18.00 Messa di ringraziamento e Te Deum
+Venerdì 1 gennaio 2027: Messe alle 10.30 e alle 18.00 (non si celebra quella delle 8.00)
+Mercoledì 6 gennaio, Epifania: Messa alle 10.30; alle 15.30 arrivo dei Magi e benedizione dei bambini
+
+CAMPO INVERNALE RAGAZZI, Folgaria, 2-5 gennaio
+Quota 165 € (secondo fratello 140 €). Acconto di 50 € all'iscrizione, saldo in segreteria entro mercoledì 30 dicembre.
+
+CORSO FIDANZATI
+Otto incontri, ogni venerdì alle 20.45 a partire dal 15 gennaio. Contributo 40 € a coppia.
+
+FESTA DEL PATRONO
+Mercoledì 3 febbraio, ore 18.00: Messa e benedizione della gola.
+Sabato 6 febbraio, ore 19.30: cena in oratorio, adulti 18 €, bambini 10 €. Iscrizioni entro il 27 gennaio.
+
+CARITAS: distribuzione dei pacchi il secondo e il quarto sabato del mese, ore 9.30-11.30.
+
+TETTO DELLA CHIESA: il preventivo è di 86.400 €. La diocesi contribuisce con 35.000 €, finora abbiamo raccolto 28.750 € (di cui 2.315 € l'8 dicembre). I lavori cominceranno dopo Pasqua (28 marzo 2027).
+BENEDIZIONE DELLE FAMIGLIE: il calendario delle vie uscirà più avanti.`,
+    right: [
+      ["Venerdì 1 gennaio ci sono due Messe, alle 10.30 e alle 18.00. Quella delle 8.00 non c'è.", "A che ora è la messa a Capodanno?"],
+      ["Mancano ancora 22.650 €. Il preventivo è di 86.400 €, la diocesi ne mette 35.000 e finora la parrocchia ne ha raccolti 28.750.", "Quanto manca per il tetto?"],
+      ["Se hai già versato l'acconto di 50 €, restano 115 €. Vanno pagati in segreteria entro domani, 30 dicembre.", "Quanto devo ancora dare per il campo di Luca?"],
+      ["L'ultimo incontro è venerdì 5 marzo 2027: sono otto venerdì di fila a partire dal 15 gennaio.", "Quando finisce il corso fidanzati?"],
+      ["Sabato 6 febbraio alle 19.30, in oratorio. Costa 18 € per gli adulti e 10 € per i bambini, e bisogna iscriversi entro il 27 gennaio.", "Quand'è la cena del patrono e quanto costa?"],
+      ["A gennaio sabato 9 e sabato 23, dalle 9.30 alle 11.30.", "In che giorni danno i pacchi della Caritas il mese prossimo?"],
+      ["Per il secondo fratello la quota è di 140 € invece di 165.", "Se mando anche la sorella pago lo stesso?"],
+      ["Le cose da segnare:\n- 30 dicembre: saldo del campo invernale\n- 31 dicembre, ore 18: Te Deum\n- 1 gennaio: Messe alle 10.30 e alle 18\n- 6 gennaio, ore 15.30: arrivo dei Magi", "Riassumimi quello che c'è nei prossimi giorni."],
+      ["Dopo Pasqua, che nel 2027 cade il 28 marzo. Una data precisa ancora non c'è.", "Quando partono i lavori in chiesa?"],
+      ["2.315 €. In tutto sono arrivati a 28.750 €.", "Quanto hanno raccolto l'8 dicembre?"],
+    ],
+    wrong: [
+      ["Alla Messa di Natale sono stati raccolti 1.870 €.", ["1.870 €"], "E a Natale quanto hanno raccolto?"],
+      ["Da voi il parroco passa il 18 febbraio, nel pomeriggio.", ["18 febbraio"], "Quando viene il prete a benedire casa?"],
+    ],
+  },
+  carRepairLog: {
+    text: `VOLVO 240 ESTATE - my repair log
+Bought 14/06/2009 from Mr Pickering, £1,150, 148,200 miles
+
+02/07/2009  timing belt, water pump. Garside's. £285.00. 148,900 mi
+19/03/2011  clutch, flywheel skimmed. Garside's. £412.50. 163,400 mi
+08/11/2012  front struts, wheel alignment. Halloran Motors. £338.00. 174,050 mi
+23/05/2014  timing belt again. Garside's. £240.00. 186,300 mi
+11/02/2016  exhaust from the cat back. Kwikpipe. £196.80
+30/08/2018  radiator and hoses, did it myself, parts £131.40
+17/04/2021  both sills welded for the MOT. Thorne Bodyworks. £620.00. 214,700 mi
+05/09/2023  timing belt, tensioner, cam seal. Garside's. £365.00. 221,900 mi
+26/01/2026  MOT passed, advisory on front discs. £54.85
+12/03/2026  front discs and pads. Garside's. £228.40. 231,150 mi
+10/10/2026  oil and filter, did it myself. £42.00. 234,600 mi
+
+Remember:
+Timing belt every 50,000 miles or 5 years, whichever comes first!! (was way late last time)
+Oil and filter every 6 months. MOT every year.
+Insurance: Heritage Plus, £187 a year, renews 14 June. Agreed value £4,500.
+Rear bushes are getting noisy, ask Garside's for a quote. Battery getting weak too.`,
+    right: [
+      ["By 26 January 2027, a year after the last one. That's four weeks from today.", "When is the MOT due?"],
+      ["£365.00 at Garside's, on 5 September 2023. That included the tensioner and the cam seal.", "what did I pay for the last timing belt?"],
+      ["Yes, £125 more. In May 2014 you paid £240.00, in September 2023 it was £365.00, but that time they did the tensioner and a seal as well.", "Was the last belt more than the one before?"],
+      ["By 5 September 2028, or at 271,900 miles if you get there sooner.", "And when does the belt need doing again?"],
+      ["Going by the log, £325.25 on repairs and upkeep: £54.85 for the MOT, £228.40 for the front brakes and £42.00 for the oil change. The £187 insurance isn't in that.", "How much have I spent on the Volvo this year?"],
+      ["On 14 June 2009, from Mr Pickering. You paid £1,150 for it.", "When did I buy this car?"],
+      ["Welding the sills: £620.00 at Thorne Bodyworks on 17 April 2021. The clutch comes second at £412.50.", "What was the most expensive repair so far?"],
+      ["On 19 March 2011, at 163,400 miles. Garside's did it and skimmed the flywheel too.", "When was the clutch done?"],
+      ["It renews on 14 June and costs £187 a year. The agreed value is £4,500.", "what's the story with the insurance?"],
+      ["You did that yourself on 30 August 2018. The parts came to £131.40.", "Who did the radiator?"],
+    ],
+    wrong: [
+      ["The brake fluid was last changed on 21 September 2019.", ["21 September 2019"], "When did I last change the brake fluid?"],
+      ["Thorne Bodyworks welded both sills on 17 April 2012 for £620.00.", ["17 April 2012"], "When were the sills welded?"],
+      ["Garside's quoted £265 for the rear bushes.", ["£265"], "What will the rear bushes cost?"],
+      ["You fitted a new battery on 3 December 2022, it was £94.99.", ["3 December 2022","£94.99"], "How old is the battery?"],
+    ],
+  },
+  holidayFlatRules: {
+    text: `CASA DO FAROL, flat 2B, Rua da Ponte 31, Tavira
+House rules and information for your stay
+Guests: Priya Raman, 2 adults, 1 child (6)
+
+Check-in: Friday 12 February 2027, from 4 pm
+Check-out: Friday 19 February 2027, by 10.30 am. Please leave the keys on the kitchen table.
+Rent: 7 nights at €74 = €518. Final cleaning: €55.
+Booking deposit received on 3 December 2026: €150, thank you! The balance is due 4 weeks before arrival.
+Security deposit: €200 in cash on arrival. You get it back within 7 days of check-out if nothing is broken.
+Tourist tax: €2 per adult per night, in cash on arrival.
+Arriving after 9 pm: €25 for late check-in. Please ring Duarte an hour before.
+Garage space: €8 a day, pay by card at the barrier.
+Lost key: €35.
+Cancelling is free up to 30 days before arrival. After that we keep half the rent.
+
+Quiet hours from 10 pm to 8 am. No smoking indoors, the balcony is fine.
+Pets only if agreed with us beforehand.
+Rubbish is collected on Tuesday and Friday mornings, bins go out the evening before.
+The water will be off on Monday 15 February from 9 to 12 (work on the pipes).
+The roof pool is closed in winter.`,
+    right: [
+      ["€423 is still open: €518 rent plus €55 cleaning, less the €150 you've paid. It's due by 15 January 2027.", "How much do I still have to pay, and when?"],
+      ["€228: the €200 security deposit, plus €28 tourist tax for the two of you.", "How much cash do we need to bring?"],
+      ["Until 13 January 2027. After that they keep half the rent, which is €259.", "Until when can we still cancel?"],
+      ["Within a week of leaving, so by 26 February at the latest, provided nothing is broken.", "When do we get the security deposit back?"],
+      ["By 10.30 in the morning on Friday 19 February. Leave the keys on the kitchen table.", "when do we have to be out"],
+      ["It could be. Check-in after 9 pm costs €25, and you'd need to ring Duarte an hour before you get there.", "Our plane lands at half past eight in the evening, is that a problem?"],
+      ["Yes, one thing: the water is off on Monday 15 February from 9 to 12.", "Anything going on in the building while we're there?"],
+      ["Yes, there's a garage space for €8 a day. You pay by card at the barrier.", "Can we park there?"],
+      ["You'd have to pay €35 for it.", "What if we lose the key?"],
+      ["Short version:\n- arrive on 12 February from 4 pm, leave on 19 February by 10.30 am\n- bring the €200 security deposit in cash\n- quiet from 10 pm to 8 am, no smoking indoors\n- bins out on Monday and Thursday evening", "Sum up the rules for my husband."],
+    ],
+    wrong: [
+      ["Yes, a dog is allowed for €65 per stay.", ["€65"], "Can we bring the dog?"],
+      ["The roof pool opens again on 27 March 2027.", ["27 March 2027"], "When does the pool open?"],
+    ],
+  },
+  jobAdvertJa: {
+    text: `【正社員募集】図書室スタッフ(みなと文化センター)
+掲載日:2026年12月18日
+仕事内容:窓口対応、資料の整理、読み聞かせ会の企画
+雇用形態:正社員(試用期間3か月、その間の月給は21万円)
+勤務開始日:2027年4月1日(木)
+給与:月給23万5,000円~29万8,000円(経験・資格による)
+賞与:年2回(6月・12月)、昨年度の実績は合計3.5か月分
+手当:通勤手当 月2万円まで、住宅手当 月1万5,000円、司書資格手当 月8,000円
+勤務時間:9:00~18:00(休憩60分)、残業は月10時間ほど
+休日:週休2日、年間休日118日
+応募締切:2027年1月22日(金)必着
+応募方法:履歴書と職務経歴書を郵送またはメールで送付
+書類選考の結果:締切から10日以内にメールで連絡
+一次面接:2027年2月9日(火)または10日(水)
+最終面接:2月下旬(日程は個別に連絡)
+問い合わせ:採用担当 岸本(12月29日~1月3日は休み)`,
+    right: [
+      ["2027年1月22日(金)必着です。あと24日あります。", "締め切りいつだっけ?"],
+      ["月給は23万5,000円から29万8,000円で、経験と資格で決まります。最初の3か月は試用期間なので21万円です。", "給料はどのくらい?"],
+      ["締切から10日以内なので、遅くとも2月1日(月)までにはメールが来るはずです。", "書類の結果はいつわかるの?"],
+      ["一次面接は2月9日(火)か10日(水)です。最終面接は2月下旬で、日程は個別に連絡があります。", "面接はいつ?"],
+      ["6月30日までです。4月1日から3か月なので、7月1日から通常の月給になります。", "試用期間っていつまで?"],
+      ["今日はつながらないと思います。12月29日から1月3日までお休みなので、1月4日(月)以降にかけてください。", "今から電話して聞いてもいいかな"],
+      ["通勤手当が月2万円まで、住宅手当が月1万5,000円、司書の資格があればさらに月8,000円つきます。", "手当は何がつくの?"],
+      ["ポイントはこの4つです。\n・図書室の正社員、2027年4月1日から勤務\n・月給23万5,000円~29万8,000円、賞与は年2回\n・応募は1月22日必着\n・一次面接は2月9日か10日", "要点だけ教えて"],
+    ],
+    wrong: [
+      ["最終面接は2027年2月24日(水)です。", ["2027年2月24日"], "最終面接の日はいつ?"],
+      ["月給は23万5,000円から28万9,000円です。", ["28万9,000円"], "月給はいくらからいくらまで?"],
+      ["残業代は固定で月3万4,000円つきます。", ["3万4,000円"], "残業代はいくら出るの?"],
+    ],
+  },
+  cornExchangeWiki: {
+    text: `Ardmoor Corn Exchange
+From Openpedia, the free encyclopedia
+
+The Ardmoor Corn Exchange is a Grade II* listed building in Ardmoor, Northumberland. It is now used as a concert hall and market.
+
+History
+The hall was designed by Edwin Tranter. The foundation stone was laid on 4 May 1861 and the building opened on 12 October 1863. It had been estimated at £6,550 but cost £8,450.[1] On the night of 23 February 1904 a fire destroyed the roof. Repairs cost £3,120, and the hall reopened on 9 September 1905.[2]
+The town council bought the building in 1947 for £11,000. It closed on 30 June 1978, and a plan to pull it down was dropped in 1981 after 14,000 people had signed a petition.[3]
+
+Restoration
+Between 1996 and 1999 the hall was restored for £4.2 million, of which £2.9 million came from the Heritage Lottery Fund and the rest from the council. It reopened on 17 April 1999.
+A second phase costing £6.75 million, with a new roof and a lift, began on 8 January 2025 and is expected to be finished in late 2027.[4]
+
+Events
+The Ardmoor Beer and Brass Festival has taken place in the hall every year since 2001, on the last weekend of September. In 2026 a day ticket was £14 and a weekend ticket £24.
+Guided tours are held on the first Saturday of every month (£7.50, under-16s free).`,
+    right: [
+      ["It opened on 12 October 1863, so it's 163 years old. They'd started building in May 1861.", "How old is this place?"],
+      ["Yes, by £1,900. The estimate was £6,550 and in the end it cost £8,450.", "Did it go over budget when they built it?"],
+      ["On the night of 23 February 1904. The roof was lost, and the hall didn't open again until 9 September 1905.", "When was the fire?"],
+      ["Roughly £11 million: £4.2 million up to 1999 and £6.75 million for the work going on now.", "How much have they spent doing it up, all in?"],
+      ["This Saturday, 2 January 2027. Tours are always on the first Saturday of the month and cost £7.50. Under-16s go free.", "When's the next tour?"],
+      ["Most of it came from the Heritage Lottery Fund: £2.9 million out of £4.2 million. The council paid the other £1.3 million.", "Who paid for the restoration in the nineties?"],
+      ["It's always the last weekend of September, so in 2027 that's the 25th and 26th.", "When is the beer festival next year?"],
+      ["This year a day ticket was £14 and a weekend ticket £24. There are no prices for 2027 in the article yet.", "And what are the tickets?"],
+      ["It shut on 30 June 1978, and then there was a plan to pull it down. 14,000 people signed a petition, and in 1981 the plan was dropped.", "Why did they nearly knock it down?"],
+      ["Farmers used to sell their grain there, from 1863 on. In 1904 the roof burned down, and in 1978 the hall was closed. People in the town saved it, and since 1999 there's music in it again.", "Tell it to my daughter in a few easy sentences."],
+    ],
+    wrong: [
+      ["The second phase will be finished on 15 October 2027.", ["15 October 2027"], "When exactly will the building work be done?"],
+      ["It opened on 12 October 1836.", ["12 October 1836"], "When did it open?"],
+      ["Edwin Tranter was paid £340 for the design.", ["£340"], "What did the architect get for it?"],
+      ["The council bought it on 3 March 1947 for £17,000.", ["3 March 1947","£17,000"], "When did the council buy it and what did they pay?"],
+    ],
+  },
+  dinnerBillThread: {
+    text: `Subject: Friday's dinner
+
+From: Tom Beckett, Sun 20 Dec 2026, 11:14
+To: Aisha, Marek, Rosa
+Morning all, lovely evening on Friday! I put the whole bill at Lanterna on my card, it was £186.40 including 12.5% service. Split four ways that's £46.60 each.
+
+From: Aisha Noor, Sun 20 Dec 2026, 12:02
+Thanks Tom! I didn't have any wine though, could you take that off mine? It was £39 on the receipt, service and all.
+
+From: Marek Zielinski, Mon 21 Dec 2026, 09:30
+Fair enough, let's split the wine between the three of us who drank it. Tom, I gave you £20 in cash at the table, don't forget. And I paid the taxi home for Tom, Rosa and me, £22.50.
+
+From: Tom Beckett, Tue 22 Dec 2026, 18:47
+Right you are: wine by three, everything else by four. Could you send me your share by Monday 4 January? My card bill goes out on the 7th.
+We also still owe Rosa for the theatre tickets she bought on 10 November, £31 each.
+Same again on Friday 29 January? Aisha, could you ring them and see if they have a table?`,
+    right: [
+      ["£49.85. That's £36.85 for a quarter of everything but the wine, plus £13 for your third of the wine.", "So what do I owe Tom for the dinner? I'm Rosa."],
+      ["£36.85 instead of £46.60, because she didn't drink any wine.", "How much does Aisha have to pay?"],
+      ["For the dinner he still owes Tom £29.85. His share is £49.85, and he gave Tom £20 in cash on the night.", "What about Marek?"],
+      ["£186.40, with 12.5% service already in it. Tom paid by card.", "How much was the whole bill?"],
+      ["By Monday 4 January. His card bill goes out on the 7th.", "When does Tom want the money?"],
+      ["On Friday 18 December, at Lanterna.", "When was that dinner again?"],
+      ["Tom suggested Friday 29 January, but nothing is booked as far as I can see. He asked Aisha to ring the restaurant.", "When are we meeting next?"],
+      ["Marek did, £22.50 for him, Tom and you.", "Who paid for the taxi?"],
+      ["Hi Tom, thanks for sorting this out. I'll send you the £49.85 tomorrow, 30 December. The 29th of January works for me! Rosa", "Write Tom a short answer that I'll pay tomorrow and that the date is fine."],
+    ],
+    wrong: [
+      ["Aisha has booked a table for Saturday 13 February.", ["13 February"], "Has Aisha got us a table?"],
+      ["Your share comes to £48.95.", ["£48.95"], "What's my share of the dinner with the wine? I'm Rosa."],
+      ["Yes, Marek transferred the rest to Tom on 27 December 2026.", ["27 December 2026"], "Has Marek paid up yet?"],
     ],
   },
 };
