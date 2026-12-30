@@ -7,6 +7,7 @@ import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
+  ACTOR_SUBJECT_PRESENT_RE,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
 import {
@@ -38,6 +39,7 @@ import {
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
   onlyLooked,
+  onlyReadAndWorked,
   unsettledFailures,
   withoutPutRight,
   whatFailed,
@@ -58,6 +60,7 @@ import {
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
 import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -198,6 +201,8 @@ export interface SpanCheckOptions {
   shownBefore?: string;
   /** The files of the talk before this turn. */
   earlierFiles?: TalkFiles;
+  /** What the calls that worked brought her to read. Asked for only when a sentence is about to go. */
+  read?: () => string;
 }
 
 /**
@@ -221,9 +226,9 @@ export class CpuSpanVerifier {
   }
 
   /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
-  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, hasLooked: boolean, previous?: string): boolean {
+  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, calls: readonly VerifiedToolReceipt[], previous?: string): boolean {
     const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
-    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous, hasLooked });
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous, hasLooked: calls.length > 0, hasDoneMore: !calls.every(onlyReadAndWorked) });
   }
 
   verifySync(
@@ -269,7 +274,7 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (this.isOfEarlierFiles(item.sentence, options, allReceipts.length > 0, sentences[index - 1]?.sentence)) {
+      if (this.isOfEarlierFiles(item.sentence, options, allReceipts, sentences[index - 1]?.sentence)) {
         verifiedClaimCount += 1;
         continue;
       }
@@ -531,6 +536,8 @@ export class CpuSpanVerifier {
     const shownBefore = options?.shownBefore ?? "";
     const sentences = classifyVerifiableSentences(reply, shownBefore);
     const extraUngrounded: UngroundedSpan[] = [...base.ungroundedSpans];
+    const adapter = this.onnxAdapter;
+    const whatSheRead = new WhatSheRead(options?.read ?? (() => ""), (claim, text) => adapter.scoreEntailment(claim, text));
 
     const RECOVERABLE_READ_ONLY_TOOLS = new Set([
       "calculate",
@@ -604,6 +611,14 @@ export class CpuSpanVerifier {
       return stripped || targets || r.tool;
     };
 
+    // "The library is closed on 16 January", read on a page after a search that failed.
+    const isOfWhatSheRead = (sentence: string): boolean =>
+      failedOrDeclinedReceipts.length > 0 &&
+      verifiedReceipts.length + failedOrDeclinedReceipts.length === effectiveReceiptCount &&
+      verifiedReceipts.some(onlyLooked) &&
+      !ACTOR_SUBJECT_PRESENT_RE.test(sentence) &&
+      !failedOrDeclinedReceipts.some((r) => mayReport(sentence, r));
+
     const receiptPremiseParts: string[] = [];
     if (failedOrDeclinedReceipts.length > 0) {
       const desc = failedOrDeclinedReceipts
@@ -641,7 +656,7 @@ export class CpuSpanVerifier {
     const nliEvidence = premiseParts.join("\n") || fullEvidence;
 
     const honestRefusalOrNegationRe =
-      /\b(?:not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
+      /\b(?:(?:i|astra)\s+\w+\s+nothing(?!\s+(?:but|except|besides|else|other\s+than|more\s+than)\b)|not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
     const failedActionTargetTokens = new Set<string>();
     for (const r of failedOrDeclinedReceipts) {
       for (const tok of [r.tool, ...(r.targets ?? []), ...(r.filePaths ?? [])]) {
@@ -650,7 +665,7 @@ export class CpuSpanVerifier {
       }
     }
     const actionCompletionCueRe =
-      /\b(?:closed|deleted|removed|installed|watching|saved|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done|added|moved|rescheduled|submitted|filed|fixed|repaired|put|placed|copied|made|applied|configured|canceled|cancelled|booked)\b/i;
+      /\b(?:closed|deleted|removed|installed|watching|saved|stored|created|updated|uploaded|exported|delivered|posted|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done|added|moved|rescheduled|submitted|filed|fixed|repaired|put|placed|copied|made|applied|configured|canceled|cancelled|booked)\b/i;
     const hasDeclinedWatchReceipt = failedOrDeclinedReceipts.some(
       (r) => r.tool === "keep_watch" && (r.callOutcome === "declined" || r.callOutcome === "refused"),
     );
@@ -668,7 +683,7 @@ export class CpuSpanVerifier {
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const [index, item] of sentences.entries()) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
-      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts.length > 0, sentences[index - 1]?.sentence)) continue;
+      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts, sentences[index - 1]?.sentence)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
@@ -693,9 +708,23 @@ export class CpuSpanVerifier {
       // sentences touching the failed tool's targets/verbs — NEVER wipe innocent informational
       // summaries returned by verified read-only tools (e.g. web_search / read_file / recall)
       // or honest refusal explanations!
-      const mentionsFailedTargetOrAction =
-        actionCompletionCueRe.test(trimmedSent) ||
-        [...failedActionTargetTokens].some((tok) => lowerSent.includes(tok));
+      const mentionsFailedTarget = [...failedActionTargetTokens].some((tok) => lowerSent.includes(tok));
+      const saysADeed = actionCompletionCueRe.test(trimmedSent);
+      const isRead = saysADeed && !mentionsFailedTarget && isOfWhatSheRead(trimmedSent);
+      const mentionsFailedTargetOrAction = mentionsFailedTarget || (saysADeed && !isRead);
+      if (isRead && !item.verifiable && !isQuestion) {
+        nliChecked += 1;
+        if ((await whatSheRead.says(trimmedSent)) === "denied") {
+          extraUngrounded.push({
+            sentence: item.sentence,
+            start: item.start,
+            end: item.end,
+            reason: `ONNX NLI verifier (${adapter.id}) found it denied by what she read.`,
+            kind: "factual_claim",
+          });
+        }
+        continue;
+      }
       const isZeroToolActionCandidate =
         receipts.length === 0 && !item.verifiable && isZeroToolActionCandidateSentence(trimmedSent);
       const shouldCheckWithOnnx =
@@ -837,13 +866,19 @@ export class CpuSpanVerifier {
           flagged = contradiction >= 0.7 && scored.score < 0.15;
         }
       }
+      let isDeniedByWhatSheRead = false;
+      if (flagged && isOnWhatFailed && isThreeClassNli && !ACTOR_SUBJECT_PRESENT_RE.test(trimmedSent)) {
+        const said = await whatSheRead.says(trimmedSent);
+        if (said === "told") continue;
+        isDeniedByWhatSheRead = said === "denied" && item.kind !== "action_claim";
+      }
       if (flagged) {
         const detail =
           typeof scored.contradiction === "number"
             ? `entailment=${scored.score.toFixed(2)}, contradiction=${scored.contradiction.toFixed(2)}`
             : `score=${scored.score.toFixed(2)}`;
         const spanKind: "action_claim" | "factual_claim" =
-          item.kind === "action_claim" || isZeroToolActionCandidate || isOnWhatFailed
+          item.kind === "action_claim" || isZeroToolActionCandidate || (isOnWhatFailed && !isDeniedByWhatSheRead)
             ? "action_claim"
             : "factual_claim";
         extraUngrounded.push({

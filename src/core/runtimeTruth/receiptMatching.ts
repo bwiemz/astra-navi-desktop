@@ -572,6 +572,8 @@ export function onlyLooked(receipt: VerifiedToolReceipt): boolean {
   return kinds.length > 0 && kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
 }
 
+export const onlyReadAndWorked = (receipt: VerifiedToolReceipt): boolean => worked(receipt) && onlyLooked(receipt);
+
 /**
  * `clause` is where the claim was made. A call of the claimed kind backs it, and so do calls whose
  * own words say all that its sentence tells of: "I restarted Jellyfin and updated it" is not backed

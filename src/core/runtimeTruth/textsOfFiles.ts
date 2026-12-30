@@ -16,9 +16,11 @@ const MAY_BE_PAST_IT_RE = /,?\s+(?=(?:in|on|to|at|under|for|as|and|im|auf|unter|
 export const AS_HE_SAID = String.raw`(?:(?:that\s+|which\s+)?you(?:'d|\s+had|'ve|\s+have)?\s+(?:asked(?:\s+(?:me\s+)?(?:for|to\s+(?:write|save|include|put\s+in(?:\s+it)?)))?|requested|specified|wanted|gave(?:\s+me)?|given(?:\s+me)?|provided|listed|named|mentioned|dictated|described|told\s+me|sent(?:\s+me)?|typed|wrote|supplied))`;
 /** "the three lines you asked for:", "your items". A group each for the number and for what is counted. */
 const LEADS_TO_IT_RE = new RegExp(
-  String.raw`^(?:(?:the|your|those|these|that|this|all|following|exact|same|requested|specified|given|provided|a|an)\s+)*(?:(\d{1,3}|\p{L}+)\s+)?(items?|lines?|things?|entries|entry|points?|words|text|contents?|list|note|message)(?![\p{L}\p{N}])(?:\s+of\s+(?:text|content))?(?:\s+${AS_HE_SAID}(?![\p{L}\p{N}]))?(?:\s+(?:inside|in\s+it))?\s*[:,\u2013\u2014-]?\s*`,
+  String.raw`^(?:(?:the|your|those|these|that|this|all|following|exact|same|requested|specified|given|provided|a|an)\s+)*(?:(\d{1,3}|\p{L}+)\s+)?(items?|lines?|things?|entries|entry|points?|words|text|contents?|list|note|message)(?![\p{L}\p{N}])(?:\s+of\s+(?:text|content)(?![\p{L}\p{N}]))?(?:\s+${AS_HE_SAID}(?![\p{L}\p{N}]))?(?:\s+(?:inside|in\s+it))?\s*[:,\u2013\u2014-]?\s*`,
   "iu",
 );
+/** "your list of socks and a charger", "a list of three items: …" */
+const LIST_OF_RE = /^(?:(?:the|your|that|this|a|an)\s+)?(?:list|note)\s+of\s+(?!(?:text|content)(?![\p{L}\p{N}]))/iu;
 /** "…, passport listed", "… inside": nothing more about it. */
 const IS_IN_IT_RE = /,?\s+(?:(?:all\s+)?(?:listed|written|included|noted)(?:\s+(?:inside|in\s+it|there))?|inside|in\s+(?:it|there)|on\s+it|as\s+(?:requested|specified|asked))$/iu;
 /** "… on separate lines": so where the text has lines. */
@@ -44,7 +46,7 @@ function tellsOf(told: string, name: string, text: string): boolean {
   // "Your packing list" has become "your packing.txt list" on its way here.
   const whole = told.replace(`${name} `, "");
   const isInLines = text.split("\n").filter((line) => /[\p{L}\p{N}]/u.test(line)).length > 1;
-  const said = (isInLines ? whole.replace(LINE_BY_LINE_RE, "") : whole).replace(IS_IN_IT_RE, "");
+  const said = (isInLines ? whole.replace(LINE_BY_LINE_RE, "") : whole).replace(IS_IN_IT_RE, "").replace(LIST_OF_RE, "");
   if (said === "") return true;
   const [lead = "", number, what] = LEADS_TO_IT_RE.exec(said) ?? [];
   // "your packing list" of packing.txt has no number either.

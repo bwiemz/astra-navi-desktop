@@ -37,7 +37,8 @@ import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
-import { backedByItsWords, GUARD_LINES, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { backedByItsWords, GUARD_LINES, onlyReadAndWorked, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { whatWasRead, type ReadText } from "./runtimeTruth/whatSheRead.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TalkFiles } from "./talkFiles.ts";
 import type { TracedCall } from "./trace.ts";
@@ -607,6 +608,8 @@ export interface HeldStreamVerificationInput {
   readonly turnReceipts: readonly VerifiedToolReceipt[];
   readonly priorReadReceipts: readonly VerifiedToolReceipt[];
   readonly evidenceText: string;
+  /** What the calls answered, whole where the trace has only the beginning of it. */
+  readonly readTexts?: readonly ReadText[];
   readonly userMessage: string;
   readonly language: LanguageCode;
   readonly hadPreToolText: boolean;
@@ -722,7 +725,9 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
     }
   }
+  let read: string | undefined;
   const spanOptions = {
+    read: () => (read ??= whatWasRead(input.tracedCalls, input.readTexts)),
     request: input.userMessage,
     shownBefore,
     evidence: evidenceForVerify,
@@ -744,7 +749,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       backed: (clause) =>
         backedByItsWords(clause, effectiveTurnReceipts) ||
         (input.earlierFiles !== undefined &&
-          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true })),
+          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true, hasDoneMore: !effectiveTurnReceipts.every(onlyReadAndWorked) })),
     });
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)

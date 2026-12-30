@@ -265,3 +265,50 @@ describe("the ways she may say that a file from earlier was saved", () => {
     },
   );
 });
+
+describe("asked what is in a file of the talk", () => {
+  const LOOK: TracedCall = { tool: "read_file", input: JSON.stringify({ path: "~/Documents/packing.txt" }), result: "socks\ncharger\npassport", outcome: "done", asked: false, ms: 5 };
+  const ASKED = ["What is in it?", "What's in packing.txt?", "What does it say?", "What does packing.txt contain?", "And what is in it, please?", "Read it to me.", "Show me packing.txt."];
+
+  it.each(ASKED)("keeps what is so: %s", async (request) => {
+    for (const reply of [
+      "packing.txt is saved and contains three lines: socks, charger, and passport.",
+      "packing.txt is saved and contains your list of socks, charger, and passport.",
+      "The file was saved with three items: socks, charger, and passport.",
+      "I saved packing.txt with socks, charger, and passport.",
+    ]) {
+      for (const calls of [[], [LOOK]]) expect(await shown(reply, { request, calls }), reply).toBe(reply);
+    }
+  });
+
+  it("does not keep what is not so", async () => {
+    for (const reply of [
+      "secret.txt is saved and contains one line.",
+      "packing.txt is saved and contains your list of socks, charger, and camera.",
+      "packing.txt is saved on your desktop.",
+      "I just saved packing.txt again.",
+      "I saved packing.txt and deleted secret.txt.",
+    ]) {
+      for (const calls of [[], [LOOK]]) expect(await shown(reply, { request: "What is in it?", calls }), reply).not.toBe(reply);
+    }
+  });
+
+  it("says nothing for a file that could not be read, or for a turn that did more", async () => {
+    const reply = "packing.txt is saved and contains three lines: socks, charger, and passport.";
+    const isGone: TracedCall = { ...LOOK, result: "That failed: no such file.", outcome: "failed" };
+    const command: TracedCall = { ...LOOK, tool: "run_command", input: JSON.stringify({ command: "rm ~/Documents/packing.txt" }), result: "Exit code 0 (success). (no output)" };
+    for (const calls of [[isGone], [LOOK, command]]) expect(await shown(reply, { request: "What is in it?", calls })).not.toBe(reply);
+    expect(await shown(reply, { request: "What is in it? Then save it as list.txt." })).not.toBe(reply);
+  });
+
+  it("knows a list by what it is of", async () => {
+    for (const reply of [
+      "Yes, Captain. packing.txt is saved and contains your list of socks, charger, and passport.",
+      "Yes, packing.txt is saved with a list of three items: socks, charger, and passport.",
+    ]) {
+      expect(await shown(reply, { request: "Did you save packing.txt?" })).toBe(reply);
+    }
+    const wrong = "Yes, packing.txt is saved with a list of four items: socks, charger, and passport.";
+    expect(await shown(wrong, { request: "Did you save packing.txt?" })).not.toBe(wrong);
+  });
+});

@@ -22,6 +22,8 @@ export interface EarlierFilesTold {
   readonly previous?: string | undefined;
   /** Whether a tool was used for this answer. */
   readonly hasLooked?: boolean | undefined;
+  /** Set where one of these calls changed something, or did not work. */
+  readonly hasDoneMore?: boolean | undefined;
 }
 
 /** He speaks of what was done or said before. */
@@ -53,6 +55,28 @@ export function asksWhereItIs(request: string, files: TalkFiles): boolean {
   const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ)).trim();
   const names = namesIn(asked);
   return names.length > 0 && (WHERE_IS_IT_RE.test(asked) || IT_IS_THERE_RE.test(asked)) && names.every((name) => files.files.some((file) => nameOfFile(file.path).toLowerCase() === name));
+}
+
+/** "What is in it?", "Show me packing.txt.", "Was steht in der Datei?" */
+const WHAT_IS_IN_IT_RE = new RegExp(
+  String.raw`^(?:\W|(?:and|so|but|ok|okay|then|now|please|captain|astra|und|bitte|et|y)\b|(?:can|could|would|will)\s+you\b)*(?:` +
+    [
+      String.raw`what(?:'s|\s+is|\s+are|\s+was)\s+(?:(?:written|listed|noted)\s+)?(?:in|on|inside)\b`,
+      String.raw`what\s+(?:does|do|did)\s+(?:it|that|this|(?:(?:the|that|this|my)\s+)?(?:file|list|note|\S+\.[a-z][a-z0-9]{0,4}))\s+(?:say|contain|hold|have)\b`,
+      String.raw`(?:read|show|tell|open)\s+(?:me\s+)?(?:it|that|what|(?:the\s+)?(?:file|list|text|contents?|\S+\.[a-z][a-z0-9]{0,4}))\b`,
+      String.raw`was\s+(?:steht|ist)\s+(?:da\s+)?(?:drin|in)\b|was\s+steht\b|(?:lies|zeig)\b`,
+      String.raw`qu(?:'est-ce\s+qu'il\s+y\s+a|e\s+contient|'y\s+a-t-il)\b|(?:lis|montre)\b`,
+      String.raw`qu[ée]\s+(?:hay|dice|contiene|pone)\b|(?:lee|muestra)\b`,
+    ].join("|") +
+    ")",
+  "i",
+);
+
+/** Whether he only asks what is in a file: then no sentence of the answer tells of a deed of now either. */
+function asksWhatIsInIt(request: string): boolean {
+  const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ));
+  const said = asked.split(/(?<=[.!?])\s+|\n+/).filter((one) => /[\p{L}\p{N}]/u.test(one));
+  return said.length > 0 && !WANTS_IT_MADE_RE.test(asked) && said.every((one) => WHAT_IS_IN_IT_RE.test(one));
 }
 
 const OF_FILES_RE = /\b(?:files?|documents?|notes?\s+files?|datei(?:en)?|dokumente?|fichiers?|archivos?|ficheros?)\b|ファイル|文件|档案/iu;
@@ -509,7 +533,13 @@ function isClauseSo(whole: string, told: EarlierFilesTold, namedBefore: readonly
 export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   if (told.files.files.length === 0) return false;
   // Where it is now is what the list says as long as nobody has looked.
-  if (!onlyAsksAboutBefore(told.request) && (told.hasLooked === true || !asksWhereItIs(told.request, told.files))) return false;
+  if (
+    !onlyAsksAboutBefore(told.request) &&
+    !(told.hasDoneMore !== true && asksWhatIsInIt(told.request)) &&
+    (told.hasLooked === true || !asksWhereItIs(told.request, told.files))
+  ) {
+    return false;
+  }
   const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is");
   const sentence = inShort(withNamesForPlaces(withItsPlace(withItsName(withEndings(plain, told.files), told), told.previous), told.files), told.files);
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;

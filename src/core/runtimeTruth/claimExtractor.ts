@@ -71,6 +71,7 @@ import {
   hasModalOrSecondPersonPrefix,
   isExistingMemoryProvenanceClause,
   isHonestFailureOrNegation,
+  saysNothingWasDone,
   isHypotheticalClause,
   mapClaimServiceVerbToKind,
   matchNotGuardedByPassivePrefix,
@@ -1129,6 +1130,7 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
     if (
       clause.isQuestion ||
       isHypotheticalClause(clause.text) ||
+      saysNothingWasDone(clause.text, normalized.slice(clause.end)) ||
       isHonestFailureOrNegation(clause.text, positiveExec)
     ) {
       if (!clause.isQuestion && !isHypotheticalClause(clause.text)) {

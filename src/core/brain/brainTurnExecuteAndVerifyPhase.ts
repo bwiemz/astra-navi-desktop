@@ -742,6 +742,7 @@ export async function verifyAndCommitReplyPhase(
         ],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
+        readTexts: brain.turnEphemeralToolOutputs,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
         ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
