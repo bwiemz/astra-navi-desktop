@@ -268,6 +268,7 @@ export const PLACES_WITHOUT_WORDS: readonly (Kept & { readonly holds: string })[
   },
   {
     holds: "digests, versions and times, so that what was forgotten stays forgotten",
+    files: ["forget-in-copies"],
     tables: ["sync_tombstones", "sync_applied", "sync_peer_copies", "dreaming_tombstones"],
   },
 ];

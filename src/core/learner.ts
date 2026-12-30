@@ -1238,7 +1238,7 @@ export class Learner {
       )
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
     for (const memory of learned.slice(0, Math.max(0, learned.length - MAX_LEARNED_FACTS))) {
-      await this.deps.memory.forget(memory.id);
+      await this.deps.memory.forget(memory.id, { byHerself: true });
     }
   }
 

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   buildMemoryTextFingerprint as buildMemoryTextFingerprintLeaf,
   buildTripleFingerprint as buildTripleFingerprintLeaf,
+  FORGOTTEN_ENTRY,
 } from "./memory/tombstones.ts";
 import { type MemoryStore } from "./memory.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
@@ -388,11 +389,8 @@ export class DreamingJournal {
 
     const updated: DreamingJournalEntry = {
       ...entry,
-      status: "forgotten",
+      ...FORGOTTEN_ENTRY,
       summary: "Forgotten by owner (tombstoned against re-promotion)",
-      value: null,
-      forgettable: false,
-      restorable: false,
       resolvedAt: nowIso,
     };
     this.writeEntry(updated);
@@ -468,33 +466,5 @@ export class DreamingJournal {
     };
     this.writeEntry(updated);
     return { ok: true, entry: updated, restoredMemoryId: entry.memoryId };
-  }
-
-  /**
-   * Scrubs text/value fields on any journal entry referencing a forgotten memory so that
-   * forgetting a note anywhere leaves ZERO copies of its words in `her.db`.
-   */
-  scrubMemoryReferences(memoryId: string): number {
-    const matching = this.list({ limit: 500 }).filter(
-      (e) => e.memoryId === memoryId || e.causeMemoryId === memoryId,
-    );
-    if (matching.length === 0) return 0;
-    const nowIso = this.now().toISOString();
-    for (const entry of matching) {
-      const scrubbed: DreamingJournalEntry = {
-        ...entry,
-        status: entry.memoryId === memoryId ? "forgotten" : entry.status,
-        summary:
-          entry.memoryId === memoryId
-            ? "Memory forgotten by owner"
-            : "Associated memory forgotten by owner",
-        value: null,
-        forgettable: false,
-        restorable: entry.memoryId === memoryId ? false : entry.restorable,
-        resolvedAt: entry.resolvedAt ?? nowIso,
-      };
-      this.writeEntry(scrubbed);
-    }
-    return matching.length;
   }
 }

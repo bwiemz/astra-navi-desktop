@@ -1,4 +1,5 @@
-import { lookupKey, sealMeta } from "../sealedColumns.ts";
+import type { EncryptedStore } from "../encryptedStore.ts";
+import { lookupKey, metaText, openRequiredMeta, sealMeta, type RowMeta } from "../sealedColumns.ts";
 import type { HerStore } from "../store.ts";
 import { normalizeEntity, normalizeField } from "./policy.ts";
 
@@ -123,4 +124,64 @@ export function recordDreamingTombstonesInDb(
     }
   });
   return written;
+}
+
+/** A row of `dreaming_journal`, sealed. */
+export interface JournalRow {
+  readonly id: string;
+  readonly meta: string;
+}
+
+/** The entries of her journal that tell what is in one of these notes, opened. */
+export function journalRowsOf(
+  rows: readonly JournalRow[],
+  enc: EncryptedStore | null,
+  isOf: (noteId: string) => unknown,
+): { id: string; opened: RowMeta }[] {
+  return rows.flatMap(({ id, meta }) => {
+    let opened: RowMeta;
+    try {
+      opened = openRequiredMeta(enc, "dreaming_journal", [id], meta);
+    } catch {
+      return []; // Damaged, or sealed with an older key: nobody reads it.
+    }
+    const noteId = metaText(opened, "memoryId");
+    return noteId !== null && isOf(noteId) ? [{ id, opened }] : [];
+  });
+}
+
+/** What an entry of her journal says once its note is forgotten: when and what kind, not what. */
+export const FORGOTTEN_ENTRY = {
+  status: "forgotten",
+  subject: null,
+  field: null,
+  value: null,
+  fingerprint: null,
+  forgettable: false,
+  restorable: false,
+} as const;
+
+/** Takes the words of forgotten notes out of her journal of what she learned while dreaming. */
+export function forgetInJournal(
+  db: HerStore,
+  isForgotten: (noteId: string) => boolean,
+  now: Date = new Date(),
+): void {
+  if (!db.hasTable("dreaming_journal")) return;
+  const enc = db.getEncryptedStore();
+  const rows = db.all<JournalRow>("SELECT id, meta FROM dreaming_journal");
+  for (const { id, opened } of journalRowsOf(rows, enc, isForgotten)) {
+    if (metaText(opened, "status") === "forgotten") continue;
+    const meta = {
+      ...opened,
+      ...FORGOTTEN_ENTRY,
+      summary: "Note forgotten",
+      resolvedAt: metaText(opened, "resolvedAt") ?? now.toISOString(),
+    };
+    db.run(
+      "UPDATE dreaming_journal SET meta = ? WHERE id = ?",
+      sealMeta(enc, "dreaming_journal", [id], meta),
+      id,
+    );
+  }
 }

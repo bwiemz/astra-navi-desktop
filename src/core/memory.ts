@@ -25,6 +25,7 @@ import {
   saveMemoryMutation,
   updateMemoryMutation,
 } from "./memory/mutations.ts";
+import { NotesInCopies } from "./memory/notesInCopies.ts";
 import {
   activeSameMemory,
   assertMemoryWriteAllowed as assertMemoryWriteAllowedImpl,
@@ -115,6 +116,7 @@ import {
   type EntityGraphExpansionResult,
   type EntityGraphHit,
   type EpisodeRecorder,
+  type ForgetOptions,
   type Memory,
   type MemoryContractErrorCode,
   type MemoryKind,
@@ -144,6 +146,7 @@ import {
   syncMemoryStoreToDb,
   syncSingleMemoryToDb,
 } from "./memory/storage.ts";
+import { forgetInJournal } from "./memory/tombstones.ts";
 
 export const assertMemoryWriteAllowed = assertMemoryWriteAllowedImpl;
 export const detectMemoryPoisoning = detectMemoryPoisoningImpl;
@@ -244,6 +247,13 @@ export class MemoryStore {
   /** The last write of `writeChain` while it has not begun: later changes go into it. */
   private waitingWrite: Promise<void> | null = null;
   private unsaved = false;
+  private isJournalTidy = false;
+  /** Those a profile restore kept of what it replaced. */
+  private readonly copies = new NotesInCopies({
+    dataDir: () => this.dataDir(),
+    encryptedStore: () => this.encryptedStore,
+    current: (id) => this.memories.find((note) => note.id === id),
+  });
   private readonly listeners: (() => void)[] = [];
   private readonly afterPersistListeners: (() => Promise<void> | void)[] = [];
   private loaded = false;
@@ -333,6 +343,7 @@ export class MemoryStore {
       graphDb: () => store.graphDb(),
       persist: () => store.persist(),
       syncToStore: () => store.syncToStore(),
+      forgetInCopies: (what) => store.copies.remember(what, store.memories),
       purgeBackups: () => store.purgeBackups(),
       releaseOrphanedHolds: () => store.releaseOrphanedHolds(),
       save: (input) => store.save(input),
@@ -341,7 +352,7 @@ export class MemoryStore {
       flagForReview: (ids, code, opts) => store.flagForReview(ids, code, opts),
       holdConflictingGuess: (input, conflictsWithId) =>
         store.holdConflictingGuess(input, conflictsWithId),
-      forgetIds: (ids) => store.forgetIds(ids),
+      forgetIds: (ids, options) => store.forgetIds(ids, options),
     };
   }
 
@@ -416,10 +427,34 @@ export class MemoryStore {
     return loadMemoryStore(this.host);
   }
 
-  /** Forgetting has to reach the whole copies of older data kept from migrations as well. */
+  /**
+   * Forgetting has to reach the copies of older data as well: those a profile restore kept lose
+   * what was forgotten, and the whole ones kept from migrations go.
+   */
   private async purgeBackups(): Promise<void> {
-    const dir = this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
-    await purgePreMigrationBackups(dir);
+    await this.copies.finish();
+    await purgePreMigrationBackups(this.dataDir());
+  }
+
+  private dataDir(): string {
+    return this.encryptedStore ? this.encryptedStore.dataDir : dirname(this.file);
+  }
+
+  /**
+   * Once: an older version left the words of the notes it forgot in her journal of what she
+   * learned while dreaming.
+   */
+  private tidyJournal(): void {
+    const db = this.graphDb();
+    if (this.isJournalTidy || !this.loaded || !db) return;
+    const kept = new Set(this.memories.map((note) => note.id));
+    forgetInJournal(db, (id) => !kept.has(id));
+    this.isJournalTidy = true;
+  }
+
+  /** At the start: takes what an earlier run could not out of the copies a restore kept. */
+  async finishForgetting(): Promise<void> {
+    await this.copies.finish();
   }
 
   /** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
@@ -775,6 +810,7 @@ export class MemoryStore {
    * Forgets, for real (as `forget` does), every set-aside note whose keeping time is over.
    */
   async purgeExpiredSetAside(now: Date = new Date()): Promise<string[]> {
+    this.tidyJournal();
     return purgeExpiredSetAsideMutation(this.host, now);
   }
 
@@ -937,12 +973,12 @@ export class MemoryStore {
     return memory;
   }
 
-  async forget(id: string): Promise<boolean> {
-    return forgetMemoryMutation(this.host, id);
+  async forget(id: string, options?: ForgetOptions): Promise<boolean> {
+    return forgetMemoryMutation(this.host, id, options);
   }
 
-  async forgetIds(ids: readonly string[]): Promise<number> {
-    return forgetIdsMutation(this.host, ids);
+  async forgetIds(ids: readonly string[], options?: ForgetOptions): Promise<number> {
+    return forgetIdsMutation(this.host, ids, options);
   }
 
   /**

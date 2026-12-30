@@ -1010,7 +1010,7 @@ export async function importMemoryBundle(
           // The write failure rethrown below is what the caller needs to see.
         }
       }
-      await memoryStore.forgetIds(writtenMemoryIds).catch(() => undefined);
+      await memoryStore.forgetIds(writtenMemoryIds, { byHerself: true }).catch(() => undefined);
       throw error;
     }
 

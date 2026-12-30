@@ -730,6 +730,7 @@ type Kind =
   | "snapshot-piece"
   | "pre-restore-copy"
   | "pre-restore-under-data-key"
+  | "pre-restore-left"
   | "database"
   | "aux-database"
   | "wal"
@@ -1240,6 +1241,14 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
       "key, its own name its context) until the next start makes it a copy like the others.",
   },
   {
+    match: new RegExp(String.raw`^${ASIDE}pre-restore-backups\/forget-in-copies\.enc$`),
+    kind: "pre-restore-left",
+    viaTemp: true,
+    reason:
+      "Which forgotten notes still have to go from a restore's copies (ids and digests), under " +
+      "the key of those copies; deleted as soon as they are out.",
+  },
+  {
     match: new RegExp(
       String.raw`^${ASIDE}pre-restore-backups\/restore-in-progress\.json$`,
     ),
@@ -1477,7 +1486,7 @@ async function sealedFindings(
   let opens: boolean;
   if (kind === "snapshot-manifest" || kind === "snapshot-piece") {
     opens = snapshotOpens(dataDir, rel, parsed.envelope.text, wanted, options.dataKeys);
-  } else if (kind === "pre-restore-copy") {
+  } else if (kind === "pre-restore-copy" || kind === "pre-restore-left") {
     const folder = containerOf(rel);
     const root = join(dataDir, folder, "pre-restore-backups");
     opens = options.dataKeys.some((key) => {
@@ -1553,6 +1562,7 @@ export async function judgeFile(
       case "snapshot-piece":
       case "pre-restore-copy":
       case "pre-restore-under-data-key":
+      case "pre-restore-left":
         readable = false;
         findings.push(
           ...asAt(rel, await sealedFindings(dataDir, target, entry.kind, bytes, options)),

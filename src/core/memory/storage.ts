@@ -50,6 +50,7 @@ import {
   type ReopenedNote,
   type SqlFactRow,
 } from "./schemas.ts";
+import { forgetInJournal } from "./tombstones.ts";
 
 /** Loads persisted memories, owner rules, and graph edges, handling encrypted migration and leftovers. */
 export async function loadMemoryStore(ctx: MemoryStoreContext): Promise<void> {
@@ -699,7 +700,7 @@ export function syncMemoryStoreToDb(ctx: MemoryStoreContext): void {
 }
 
 /** Where her.db has rows of a note, under the note's own id. */
-const NOTE_TABLES = ["memory_facts", "memory_words", "memory_trigrams", "memory_vectors"] as const;
+export const NOTE_TABLES = ["memory_facts", "memory_words", "memory_trigrams", "memory_vectors"] as const;
 
 /**
  * Deletes what her.db has of notes and edges that the note file does not name: an erasure that did
@@ -752,8 +753,15 @@ export function writeReopenedToDb(
   for (const edge of reopened.edges) upsertEdgeRow(db, enc, edge);
 }
 
-/** Every row her.db has of the notes `ids`: fact, edges, vectors and both search indexes. */
+/**
+ * Every row her.db has of the notes `ids`: fact, edges, vectors and both search indexes. Her
+ * journal keeps that she had learned something, without what.
+ */
 export function deleteRowsOfNotes(db: HerStore, ids: readonly string[]): void {
+  if (ids.length > 0) {
+    const forgotten = new Set(ids);
+    forgetInJournal(db, (id) => forgotten.has(id));
+  }
   for (const table of NOTE_TABLES) if (db.hasTable(table)) db.deleteRowsOf(table, "id", ids);
   if (db.hasTable("memory_edges")) db.deleteRowsOf("memory_edges", "fact_id", ids);
   forgetOpenedEdges(db);

@@ -258,6 +258,8 @@ Companion profiles export and atomically restore via mandatory passphrase-encryp
 - **Atomic restore:** Stops Astra first, archives the replaced profile sealed in
   `pre-restore-backups/`, and preserves machine-local keys/pairings on the same PC (re-pair devices
   only when restoring onto another computer).
+- **Forgetting reaches those copies:** A note you have her forget is taken out of what a restore
+  archived as well; the rest of the archived profile stays.
 
 ---
 

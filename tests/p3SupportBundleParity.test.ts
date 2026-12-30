@@ -374,6 +374,8 @@ describe("Phase 3 Track 3: Support-Bundle Redaction Parity & Zero-Plaintext Regi
       "manifest.enc",
       // Suffix pattern for pre-restore backup copies inside pre-restore-backups/.
       ".copy.enc",
+      // Stored beside those copies (`pre-restore-backups/`), only until a forget is through.
+      "forget-in-copies.enc",
     ]);
 
     const discovered = new Set<string>();

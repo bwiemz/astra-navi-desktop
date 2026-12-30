@@ -32,6 +32,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Forgetting a note:** It also goes from the copies a profile restore kept of what it replaced (`pre-restore-backups/`): out of her notes there, her database and her journal of what she learned while dreaming. Everything else in those copies stays. While a copy is in use by another program she goes on at the next forget or the next start. Notes she drops by herself stay in the copies.
+- **Her dreaming journal:** A forgotten note also loses its words there. What older versions left is cleared once.
+- **Erase everything about a word, after a profile restore:** It stopped at the copy of her database, deleted none of the copies and never finished. It now looks through them and deletes those that hold the word; one that is damaged is counted as not checked.
 - **Her designed voices speak:** A voice from "More voices" that you chose in Settings was never heard; she went on with the light one. Now she speaks with the one you chose. Where the graphics card has less than 16 GB the light voice stays, and Settings says so.
 - **No long silence before she speaks:** A designed voice takes about twenty seconds to load. It now begins as soon as a message is coming, and until it is ready the light voice speaks; her voice never changes in the middle of a reply. The light voice is woken early as well, which did not happen in the app before.
 - **Long lists in what she reads:** A file, page or mail from which she took down more than 12 points was reported as too large to read, and of up to 12 she saw only the first 8. Now she gets up to 40.
