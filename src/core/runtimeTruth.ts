@@ -60,6 +60,7 @@ import {
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
 import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { savedAfterAll } from "./runtimeTruth/savedAfterAll.ts";
 import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
 import type {
   ExtractedCompletionClaim,
@@ -297,6 +298,21 @@ export class CpuSpanVerifier {
             file.is === "missing"
               ? `Said that ${file.name} is there though no call made it.`
               : `Told another ${file.what} of ${file.name} than the call that saved it.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
+      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, read: options?.read });
+      if (notSaved !== undefined) {
+        const claim: ExtractedCompletionClaim = { kind: "file_write", targets: [notSaved] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Said to be saved, though no call saved ${notSaved}.`,
           kind: "action_claim",
         });
         continue;
@@ -872,7 +888,7 @@ export class CpuSpanVerifier {
       let isDeniedByWhatSheRead = false;
       if (flagged && isOnWhatFailed && isThreeClassNli && !ACTOR_SUBJECT_PRESENT_RE.test(trimmedSent)) {
         const said = await whatSheRead.says(trimmedSent);
-        if (said === "told") continue;
+        if (said === "told" || (said === "unknown" && !mentionsFailedTarget && whatSheRead.hasItsDeeds(trimmedSent))) continue;
         isDeniedByWhatSheRead = said === "denied" && item.kind !== "action_claim";
       }
       // Nothing said just now speaks of it: what the small model denied it by is on something else.

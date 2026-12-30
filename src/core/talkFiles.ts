@@ -17,6 +17,8 @@ export interface TalkFile {
   readonly was: "saved" | "declined" | "failed" | "touched";
   /** What was to be written into it, where the talk still has the call. It does not go into the list. */
   readonly text?: string;
+  /** Declined or failed, and then a command that ran named it: it may have made the file. */
+  readonly mayBeThere?: true;
 }
 
 export interface TalkFiles {
@@ -149,7 +151,9 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     const moves = isCommand && !isFailedToolResult(result) ? movedBy(command) : undefined;
     const names = command.toLowerCase();
     for (const [at, file] of files.entries()) {
-      if (file.was !== "saved" || !names.includes(nameOfFile(file.path).toLowerCase())) continue;
+      if (!names.includes(nameOfFile(file.path).toLowerCase())) continue;
+      if ((file.was === "declined" || file.was === "failed") && !isFailedToolResult(result)) files[at] = { ...file, mayBeThere: true };
+      if (file.was !== "saved") continue;
       const move = moves?.find(({ from }) => isOfName(nameOfFile(from))(file));
       const isWell = move !== undefined && LEADS_THERE_RE.test(move.to) && !move.to.startsWith("~");
       if (move?.isCopy) continue;

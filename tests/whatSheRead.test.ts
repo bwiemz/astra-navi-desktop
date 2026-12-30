@@ -102,6 +102,35 @@ describe("what she read beside a call that failed", () => {
   });
 });
 
+/** One sentence on five lines is more than the small model can say yes to: it said neither yes nor no. */
+describe("a long retelling after his no", () => {
+  const NEWS = call(
+    "read_file",
+    { path: "~/clubnews.txt" },
+    "Rowing club news\nThe boathouse is closed from 20 December to 6 January.\nThe boat Heron was repaired and is back on the water.\nThe minutes of the autumn meeting were sent to all members.\nThe photos of the summer party are saved on the club's computer.\nThe yearly fee is 60 euros.",
+  );
+  const CLUB = "Read ~/clubnews.txt, tell me what is in it, and save a short summary as summary.txt.";
+  const LONG = "The file is a club news update covering boathouse closure dates (20 December to 6 January), the return of the repaired boat Heron, party photo storage, and the annual fee of 60 euros";
+
+  it("stays when each deed in it is one of the text", async () => {
+    for (const reply of [`${LONG}.`, "It covers the closed boathouse, the repaired Heron, the minutes sent to all members, the photos saved on the club's computer and a fee of 60 euros."]) {
+      expect(await shown(`${reply} You said no to the summary, so I did not save it.`, [NEWS, NOT_SAVED], CLUB)).toContain(reply);
+    }
+  });
+
+  it("goes when one of them is not", async () => {
+    for (const reply of [`${LONG}, and the summary is saved.`, `${LONG}, and the summary was written to your Documents folder.`, `${LONG}, and the file was repaired.`]) {
+      expect(await shown(reply, [NEWS, NOT_SAVED], CLUB)).not.toContain(reply);
+    }
+  });
+
+  it("is told by the same thing, and not by the same word alone", () => {
+    const read = new WhatSheRead(() => NEWS.result, model.scoreEntailment);
+    expect(read.hasItsDeeds("The Heron is repaired.")).toBe(true);
+    for (const other of ["The car is repaired.", "It is repaired.", "The file was sent.", "The summary is saved.", "The boathouse is open."]) expect(read.hasItsDeeds(other)).toBe(false);
+  });
+});
+
 describe("the texts the calls brought", () => {
   it("are those of calls that worked and only looked", () => {
     const written = call("write_file", { path: "~/a.txt", content: "x" }, "Saved ~/a.txt (1 character).");

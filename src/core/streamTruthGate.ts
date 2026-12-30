@@ -39,6 +39,7 @@ import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.t
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { backedByItsWords, GUARD_LINES, onlyReadAndWorked, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { saysItIsSaved } from "./runtimeTruth/savedAfterAll.ts";
 import { whatWasRead, type ReadText } from "./runtimeTruth/whatSheRead.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TalkFiles } from "./talkFiles.ts";
@@ -543,7 +544,8 @@ export function shouldHoldSentenceForTruthVerification(
   if (options.hasAsyncVerifier && isZeroToolActionCandidateSentence(sentence)) {
     return true;
   }
-  return false;
+  // "The summary is saved.": he may have said no to it before.
+  return saysItIsSaved(sentence);
 }
 
 export interface StreamPreEmitGateOptions {

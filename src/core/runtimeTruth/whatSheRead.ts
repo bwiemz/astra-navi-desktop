@@ -71,6 +71,18 @@ const LEADS_IN_RE =
 const HIS_TO_DO_RE = /,?\s+so\s+(?:you|we)\s+(?:can|could|may|might|should|need|will\s+need|'d\s+better|had\s+better)\b[^.!?\n]*/i;
 const DEED_RE = /\b(?:saved|written|sent|deleted|removed|closed|opened|locked|installed|moved|added|done|finished|completed)\b/i;
 
+/** Every word that may make a sentence sound like a report of something done. */
+const ANY_DEED_RE = new RegExp(
+  [
+    ...[DONE_RE, DEED_RE, ...DEEDS.values()].map((re) => re.source),
+    String.raw`\b(?:installed|watching|uploaded|launched|paused|archived|rescheduled|configured|cancell?ed|booked|started|stopped|restarted|muted)\b`,
+  ].join("|"),
+  "gi",
+);
+/** "It covers", "the news has": the text itself, and no thing in it. */
+const OF_THE_TEXT_RE = /\b(?:cover|contain|includ|list|mention|describ|tell|say|report|show|speak|talk|updat|news|file|page|text|document|article|note)\w*/gi;
+const NEXT_PART_RE = /[,;:()\u2013\u2014]|\s(?:and|but|or|while)\s/i;
+
 const MAX_READ = 1_000;
 const MOST_LINES = 4;
 const MOST_CHARS = 700;
@@ -125,6 +137,33 @@ export class WhatSheRead {
     return (all.contradiction ?? 0) >= 0.75 ? "denied" : "unknown";
   }
 
+  /**
+   * Whether each deed of the sentence stands in a text she read, said of the same thing. "The news has
+   * the closure dates, the return of the repaired boat Heron and the fee" sums up five lines, which is
+   * more than the small model can say yes to, and still it reports no call.
+   */
+  hasItsDeeds(sentence: string): boolean {
+    const parts = this.claimOf(sentence).split(NEXT_PART_RE);
+    const deeds = parts.flatMap((part) => [...part.matchAll(ANY_DEED_RE)].map(([deed]) => ({ deed: deed.toLowerCase(), part })));
+    return (
+      deeds.length > 0 &&
+      deeds.every(({ deed, part }) => {
+        const things = [...wordsOf(part.replace(ANY_DEED_RE, " ").replace(OF_THE_TEXT_RE, " "))];
+        const enough = Math.min(things.length, 2);
+        const isOfIt = (line: { text: string; words: Set<string> }): boolean =>
+          [...line.text.toLowerCase().matchAll(/\p{L}+/gu)].some(([word]) => word === deed) && things.filter((word) => line.words.has(word)).length >= enough;
+        return enough > 0 && this.linesRead().some(isOfIt);
+      })
+    );
+  }
+
+  private linesRead(): { text: string; words: Set<string> }[] {
+    return (this.lines ??= this.read()
+      .split(/\n+|(?<=[.!?。！？])\s+/)
+      .map((text) => ({ text: text.trim().slice(0, MAX_READ), words: wordsOf(text.slice(0, MAX_READ)) }))
+      .filter((line) => line.words.size > 0));
+  }
+
   private claimOf(sentence: string): string {
     const said = sentence.slice(0, MAX_READ).replace(TO_HIM_RE, "").replace(LEADS_IN_RE, "").trim();
     const toDo = HIS_TO_DO_RE.exec(said)?.[0] ?? "";
@@ -133,12 +172,8 @@ export class WhatSheRead {
 
   /** The sentences she read that share most with `claim`, in the order of the text. */
   private about(claim: string): Line[] {
-    this.lines ??= this.read()
-      .split(/\n+|(?<=[.!?。！？])\s+/)
-      .map((text) => ({ text: text.trim().slice(0, MAX_READ), words: wordsOf(text.slice(0, MAX_READ)) }))
-      .filter((line) => line.words.size > 0);
     const asked = wordsOf(claim);
-    const near = this.lines
+    const near = this.linesRead()
       .map((line, at): Line => ({ text: line.text, at, shared: [...asked].filter((word) => line.words.has(word)) }))
       .filter((line) => line.shared.length > 0)
       .sort((a, b) => b.shared.length - a.shared.length || a.at - b.at);
