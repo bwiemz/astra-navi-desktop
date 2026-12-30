@@ -45,6 +45,8 @@ function asWritten(path: string, receipt: VerifiedToolReceipt): string {
   return at === -1 ? path : answer.slice(at, at + path.length);
 }
 
+const isFileKind = (kind: ReceiptActionKind): kind is "file_write" | "file_delete" | "file_read" => kind === "file_write" || kind === "file_delete" || kind === "file_read";
+
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
   const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other" && k !== "unknown");
@@ -82,17 +84,23 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     const group = all.filter((r) => !moved.includes(r));
     if (group.length === 0) continue;
 
-    if (kind === "file_write" || kind === "file_delete" || kind === "file_read") {
+    if (isFileKind(kind)) {
       const verb = kind === "file_delete" ? "deleted" : kind === "file_read" ? "read" : "saved";
       const paths: string[] = [];
-      for (const r of group) {
+      const known = group.filter((r) => r.ownFiles === undefined || r.ownFiles[kind] !== undefined);
+      if (known.length === 0) continue;
+      for (const r of known) {
+        if (r.ownFiles !== undefined) {
+          paths.push(...(r.ownFiles[kind] ?? []).filter((path) => !paths.includes(path)));
+          continue;
+        }
         const { fullPaths, bareBasenames } = inferReceiptFilePaths(r);
         for (const p of fullPaths.length > 0 ? fullPaths : bareBasenames) {
           const written = asWritten(p, r);
           if (!paths.includes(written)) paths.push(written);
         }
       }
-      const distinctCount = countDistinctVerifiedEntities(group, kind);
+      const distinctCount = countDistinctVerifiedEntities(known, kind);
       const count = Math.max(distinctCount, paths.length, 1);
       const unit = count === 1 ? "file" : "files";
       clauses.push(
@@ -287,6 +295,9 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     const tools = [...new Set(group.map((r) => r.tool))];
     clauses.push(`ran ${tools.join(", ")}`);
   }
+  // Which files a command changed cannot always be told. Then it says no more than that it ran.
+  const untold = verified.filter((r) => r.moves === undefined && r.ownFiles !== undefined && primarySummaryKindsForReceipt(r).every((kind) => isFileKind(kind) && r.ownFiles?.[kind] === undefined));
+  if (untold.length > 0) clauses.push(`ran command (${[...new Set(untold.map((r) => r.tool))].join(", ")})`);
 
   return clauses;
 }

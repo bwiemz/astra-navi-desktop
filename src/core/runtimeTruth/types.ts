@@ -2,6 +2,7 @@ import type { LanguageCode } from "../languages.ts";
 import type { TalkFiles } from "../talkFiles.ts";
 import type { TracedCall } from "../trace.ts";
 import type { MovedFile } from "./movedFiles.ts";
+import type { OwnFiles } from "./ownFiles.ts";
 
 // ─── 1. Closed-World Tool & MCP Resolver Types ──────────────────────────────────
 
@@ -132,6 +133,8 @@ export interface VerifiedToolReceipt {
   filePaths?: string[];
   /** Set where a command did nothing but move, rename or copy files: `filePaths` holds the new places too. */
   moves?: readonly MovedFile[];
+  /** The files the call itself was for, where that is known: `filePaths` also has those its answer names. */
+  ownFiles?: OwnFiles;
   /** Normalized service names acted upon by this call (`P0-1`). */
   serviceTargets?: string[];
   /** Normalized recipients (emails, display names, handles, channels) verified on send calls (`P0-1`). */

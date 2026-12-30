@@ -3,6 +3,7 @@ import type { UsualFolders } from "../usualFolders.ts";
 import { isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { ANOTHER_DEED_RE, folderOf, isAt, lettersOf, MAX_READ, namesIn, placesSaidIn, QUOTED_RE, WANTS_IT_MADE_RE } from "./fileStates.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
+import { withoutTrueDetails } from "./howItWasSaved.ts";
 import { normalizePathTarget } from "./receiptTargets.ts";
 import { AS_HE_SAID, withoutItsText } from "./textsOfFiles.ts";
 
@@ -24,6 +25,8 @@ export interface EarlierFilesTold {
   readonly hasLooked?: boolean | undefined;
   /** Set where one of these calls changed something, or did not work. */
   readonly hasDoneMore?: boolean | undefined;
+  /** What he said lately, and the texts she read: "the news summary" has its words from there. */
+  readonly known?: (() => string) | undefined;
 }
 
 /** He speaks of what was done or said before. */
@@ -529,6 +532,17 @@ function isClauseSo(whole: string, told: EarlierFilesTold, namedBefore: readonly
   return !hasOrder || (names.length === 1 && isOrderAsSaid(rest, names[0] ?? "", isSaid, files));
 }
 
+/** Where it is about one file that was saved: without what it rightly says of how that was done. */
+function withDetailsChecked(sentence: string, { files, request, known }: EarlierFilesTold): string {
+  if (!SAVED_RE.test(sentence) || DECLINED_RE.test(sentence)) return sentence;
+  const ofName = (name: string): TalkFile[] => files.files.filter((file) => nameOfFile(file.path).toLowerCase() === name);
+  const saved = (text: string): string[] => filesIn(text).filter((name) => ofName(name).length > 0);
+  const [name, ...more] = saved(sentence).length > 0 ? saved(sentence) : saved(normalizeTextForTruthChecks(request.slice(0, MAX_READ)));
+  const [file, ...others] = name === undefined ? files.files.filter(wasSaved) : ofName(name);
+  if (file === undefined || file.was !== "saved" || more.length > 0 || others.length > 0) return sentence;
+  return withoutTrueDetails(sentence, { file, known: () => `${request} ${known?.() ?? ""}` });
+}
+
 /** Whether all that a sentence tells of the files of this talk stands in the app's list of them. */
 export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   if (told.files.files.length === 0) return false;
@@ -540,7 +554,7 @@ export function isSoInTheList(said: string, told: EarlierFilesTold): boolean {
   ) {
     return false;
   }
-  const plain = normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is");
+  const plain = withDetailsChecked(normalizeTextForTruthChecks(said.slice(0, MAX_READ)).replace(LIST_MARK_RE, "").replace(LEADS_UP_RE, "").replace(/\b(it)'s\b/gi, "$1 is"), told);
   const sentence = inShort(withNamesForPlaces(withItsPlace(withItsName(withEndings(plain, told.files), told), told.previous), told.files), told.files);
   if (endsAsQuestion(sentence) || isHypotheticalClause(sentence)) return false;
   const isOfTheList = filesIn(sentence).length > 0 || SAVED_RE.test(sentence) || DECLINED_RE.test(sentence) || (OF_FILES_RE.test(sentence) && placesIn(sentence).length > 0);

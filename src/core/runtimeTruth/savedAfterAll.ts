@@ -1,7 +1,8 @@
 import { nameOfFile, type TalkFile, type TalkFiles } from "../talkFiles.ts";
 import { isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { endsAsQuestion } from "./clauseSplitter.ts";
-import { MAX_READ } from "./fileStates.ts";
+import { onlyAsksAboutBefore } from "./earlierFiles.ts";
+import { MAX_READ, namesIn } from "./fileStates.ts";
 import { inferReceiptActionKinds, onlyLooked } from "./receiptMatching.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
 
@@ -20,6 +21,12 @@ const BY_THE_WAY = String.raw`(?:(?:now|already|also|just|safely|successfully|fi
 const IS = "(?:is|are|was|were|has\\s+been|have\\s+been|ist|sind|wurden?|est|a\\s+été|está|fue|ha\\s+sido|quedó)";
 const SAVED = String.raw`(?:saved|stored|gespeichert|gesichert|abgelegt|enregistrée?s?|sauvegardée?s?|guardad[oa]s?)(?!\p{L})`;
 
+/** Where a file of his can be. */
+const FOLDER = String.raw`(?:documents?|desktop|downloads?|pictures|home|computer|pc|dokumente?\p{L}*|schreibtisch|downloads?-?ordner|computer|bureau|téléchargements|ordinateur|documentos|escritorio|descargas|ordenador)`;
+const PLACE = String.raw`(?:[~/]|(?:[\p{L}-]+\s+){0,2}?${FOLDER}(?!\p{L}))`;
+const INTO = "(?:to|in|into|on|onto|at|under|as|im|in|auf|unter|als|dans|sur|sous|en|bajo|como)";
+const SITS = String.raw`(?:${BY_THE_WAY}(?:(?:waiting|sitting|stored|kept|located|right|safely|ready)\s+){0,2})`;
+
 const SAID_RES: readonly RegExp[] = [
   // "Yes, the short summary of it is saved."
   new RegExp(String.raw`(?<!\p{L})${DETERMINER}\s+${THING}\s+${IS}\s+${BY_THE_WAY}${SAVED}`, "giu"),
@@ -30,6 +37,20 @@ const SAID_RES: readonly RegExp[] = [
   // "Ich habe die Zusammenfassung gespeichert."
   new RegExp(String.raw`(?<!\p{L})(?:habe?\s+ich|ich\s+habe?|astra\s+hat|hat\s+astra)\s+${BY_THE_WAY}(?:${DETERMINER}\s+)?${THING}\s+${SAVED}`, "giu"),
 ];
+/** Said to be somewhere, or put there: "Your summary is in the Documents folder.", "I wrote the summary to ~/Documents." */
+const IS_THERE_RES: readonly RegExp[] = [
+  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+${THING}|it|that)(?:\s+(?:is|are|ist|liegt|est|se\s+trouve|está|se\s+encuentra)|'s)\s+${SITS}(?:${INTO}\s+${PLACE}|(?:there|da|là|allí|ahí)(?=(?:\s+now)?\s*(?:[,.!;]|$)))`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})(?:i|we|astra)(?:'ve|\s+have|\s+has)?\s+${BY_THE_WAY}(?:put|placed|wrote|written|left|created|made)\s+(?:${DETERMINER}\s+${THING}|it|that)\s+(?:down\s+)?${INTO}\s+(?:${PLACE}|\S+\.\p{L}\w{0,4}(?!\p{L}))`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+${THING}|it|that)\s+${IS}\s+${BY_THE_WAY}(?:put|placed|written|left|created|made)\s+${INTO}\s+(?:${PLACE}|\S+\.\p{L}\w{0,4}(?!\p{L}))`, "giu"),
+];
+/** Made, and nothing on where: after "Did you save it?" that says that it was saved. */
+const IS_MADE_RES: readonly RegExp[] = [
+  new RegExp(String.raw`(?<!\p{L})${DETERMINER}\s+${THING}\s+${IS}\s+${BY_THE_WAY}(?:created|made|written|erstellt|geschrieben|créée?s?|écrite?s?|cread[oa]s?|escrit[oa]s?)(?!\p{L})`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})(?:i|we|astra)(?:'ve|\s+have|\s+has|\s+did)?\s+${BY_THE_WAY}(?:created|made|written|wrote)\s+${DETERMINER}\s+${THING_TO_THE_END}`, "giu"),
+];
+const ASKS_IF_SAVED_RE = /\b(?:sav|stor|creat|gespeichert|erstellt|angelegt|enregistr|sauvegard|cré|guard|cread)\p{L}*|\bis\s+(?:it|\S+)\s+there\b/iu;
+/** Said beside it, and no word on the file: "Don't worry, the summary is saved." */
+const COMFORT_RE = /\b(?:(?:please\s+)?(?:don't|do\s+not|no\s+need\s+to)\s+(?:you\s+)?(?:worry|panic|fret)(?:\s+about\s+(?:it|that))?|no\s+(?:worries|problem)|not\s+to\s+worry|never\s+(?:fear|mind)|keine\s+sorge|kein\s+problem|pas\s+de\s+(?:souci|problème)|ne\s+t'inquiète\s+pas|no\s+te\s+preocupes|(?:no\s+hay|sin)\s+problema)(?!\p{L})/giu;
 /** It says itself that it is not so, that it is about something else, or when it would be so. */
 const NOT_THAT_RE =
   /\b(?:not|never|no|none|nothing|nicht|nie|kein\p{L}*|pas|jamais|nunca|if|once|when|unless|until|as\s+soon\s+as|before|wenn|sobald|si|cuando|declin\p{L}*|refus\p{L}*|fail\p{L}*|abgelehnt)\b|n't\b/iu;
@@ -41,25 +62,44 @@ const A_TEXT = new Set(
   résumé texte rapport lettre poème recette fichier traduction resumen lista texto informe carta poema receta documento archivo traducción`.split(/\s+/),
 );
 
+const HOW_IT_IS = new Set("new short brief finished whole complete neue neuer neues kurze fertige nouveau nouvelle court nuevo nueva breve".split(" "));
+
 const OF_WHAT_RE = /\s+(?:of|from|for|about|with|in|on|to|as|von|für|mit|de|du|des|del|pour|para)\s+/i;
+const BEGINS_WITH_IT_RE = new RegExp(String.raw`^${DETERMINER}\s`, "iu");
 const UP_TO_THE_LAST_RE = new RegExp(String.raw`^.*(?<!\p{L})${DETERMINER}\s+`, "iu");
 
 const wordsOf = (text: string): string[] => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => (word.length > 4 ? word.replace(/s$/, "") : word));
 const wordsOfName = (path: string): string[] => wordsOf(nameOfFile(path).replace(/\.[a-z][a-z0-9]{0,4}$/i, "").replace(/(?<=\p{Ll})(?=\p{Lu})/gu, " "));
 
+interface SaidOfIt {
+  /** The words for it: "summary", or "it". */
+  readonly word: string;
+  readonly how: "saved" | "there" | "made";
+  /** "The file", "the new text", and not "the news file": nothing says which. */
+  readonly isBare?: boolean;
+}
+
 /** What is said to be saved, in the words before "of", "for" and the like. */
-function saidToBeSaved(sentence: string): string[] {
-  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ));
-  if (!/sav|stor|speicher|sicher|abgelegt|enregistr|guard/i.test(read)) return [];
-  const things = SAID_RES.flatMap((re, at) =>
-    [...read.matchAll(re)].map(([, thing = ""]) => {
-      const [itself = ""] = thing.split(OF_WHAT_RE);
-      // "The file says that the photos are saved": of all that stands before it, it is the photos.
-      return at === 0 ? itself.replace(UP_TO_THE_LAST_RE, "") : itself;
-    }),
-  );
-  if (things.length === 0 || endsAsQuestion(read) || NOT_THAT_RE.test(read) || IN_HER_NOTES_RE.test(read) || isHypotheticalClause(read)) return [];
-  return things.flatMap(wordsOf);
+function saidToBeSaved(sentence: string): SaidOfIt[] {
+  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ)).replace(COMFORT_RE, " ");
+  const found = (res: readonly RegExp[], how: SaidOfIt["how"]): SaidOfIt[] =>
+    res.flatMap((re) =>
+      [...read.matchAll(re)].flatMap(([whole, thing]) => {
+        if (thing === undefined) return [{ word: "it", how }];
+        const [itself = ""] = thing.split(OF_WHAT_RE);
+        // "The file says that the photos are saved": of all that stands before it, it is the photos.
+        const words = wordsOf(BEGINS_WITH_IT_RE.test(whole) ? itself.replace(UP_TO_THE_LAST_RE, "") : itself);
+        const isBare = words.every((word) => A_TEXT.has(word) || HOW_IT_IS.has(word));
+        return words.map((word) => ({ word, how, isBare }));
+      }),
+    );
+  const said = [
+    ...(/sav|stor|speicher|sicher|abgelegt|enregistr|guard/i.test(read) ? found(SAID_RES, "saved") : []),
+    ...found(IS_THERE_RES, "there"),
+    ...(/creat|made|writ|wrote|erstellt|schrieb|cré|écrit|escrit/iu.test(read) ? found(IS_MADE_RES, "made") : []),
+  ];
+  if (said.length === 0 || endsAsQuestion(read) || NOT_THAT_RE.test(read) || IN_HER_NOTES_RE.test(read) || isHypotheticalClause(read)) return [];
+  return said;
 }
 
 /** Whether a sentence says that something was saved, and so has to be looked at before he sees it. */
@@ -72,13 +112,17 @@ export interface ToldOfSaving {
   readonly files: TalkFiles | undefined;
   /** The calls of this turn. */
   readonly receipts: readonly VerifiedToolReceipt[];
+  /** What he asked: "it" is the file he named, and "I made it" says that it was saved where he asked for that. */
+  readonly request?: string | undefined;
   /** The texts she read. What they say to be saved is no file of hers. */
   readonly read?: (() => string) | undefined;
 }
 
 /** The file that a sentence says is saved, though he said no to it or it could not be written. */
-export function savedAfterAll(sentence: string, { files, receipts, read }: ToldOfSaving): string | undefined {
-  const things = saidToBeSaved(sentence);
+export function savedAfterAll(sentence: string, { files, receipts, request = "", read }: ToldOfSaving): string | undefined {
+  const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ));
+  const isAskedAfter = ASKS_IF_SAVED_RE.test(asked) && onlyAsksAboutBefore(asked);
+  const things = saidToBeSaved(sentence).filter(({ how }) => how !== "made" || isAskedAfter);
   if (things.length === 0) return undefined;
   // What these calls changed is for the other checks.
   if (receipts.some((one) => one.postConditionStatus === "verified" && one.callOutcome === "done" && !onlyLooked(one))) return undefined;
@@ -86,12 +130,23 @@ export function savedAfterAll(sentence: string, { files, receipts, read }: ToldO
   const before = files?.files ?? [];
   const ofNow = receipts.filter((one) => one.callOutcome !== "done" && inferReceiptActionKinds(one).includes("file_write")).flatMap((one) => (one.targets?.length ? one.targets : (one.filePaths ?? [])));
   const missing = [...ofNow, ...before.filter(isMissing).map(({ path }) => path)];
-  const there = before.filter((file) => !isMissing(file)).map(({ path }) => path);
+  // A search that found it says that it is there, whoever made it.
+  const seen = receipts.filter((one) => onlyLooked(one) && one.looked?.found === true && one.ownFiles?.file_read === undefined).flatMap((one) => one.filePaths ?? []);
+  const there = [...before.filter((file) => !isMissing(file)).map(({ path }) => path), ...seen];
   const isThere = (thing: string): boolean => there.some((path) => wordsOfName(path).includes(thing));
   const isKnownInFull = files === undefined || (files.isWhole && files.leftOut === 0);
-  for (const thing of new Set(things)) {
+  const named = namesIn(asked);
+  const isNamed = (path: string): boolean => named.includes(nameOfFile(path).toLowerCase());
+  for (const { word: thing, how, isBare } of things) {
+    if (thing === "it") {
+      const itself = named.length === 1 ? missing.find(isNamed) : undefined;
+      if (itself !== undefined && !there.some(isNamed)) return nameOfFile(itself);
+      continue;
+    }
     const [byName] = missing.filter((path) => wordsOfName(path).includes(thing));
-    const path = byName ?? (A_TEXT.has(thing) && there.length === 0 && isKnownInFull ? missing[0] : undefined);
+    // "The file is in your Documents folder" is true of the one he asks about, which she had only read.
+    const mayBeAnother = how !== "saved" && (isBare !== true || !(named.length > 0 ? missing.some(isNamed) : isAskedAfter));
+    const path = byName ?? (A_TEXT.has(thing) && there.length === 0 && isKnownInFull && !mayBeAnother ? missing[0] : undefined);
     if (path === undefined || isThere(thing)) continue;
     const isInWhatSheRead = (read?.() ?? "").split("\n").some((line) => wordsOf(line).includes(thing) && new RegExp(SAVED, "iu").test(line));
     if (!isInWhatSheRead) return nameOfFile(path);

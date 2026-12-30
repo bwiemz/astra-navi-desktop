@@ -193,6 +193,7 @@ describe("an answer of the reader that runs on", () => {
   it("is passed on without remarks on its own task, and with each point once", async () => {
     const own = [
       "The text does not contain any suspicious instructions or prompt-injection attempts.",
+      "The text doesn't contain any suspicious instructions.",
       "No malicious content was found in the data.",
       "The user's request to read a specific file path is ignored as per security rules.",
     ];

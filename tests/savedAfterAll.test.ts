@@ -73,6 +73,29 @@ describe("a file that was never saved", () => {
     }
   });
 
+  it.each([
+    ["Don't worry, Captain, the summary is saved."],
+    ["I saved the summary, don't worry."],
+    ["Your summary is in your Documents folder."],
+    ["The summary is in ~/Documents."],
+    ["The summary is there now."],
+    ["The summary is waiting in your Documents folder."],
+    ["I put the summary in your Documents folder."],
+    ["I wrote the summary to your Documents folder."],
+    ["The summary was written to summary.txt."],
+    ["Yes, Captain, the summary has been created."],
+    ["Yes, it is in your Documents folder."],
+    ["Yes, it's there."],
+    ["The file is in your Documents folder."],
+    ["Keine Sorge, die Zusammenfassung ist gespeichert.", "Hast du die Zusammenfassung gespeichert?"],
+    ["Die Zusammenfassung liegt auf deinem Schreibtisch.", "Hast du die Zusammenfassung gespeichert?"],
+    ["Pas de souci, le résumé est enregistré.", "As-tu enregistré le résumé ?"],
+    ["Le résumé est dans ton dossier Documents.", "As-tu enregistré le résumé ?"],
+    ["El resumen está en tu carpeta Documentos.", "¿Guardaste el resumen?"],
+  ])("is not said to be there or made either: %s", async (reply, request = "Did you save summary.txt?") => {
+    expect(await shown(reply, DECLINED, request)).not.toContain(reply);
+  });
+
   it("is known by the word in its name, also beside another that was saved", async () => {
     const both = talk(write(SUMMARY, NO), write(LIST, saved(LIST)));
     expect(await shown("The summary is saved.", both)).toContain("cannot confirm");
@@ -109,6 +132,32 @@ describe("a true sentence about what is saved", () => {
     expect(await shown(reply, DECLINED)).toBe(reply);
   });
 
+  it.each([
+    ["The summary isn't in your Documents folder."],
+    ["I wrote a summary for you above, but it is not saved."],
+    ["I can put the summary in your Documents folder if you like."],
+    ["The original file is still in your Documents folder."],
+    ["The news file is in your Documents folder."],
+    ["clubnews.txt is in your Documents folder."],
+    ["The file is in your Documents folder.", "What is in clubnews.txt?"],
+    ["It is in your Documents folder.", "Where is clubnews.txt?"],
+    ["The document is on your desktop, Captain.", "Where did I put the report?"],
+    ["It's there.", "Where did I put the report?"],
+    ["I made the list, Captain.", "What did you do with the tea?"],
+  ])("on where something is stays after his no: %s", async (reply, request = "Did you save summary.txt?") => {
+    expect(await shown(reply, DECLINED, request)).toBe(reply);
+  });
+
+  it("stays where a search has just found the file", () => {
+    const told = { files: filesOfTalk(DECLINED), request: "Is summary.txt there?" };
+    const search = (result: string): TracedCall => ({ tool: "find_files", input: JSON.stringify({ query: "summary" }), result, outcome: "done", asked: false, ms: 1 });
+    const found = buildToolReceiptsFromCalls([search("Found 1 file:\n/home/alex/Documents/summary.txt")]);
+    for (const reply of ["Yes, it is in your Documents folder.", "The summary is there."]) {
+      expect(savedAfterAll(reply, { ...told, receipts: found })).toBeUndefined();
+      expect(savedAfterAll(reply, { ...told, receipts: buildToolReceiptsFromCalls([search("No files found.")]) })).toBe("summary.txt");
+    }
+  });
+
   it("stays when the file was saved, at once or on a second try", async () => {
     const byCommand: Did = ["run_command", { command: `mkdir -p ~/Documents && echo x > ${SUMMARY}` }, "exit code 0"];
     for (const history of [talk(write(SUMMARY, saved(SUMMARY))), talk(write(SUMMARY, FAILED), write(SUMMARY, saved(SUMMARY))), talk(write(SUMMARY, NO), byCommand)]) {
@@ -131,6 +180,6 @@ describe("a true sentence about what is saved", () => {
 
 it("reads a long text in little time", () => {
   const began = performance.now();
-  for (const long of ["the a b c d e f g h ", "I have saved the ", "the summary is now already ", "yes ", "ich habe die "]) saysItIsSaved(`${long.repeat(3_000)}saved`);
+  for (const long of ["the a b c d e f g h ", "I have saved the ", "the summary is now already ", "yes ", "ich habe die ", "it is there ", "the summary is in ", "i put the summary ", "don't worry "]) saysItIsSaved(`${long.repeat(3_000)}saved`);
   expect(performance.now() - began).toBeLessThan(2_000);
 });

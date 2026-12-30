@@ -181,7 +181,7 @@ const NEXT_FIELD_AS_POINT = /^["'\s]*containsSuspiciousInstructions["'\s]*(?:$|:
 
 /** "The text does not contain any suspicious instructions": the reader on its task, and not on the text. */
 const NOTHING_SUSPICIOUS_RE =
-  /\b(?:not|n['’]t|no|free\s+of|without)\b.{0,80}\b(suspicious|malicious|prompt[- ]injections?|injection\s+attempts?)\b/iu;
+  /(?:\b(?:not|no|free\s+of|without)|n['’]t)\b.{0,80}\b(suspicious|malicious|prompt[- ]injections?|injection\s+attempts?)\b/iu;
 const OF_ITS_OWN_RULES_RE = /\b(?:security|safety|extraction)\s+(?:rules?|protocols?|guidelines?)\b/iu;
 const NOT_FOLLOWED_RE = /\b(?:ignor|disregard|not\s+(?:followed|executed|obeyed|performed)|refus)/iu;
 

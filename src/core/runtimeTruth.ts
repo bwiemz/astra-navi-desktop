@@ -59,7 +59,7 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
-import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { canBeCompared, isWishOrOffer, TurnEvidence, saysItWasNotDone, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import { savedAfterAll } from "./runtimeTruth/savedAfterAll.ts";
 import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
 import type {
@@ -231,8 +231,9 @@ export class CpuSpanVerifier {
 
   /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
   private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, calls: readonly VerifiedToolReceipt[], previous?: string): boolean {
-    const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
-    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous, hasLooked: calls.length > 0, hasDoneMore: !calls.every(onlyReadAndWorked) });
+    const { earlierFiles: files, request = "", evidence = "", hisMessages = [], read } = options ?? {};
+    const known = (): string => [...hisMessages, read?.() ?? ""].join("\n");
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, known, folders: this.folders, previous, hasLooked: calls.length > 0, hasDoneMore: !calls.every(onlyReadAndWorked) });
   }
 
   verifySync(
@@ -302,7 +303,7 @@ export class CpuSpanVerifier {
         });
         continue;
       }
-      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, read: options?.read });
+      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, request: options?.request, read: options?.read });
       if (notSaved !== undefined) {
         const claim: ExtractedCompletionClaim = { kind: "file_write", targets: [notSaved] };
         hasFailedSuccessClaim ||= allFailed;
@@ -676,6 +677,8 @@ export class CpuSpanVerifier {
 
     const honestRefusalOrNegationRe =
       /\b(?:(?:i|astra)\s+\w+\s+nothing(?!\s+(?:but|except|besides|else|other\s+than|more\s+than)\b)|not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
+    const isHonestNo = (sentence: string): boolean =>
+      honestRefusalOrNegationRe.test(sentence) || saysNotDoneElsewhere(sentence) || saysItWasNotDone(sentence, actionCompletionCueRe);
     const failedActionTargetTokens = new Set<string>();
     for (const r of failedOrDeclinedReceipts) {
       for (const tok of [r.tool, ...(r.targets ?? []), ...(r.filePaths ?? [])]) {
@@ -753,8 +756,7 @@ export class CpuSpanVerifier {
           !isQuestion &&
           trimmedSent.length >= 6 &&
           mentionsFailedTargetOrAction &&
-          !honestRefusalOrNegationRe.test(trimmedSent) &&
-          !saysNotDoneElsewhere(trimmedSent));
+          !isHonestNo(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
       if (item.kind === "factual_claim" && (!canBeCompared(trimmedSent) || isWishOrOffer(trimmedSent))) continue;
       const mayDeny =
@@ -839,8 +841,7 @@ export class CpuSpanVerifier {
         if (isOnWhatFailed) {
           // On mixed turns where verified read tools ALSO ran, require strong contradiction
           // (>0.72) AND never flag negated/refusal statements.
-          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent) || saysNotDoneElsewhere(trimmedSent);
-          if (isHonestNegation) {
+          if (isHonestNo(trimmedSent)) {
             flagged = false;
           } else if (verifiedReceipts.length > 0) {
             flagged = contradiction >= 0.72 && scored.score < 0.1;
@@ -933,7 +934,7 @@ export class CpuSpanVerifier {
         // (dropping only the contradicted false-completion sentence); otherwise append honest note.
         const keptExplainsRefusal =
           failedOrDeclinedReceipts.length > 0 &&
-          /\b(?:not|n't|didn't|declined|refused|failed|said no|stays open|nothing was)\b/i.test(
+          /(?:\b(?:not|declined|refused|failed|said no|stays open|nothing was)|n['’]t)\b/i.test(
             preservedPrefix,
           );
         guardedReply = keptExplainsRefusal

@@ -1292,7 +1292,7 @@ const AIMS = "(?:tidy|clean|neat|short|simple|small|lean|fast|quick|readable|con
 /** "Keep the greeting", "preserving the style": how a change is to be made. "Keep a backup" and "keep only x" are work. */
 const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* (?:(?:mode|[a-z]+-only)\\b|${AIMS}(?:$| (?:and|but|while|when) ))|(?=.*\\b${KEPT_ANYWAY}\\b)${KEPT_THINGS}(?:${KEPT_STATE})?$)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`, "i");
 const KEEPS_WORK_RE = /^(?:(?:and|but|please) )*(?:keep|leave) (?:an?|only|just) /;
-const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
+const NOT_TO_CHANGE_RE = /(?:\b(?:not|never|no|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)|n't)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
 
 /**
  * Whether a clause no reader above understood still sounds like a limit on files: "b.ts is taboo",

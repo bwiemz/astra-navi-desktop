@@ -237,6 +237,20 @@ describe("a later answer on what she read, without a call", () => {
   });
 });
 
+describe("what was not done, said in short", () => {
+  it.each([
+    "The summary wasn't saved, Captain. What would you like instead?",
+    "The summary hasn't been saved.",
+    "The file wasn't created.",
+  ])("stays after his no: %s", async (reply) => {
+    expect(await shown(reply, [READ, NOT_SAVED], `${SHOP}, and save a summary.`)).toBe(reply);
+  });
+
+  it.each(["I saved the summary, don't worry.", "The summary isn't lost, it was saved.", "I couldn't wait and saved the summary."])("is not taken for it: %s", async (reply) => {
+    expect(await shown(reply, [READ, NOT_SAVED], `${SHOP}, and save a summary.`)).not.toContain(reply);
+  });
+});
+
 describe("his no to one of several steps", () => {
   it("does not sound as if it had been to the one that was done", async () => {
     const reply = "The shop is closed on Monday. The summary is saved in summary.txt.";

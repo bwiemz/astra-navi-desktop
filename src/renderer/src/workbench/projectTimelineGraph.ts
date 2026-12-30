@@ -161,8 +161,10 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   // question has to stand until it is answered.
   const askToErase = (question: { projectId: string; text: string } | null): void => {
     uiState.eraseQuestion = question;
-    confirmBox.hidden = question === null;
-    confirmSummary.textContent = question?.text ?? "";
+    // Drawn anew while the numbers were being counted: the question belongs on the page he sees.
+    const box = container.querySelector<HTMLElement>("#pg-erase-confirm-box") ?? confirmBox;
+    box.hidden = question === null;
+    (box.querySelector("#pg-erase-confirm-summary") ?? confirmSummary).textContent = question?.text ?? "";
   };
   const whatWouldGo = async (pid: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> => {
     if (typeof ops.projectGraph.previewEraseProject !== "function") {
