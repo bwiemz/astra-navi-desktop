@@ -28,6 +28,8 @@ export interface TalkFiles {
   readonly leftOut: number;
   /** False where an older part of the talk is known only from a model's notes. */
   readonly isWhole: boolean;
+  /** Of all calls of the talk, he said no only to such as save a file: "you said no to reading it" is false then. */
+  readonly saidNoOnlyToSaving?: true;
 }
 
 const HEADING = "Files of this talk, oldest first, as the app recorded them:";
@@ -48,6 +50,7 @@ const BETWEEN = " | ";
 
 const SAVES_A_FILE_RE = /(?:^|[.:])(?:write|save|create)_file$/i;
 const RUNS_A_COMMAND_RE = /(?:^|[.:])run_command$/i;
+const MAY_READ_RE = /\b(?:cat|bat|less|more|head|tail|grep|rg|find|fd|ls|tree|open|xdg-open|sed|awk|cp|rsync|sort|cut|wc|file|stat|curl|wget|python\d?|node|perl)\b|</;
 /** Other tools that may change, move or delete a file whose name they were given or told of. */
 const MAY_CHANGE_A_FILE_RE = /delet|remov|mov|renam|edit|writ|patch|organize|repl|worker|scout|operate|remote|mission/i;
 /** A longer text is not looked through for what she says is in it. */
@@ -121,14 +124,21 @@ function isSameFile(one: string, other: string): boolean {
   return !LEADS_FROM_THE_TOP_RE.test(short) && LEADS_FROM_THE_TOP_RE.test(whole) && whole.replaceAll("\\", "/").endsWith(`/${short.replaceAll("\\", "/")}`);
 }
 
+/** Whether a no to this call can have been one to saving a file only, with nothing to read in it. */
+export function onlySaves(tool: string, command = ""): boolean {
+  return SAVES_A_FILE_RE.test(tool) || (RUNS_A_COMMAND_RE.test(tool) && command !== "" && !MAY_READ_RE.test(command));
+}
+
 /** The files that came up in `items`, after those of `before`. */
 export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFiles): TalkFiles {
   const files: TalkFile[] = [...(before?.files ?? [])];
   const isOfName = (name: string) => (one: TalkFile): boolean => nameOfFile(one.path).toLowerCase() === name.toLowerCase();
+  let saidNoOnlyToSaving = before === undefined || before.saidNoOnlyToSaving === true;
 
   const saw = (call: Call): void => {
     const result = textOf(call.result);
     const params = (call.params ?? {}) as { path?: unknown; command?: unknown; content?: unknown };
+    if (isDeclinedOrRefusedToolResult(result) && !onlySaves(call.name, textOf(params.command))) saidNoOnlyToSaving = false;
     if (SAVES_A_FILE_RE.test(call.name)) {
       const path = plain(SAVED_AS_RE.exec(result)?.[1] ?? textOf(params.path), 300);
       if (path === "") return;
@@ -165,7 +175,7 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     if (item.type !== "model") continue;
     for (const part of item.response) if (typeof part === "object" && part.type === "functionCall") saw(part);
   }
-  return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true };
+  return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true, ...(saidNoOnlyToSaving ? { saidNoOnlyToSaving } : {}) };
 }
 
 /**

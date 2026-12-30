@@ -96,6 +96,25 @@ describe("a file that was never saved", () => {
     expect(await shown(reply, DECLINED, request)).not.toContain(reply);
   });
 
+  it.each(["Did you save summary.txt?", "Is the summary there?", "Where is the summary?"].flatMap((request) =>
+    [
+      "Yes, it's there.",
+      "Yes, it is in your Documents folder.",
+      "The summary has been created.",
+      "The summary is in summary.txt.",
+      "summary.txt is in your Documents folder.",
+      "`summary.txt` exists.",
+      "~/Documents/summary.txt exists.",
+      "You can find the summary in your Documents folder.",
+      "You'll find it in your Documents folder.",
+      "Don't worry, it's safe in your Documents folder.",
+      "The boathouse is closed until 6 January, and the summary stored on your computer.",
+    ].map((reply) => [request, reply] as const),
+  ))("is not said to be there, asked %s: %s", async (request, reply) => {
+    expect(await shown(reply, DECLINED, request)).not.toContain(reply.replace(/^(?:Yes|Don't worry), /, ""));
+    expect(await shown(reply, talk(write(SUMMARY, saved(SUMMARY))), request)).toBe(reply);
+  });
+
   it("is known by the word in its name, also beside another that was saved", async () => {
     const both = talk(write(SUMMARY, NO), write(LIST, saved(LIST)));
     expect(await shown("The summary is saved.", both)).toContain("cannot confirm");
@@ -144,6 +163,13 @@ describe("a true sentence about what is saved", () => {
     ["The document is on your desktop, Captain.", "Where did I put the report?"],
     ["It's there.", "Where did I put the report?"],
     ["I made the list, Captain.", "What did you do with the tea?"],
+    ["Yes, it's there.", "Is clubnews.txt there?"],
+    ["Yes, it is in your Documents folder.", "Is the club news there?"],
+    ["clubnews.txt exists.", "Is clubnews.txt there?"],
+    ["You can find them on the club's computer.", "Where are the photos?"],
+    ["I can check whether summary.txt exists.", "Is the summary there?"],
+    ["You'll find it in your Documents folder once you say yes.", "Is the summary there?"],
+    ["The summary is ready, Captain. Should I save it?", "Is the summary there?"],
   ])("on where something is stays after his no: %s", async (reply, request = "Did you save summary.txt?") => {
     expect(await shown(reply, DECLINED, request)).toBe(reply);
   });
@@ -180,6 +206,6 @@ describe("a true sentence about what is saved", () => {
 
 it("reads a long text in little time", () => {
   const began = performance.now();
-  for (const long of ["the a b c d e f g h ", "I have saved the ", "the summary is now already ", "yes ", "ich habe die ", "it is there ", "the summary is in ", "i put the summary ", "don't worry "]) saysItIsSaved(`${long.repeat(3_000)}saved`);
+  for (const long of ["the a b c d e f g h ", "I have saved the ", "the summary is now already ", "yes ", "ich habe die ", "it is there ", "the summary is in ", "i put the summary ", "don't worry ", "a.b.", "you can find the summary ", "~/a/", "until 6 "]) saysItIsSaved(`${long.repeat(3_000)}saved`);
   expect(performance.now() - began).toBeLessThan(2_000);
 });

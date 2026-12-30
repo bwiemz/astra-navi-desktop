@@ -40,6 +40,7 @@ import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { backedByItsWords, GUARD_LINES, onlyReadAndWorked, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
 import { saysItIsSaved } from "./runtimeTruth/savedAfterAll.ts";
+import { saysHeDeclinedReading } from "./runtimeTruth/whatHeDeclined.ts";
 import { whatWasRead, type ReadText } from "./runtimeTruth/whatSheRead.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TalkFiles } from "./talkFiles.ts";
@@ -545,7 +546,7 @@ export function shouldHoldSentenceForTruthVerification(
     return true;
   }
   // "The summary is saved.": he may have said no to it before.
-  return saysItIsSaved(sentence);
+  return saysItIsSaved(sentence) || saysHeDeclinedReading(sentence);
 }
 
 export interface StreamPreEmitGateOptions {

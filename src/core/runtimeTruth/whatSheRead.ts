@@ -81,6 +81,17 @@ const ANY_DEED_RE = new RegExp(
 );
 /** "It covers", "the news has": the text itself, and no thing in it. */
 const OF_THE_TEXT_RE = /\b(?:cover|contain|includ|list|mention|describ|tell|say|report|show|speak|talk|updat|news|file|page|text|document|article|note)\w*/gi;
+/** What the text calls "saved", she may call "stored". */
+const SAME_DEED: readonly (readonly string[])[] = [
+  ["saved", "stored", "kept", "filed", "archived"],
+  ["sent", "mailed", "emailed", "e-mailed", "distributed", "delivered", "forwarded", "circulated"],
+  ["repaired", "fixed", "mended"],
+  ["closed", "shut"],
+  ["deleted", "removed", "erased"],
+  ["finished", "completed", "complete", "done"],
+];
+const wordsForDeed = (deed: string): readonly string[] => SAME_DEED.find((words) => words.includes(deed)) ?? [deed];
+
 const NEXT_PART_RE = /[,;:()\u2013\u2014]|\s(?:and|but|or|while)\s/i;
 
 const MAX_READ = 1_000;
@@ -150,8 +161,9 @@ export class WhatSheRead {
       deeds.every(({ deed, part }) => {
         const things = [...wordsOf(part.replace(ANY_DEED_RE, " ").replace(OF_THE_TEXT_RE, " "))];
         const enough = Math.min(things.length, 2);
+        const itsWords = wordsForDeed(deed);
         const isOfIt = (line: { text: string; words: Set<string> }): boolean =>
-          [...line.text.toLowerCase().matchAll(/\p{L}+/gu)].some(([word]) => word === deed) && things.filter((word) => line.words.has(word)).length >= enough;
+          [...line.text.toLowerCase().matchAll(/\p{L}+/gu)].some(([word]) => itsWords.includes(word)) && things.filter((word) => line.words.has(word)).length >= enough;
         return enough > 0 && this.linesRead().some(isOfIt);
       })
     );

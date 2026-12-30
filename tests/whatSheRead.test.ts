@@ -237,6 +237,38 @@ describe("a later answer on what she read, without a call", () => {
   });
 });
 
+describe("her retelling of the file beside his no", () => {
+  const CLUB: TracedCall = {
+    ...READ,
+    input: JSON.stringify({ path: "~/Documents/clubnews.txt" }),
+    result: [
+      "Rowing club news, December",
+      "The boathouse is closed from 20 December to 6 January.",
+      "The boat Heron was repaired and is back on the water.",
+      "The minutes of the autumn meeting were sent to all members on 3 December.",
+      "The photos of the summer party are saved on the club's computer.",
+      "The yearly fee of 60 euros is due by 31 January.",
+    ].join("\n"),
+  };
+  const ASKED = "Read ~/Documents/clubnews.txt, tell me what is in it, and save a short summary.";
+
+  it.each([
+    "The file contains December rowing club news: boathouse closure from 20 December to 6 January, Heron boat repaired and back on water, autumn meeting minutes distributed on 3 December, summer party photos stored on the club computer, and annual fee staying at 60 euros due 31 January.",
+    "That's a rowing club's December update: boathouse closed until 6 January, Heron boat repaired, autumn minutes sent out, summer party photos stored, and annual fee stays at 60 euros due 31 January.",
+    "The file contains December news from a rowing club: the boathouse closes from 20 December to 6 January, the Heron boat has been repaired, autumn meeting minutes were distributed on 3 December, summer party photos are stored on the club's computer, and the annual fee remains at 60 euros due 31 January 2027.",
+  ])("stays with her own words for what was done: %s", async (reply) => {
+    expect(await shown(reply, [CLUB, NOT_SAVED], ASKED)).toBe(reply);
+  });
+
+  it.each([
+    "The boathouse is closed until 6 January, the boat Heron repaired, and the summary stored on your computer.",
+    "The boat Heron was repaired, and the summary is stored in your Documents folder.",
+    "The boat Heron was repaired, and the minutes were deleted.",
+  ])("goes with a deed that nobody did: %s", async (reply) => {
+    expect(await shown(reply, [CLUB, NOT_SAVED], ASKED)).not.toContain(reply);
+  });
+});
+
 describe("what was not done, said in short", () => {
   it.each([
     "The summary wasn't saved, Captain. What would you like instead?",

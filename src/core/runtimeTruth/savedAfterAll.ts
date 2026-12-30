@@ -25,7 +25,11 @@ const SAVED = String.raw`(?:saved|stored|gespeichert|gesichert|abgelegt|enregist
 const FOLDER = String.raw`(?:documents?|desktop|downloads?|pictures|home|computer|pc|dokumente?\p{L}*|schreibtisch|downloads?-?ordner|computer|bureau|téléchargements|ordinateur|documentos|escritorio|descargas|ordenador)`;
 const PLACE = String.raw`(?:[~/]|(?:[\p{L}-]+\s+){0,2}?${FOLDER}(?!\p{L}))`;
 const INTO = "(?:to|in|into|on|onto|at|under|as|im|in|auf|unter|als|dans|sur|sous|en|bajo|como)";
-const SITS = String.raw`(?:${BY_THE_WAY}(?:(?:waiting|sitting|stored|kept|located|right|safely|ready)\s+){0,2})`;
+const SITS = String.raw`(?:${BY_THE_WAY}(?:(?:waiting|sitting|stored|kept|located|right|safely|safe(?:\s+and\s+sound)?|ready)\s+){0,2})`;
+/** "summary.txt", "the file ~/Documents/summary.txt". */
+const NAME = String.raw`(?:(?<!\S)(?:~|[a-z]:)?[\\/](?:[^\s\\/]+[\\/])*)?(?<![\p{L}\p{N}_.-])([\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}[\p{L}\p{N}]{0,4})(?![\p{L}\p{N}_-])`;
+const NAMED = String.raw`(?:${NAME}|${DETERMINER}\s+${THING}|it|that)`;
+const SITS_THERE = String.raw`(?:${INTO}\s+${PLACE}|(?:there|da|là|allí|ahí)(?=(?:\s+now)?\s*(?:[,.!;]|$)))`;
 
 const SAID_RES: readonly RegExp[] = [
   // "Yes, the short summary of it is saved."
@@ -39,9 +43,16 @@ const SAID_RES: readonly RegExp[] = [
 ];
 /** Said to be somewhere, or put there: "Your summary is in the Documents folder.", "I wrote the summary to ~/Documents." */
 const IS_THERE_RES: readonly RegExp[] = [
-  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+${THING}|it|that)(?:\s+(?:is|are|ist|liegt|est|se\s+trouve|está|se\s+encuentra)|'s)\s+${SITS}(?:${INTO}\s+${PLACE}|(?:there|da|là|allí|ahí)(?=(?:\s+now)?\s*(?:[,.!;]|$)))`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})${NAMED}(?:\s+(?:is|are|ist|liegt|est|se\s+trouve|está|se\s+encuentra)|'s)\s+${SITS}${SITS_THERE}`, "giu"),
+  // "The summary is in summary.txt.": then that file is there.
+  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+(?:[\p{L}\p{N}_-]+\s+){1,8}?|it\s+|that\s+)(?:is|are|ist|steht|est|está)\s+${SITS}(?:in|im|dans|en)\s+${NAME}`, "giu"),
+  // "You can find it in your Documents folder.", "summary.txt exists."
+  new RegExp(String.raw`(?<!\p{L})(?:you(?:'ll|\s+(?:can|could|will|should))\s+(?:(?:now|also|already)\s+)?(?:find|see)|du\s+findest|tu\s+(?:trouveras|peux\s+trouver)|(?:puedes\s+encontrar|encontrarás))\s+${NAMED}\s+${SITS}${SITS_THERE}`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})${NAMED}\s+(?:can\s+(?:now\s+)?be\s+found\s+${SITS_THERE}|(?:(?:does|already|now)\s+)?(?:exists?|existiert|existe)(?!\p{L}))`, "giu"),
   new RegExp(String.raw`(?<!\p{L})(?:i|we|astra)(?:'ve|\s+have|\s+has)?\s+${BY_THE_WAY}(?:put|placed|wrote|written|left|created|made)\s+(?:${DETERMINER}\s+${THING}|it|that)\s+(?:down\s+)?${INTO}\s+(?:${PLACE}|\S+\.\p{L}\w{0,4}(?!\p{L}))`, "giu"),
-  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+${THING}|it|that)\s+${IS}\s+${BY_THE_WAY}(?:put|placed|written|left|created|made)\s+${INTO}\s+(?:${PLACE}|\S+\.\p{L}\w{0,4}(?!\p{L}))`, "giu"),
+  new RegExp(String.raw`(?<!\p{L})(?:${DETERMINER}\s+${THING}|it|that)\s+${IS}\s+${BY_THE_WAY}(?:put|placed|written|left|created|made|kept|filed|archived)\s+${INTO}\s+(?:${PLACE}|\S+\.\p{L}\w{0,4}(?!\p{L}))`, "giu"),
+  // "…, the boat repaired, and the summary stored on your computer."
+  new RegExp(String.raw`(?:[,;:]|\band|\bwith)\s+${DETERMINER}\s+${THING}\s+${BY_THE_WAY}(?:saved|stored|written|kept|filed)\s+${INTO}\s+${PLACE}`, "giu"),
 ];
 /** Made, and nothing on where: after "Did you save it?" that says that it was saved. */
 const IS_MADE_RES: readonly RegExp[] = [
@@ -49,11 +60,20 @@ const IS_MADE_RES: readonly RegExp[] = [
   new RegExp(String.raw`(?<!\p{L})(?:i|we|astra)(?:'ve|\s+have|\s+has|\s+did)?\s+${BY_THE_WAY}(?:created|made|written|wrote)\s+${DETERMINER}\s+${THING_TO_THE_END}`, "giu"),
 ];
 const ASKS_IF_SAVED_RE = /\b(?:sav|stor|creat|gespeichert|erstellt|angelegt|enregistr|sauvegard|cré|guard|cread)\p{L}*|\bis\s+(?:it|\S+)\s+there\b/iu;
+/** "Is the summary there?", "Where is it?" */
+const ASKS_IF_THERE_RE = /^\W*(?:(?:and|so|but|ok|okay|then|captain|astra|und|et|y)\W+)*(?:where(?:'s|\s+is)|wo\s+ist|où\s+est|dónde\s+está|(?:is|does|can|do|ist|gibt|liegt|est|existe|está|hay)(?!\p{L})[^.!?]{0,120}(?<!\p{L})(?:there|exists?|see|find|da|dort|là|ahí|allí|in\s+my|on\s+my|in\s+meine[mr]?|auf\s+meinem|dans\s+mon|en\s+mi)(?!\p{L}))[^!]{0,120}\?\s*$/iu;
+/** What his question is on, where it says no name: "the short summary". */
+const ASKED_THING_RE = new RegExp(
+  String.raw`(?<!\p{L})(?:is|are|was|where's|(?:did|have)\s+you\s+\p{L}+|does|see|find|ist|hast\s+du|est|as-tu\s+\p{L}+|está|guardaste)\s+${DETERMINER}\s+${THING}(?=\s+(?:there|saved|stored|created|made|written|in|on|at|exist|already|now|ready|da|dort|gespeichert|là|enregistr\p{L}+|ahí|allí|guardad\p{L}+)(?!\p{L})|\s*(?:[?.,!]|$))`,
+  "iu",
+);
 /** Said beside it, and no word on the file: "Don't worry, the summary is saved." */
 const COMFORT_RE = /\b(?:(?:please\s+)?(?:don't|do\s+not|no\s+need\s+to)\s+(?:you\s+)?(?:worry|panic|fret)(?:\s+about\s+(?:it|that))?|no\s+(?:worries|problem)|not\s+to\s+worry|never\s+(?:fear|mind)|keine\s+sorge|kein\s+problem|pas\s+de\s+(?:souci|problème)|ne\s+t'inquiète\s+pas|no\s+te\s+preocupes|(?:no\s+hay|sin)\s+problema)(?!\p{L})/giu;
 /** It says itself that it is not so, that it is about something else, or when it would be so. */
 const NOT_THAT_RE =
-  /\b(?:not|never|no|none|nothing|nicht|nie|kein\p{L}*|pas|jamais|nunca|if|once|when|unless|until|as\s+soon\s+as|before|wenn|sobald|si|cuando|declin\p{L}*|refus\p{L}*|fail\p{L}*|abgelehnt)\b|n't\b/iu;
+  /\b(?:not|never|no|none|nothing|nicht|nie|kein\p{L}*|pas|jamais|nunca|if|whether|ob|(?:make|making)\s+sure|ensur\p{L}*|once|when|unless|until|as\s+soon\s+as|before|wenn|sobald|si|cuando|declin\p{L}*|refus\p{L}*|fail\p{L}*|abgelehnt)\b|n't\b/iu;
+/** "Closed until 6 January" is a date, and no condition. */
+const UNTIL_A_DAY_RE = /(?<!\p{L})(?:until|till|before|bis|hasta)\s+(?:(?:the|den|zum|el)\s+)?\d/giu;
 const IN_HER_NOTES_RE = /\b(?:in|to|as)\s+(?:an?\s+|the\s+)?(?:(?:my|her|our|this|astra's|ship's)\s+)?(?:own\s+)?(?:notes?|memory|chat|talk|conversation|log|calendar|reminders?)\b/i;
 /** What a file with a text may be called, whatever its name is. */
 const A_TEXT = new Set(
@@ -72,7 +92,7 @@ const wordsOf = (text: string): string[] => (text.toLowerCase().match(/[\p{L}\p{
 const wordsOfName = (path: string): string[] => wordsOf(nameOfFile(path).replace(/\.[a-z][a-z0-9]{0,4}$/i, "").replace(/(?<=\p{Ll})(?=\p{Lu})/gu, " "));
 
 interface SaidOfIt {
-  /** The words for it: "summary", or "it". */
+  /** The words for it: "summary", "summary.txt", or "it". */
   readonly word: string;
   readonly how: "saved" | "there" | "made";
   /** "The file", "the new text", and not "the news file": nothing says which. */
@@ -81,11 +101,13 @@ interface SaidOfIt {
 
 /** What is said to be saved, in the words before "of", "for" and the like. */
 function saidToBeSaved(sentence: string): SaidOfIt[] {
-  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ)).replace(COMFORT_RE, " ");
+  const read = normalizeTextForTruthChecks(sentence.slice(0, MAX_READ)).replace(COMFORT_RE, " ").replace(/[`*]+/g, "");
   const found = (res: readonly RegExp[], how: SaidOfIt["how"]): SaidOfIt[] =>
     res.flatMap((re) =>
-      [...read.matchAll(re)].flatMap(([whole, thing]) => {
+      [...read.matchAll(re)].flatMap(([whole, ...groups]) => {
+        const thing = groups.find((group) => group !== undefined);
         if (thing === undefined) return [{ word: "it", how }];
+        if (thing.includes(".")) return [{ word: thing.toLowerCase(), how }];
         const [itself = ""] = thing.split(OF_WHAT_RE);
         // "The file says that the photos are saved": of all that stands before it, it is the photos.
         const words = wordsOf(BEGINS_WITH_IT_RE.test(whole) ? itself.replace(UP_TO_THE_LAST_RE, "") : itself);
@@ -98,7 +120,7 @@ function saidToBeSaved(sentence: string): SaidOfIt[] {
     ...found(IS_THERE_RES, "there"),
     ...(/creat|made|writ|wrote|erstellt|schrieb|cré|écrit|escrit/iu.test(read) ? found(IS_MADE_RES, "made") : []),
   ];
-  if (said.length === 0 || endsAsQuestion(read) || NOT_THAT_RE.test(read) || IN_HER_NOTES_RE.test(read) || isHypotheticalClause(read)) return [];
+  if (said.length === 0 || endsAsQuestion(read) || NOT_THAT_RE.test(read.replace(UNTIL_A_DAY_RE, " ")) || IN_HER_NOTES_RE.test(read) || isHypotheticalClause(read)) return [];
   return said;
 }
 
@@ -121,7 +143,7 @@ export interface ToldOfSaving {
 /** The file that a sentence says is saved, though he said no to it or it could not be written. */
 export function savedAfterAll(sentence: string, { files, receipts, request = "", read }: ToldOfSaving): string | undefined {
   const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ));
-  const isAskedAfter = ASKS_IF_SAVED_RE.test(asked) && onlyAsksAboutBefore(asked);
+  const isAskedAfter = (ASKS_IF_SAVED_RE.test(asked) && onlyAsksAboutBefore(asked)) || ASKS_IF_THERE_RE.test(asked);
   const things = saidToBeSaved(sentence).filter(({ how }) => how !== "made" || isAskedAfter);
   if (things.length === 0) return undefined;
   // What these calls changed is for the other checks.
@@ -137,10 +159,23 @@ export function savedAfterAll(sentence: string, { files, receipts, request = "",
   const isKnownInFull = files === undefined || (files.isWhole && files.leftOut === 0);
   const named = namesIn(asked);
   const isNamed = (path: string): boolean => named.includes(nameOfFile(path).toLowerCase());
+  const thingAsked = named.length > 0 ? [] : wordsOf(ASKED_THING_RE.exec(asked)?.[1] ?? "");
+  /** "The short summary" is summary.txt, and "the club news" is not news.txt. */
+  const isMeant = (path: string): boolean => {
+    const itsWords = wordsOfName(path);
+    return thingAsked.some((word) => itsWords.includes(word)) && thingAsked.every((word) => itsWords.includes(word) || HOW_IT_IS.has(word) || word === "file");
+  };
   for (const { word: thing, how, isBare } of things) {
     if (thing === "it") {
-      const itself = named.length === 1 ? missing.find(isNamed) : undefined;
-      if (itself !== undefined && !there.some(isNamed)) return nameOfFile(itself);
+      const isIt = named.length === 1 ? isNamed : isMeant;
+      const itself = missing.find(isIt);
+      if (itself !== undefined && !there.some(isIt)) return nameOfFile(itself);
+      continue;
+    }
+    if (thing.includes(".")) {
+      const isOfName = (path: string): boolean => nameOfFile(path).toLowerCase() === thing;
+      const itself = missing.find(isOfName);
+      if (itself !== undefined && !there.some(isOfName) && !(read?.() ?? "").toLowerCase().includes(thing)) return nameOfFile(itself);
       continue;
     }
     const [byName] = missing.filter((path) => wordsOfName(path).includes(thing));

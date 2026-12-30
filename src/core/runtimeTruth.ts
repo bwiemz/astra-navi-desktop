@@ -60,7 +60,9 @@ import {
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
 import { canBeCompared, isWishOrOffer, TurnEvidence, saysItWasNotDone, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { isRightlyNotThere } from "./runtimeTruth/notThere.ts";
 import { savedAfterAll } from "./runtimeTruth/savedAfterAll.ts";
+import { saidNoOnlyToSaving, saysHeDeclinedReading } from "./runtimeTruth/whatHeDeclined.ts";
 import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
 import type {
   ExtractedCompletionClaim,
@@ -279,6 +281,10 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
+      if (saysHeDeclinedReading(item.sentence) && saidNoOnlyToSaving(options?.earlierFiles, receipts)) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: "Said that he declined a reading he was never asked about.", kind: "factual_claim" });
+        continue;
+      }
       if (this.isOfEarlierFiles(item.sentence, options, allReceipts, sentences[index - 1]?.sentence)) {
         verifiedClaimCount += 1;
         continue;
@@ -480,7 +486,12 @@ export class CpuSpanVerifier {
       const failedSummary = failuresOf(failed);
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       preservedPrefix = replyWithout(reply, ungroundedSpans, shownBefore) || undefined;
-      if (allFailed && failedSummary && hasFailedSuccessClaim) {
+      if (ungroundedSpans.every(({ kind }) => kind === "factual_claim")) {
+        // No deed of hers is in question, and the rest of her answer says what was done.
+        cautionNotice = ungroundedSpans[0]?.reason;
+        honestNote = this.lines.unverifiedFact;
+        guardedReply = preservedPrefix ?? honestNote;
+      } else if (allFailed && failedSummary && hasFailedSuccessClaim) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
         honestNote = whatFailed(failed, this.lines);
         guardedReply = honestNote;
@@ -706,6 +717,7 @@ export class CpuSpanVerifier {
     for (const [index, item] of sentences.entries()) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
       if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts, sentences[index - 1]?.sentence)) continue;
+      if (isRightlyNotThere(item.sentence, options?.earlierFiles, receipts)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
