@@ -414,6 +414,42 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ).toEqual(["3"]);
   });
 
+  /** On a real computer "02.01.2027" was refused beside the "2 January 2027" that she had just read. */
+  it("takes a day of the turn in any writing, but no other day and no other year", () => {
+    const said = "Your new payment of 85.00 euros applies from 2 January 2027, and the meter is read on 14 March.";
+    const kept = [
+      "New payment of 85 euros from 02.01.2027",
+      "New payment of 85 euros from 2027-01-02",
+      "New payment of 85 euros from January 2, 2027",
+      "Neuer Abschlag 85 Euro ab dem 2. Januar 2027, payment applies",
+      "Zähler: the meter is read am 14. März",
+    ];
+    for (const note of kept) expect(verifyMemoryWriteEntailment(note, said).missingNumbers, note).toEqual([]);
+    const refused = [
+      "New payment of 85 euros from 03.01.2027",
+      "New payment of 85 euros from 2027-02-01",
+      "New payment of 85 euros from 02.01.2028",
+      "New payment of 85 euros from 14.01.2027",
+      "The meter is read on 2028-03-14",
+      "New payment of 95 euros from 02.01.2027",
+    ];
+    for (const note of refused) expect(verifyMemoryWriteEntailment(note, said).missingNumbers, note).not.toEqual([]);
+    expect(verifyMemoryWriteEntailment("New payment of 95 euros from 02.01.2027", said).missingNumbers).toEqual(["95"]);
+    // A month and a day that the turn has only apart are no day of it.
+    expect(verifyMemoryWriteEntailment("Dentist on 2027-05-24", "The dentist in May 2027. The 24th is free.").missingNumbers).not.toEqual([]);
+  });
+
+  it("takes 85 and 85.00 for one number, and nothing else for it", () => {
+    const missing = (note: string, said: string): readonly string[] => verifyMemoryWriteEntailment(note, said).missingNumbers;
+    expect(missing("Pays 85 euros", "You pay 85.00 euros.")).toEqual([]);
+    expect(missing("Pays 85 euros", "You pay 85.00.")).toEqual([]);
+    expect(missing("Pays 85.00 euros", "You pay 85 euros.")).toEqual([]);
+    expect(missing("Pays 85 euros", "You pay 85.50 euros.")).toEqual(["85"]);
+    expect(missing("Pays 85 euros", "You pay 85.000 euros.")).toEqual(["85"]);
+    expect(missing("Has 10 machines", "It is at 10.0.0.1.")).toEqual(["10"]);
+    expect(missing("Pays 85.50 euros", "You pay 85 euros.")).toEqual(["85.50"]);
+  });
+
   it("matches a number he said in words to its digits, as whole words only", () => {
     const said = "I have three monitors and twenty-five plugins, and someone left.";
     expect(

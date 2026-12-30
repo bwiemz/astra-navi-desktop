@@ -131,14 +131,26 @@ function shortenEarlierCall(call: ChatModelFunctionCall): boolean {
   return changed;
 }
 
-/** Where to cut `text` so that at most `most` stays: after a line or a sentence, or else a word. "costs 9" of "costs 920" is a figure nobody gave. */
+/**
+ * Where to cut `text` so that at most `most` stays: after a line, a sentence or a word, whichever
+ * of these the last fifth has. "costs 9" of "costs 920" is a figure nobody gave. After a figure
+ * comes what it counts, and "7." may be the number of a point or "am 2." half a date, so it
+ * does not end there if it can end before.
+ */
 function cleanCut(text: string, most: number): number {
   const least = Math.floor(most * 0.8);
-  const after = Math.max(...["\n", ". ", "! ", "? ", "。"].map((end) => text.lastIndexOf(end, most - 1) + end.trimEnd().length));
-  if (after >= least && after <= most) return after;
-  let at = text.lastIndexOf(" ", most);
-  while (at >= least && /\d \d/.test(text.slice(at - 1, at + 2))) at = text.lastIndexOf(" ", at - 1);
-  return at >= least ? at : most;
+  const line = text.lastIndexOf("\n", most);
+  if (line >= least) return line;
+  let word = -1;
+  let space = -1;
+  for (let at = most; at >= least && at > 0; at -= 1) {
+    const isSpace = text[at] === " ";
+    const isAfterFigure = /\d[.,:]?$/.test(text.slice(Math.max(0, at - 2), at));
+    if (text[at - 1] === "。" || (isSpace && !isAfterFigure && /[.!?]/.test(text[at - 1] ?? ""))) return at;
+    if (isSpace && !isAfterFigure && word === -1) word = at;
+    if (isSpace && space === -1) space = at;
+  }
+  return [word, space].find((at) => at !== -1) ?? most;
 }
 
 /**

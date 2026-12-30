@@ -206,7 +206,13 @@ describe("the files of the turns that a request has no room for", () => {
         expect(said).toContain("more characters cut to fit the context window]");
         return said.slice(0, said.lastIndexOf("\n…["));
       };
+      const numbered = Array.from({ length: 200 }, (_, n) => `${n + 1}. Garden gate, costs ${1000 + n} euros`);
+      const german = Array.from({ length: 200 }, (_, n) => `Er gilt erstmals am ${(n % 28) + 1}. Januar 2027 und jeweils zum 1. des Monats`);
       for (let room = 300; room < 420; room += 7) {
+        expect(cutOf(numbered.join("\n"), room), String(room)).toMatch(/costs 1\d{3} euros$/);
+        // In one line, too: neither "7." without its point nor "am 2." without its month.
+        expect(cutOf(numbered.join(" "), room), String(room)).toMatch(/[a-z,]$/);
+        expect(cutOf(german.join(", "), room), String(room)).toMatch(/[a-z,]$/i);
         expect(cutOf(lines.join("\n"), room), String(room)).toMatch(/costs 1\d{3} euros$/);
         expect(cutOf(sentences.join(" "), room), String(room)).toMatch(/costs 1\d{3} euros\.$/);
         const kept = cutOf(spaced.join(" "), room);
