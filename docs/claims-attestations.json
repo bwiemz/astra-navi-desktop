@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-30T03:02:13.856Z",
-  "attestedCommit": "d14f0a1dc4959afbd8f90b32bab6d80955726c46",
+  "generatedAt": "2026-12-30T03:39:47.492Z",
+  "attestedCommit": "e960f0cbb798fe127a6a27135e70b11403f67535",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -5555,8 +5555,8 @@
       "claimId": "CLM-217",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "49d4c81549c9b06c6d590f5ec5b2437ab9cde022",
-      "attestedAt": "2026-12-29T05:16:17.525Z",
+      "attestedCommit": "e960f0cbb798fe127a6a27135e70b11403f67535",
+      "attestedAt": "2026-12-30T03:39:47.492Z",
       "rowDigest": "75aee96884a5c6b6591716d4cea4e19fcd8c1ff5e56ea0ca4ada1fcd1cd999ac",
       "citedFiles": {
         ".github/workflows/ci.yml": "e941971ac7920624b0ad35122b5aeb9c47a37034c0ae4763b0fd32c7927409a2",
@@ -5599,9 +5599,9 @@
         "tests/e2e/opaque/v92_tb5_sel4_workbench.e2e.ts": "fea60e3edbbe2273f328b4cdc5e9eb10c0adb8b14a27e761ad1656107bc7944d",
         "tests/helpers/zpDataDir.ts": "54c04fcad849fa0b06adcbff1c1884a8b078d0471fd61a2c62358f9ac1698aee",
         "tests/runtimeWiringContract.test.ts": "abd5799b6dc629216d80b4d5d5a7089306ae6665ceb9a07fb6b6827eeb4b7c5e",
-        "tests/v92Tb5RdmaAndSel4Supervisor.test.ts": "440822dd38e0dd5d45b056a41957ee4554f862e30de89c37243fbc2c554ef522"
+        "tests/v92Tb5RdmaAndSel4Supervisor.test.ts": "c3de42d52b601bf663a3e2a2435a6457c49bab910b9587000e09906c2e7598d6"
       },
-      "attestationDigest": "d21a663b18d4dd91d969622a792d06d759c9964d1a93a4a810e0ce15d25c3199"
+      "attestationDigest": "4b97014c37e68c8c49e9129bc33dbcea52194fc360c85dd9d0178225e1a5b401"
     },
     "CLM-218": {
       "claimId": "CLM-218",
