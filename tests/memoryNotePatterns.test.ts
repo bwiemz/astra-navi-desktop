@@ -90,6 +90,8 @@ const stretch = (count: number): number => {
   for (let i = 0; i < count; i += 1) sum = (sum + i) | 0;
   return sum;
 };
+/** Waits without using the processor, for what else the machine does to pass. */
+const pause = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 /**
  * What the square of `LONG` costs on this machine. Nothing here is held against a number of
  * milliseconds: those say as much about the machine as about the pattern.
@@ -119,7 +121,15 @@ function growth(run: (text: string) => void, phrase: string, frames = FRAMES): s
     const dearMs = Math.max(floorMs, 8 * leastMs(() => run(short), 3));
     if (longMs < dearMs || busyMs(() => run(long)) < dearMs) continue;
     const sizes = { small: LONG / 4, large: LONG };
-    const [grown] = superLinear([measureGrowth(`"${phrase}"`, textOf, run, sizes)], { floorMs });
+    const measured = (): string | undefined => superLinear([measureGrowth(`"${phrase}"`, textOf, run, sizes)], { floorMs })[0];
+    // A busy machine may be free for each short run and for none of the long ones, a second long: work
+    // that grew evenly (64 times the text, 62 times the time) once read 11.8x for 4x. What does grow
+    // faster than the text does so each time.
+    let grown = measured();
+    for (let again = 0; grown !== undefined && again < 2; again += 1) {
+      pause(500);
+      grown = measured();
+    }
     if (grown !== undefined) return grown;
   }
   return null;

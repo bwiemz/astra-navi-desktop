@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApprovalDesk, type ApprovalCard } from "../src/core/missionApproval.ts";
 import { describeFrom, planMission, type StepQuestion } from "../src/core/missionPlan.ts";
 import { commandFacts } from "../src/core/questionFacts.ts";
@@ -119,8 +119,7 @@ describe("putting a mission's step to the user", () => {
     expect(shown).toEqual([]);
     expect(offered).toHaveLength(1);
     game.on = false;
-    await tick(40);
-    expect(shown).toHaveLength(1);
+    await vi.waitFor(() => expect(shown).toHaveLength(1), { timeout: 10_000, interval: 5 });
     desk.answerFromDevice(offered[0]?.id ?? "", true, "Phone");
     await expect(asking).resolves.toMatchObject({
       allowed: true,
@@ -201,7 +200,9 @@ describe("putting a mission's step to the user", () => {
       lookAgainMs: 10,
     });
     const asking = desk.ask(question(true), new AbortController().signal);
-    await tick(80);
+    // Not after a set time: a busy Windows machine had come to the second try in 80 ms.
+    await vi.waitFor(() => expect(tries).toBe(3), { timeout: 10_000, interval: 5 });
+    await tick(50);
     expect(tries).toBe(3);
     // Still open, and still answered by a person only.
     answer(true);
