@@ -18,6 +18,7 @@ import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { Given, withoutGiven } from "./runtimeTruth/datesAndAmounts.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { doneEarlier, neverDone } from "./runtimeTruth/doneEarlier.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { fileVerdict } from "./runtimeTruth/fileStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
@@ -61,6 +62,7 @@ import {
 } from "./runtimeTruth/toolAndShellGuards.ts";
 import { canBeCompared, isWishOrOffer, TurnEvidence, saysItWasNotDone, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
 import { isRightlyNotThere } from "./runtimeTruth/notThere.ts";
+import { toldWrongOfIt } from "./runtimeTruth/toldOfTheFile.ts";
 import { savedAfterAll } from "./runtimeTruth/savedAfterAll.ts";
 import { saidNoOnlyToSaving, saysHeDeclinedReading } from "./runtimeTruth/whatHeDeclined.ts";
 import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
@@ -238,6 +240,14 @@ export class CpuSpanVerifier {
     return files !== undefined && isSoInTheList(sentence, { files, request, evidence, known, folders: this.folders, previous, hasLooked: calls.length > 0, hasDoneMore: !calls.every(onlyReadAndWorked) });
   }
 
+  /** Whether the calls of the turn that he asks about back a sentence: "Yes, I saved it." */
+  private wasDoneBefore(sentence: string, options: SpanCheckOptions | undefined): boolean {
+    const before = doneEarlier(sentence, options?.request ?? "", options?.earlierFiles);
+    if (before === undefined) return false;
+    const { verified, verifiedClaimCount } = this.verifySync(sentence, before.receipts, { request: before.request, evidence: before.evidence });
+    return verified && verifiedClaimCount > 0;
+  }
+
   verifySync(
     reply: string,
     allReceipts: readonly VerifiedToolReceipt[],
@@ -309,9 +319,14 @@ export class CpuSpanVerifier {
         });
         continue;
       }
-      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, request: options?.request, read: options?.read });
+      const wrong = receipts.every(onlyLooked) ? toldWrongOfIt(item.sentence, { request: options?.request ?? "", files: options?.earlierFiles, folders: this.folders, evidence: options?.evidence ?? "" }) : undefined;
+      if (wrong !== undefined) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: `Told another ${wrong} than that of the file saved earlier.`, kind: "factual_claim" });
+        continue;
+      }
+      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, request: options?.request, read: options?.read, never: () => neverDone(options?.request ?? "", options?.earlierFiles) });
       if (notSaved !== undefined) {
-        const claim: ExtractedCompletionClaim = { kind: "file_write", targets: [notSaved] };
+        const claim: ExtractedCompletionClaim = { kind: "file_write", targets: notSaved === "" ? [] : [notSaved] };
         hasFailedSuccessClaim ||= allFailed;
         unmatchedClaims.push(claim);
         unmatchedClaimLabels.push(formatClaimLabel(claim));
@@ -319,7 +334,7 @@ export class CpuSpanVerifier {
           sentence: item.sentence,
           start: item.start,
           end: item.end,
-          reason: `Said to be saved, though no call saved ${notSaved}.`,
+          reason: `Said to be saved, though no call saved ${notSaved || "anything"}.`,
           kind: "action_claim",
         });
         continue;
@@ -379,6 +394,10 @@ export class CpuSpanVerifier {
       }
       if (!item.verifiable) {
         banterSentenceCount += 1;
+        continue;
+      }
+      if (item.kind === "action_claim" && this.wasDoneBefore(item.sentence, options)) {
+        verifiedClaimCount += 1;
         continue;
       }
       if (item.kind === "action_claim") {
@@ -717,7 +736,7 @@ export class CpuSpanVerifier {
     for (const [index, item] of sentences.entries()) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
       if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts, sentences[index - 1]?.sentence)) continue;
-      if (isRightlyNotThere(item.sentence, options?.earlierFiles, receipts)) continue;
+      if (isRightlyNotThere(item.sentence, options?.earlierFiles, receipts) || this.wasDoneBefore(item.sentence, options)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");

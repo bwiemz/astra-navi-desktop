@@ -1,3 +1,4 @@
+import { wasDoneEarlier } from "./doneEarlier.ts";
 import type { LanguageCode } from "../languages.ts";
 import type { TalkFiles } from "../talkFiles.ts";
 import { doingOfState } from "./deviceStates.ts";
@@ -395,6 +396,7 @@ function formatSingleUnverifiedClaimDenial(
     if (claim.directories && claim.directories.length > 0) {
       return `I did not ${verb} files in ${joinNaturalList(claim.directories)}.`;
     }
+    if (claim.kind === "file_write" && (earlierFiles?.files ?? []).some(({ was }) => was === "saved" || was === "touched")) return "I did not write a file just now.";
     return `I did not ${verb} that file.`;
   }
 
@@ -425,7 +427,7 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm sending at least ${claim.minReceiptCount} messages (only ${verifiedCount} verified).`;
     }
-    return "I did not send that message.";
+    return wasDoneEarlier("message_send", earlierFiles) ? "I did not send a message just now." : "I did not send that message.";
   }
 
   if (claim.kind === "deploy") {
@@ -444,7 +446,7 @@ function formatSingleUnverifiedClaimDenial(
     return "I did not run a build.";
   }
   if (claim.kind === "reminder_create") {
-    return "I did not create a reminder.";
+    return wasDoneEarlier("reminder_create", earlierFiles) ? "I did not create a reminder just now." : "I did not create a reminder.";
   }
   if (claim.kind === "reminder_cancel") {
     return `I did not cancel that ${claim.targets[0] ?? "reminder"}.`;
@@ -474,7 +476,7 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm saving at least ${claim.minReceiptCount} notes (only ${verifiedCount} verified).`;
     }
-    return "I did not save that note.";
+    return wasDoneEarlier("note_save", earlierFiles) ? "I did not save a note just now." : "I did not save that note.";
   }
   if (claim.kind === "note_delete") {
     return "I did not delete that note.";

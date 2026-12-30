@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { movedBy } from "./runtimeTruth/movedFiles.ts";
 import { onlyLooks } from "./runtimeTruth/lookOnlyCommands.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
+import type { TracedCall } from "./trace.ts";
 
 /**
  * The files that came up in a talk, as the calls have them and not as a model remembers them.
@@ -21,6 +22,14 @@ export interface TalkFile {
   readonly mayBeThere?: true;
 }
 
+/** One message of his before this one, with the calls that followed it. */
+export interface EarlierTurn {
+  readonly said: string;
+  /** Not his words: the app told her of something. */
+  readonly isEvent: boolean;
+  readonly calls: readonly TracedCall[];
+}
+
 export interface TalkFiles {
   /** In the order of the talk. */
   readonly files: readonly TalkFile[];
@@ -30,6 +39,10 @@ export interface TalkFiles {
   readonly isWhole: boolean;
   /** Of all calls of the talk, he said no only to such as save a file: "you said no to reading it" is false then. */
   readonly saidNoOnlyToSaving?: true;
+  /** The last turns that still stand in the talk word for word, oldest first. */
+  readonly turns?: readonly EarlierTurn[];
+  /** Whether that is the whole talk. */
+  readonly hasAllTurns?: boolean;
 }
 
 const HEADING = "Files of this talk, oldest first, as the app recorded them:";
@@ -176,6 +189,27 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     for (const part of item.response) if (typeof part === "object" && part.type === "functionCall") saw(part);
   }
   return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true, ...(saidNoOnlyToSaving ? { saidNoOnlyToSaving } : {}) };
+}
+
+/** "Did you set the reminder?" is asked soon after, or not at all. */
+const TURNS_KEPT = 12;
+
+/** The last turns of a talk, for a question on what was done in them. */
+export function turnsOfTalk(items: readonly ChatHistoryItem[]): EarlierTurn[] {
+  const starts = items.flatMap((item, at) => (item.type === "user" ? [at] : [])).slice(-TURNS_KEPT);
+  return starts.map((start, index) => {
+    const [first, ...after] = items.slice(start, starts[index + 1]);
+    const text = first?.type === "user" ? first.text.trimStart() : "";
+    const calls = after.flatMap((item) => (item.type === "model" ? item.response : [])).flatMap((part): TracedCall[] => {
+      if (typeof part !== "object" || part.type !== "functionCall") return [];
+      const result = typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? "");
+      const outcome = isDeclinedOrRefusedToolResult(result) ? "declined" : isFailedToolResult(result) ? "failed" : "done";
+      return [{ tool: part.name, input: JSON.stringify(part.params ?? {}), result, outcome, asked: false, ms: 0 }];
+    });
+    // What the app puts after his words comes after an empty line.
+    const [said = ""] = text.split(/\n\s*\n/);
+    return { said: said.slice(0, 4_000), isEvent: text.startsWith("[event]"), calls };
+  });
 }
 
 /**

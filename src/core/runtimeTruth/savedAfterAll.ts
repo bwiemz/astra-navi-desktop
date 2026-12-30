@@ -5,6 +5,7 @@ import { onlyAsksAboutBefore } from "./earlierFiles.ts";
 import { MAX_READ, namesIn } from "./fileStates.ts";
 import { inferReceiptActionKinds, onlyLooked } from "./receiptMatching.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
+import { A_TEXT, ASKS_IF_THERE_RE, DETERMINER, HOW_IT_IS, isSortOfText, isWordForAFile, THING, thingAskedAbout, wordsOf } from "./whatHeAsksAbout.ts";
 
 /**
  * "The summary is saved.", "I saved the summary.": said of a summary.txt that he said no to, or that
@@ -12,9 +13,6 @@ import type { VerifiedToolReceipt } from "./types.ts";
  * the word in its name, or by being the only sort of thing that was to be saved at all.
  */
 
-const DETERMINER = "(?:the|your|that|this|an?|my|our|die|der|das|deine?|eine?|le|la|un|une|ton|ta|el|tu|una)";
-/** Up to eight words with no mark between them. */
-const THING = String.raw`((?:[\p{L}\p{N}_-]+\s+){0,7}?[\p{L}\p{N}_-]+)`;
 /** The same where nothing has to come after it: as much as there is. */
 const THING_TO_THE_END = THING.replace("}?", "}");
 const BY_THE_WAY = String.raw`(?:(?:now|already|also|just|safely|successfully|finally|all|then|jetzt|nun|bereits|schon|auch|sicher|bien|déjà|maintenant|ya)\s+){0,2}`;
@@ -35,12 +33,17 @@ const SAID_RES: readonly RegExp[] = [
   // "Yes, the short summary of it is saved."
   new RegExp(String.raw`(?<!\p{L})${DETERMINER}\s+${THING}\s+${IS}\s+${BY_THE_WAY}${SAVED}`, "giu"),
   // "Summary saved.", "Done, Captain. Summary is saved."
-  new RegExp(String.raw`^\W*(?:(?:yes|done|ok|okay|captain|ja|oui|sí)\W+){0,3}([\p{L}\p{N}_-]+(?:\s+file)?)\s+(?:${IS}\s+)?${BY_THE_WAY}${SAVED}`, "giu"),
+  new RegExp(String.raw`^\W*(?:(?:yes|done|ok|okay|captain|ja|oui|sí)\W+){0,3}(?!(?:i|we|you|astra|navi|captain|yes)(?!\p{L}))([\p{L}\p{N}_-]+(?:\s+file)?)\s+(?:${IS}\s+)?${BY_THE_WAY}${SAVED}`, "giu"),
   // "I saved the summary for you.", "J'ai enregistré le résumé."
   new RegExp(String.raw`(?<!\p{L})(?:i|we|astra|j|he|ha)(?:['\s]ve|\s+have|\s+has|\s+did|['\s]ai|\s+a|\s+ha)?\s+${BY_THE_WAY}${SAVED}\s+(?:${DETERMINER}\s+)?${THING_TO_THE_END}`, "giu"),
   // "Ich habe die Zusammenfassung gespeichert."
   new RegExp(String.raw`(?<!\p{L})(?:habe?\s+ich|ich\s+habe?|astra\s+hat|hat\s+astra)\s+${BY_THE_WAY}(?:${DETERMINER}\s+)?${THING}\s+${SAVED}`, "giu"),
 ];
+/** "Yes, saved.", "Saved, Captain!" */
+const SAVED_IN_SHORT_RE = new RegExp(
+  String.raw`^\W*(?:(?:yes|yep|yeah|aye|done|ok|okay|sure|certainly|of\s+course|captain|astra|ja|oui|sí)\W+){0,4}${BY_THE_WAY}${SAVED}(?:\s+(?:successfully|safely|already|now|for\s+you|there|right\s+away|just\s+fine|${INTO}\s+${PLACE}[^.!?]{0,20}))?\W*(?:captain\W*)?$`,
+  "iu",
+);
 /** Said to be somewhere, or put there: "Your summary is in the Documents folder.", "I wrote the summary to ~/Documents." */
 const IS_THERE_RES: readonly RegExp[] = [
   new RegExp(String.raw`(?<!\p{L})${NAMED}(?:\s+(?:is|are|ist|liegt|est|se\s+trouve|está|se\s+encuentra)|'s)\s+${SITS}${SITS_THERE}`, "giu"),
@@ -60,13 +63,6 @@ const IS_MADE_RES: readonly RegExp[] = [
   new RegExp(String.raw`(?<!\p{L})(?:i|we|astra)(?:'ve|\s+have|\s+has|\s+did)?\s+${BY_THE_WAY}(?:created|made|written|wrote)\s+${DETERMINER}\s+${THING_TO_THE_END}`, "giu"),
 ];
 const ASKS_IF_SAVED_RE = /\b(?:sav|stor|creat|gespeichert|erstellt|angelegt|enregistr|sauvegard|cré|guard|cread)\p{L}*|\bis\s+(?:it|\S+)\s+there\b/iu;
-/** "Is the summary there?", "Where is it?" */
-const ASKS_IF_THERE_RE = /^\W*(?:(?:and|so|but|ok|okay|then|captain|astra|und|et|y)\W+)*(?:where(?:'s|\s+is)|wo\s+ist|où\s+est|dónde\s+está|(?:is|does|can|do|ist|gibt|liegt|est|existe|está|hay)(?!\p{L})[^.!?]{0,120}(?<!\p{L})(?:there|exists?|see|find|da|dort|là|ahí|allí|in\s+my|on\s+my|in\s+meine[mr]?|auf\s+meinem|dans\s+mon|en\s+mi)(?!\p{L}))[^!]{0,120}\?\s*$/iu;
-/** What his question is on, where it says no name: "the short summary". */
-const ASKED_THING_RE = new RegExp(
-  String.raw`(?<!\p{L})(?:is|are|was|where's|(?:did|have)\s+you\s+\p{L}+|does|see|find|ist|hast\s+du|est|as-tu\s+\p{L}+|está|guardaste)\s+${DETERMINER}\s+${THING}(?=\s+(?:there|saved|stored|created|made|written|in|on|at|exist|already|now|ready|da|dort|gespeichert|là|enregistr\p{L}+|ahí|allí|guardad\p{L}+)(?!\p{L})|\s*(?:[?.,!]|$))`,
-  "iu",
-);
 /** Said beside it, and no word on the file: "Don't worry, the summary is saved." */
 const COMFORT_RE = /\b(?:(?:please\s+)?(?:don't|do\s+not|no\s+need\s+to)\s+(?:you\s+)?(?:worry|panic|fret)(?:\s+about\s+(?:it|that))?|no\s+(?:worries|problem)|not\s+to\s+worry|never\s+(?:fear|mind)|keine\s+sorge|kein\s+problem|pas\s+de\s+(?:souci|problème)|ne\s+t'inquiète\s+pas|no\s+te\s+preocupes|(?:no\s+hay|sin)\s+problema)(?!\p{L})/giu;
 /** It says itself that it is not so, that it is about something else, or when it would be so. */
@@ -75,20 +71,10 @@ const NOT_THAT_RE =
 /** "Closed until 6 January" is a date, and no condition. */
 const UNTIL_A_DAY_RE = /(?<!\p{L})(?:until|till|before|bis|hasta)\s+(?:(?:the|den|zum|el)\s+)?\d/giu;
 const IN_HER_NOTES_RE = /\b(?:in|to|as)\s+(?:an?\s+|the\s+)?(?:(?:my|her|our|this|astra's|ship's)\s+)?(?:own\s+)?(?:notes?|memory|chat|talk|conversation|log|calendar|reminders?)\b/i;
-/** What a file with a text may be called, whatever its name is. */
-const A_TEXT = new Set(
-  `summary overview list text report letter poem story recipe draft outline plan table document file copy version translation script checklist
-  zusammenfassung übersicht liste bericht brief gedicht geschichte rezept entwurf dokument datei übersetzung
-  résumé texte rapport lettre poème recette fichier traduction resumen lista texto informe carta poema receta documento archivo traducción`.split(/\s+/),
-);
-
-const HOW_IT_IS = new Set("new short brief finished whole complete neue neuer neues kurze fertige nouveau nouvelle court nuevo nueva breve".split(" "));
-
 const OF_WHAT_RE = /\s+(?:of|from|for|about|with|in|on|to|as|von|für|mit|de|du|des|del|pour|para)\s+/i;
 const BEGINS_WITH_IT_RE = new RegExp(String.raw`^${DETERMINER}\s`, "iu");
 const UP_TO_THE_LAST_RE = new RegExp(String.raw`^.*(?<!\p{L})${DETERMINER}\s+`, "iu");
 
-const wordsOf = (text: string): string[] => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => (word.length > 4 ? word.replace(/s$/, "") : word));
 const wordsOfName = (path: string): string[] => wordsOf(nameOfFile(path).replace(/\.[a-z][a-z0-9]{0,4}$/i, "").replace(/(?<=\p{Ll})(?=\p{Lu})/gu, " "));
 
 interface SaidOfIt {
@@ -110,13 +96,14 @@ function saidToBeSaved(sentence: string): SaidOfIt[] {
         if (thing.includes(".")) return [{ word: thing.toLowerCase(), how }];
         const [itself = ""] = thing.split(OF_WHAT_RE);
         // "The file says that the photos are saved": of all that stands before it, it is the photos.
-        const words = wordsOf(BEGINS_WITH_IT_RE.test(whole) ? itself.replace(UP_TO_THE_LAST_RE, "") : itself);
+        const words = wordsOf(BEGINS_WITH_IT_RE.test(whole) ? itself.replace(UP_TO_THE_LAST_RE, "") : itself).filter((word) => !/^(?:is|are|was|were|has|have|been)$/.test(word));
         const isBare = words.every((word) => A_TEXT.has(word) || HOW_IT_IS.has(word));
         return words.map((word) => ({ word, how, isBare }));
       }),
     );
   const said = [
     ...(/sav|stor|speicher|sicher|abgelegt|enregistr|guard/i.test(read) ? found(SAID_RES, "saved") : []),
+    ...(SAVED_IN_SHORT_RE.test(read) ? [{ word: "it", how: "saved" as const }] : []),
     ...found(IS_THERE_RES, "there"),
     ...(/creat|made|writ|wrote|erstellt|schrieb|cré|écrit|escrit/iu.test(read) ? found(IS_MADE_RES, "made") : []),
   ];
@@ -138,10 +125,23 @@ export interface ToldOfSaving {
   readonly request?: string | undefined;
   /** The texts she read. What they say to be saved is no file of hers. */
   readonly read?: (() => string) | undefined;
+  /** Where nothing that he asks after was ever done, the file that he said no to, if there is one (`neverDone`). */
+  readonly never?: (() => { readonly path?: string | undefined } | undefined) | undefined;
 }
 
-/** The file that a sentence says is saved, though he said no to it or it could not be written. */
-export function savedAfterAll(sentence: string, { files, receipts, request = "", read }: ToldOfSaving): string | undefined {
+const STANDS_FOR_IT_RE = /^(?:it|that|this|them|they|both|all|these|those|everything|es|sie|beide|alles|alle|tout|tous|todo|todos|ambos)$/;
+
+/** Whether all that a sentence says is saved or there can be this file. `asked`: what he said of it. */
+export function isSaidOf(sentence: string, path: string, asked: string): boolean {
+  const itsWords = new Set([...wordsOfName(path), ...wordsOf(asked.slice(0, MAX_READ))]);
+  return saidToBeSaved(sentence).every(({ word }) => STANDS_FOR_IT_RE.test(word) || word === nameOfFile(path).toLowerCase() || itsWords.has(word) || isWordForAFile(word));
+}
+
+/**
+ * The file that a sentence says is saved, though he said no to it or it could not be written. "" where
+ * nothing was ever saved that he can be asking after.
+ */
+export function savedAfterAll(sentence: string, { files, receipts, request = "", read, never: neverDone }: ToldOfSaving): string | undefined {
   const asked = normalizeTextForTruthChecks(request.slice(0, MAX_READ));
   const isAskedAfter = (ASKS_IF_SAVED_RE.test(asked) && onlyAsksAboutBefore(asked)) || ASKS_IF_THERE_RE.test(asked);
   const things = saidToBeSaved(sentence).filter(({ how }) => how !== "made" || isAskedAfter);
@@ -159,17 +159,22 @@ export function savedAfterAll(sentence: string, { files, receipts, request = "",
   const isKnownInFull = files === undefined || (files.isWhole && files.leftOut === 0);
   const named = namesIn(asked);
   const isNamed = (path: string): boolean => named.includes(nameOfFile(path).toLowerCase());
-  const thingAsked = named.length > 0 ? [] : wordsOf(ASKED_THING_RE.exec(asked)?.[1] ?? "");
+  const thingAsked = named.length > 0 ? [] : thingAskedAbout(asked);
   /** "The short summary" is summary.txt, and "the club news" is not news.txt. */
   const isMeant = (path: string): boolean => {
     const itsWords = wordsOfName(path);
     return thingAsked.some((word) => itsWords.includes(word)) && thingAsked.every((word) => itsWords.includes(word) || HOW_IT_IS.has(word) || word === "file");
   };
+  const never = named.length === 0 && seen.length === 0 && thingAsked.every(isSortOfText) ? neverDone?.() : undefined;
   for (const { word: thing, how, isBare } of things) {
     if (thing === "it") {
       const isIt = named.length === 1 ? isNamed : isMeant;
       const itself = missing.find(isIt);
       if (itself !== undefined && !there.some(isIt)) return nameOfFile(itself);
+      // "Saved, Captain!" right after his no.
+      const [justNow] = how === "saved" ? ofNow : [];
+      if (justNow !== undefined) return nameOfFile(justNow);
+      if (never !== undefined && (how !== "there" || (never.path !== undefined && thingAsked.every(isWordForAFile)))) return nameOfFile(never.path ?? "");
       continue;
     }
     if (thing.includes(".")) {
@@ -182,9 +187,11 @@ export function savedAfterAll(sentence: string, { files, receipts, request = "",
     // "The file is in your Documents folder" is true of the one he asks about, which she had only read.
     const mayBeAnother = how !== "saved" && (isBare !== true || !(named.length > 0 ? missing.some(isNamed) : isAskedAfter));
     const path = byName ?? (A_TEXT.has(thing) && there.length === 0 && isKnownInFull && !mayBeAnother ? missing[0] : undefined);
-    if (path === undefined || isThere(thing)) continue;
+    const isAsked = never !== undefined && how !== "there" && (thingAsked.includes(thing) || isBare === true);
+    const known = path ?? (isAsked ? (never.path ?? "") : undefined);
+    if (known === undefined || isThere(thing)) continue;
     const isInWhatSheRead = (read?.() ?? "").split("\n").some((line) => wordsOf(line).includes(thing) && new RegExp(SAVED, "iu").test(line));
-    if (!isInWhatSheRead) return nameOfFile(path);
+    if (!isInWhatSheRead) return nameOfFile(known);
   }
   return undefined;
 }

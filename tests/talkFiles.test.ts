@@ -572,7 +572,7 @@ describe("a question after the files of the talk", () => {
     });
     const reply = "I saved alpha.txt and charlie.txt for you, and you declined bravo.txt.";
     expect((await checkReply(answered(reply))).followUps.map(({ found }) => found)).toContain("claimed");
-    const asksAfter = { asksAfterEarlierFiles: true };
+    const asksAfter = { tellsOfBefore: true };
     expect((await checkReply(answered(reply, asksAfter))).followUps).toEqual([]);
     expect((await checkReply(answered("Ringing your phone now.", asksAfter))).falseClaim).toBe(true);
   });

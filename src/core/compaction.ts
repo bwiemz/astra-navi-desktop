@@ -6,7 +6,7 @@ import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.
 import { isAnsweredByTheList } from "./runtimeTruth/earlierFiles.ts";
 import { withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
 import { isBelowSomeFolder, nameWithoutFolder } from "./runtimeTruth/receiptTargets.ts";
-import { fileListText, filesOfTalk, takeFileList, type TalkFiles } from "./talkFiles.ts";
+import { fileListText, filesOfTalk, takeFileList, turnsOfTalk, type TalkFiles } from "./talkFiles.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
 
 /**
@@ -361,7 +361,9 @@ function withinWords(instructions: string, tokens: number): string {
 /** The files of the talk so far: those of an earlier summary, and what her calls did since. */
 export function filesSoFar(items: readonly ChatHistoryItem[]): TalkFiles {
   const earlier = earlierNotes(items[0]);
-  return earlier ? filesOfTalk(items.slice(2), takeFileList(earlier).list) : filesOfTalk(items);
+  const files = earlier ? filesOfTalk(items.slice(2), takeFileList(earlier).list) : filesOfTalk(items);
+  const turns = turnsOfTalk(earlier ? items.slice(2) : items);
+  return { ...files, turns, hasAllTurns: !earlier && turns.length === items.filter(({ type }) => type === "user").length };
 }
 
 /**

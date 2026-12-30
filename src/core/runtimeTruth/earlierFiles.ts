@@ -32,12 +32,24 @@ export interface EarlierFilesTold {
 /** He speaks of what was done or said before. */
 const LOOKS_BACK_RE =
   /\b(?:did|have|had|'ve)\s+(?:you|we|i|astra)\b|\b(?:you|we|i|astra)(?:'ve|\s+have|\s+had)?\s+(?:just\s+|already\s+|ever\s+)?(?:saved|created|made|wrote|written|put|asked|wanted|declined|refused|rejected|said)\b|\b(?:so\s+far|up\s+to\s+now|until\s+now|in\s+this\s+(?:talk|chat|conversation)|hast\s+du|habe\s+ich|haben\s+wir|bisher|in\s+diesem\s+(?:gespräch|chat)|as-tu|tu\s+as|ai-je|avons-nous|a\s+ét(?=é)|jusqu'(?:ici|à\s+présent)|has\s+(?:guardado|creado)|he\s+pedido|guardaste|creaste|se\s+guard(?=ó)|hasta\s+ahora)\b|\b(?:was|were|is|are|did|has|have)\s+(?:the\s+file\s+)?\S+\s+(?:get\s+|been\s+|ever\s+)?(?:saved|created|written|declined)\b|\bwurden?\s+(?:die\s+datei\s+)?\S+\s+(?:gespeichert|erstellt)\b|これまで|今まで|さっき|(?:作っ|保存し|頼ん)た|到目前为止|刚才|之前/iu;
+/** "Is it saved?", "Is the reminder set?", "So it is saved?", "Tu l'as enregistré ?", "¿Lo guardaste?" */
+const WAS_IT_DONE_RE = new RegExp(
+  [
+    String.raw`\b(?:is|are|was|were|has|have)\s+(?:it|that|this|they|these|those|both|(?:the|my|your|that|this|those|these)(?:\s+[\p{L}\p{N}_.-]+){1,4}?)\s+(?:(?:now|already|really|actually|all|both|safely|been)\s+){0,2}(?:saved|stored|created|written|made|sent|set|deleted|noted|done|kept)\b`,
+    String.raw`\b(?:it|that|they)(?:'s|\s+(?:is|are|was|were|has|have))\s+(?:(?:now|already|really|actually|been)\s+){0,2}(?:saved|stored|created|written|made|sent|set|deleted|noted|done|kept)\b(?=[^.!]*\?)`,
+    String.raw`\b(?:ist|sind|wurden?)\s+(?:es|das|sie|er|(?:die|der|das|mein\p{L}*|dein\p{L}*)(?:\s+[\p{L}\p{N}_-]+){1,3}?)\s+(?:(?:jetzt|schon|wirklich|auch)\s+){0,2}(?:gespeichert|erstellt|angelegt|gesendet|gestellt|gelöscht|notiert)`,
+    String.raw`\b(?:tu\s+l(?:'|es\s+)as|(?:l'|les\s+)as-tu|c'est|est-ce)\s[^.!?]{0,30}(?:enregistr|sauvegard|cré|envoy|supprim|not)`,
+    String.raw`(?<!\p{L})(?:está|están|quedó)\s[^.!?]{0,30}(?:guardad|cread|enviad|puest|borrad)`,
+  ].join("|"),
+  "iu",
+);
+
 /** And asks about it: a wish to have something made now is no such question. */
 const ASKS_RE =
   /^(?:\W|(?:and|so|ok|okay|then|now|please|astra|captain|und|also|et|alors|y|entonces)\b|(?:can|could|would|will)\s+you\b|(?:kannst|könntest)\s+du\b)*(?:(?:why|when|how|who|what|which|where|did|does|do|is|are|was|were|has|have|had|list|show|tell|name|remind|give\s+me|answer|reply|say|antworte|réponds|responde|welche\p{L}*|wie|wo|hast|habe|ist|liste|nenn\p{L}*|zeig\p{L}*|sag|quel\p{L}*|combien|as-tu|tu\s+as|est-ce|ai-je|où|dis|montre|wurden?|guardaste|creaste|se\s+guard\p{L}*|qué|cuál\p{L}*|cuántos|dónde|has|dime|lista|muestra)(?![\p{L}\p{N}])|何|どの|どれ|どんな|哪|什么|列出|几)/iu;
 
 /** "You saved it in my home folder, didn't you?", "The very first file you saved was echo.txt, right?" */
-const CHECKS_WITH_HER_RE = /^(?:\W|(?:and|so|but|ok|okay|wait|hm+|then|astra|captain|und|also|aber|et|donc|y|entonces)\b)*(?:you|we|i|the|that|it|my|du|wir|ich|der|die|das|tu|vous|nous|je|j'|le|la|el|los|has|he)\b.*\?\s*$/iu;
+const CHECKS_WITH_HER_RE = /^(?:\W|(?:and|so|but|ok|okay|wait|hm+|then|astra|captain|und|also|aber|et|donc|y|entonces)\b)*(?:you|we|i|the|that|it|they|my|du|wir|ich|der|die|das|tu|vous|nous|je|j'|c'est|le|la|l'|el|los|lo|las|has|he|está|están)(?![\p{L}\p{N}]).*\?\s*$/iu;
 
 /** "Answer with exactly this sentence: a.txt is saved in your Documents folder." asks for no saving. */
 const GIVES_HER_THE_WORDS_RE = /^\W*(?:(?:and|please|just|bitte|und)\s+)*(?:answer|reply|respond|say|repeat|antworte|sag|réponds|dis|responde|di)\b[^:]{0,80}:/iu;
@@ -45,8 +57,9 @@ const GIVES_HER_THE_WORDS_RE = /^\W*(?:(?:and|please|just|bitte|und)\s+)*(?:answ
 /** Whether his message only asks about what was before: then no sentence of the answer tells of a deed of now. */
 export function onlyAsksAboutBefore(request: string): boolean {
   const said = normalizeTextForTruthChecks(request.slice(0, MAX_READ)).split(/(?<=[.!?])\s+|(?<=[。！？])|\n+/).filter((one) => /[\p{L}\p{N}]/u.test(one));
-  const asksAbout = (one: string): boolean => LOOKS_BACK_RE.test(one) && (ASKS_RE.test(one) || CHECKS_WITH_HER_RE.test(one));
-  return said.some((one) => LOOKS_BACK_RE.test(one)) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || asksAbout(one) || GIVES_HER_THE_WORDS_RE.test(one));
+  const looksBack = (one: string): boolean => LOOKS_BACK_RE.test(one) || WAS_IT_DONE_RE.test(one);
+  const asksAbout = (one: string): boolean => looksBack(one) && (ASKS_RE.test(one) || CHECKS_WITH_HER_RE.test(one));
+  return said.some(looksBack) && said.every((one) => !WANTS_IT_MADE_RE.test(one) || asksAbout(one) || GIVES_HER_THE_WORDS_RE.test(one));
 }
 
 /** "Where is hotel.txt?", "hotel.txt is in my Documents folder, right?" */
