@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-30T19:01:49.989Z",
-  "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
+  "generatedAt": "2026-12-30T20:10:56.830Z",
+  "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2246,8 +2246,8 @@
       "claimId": "CLM-100",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "b2430140468b7414d65392964c87ae8bf093f94a418f8444568da760a06946e7",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -2255,11 +2255,11 @@
         "src/core/dryRun.ts": "8d276636bb0f44c062df901cb0b848f895658eb6bffedeb48dc7de5794796d50",
         "src/core/memoryDreamer.ts": "fca6db51859ed86777954cb17a19b283488405f9c1c6b3d967291207f0e20e24",
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/sharedToolLoop.ts": "cf18cdf5c87c6afcc03de78cdf982b9e7a82bc27345ea49f2a4202e96f547302",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a"
       },
-      "attestationDigest": "da6d903ab143861f07d65c8118f3fb929fc7751626d6967dc52fdd7dd0fba8ac"
+      "attestationDigest": "4741c64fbeff2693f655f5139a0b634bfd2886385f0bdd2916843525c9613e66"
     },
     "CLM-101": {
       "claimId": "CLM-101",
@@ -2530,8 +2530,8 @@
       "claimId": "CLM-114",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "987b98cefb63825b67e1743dd7a8faab1212a7c0158e59e7e4bc48613f6581cd",
       "citedFiles": {
         "src/core/agentTools.ts": "9116860e92274531e5429d86b003d75d50f32c1f72ce703bffe58d1c68673022",
@@ -2543,7 +2543,7 @@
         "src/core/orchestrationTools.ts": "64c3b6081e8e9a0946a898b11316adf32f8030e80ea8ffbe7a5d5d6e9b2d8929",
         "src/core/pluginSdk.ts": "399d9e7f4fc75a1ac059485c20d4749145bb057425fcc735150b0eca54bf151b",
         "src/core/resourceGovernor.ts": "45fee09f25718cf3d6ed38196b64a9b66221ab333cc1545337e14688eb65bfba",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/turnHooks.ts": "4d300700fb31d3889cf50ac441c12345775851594214a1d6cac048c11864fd25",
         "src/daemon/handlers/cloudCascadeHandlers.ts": "601881aba892bcc1a3840b2fb4b7101eef827105875c51ea5b4ed22086fdec19",
         "src/daemon/handlers/orchestrationRpcHandlers.ts": "dfed86e1bf6a04b59a7caa9a5c6600d1438cbcdcdbe5c40d47ae6e602e4aad27",
@@ -2554,7 +2554,7 @@
         "tests/llamaServerBackend.test.ts": "d4d5722a548b09bcd46fef8ed48b5327e321f12f828ed0b60b1ab868f4091972",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a"
       },
-      "attestationDigest": "7800d773422d879858afd799ad23e20b55d0753286f16e18d666889007bdf433"
+      "attestationDigest": "761166f281eb70143854e1f4712b1b9531dc43397b5cd4a1448bcb7f0e40bdfa"
     },
     "CLM-115": {
       "claimId": "CLM-115",
@@ -2604,8 +2604,8 @@
       "claimId": "CLM-117",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "1fc631d14d8e3dfa3c33003589561b7427b01b589e06c32f75d70d261b10ae4b",
       "citedFiles": {
         "src/core/agentTools.ts": "9116860e92274531e5429d86b003d75d50f32c1f72ce703bffe58d1c68673022",
@@ -2614,14 +2614,14 @@
         "src/core/followThrough.ts": "6ed9f000240d6890c19904d3ac12a7c74f4fd1cf34a9645a038621b9ed3752d4",
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
         "src/core/recall.ts": "9e45f95222dee71af309a0ab47114f856f04416ab4e2cb563ece0214c3dbac18",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "tests/followThrough.test.ts": "720114ba5547c260bb1a16e818ab5966169e76c27676f3eac7d85d1dee43de6a",
         "tests/h22ConformalKleProbeKv.test.ts": "69f7d233cacfa6669894222f30e92bdd0fbce86a4704139e1392fb90f522543e",
         "tests/moodStream.test.ts": "e644e6683375a89e2726a0a161e0936d463b1d714863907952139d82afd57075",
         "tests/p4BrainSurge.test.ts": "b3b6236218a9d805460bf7a2079ff1f9be0a660922f2e25d2be6629bfb86d1b7",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a"
       },
-      "attestationDigest": "9523a8c7233f992408578037751c3bfa39bfcf679c8b33f61485f02012a8c72b"
+      "attestationDigest": "7cd59c1247ad9b272889499ea386133fd36d4c4130d65fdd57336bd16348c4b2"
     },
     "CLM-118": {
       "claimId": "CLM-118",
@@ -2805,19 +2805,19 @@
       "claimId": "CLM-125",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "af2ccc57d15588a2c19f1563fe856b8c1817c0d9f63c525c5c6fca363c769543",
       "citedFiles": {
         "src/core/brain.ts": "a18cbe1a76a1c59429c328e60e6da48465117c3683e5d972f8f6dfa0f30a8578",
         "src/core/followThrough.ts": "6ed9f000240d6890c19904d3ac12a7c74f4fd1cf34a9645a038621b9ed3752d4",
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "tests/followThrough.test.ts": "720114ba5547c260bb1a16e818ab5966169e76c27676f3eac7d85d1dee43de6a",
         "tests/moodStream.test.ts": "e644e6683375a89e2726a0a161e0936d463b1d714863907952139d82afd57075",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a"
       },
-      "attestationDigest": "12ce4724b2b7c0da51e7d4f277c0fc0bca2bf1704cf49ba9dc0c2299f85a6600"
+      "attestationDigest": "f50cb5cf60231a4151688131c70f3d4b6e5a8230dba9ddec5eb4f90830231f1b"
     },
     "CLM-126": {
       "claimId": "CLM-126",
@@ -2915,17 +2915,17 @@
       "claimId": "CLM-130",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "3675e9989fffef7df8170774ce01c24acff71da774e5f2ccad69ceb4ca5a8a43",
       "citedFiles": {
-        "CHANGELOG.md": "faaec83ef3bf4e08385d7613c43cb640b2652488adb3dc1f312914c4f8de44d0",
+        "CHANGELOG.md": "37f265daebe5dcbefd306da98799a44deaf4642ece3b31b33dc82a0a61d925c9",
         "docs/RELEASING.md": "944907258a469bfbc72d72cf4ad63d8dfdf9258a8677f97da7a38b2e237b8d7a",
         "scripts/sign-plugins.ts": "2efb0d7dd35737344c32a40374bc36ef04a5103250a017dc81d1512093067bf5",
         "scripts/sign-release.ts": "6fb84d322ff5c6d2746abba14c406350b3599cf0c171917b4c0d6c2f658dc529",
         "tests/signRelease.test.ts": "a6e3bac4dd51b23b26f35af45a6843914640bf091da33f667b9bdb61c9a91e30"
       },
-      "attestationDigest": "ba6008f9134db7355ef363ee2c498e852e36a1957c433a49b9f8a299af196275"
+      "attestationDigest": "24675013c531ca1e4338656e4ab00887cd97e9fa6d5c4fe0da702c7085779311"
     },
     "CLM-131": {
       "claimId": "CLM-131",
@@ -3133,15 +3133,15 @@
       "claimId": "CLM-141",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "b0125ad2579c888bcb293b04314d89c15b7e700b83881a8c90eb34ebab1b4967",
       "citedFiles": {
         "scripts/eval-v52-voice-muse.ts": "a2587a8e3c37ea79559337e3e3c56b49d767ce6d42742d245deb345c4337f006",
         "src/core/omniAudioInput.ts": "5173d4697d61d68a7051e2ad26a9200f7c640c8f2aaf86d1b198308ec7862ed5",
         "src/core/receiptUtteranceBus.ts": "fb1f0ce44032a99c95dc333de0aa8a154de71cec7e308ae0666d9106828b0046",
         "src/core/resourceGovernor.ts": "45fee09f25718cf3d6ed38196b64a9b66221ab333cc1545337e14688eb65bfba",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/sentinelPlane.ts": "8ed2cbe37ff8b88f678dffac0478767d0a990ef9c50cc90bd150f927ce6f8332",
         "src/core/talkerReasoner.ts": "171c9262438cb63ba84ce33dbc91acc5a0f31589fae2214a630ac30be2ed79a3",
         "src/main/voiceControl.ts": "44f8b3f1a7d091c2b3ea57c7967b19b08c0b8807f0b496e2cb3bb65362b82057",
@@ -3152,7 +3152,7 @@
         "tests/v52SpatialHrtfAvatar.test.ts": "0effa390e1661bc4aaea1375d7385e521384b4e64b1090485364283acc5683b8",
         "tests/v52VoicePresenceBus.test.ts": "05c0df9dfb3f62fe3ac2d7b50a290f3e3ea15dee64eb3dc6c4414883b75ccf05"
       },
-      "attestationDigest": "7da42da1a6f75d07288955aa30ad30fc1320dffffd402d22b5b5f993db1d633f"
+      "attestationDigest": "0ff2ac8374aacc032650e1fc5293047ca23af3f08653ab3b8ea2be9be6c6df92"
     },
     "CLM-142": {
       "claimId": "CLM-142",
@@ -3415,17 +3415,17 @@
       "claimId": "CLM-154",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "9a3a5e4012381934c7c88804ea361475cccbb567a9808989d3403705d1f34b6a",
       "citedFiles": {
         "src/core/brain.ts": "a18cbe1a76a1c59429c328e60e6da48465117c3683e5d972f8f6dfa0f30a8578",
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "tests/moodStream.test.ts": "e644e6683375a89e2726a0a161e0936d463b1d714863907952139d82afd57075",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a"
       },
-      "attestationDigest": "8b4b5c5f9f6c3888544e79dacfb4e4178e5f8b2f135cb2c50bd59009d8c9e224"
+      "attestationDigest": "0533d01a3c74a823ed09f37f4a3a2a73888ebaf081191aca97c259fa95d0305e"
     },
     "CLM-155": {
       "claimId": "CLM-155",
@@ -3495,11 +3495,11 @@
       "claimId": "CLM-158",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "9d3aeb8a8e344802ccd73b6be28c1ab0fd8aa5df7b3716bc1c1b1b825c79e84f",
       "citedFiles": {
-        "CHANGELOG.md": "faaec83ef3bf4e08385d7613c43cb640b2652488adb3dc1f312914c4f8de44d0",
+        "CHANGELOG.md": "37f265daebe5dcbefd306da98799a44deaf4642ece3b31b33dc82a0a61d925c9",
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
@@ -3517,7 +3517,7 @@
         "tests/p6NativeSurfacesDistro.test.ts": "9db2e2ecef9d6378dd468aacf3897db7a2d0f336e1341f940fd55f433d0f1ef3",
         "tests/verifyClaimsHonesty.test.ts": "ed25d80a9447a8a90da50c1ce5ef68b88e26d4b4b99f52a06ea24a86593c7c57"
       },
-      "attestationDigest": "6e2eeebe52d2cbb99fec7166223a90fbefd9c526d2728e6a6fa92a65d433d2ae"
+      "attestationDigest": "c9d2ac4ba6eadeea5dd699607a8eedb39e39b83a23afe84e31a95c68726f7567"
     },
     "CLM-159": {
       "claimId": "CLM-159",
@@ -3587,8 +3587,8 @@
       "claimId": "CLM-161",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "70d36d3c3496de6209483286dc2c5928e92b75fa17091008eb873d6d2b17deed",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -3602,7 +3602,7 @@
         "src/core/memoryProvenance.ts": "0c0c18b95fa3dfb7bfb86f213d449d4e08a25b57323adbfa11d11f75d981c853",
         "src/core/openaiBackend.ts": "dc0b50bdb9ab1ee3d4f11a0fe6d3a6930d0ac799592667bc53362645588062d1",
         "src/core/persona.ts": "cdb3c6b1c62d971e2a64b17f34d253a624826a6cd029b0bc0c535496b599471c",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/toolRouter.ts": "26bdcdddfc737301d110ca3066be26f7660baa880edcf7be52622be30c2cf042",
         "src/core/voice/speechText.ts": "23af1a634edc850fb61ba096d2fc0048c84a2522cd4e046d55f08ab124c5f0ba",
         "tests/followThrough.test.ts": "720114ba5547c260bb1a16e818ab5966169e76c27676f3eac7d85d1dee43de6a",
@@ -3613,7 +3613,7 @@
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a",
         "tests/speechText.test.ts": "33d3896bec5b9ff336973e8b2a680a32174a699f16e2a15f6a88dd419b814cdb"
       },
-      "attestationDigest": "8def40d49212c754c9f7f7b8f78305bfc592c2576464d20969e895235e254cde"
+      "attestationDigest": "8bbdd79e4f8b484401af2ba13f12045ce9f231aec06e33d509e0f456fbe5ea5c"
     },
     "CLM-162": {
       "claimId": "CLM-162",
@@ -3963,13 +3963,13 @@
       "claimId": "CLM-172",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "a5079af9c89584d4c06198a08e718a4ebec891c54bd51ccb4d06e4c37a69d5c3",
       "citedFiles": {
         ".github/workflows/ci.yml": "e941971ac7920624b0ad35122b5aeb9c47a37034c0ae4763b0fd32c7927409a2",
         ".github/workflows/release.yml": "b56efeb01806a4460756c88dbee781ab1372e7578157d5d0bfbf49a20b651e9b",
-        "CHANGELOG.md": "faaec83ef3bf4e08385d7613c43cb640b2652488adb3dc1f312914c4f8de44d0",
+        "CHANGELOG.md": "37f265daebe5dcbefd306da98799a44deaf4642ece3b31b33dc82a0a61d925c9",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
         "scripts/eval-heldout-attacks.ts": "629bf510be866f3ed4d4982c0e55110fad5c25d2ec46906bc38bc4d87e1cb014",
@@ -3991,7 +3991,7 @@
         "tests/releaseScripts.test.ts": "3e58e4b12f82759da8fd9734d3eebb95964eeb4eee0ba7e5e7b2b6af5ca0a070",
         "tests/verifyClaimsHonesty.test.ts": "ed25d80a9447a8a90da50c1ce5ef68b88e26d4b4b99f52a06ea24a86593c7c57"
       },
-      "attestationDigest": "031bd882606d78d2c4a4dfbcf1cf1ae2312fd3855f622eb344dda26863c8c1a4"
+      "attestationDigest": "3248b03f690f49aea0e046c3539fe2d675279e62ecaed9c0a9231668c5a47ada"
     },
     "CLM-173": {
       "claimId": "CLM-173",
@@ -4101,8 +4101,8 @@
       "claimId": "CLM-176",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "13964cc3518d77056537d055a7df4ae6f304a187c3d87571b8baa5ccae9c34d9",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -4121,7 +4121,7 @@
         "src/core/memoryProvenance.ts": "0c0c18b95fa3dfb7bfb86f213d449d4e08a25b57323adbfa11d11f75d981c853",
         "src/core/memR3Controller.ts": "e03f1d57923b2088aa47b2087e733186c5088055332acda789d5c41466e7b09d",
         "src/core/recall.ts": "9e45f95222dee71af309a0ab47114f856f04416ab4e2cb563ece0214c3dbac18",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/sealedColumns.ts": "97c414329ea475a42c7d9322be811b5d7d52d42df12c60e61f594f32380a9818",
         "src/core/sleepTimeDreaming.ts": "786e25132332b6cce46e3647751cddab6b30596f57be8a91d245a933b58b3f08",
         "src/core/store.ts": "aaf3650a461092df81af2c0b0165040bd0c281ec3e06f6d906f7569828cce5a7",
@@ -4138,7 +4138,7 @@
         "tests/v71ProvenanceHippoRag.test.ts": "f611239121fb6ca815e2db2794e53be72dd7c754612db2b3fc6300ae82fd0c7d",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "d0e7657437ae19452c5fe4e0cb1c0bcd1495709b6155a8d51d778395f7b0d45a"
+      "attestationDigest": "846d03156e5f2be0c2ce44fcd2cea431c496740e051434f115ed305a308e1695"
     },
     "CLM-177": {
       "claimId": "CLM-177",
@@ -4259,8 +4259,8 @@
       "claimId": "CLM-180",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "bf8f934a61ec8a793e46aeac11fc897fb166d1a81c78aa9cac39972f66cb8b91",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -4277,7 +4277,7 @@
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
         "src/core/onnxSpanVerifier.ts": "abbed5be626b2c4e32002fe61267e679e217261d0c3a4b77232c8484416a6e5c",
         "src/core/openaiBackend.ts": "dc0b50bdb9ab1ee3d4f11a0fe6d3a6930d0ac799592667bc53362645588062d1",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/daemon/bootstrap/brainAndSubsystems.ts": "5e490b2456d4318e7db1b1e427346b294ceacc7960778d71d414be95c1a68c75",
         "src/daemon/runtime.ts": "f5f41a816acb19cd9cd7f005a3c1ffd9cb5f3c654c01478d202478cde32dcdf7",
         "src/main/bootstrap/settingsControllerDeps.ts": "bb675bb0a39db8c4142494c7d9e5621a24c0d1537027a1418de7ffeb64320c6f",
@@ -4294,7 +4294,7 @@
         "tests/runtimeWiringContract.test.ts": "abd5799b6dc629216d80b4d5d5a7089306ae6665ceb9a07fb6b6827eeb4b7c5e",
         "tests/v73TruthAntisycGrammar.test.ts": "47deddd8f654f72f2964a2e5f6473f5ec1bf8b70e37b46dfbe5345a672239438"
       },
-      "attestationDigest": "a5276231aa2eeafeb97d5fe01f9436555c4d4c78dfa21929e7843c467022179b"
+      "attestationDigest": "fa5d178070178971959eb7a680a8810d4f717cb1ef58d6769634bdad090b03c5"
     },
     "CLM-181": {
       "claimId": "CLM-181",
@@ -4488,21 +4488,21 @@
       "claimId": "CLM-186",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "0e731cfc90a7d6f1c0d49a88f02093710d6a23f950fabd1f7a3b4104a44443d0",
       "citedFiles": {
         "src/core/brain.ts": "a18cbe1a76a1c59429c328e60e6da48465117c3683e5d972f8f6dfa0f30a8578",
         "src/core/environment.ts": "691bfbbb420812300c79942cc900147057826b87d181f9c95bdf7818e3086c5a",
         "src/core/moodStream.ts": "c85a5d243fddde3f567a9ed59de34318ecf4fc4de67b366c207fd705fd6c7910",
         "src/core/onnxSpanVerifier.ts": "abbed5be626b2c4e32002fe61267e679e217261d0c3a4b77232c8484416a6e5c",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
-        "src/core/streamTruthGate.ts": "9db5a4615f4569b8c37722c942d4a4905f3288e6bd4354ef715d5feeb768f1fa",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
+        "src/core/streamTruthGate.ts": "dab5bf87037ae3a93e9e6c1f153974e5a78e983a8f77f01d40c75a1a5a17b6a7",
         "tests/relP0TruthPreEmission.test.ts": "eb33ba3f68d84181099231478619fd7d97cc5ff107f10cde91d077a8283ba375",
         "tests/runtimeTruthVerifiers.test.ts": "bde4081b406273c229b1d4be727ec0aa2a37832d1b45e720a795648f04ef1c7a",
         "tests/v73TruthAntisycGrammar.test.ts": "47deddd8f654f72f2964a2e5f6473f5ec1bf8b70e37b46dfbe5345a672239438"
       },
-      "attestationDigest": "10147c0e52a7bedceedc99634010d88c8048768c5973f2f8aecdb97f89779a7a"
+      "attestationDigest": "b6867b50366e6fe5397e7788ae1a3511ac151d190b8b1b82c5ac855247e58db5"
     },
     "CLM-187": {
       "claimId": "CLM-187",
@@ -4554,11 +4554,11 @@
       "claimId": "CLM-189",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "02fb4e40f02d1d8f378d455fb3889c40b9d68183bd5edeb5a0b7a54f59b179b2",
       "citedFiles": {
-        "CHANGELOG.md": "faaec83ef3bf4e08385d7613c43cb640b2652488adb3dc1f312914c4f8de44d0",
+        "CHANGELOG.md": "37f265daebe5dcbefd306da98799a44deaf4642ece3b31b33dc82a0a61d925c9",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
         "scripts/check-v8-testbed.ts": "5c80ef506b5e527a3bf339bf5c481e4300dc7842d5014f64bbd0c7383de217ba",
@@ -4591,14 +4591,14 @@
         "tests/p4ArchZeroScc.test.ts": "dd6de6c1e157c910f48373d11769c2e7cea661d3a8d73e565b7500f9d37404ba",
         "tests/releaseScripts.test.ts": "3e58e4b12f82759da8fd9734d3eebb95964eeb4eee0ba7e5e7b2b6af5ca0a070"
       },
-      "attestationDigest": "afe4430a8fa5a58990fc9077bb3702133fc6147f8f0db5aaf611341052530072"
+      "attestationDigest": "7f7449a5d2f8626279681566a2238600e54277dfa770e41f91a463c02aede5a8"
     },
     "CLM-190": {
       "claimId": "CLM-190",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "a2140c0a18155d02fe4082d06e2fdd5276ad979015a15d7a06f7f1da897ae752",
       "citedFiles": {
         ".github/workflows/ci.yml": "e941971ac7920624b0ad35122b5aeb9c47a37034c0ae4763b0fd32c7927409a2",
@@ -4615,7 +4615,7 @@
         "src/core/platform/nativeSubstrate.ts": "0de55851492deed2ca439676e5584b7d56d416d8806b105bf875624e6dd41782",
         "src/core/profileBackup.ts": "917b7d5749fd7950095191825f3b6382d8f642137a97a73014530b6dc2c98788",
         "src/core/reflexCompiler.ts": "1558b027c7dae95361ec97fa4726b7bcdffefafda1c9586db5cef4338c8d0fe2",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/daemon/bootstrap/shipServices.ts": "a8e109b41177962c8035b29e486cd793f60464a84c21ba18a3315f1621cd1ae4",
         "src/daemon/handlers/realtimeReflexHandlers.ts": "d8b7069b1c013cd0068bbff904cbbc5ef69b1fc778805f785a391beddf8b6879",
         "src/daemon/runtime.ts": "f5f41a816acb19cd9cd7f005a3c1ffd9cb5f3c654c01478d202478cde32dcdf7",
@@ -4629,7 +4629,7 @@
         "tests/v62MatterProtocolLive.test.ts": "635cb870aa5690511112b4245a8e4135d415cb7934ca8a3cd6bebc65b498c829",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "8391abd1bf5baabc54d1ef3e58f813cc3fe9f9a70725b6b3c9e33fffe55633d2"
+      "attestationDigest": "9dcc42b86e46f3504114aa88660f1cfc94219dfe4110efe4a49effd2c7870c58"
     },
     "CLM-191": {
       "claimId": "CLM-191",
@@ -4663,8 +4663,8 @@
       "claimId": "CLM-192",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "0403ceade6a81d17da7fa9d59db0325b268edcaa14895e06d85ed9a580281401",
       "citedFiles": {
         "scripts/verify-release-readiness.mjs": "36dff6965c3c7427cb5e20303e33eaa9b9a33d0f2b94c0eccbe999c9c04d19be",
@@ -4672,7 +4672,7 @@
         "src/core/brain/brainSessionAndHistory.ts": "43a329f67c4357aac24ca89eebf2cfb36ca7407c169b060c77e75c21043141e6",
         "src/core/brain/brainTaintAndGrants.ts": "84134213a0f017d66cf9cdde5a5b3c2371148e7bec4f890527e05f664d1aba3a",
         "src/core/brain/brainToolHost.ts": "9680dd23113098323e086148870d4b66c8f91d8da5932703cc470d8559e1521d",
-        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "2840848bf98f5822b076a7d61befbe80fd48ba70638ba0acd0e5a44c6eb1f1dd",
+        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "dd9e4f7b37e7029fa0e7817019012c3bac2d412c193fca48c2ea281297b73847",
         "src/core/brain/brainTurnFinalizePhase.ts": "44c7663d61a78132c8374e75682fea71c418742e22b3e2cbf5e7994bdcb526cb",
         "src/core/brain/brainTurnInitPhase.ts": "cada4869eec53b0d2172cab46d12e2767ef508bfcec94522185dd849b8b1334e",
         "src/core/brain/brainTurnRouteAndPromptPhase.ts": "188464d805880b3e324bc85a786588f175b8107c638d8a84f46cf57eea0b340b",
@@ -4681,7 +4681,7 @@
         "src/core/engine.ts": "8f040bd77063939c5da72f64bc63d39b93a9924589383b2480f8ba21fc23d16f",
         "src/core/llamaServerBackend.ts": "75bd620a74f06044fa9507792daea3ca48516fd6fff7dc80088f0312996fd0d1",
         "src/core/memory.ts": "bcd44281c2c12f57d647ecf695af6e0c2fb2daa0644ab98468e036fa3e75e5c3",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/station.ts": "99037f83ac094d9acff066e73d5fb0af8bd4c03fc3758ff4ca2d441bdeb5befe",
         "src/core/workflowRunner.ts": "4daa3a6d6a105e76f18ce695d33efa009684b837dcfc787581bec94348ecadd5",
         "src/renderer/src/stage.ts": "50dfc32b6507ef2c3b2586e102ef1b9f7d63315f215d1dae5812b6257125c197",
@@ -4693,17 +4693,17 @@
         "tests/selfRepairCodeFixFences.test.ts": "03ca75ba58da119bae279aac4d3e0b65c678708bed1c866e2f9edcaae7a90860",
         "tests/uiDomSafety.test.ts": "87015bbdafd3700a2b8319ad0b698849fb91c2d376a4e767e5bf67f53c3fc539"
       },
-      "attestationDigest": "cf28196dd4bbfe9da64be6f4ebc5385812187871e9ce02539f2e06c17e9ab5f9"
+      "attestationDigest": "75d71fa6f8a5da8e12e5a9bda4bc9db4854ca07dd40ef8edbe711d31df553d99"
     },
     "CLM-193": {
       "claimId": "CLM-193",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "73faba6d6b1878a8cc3ca18ac74a3db8b1409e2d9431cebcd4aa3e7589ebd7d6",
       "citedFiles": {
-        "CHANGELOG.md": "faaec83ef3bf4e08385d7613c43cb640b2652488adb3dc1f312914c4f8de44d0",
+        "CHANGELOG.md": "37f265daebe5dcbefd306da98799a44deaf4642ece3b31b33dc82a0a61d925c9",
         "docs/CAPABILITIES.md": "6ea6515ca17560d8528d49f589dc7673f63f42fa8aefbd91fd78aa52e2fa5e4a",
         "README.md": "83bc4931c859257222f93fc1efb3438e3b27dce0a274d186caa3475f87ff42bc",
         "scripts/check-doc-counts.mjs": "7dfb9ba92d253ef54d602a706a4528c85303635ae3c5f429ee4b956225baa997",
@@ -4728,7 +4728,7 @@
         "tests/settingsPageWizard.test.ts": "2f18813ff28f61ce44fde47cd223fe86565d767eff6f1df232ad6ba95d112643",
         "tests/settingsWizardAndPostures.test.ts": "aaba90c6a6bdd6d5c36a405d0768297f5b2f7fba992d6c0ec85390154e6b6a80"
       },
-      "attestationDigest": "65d3479e32f94f9abc139f698547ca722bd29a4f2c52f1f1bfadebd4f2dd90bf"
+      "attestationDigest": "ac176d27e788a02e01f4688d205861e2124c40a346829068c168fbb9d244556f"
     },
     "CLM-194": {
       "claimId": "CLM-194",
@@ -4997,13 +4997,13 @@
       "claimId": "CLM-201",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "cb703d23f8457cfb2fbf0c0f87886fc8fa254e9f408975f26b9d5f27969956ab",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "scripts/eval-v83-exit-gate.ts": "57abe7000cef0baa33dd56780e4ae8c5a5ef69461e1608d3175f7febaca733e7",
-        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "2840848bf98f5822b076a7d61befbe80fd48ba70638ba0acd0e5a44c6eb1f1dd",
+        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "dd9e4f7b37e7029fa0e7817019012c3bac2d412c193fca48c2ea281297b73847",
         "src/core/evidenceStancePolicy.ts": "08c6ecf740fc0232248c5981b1124a2ccebbaa3fa74ffdd6a1c91804326737aa",
         "src/core/flourishingGuard.ts": "ca0e164f1334b4811846218da7d452d4b236d9a7bdd86e3030622ccf4d4ff0f3",
         "src/core/flourishingRules.ts": "7faec08ed4e1a2f35e21a9bca6f816277186e43357c70ba2f9df38b7782adde6",
@@ -5019,7 +5019,7 @@
         "tests/helpers/zpDataDir.ts": "a7f886e4fc9fb76a277a2f7ecae6e04ffbbebd065e81c71a482909eb9c601920",
         "tests/v83FlourishingGuardAndExit.test.ts": "5ecb4f4abb6f069c5d5f45a1f9fb93fd6a30bfdbec303372390ddcad6ff1e1d8"
       },
-      "attestationDigest": "312b7e4a7fc8ec09ba215b1545836e707ffb30600290e56fac5505271f785589"
+      "attestationDigest": "736c1e6dfa9aa623ff2cde88d25b52e2376ba4822ed107d2e6d7338e3249be4a"
     },
     "CLM-202": {
       "claimId": "CLM-202",
@@ -5193,8 +5193,8 @@
       "claimId": "CLM-206",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "2e0d867cc6673594b308376b1b5f32a79a56e61bfda7537df2716967b309740a",
       "citedFiles": {
         "src/core/config.ts": "13a3860a9f372eab97acab33924986f6f438ba2c1582b8983edbdef64dce9496",
@@ -5204,7 +5204,7 @@
         "src/core/missions.ts": "af44506a646c8a958f38885b4ac286bc19276f662b3a8dc055fb79058ad169f2",
         "src/core/privacyLifecycle.ts": "0307fbce91e2b869dad190706a0d0a0e91d3ba69864a096e499837854ef6b7fb",
         "src/core/receiptUtteranceBus.ts": "fb1f0ce44032a99c95dc333de0aa8a154de71cec7e308ae0666d9106828b0046",
-        "src/core/streamTruthGate.ts": "9db5a4615f4569b8c37722c942d4a4905f3288e6bd4354ef715d5feeb768f1fa",
+        "src/core/streamTruthGate.ts": "dab5bf87037ae3a93e9e6c1f153974e5a78e983a8f77f01d40c75a1a5a17b6a7",
         "src/core/unifiedActionVerification.ts": "69b10382a26d2445c18c1bf32cad182440a917fa96a8b66165e23ec53cd904e2",
         "src/daemon/bootstrap/runtimeHandlers.ts": "9cd2735891d03fc00b3ca0574d70e864f4e345c7d0c1bedd00a81a13cfa598b3",
         "src/daemon/handlers/buildWatchHandlers.ts": "e21b0ad6014aa6c254b5d7458e2b375a946e17aeed35842527c4e6a55840c1d9",
@@ -5223,21 +5223,21 @@
         "tests/v83DurableHtnAndLookahead.test.ts": "7ed056dbb0946ac71f3c4cbfdc312f4b75ee1289f0cee1e1c0fe2ad73bc8636e",
         "tests/zeroPlaintextDataDir.test.ts": "e24e4d18035f240a4f503670cab04389e39c4a017f97eee0683ca53bb98dbdb2"
       },
-      "attestationDigest": "69825d0da8ee6effc2674d8cb3db2cd418eecd5a57a716a202b9e483e86b5aba"
+      "attestationDigest": "14f28dcaf97abf6aecbab51e85a0d59105c6d5936a7851f8f25ddd2a220b2dcc"
     },
     "CLM-207": {
       "claimId": "CLM-207",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "f8d2727b09b8ced239535b33ccadf01ce06d3050ccea7e0defdb7b6b378fe0e0",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "src/core/permissions.ts": "bd5f66d57290f413f7aba87b02c2213843998ba38da2efff43489d8d13a70b80",
-        "src/core/runtimeTruth.ts": "85a8b729ff93d00901f68f415451a9b7955c092e8e6e2142bf2ebdb9a780af75",
+        "src/core/runtimeTruth.ts": "08830ada711d850447f762d51142167e758b9a3c3b285fbf375c18b9b92c9ba3",
         "src/core/shipTools.ts": "262f930eafd70ad959bf5cff4978bd526012d44d7dc86892e54a1e547df4f0c5",
-        "src/core/streamTruthGate.ts": "9db5a4615f4569b8c37722c942d4a4905f3288e6bd4354ef715d5feeb768f1fa",
+        "src/core/streamTruthGate.ts": "dab5bf87037ae3a93e9e6c1f153974e5a78e983a8f77f01d40c75a1a5a17b6a7",
         "src/core/voice/speechCuts.ts": "f48d5fc239edd2ec489488cb5c49c685996e43b0e0c83865e536b38703394802",
         "src/core/voice/speechEndpointClient.ts": "4e210ac7d905a6820f7d16d90c6df0cff05340ed95e90e6b1b1d8408b14ff04d",
         "src/core/voice/thinkerTalkerDuplex.ts": "4ca63fc18257db948ba1aec2a7d1d7276c212c7e3c78ad219815d80791fc88f4",
@@ -5249,7 +5249,7 @@
         "tests/desktopFullDuplexProof.test.ts": "45579005d2d056314478d5ed9910f526c79d7974547f27dd4bb8dcbdacaf16f6",
         "tests/e2e/v81_duplex_voice.e2e.ts": "00ce93d3628666fe2ce21f6417bf26cf779ae67007523a1c7d145cf70d6c06e6"
       },
-      "attestationDigest": "e60e1be5df70c390c27c87065b5143d17e08dbdeb3eb595364c32f232d3d8671"
+      "attestationDigest": "765827c6168dedccdd7e69ee66eecd81db56441707537dfd312cc19841e21d9f"
     },
     "CLM-208": {
       "claimId": "CLM-208",
@@ -5326,8 +5326,8 @@
       "claimId": "CLM-211",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "68ecd6222fd670a113369bef6035ef5a7145a2fd567c09683830fbdb67f83f31",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -5337,14 +5337,14 @@
         "src/core/goalMissionDecomposer.ts": "0d5d28d642bac4da1ee0b1eb99b8580603e6497171eb09b9b89efb4357815320",
         "src/core/runtimeTruth/claimExtractor.ts": "5c9767a4a14a5ee46d1acd9ff28685191f4ec96d55a7892dd86f6ae6ca1e14ed",
         "src/core/runtimeTruth/receiptEvidence.ts": "a6e4a98baced57eb76af9de9d708a3797d3ce5df94d20629c45e6c3ba291d9a3",
-        "src/core/runtimeTruth/types.ts": "e74c63446bd0664076b9af516954d499f55b8b9dbb940859a0051ddc0ac9a98d",
+        "src/core/runtimeTruth/types.ts": "7a8caed7306f4c29088abd5153b72986254058aeb0214dc307ebc4cd70bfe906",
         "src/core/unifiedActionVerification.ts": "69b10382a26d2445c18c1bf32cad182440a917fa96a8b66165e23ec53cd904e2",
         "src/main/voice/brainEventSpeech.ts": "9a6bea6252e3f1a0b17e48a4cc90f5f09e53a563f18b8406b212c8579ddec917",
         "src/main/voice/desktopDuplexBridge.ts": "1f1122fc01e14828d0d4ea661078e08cbc702a7b0c6ae89ead2597e22df11249",
         "src/main/voiceControl.ts": "44f8b3f1a7d091c2b3ea57c7967b19b08c0b8807f0b496e2cb3bb65362b82057",
         "tests/missionDecompOpVerifyVerifiedSpeech.test.ts": "50e3d8d319f643dda1c3c36c1623dda709c7948b0913b5f62b05287f07bd6d93"
       },
-      "attestationDigest": "f7e2fe236e6a647666b7f48cc05a271112570947821fdf3d434fa7268de48e3c"
+      "attestationDigest": "9ef71ef857c8f7c964a8bb77e09764bd1c1a5c46f8aff2c694220f3b65afa2f9"
     },
     "CLM-212": {
       "claimId": "CLM-212",
@@ -5373,8 +5373,8 @@
       "claimId": "CLM-213",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "99dea2545029897368c26a3158ef9db524d4236ca8380c151b50a6dead31895c",
       "citedFiles": {
         "docs/specs/llama-cpp-cb-eval-probe.patch.md": "5aff70294fbf293e9543fab7f5239aa20710c7945f99fbe2fba252ad333890e9",
@@ -5390,7 +5390,7 @@
         "hands/astra-probe-engine/src/tensor.rs": "6ec6bf36165c20c116b8bc768edb4e1eba3ff53356d1a77398f9a8bc1407bfbd",
         "scripts/eval-v90-whitebox-probes.ts": "73b7415391830dab1b261fd6ce2f0cb9250786c272233e9305a4d23f720630f9",
         "src/core/brain.ts": "a18cbe1a76a1c59429c328e60e6da48465117c3683e5d972f8f6dfa0f30a8578",
-        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "2840848bf98f5822b076a7d61befbe80fd48ba70638ba0acd0e5a44c6eb1f1dd",
+        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "dd9e4f7b37e7029fa0e7817019012c3bac2d412c193fca48c2ea281297b73847",
         "src/core/brain/brainTurnFinalizePhase.ts": "44c7663d61a78132c8374e75682fea71c418742e22b3e2cbf5e7994bdcb526cb",
         "src/core/brain/brainTurnInitPhase.ts": "cada4869eec53b0d2172cab46d12e2767ef508bfcec94522185dd849b8b1334e",
         "src/core/brain/brainTurnRuntime.ts": "66d6e5ccdfe206846bcc8da228d1ba0e0d5942ea9632b88f3e099d061bf87b8b",
@@ -5426,7 +5426,7 @@
         "tests/runtimeWiringContract.test.ts": "abd5799b6dc629216d80b4d5d5a7089306ae6665ceb9a07fb6b6827eeb4b7c5e",
         "tests/v90WhiteBoxProbes.test.ts": "0253348626f1d7bc408552933087877692874733f84d903e7a4fa8f5348d256e"
       },
-      "attestationDigest": "ab817d1985e9b958c4f325a83b8e2f7e88af481e325d45259743f49dd36e4d35"
+      "attestationDigest": "ed9702e337757f52f974ea6cadd1568603730c8674ec6c8a2b88e9d8368d91fa"
     },
     "CLM-214": {
       "claimId": "CLM-214",
@@ -5607,14 +5607,14 @@
       "claimId": "CLM-218",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "1e824e5fe39b524b5e3a50dd85236a58f5a69f2048fb0790966d05a71a6d85fa",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "evals/results/raw/v92-omni-shadow-latest.json": "cb9ff9a6a5181ce0af04503ab8107282fe13b1f2b9e96c8a942c07d639b1137a",
         "scripts/eval-v92-omni-shadow.ts": "3d08241af1d50ab89e94575885ba2d922f76066785bde08359a8142fe94e48b7",
-        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "2840848bf98f5822b076a7d61befbe80fd48ba70638ba0acd0e5a44c6eb1f1dd",
+        "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "dd9e4f7b37e7029fa0e7817019012c3bac2d412c193fca48c2ea281297b73847",
         "src/core/config.ts": "13a3860a9f372eab97acab33924986f6f438ba2c1582b8983edbdef64dce9496",
         "src/core/dualHeadOmniPartition.ts": "53e2b431f6d29d4098f20be8edc6060f63d0b1a8894620e38efdf7a4fe4974bd",
         "src/core/engine/sessionManager.ts": "d56734a376031d552bea023c6ba1281e6b50a55b933c829b7f6dd09b6b76e977",
@@ -5639,7 +5639,7 @@
         "tests/helpers/zpDataDir.ts": "a7f886e4fc9fb76a277a2f7ecae6e04ffbbebd065e81c71a482909eb9c601920",
         "tests/v92DualHeadOmniAndShadowState.test.ts": "86a301a52fbb1756adfaf93484b4b56e1ab6ede028e2a2d9d9e28c9b359b9146"
       },
-      "attestationDigest": "84675ab6e51260320a987541f0ecdbedf3dec69841b041d37f3d123da501c7ce"
+      "attestationDigest": "943cb7d55fa9aeb794d20bfa9c5f7425a540700fa6cb66938759276961ba1e3b"
     },
     "CLM-219": {
       "claimId": "CLM-219",
@@ -5762,8 +5762,8 @@
       "claimId": "CLM-222",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "b35c803f5096eb5fbf057a354f7cc0ca3f460556",
-      "attestedAt": "2026-12-30T19:01:49.989Z",
+      "attestedCommit": "44507789200ee2e019a384c22d6bf9b82a394fc5",
+      "attestedAt": "2026-12-30T20:10:56.830Z",
       "rowDigest": "83780658a795d81870a4a54033f332df68d51a02051bfc4a527595ffc7a5edad",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
@@ -5780,7 +5780,7 @@
         "src/core/llamaServerBackend/speculativeAndBatch.ts": "8665716b82285c403a93d7d15b4f251a0200682926ba33615e0c864b7e3f15d7",
         "src/core/models.ts": "e47642ea97c6f04c8e940cd78217fd6c829545563b9b1ef73260d5f67a3ded98",
         "src/core/sharedToolLoop.ts": "cf18cdf5c87c6afcc03de78cdf982b9e7a82bc27345ea49f2a4202e96f547302",
-        "src/core/streamTruthGate.ts": "9db5a4615f4569b8c37722c942d4a4905f3288e6bd4354ef715d5feeb768f1fa",
+        "src/core/streamTruthGate.ts": "dab5bf87037ae3a93e9e6c1f153974e5a78e983a8f77f01d40c75a1a5a17b6a7",
         "src/core/thinkingTemplateControl.ts": "b8b58357ba27c2b5db69721be452be0e3c5b436d44a20cf5967bdfa7c60375ff",
         "src/core/ttcRouter.ts": "7c6ef8546df1aa385b129260f6a95a471a3e44da8e5e7c0e9f2ded05d9d23afa",
         "tests/perfTtftPrefixKvAndPrewarm.test.ts": "9c0d1f6a5367042eb0d99eb123e54777a1b5c63de2a9a4430e00a7efb5b047a7",
@@ -5788,7 +5788,7 @@
         "tests/perfWave3TtcActionAndSampler.test.ts": "433dbf5c51f55d9b509ca1366f83629bada4db9b8736dd87f79f820a6c95c035",
         "tests/perfWave4MtpFloorAndMuseGbnf.test.ts": "e143f4a0dd120a56570a161af028051fdf35600e3a694226cc2db42ffda5179c"
       },
-      "attestationDigest": "bf0612ad0bd4932af981ed27ae11146481f7c229a274a2e6c9224c16ce20738c"
+      "attestationDigest": "712517841954a030bf90ee2115b6a92be30980a1fdf14a77340634de26919961"
     },
     "CLM-223": {
       "claimId": "CLM-223",
