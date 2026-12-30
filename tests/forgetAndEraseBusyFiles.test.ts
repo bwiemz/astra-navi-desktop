@@ -465,6 +465,8 @@ describe("the daemon, with a file in use or damaged", () => {
     brain.send(text);
     await brain.whenIdle();
     await brain.saveChain;
+    // Her journal is saved beside the reply, which does not wait for it.
+    await daemon.getLearner()?.flush();
     await vi.waitFor(() => expect(pastTurns(daemon)).toBe(kept));
   }
   const pastTurns = (daemon: AstraDaemon): number =>

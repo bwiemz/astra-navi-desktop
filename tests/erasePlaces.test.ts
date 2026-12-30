@@ -118,6 +118,8 @@ async function say(daemon: AstraDaemon, text: string): Promise<void> {
   brain.send(text);
   await brain.whenIdle();
   await brain.saveChain;
+  // Her journal is saved beside the reply, which does not wait for it.
+  await daemon.getLearner()?.flush();
 }
 
 const storesOf = (daemon: AstraDaemon): WordStores =>
