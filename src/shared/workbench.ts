@@ -247,7 +247,8 @@ export interface WorkbenchBridge {
   omniShadow: OmniShadowWorkbenchBridge;
   roomTwin: RoomTwinWorkbenchBridge;
   roboticsSafety: RoboticsSafetyWorkbenchBridge;
-  onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
+  /** `opening`: the page the window was opened for, told once it has loaded. */
+  onSelectTab(cb: (tab: WorkbenchTab, opening: boolean) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;
   /** A task, a question, a reminder or a watch changed: the page reads again. Carries nothing. */
