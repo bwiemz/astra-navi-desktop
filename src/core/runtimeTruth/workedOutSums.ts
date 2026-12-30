@@ -10,7 +10,7 @@ import { COUNT_WORDS, readingsOf, type SaidSum } from "./datesAndAmounts.ts";
 const ONE_OF_MANY_RE =
   /(?<![\p{L}\p{M}])(?:per|each|every|apiece|averag\p{L}*|half|halves|quarter|third|twice|double|triple|an? (?:day|night|week|month|year|person|piece|head|kilo|litre|hour|seat)|monthly|weekly|yearly|annual\p{L}*|daily|durchschnitt\p{L}*|jeweils|pro|je|doppelt\p{L}*|hälfte|halb\p{L}*|drittel|viertel|im (?:monat|jahr)|monatlich\p{L}*|jährlich\p{L}*|moyenne|chacune?|chaque|double|moitié|tiers|par|promedio|media|cada|doble|mitad|tercio|al (?:mes|año|día|mese|giorno|l'anno)|ognun[ao]|ogni|doppio|metà|a testa|all'anno|mensual\p{L}*|mensil\p{L}*|média|dobro|metade|terço|por (?:mês|ano|dia|noite|mes|noche|persona|pessoa))(?![\p{L}\p{M}])|平均|あたり|ずつ|半分|倍|每|平均|一半|年で|年間|[月日年週]分|一年|一个月|一天|半年/iu;
 const SEVERAL_RE =
-  /(?<![\p{L}\p{M}])(?:total\p{L}*|instead of|altogether|sum|combined|together|overall|all in|in all|left|remain\p{L}*|rest|still|balance|percent|vat|tax\p{L}*|incl\p{L}*|excl\p{L}*|with|without|plus|minus|times|adds? up|comes? to|works? out|equals?|both|so(?! far)|as well|on top|extra|add\p{L}*|therefore|discount\p{L}*|off|insgesamt|zusammen|zusätzlich|dazu|gesamt\p{L}*|summe|übrig|restlich\p{L}*|rest\p{L}*|noch|prozent|mwst|mehrwertsteuer|ust|steuer|inkl\p{L}*|mit|ohne|also|somit|beide\p{L}*|rabatt|skonto|ensemble|en plus|somme|reste\p{L}*|encore|tva|avec|sans|compris\p{L}*|comptant|donc|soit|deux|remise|en tout|suma\p{L}*|juntos?|además|queda\p{L}*|iva|con|sin|incluid[oa]s?|así que|ambos|descuento|en total|somm[ae]|insieme|in più|rimane\p{L}*|rest\p{L}*|quindi|entrambi|sconto|in tutto|compres[oaie]|inclus[oaie]|soma\p{L}*|falta\p{L}*|com|sem|incluíd\p{L}*|portanto|também|ou seja|desconto|ao todo)(?![\p{L}\p{M}])|%|[+×=÷]|合計|全部で|合わせ|残り|オーバー|税込|消費税|なので|込み|总共|總共|一共|合计|还剩|剩下|含税|所以|共/iu;
+  /(?<![\p{L}\p{M}])(?:total\p{L}*|instead of|altogether|sum|combined|together|overall|all in|in all|left|remain\p{L}*|rest|still|balance|percent|vat|tax(?:es|ed|able|ation|free)?|incl\p{L}*|excl\p{L}*|with|without|plus|minus|times|adds? up|comes? to|works? out|equals?|both|so(?! far)|as well|on top|extra|add(?:s|ed|ing|ition\p{L}*)?|therefore|discount\p{L}*|off|insgesamt|zusammen|zusätzlich|dazu|gesamt\p{L}*|summe|übrig|restlich\p{L}*|rest(?:e|en|er|es|betr\p{L}*|summe)?|noch|prozent|mwst|mehrwertsteuer|ust|steuer|inkl\p{L}*|mit|ohne|also|somit|beide\p{L}*|rabatt|skonto|ensemble|en plus|somme|reste\p{L}*|encore|tva|avec|sans|compris\p{L}*|comptant|donc|soit|deux|remise|en tout|suma\p{L}*|juntos?|además|queda\p{L}*|iva|con|sin|incluid[oa]s?|así que|ambos|descuento|en total|somm[ae]|insieme|in più|rimane\p{L}*|rest(?:o|a|ano|ante|anti)|quindi|entrambi|sconto|in tutto|compres[oaie]|inclus[oaie]|soma\p{L}*|falta\p{L}*|com|sem|incluíd\p{L}*|portanto|também|ou seja|desconto|ao todo)(?![\p{L}\p{M}])|%|[+×=÷]|合計|全部で|合わせ|残り|オーバー|税込|消費税|なので|込み|总共|總共|一共|合计|还剩|剩下|含税|所以|共/iu;
 /** "For two", "for the seven nights": so many times. */
 const FOR_SO_MANY_RE = new RegExp(String.raw`(?<![\p{L}\p{M}])(?:for|für|pour|para|per|por)[ \t]+(?:\p{L}{1,6}[ \t]+)?(?:both|(?!(?:an?|ein\p{L}*|un[aeo]?|uma?)(?!\p{L}))(?:${COUNT_WORDS})|\d{1,3})(?!\p{L}|[.,]?\d)`, "iu");
 const BOTH_RE = /(?<![\p{L}\p{M}])(?:both|couple|pair|two of|half|halves|twice|double|beide\p{L}*|hälfte|halb\p{L}*|doppelt\p{L}*|moitié|double|ambos|mitad|doble|entrambi|metà|doppio|metade|dobro)(?![\p{L}\p{M}])|半分|倍|一半|两/iu;
@@ -120,6 +120,16 @@ function stepOf(value: number): number {
   let step = 1;
   while (step * 10 < value && value % (step * 10) === 0) step *= 10;
   return step;
+}
+
+/** One sum of each of the things that she names, added up. */
+export function isTotalOfEach({ values }: Pick<SaidSum, "values">, each: readonly (readonly number[])[]): boolean {
+  let totals: readonly number[] = [0];
+  for (const sums of each) {
+    totals = eachOnce(totals.flatMap((total) => sums.map((sum) => Math.round((total + sum) * 100) / 100)));
+    if (totals.length > MOST_PAIRS) return false;
+  }
+  return totals.some((total) => values.some((value) => Math.abs(total - value) < 0.0051));
 }
 
 /** "The 20 stalls at £10 make £200": she names herself what it comes of. */

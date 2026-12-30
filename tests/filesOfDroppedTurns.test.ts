@@ -4,6 +4,7 @@ import { summaryItems } from "../src/core/compaction.ts";
 import {
   ContextCut,
   estimateTextTokens,
+  estimateWireTokens,
   fitChatHistory,
   fitWireMessagesToContext,
   withoutDroppedNotice,
@@ -135,6 +136,51 @@ describe("the files of the turns that a request has no room for", () => {
     expect(noteIn(fit(wire(chat), 3_000).messages)).toMatch(/^\[Note: \d+ earlier turn\(s\) were compacted to stay within the model context window\.\]\n\n$/);
   });
 
+  /**
+   * On a real computer a talk about a file went on with "How much do points 1, 2 and 3 cost together?".
+   * Beside her instructions and tools there was no room for the file, and with it went her answer that
+   * gave the three costs. She asked whether he meant the knives.
+   */
+  describe("where the last one is too large for the rest of the room", () => {
+    const LATER = "How much do points 1, 2 and 3 cost together?";
+    const SAID = "Point 1 costs 540 euros, point 2 costs 720 euros and point 3 costs 110 euros.";
+    const chat: ChatHistoryItem[] = [
+      ...summaryItems("They talked about soup and about fish ladders."),
+      { type: "user", text: "How do I sharpen a knife?" },
+      { type: "model", response: [words(700)] },
+      { type: "user", text: `What do points 1 to 5 of ${HOME}/yearly.txt say?` },
+      {
+        type: "model",
+        response: [
+          { type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) },
+          SAID,
+        ],
+      },
+    ];
+
+    /** Her instructions leave this many tokens for the talk. */
+    const withRoom = (items: readonly ChatHistoryItem[], room: number, options?: WireContextFitOptions): WireContextMessage[] => {
+      const messages = historyToWireMessages(words(8_000), [...items, { type: "user", text: LATER }]);
+      return fit(messages, estimateWireTokens([...messages.slice(0, 3), ...messages.slice(-1)]) + room, options).messages;
+    };
+
+    it("keep what he asked and what she answered, and name the file", () => {
+      const cut = new ContextCut();
+      const messages = withRoom(chat, 160, { cut });
+      expect(texts(messages)).toContain(SAID);
+      expect(texts(messages).join("\n")).toContain("yearly.txt");
+      expect(texts(messages).at(-1)).toBe(LATER);
+      expect(messages.map(({ role }) => role).join()).toBe("system,user,assistant,user,assistant,user");
+      expect(messages.some((message) => message.tool_calls !== undefined)).toBe(false);
+      expect(texts(withRoom(chat, 160, { cut }))).toEqual(texts(messages));
+    });
+
+    it("go whole where not even that fits", () => {
+      const long = [...chat.slice(0, -1), { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: {}, result: words(9_000) }, words(6_000)] }];
+      expect(JSON.stringify(withRoom(long, 160))).not.toContain("What do points 1 to 5");
+    });
+  });
+
   it("are named to a model that runs in the app itself, too", () => {
     const tokenizer = Object.assign((text: string): Token[] => Array.from({ length: Math.ceil(text.length / 4) }, (_, i) => i as Token), {
       detokenize: () => "",
@@ -146,6 +192,12 @@ describe("the files of the turns that a request has no room for", () => {
     const kept = JSON.stringify(inApp(LAST, 2_500));
     for (const name of NAMES) expect(kept, name).toContain(`${name}.txt`);
     expect(kept).toContain("not saved, declined by the user");
+    const read: ChatHistoryItem[] = [
+      { type: "user", text: "What do points 1 to 5 say?" },
+      { type: "model", response: [{ type: "functionCall", name: "read_file", params: { path: `${HOME}/yearly.txt` }, result: words(9_000) }, "Point 1 costs 540 euros."] },
+    ];
+    const later = (most: number): ChatHistoryItem[] => fitChatHistory({ chatHistory: [{ type: "system", text: words(1_000) }, ...talk(), ...read, { type: "user", text: "And together?" }], maxTokensCount: most, tokenizer, chatWrapper: new QwenChatWrapper() });
+    expect(later(500).slice(-2)).toEqual([{ type: "model", response: ["Point 1 costs 540 euros."] }, { type: "user", text: "And together?" }]);
     const last = words(6_400);
     const tight = JSON.stringify(inApp(last, 2_000));
     expect(tight).toContain(last);

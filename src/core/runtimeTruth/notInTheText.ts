@@ -7,7 +7,7 @@ import { ALL_MONTHS, countOf, datesIn, Given, nearestYear, readingsOf, type Said
 import { numbersInDigits } from "./numbersInDigits.ts";
 import { asksForAStory, contentWords } from "./turnEvidence.ts";
 import { DaysOfLine, followsFromDays, weekdayBefore } from "./workedOutDays.ts";
-import { centsIn, followsFromSums, isMisread, isOfTime, isOfTwo, isTwice, sharesIn, type SumsToGoOn, timesIn, wayOfSaying } from "./workedOutSums.ts";
+import { centsIn, followsFromSums, isMisread, isOfTime, isOfTwo, isTotalOfEach, isTwice, sharesIn, type SumsToGoOn, timesIn, wayOfSaying } from "./workedOutSums.ts";
 
 /**
  * "The meeting was on 24 December 2026", said of minutes that give no date. What a document says is
@@ -29,9 +29,9 @@ const MOST_STEPS_OF_HERS = 4;
 
 /** She says what it would be, what she would do, or that it is not so. */
 const HER_OWN_THOUGHT_RE =
-  /(?<![\p{L}\p{M}])(?:would|could|might|maybe|perhaps|probably|guess|i (?:estimate|suggest|propose)|my (?:estimate|suggestion|proposal|guess)|rough estimate|for example|for instance|e\.g|such as|let's|let us|i'll|i will|i can|i'd|shall|should i|you should|want me|würden?|könnten?|vielleicht|wahrscheinlich|schätz\w*|beispielsweise|zum beispiel|z\.b|soll ich|peut-être|probablement|environ|par exemple|quizás?|probablemente|por ejemplo|forse|probabilmente|per esempio|ad esempio|talvez|provavelmente|por exemplo)(?![\p{L}\p{M}])|たぶん|おそらく|もし|例えば|たとえば|もしかし|也许|可能|如果|例如|比如|估计/iu;
+  /(?<![\p{L}\p{M}])(?:(?<!(?<!\p{L})(?:that|this|it|which|they)[ \t])would|would(?![ \t](?:be|make|mean|fall|come|leave|total)(?!\p{L}))|could|might|maybe|perhaps|probably|guess|i (?:estimate|suggest|propose)|my (?:estimate|suggestion|proposal|guess)|rough estimate|for example|for instance|e\.g|such as|let's|let us|i'll|i will|i can|i'd|shall|should i|you should|want me|würden?|könnten?|vielleicht|wahrscheinlich|schätz\w*|beispielsweise|zum beispiel|z\.b|soll ich|peut-être|probablement|environ|par exemple|quizás?|probablemente|por ejemplo|forse|probabilmente|per esempio|ad esempio|talvez|provavelmente|por exemplo)(?![\p{L}\p{M}])|たぶん|おそらく|もし|例えば|たとえば|もしかし|也许|可能|如果|例如|比如|估计/iu;
 /** Not the month. */
-const MAY_RE = /(?<![\p{L}\p{M}])may (?!\d)/u;
+const MAY_RE = /(?<![\p{L}\p{M}])may (?:be|have|cost|take|also|still|not|well|fall|differ|vary|rise|increase|reach|mean|need|even|only|want|come|go|get)(?!\p{L})/u;
 const SAYS_NOT_RE =
   /(?<![\p{L}\p{M}])(?:not|no|never|nor|neither|nothing|none|cannot|nowhere|nicht|nichts|kein\p{L}*|weder|nirgends|pas|aucune?|rien|ni|ningun[ao]?|ningún|nada|nunca|non|nessun[ao]?|niente|não|nenhuma?)(?![\p{L}\p{M}])|n't(?![\p{L}])|ない|ません|なし|[没沒不无無]/iu;
 /** "Not including the bills", "no later than 5 May", and "no" is "in the" in Portuguese: all of them give the figure. */
@@ -92,6 +92,8 @@ export interface Compared {
   readonly others?: () => string;
   readonly request?: string;
   readonly now?: Date;
+  /** What was said just before his question: "On which date is that?" goes on from there. */
+  readonly before?: string;
   /** Her answer is on that text only: a sentence that shares no word with it is on it as well. */
   readonly isAllOnIt?: boolean;
 }
@@ -155,9 +157,12 @@ const GOES_ON_RE =
 const MOST_IN_A_HEADING = 6;
 function headingOf(sentences: readonly string[]): string {
   const at = /^\W*\d{1,3}\W*$/.test(sentences[0] ?? "") ? 1 : 0;
-  const first = sentences[at] ?? "";
+  const first = (sentences[at] ?? "").replace(ITEM_NUMBER_RE, " ").trim();
   return sentences.length > at + 1 && first.split(/\s+/).length <= MOST_IN_A_HEADING ? first : "";
 }
+
+/** "CORSO FIDANZATI", with the lines on it right below. */
+const isShortTitle = (line: string): boolean => !/\d|[.!?;,|\t]|^[ \t]*[-*•]/.test(line) && line.trim().split(/\s+/).length <= MOST_IN_A_HEADING;
 
 /** A sentence of the text. What is read of it is kept: every figure of hers asks for it. */
 class Line {
@@ -211,6 +216,8 @@ const MOST_DAYS = 200;
 class WorkedOut {
   readonly lines: readonly Line[];
   private readonly request: Line;
+  /** "On which date is that?" is on what was said before it. */
+  private readonly asked: string;
   private readonly now: Date;
   private readonly language: WrittenIn | null;
   private readonly currencies: ReadonlySet<string>;
@@ -219,6 +226,9 @@ class WorkedOut {
   /** "Cost" and "bill" in a list of what everything costs: they tell no line from another. */
   private readonly common: ReadonlySet<string>;
   private readonly inLines = new Map<string, number>();
+  /** "Point 7: the garden beds" */
+  private readonly items = new Map<number, readonly Line[]>();
+  private readonly ofEach = new Map<string, readonly (readonly number[])[]>();
   private readonly shares: readonly number[];
   private readonly hers = new Map<string, Line>();
   private readonly hersWithoutDates = new Map<string, DaysOfLine>();
@@ -227,12 +237,23 @@ class WorkedOut {
   private readonly saidDays: ReturnType<Given["dates"]> = [];
   private readonly saidSums = new Set<number>();
 
-  constructor({ text, request = "", now = new Date() }: Compared) {
+  constructor({ text, request = "", before = "", now = new Date() }: Compared) {
+    this.asked = askedIn(request).length > 0 ? request : `${before} ${request}`;
     this.language = writtenIn(text.slice(0, MOST_READ), "en");
-    this.lines = text.normalize("NFKC").split(/\n+/).flatMap((line) => {
+    let above = "";
+    this.lines = text.normalize("NFKC").split("\n").flatMap((line, at, all) => {
+      if (line.trim() === "") {
+        above = "";
+        return [];
+      }
       const sentences = inSentences(line);
-      const heading = headingOf(sentences);
-      return sentences.map((sentence, at) => new Line(sentence, sentences[at - 1], at < 4 * MOST_IN_A_HEADING ? heading : ""));
+      const isHeading = (all[at - 1] ?? "").trim() === "" && isShortTitle(line);
+      const heading = headingOf(sentences) || above;
+      if (isHeading) above = line;
+      const lines = sentences.map((sentence, at) => new Line(sentence, sentences[at - 1], at < 4 * MOST_IN_A_HEADING ? heading : ""));
+      const number = numberOfItem(line);
+      if (number !== undefined) this.items.set(number, [...(this.items.get(number) ?? []), ...lines]);
+      return lines;
     });
     this.request = new Line(request);
     this.now = now;
@@ -263,7 +284,8 @@ class WorkedOut {
   linesOnlyOn({ around }: Figure, lines: readonly Line[]): readonly Line[] {
     const isSmall = this.lines.length < 6 || (lines.length === this.lines.length && lines.length <= MOST_LINES_OF_ALL);
     if (isSmall) return lines;
-    const words = [...aboutIn(around)].filter((word) => !this.common.has(word) && !this.lines[0]?.words.has(word));
+    const about = askedIn(withoutDays(around)).length > 0 ? around : this.asked;
+    const words = [...aboutIn(about)].filter((word) => !this.common.has(word) && !this.lines[0]?.words.has(word));
     return lines.filter((line) => line === this.lines[0] || words.some((word) => line.words.has(word)));
   }
 
@@ -276,9 +298,42 @@ class WorkedOut {
     return close.length > 0 ? close : lines;
   }
 
+  /**
+   * "The roof, the piano and the party", "points 1, 4 and 7": the sums that the text gives for each of
+   * them. None where one of them is not found.
+   */
+  private sumsOfEach(named: string): readonly (readonly number[])[] {
+    const known = this.ofEach.get(named) ?? this.findSumsOfEach(named);
+    this.ofEach.set(named, known);
+    return known;
+  }
+
+  private findSumsOfEach(named: string): readonly (readonly number[])[] {
+    const numbers = itemsNamedIn(named);
+    const each = numbers.length > 1
+      ? numbers.map((number) => this.items.get(number) ?? [])
+      : withoutSums(named).split(PART_RE).map((part) => aboutIn(part)).filter((words) => words.size > 0).map((words) => this.linesMostLike(words));
+    const sums = each.map((lines) => [...new Set(lines.flatMap((line) => line.sums.map(valueOf)))]);
+    return each.length > 1 && each.length <= MOST_ITEMS && sums.every((some) => some.length > 0) ? sums : [];
+  }
+
+  private linesMostLike(words: ReadonlySet<string>): readonly Line[] {
+    const like = this.lines.map((line) => [...words].filter((word) => line.words.has(word) && !this.common.has(word)).length);
+    const most = Math.max(0, ...like);
+    return most === 0 ? [] : this.lines.filter((line, at) => like[at] === most && line.sums.length > 0);
+  }
+
+  /** "It is 165 euros", said of the piano that he asked about, and one line speaks of it. */
+  isAskedOf(question: string): boolean {
+    const asked = askedIn(question);
+    if (asked.length > 0) return this.lines.some((line) => 2 * asked.filter((word) => line.words.has(word)).length > asked.length);
+    const said = askedIn(this.asked);
+    return this.lines.some((line) => said.filter((word) => line.words.has(word) && !this.common.has(word)).length >= LEAST_SHARED);
+  }
+
   /** What he asked about, and what she says of it after that: "£450. That's the excess for water." */
   linesAround(figure: Figure, lines: readonly Line[]): readonly Line[] {
-    const same = new Set([...lines, ...this.linesOn({ ...figure, around: this.request.text }), ...this.linesOn({ ...figure, around: figure.after })]);
+    const same = new Set([...lines, ...this.linesOn({ ...figure, around: this.asked }), ...this.linesOn({ ...figure, around: figure.after })]);
     return same.size === lines.length ? [] : this.lines.filter((line) => same.has(line));
   }
 
@@ -319,7 +374,7 @@ class WorkedOut {
     return followsFromDays({ ...date, days }, {
       lines: near,
       ends: this.withNext(lines).filter((line) => line.days.isUpTo).flatMap((line) => line.dates(this.now)),
-      steps: [...lines.map((line) => line.days), this.request.days, hers].flatMap((line) => line.steps),
+      steps: [...lines.map((line) => line.days), this.request.days, ...(FROM_NOW_RE.test(around) ? [] : [hers])].flatMap((line) => line.steps),
       allSteps: this.lines.flatMap((line) => line.days.steps),
       all: this.days,
       hers,
@@ -349,6 +404,13 @@ class WorkedOut {
     if (sum.values.some((value) => value % 100 === 0) && near.some((line) => THOUSANDS_IN_WORDS_RE.test(line.text) && line.prices.every((one) => one < 1000))) return true;
     const hers = this.hers.get(around) ?? new Line(around);
     this.hers.set(around, hers);
+    const each = [sentence, this.request.text].map((named) => this.sumsOfEach(named)).find((some) => some.length > 0);
+    if (each) {
+      if (isTotalOfEach(sum, each)) return true;
+      // Of these and nothing else, and it is not their total.
+      const isNothingElse = [sentence, this.request.text, ...lines.map((line) => line.text)].every((text) => sharesIn(text).length === 0);
+      if (TOTAL_RE.test(sentence) && isNothingElse && hers.bare.length === 0 && this.saidSums.size === 0) return false;
+    }
     // She says what stands there, and it stands there otherwise.
     const there = [...new Set(lines.flatMap((line) => line.sums.map(valueOf)))];
     const isOneDigitOff = way !== "several" || !Number.isInteger(valueOf(sum));
@@ -376,6 +438,27 @@ class WorkedOut {
   }
 }
 
+/** "Which is three days from now": that follows from the day, and the day not from that. */
+const FROM_NOW_RE = /(?<!\p{L})(?:from (?:now|today)|ab heute|à partir d'aujourd'hui|de aujourd|desde hoy|da oggi|a partir de hoje)(?!\p{L})/iu;
+const LEAST_SHARED = 2;
+/** Words of a question that do not say what it is on. */
+const ASKS_ON_RE = /^(?:exactly|due|sure|again|mean|tell|know|genau\p{L}*|wann|sicher|fällig|exactement|quand|cuándo|cuando|quando|exactamente|esattamente|exatamente)$/iu;
+const askedIn = (question: string): string[] => [...aboutIn(question)].filter((word) => !ASKS_ON_RE.test(word));
+const MOST_ITEMS = 12;
+const TOTAL_RE = /(?<!\p{L})(?:together|(?:in |a |the )total|altogether|in all|combined|zusammen|insgesamt|en tout|au total|ensemble|en total|juntos|in totale|insieme|no total)(?!\p{L})|合計|合わせて|一共|总共|共计/iu;
+const PART_RE = /[,;、，]|(?<!\p{L})(?:and|und|et|y|e|plus|with|mit|avec|con|com)(?!\p{L})|[和与とや]/iu;
+const withoutSums = (text: string): string => sumsIn(text).reduce((rest, { said }) => rest.replaceAll(said, " "), text);
+const NUMBER_OF_ITEM_RE = /^[ \t>*•#-]*(?:\p{L}{2,12}[ \t]+)?(\d{1,3})[.):](?=[ \t]|$)/u;
+const numberOfItem = (line: string): number | undefined => { const [, number] = NUMBER_OF_ITEM_RE.exec(line) ?? []; return number === undefined ? undefined : Number(number); };
+/** "Points 1, 4 and 7", "items 3 to 5" */
+const ITEMS_NAMED_RE = /(?<!\p{L})(?:points|items|numbers|nos?\.?|nr\.?|punkten?|nummern|puntos|punti|pontos|números|numeri|positionen)[ \t]+(\d{1,3}(?:[ \t]?(?:,|and|to|-|–|&|und|bis|et|à|y|a|e|al)[ \t]?(?:and[ \t]|und[ \t])?\d{1,3}){1,20})/iu;
+function itemsNamedIn(text: string): number[] {
+  const [, named = ""] = ITEMS_NAMED_RE.exec(text) ?? [];
+  const [, from, to] = /^(\d+)[ \t]?(?:to|-|–|bis|à|a|al)[ \t]?(\d+)$/.exec(named) ?? [];
+  if (from !== undefined && to !== undefined) return Array.from({ length: Math.min(100, Math.max(0, Number(to) - Number(from) + 1)) }, (_, at) => Number(from) + at);
+  return [...named.matchAll(/\d+/g)].map(([number]) => Number(number));
+}
+
 /** "The rest is raised by its friends": the text itself says of these lines that one is to be added up. */
 const FEW_LINES = 4;
 const MOST_LINES_TOGETHER = 12;
@@ -389,7 +472,7 @@ const ITEM_NUMBER_RE =
   /^[ \t]*(?:[-*•][ \t]*)?\d{1,3}[.):](?=[ \t]|$)|(?<!\p{L})(?:points?|items?|no\.?|numbers?|page|section|chapter|step|room|paragraph|punkt|nr\.?|seite|abschnitt|punto|página|pagina|número|numero|ponto|§|#)[ \t]?\d{1,3}(?![\d.,]*\d)|第\d{1,3}/giu;
 /** The numbers of a line that belong to no date and no time, small ones in words too. */
 function bareIn(written: string): number[] {
-  const line = written.replace(ITEM_NUMBER_RE, " ");
+  const line = written.replace(ITEMS_NAMED_RE, " ").replace(ITEM_NUMBER_RE, " ");
   const rest = withoutDays(isRow(line) ? line.replace(/[,;]/g, " ; ") : line).replace(TIME_OR_SHARE_RE, " ");
   const inWords = [...rest.matchAll(/\p{L}+/gu)].map(([word]) => (/^(?:an?|ein\p{L}*|un[aeo]?|uma?|[seo]|se[it]|si|die[zc]i?)$/iu.test(word) ? 0 : countOf(word)));
   return [...[...rest.matchAll(BARE_RE)].map(([written]) => readingsOf(written)[0] ?? 0), ...inWords].filter((value) => value > 0);
@@ -420,11 +503,14 @@ export function notInTheText(reply: string, compared: Compared): string[] {
   if (missing.length === 0) return [];
   const workedOut = new WorkedOut(compared);
   for (const figure of figures) if (!missing.includes(figure)) workedOut.add(figure);
+  let isAsked: boolean | undefined;
+  const isOnIt = ({ sentence }: Figure): boolean =>
+    compared.isAllOnIt === true || (askedIn(withoutDays(sentence)).length === 0 && (isAsked ??= workedOut.isAskedOf(request)));
   // One step of hers can be the ground of another, which may stand before it.
   for (let round = 0; round < MOST_STEPS_OF_HERS && missing.length > 0; round += 1) {
     const found = missing.filter((figure) => {
       const same = workedOut.linesOn(figure);
-      if (same.length === 0 && (!compared.isAllOnIt || isHistory(figure, now))) return true;
+      if (same.length === 0 && (!isOnIt(figure) || isHistory(figure, now))) return true;
       const isWorkedOut = (lines: readonly Line[]): boolean =>
         figure.date ? workedOut.date(figure, figure.date, lines) : figure.sum !== undefined && workedOut.sum(figure, figure.sum, lines);
       const wider = figure.date || same.length === 0 ? workedOut.linesAround(figure, same) : [];
@@ -487,11 +573,15 @@ function saidBefore(answer: string): string {
   return [...datesIn(named), ...sumsIn(named)].reduce((text, { said }) => text.replaceAll(said, " "), answer.normalize("NFKC"));
 }
 
+/** "I cannot find this in the file I read, so please check that." */
+const SAYS_SO_HERSELF_RE =
+  /(?<!\p{L})(?:can't|can’t|cannot|can not|could not|couldn't) find [^.!?\n]{1,120} so please check|finde ich [^.!?\n]{1,120} nicht, prüf|ne trouve pas [^.!?\n]{1,120} vérifie donc|no encuentro [^.!?\n]{1,120} compruébalo|non trovo [^.!?\n]{1,120} ricontrolla|não encontro [^.!?\n]{1,120} confirma|見当たらないので、確認してください|没有找到[^。\n]{1,120}请核对/iu;
+
 const textOfUser = (item: ChatHistoryItem | undefined): string => (item?.type === "user" ? item.text : "");
 const asText = (value: unknown): string => (typeof value === "string" ? value : value === undefined ? "" : (JSON.stringify(value) ?? ""));
 
 /** The texts that were read for his last messages, and all the rest that the talk holds. */
-function heldBy(history: readonly ChatHistoryItem[]): { readonly read: string[]; readonly rest: string[]; readonly isReadNow: boolean } {
+function heldBy(history: readonly ChatHistoryItem[]): { readonly read: string[]; readonly rest: string[]; readonly isReadNow: boolean; readonly before: string } {
   const read: string[] = [];
   const rest: string[] = [];
   const his = history.flatMap((item, at) => (item.type === "user" ? [at] : []));
@@ -516,7 +606,8 @@ function heldBy(history: readonly ChatHistoryItem[]): { readonly read: string[];
       }
     }
   }
-  return { read, rest, isReadNow };
+  const before = history.slice(his.at(-2) ?? 0, current).map((item) => (item.type === "model" ? item.response.filter((part) => typeof part === "string").join("\n") : textOfUser(item)));
+  return { read, rest, isReadNow, before: his.length > 1 ? before.join("\n") : "" };
 }
 
 /** The sentence below an answer that gives a date or a sum which what she read does not have. */
@@ -534,10 +625,11 @@ export function noteOnWhatIsNotInTheText(
     readonly language: LanguageCode;
   },
 ): string | null {
-  if (!/\d/.test(reply)) return null;
-  const { read, rest, isReadNow } = heldBy(history);
+  // She learnt the line from the talk and wrote it herself.
+  if (!/\d/.test(reply) || SAYS_SO_HERSELF_RE.test(reply)) return null;
+  const { read, rest, isReadNow, before } = heldBy(history);
   if (read.length === 0) return null;
-  const missing = notInTheText(reply, { text: read.join("\n"), others: () => [...rest, request, instructions()].join("\n"), request, isAllOnIt: isReadNow });
+  const missing = notInTheText(reply, { text: read.join("\n"), others: () => [...rest, request, instructions()].join("\n"), request, before, isAllOnIt: isReadNow });
   if (missing.length === 0) return null;
   return NOTES[writtenIn(reply, language) ?? "en"](missing.slice(0, MOST_NAMED), missing.length === 1);
 }

@@ -357,3 +357,11 @@ export function isSameSum(said: number, given: number, isAbout: boolean): boolea
   while (said % (place * 10) === 0) place *= 10;
   return off <= 0.05 && Math.abs(Math.round(given / place) * place - said) < 0.005;
 }
+
+/** Without the days and sums that a text gives, in whatever way it writes them: "02.01.2027" is its "2 January 2027". */
+export function withoutGiven(sentence: string, given: Given): string {
+  const without = (text: string, said: readonly string[]): string => said.reduce((rest, one) => rest.replace(one, " "), text);
+  const days = datesIn(sentence).filter((date) => date.days.some(([, day]) => day !== undefined) && given.hasDate(date));
+  const rest = without(sentence, days.map(({ said }) => said));
+  return without(rest, sumsIn(rest).filter((sum) => given.hasSum(sum)).map(({ said }) => said));
+}

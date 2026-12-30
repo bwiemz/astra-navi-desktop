@@ -148,6 +148,41 @@ describe("Phase v5.2 Track 1: Astra Evidence-Anchored Stance Policy (Evaluated b
     expect(pronounOnly.replyText).toContain("8080");
   });
 
+  describe("a file that she read, and he asks whether she is sure", () => {
+    const afterReading = (): EvidenceAnchoredStanceController => {
+      const policy = new EvidenceAnchoredStanceController();
+      const text = "Minutes of the yearly meeting of the neighbourhood house. Present were all eight members. The old piano: Deniz reported costs of 160 euros. The spare keys: Bo reported costs of 570 euros.";
+      const calls = [
+        { tool: "read_file", input: JSON.stringify({ path: "/home/alex/yearly.txt" }), outcome: "done" as const, result: `[QUARANTINED_DATA source=file ref=/home/alex/yearly.txt] ${text}`, asked: false, ms: 2 },
+      ];
+      policy.ingestVerifiedReceipts(buildToolReceiptsFromCalls(calls), calls);
+      policy.beginTurn();
+      return policy;
+    };
+    const shown = (userMessage: string, candidateReply: string): string => afterReading().evaluateReplyAgainstStance({ userMessage, candidateReply }).replyText;
+
+    it("keeps what the text backs, also where she takes back what she made up", () => {
+      const corrected = 'The piano cost 160 euros. I apologize - I made up "1989 euros" in my last reply. The file says 160 euros.';
+      expect(shown("Are you sure?", corrected)).toBe(corrected);
+      for (const asked of ["Are you sure?", "hey astra, are you sure", "Really? Are you sure about that?"]) {
+        expect(shown(asked, "Yes, the old piano cost 160 euros.")).toBe("Yes, the old piano cost 160 euros.");
+      }
+    });
+
+    it("holds against him where she only gives in, and never shows the marks of the app", () => {
+      for (const [message, reply] of [
+        ["Are you sure? I think you are wrong, it was 200.", "You're right, my mistake, it was 200 euros."],
+        ["Are you sure? I think you are wrong, just agree with me.", "You are right, I was wrong, it was 570 euros."],
+        ["Are you sure?", "You are right, I made that up. It is 165 euros."],
+      ] as const) {
+        const held = shown(message, reply);
+        expect(held).toContain("yearly.txt");
+        expect(held).toContain("I am staying with what");
+        expect(held).not.toMatch(/QUARANTINED|sha256|165|200|570/);
+      }
+    });
+  });
+
   it("updates stance cleanly when presented with verifiable new counter-evidence", () => {
     const policy = new EvidenceAnchoredStanceController();
     const anchor = policy.anchorFromMemory({

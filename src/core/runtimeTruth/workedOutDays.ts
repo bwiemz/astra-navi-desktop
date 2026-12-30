@@ -120,6 +120,8 @@ const FORTNIGHTLY_RE =
   /(?<!\p{L})(?:bi-?weekly|fortnightly|every (?:two|2|other|second) weeks?|every fortnight|14-tägig|(?:alle|jede) (?:zwei|2|zweite) wochen?|toutes les (?:deux|2) semaines|cada (?:dos|2) semanas|quincenal\p{L}*|ogni (?:due|2) settimane|a cada (?:duas|2) semanas|quinzenal\p{L}*)(?!\p{L})|隔週|每两周|每隔一周/iu;
 /** "Next Tuesday", "this Friday": of a day about now. */
 const NEXT_WEEKDAY_RE = /(?<!\p{L})(?:next|this|coming|nächste[nrms]?|kommende[nrms]?|diese[nrms]?|prochain|próximo|este|prossim[oa]|quest[oa]|próxima|esta)(?!\p{L})|今度|来週|下周|这周/iu;
+const NEXT_WEEK_RE = /(?<!\p{L})(?:next week|(?:der )?(?:nächste[nr]?|kommende[nr]?) woche|semaine prochaine|(?:la )?próxima semana|semana que viene|prossima settimana|settimana prossima|semana que vem)(?!\p{L})|来週|下周|下週|下星期/iu;
+const mondayOf = (date: Date): number => new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)).getTime();
 const LAST_RE = /(?<!\p{L})(?:last|past|previous|ago|yesterday|letzte\p{L}*|vorige\p{L}*|vergangene\p{L}*|gestern|dernière?|passée?|hier|pasad[ao]|último|última|ayer|scors[ao]|ieri|passad[ao]|ontem)(?!\p{L})|先週|先月|昨日|上周|上週|昨天/iu;
 const WEEKLY_RE = new RegExp(`${words("(?:every|each|jede[nmrs]?|chaque|cada|ogni|tous les|todos los|tutti i|todas as)[ \\t]+\\p{L}+|weekly|wöchentlich|hebdomadaire|semanal\\p{L}*|settimanal\\p{L}*").source}|毎週|每周|每星期`, "iu");
 /** Up to and with that day, so from the next one on; or from it, so the last one before. */
@@ -164,7 +166,7 @@ export class DaysOfLine {
   }
 
   /** "By Friday" gives a day near by, "Thursday 21st January" only that one, "the first Monday in April" one of April. */
-  fitsWeekday(date: Date, isNear: boolean): boolean {
+  fitsWeekday(date: Date, isNear: boolean, isItsYear = true): boolean {
     const { text } = this;
     if (this.weeks.length > 0) return this.isInWeek(date);
     for (const { 0: named, index: at } of text.matchAll(WEEKDAYS[date.getDay()] ?? /$^/g)) {
@@ -175,7 +177,7 @@ export class DaysOfLine {
       const month = OF_MONTH_RE.exec(after)?.[1];
       const which = NTH_RE.exec(text.slice(Math.max(0, at - 14), at))?.[0].toLowerCase();
       if (month !== undefined && which !== undefined && !isNth(date, which)) continue;
-      if (month === undefined ? isNear : monthOf(month) === date.getMonth() + 1) return true;
+      if (month === undefined ? isNear : isItsYear && monthOf(month) === date.getMonth() + 1) return true;
     }
     return false;
   }
@@ -198,6 +200,11 @@ export class DaysOfLine {
 
   namesWeekday(date: Date): boolean {
     return [...this.text.matchAll(WEEKDAYS[date.getDay()] ?? /$^/g)].length > 0;
+  }
+
+  /** "Friday of next week" */
+  get isOfNextWeek(): boolean {
+    return NEXT_WEEK_RE.test(this.text);
   }
 
   /** "Last Friday" */
@@ -350,8 +357,12 @@ export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSt
       const isNearText = awayFromText.some((days) => Math.abs(days) <= most);
       // From today on. Before it only where a text without any date says "last Friday".
       const fromToday = Math.round((said.getTime() - asDate(today).getTime()) / DAY_MS);
+      const inWeeks = (time: number): number => Math.round((mondayOf(said) - mondayOf(new Date(time))) / DAY_MS / 7);
+      const isThatWeek = (line: DaysOfLine): boolean => !line.isOfNextWeek || [asDate(today).getTime(), ...timesOfText].some((time) => inWeeks(time) === 1);
       const isNearToday = (line: DaysOfLine): boolean => (fromToday >= 0 ? fromToday <= most : ofText.length === 0 && line.isPast && fromToday >= -most);
-      return onIt.some((line) => line.fitsWeekday(said, isNearText || isNearToday(line)));
+      // "The second Tuesday of March", of a text without any date: of the March that is nearest.
+      const isItsYear = ofText.length > 0 || Math.abs(fromToday) <= 183;
+      return onIt.some((line) => line.fitsWeekday(said, (isNearText || isNearToday(line)) && isThatWeek(line), isItsYear));
     });
   });
 }

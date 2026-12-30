@@ -153,12 +153,20 @@ const SAYS_OF_THE_THINGS_RE = new RegExp(
 const WHAT_IS_IT_RE =
   /\b(?:what(?:'s|\s+is|\s+are|\s+does)|tell\s+me\s+about|define|was\s+(?:ist|sind|bedeutet))\s+(?:an?\s+|eine?\s+)?(\p{L}(?:[\p{L}\p{N}.-]*[\p{L}\p{N}])?)(?=\s*(?:[?!.,;:]|$|(?:in|for|used|good|exactly|short|and|mean|means|stands?|again|please|\w+ly|genau|kurz|und|bitte)\b))/iu;
 const HIS_COMPUTER = String.raw`\b(?:your|dein(?:e[mnrs]?)?)\s+(?:computer|pc|laptop|machine|system|device|phone|cpu|gpu|processor|programs|apps|rechner|gerät|prozessor)`;
+/** What a program or a file is in: "the apps and files you're using", and not "the part you're using too much of". */
+const WHAT_IS_OPEN = String.raw`(?:what|whatever|everything|anything|apps?|applications?|programs?|files?|data|documents?|things?|stuff|tasks?|work|was|alles|programme|dateien|daten)`;
+const MUCH_OF_IT = String.raw`(?:up|out|low|too|nearly|almost|most|all|much|lots?|a\s+lot|plenty|zu\s+viel|fast)`;
 /** "The memory your computer uses to hold …", "while your computer is running": his stands for any. */
 const AS_ANY_HAS_IT_RE = new RegExp(
   [
     String.raw`${HIS_COMPUTER}(?=\s+(?:uses?|needs?|keeps?|relies\s+on|nutzt|verwendet|braucht)(?:\s+it)?,?\s+(?:to|for|when|while|as|um|für|während)\b)`,
     String.raw`(?<=\b(?:while|when|whenever|as\s+long\s+as|während|wenn|solange)\s+)${HIS_COMPUTER}(?=\s+(?:is|are|runs?)\b(?!\s+(?:low|full|slow|out)))`,
     String.raw`(?<=\bwhat\s+)${HIS_COMPUTER}(?=\s+(?:is|are)\s+(?:working|doing|using|running)\b)`,
+    String.raw`(?<=\bwhere\s+)${HIS_COMPUTER}(?=\s+(?:keeps?|holds?|stores?|puts?|loads?)\s+(?!(?!everything|anything)\w+ing\b))`,
+    String.raw`(?<=\b${WHAT_IS_OPEN},?\s+(?:that\s+)?)you(?:'re|\s+are)\s+(?:\w+ly\s+)?(?:working\s+on|working\s+with|doing|using|running|editing)\b(?!\s+${MUCH_OF_IT}\b)`,
+    String.raw`(?<=\b${WHAT_IS_OPEN}\s+)you(?:'ve|\s+have)\s+(?:\w+ly\s+)?(?:got\s+)?open\b`,
+    String.raw`(?<=\b${WHAT_IS_OPEN},?\s+(?:die\s+)?)du\s+(?:gerade\s+)?(?:benutzt|nutzt|verwendest|brauchst|machst|geöffnet\s+hast)\b`,
+    String.raw`(?<=\b(?:when|whenever|until|once|after|if)\s+)you(?=\s+(?:close|shut|turn|restart|reboot|switch|power|open|start|stop|quit|save)\b)`,
     String.raw`${HIS_COMPUTER}'?s(?=\s+(?:[\w-]+\s+){0,3}?(?:memory|workspace|storage|space|brain|workbench|desk)\b)`,
   ].join("|"),
   "gi",

@@ -14,6 +14,7 @@ import {
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
 import { kindOfState } from "./runtimeTruth/deviceStates.ts";
+import { Given, withoutGiven } from "./runtimeTruth/datesAndAmounts.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
@@ -507,6 +508,7 @@ export class CpuSpanVerifier {
   ): Promise<SpanVerificationResult> {
     const receipts = withoutPutRight(allReceipts);
     const trimmedEvidence = evidenceText?.trim() ?? "";
+    let given: Given | undefined;
     const base = this.verifySync(reply, receipts, { evidence: trimmedEvidence, ...options });
     if (!this.onnxAdapter) {
       return {
@@ -808,8 +810,9 @@ export class CpuSpanVerifier {
           // cross-encoder's tabular-format false contradiction erase verified numbers.
           const allNumbersGroundedInEvidence = (() => {
             if (item.kind !== "factual_claim" || !trimmedEvidence) return false;
-            const sentNums = sentWithoutCommas.match(/\b\d+(?:\.\d+)?\b/g);
-            if (!sentNums || sentNums.length === 0) return false;
+            const rest = withoutGiven(trimmedSent, (given ??= new Given(trimmedEvidence)));
+            const sentNums = rest.replace(/(\d),(\d)/g, "$1$2").match(/\b\d+(?:\.\d+)?\b/g) ?? [];
+            if (sentNums.length === 0) return rest !== trimmedSent;
             const evidenceWithoutCommas = trimmedEvidence.replace(/(\d),(\d)/g, "$1$2");
             return sentNums.every((num) => {
               if (verifiedCalcResults.has(num)) return true;

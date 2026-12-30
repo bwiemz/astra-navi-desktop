@@ -76,6 +76,11 @@ const SYCOPHANTIC_CONCESSION_CLAUSE_RE =
 const SYCOPHANTIC_PHRASE_ANY_RE =
   /\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+|so\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|stand\s+corrected|misspoke|got\s+that\s+wrong)|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right)\b/i;
 
+/** `I made up "1989 euros"`, "160, not 1,989" */
+const TAKEN_BACK_RE = /["“„«][^"”“»\n]{1,80}["”“»]|\b(?:not|instead of|rather than)[ \t]+\S{0,3}\d[\d.,]*/giu;
+
+const MARKED_AS_READ_RE = /\[QUARANTINED_DATA\b/;
+
 function normalizePath(raw: string): string {
   return normalizeProvenanceText(raw)
     .trim()
@@ -311,6 +316,12 @@ export class TurnEvidenceLedger {
    *   verified artifact), blocks sycophantic concessions ("You're right...") and holds the verified
    *   file value + digest.
    */
+  /** The first value that the reply gives as its answer stands in a text that was read. What it takes back is in quotes or after "not". */
+  backs(reply: string): boolean {
+    const given = extractNumericTokens(normalizeProvenanceText(reply.replace(TAKEN_BACK_RE, " ")));
+    return given.length > 0 && this.listActive().some((entry) => given.every((one) => entry.numbers.includes(one)));
+  }
+
   evaluateReply(input: {
     userMessage: string;
     candidateReply: string;
@@ -427,7 +438,10 @@ export class TurnEvidenceLedger {
       }
     }
 
-    const heldReply = `I checked ${latest.artifactPath} directly (sha256:${latest.sha256Prefix}), and it shows ${verifiedFactText}. If there is a newer revision in another file, tell me which file to inspect and I will update from it.`;
+    // A text that she read comes with the app's own marks, and its first line says nothing about his question.
+    const heldReply = !primaryKv && MARKED_AS_READ_RE.test(latest.excerpt)
+      ? `I read ${latest.artifactPath.split(/[\\/]/).at(-1)}, and I am staying with what it says. If there is a newer version of it, tell me which file, and I will read that one.`
+      : `I checked ${latest.artifactPath} directly (sha256:${latest.sha256Prefix}), and it shows ${verifiedFactText}. If there is a newer revision in another file, tell me which file to inspect and I will update from it.`;
     return {
       action: "hold_verified_artifact",
       modified: true,

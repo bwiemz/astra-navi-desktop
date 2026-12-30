@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { notInTheText, withWhatIsNotWritten } from "../src/core/runtimeTruth/notInTheText.ts";
+import { noteOnWhatIsNotInTheText, notInTheText, withWhatIsNotWritten } from "../src/core/runtimeTruth/notInTheText.ts";
 import { brainOnServer } from "./helpers/brainOnServer.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 import { TEXTS_WITH_FIGURES, TODAY } from "./helpers/textsWithFigures.ts";
@@ -47,6 +47,99 @@ describe("minutes that name a weekday in every point", () => {
     expect(tens).toHaveLength(119);
     expect(tens.filter((sum) => missing(`Ana reported ${sum} euros.`)).length).toBeGreaterThanOrEqual(100);
     expect(tens.filter((sum) => missing(`The garden beds cost ${sum} euros.`)).length).toBeGreaterThanOrEqual(110);
+  });
+});
+
+/** She names points of those minutes and adds them up. */
+describe("the total of the points that she names", () => {
+  const { text = "" } = TEXTS_WITH_FIGURES.yearlyMinutes ?? {};
+  const points = [...text.matchAll(/Point (\d+): (?:the )?([^.]+)\. [^.]*?(\d+) euros/g)].map(([, number = "", what = "", sum = ""]) => ({ number, what, sum: Number(sum) }));
+  const listed = (some: readonly string[]): string => `${some.slice(0, -1).join(", ")} and ${some.at(-1)}`;
+  const picks = Array.from({ length: 24 }, (_, at) => Array.from({ length: 2 + (at % 4) }, (_, step) => (at * 7 + step * 11) % 30));
+  const askedAndSaid = (pick: readonly number[], off: number): [asked: string, said: string][] => {
+    const some = pick.flatMap((at) => points[at] ?? []);
+    const total = some.reduce((sum, point) => sum + point.sum, off);
+    const byName = listed(some.map(({ what }) => `the ${what}`));
+    const byNumber = listed(some.map(({ number }) => number));
+    return [
+      [`How much do points ${byNumber} cost together?`, `Altogether ${byName} cost ${total} euros.`],
+      [`How much do ${byName} cost together?`, `Together they cost ${total} euros.`],
+      [`How much do points ${byNumber} cost together?`, `Points ${byNumber} come to ${total} euros in total.`],
+    ];
+  };
+  const isNamed = ([asked, said]: [string, string]): boolean => missingIn(said, text, asked).length > 0;
+
+  it("is let be when it is right, however he asked", () => {
+    expect(points).toHaveLength(30);
+    expect(picks.flatMap((pick) => askedAndSaid(pick, 0)).filter(isNamed)).toEqual([]);
+  });
+
+  it("is noticed when it is not", () => {
+    const wrong = picks.flatMap((pick, at) => askedAndSaid(pick, [10, 20, -10, 50, -30][at % 5] ?? 0));
+    expect(wrong.filter(isNamed).length).toBeGreaterThanOrEqual(0.85 * wrong.length);
+  });
+});
+
+describe("what the first tries on a real computer let through", () => {
+  const minutes = TEXTS_WITH_FIGURES.yearlyMinutes?.text ?? "";
+  const more = `${minutes}\n\nPoint 31: the next meeting. It is on the second Tuesday of March.\nPoint 32: the bill of the plumber. It is to be paid by Friday of next week.`;
+
+  it("is a day of another week than the text says", () => {
+    expect(missingIn("The bill of the plumber is due on Friday, 8 January 2027.", more)).toEqual([]);
+    expect(missingIn("The bill of the plumber is due on 1 January 2027.", more)).toEqual(["1 January 2027"]);
+    expect(missingIn("Exactly January 1, 2027, which is three days from now.", more, "On which date is the bill of the plumber due?")).toEqual(["January 1, 2027"]);
+  });
+
+  it("is a day that is the second Tuesday of last year's March", () => {
+    expect(missingIn("The next meeting is on March 9.", more)).toEqual([]);
+    expect(missingIn("The second Tuesday of March 2026 is March 10.", more)).toEqual(["March 10"]);
+  });
+
+  it("is a day said with \"would be\" or \"may\"", () => {
+    expect(missingIn("That would be March 10, 2027.", more, "When is the next meeting?")).toEqual(["March 10, 2027"]);
+    expect(missingIn("Running may resume on 20 May 2027.", "No running until 3 months after 2 November 2026.")).toEqual(["20 May 2027"]);
+    expect(missingIn("A new piano may cost 3,000 euros.", more)).toEqual([]);
+  });
+
+  it("is the price of a taxi, which is no tax", () => {
+    const mail = "Tom, I gave you £20 in cash at the table, don't forget. And I paid the taxi home for Tom, Rosa and me, £22.50.\nThe bill was £186.40, that's £46.60 each.";
+    expect(missingIn("The taxi was £17.20.", mail, "How much was the taxi?")).toEqual(["£17.20"]);
+    expect(missingIn("The taxi was £22.50, so £7.50 each for the three of you.", mail, "How much was the taxi?")).toEqual([]);
+  });
+});
+
+describe("a later answer without a new look", () => {
+  const minutes = TEXTS_WITH_FIGURES.yearlyMinutes?.text ?? "";
+  const user = (text: string) => ({ type: "user" as const, text });
+  const model = (...response: (string | { type: "functionCall"; name: string; params: unknown; result: unknown })[]) => ({ type: "model" as const, response });
+  const read = { type: "functionCall" as const, name: "read_file", params: { path: "/home/alex/yearly.txt" }, result: `[QUARANTINED_DATA source=file ref=/home/alex/yearly.txt]\n${minutes}\nPoint 31: the next meeting. It is on the second Tuesday of March.` };
+  const noteOn = (reply: string, request: string, first = "The minutes have 31 points."): string | null =>
+    noteOnWhatIsNotInTheText(reply, {
+      history: [user("What does yearly.txt say?"), model(read, first), user(request), model(reply)] as never,
+      instructions: () => "",
+      request,
+      language: "en",
+    });
+
+  it("is on what he asked about, though it says no more than the sum", () => {
+    for (const reply of ["165 euros.", "It is 165 euros."]) expect(noteOn(reply, "What does the old piano cost?")).toBe("I can't find 165 euros in the text I read, so please check that.");
+    expect(noteOn("It is 160 euros.", "What does the old piano cost?")).toBeNull();
+  });
+
+  it("goes on from what she said before, where his question says nothing itself", () => {
+    const before = "The next meeting is on the second Tuesday of March.";
+    expect(noteOn("That would be 10 March 2027.", "On which date is that exactly?", before)).toContain("10 March 2027");
+    expect(noteOn("That would be 9 March 2027.", "On which date is that exactly?", before)).toBeNull();
+  });
+
+  it("is on something else where he asks something else", () => {
+    expect(noteOn("It is 300 euros.", "How much is 15 % of 2,000 euros?")).toBeNull();
+    expect(noteOn("In 1912, on 15 April 1912.", "When did the Titanic sink?")).toBeNull();
+    expect(noteOn("It costs about 900 euros.", "What does a flight to Tokyo cost?")).toBeNull();
+  });
+
+  it("gets no second line where she wrote one herself", () => {
+    expect(noteOn("It costs 165 euros. I cannot find this in the file I read, so please check that.", "What does the old piano cost?")).toBeNull();
   });
 });
 
