@@ -25,6 +25,59 @@ describe.each(Object.entries(TEXTS_WITH_FIGURES))("a date or a sum in what she s
   });
 });
 
+/** Thirty points with a person, a sum and a weekday each. The meeting itself has no date. */
+describe("minutes that name a weekday in every point", () => {
+  const { text = "" } = TEXTS_WITH_FIGURES.yearlyMinutes ?? {};
+  const missing = (said: string): boolean => missingIn(said, text, "What was agreed?").length > 0;
+  const tens = Array.from({ length: 146 }, (_, at) => 50 + at * 10).filter((sum) => !text.includes(` ${sum} euros`));
+
+  it("give no day of the meeting, whichever she names", () => {
+    const days = Array.from({ length: 31 }, (_, at) => at + 1);
+    expect(days.filter((day) => !missing(`The meeting was on ${day} December 2026.`))).toEqual([]);
+    expect(days.filter((day) => !missing(`The yearly meeting is on ${day} January 2027.`))).toEqual([]);
+    expect(missingIn("The minutes of 24 December 2026 have thirty points.", text)).toEqual(["24 December 2026"]);
+  });
+
+  it("give the day by which a point is to be done, where she says which point", () => {
+    expect(missing("Deniz sees to the garden beds by Friday, 8 January 2027.")).toBe(false);
+    expect(missing("Today is 29 December 2026, and the garden beds are due in ten days, on 8 January.")).toBe(false);
+  });
+
+  it("do not make every sum right that stands beside a name", () => {
+    expect(tens).toHaveLength(119);
+    expect(tens.filter((sum) => missing(`Ana reported ${sum} euros.`)).length).toBeGreaterThanOrEqual(100);
+    expect(tens.filter((sum) => missing(`The garden beds cost ${sum} euros.`)).length).toBeGreaterThanOrEqual(110);
+  });
+});
+
+describe("a day named by the week of the year", () => {
+  const plan = "Status, 29. Dezember 2026\nDatenübernahme fertig: KW 2, Mittwoch\nGo-live: KW 9, Montag";
+  it("is the day of that week and no other", () => {
+    expect(missingIn("Der Go-live ist am Montag der KW 9, das ist der 1. März 2027.", plan)).toEqual([]);
+    expect(missingIn("Die Datenübernahme ist am 13. Januar 2027 fertig.", plan)).toEqual([]);
+    expect(missingIn("Die Datenübernahme ist am 20. Januar 2027 fertig.", plan)).toEqual(["20. Januar 2027"]);
+  });
+
+  it("is not read from a price per week", () => {
+    expect(missingIn("Yoga is on Friday, 8 January 2027.", "Yoga on Fridays, per week 10 euros.")).toEqual([]);
+  });
+});
+
+describe("a sentence that denies something else", () => {
+  it("gives its day all the same", () => {
+    const hall = "The kitchen will be refitted next summer.\nThe hall costs 60 euros an evening.";
+    expect(missingIn("The kitchen will be refitted from 19 July 2027, so you can't use it then.", hall)).toEqual(["19 July 2027"]);
+    expect(missingIn("The text does not say that it opens on 19 July 2027.", hall)).toEqual([]);
+  });
+});
+
+describe("a Japanese sum of both kinds of digits", () => {
+  it("is read as one number", () => {
+    expect(missingIn("上限は29万8,000円です。", "月給:23万5,000円~298,000円")).toEqual([]);
+    expect(missingIn("上限は28万9,000円です。", "月給:23万5,000円~29万8,000円")).toEqual(["28万9,000円"]);
+  });
+});
+
 describe("a sum that she misread", () => {
   const PLANS = "Meal plans per semester: 14 a week $2,185, 10 a week $1,865.\nBooks: about $300. Printing: $180.";
 

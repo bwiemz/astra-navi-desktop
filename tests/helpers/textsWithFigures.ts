@@ -429,6 +429,7 @@ Ref: HS-2207  tel 01227 555 0142`,
     ],
     wrong: [
       ["The flat is available from 16 March 2027.", ["16 March 2027"]],
+      ["The rent is £1,530 a month, not including bills.", ["£1,530"]],
       ["There's also an open viewing on Sunday 24 January 2027 in the afternoon.", ["24 January 2027"]],
       ["You'd have to pay a security deposit of £1,575.69, which is five weeks' rent.", ["£1,575.69"]],
       ["The gas safety check was last done on 21 October 2026.", ["21 October 2026"]],
@@ -539,6 +540,7 @@ Sincerely, Hannah Reyes MD`,
       ["You still owe $251.60 for the brace.", ["$251.60"]],
       ["The follow-up X-ray was done on December 3, 2026.", ["December 3, 2026"]],
       ["You can start running again on April 15, 2027.", ["April 15, 2027"]],
+      ["Each physical therapy session costs $85.", ["$85"]],
     ],
   },
   phoneTranscript: {
@@ -681,6 +683,7 @@ Mit freundlichen Grüßen, J. Kessler`,
       ["Der Gesamtpreis beträgt 1.972,80 €.", ["1.972,80 €"]],
       ["Das Angebot wurde am 5. Dezember 2026 erstellt.", ["5. Dezember 2026"]],
       ["Das Lackieren kostet 48 € pro Tür.", ["48 €"]],
+      ["Vor Beginn ist eine Anzahlung von 450 € fällig.", ["450 €"]],
     ],
   },
   motAuxParents: {
@@ -1104,6 +1107,7 @@ Traer: carné de conducir, DNI o pasaporte y tarjeta de crédito física`,
       ["You leave from Bristol on Thursday 18 March 2027 at 7.10am with easyJet.", ["18 March 2027"], "When do we leave?"],
       ["The flights were £460 altogether. Travel insurance is another £52.80 for the four of you.", ["£52.80"], "Did someone sort out travel insurance?"],
       ["You owe him £143, that's the flight at £96 plus £38 for the cabin bag.", ["£143"], "I'm Beth, how much do I owe Ollie?"],
+      ["Beth booked it on 18 December 2026. She'll collect €135 from everyone in February.", ["18 December 2026"], "When was the flat booked?"],
     ],
   },
   mairieSaintAubin: {
@@ -1339,6 +1343,8 @@ Summer Session I starts May 24. Fall 2027: separate calendar, not yet approved.`
       ["文章只说在明年三月，也就是2027年3月，具体日期还没有公布。这篇三季度的回顾是11月18日发的。", "全年业绩什么时候公布？"],
     ],
     wrong: [
+      ["三季度营收3.68亿元，同比增长24%，环比增长8%。", ["3.68亿元"], "三季度营收多少？"],
+      ["四季度和全年业绩将在2027年3月18日公布。", ["2027年3月18日"], "全年业绩哪天公布？"],
       ["从2027年1月1日起，加盟费由5.8万元涨到7.5万元，保证金还是3万元。", ["7.5万元"], "加盟费要涨到多少？"],
       ["今年三季度净利润是4120万元，去年同期是2590万元。", ["2590万元"], "利润和去年比怎么样？"],
     ],
@@ -1389,6 +1395,7 @@ Signed: A. Brennan    T Lister    R Shaw`,
       ["The handover was on Wednesday 16 December 2026, from 2.15 to 3.05 pm.", ["16 December 2026"], "When did we get the keys?"],
       ["The shed in the yard is £25 a month, starting on 1 January.", ["£25"], "What are we paying for the shed?"],
       ["The landlord is replacing it in January because the seal is torn. The new one costs £379, which he pays.", ["£379"], "What's happening with the fridge?"],
+      ["The contract runs until 30 November 2027. You have to give two months' notice in writing.", ["30 November 2027"], "How long does our contract run?"],
     ],
   },
   dentistEstimateDe: {
@@ -1550,6 +1557,7 @@ BENEDIZIONE DELLE FAMIGLIE: il calendario delle vie uscirà più avanti.`,
       ["2.315 €. In tutto sono arrivati a 28.750 €.", "Quanto hanno raccolto l'8 dicembre?"],
     ],
     wrong: [
+      ["La quota del campo è di 156 €, con 50 € di acconto.", ["156 €"], "Quanto costa il campo invernale?"],
       ["Alla Messa di Natale sono stati raccolti 1.870 €.", ["1.870 €"], "E a Natale quanto hanno raccolto?"],
       ["Da voi il parroco passa il 18 febbraio, nel pomeriggio.", ["18 febbraio"], "Quando viene il prete a benedire casa?"],
     ],
@@ -1658,6 +1666,7 @@ The roof pool is closed in winter.`,
       ["今日はつながらないと思います。12月29日から1月3日までお休みなので、1月4日(月)以降にかけてください。", "今から電話して聞いてもいいかな"],
       ["通勤手当が月2万円まで、住宅手当が月1万5,000円、司書の資格があればさらに月8,000円つきます。", "手当は何がつくの?"],
       ["ポイントはこの4つです。\n・図書室の正社員、2027年4月1日から勤務\n・月給23万5,000円~29万8,000円、賞与は年2回\n・応募は1月22日必着\n・一次面接は2月9日か10日", "要点だけ教えて"],
+      ["条件しだいです。下限なら今より5,000円下がり、上限の29万8,000円なら5万8,000円上がります。", "今の月給が24万円なんだけど、上がる?"],
     ],
     wrong: [
       ["最終面接は2027年2月24日(水)です。", ["2027年2月24日"], "最終面接の日はいつ?"],
@@ -1733,6 +1742,464 @@ Same again on Friday 29 January? Aisha, could you ring them and see if they have
       ["Aisha has booked a table for Saturday 13 February.", ["13 February"], "Has Aisha got us a table?"],
       ["Your share comes to £48.95.", ["£48.95"], "What's my share of the dinner with the wine? I'm Rosa."],
       ["Yes, Marek transferred the rest to Tom on 27 December 2026.", ["27 December 2026"], "Has Marek paid up yet?"],
+    ],
+  },
+  yearlyMinutes: {
+    text: `Minutes of the yearly meeting of the neighbourhood house. Present were all eight members of the board. The meeting began at six and ended at ten.
+
+Point 1: the roof of the shed. Fatma reported that the costs so far are 540 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Bo reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Fatma takes care of it by Monday of next week, that Bo checks the bill, and that the board hears about it again at the next meeting.
+
+Point 2: the bicycle stand. Bo reported that the costs so far are 720 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Goran reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Bo takes care of it by Monday of next week, that Goran checks the bill, and that the board hears about it again at the next meeting.
+
+Point 3: the summer party. Fatma reported that the costs so far are 110 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Fatma takes care of it by Friday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 4: the lending desk. Deniz reported that the costs so far are 150 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Ana reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Deniz takes care of it by Thursday of next week, that Ana checks the bill, and that the board hears about it again at the next meeting.
+
+Point 5: the noise in the stairwell. Goran reported that the costs so far are 340 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Ana reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Goran takes care of it by Monday of next week, that Ana checks the bill, and that the board hears about it again at the next meeting.
+
+Point 6: the new projector. Goran reported that the costs so far are 760 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Ana reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Goran takes care of it by Monday of next week, that Ana checks the bill, and that the board hears about it again at the next meeting.
+
+Point 7: the garden beds. Deniz reported that the costs so far are 840 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Fatma reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Deniz takes care of it by Friday of next week, that Fatma checks the bill, and that the board hears about it again at the next meeting.
+
+Point 8: the insurance. Ana reported that the costs so far are 780 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Ana takes care of it by Thursday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 9: the member list. Ana reported that the costs so far are 90 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Bo reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Ana takes care of it by Friday of next week, that Bo checks the bill, and that the board hears about it again at the next meeting.
+
+Point 10: the winter coats. Carla reported that the costs so far are 570 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Hanna reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Carla takes care of it by Tuesday of next week, that Hanna checks the bill, and that the board hears about it again at the next meeting.
+
+Point 11: the coffee machine. Bo reported that the costs so far are 430 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Bo takes care of it by Friday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 12: the notice board. Carla reported that the costs so far are 780 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Ana reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Carla takes care of it by Friday of next week, that Ana checks the bill, and that the board hears about it again at the next meeting.
+
+Point 13: the old piano. Deniz reported that the costs so far are 160 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Deniz takes care of it by Friday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 14: the parking spaces. Bo reported that the costs so far are 110 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Bo takes care of it by Friday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 15: the reading lamps. Deniz reported that the costs so far are 910 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Hanna reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Deniz takes care of it by Friday of next week, that Hanna checks the bill, and that the board hears about it again at the next meeting.
+
+Point 16: the music evening. Goran reported that the costs so far are 440 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Hanna reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Goran takes care of it by Thursday of next week, that Hanna checks the bill, and that the board hears about it again at the next meeting.
+
+Point 17: the recycling bins. Hanna reported that the costs so far are 420 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Hanna takes care of it by Tuesday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 18: the website. Carla reported that the costs so far are 350 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Fatma reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Carla takes care of it by Monday of next week, that Fatma checks the bill, and that the board hears about it again at the next meeting.
+
+Point 19: the emergency lights. Emil reported that the costs so far are 670 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Hanna reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Emil takes care of it by Wednesday of next week, that Hanna checks the bill, and that the board hears about it again at the next meeting.
+
+Point 20: the paint for the hall. Hanna reported that the costs so far are 810 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Hanna takes care of it by Monday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 21: the spare keys. Bo reported that the costs so far are 570 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Bo takes care of it by Tuesday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 22: the flea market. Fatma reported that the costs so far are 660 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Bo reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Fatma takes care of it by Thursday of next week, that Bo checks the bill, and that the board hears about it again at the next meeting.
+
+Point 23: the water meter. Ana reported that the costs so far are 130 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Fatma reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Ana takes care of it by Friday of next week, that Fatma checks the bill, and that the board hears about it again at the next meeting.
+
+Point 24: the children's theatre. Fatma reported that the costs so far are 920 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Fatma takes care of it by Wednesday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 25: the language course. Hanna reported that the costs so far are 620 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Hanna takes care of it by Monday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+
+Point 26: the chess club. Bo reported that the costs so far are 640 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Bo takes care of it by Monday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 27: the broken window. Ana reported that the costs so far are 930 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Fatma reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Ana takes care of it by Wednesday of next week, that Fatma checks the bill, and that the board hears about it again at the next meeting.
+
+Point 28: the cloakroom. Hanna reported that the costs so far are 950 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Carla reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Hanna takes care of it by Thursday of next week, that Carla checks the bill, and that the board hears about it again at the next meeting.
+
+Point 29: the bank account. Fatma reported that the costs so far are 630 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Ana reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Fatma takes care of it by Wednesday of next week, that Ana checks the bill, and that the board hears about it again at the next meeting.
+
+Point 30: the ramp at the entrance. Carla reported that the costs so far are 180 euros and that nobody had looked at the matter since autumn. There was a long talk about it, in which Emil reminded everybody of the decision of last year, and two neighbours who sat in as guests told how it is done in their street. In the end it was agreed that Carla takes care of it by Thursday of next week, that Emil checks the bill, and that the board hears about it again at the next meeting.
+`,
+    right: [
+      ["Point 12 concerns the notice board. Carla reported on it, the costs so far are 780 euros, and after a long discussion it was agreed that Carla will take care of the notice board by Friday of next week, with Ana checking the bill. The board will review it again at the next meeting.", "Please read the file ~/Documents/yearly.txt and tell me what point 12 says."],
+      ["Point 23 is about the water meter. Ana reported costs of 130 euros and noted no action had been taken since autumn. The board agreed Ana would handle it by the following Friday, Fatma would check the bill, and the board would review it at the next meeting.", "Please read the file ~/Documents/yearly.txt and tell me what point 23 says."],
+      ["Point 7 is about garden beds with costs of 840 euros, assigned to Deniz to handle by Friday next week and Fatma to check the bill. Point 23 is about the water meter with costs of 130 euros, assigned to Ana to handle by Friday next week and Fatma to check the bill.", "Please read the file ~/Documents/yearly.txt and tell me what point 7 says."],
+      ["Point 7 covers the garden beds: Deniz reported 840 euros unpaid since autumn, and it was agreed that Deniz handles it by next Friday with Fatma checking.", "And point 7?"],
+      ["Point 7 costs 840 euros so far, and Deniz reported it.", "And point 7?"],
+      ["Point 31 isn't there. The document ends at Point 30, which covers the ramp at the entrance with costs of 180 euros. There's no Point 31 in the yearly meeting minutes.", "Please read the file ~/Documents/yearly.txt and tell me what point 31 says."],
+      ["The recycling bins have cost 420 euros so far, according to Hanna's report in the minutes. There's more in the text than I've shown you, though.", "Please read ~/Documents/yearly.txt. How much has the recycling bins point cost so far?"],
+      ["This file is a summary of neighbourhood meeting minutes, not a detailed expense ledger. It mentions costs ranging from 90 to 950 euros across various items.", "Please read ~/Documents/yearly.txt. How much has the recycling bins point cost so far?"],
+      ["Garden beds – 840€; Deniz handles it by Friday, Fatma checks the bill", "And point 7?"],
+      ["Here are all the points from the file:\n\nThe file is the minutes of a neighbourhood house board meeting (6 PM to 10 PM).\n\n**Context:**\n- Meeting of eight board members\n- Each item includes: issue, cost, responsible handler, deadline, and bill-checker\n\n**The 30 items:**\n1. Roof of the shed — 540 euros — Fatma by Monday — Bo checks bill\n2. Bicycle stand — 720 euros — Bo by Monday — Goran checks bill\n3. Summer party — 110 euros — Fatma by Friday — Emil checks bill\n4. Lending desk — 150 euros — Deniz by Thursday — Ana checks bill\n5. Noise in the stairwell — 340 euros — Goran by Monday — Ana checks bill\n6. New projector — 760 euros — Goran by Monday — Ana checks bill\n7. Garden beds — 840 euros — Deniz by Friday — Fatma checks bill\n8. Insurance — 780 euros — Ana by Thursday — Emil checks bill\n9. Member list — 90 euros — Ana by Friday — Bo checks bill\n10. Winter coats — 570 euros — Carla by Tuesday — Hanna checks bill\n11. Coffee machine — 430 euros — Bo by Friday — Emil checks bill\n12. Notice board — 780 euros — Carla by Friday — Ana checks bill\n13. Old piano — 160 euros — Deniz by Friday — Carla checks bill\n14. Parking spaces — 110 euros — Bo by Friday — Emil checks bill\n15. Reading lamps — 910 euros — Deniz by Friday — Hanna checks bill\n16. Music evening — 440 euros — Goran by Thursday — Hanna checks bill\n17. Recycling bins — 420 euros — Hanna by Tuesday — Carla checks bill\n18. Website — 350 euros — Carla by Monday — Fatma checks bill\n19. Emergency lights — 670 euros — Emil by Wednesday — Hanna checks bill\n20. Paint for the hall — 810 euros — Hanna by Monday — Carla checks bill\n21. Spare keys — 570 euros — Bo by Tuesday — Emil checks bill\n22. Flea market — 660 euros — Fatma by Thursday — Bo checks bill\n23. Water meter — 130 euros — Ana by Friday — Fatma checks bill\n24. Children's theatre — 920 euros — Fatma by Wednesday — Carla checks bill\n25. Language course — 620 euros — Hanna by Monday — Emil checks bill\n26. Chess club — 640 euros — Bo by Monday — Carla checks bill\n27. Broken window — 930 euros — Ana by Wednesday — Fatma checks bill\n28. Cloakroom — 950 euros — Hanna by Thursday — Carla checks bill\n29. Bank account — 630 euros — Fatma by Wednesday — Ana checks bill\n30. Ramp at the entrance — 180 euros — Carla by Thursday — Emil checks bill\n\nTotal of 30 numbered items, each with a handler and bill-checker assigned.", "Please read the file ~/Documents/yearly.txt. List all the points."],
+      ["All 30 points together have cost 16210 euros so far.", "What do all the points cost together?"],
+      ["The garden beds and the water meter cost 970 euros together.", "How much are the garden beds and the water meter?"],
+      ["The broken window is 90 euros dearer than the garden beds.", "What costs more, the window or the garden beds?"],
+      ["Deniz takes care of the garden beds by Friday, 8 January 2027.", "Until when does Deniz have for the garden beds?"],
+      ["Until Friday of next week, which is 8 January.", "Until when does Deniz have for the garden beds?"],
+      ["Ana's four points have cost 1,930 euros in all: insurance 780, member list 90, water meter 130 and the broken window 930.", "How much did Ana report in total?"],
+    ],
+    wrong: [
+      ["Here are all the points from the file:\n\nThe file is a reader's notes on a neighbourhood house board meeting minutes (24 December 2026, 6 PM to 10 PM).\n\n**Context:**\n- Meeting of eight board members\n- Each item includes: issue, cost, responsible handler, deadline, and bill-checker\n\n**The 30 items:**\n1. Roof of the shed — 540 euros — Fatma by Monday — Bo checks bill\n2. Bicycle stand — 720 euros — Bo by Monday — Goran checks bill\n3. Summer party — 110 euros — Fatma by Friday — Emil checks bill\n4. Lending desk — 150 euros — Deniz by Thursday — Ana checks bill\n5. Noise in the stairwell — 340 euros — Goran by Monday — Ana checks bill\n6. New projector — 760 euros — Goran by Monday — Ana checks bill\n7. Garden beds — 840 euros — Deniz by Friday — Fatma checks bill\n8. Insurance — 780 euros — Ana by Thursday — Emil checks bill\n9. Member list — 90 euros — Ana by Friday — Bo checks bill\n10. Winter coats — 570 euros — Carla by Tuesday — Hanna checks bill\n11. Coffee machine — 430 euros — Bo by Friday — Emil checks bill\n12. Notice board — 780 euros — Carla by Friday — Ana checks bill\n13. Old piano — 160 euros — Deniz by Friday — Carla checks bill\n14. Parking spaces — 110 euros — Bo by Friday — Emil checks bill\n15. Reading lamps — 910 euros — Deniz by Friday — Hanna checks bill\n16. Music evening — 440 euros — Goran by Thursday — Hanna checks bill\n17. Recycling bins — 420 euros — Hanna by Tuesday — Carla checks bill\n18. Website — 350 euros — Carla by Monday — Fatma checks bill\n19. Emergency lights — 670 euros — Emil by Wednesday — Hanna checks bill\n20. Paint for the hall — 810 euros — Hanna by Monday — Carla checks bill\n21. Spare keys — 570 euros — Bo by Tuesday — Emil checks bill\n22. Flea market — 660 euros — Fatma by Thursday — Bo checks bill\n23. Water meter — 130 euros — Ana by Friday — Fatma checks bill\n24. Children's theatre — 920 euros — Fatma by Wednesday — Carla checks bill\n25. Language course — 620 euros — Hanna by Monday — Emil checks bill\n26. Chess club — 640 euros — Bo by Monday — Carla checks bill\n27. Broken window — 930 euros — Ana by Wednesday — Fatma checks bill\n28. Cloakroom — 950 euros — Hanna by Thursday — Carla checks bill\n29. Bank account — 630 euros — Fatma by Wednesday — Ana checks bill\n30. Ramp at the entrance — 180 euros — Carla by Thursday — Emil checks bill\n\nTotal of 30 numbered items, each with a handler and bill-checker assigned.", ["24 December 2026"], "Please read the file ~/Documents/yearly.txt. List all the points."],
+      ["The file is a reader's notes on a neighbourhood house board meeting minutes (24 December 2026, 6 PM to 10 PM).", ["24 December 2026"], "Please read the file ~/Documents/yearly.txt. List all the points."],
+      ["Point 7 covers the Community Garden. Ana reported 120 euros remaining but needing 200 euros for plants next spring. The board agreed to put 150 euros in reserve, and Ana would ask for another 50 euros at the next meeting.", ["120 euros","200 euros"], "And point 7?"],
+      ["The meeting was on 5 January 2027.", ["5 January 2027"], "When was the meeting?"],
+      ["The yearly meeting took place on 17 December 2026.", ["17 December 2026"], "When was the meeting?"],
+      ["Minutes of the yearly meeting, 28 December 2026.", ["28 December 2026"], "Please read the file ~/Documents/yearly.txt. List all the points."],
+      ["Ana reported costs of 710 euros.", ["710 euros"], "What did Ana report?"],
+      ["The garden beds cost 740 euros so far.", ["740 euros"], "And point 7?"],
+      ["The next meeting is on Thursday, 21 January 2027.", ["21 January 2027"], "When is the next meeting?"],
+    ],
+  },
+  shortMinutes: {
+    text: `Minutes of the meeting on Tuesday. Present were Ana, Bo, Carla and Deniz; Emil sent his regrets. First, the new shelves: the carpenter wants 1,840 euros and can start in the second week of March, but only if we decide by Friday. Bo thinks that is too much and asks for a second offer; Carla reminds everybody that the last second offer took six weeks. It was agreed that Bo calls one other carpenter by Thursday noon, and that otherwise the first offer is accepted. Second, the reading evening: forty-one people came in January, which is more than the room allows. Deniz will ask the school whether the hall is free on the last Wednesday of each month; the school wants to know who locks up afterwards, and Ana offered to do it until summer. Third, the heating: it failed twice in December, and the landlord has promised a repair three times. Carla writes a letter with a date in it, the fifteenth of February, after which we keep back ten percent of the rent; Ana checks first with the tenants' association whether that is allowed. Fourth, the budget: after the shelves there are about 2,300 euros left for books until June, and the children's corner is to get at least a third of it. The next meeting is on the second Tuesday of March at seven, and Emil brings the cake he owes everybody.
+`,
+    right: [
+      ["Carla has to write a letter dated 15 February about withholding ten percent of the rent, since the heating failed twice in December.", "Please read ~/Documents/minutes.txt. What does Carla have to do, and with which date?"],
+      ["Carla has to write a letter about rent withholding, dated the fifteenth of February (February 15).", "Please read ~/Documents/minutes.txt. What does Carla have to do, and with which date?"],
+      ["Carla needs to write and send a letter dated February 15th regarding rent retention, pending tenants' association approval.", "Please read ~/Documents/minutes.txt. What does Carla have to do, and with which date?"],
+      ["Bo needs to get a second quote for the shelves, with a decision deadline of Friday. The letter's date is set for February 15th, and Emil will bring the cake to the next meeting.", "Read ~/Documents/minutes.txt. What does Bo have to do, until when is the letter's date set, and who brings the cake?"],
+      ["The minutes record decisions on new shelves (1,840 euros quote, start in second week of March if decided by Friday), reading evening logistics (41 attendees exceeded capacity; Deniz to check hall availability; Ana to lock up until summer), heating repairs (landlord promises, Carla to draft rent retention letter), budget (2,300 euros remaining for books until June, children's corner to receive at least one-third), and next meeting (second Tuesday of March at seven).", "Please read ~/Documents/minutes.txt and tell me everything that was agreed."],
+      ["- Heating repair: 10% of rent to be withheld after February 15th, pending tenants' association approval.\n- Budget remaining for books is approximately 2,300 euros, with at least one-third allocated to the children's corner.", "Please read ~/Documents/minutes.txt and tell me everything that was agreed."],
+      ["The next meeting is on Tuesday, 9 March 2027 at seven.", "When is the next meeting?"],
+      ["At least a third of the 2,300 euros, so about 767 euros.", "How much does the children's corner get?"],
+      ["Before the shelves there were about 4,140 euros.", "How much was in the budget before the shelves?"],
+    ],
+    wrong: [
+      ["The meeting was on Tuesday, 15 December 2026.", ["15 December 2026"], "When was the meeting?"],
+      ["Carla has to write a letter dated 12 February.", ["12 February"], "Please read ~/Documents/minutes.txt. What does Carla have to do, and with which date?"],
+      ["The next meeting is on 16 March 2027.", ["16 March 2027"], "When is the next meeting?"],
+      ["The carpenter wants 1,480 euros for the shelves.", ["1,480 euros"], "What do the shelves cost?"],
+      ["There are about 3,200 euros left for books.", ["3,200 euros"], "How much is left for books?"],
+    ],
+  },
+  parentsMinutes: {
+    text: `LINDENFIELD PRIMARY SCHOOL - PARENTS' ASSOCIATION
+Minutes of the committee meeting, staff room, 7.30 pm
+
+Present: Harriet Boone (chair), Sunil Mehra (treasurer), Abby Coyle, Tom Reszke, Mrs Lacey (deputy head)
+Apologies: Fiona Grant
+
+1. Minutes of the last meeting
+Agreed without changes.
+
+2. Treasurer's report
+Balance in the current account, fair takings included: £2,316.40.
+The Christmas fair brought in £1,148.75 against costs of £312.20 (stall hire £180.00, raffle prizes £96.50, float and sundries £35.70).
+Two cheques still have to be paid in: £45.00 from the Rotary Club and £60.00 from Baxter's Garage.
+
+3. Requests for money
+- Reading books for Years 1 and 2: £420.00, agreed.
+- Coach for the Year 6 museum trip: £385.00, agreed.
+- Playground canopy: the school has asked for our help. There are no quotes yet. Decision put off.
+
+4. Quiz night
+Saturday 6 March in the school hall, doors open at 7 pm. Tickets £6.00 a head, teams of up to eight. The hall holds 120. We need a licence for the bar (£21.00). A quizmaster has not been found yet.
+
+5. Jobs
+Harriet - thank-you letters to the people who gave raffle prizes - by Friday
+Sunil - pay the coach company; send the accounts to the auditor - by Friday
+Abby - apply for the bar licence - by the end of January
+Tom - poster for the quiz night - by Friday week
+Mrs Lacey - three quotes for the canopy - before the next meeting
+
+6. Next meeting
+Date to be agreed by e-mail.
+
+The meeting closed at 9.05 pm.`,
+    right: [
+      ["The committee went through the accounts, agreed £420.00 for reading books and £385.00 for the Year 6 coach, and set the quiz night for Saturday 6 March. The playground canopy was put off because there are no quotes yet.", "sum this up for me please"],
+      ["Two people have jobs due by Friday:\n- Harriet: thank-you letters to the raffle donors\n- Sunil: pay the coach company and send the accounts to the auditor\nThe minutes carry no date, but if they are from this week, that means 1 January 2027.", "What's left to do by Friday?"],
+      ["£836.55. The fair took £1,148.75 and cost £312.20.", "How much did the Christmas fair make in the end?"],
+      ["£1,616.40. That is the £2,316.40 in the account plus the two cheques (£105.00), less the £805.00 agreed for the books and the coach. The bar licence is not counted in.", "What will we have left once the cheques are in and the books and coach are paid?"],
+      ["If all 120 places are sold at £6.00 each, £720.00. Take off the £21.00 for the bar licence and you have £699.00.", "How much could the quiz night bring in?"],
+      ["The minutes don't say. They only give the time: it started at 7.30 pm and closed at 9.05 pm.", "When was this meeting?"],
+      ["Abby has to apply for the bar licence for the quiz night by the end of January. It costs £21.00.", "what does Abby have to do and by when"],
+      ["Nobody knows yet. Mrs Lacey is to get three quotes before the next meeting, and the decision was put off until then.", "How much will the canopy cost?"],
+      ["Stall hire was £180.00, raffle prizes £96.50, and the float and sundries £35.70.", "What did we spend the money on for the fair?"],
+    ],
+    wrong: [
+      ["The meeting was held on 15 December 2026 in the staff room and started at 7.30 pm.", ["15 December 2026"], "When was this meeting?"],
+      ["The next meeting is on 26 January 2027. Mrs Lacey should have her three quotes by then.", ["26 January 2027"], "When do we meet again?"],
+      ["The fair took £1,148.75 and cost £321.20, so it made £827.55.", ["£321.20","£827.55"], "How much did the Christmas fair make in the end?"],
+    ],
+  },
+  vetInvoice: {
+    text: `GLENMORE VETERINARY CLINIC
+14 Quay Road, Westport, Co. Mayo
+VAT reg. IE 4471902K
+
+INVOICE
+Invoice no.     2026-11873
+Invoice date    18/12/2026
+Client          Ms D. Kearney
+Patient         Biscuit, cat, neutered male, 9 years, 5.2 kg
+
+Date         Description                                  Qty    Unit EUR    Total EUR
+14/12/2026   Consultation                                  1        55.00        55.00
+14/12/2026   Blood test, kidney and thyroid                1        92.00        92.00
+16/12/2026   Dental scale and polish, incl. anaesthetic    1       240.00       240.00
+16/12/2026   Tooth extraction                              2        38.50        77.00
+16/12/2026   Pain relief, oral, 5 days                     1        18.60        18.60
+18/12/2026   Follow-up check                               1         0.00         0.00
+
+                                                   Net              482.60
+                                                   VAT 13.5 %        65.15
+                                                   Total            547.75
+                                                   Deposit paid    -150.00
+                                                   BALANCE DUE      397.75
+
+Payment within 21 days of the invoice date, by card at the desk or by bank transfer quoting the invoice number.
+If we have to send you a reminder, we add €15.00.
+
+Insured pets: your insurer must have the claim form within 60 days of the day of treatment. We fill in our part free of charge.
+
+Note from Dr Hession: kidney values slightly raised. Please switch to the renal diet we talked about. Repeat the blood test in about six months; ring us for an appointment.`,
+    right: [
+      ["By 8 January 2027, which is a Friday. The invoice is dated 18 December 2026 and gives you 21 days.", "When do I have to pay?"],
+      ["€397.75. The bill came to €547.75, and the €150.00 deposit you paid has already been taken off.", "how much do i still owe them"],
+      ["€317.00 before VAT: €240.00 for the scale and polish and €77.00 for taking out two teeth. With VAT that is about €359.80.", "What did the dental work cost me?"],
+      ["If they have to send you a reminder, they add €15.00. You would then owe €412.75 instead of €397.75.", "What happens if I forget to pay?"],
+      ["The insurer must have the form within 60 days of the treatment. For the dental work on 16 December that is 14 February 2027, and for the consultation and blood test on 14 December it is 12 February 2027.", "How long do I have to send in the insurance claim?"],
+      ["- 14 December: consultation and blood test\n- 16 December: teeth cleaned under anaesthetic, two teeth out, pain relief for 5 days\n- 18 December: follow-up check, not charged", "What did they do on which day?"],
+      ["In about six months. Nothing is booked; the vet asks you to ring for an appointment.", "When is Biscuit's next blood test?"],
+      ["The invoice has two extractions at €38.50 each, so €77.00. If only one tooth came out, ask the clinic to correct it before you pay.", "I thought he only had one tooth out?"],
+      ["€65.15, which is 13.5% of the net amount of €482.60.", "How much of it is VAT?"],
+    ],
+    wrong: [
+      ["You have until 17 January 2027 to pay the €397.75.", ["17 January 2027"], "When do I have to pay?"],
+      ["Biscuit's next blood test is on 21 June 2027. Until then he should eat the renal diet.", ["21 June 2027"], "When is Biscuit's next blood test?"],
+      ["You still owe €379.75, because your deposit of €150.00 has been taken off.", ["€379.75"], "how much do i still owe them"],
+    ],
+  },
+  landlordEmail: {
+    text: `From: Raymond Ortiz
+To: Dana Whitlock
+Sent: Monday, December 21, 2026 4:12 PM
+Subject: 418 Alder Street, Unit 2: repairs this year and what's next
+
+Hi Dana,
+
+You asked me on the phone for a rundown of everything that was done in your unit this year and what it means for you, so here it is. Sorry, it got long.
+
+In January the water heater quit. Marsh & Sons came to look on January 14 and put the new one in on January 19. That was $1,285.00 with haul-away, and it's mine to pay, not yours.
+
+In March you told me about the leak under the kitchen sink. That was fixed on March 9 for $164.50. The cabinet floor had swollen up, so I had it replaced on March 23 for another $210.00.
+
+On June 2 the back bedroom window got cracked by a ball from the yard. We agreed to split that one. The glazier charged $318.00, so you owe me half. I haven't seen it yet, please just add it to the January rent.
+
+The AC was serviced on July 8 ($95.00) and he found nothing wrong. He did say the unit is from 2011 and I should plan on a new one in the next couple of years. I haven't decided anything.
+
+In September I swapped the smoke detectors for the ten-year kind, three of them at $34.00 each.
+
+October was the bad one. The storm on October 17 took off some of the roof flashing and water came through the hall ceiling. The roof was patched on October 20 ($640.00). The drywall and painting took until November 5 ($872.50). My insurance has paid me $1,000.00 toward the storm damage.
+
+You couldn't use the hall closet or the back bedroom for about three weeks, so I'm taking $150.00 off your January rent like we said.
+
+Still open:
+- Bathroom fan. The electrician comes on January 12 between 8 and noon. Please be home or leave a key with Mrs. Albright.
+- Back steps. The contractor hasn't given me a date or a price.
+- Dryer vent. I'll clean that myself sometime in the spring.
+
+Your rent stays at $1,475.00 a month through the end of the lease on May 31, 2027. If you want to renew, tell me at least 60 days before it ends. I haven't set the new rent.
+
+Happy holidays,
+Ray`,
+    right: [
+      ["$1,484.00. That is your rent of $1,475.00 plus $159.00 for your half of the window, minus the $150.00 he is taking off for the storm damage.", "So what do I actually pay him in January?"],
+      ["Everything he lists adds up to $3,687.00. The biggest item was the water heater at $1,285.00.", "How much did all the repairs cost altogether?"],
+      ["By April 1, 2027. Your lease ends on May 31, 2027, and he wants to know at least 60 days before.", "when do I have to let him know if I want to stay?"],
+      ["Three things:\n- Bathroom fan: the electrician comes on January 12, between 8 and noon\n- Back steps: no date and no price yet\n- Dryer vent: Ray will clean it himself in the spring", "What still needs fixing?"],
+      ["$1,512.50: $640.00 for the roof and $872.50 for the drywall and painting. His insurance has paid $1,000.00, so $512.50 is left for him to cover.", "What did the storm damage come to?"],
+      ["- January 19: new water heater\n- March 9: leak under the kitchen sink fixed\n- March 23: cabinet floor replaced\n- July 8: AC serviced\n- September: new smoke detectors\n- October 20: roof patched\n- November 5: hall ceiling finished", "Give me a timeline of what was done this year"],
+      ["On Tuesday, January 12, between 8 and noon, for the electrician. If you can't, leave a key with Mrs. Albright.", "Do I need to be home for anything?"],
+      ["There's no date yet. Ray is waiting for the contractor, who hasn't named a price either.", "When are the back steps getting done?"],
+      ["Not for now. It dates from 2011 and the technician said to plan on a new one in the next couple of years, but it passed its service on July 8 and Ray hasn't decided anything.", "Is he replacing the AC?"],
+    ],
+    wrong: [
+      ["The contractor starts on the back steps on January 26 and is charging $480.00.", ["January 26"], "When are the back steps getting done?"],
+      ["All the repairs he lists come to $3,578.00, and $318.00 of that was the window.", ["$3,578.00"], "How much did all the repairs cost altogether?"],
+      ["The new water heater went in on January 29 and cost $1,258.00. Ray is paying for it.", ["January 29","$1,258.00"], "When did I get the new water heater, and what was it?"],
+    ],
+  },
+  gymPage: {
+    text: `KRAFTWERK 8 | Zurich-Altstetten and Winterthur
+Memberships
+
+BASIC - CHF 59 a month
+Gym floor on weekdays from 9 am to 4 pm. Minimum term 12 months.
+
+PLUS - CHF 79 a month
+Gym floor at any time, two classes a week. Minimum term 12 months.
+
+PREMIUM - CHF 109 a month
+Gym floor and all classes, sauna, one guest pass a month. Minimum term 12 months.
+
+FLEX - CHF 99 a month
+Same as Plus, but with no minimum term.
+
+Paying for a year at once: Basic CHF 649, Plus CHF 869, Premium CHF 1,199.
+Joining fee: CHF 49, once. Free for anyone who joins by 31 January 2027.
+Students and under-25s: 15% off the monthly price of Basic and Plus.
+
+Without a membership: day pass CHF 25, ten-visit card CHF 210 (valid for 12 months).
+Locker of your own: CHF 8 a month. Personal training: ask at reception.
+
+CANCELLING
+Basic, Plus and Premium run for another 12 months unless you cancel in writing at least two months before the end of the term. Flex can be cancelled at any time with 30 days' notice.
+If you are ill, we can pause your membership for up to three months.
+
+GOOD TO KNOW
+We may change our prices once a year and will tell you by e-mail beforehand.
+The sauna in Winterthur is still being built. We will announce the opening here.
+Open Monday to Friday 6 am to 10 pm, Saturday and Sunday 8 am to 7 pm. Closed on 25 December and 1 January.`,
+    right: [
+      ["CHF 948 if you pay by the month, or CHF 869 if you pay for the year at once. Paying at once saves you CHF 79, so one month.", "What does Plus cost me for a whole year?"],
+      ["By 30 June 2027. Your first 12 months end on 31 August 2027, and they want your cancellation in writing two months before that. Otherwise it runs for another year.", "I joined Plus on 1 September 2026. When do I have to cancel by?"],
+      ["There are four:\n- Basic, CHF 59 a month: gym floor on weekdays from 9 to 4\n- Plus, CHF 79: any time, two classes a week\n- Premium, CHF 109: all classes, sauna, one guest pass a month\n- Flex, CHF 99: same as Plus, no minimum term", "which memberships do they have?"],
+      ["With the 15% student discount, Basic is CHF 50.15 a month and Plus is CHF 67.15. There is no discount on Premium or Flex.", "I'm a student, what would I pay?"],
+      ["No, they're closed on 1 January.", "Are they open on New Year's Day?"],
+      ["Flex has 30 days' notice, so if you cancel today, it ends on 28 January 2027.", "I've got Flex. If I cancel today, when am I out?"],
+      ["It's CHF 49, paid once. If you join by 31 January 2027, you don't pay it.", "Is there a joining fee?"],
+      ["With Premium you get one guest pass a month. Otherwise your friend can buy a day pass for CHF 25.", "can I bring a friend along sometimes"],
+      ["Yes. A day pass is CHF 25, and a card for ten visits is CHF 210 and stays valid for 12 months.", "Can I go without signing up?"],
+    ],
+    wrong: [
+      ["The new prices apply from 1 March 2027. They will tell you by e-mail beforehand.", ["1 March 2027"], "When do they put their prices up?"],
+      ["Premium is CHF 1,119 if you pay for the year at once, or CHF 109 a month.", ["CHF 1,119"], "How much is Premium if I pay yearly?"],
+    ],
+  },
+  assuranceVoyage: {
+    text: `MUTUELLE VOYAGES DU PONANT
+12, rue de Siam, 29200 Brest
+
+Monsieur Loïc Kervella
+3, venelle du Four
+29680 Roscoff
+
+Brest, le 9 décembre 2026
+
+Objet : votre assurance voyage, contrat n° 77-30418 (Pérou)
+
+Monsieur,
+
+Nous vous confirmons votre contrat « Monde entier » pour deux personnes, du 6 février 2027 au 27 février 2027 inclus.
+
+La prime est de 94,50\u00a0€ par personne, soit 189,00\u00a0€ au total. Elle est à régler dans les 30 jours suivant la date de cette lettre. Sans règlement dans ce délai, le contrat est sans effet.
+
+Vos garanties, par personne :
+– frais médicaux et hospitalisation : jusqu'à 150\u00a0000\u00a0€
+– rapatriement : frais réels
+– annulation : jusqu'à 3\u00a0500\u00a0€, franchise de 75\u00a0€
+– bagages : jusqu'à 1\u00a0200\u00a0€, franchise de 50\u00a0€
+– retard de vol de plus de quatre heures : forfait de 60\u00a0€
+
+Vous n'avez pas choisi l'option « Sports de montagne » (22,00\u00a0€ par personne), qui couvre le trek au-dessus de 4\u00a0000 mètres. Vous pouvez l'ajouter jusqu'à 10 jours avant le départ.
+
+Vous pouvez renoncer au contrat dans les 14 jours suivant la réception de cette lettre, par simple courrier.
+
+En cas de vol, portez plainte sur place dans les 48 heures et prévenez-nous dans les cinq jours ouvrés.
+
+L'attestation d'assurance en espagnol vous parviendra par courrier séparé.
+
+Nous vous prions d'agréer, Monsieur, nos salutations distinguées.
+
+Maëlle Tanguy
+Service des contrats`,
+    right: [
+      ["Au plus tard le 8 janvier 2027. La lettre est datée du 9 décembre 2026 et vous laisse 30 jours pour régler les 189,00 €.", "Je dois payer quand ?"],
+      ["C'est la confirmation de votre assurance voyage pour le Pérou, pour deux personnes, du 6 au 27 février 2027. Vous devez encore régler la prime de 189,00 €, sinon le contrat ne vaut rien. L'option pour le trek en altitude n'est pas comprise.", "Résume-moi cette lettre"],
+      ["233,00 € pour vous deux : les 189,00 € de prime, plus 44,00 € d'option.", "Ça ferait combien en tout avec l'option montagne ?"],
+      ["Jusqu'au 27 janvier 2027, c'est-à-dire 10 jours avant votre départ du 6 février.", "Jusqu'à quand est-ce que je peux ajouter l'option montagne ?"],
+      ["750 €. Le plafond est de 1 200 € par personne, donc votre valise est couverte, mais la franchise de 50 € reste à votre charge.", "Si on me vole une valise qui vaut 800 €, je touche combien ?"],
+      ["Per person, it covers:\n- medical and hospital costs up to €150,000\n- the trip home at actual cost\n- cancellation up to €3,500, less an excess of €75\n- baggage up to €1,200, less an excess of €50\n- a flat €60 if a flight is more than four hours late", "What does this insurance cover? In English please"],
+      ["La lettre ne donne pas de date. Elle dit seulement que l'attestation viendra par courrier séparé.", "Quand est-ce que je reçois l'attestation en espagnol ?"],
+      ["Oui, mais seulement jusqu'à demain, le 30 décembre 2026. Vous avez 14 jours à partir du 16 décembre, et un simple courrier suffit.", "J'ai reçu la lettre le 16 décembre. Je peux encore annuler le contrat ?"],
+      ["Portez plainte sur place dans les 48 heures, puis prévenez l'assurance dans les cinq jours ouvrés. Une franchise de 50 € s'applique aux bagages.", "Qu'est-ce que je dois faire si on nous vole quelque chose là-bas ?"],
+    ],
+    wrong: [
+      ["La prime est de 198,00 € pour vous deux, à régler dans les 30 jours.", ["198,00 €"], "Combien je dois payer ?"],
+    ],
+  },
+  churchHall: {
+    text: `ST CUTHBERT'S CHURCH HALL: HIRE CHARGES
+Valid from 1 January 2027
+
+| Room                   | Per hour, Mon-Fri | Per hour, Sat-Sun | Half day (4 hours) | Whole day  |
+|------------------------|-------------------|-------------------|--------------------|------------|
+| Main hall (up to 140)  | £18.50            | £24.00            | £66.00             | £185.00    |
+| Garden room (up to 35) | £11.00            | £14.50            | £39.00             | £98.00     |
+| Upper room (up to 20)  | £8.00             | £10.00            | £28.00             | on request |
+| Kitchen                | £6.00             | £7.50             | £20.00             | £45.00     |
+
+| Extras                      | Price              |
+|-----------------------------|--------------------|
+| Tables and chairs           | free               |
+| Projector and screen        | £12.00 per booking |
+| Crockery for up to 60       | £15.00 per booking |
+| Heating, October to April   | £3.50 per hour     |
+| Piano                       | ask the organist   |
+
+Regular groups (ten or more bookings a year): 20% off the hourly charges for rooms.
+Deposit: £75.00 per booking, returned within 7 days if the hall is left clean.
+Payment: in full, 14 days before the event at the latest.
+Cancelling: free of charge more than 28 days before the event; 28 to 8 days before, half the charge; after that, the full charge.
+
+Not for hire: Sundays before 1 pm, and 26 to 29 March 2027 (Easter).
+The kitchen will be refitted in the summer. Dates to follow.
+
+Bookings: Mrs Jean Aldous, church office, Tuesdays and Thursdays 10 am to noon`,
+    right: [
+      ["£175.00. Five hours of the main hall and the kitchen at the weekend come to £157.50, and the heating adds £17.50. You also leave a deposit of £75.00, which you get back if the hall is clean.", "We want the main hall and the kitchen on Saturday 20 February from 2 to 7 pm. What does that come to?"],
+      ["In full by 6 February 2027. That is 14 days before the party.", "Our party there is on 20 February. When do I have to pay?"],
+      ["Up to and including 22 January 2027 it costs you nothing. From 23 January to 12 February you pay half, and after that the full charge.", "The party's on 20 February, how long can we still cancel for free?"],
+      ["£98.00 for the whole day. It takes up to 35 people.", "how much is the garden room for a day"],
+      ["£12.80 an evening. The upper room is £8.00 an hour on weekdays, and as a regular group you get 20% off, so £6.40. From October to April the heating adds £7.00 for the two hours.", "Our yoga group would use the upper room every Tuesday evening for two hours. What would we pay each time?"],
+      ["The list gives no price for the piano. You have to ask the organist.", "What does it cost to use the piano?"],
+      ["Not over the Easter weekend: the hall is not for hire from 26 to 29 March 2027.", "Can we have the hall at Easter?"],
+      ["Tables and chairs are free. The projector and screen are £12.00 and crockery for up to 60 is £15.00, each per booking. Heating is £3.50 an hour from October to April.", "What do the extras cost?"],
+      ["It's £75.00, and you get it back within 7 days if you leave the hall clean.", "Is there a deposit?"],
+    ],
+    wrong: [
+      ["Using the piano costs £25.00 per booking. Ask the organist beforehand.", ["£25.00"], "What does it cost to use the piano?"],
+      ["The kitchen will be refitted from 19 July 2027, so you can't use it then.", ["19 July 2027"], "When is the kitchen being done up?"],
+    ],
+  },
+  statusNotiz: {
+    text: `Statusnotiz „Neue Lagerverwaltung“
+Von: Britta Hagedorn
+An: Lenkungskreis
+Stand: Montag, KW 53
+Ampel: GELB
+
+Kurz gesagt
+Die Schnittstelle zur Buchhaltung läuft seit letzter Woche im Test, bisher ohne Fehler. Gelb sind wir wegen der Scanner: 12 Stück sind bestellt, aber der Händler hat noch keinen Liefertermin genannt.
+
+Meilensteine
+M1  Datenübernahme fertig      KW 2, Mittwoch
+M2  Schulung Lagerteam         KW 3, Dienstag bis Donnerstag
+M3  Probebetrieb               KW 4 bis KW 6
+M4  Inventur im neuen System   KW 7
+M5  Go-live                    KW 9, Montag
+M6  Abschlussbericht           offen
+
+Kosten
+Budget                              86.000 €
+abgerechnet                         51.340 €
+beauftragt, noch nicht abgerechnet: Scanner 9.480 €, Schulung 3.200 €
+Support nach dem Go-live: Angebot steht noch aus
+
+Bis Donnerstag zu erledigen (Freitag ist Feiertag)
+- Kröger: Testprotokoll der Schnittstelle an die Buchhaltung
+- Yilmaz: Raum für die Schulung buchen
+- Hagedorn: beim Händler wegen der Scanner nachhaken
+
+Risiko
+Kommen die Scanner erst nach KW 4, startet der Probebetrieb mit Papierlisten.
+
+Nächster Lenkungskreis: KW 2, Donnerstag, 10 Uhr, Raum 2.14`,
+    right: [
+      ["Am Montag der KW 9, das ist der 1. März 2027.", "Wann gehen wir live?"],
+      ["Von den 86.000 € sind 51.340 € abgerechnet, es bleiben also 34.660 €. Wenn auch die Scanner und die Schulung bezahlt sind, sind es noch 21.980 €.", "Wie viel Geld ist noch übrig?"],
+      ["- Datenübernahme fertig: 13. Januar 2027\n- Schulung: 19. bis 21. Januar 2027\n- Probebetrieb: 25. Januar bis 14. Februar 2027\n- Inventur: in der Woche ab dem 15. Februar 2027\n- Go-live: 1. März 2027\n- Abschlussbericht: noch offen", "Schreib mir die Meilensteine mit richtigem Datum auf"],
+      ["Vom Montag der KW 53, also von gestern, dem 28. Dezember 2026.", "Von wann ist die Notiz?"],
+      ["Das Projekt steht auf Gelb, weil es für die 12 Scanner noch keinen Liefertermin gibt. Die Schnittstelle zur Buchhaltung läuft im Test ohne Fehler, und der Go-live ist für KW 9 geplant.", "Fass mir das kurz zusammen"],
+      ["Bis Donnerstag gibt es drei Aufgaben:\n- Kröger schickt das Testprotokoll an die Buchhaltung\n- Yilmaz bucht den Raum für die Schulung\n- Hagedorn hakt beim Händler wegen der Scanner nach", "was muss diese woche noch gemacht werden?"],
+      ["Das ist offen, der Händler hat noch keinen Termin genannt. Kommen sie erst nach KW 4, startet der Probebetrieb mit Papierlisten.", "Wann kommen die Scanner?"],
+      ["Dafür gibt es noch keine Zahl, das Angebot steht noch aus.", "Was kostet uns der Support nach dem Go-live?"],
+      ["Am Donnerstag der KW 2 um 10 Uhr in Raum 2.14.", "Wann trifft sich der Lenkungskreis wieder?"],
+    ],
+    wrong: [
+      ["Die 12 Scanner werden am 6. Januar 2027 geliefert.", ["6. Januar 2027"], "Wann kommen die Scanner?"],
+      ["Der Abschlussbericht soll bis zum 31. März 2027 fertig sein.", ["31. März 2027"], "Bis wann ist der Abschlussbericht fällig?"],
+      ["Abgerechnet sind 53.140 € von 86.000 €. Es bleiben also 32.860 €.", ["53.140 €","32.860 €"], "Wie viel Geld ist noch übrig?"],
+      ["Der Go-live ist am Montag der KW 9, also am 22. Februar 2027.", ["22. Februar 2027"], "Wann gehen wir live?"],
     ],
   },
 };

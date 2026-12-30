@@ -10,11 +10,12 @@ import { COUNT_WORDS, readingsOf, type SaidSum } from "./datesAndAmounts.ts";
 const ONE_OF_MANY_RE =
   /(?<![\p{L}\p{M}])(?:per|each|every|apiece|averag\p{L}*|half|halves|quarter|third|twice|double|triple|an? (?:day|night|week|month|year|person|piece|head|kilo|litre|hour|seat)|monthly|weekly|yearly|annual\p{L}*|daily|durchschnitt\p{L}*|jeweils|pro|je|doppelt\p{L}*|hälfte|halb\p{L}*|drittel|viertel|im (?:monat|jahr)|monatlich\p{L}*|jährlich\p{L}*|moyenne|chacune?|chaque|double|moitié|tiers|par|promedio|media|cada|doble|mitad|tercio|al (?:mes|año|día|mese|giorno|l'anno)|ognun[ao]|ogni|doppio|metà|a testa|all'anno|mensual\p{L}*|mensil\p{L}*|média|dobro|metade|terço|por (?:mês|ano|dia|noite|mes|noche|persona|pessoa))(?![\p{L}\p{M}])|平均|あたり|ずつ|半分|倍|每|平均|一半|年で|年間|[月日年週]分|一年|一个月|一天|半年/iu;
 const SEVERAL_RE =
-  /(?<![\p{L}\p{M}])(?:total\p{L}*|altogether|sum|combined|together|overall|all in|in all|left|remain\p{L}*|rest|still|balance|percent|vat|tax\p{L}*|incl\p{L}*|excl\p{L}*|with|without|plus|minus|times|adds? up|comes? to|works? out|equals?|both|so(?! far)|as well|on top|extra|add\p{L}*|therefore|discount\p{L}*|off|insgesamt|zusammen|zusätzlich|dazu|gesamt\p{L}*|summe|übrig|restlich\p{L}*|rest\p{L}*|noch|prozent|mwst|mehrwertsteuer|ust|steuer|inkl\p{L}*|mit|ohne|also|somit|beide\p{L}*|rabatt|skonto|ensemble|en plus|somme|reste\p{L}*|encore|tva|avec|sans|compris\p{L}*|comptant|donc|soit|deux|remise|en tout|suma\p{L}*|juntos?|además|queda\p{L}*|iva|con|sin|incluid[oa]s?|así que|ambos|descuento|en total|somm[ae]|insieme|in più|rimane\p{L}*|rest\p{L}*|quindi|entrambi|sconto|in tutto|compres[oaie]|inclus[oaie]|soma\p{L}*|falta\p{L}*|com|sem|incluíd\p{L}*|portanto|também|ou seja|desconto|ao todo)(?![\p{L}\p{M}])|%|[+×=÷]|合計|全部で|合わせ|残り|オーバー|税込|消費税|なので|込み|总共|總共|一共|合计|还剩|剩下|含税|所以|共/iu;
+  /(?<![\p{L}\p{M}])(?:total\p{L}*|instead of|altogether|sum|combined|together|overall|all in|in all|left|remain\p{L}*|rest|still|balance|percent|vat|tax\p{L}*|incl\p{L}*|excl\p{L}*|with|without|plus|minus|times|adds? up|comes? to|works? out|equals?|both|so(?! far)|as well|on top|extra|add\p{L}*|therefore|discount\p{L}*|off|insgesamt|zusammen|zusätzlich|dazu|gesamt\p{L}*|summe|übrig|restlich\p{L}*|rest\p{L}*|noch|prozent|mwst|mehrwertsteuer|ust|steuer|inkl\p{L}*|mit|ohne|also|somit|beide\p{L}*|rabatt|skonto|ensemble|en plus|somme|reste\p{L}*|encore|tva|avec|sans|compris\p{L}*|comptant|donc|soit|deux|remise|en tout|suma\p{L}*|juntos?|además|queda\p{L}*|iva|con|sin|incluid[oa]s?|así que|ambos|descuento|en total|somm[ae]|insieme|in più|rimane\p{L}*|rest\p{L}*|quindi|entrambi|sconto|in tutto|compres[oaie]|inclus[oaie]|soma\p{L}*|falta\p{L}*|com|sem|incluíd\p{L}*|portanto|também|ou seja|desconto|ao todo)(?![\p{L}\p{M}])|%|[+×=÷]|合計|全部で|合わせ|残り|オーバー|税込|消費税|なので|込み|总共|總共|一共|合计|还剩|剩下|含税|所以|共/iu;
 /** "For two", "for the seven nights": so many times. */
 const FOR_SO_MANY_RE = new RegExp(String.raw`(?<![\p{L}\p{M}])(?:for|für|pour|para|per|por)[ \t]+(?:\p{L}{1,6}[ \t]+)?(?:both|(?!(?:an?|ein\p{L}*|un[aeo]?|uma?)(?!\p{L}))(?:${COUNT_WORDS})|\d{1,3})(?!\p{L}|[.,]?\d)`, "iu");
 const BOTH_RE = /(?<![\p{L}\p{M}])(?:both|couple|pair|two of|half|halves|twice|double|beide\p{L}*|hälfte|halb\p{L}*|doppelt\p{L}*|moitié|double|ambos|mitad|doble|entrambi|metà|doppio|metade|dobro)(?![\p{L}\p{M}])|半分|倍|一半|两/iu;
 
+export const isOfTime = (text: string): boolean => ONE_OF_MANY_RE.test(text);
 export const isTwice = (text: string): boolean => BOTH_RE.test(text);
 export const wayOfSaying = (sentence: string): "plain" | "one of many" | "several" =>
   SEVERAL_RE.test(sentence) || FOR_SO_MANY_RE.test(sentence) ? "several" : ONE_OF_MANY_RE.test(sentence) ? "one of many" : "plain";
@@ -37,6 +38,7 @@ const MOST_ADDED = 8;
 const MOST_ADDED_UNSAID = 5;
 const MOST_PAIRED = 12;
 const FEW = 6;
+const MOST_PAIRS = 400;
 
 /** Every sum of some of these. */
 function totalsOf(sums: readonly number[]): number[] {
@@ -48,6 +50,10 @@ function totalsOf(sums: readonly number[]): number[] {
   }
   return [...totals];
 }
+
+/** The same, each of them added or taken off. */
+const signedTotalsOf = (sums: readonly number[]): number[] =>
+  sums.reduce<number[]>((totals, one) => totals.flatMap((total) => [total, total + one, total - one]), [0]).filter((total) => total > 0);
 
 /** What stands below each other in the lines of a table, counted from the first field and from the last. */
 function columnsOf(rows: readonly (readonly number[])[]): number[][] {
@@ -80,6 +86,8 @@ export interface SumsToGoOn {
   readonly together: readonly (readonly number[])[];
   /** All sums of money of the text. */
   readonly all: readonly number[];
+  /** What they come to, with those that stand there twice. */
+  readonly total: number;
   readonly counts: readonly number[];
   /** Those that she names herself: "11 payments of 85". */
   readonly herCounts: readonly number[];
@@ -88,10 +96,43 @@ export interface SumsToGoOn {
   /** "Twice what was planned", "half of it". */
   readonly isDoubled: boolean;
   readonly way: ReturnType<typeof wayOfSaying>;
+  /** "A week", "per night", "over the year". */
+  readonly isOfTime: boolean;
 }
 
-/** Whether she can have worked that sum out of what is given. */
+/**
+ * Whether she can have worked that sum out of what is given. Where nearly every sum like it could be
+ * worked out as well, that says nothing.
+ */
 export function followsFromSums({ values }: Pick<SaidSum, "values">, given: SumsToGoOn): boolean {
+  if (!comesOf(values, given)) return false;
+  if (given.way === "several" || isSaidWith(values, given)) return true;
+  const [value = 0] = values;
+  const step = stepOf(value);
+  const like = LIKE_IT.map((times) => value + times * step).filter((one) => one > 0);
+  return like.filter((one) => comesOf([one], given)).length <= like.length * MOST_BY_CHANCE;
+}
+const LIKE_IT = [-12, -11, -9, -8, -7, -6, -4, -3, 3, 4, 6, 7, 8, 9, 11, 12];
+const MOST_BY_CHANCE = 0.34;
+/** 10 for 260, 1 for 95, 0.05 for 4.35 */
+function stepOf(value: number): number {
+  if (!Number.isInteger(value)) return Math.round(value * 100) % 5 === 0 ? 0.05 : 0.01;
+  let step = 1;
+  while (step * 10 < value && value % (step * 10) === 0) step *= 10;
+  return step;
+}
+
+/** "The 20 stalls at £10 make £200": she names herself what it comes of. */
+function isSaidWith(values: readonly number[], { near, said, his, herCounts, isAbout }: SumsToGoOn): boolean {
+  const spans = values.map((value) => spanOf(value, isAbout));
+  const is = (value: number): boolean => spans.some(([from, to]) => value >= from && value <= to);
+  const counts = herCounts.filter((count) => count !== 1);
+  if ([...near, ...said].some((one) => counts.some((count) => is(one * count) || is(one / count)))) return true;
+  if (his.length <= FEW && his.some((one) => [...near, ...said].some((other) => is(Math.abs(one - other)) || is(one + other)))) return true;
+  return is(added(near)) || (said.length <= FEW && signedTotalsOf(said).some(is)) || (near.length <= 2 && signedTotalsOf(near).some(is));
+}
+
+function comesOf(values: readonly number[], given: SumsToGoOn): boolean {
   const { rows, said, together, shares, isAbout, isDoubled, way } = given;
   const spans = values.map((value) => spanOf(value, isAbout));
   const is = (value: number): boolean => spans.some(([from, to]) => value >= from && value <= to);
@@ -102,7 +143,7 @@ export function followsFromSums({ values }: Pick<SaidSum, "values">, given: Sums
 
   const near = eachOnce([...given.near, ...said]);
   const all = eachOnce([...near, ...given.all]);
-  if (is(added(given.near)) || (way !== "plain" && is(added(given.all)))) return true;
+  if (is(added(given.near)) || (way !== "plain" && (is(given.total) || is(added(given.all))))) return true;
   const columns = columnsOf(rows);
   if (columns.some((column) => is(added(column)) || (way !== "plain" && runsOf(column).some(is)))) return true;
   if (near.length > MOST_SUMS || all.length > 5 * MOST_SUMS) return way !== "plain";
@@ -114,6 +155,8 @@ export function followsFromSums({ values }: Pick<SaidSum, "values">, given: Sums
   if (few?.some(is) || together.some(isOfTwoOf) || (said.length <= MOST_ADDED && totalsOf(said).some(is))) return true;
   if (near.length <= MOST_PAIRED ? isOfTwoOf(near) : columns.some(isOfTwoOf)) return true;
   if (given.his.length <= FEW && given.his.some((one) => all.some((other) => is(one - other) || is(other - one) || is(one + other)))) return true;
+  // "That is the 2,316.40 in the account plus the two cheques, less what is agreed."
+  if (said.length <= FEW && signedTotalsOf(said).some(is)) return true;
   // What the others leave of it.
   if (near.some((one) => few?.some((total) => is(one - total)))) return true;
   const counts = eachOnce([...given.counts, ...given.herCounts, ...(isDoubled ? [2] : [])]).filter((count) => count !== 1);
@@ -121,7 +164,7 @@ export function followsFromSums({ values }: Pick<SaidSum, "values">, given: Sums
   if (way === "plain") return false;
 
   // One of all that the text has.
-  if (all.some((one) => isShared(one) || isCounted(one, counts)) || near.some((one) => isCounted(one, COUNTS))) return true;
+  if (all.some((one) => isShared(one) || isCounted(one, counts)) || (given.isOfTime && near.some((one) => isCounted(one, COUNTS)))) return true;
   if (way === "one of many") return (few ?? []).some((total) => isCounted(total, counts));
 
   // Several steps.
@@ -130,7 +173,8 @@ export function followsFromSums({ values }: Pick<SaidSum, "values">, given: Sums
   if (counts.length > MOST_SUMS || (few === null && !hasCents)) return true;
   const times = near.flatMap((one) => counts.flatMap((count) => [one * count, one / count]));
   const pairs = [...near, ...times].flatMap((one) => near.flatMap((other) => (one === other ? [] : [one + other, Math.abs(one - other)])));
-  const steps = [...times, ...pairs, ...(few ?? [])];
+  const shared = pairs.length > MOST_PAIRS ? [] : pairs.flatMap((one) => counts.map((count) => one / count));
+  const steps = [...times, ...pairs, ...shared, ...(few ?? [])];
   if (steps.some((value) => is(value) || isShared(value)) || (few ?? []).some((total) => isCounted(total, counts))) return true;
   // With the tax, and without what is paid by then.
   return near.length <= FEW && shares.some((share) => steps.some((value) => near.some((paid) => is(value * (1 + share) - paid) || is(value * (1 - share) - paid))));
@@ -149,14 +193,14 @@ function spanOf(said: number, isAbout: boolean): [from: number, to: number] {
 }
 
 /** "1,685" where the line says 1,865, "3,600" where it says 3,400: one digit is another one, or two changed places. */
-export function isMisread(value: number, written: readonly number[]): boolean {
+export function isMisread(value: number, written: readonly number[], isSwapOnly = false): boolean {
   const said = digitsOf(value);
   return written.some((one) => {
     const there = digitsOf(one);
     if (there.length !== said.length || Number.isInteger(one) !== Number.isInteger(value)) return false;
     const off = [...said].flatMap((digit, at) => (digit === there[at] ? [] : [at]));
     const [first = 0, second = 0] = off;
-    return off.length === 1 || (off.length === 2 && second === first + 1 && said[first] === there[second] && said[second] === there[first]);
+    return (off.length === 1 && !isSwapOnly) || (off.length === 2 && second === first + 1 && said[first] === there[second] && said[second] === there[first]);
   });
 }
 const digitsOf = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(2));

@@ -33,6 +33,16 @@ export function weekdayBefore(sentence: string, said: string): number | null {
   return last > 0 && /^[,. \t]*(?:the|den|dem|der|le|el|il|dia|di)?[ \t]*$/iu.test(before.slice(last)) ? ends.indexOf(last) : null;
 }
 
+/** "The second Tuesday of March" */
+const NTHS: readonly (readonly [RegExp, number])[] = [
+  [/^(?:first|1st|erste|premier|primer|primo|prim|第[1一])/, 1],
+  [/^(?:second|2nd|zweite|deuxi|segundo|secondo|第[2二])/, 2],
+  [/^(?:third|3rd|dritte|troisi|tercer|terz|terceir|第[3三])/, 3],
+  [/^(?:fourth|4th|vierte|quatri|cuarto|quart|第[4四])/, 4],
+];
+const NTH_RE = /(?:(?<!\p{L})(?:first|1st|second|2nd|third|3rd|fourth|4th|(?:erste|zweite|dritte|vierte)[nmrs]?|premi[eè]re?|deuxième|troisième|quatrième|primer|segundo|tercer|cuarto|prim[oa]|secondo|terz[oa]|quart[oa]|primeir[oa]|terceir[oa])[ \t]+|第[1-4一二三四]个?)$/iu;
+const isNth = (date: Date, which: string): boolean => NTHS.every(([re, nth]) => !re.test(which) || Math.ceil(date.getDate() / 7) === nth);
+
 const MONTH_WORD = String.raw`(?:${ALL_MONTHS})(?!\p{L})`;
 const NEAR_BY = 14;
 /** The month that is set beside a weekday, as in "the first Saturday in March". */
@@ -96,11 +106,21 @@ const EDGE_OF_QUARTER_RE = /(?<!\p{L})(?:quarter|quartal\p{L}*|trimestre)(?!\p{L
 const QUARTER_ENDS: readonly string[] = ["1-1", "3-31", "4-1", "6-30", "7-1", "9-30", "10-1", "12-31"];
 /** Again and again: on the same day of each month, or on the same weekday. */
 const MONTHLY_RE = new RegExp(
-  `${words("(?:every|each|per|a|jede[nmrs]?|chaque|par|cada|al|ogni|por)[ \\t]+(?:month|monat|mois|mes|mese|mês)|monthly|monatlich\\p{L}*|mensuel\\p{L}*|mensual\\p{L}*|mensil\\p{L}*|mensal|mensais|mensalmente|instal\\p{L}*|raten").source}|毎月|每月`,
+  `${words("(?:every|each|per|a|jede[nmrs]?|chaque|par|cada|al|ogni|por)[ \\t]+(?:month|monat|mois|mes|mese|mês)|(?:of the|of each|of every) month|(?:des|jeden|im) monats?|du mois|del mese?|do mês|monthly|monatlich\\p{L}*|mensuel\\p{L}*|mensual\\p{L}*|mensil\\p{L}*|mensal|mensais|mensalmente|instal\\p{L}*|raten").source}|毎月|每月`,
   "iu",
 );
+/** "KW 9", "week 9", "weeks 4-6", "第9週" */
+const WEEK_RE = /(?<!\p{L})(?:kws?\.?|kalenderwochen?|(?:calendar )?weeks?|cw|semaines?|semanas?|settiman[ae]|wk\.?)[ \t]?(\d{1,2})(?!\d|[.,:/]\d|[ \t]?(?:[€$£¥₹%]|eur|pounds?|dollars?|francs?|chf|usd|gbp|hours?|times|days))(?:[ \t]?(?:-|–|bis|to|and|und|au|à|a|al|e|et|y)[ \t]?(?:kw[ \t]?)?(\d{1,2})(?!\d))?|第(\d{1,2})[周週]/giu;
+/** The week of the year that has its Thursday. */
+function weekOf(date: Date): number {
+  const thursday = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 3 - ((date.getDay() + 6) % 7));
+  return 1 + Math.floor(Math.round((thursday.getTime() - new Date(thursday.getFullYear(), 0, 1).getTime()) / DAY_MS) / 7);
+}
 const FORTNIGHTLY_RE =
   /(?<!\p{L})(?:bi-?weekly|fortnightly|every (?:two|2|other|second) weeks?|every fortnight|14-tägig|(?:alle|jede) (?:zwei|2|zweite) wochen?|toutes les (?:deux|2) semaines|cada (?:dos|2) semanas|quincenal\p{L}*|ogni (?:due|2) settimane|a cada (?:duas|2) semanas|quinzenal\p{L}*)(?!\p{L})|隔週|每两周|每隔一周/iu;
+/** "Next Tuesday", "this Friday": of a day about now. */
+const NEXT_WEEKDAY_RE = /(?<!\p{L})(?:next|this|coming|nächste[nrms]?|kommende[nrms]?|diese[nrms]?|prochain|próximo|este|prossim[oa]|quest[oa]|próxima|esta)(?!\p{L})|今度|来週|下周|这周/iu;
+const LAST_RE = /(?<!\p{L})(?:last|past|previous|ago|yesterday|letzte\p{L}*|vorige\p{L}*|vergangene\p{L}*|gestern|dernière?|passée?|hier|pasad[ao]|último|última|ayer|scors[ao]|ieri|passad[ao]|ontem)(?!\p{L})|先週|先月|昨日|上周|上週|昨天/iu;
 const WEEKLY_RE = new RegExp(`${words("(?:every|each|jede[nmrs]?|chaque|cada|ogni|tous les|todos los|tutti i|todas as)[ \\t]+\\p{L}+|weekly|wöchentlich|hebdomadaire|semanal\\p{L}*|settimanal\\p{L}*").source}|毎週|每周|每星期`, "iu");
 /** Up to and with that day, so from the next one on; or from it, so the last one before. */
 const UP_TO_RE = new RegExp(
@@ -131,6 +151,7 @@ export interface Step {
 export class DaysOfLine {
   readonly text: string;
   private held: readonly Step[] | undefined;
+  private weeksNamed: readonly number[] | undefined;
 
   /** `text` with its numbers in digits. */
   constructor(text: string) {
@@ -145,19 +166,43 @@ export class DaysOfLine {
   /** "By Friday" gives a day near by, "Thursday 21st January" only that one, "the first Monday in April" one of April. */
   fitsWeekday(date: Date, isNear: boolean): boolean {
     const { text } = this;
+    if (this.weeks.length > 0) return this.isInWeek(date);
     for (const { 0: named, index: at } of text.matchAll(WEEKDAYS[date.getDay()] ?? /$^/g)) {
       const after = text.slice(at + named.length, at + named.length + 24);
       const before = text.slice(Math.max(0, at - 8), at);
       if (WEEKLY_RE.test(text.slice(Math.max(0, at - 12), at + named.length))) return true;
       if (DAY_AFTER_RE.test(after) || DAY_BEFORE_RE.test(before)) continue;
       const month = OF_MONTH_RE.exec(after)?.[1];
+      const which = NTH_RE.exec(text.slice(Math.max(0, at - 14), at))?.[0].toLowerCase();
+      if (month !== undefined && which !== undefined && !isNth(date, which)) continue;
       if (month === undefined ? isNear : monthOf(month) === date.getMonth() + 1) return true;
     }
     return false;
   }
 
+  /** "KW 9" */
+  private get weeks(): readonly number[] {
+    this.weeksNamed ??= [...this.text.matchAll(WEEK_RE)].flatMap(([, first, last, sign]) => [first, last, sign].flatMap((week) => (week === undefined ? [] : [Number(week)])));
+    return this.weeksNamed;
+  }
+
+  /** "Monday of week 9", "weeks 4 to 6" */
+  isInWeek(date: Date): boolean {
+    const { weeks } = this;
+    if (weeks.length === 0) return false;
+    const week = weekOf(date);
+    const isOne = weeks.includes(week) || (weeks.length === 2 && week > (weeks[0] ?? 0) && week < (weeks[1] ?? 0));
+    const named = WEEKDAYS.flatMap((re, day) => ([...this.text.matchAll(re)].length > 0 ? [day] : []));
+    return isOne && (named.length === 0 || named.includes(date.getDay()) || (named.length > 1 && date.getDay() > Math.min(...named) && date.getDay() < Math.max(...named)));
+  }
+
   namesWeekday(date: Date): boolean {
     return [...this.text.matchAll(WEEKDAYS[date.getDay()] ?? /$^/g)].length > 0;
+  }
+
+  /** "Last Friday" */
+  get isPast(): boolean {
+    return LAST_RE.test(this.text);
   }
 
   get isFortnightly(): boolean {
@@ -248,6 +293,11 @@ export interface DaysToGoOn {
   readonly ends: readonly Day[];
   /** Every day that the text gives, for "on Friday" and "the weekend before". */
   readonly all: readonly Day[];
+  /** Where a weekday may be read from: the lines on that very thing. */
+  readonly onIt: readonly DaysOfLine[];
+  readonly today: Day;
+  /** Nothing says what it is about: only one step from a day of the text, or a weekday that comes next. */
+  readonly isOneStep: boolean;
   /** What she says around it. */
   readonly hers: DaysOfLine;
   /** Whether it goes on every two weeks. */
@@ -262,7 +312,7 @@ const isSameStep = (one: Step, other: Step): boolean => one.days === other.days 
 const eachOnce = (steps: readonly Step[]): Step[] => steps.filter((step, at) => steps.findIndex((other) => isSameStep(step, other)) === at);
 
 /** Whether she can have worked that date out of what is given. */
-export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSteps, from, ends, all: ofText, hers, isFortnightly, isMonthly }: DaysToGoOn): boolean {
+export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSteps, from, ends, all: ofText, hers, onIt, today, isFortnightly, isMonthly, isOneStep }: DaysToGoOn): boolean {
   const bases = [...new Map(from.map((day) => [keyOf(day), day])).values()];
   const times = bases.map((day) => asDate(day).getTime());
   const timesOfText = ofText.map((day) => asDate(day).getTime());
@@ -270,7 +320,7 @@ export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSt
   if (steps.length * bases.length > MOST_REACHED) return true;
   const once = steps.flatMap((step) => bases.flatMap((day) => reached(day, step)));
   const others = eachOnce([...nearSteps, ...allSteps.filter(({ months }) => months !== 0)]);
-  const isMany = others.length > MOST_STEPS || bases.length > MOST_BASES;
+  const isMany = isOneStep || others.length > MOST_STEPS || bases.length > MOST_BASES;
   const twice = isMany ? [] : steps.flatMap((step) => others.flatMap((other) => (isSameStep(step, other) ? [] : bases.flatMap((day) => reached(day, step)).flatMap((day) => reached(day, other)))));
   const all = [...once, ...twice];
   return date.days.some(([month, day]) => {
@@ -285,14 +335,23 @@ export function followsFromDays(date: SaidDate, { lines, steps: nearSteps, allSt
       const away = times.map((time) => Math.round((said.getTime() - time) / DAY_MS));
       const isWithin = (most: number): boolean => away.some((days) => Math.abs(days) <= most);
       const awayFromText = timesOfText.map((time) => Math.round((said.getTime() - time) / DAY_MS));
+      if (times.some((time) => Math.abs(said.getTime() - time) < 200 * DAY_MS) && lines.some((line) => line.isInWeek(said))) return true;
+      if (isOneStep) {
+        const isNextWeek = lines.some((line) => NEXT_WEEKDAY_RE.test(line.text));
+        return isNextWeek && [...times, ...timesOfText].some((time) => said.getTime() > time && said.getTime() - time < 8.5 * DAY_MS) && lines.some((line) => NEXT_WEEKDAY_RE.test(line.text) && line.fitsWeekday(said, true));
+      }
       if (isFortnightly && awayFromText.some((days) => days % 14 === 0)) return true;
       // "Off from Saturday to Sunday", of a week that the text gives from Monday to Friday.
       if ([0, 1, 6].includes(said.getDay()) && awayFromText.some((days) => Math.abs(days) <= 3) && hers.namesWeekday(said)) return true;
       if (ends.some((day) => Math.abs(said.getTime() - asDate(day).getTime()) < 1.5 * DAY_MS)) return true;
-      if (isWithin(2) && lines.some((line) => TODAY_RE.test(line.text))) return true;
-      if ([0, 6].includes(said.getDay()) && isWithin(NEAR_BY) && lines.some((line) => WEEKEND_RE.test(line.text))) return true;
-      const isNear = isWithin(steps.length > 0 ? 2 * NEAR_BY : NEAR_BY) || awayFromText.some((days) => Math.abs(days) <= NEAR_BY);
-      return lines.some((line) => line.fitsWeekday(said, isNear));
+      if (isWithin(2) && onIt.some((line) => TODAY_RE.test(line.text))) return true;
+      if ([0, 6].includes(said.getDay()) && isWithin(NEAR_BY) && onIt.some((line) => WEEKEND_RE.test(line.text))) return true;
+      const most = steps.length > 0 ? 2 * NEAR_BY : NEAR_BY;
+      const isNearText = awayFromText.some((days) => Math.abs(days) <= most);
+      // From today on. Before it only where a text without any date says "last Friday".
+      const fromToday = Math.round((said.getTime() - asDate(today).getTime()) / DAY_MS);
+      const isNearToday = (line: DaysOfLine): boolean => (fromToday >= 0 ? fromToday <= most : ofText.length === 0 && line.isPast && fromToday >= -most);
+      return onIt.some((line) => line.fitsWeekday(said, isNearText || isNearToday(line)));
     });
   });
 }

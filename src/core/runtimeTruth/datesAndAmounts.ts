@@ -99,7 +99,7 @@ export interface SaidSum {
 }
 
 /** "4万8千", "8万6500" */
-const HAN_SUM_RE = /(?<![\d.,])(\d{1,4}(?:\.\d+)?)万(?:(\d)千(\d{1,3})?|(\d{1,4}|\d,\d{3}))(?!\d)/g;
+const HAN_SUM_RE = /(?<![\d.,])(\d{1,4}(?:\.\d+)?)万(?:(\d)千(\d{1,3})?|(\d,\d{3}|\d{1,4}))(?!\d)/g;
 const hanSum = (_: string, tens = "0", thousands = "0", rest = "0", other = "0"): string =>
   String(Math.round(Number(tens) * 1e4 + Number(thousands) * 1e3 + Number(rest) + Number(other.replace(",", ""))));
 
@@ -200,8 +200,11 @@ const SINCE_1970_RE = /(?<![\d.])(1\d{9})(?:\d{3})?(?![\d.])/g;
 const YEAR_MONTH_RE = /(?<![\d./-])((?:19|20)\d\d)[-/.](\d{1,2})(?![\d./-])|(?<![\d./-])(\d{1,2})[-/.]((?:19|20)\d\d)(?!\d)|((?:19|20)\d\d)年(\d{1,2})月/g;
 /** "Thursday the 24th", "am 24.", "24日(木)": a day whose month stands elsewhere. "24." alone is the number of an item. */
 const DAY_ALONE_RE =
-  /(?<!\d)(\d{1,2})(?:st|nd|rd|th|日)(?!\p{L}\p{M})|(?<!\p{L})(?:am|den|dem|der|zum|vom|bis|seit)[ \t](\d{1,2})\.(?!\d)|(?<!\p{L})(?:(?:sun|mon|tue|wed|thu|fri|sat|sonn|diens|mitt|donn|frei|sams|lun|mar|mer|mié|jeu|jue|gio|ven|vie|sam|sáb|sab|dim|dom)\p{L}{0,8}|so|mo|di|mi|do|fr|sa)\.?,?[ \t](?:the |den |der |el |le )?(\d{1,2})(?![\d:])/giu;
+  /(?<!\d)(\d{1,2})(?:st|nd|rd|th|日(?![以間间後后前目分]|まで以))(?!\p{L}\p{M})|(?<!\p{L})(?:am|den|dem|der|zum|vom|bis|seit|the)[ \t](\d{1,2})\.(?!\d)|(?<!\p{L})(?:(?:sun|mon|tue|wed|thu|fri|sat|sonn|diens|mitt|donn|frei|sams|lun|mar|mer|mié|jeu|jue|gio|ven|vie|sam|sáb|sab|dim|dom)\p{L}{0,8}|so|mo|di|mi|do|fr|sa)\.?,?[ \t](?:the |den |der |el |le )?(\d{1,2})(?![\d:])/giu;
+/** "12 Yoga" below "March", "| 12 |" and the rows of a calendar. */
+const DAY_BELOW_MONTH_RE = /^[ \t>*•|-]*(?:(?:\p{L}{1,10}[.,]?[ \t|]+)?((?:\d{1,2}[ \t|,;]+){3,31}\d{0,2})|(\d{1,2})(?=[ \t|,;:.)]|$)(?![.,:/]\d))/gmu;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const AROUND_MS = 45 * DAY_MS;
 /** No year is given: any fits. */
 const ANY_YEAR = 0;
 
@@ -273,7 +276,7 @@ export class Given {
       while ((besideMonths[next]?.[1] ?? Number.POSITIVE_INFINITY) <= from) next += 1;
       if (from < (besideMonths[next]?.[0] ?? Number.POSITIVE_INFINITY)) this.daysAlone.add(Number(day));
     }
-    for (const [number] of text.matchAll(/(?<!\d)\d{1,2}(?!\d)/g)) this.whole.add(Number(number));
+    for (const [, inGrid, atStart] of text.matchAll(DAY_BELOW_MONTH_RE)) for (const [number] of (inGrid ?? atStart ?? "").matchAll(/\d+/g)) this.whole.add(Number(number));
     // "On 5 May 1500 people came."
     for (const [, number] of text.matchAll(/(?<![\d.,/:-]|\p{L}[.,]?[ \t])(\d{4})(?![\d/:-])/gu)) this.yearsAlone.add(Number(number));
   }
@@ -284,14 +287,21 @@ export class Given {
     this.years.set(key, (this.years.get(key) ?? new Set()).add(date.getFullYear()));
   }
 
-  hasDate({ year, days }: SaidDate): boolean {
+  hasDate({ year, days }: SaidDate, now?: Date): boolean {
     return days.some(([month, day]) => {
       const years = this.years.get(day === undefined ? `${month}` : `${month}-${day}`);
       if (years && (year === undefined || years.has(ANY_YEAR) || years.has(year) || this.yearsAlone.has(year))) return true;
       if (day === undefined || years) return false;
       // The month stands above its days, or the day has none beside it.
-      return (this.monthsAlone.has(month) && this.whole.has(day)) || this.daysAlone.has(day);
+      if (this.monthsAlone.has(month) && (this.whole.has(day) || this.daysAlone.has(day))) return true;
+      return this.daysAlone.has(day) && (now === undefined || this.isAround(now, { year: year ?? nearestYear(now, month, day), month, day }));
     });
+  }
+
+  /** "The 24th" is one of the months that the text speaks of, or of those about now. */
+  private isAround(now: Date, { year, month, day }: { readonly year: number; readonly month: number; readonly day: number }): boolean {
+    const time = new Date(year, month - 1, day).getTime();
+    return [now, ...this.dates(now).map((one) => new Date(one.year, one.month - 1, one.day))].some((one) => Math.abs(one.getTime() - time) <= AROUND_MS);
   }
 
   /** Each day that it gives; `now` says of which year one is that has none. */
@@ -332,7 +342,8 @@ export class Given {
 
   /** `isAbout`: she says that it is only about so much. */
   hasSum({ values }: Pick<SaidSum, "values">, isAbout = false): boolean {
-    return values.some((value) => this.values.some((given) => isSameSum(value, given, isAbout)));
+    // "About 3,200" is not about 3, though some write 3.2 so.
+    return values.some((value, at) => this.values.some((given) => (at === 0 ? isSameSum(value, given, isAbout) : value === given)));
   }
 }
 
