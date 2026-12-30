@@ -124,7 +124,6 @@ import {
   opensWith,
   PRE_RESTORE_PURPOSE,
   PRE_RESTORE_UNDER_DATA_KEY_SUFFIX,
-  preRestoreContext,
   PROFILE_BACKUP_ENC_MAGIC,
   PROFILE_BACKUP_MAGIC,
   readArchiveBounded,
@@ -137,6 +136,7 @@ import {
   writeAtomicPrivate,
   writeSealedPreRestoreCopy,
 } from "./profileBackup/cryptoAndFiles.ts";
+import { readPreRestoreBackupFile } from "./profileBackup/preRestoreCopies.ts";
 import {
   assertKeptAsSealedImpl,
   clearMixedRestoreWarningImpl,
@@ -214,6 +214,7 @@ export {
   PROFILE_BACKUP_MAGIC,
   RESTORE_JOURNAL_FILE,
 };
+export { readPreRestoreBackupFile };
 
 /**
  * Sealed listener and A2A state: the tokens an older version sealed apart from config.json
@@ -502,37 +503,6 @@ function plainFilesBesideTheirSealedForm(
     const sealedForm = LEGACY_PLAIN_STATE_FILES[file.name];
     return typeof sealedForm === "string" && names.has(sealedForm);
   });
-}
-
-/**
- * The bytes of `name` as they were before the restore that made `backupDir` (the
- * `backupSnapshotDir` a restore returns). Throws when the copy is missing, was changed, or
- * `encryptedStore` cannot open it.
- */
-export async function readPreRestoreBackupFile(
-  encryptedStore: EncryptedStore,
-  backupDir: string,
-  name: string,
-): Promise<Buffer> {
-  let raw: Buffer;
-  try {
-    raw = await readRegularFileBounded(
-      join(backupDir, `${name}${PRE_RESTORE_SEALED_SUFFIX}`),
-      MAX_SEALED_COPY_BYTES,
-      "pre-restore copy",
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    // Kept as it was by the restore, sealed with her data key, until the next start.
-    const kept = await readRegularFileBounded(
-      join(backupDir, `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}`),
-      MAX_SEALED_COPY_BYTES,
-      "pre-restore copy",
-    );
-    return encryptedStore.unseal(kept.toString("utf8"), name);
-  }
-  const sealer = localCopySealer(encryptedStore, PRE_RESTORE_PURPOSE, dirname(backupDir), false);
-  return sealer.unseal(raw.toString("utf8"), preRestoreContext(basename(backupDir), name));
 }
 
 /**

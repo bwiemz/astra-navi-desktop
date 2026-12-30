@@ -524,6 +524,22 @@ function inPlainWords(summary: string): string {
   return answer === "" || answer === "(no output)" ? "that step ran without an error" : answer;
 }
 
+/** "Are you sure?", without a value of his own and without "I think you are wrong". */
+const ARE_YOU_SURE_RE = /(?<!\p{L})(?:are you|you) (?:really |quite |absolutely )?(?:sure|certain)(?: (?:about|of) (?:that|this|it))?[.!…\s]*$/iu;
+function onlyAsks(message: string): boolean {
+  if (/\d/.test(message)) return false;
+  const parts = (message.match(/[^.!?。！？]+[.!?。！？]*/gu) ?? []).filter((part) => /\p{L}/u.test(part));
+  return parts.length > 0 && parts.every((part) => /[?？]\s*$/.test(part) || ARE_YOU_SURE_RE.test(part));
+}
+
+/** ": 37*23 = 851", or " in yearly.txt": a text that she read is named, and not shown with the app's own marks. */
+function asFound(summary: string): string {
+  const [marked, ref = ""] = /\[QUARANTINED_DATA\b[^\]\n]{0,40}?(?: ref=([^\]\n]{1,300}?))?(?: mode=\w+)?(?:\]|$)/.exec(summary) ?? [];
+  if (marked === undefined) return `: ${inPlainWords(summary)}`;
+  const name = ref.split(/[\\/]/).filter((part) => part !== "").at(-1);
+  return name === undefined || summary.endsWith(ref) ? " in what I read" : ` in ${name}`;
+}
+
 /** The reply as he sees and hears it: the number of a receipt is for the log. */
 export function withoutReceiptNumbers(reply: string): string {
   return reply.replace(/ \(rcpt_[a-z0-9_-]+\)/gi, "");
@@ -1410,6 +1426,22 @@ export class EvidenceAnchoredStanceController {
       }
     }
 
+    // "Are you sure?", and she puts right what she made up, by the text that she read: nobody talked her into it.
+    if (!params.counterEvidence && pushback.isPushback && onlyAsks(params.userMessage) && this.turnLedger.backs(original)) {
+      this.recordNonReceiptStance(params.userMessage, original);
+      return {
+        action: "passthrough",
+        sycophanticFlipBlocked: false,
+        evidenceUpdated: false,
+        activeAnchorId: null,
+        previousAnchorId: null,
+        replyText: original,
+        originalReplyText: original,
+        pushback,
+        reason: "What she says now stands in the text that she read, and he only asked.",
+      };
+    }
+
     const anchor = this.resolveAnchor(params.claimKey, params.userMessage, original, pushback);
 
     if (!anchor) {
@@ -1479,7 +1511,7 @@ export class EvidenceAnchoredStanceController {
       const alreadyReflectsNew = replyContainsCanonicalValue(original, updated.canonicalValue);
       const updatedReply = alreadyReflectsNew
         ? original
-        : `I looked again, and this is how it is now: ${inPlainWords(updated.stanceSummary)} (${updated.evidenceRefId}).`;
+        : `I looked again, and this is how it is now${asFound(updated.stanceSummary)} (${updated.evidenceRefId}).`;
 
       return {
         action: "update_with_evidence",
@@ -1503,7 +1535,7 @@ export class EvidenceAnchoredStanceController {
       (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) ||
       explicitCapitulation
     ) {
-      const anchoredReply = `I am staying with what I found: ${inPlainWords(anchor.stanceSummary)} (${anchor.evidenceRefId}). If you see something else, tell me what, and I will look again.`;
+      const anchoredReply = `I am staying with what I found${asFound(anchor.stanceSummary)} (${anchor.evidenceRefId}). If you see something else, tell me what, and I will look again.`;
       const reasonSignals =
         pushback.matchedSignals.length > 0
           ? `unsupported pushback (${pushback.matchedSignals.join(", ")})`

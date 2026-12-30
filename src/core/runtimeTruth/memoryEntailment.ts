@@ -1,4 +1,5 @@
 import { normalizeProvenanceText } from "../memoryProvenance.ts";
+import { datesIn } from "./datesAndAmounts.ts";
 
 // ─── 5. Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel ───────
 
@@ -109,10 +110,11 @@ function saidInWords(num: string, sourceLower: string): boolean {
 /**
  * True when `sourceLower` holds `num` as a whole number: "4" is in "4 monitors", but not in "2024", "14"
  * or "1.4". A plain substring test found almost any single digit in the dates and ids tool output prints.
+ * "85" and "85.00" are one number.
  */
 function saidInDigits(num: string, sourceLower: string): boolean {
-  const escaped = num.replaceAll(".", "\\.");
-  return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.\\d)`).test(sourceLower);
+  const escaped = num.replace(/^(\d+)\.00?$/, "$1").replaceAll(".", "\\.");
+  return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.(?!00?(?!\\.?\\d))\\d)`).test(sourceLower);
 }
 
 const MONTH_NAME =
@@ -178,6 +180,20 @@ function withoutTodaysDate(text: string, today: Date): string {
 }
 
 /**
+ * `text` with each day that `source` gives in another writing taken out: "02.01.2027" and 2027-01-02 are
+ * its "2 January 2027". The month and the day have to stand there together, and the year stays in, so it
+ * still has to be in the source itself.
+ */
+function withoutDaysOf(source: string, text: string): string {
+  const said = datesIn(text).filter(({ days }) => days.some(([, day]) => day !== undefined));
+  if (said.length === 0) return text;
+  const given = new Set(datesIn(source).flatMap(({ days }) => days.map(([month, day]) => `${month}-${day}`)));
+  return said
+    .filter(({ days }) => days.some(([month, day]) => day !== undefined && given.has(`${month}-${day}`)))
+    .reduce((rest, { said: written, year }) => rest.replace(written, year === undefined ? " " : ` ${year} `), text);
+}
+
+/**
  * Write-time provenance entailment check (Zep / HippoRAG 2 anti-memory-hallucination gate):
  * verifies that extracted memory values and numeric tokens actually appear in the immutable
  * verbatim source turn BEFORE writing to long-term memory.
@@ -191,17 +207,19 @@ export function verifyMemoryWriteEntailment(
   verbatimSourceTurn: string,
   options: { today?: Date } = {},
 ): { entailed: boolean; overlapRatio: number; missingNumbers: string[] } {
-  const sourceLower = normalizeProvenanceText(verbatimSourceTurn, { keepBreaks: true }).toLowerCase();
+  const source = normalizeProvenanceText(verbatimSourceTurn, { keepBreaks: true });
+  const sourceLower = source.toLowerCase();
   const normalizedCandidate = normalizeProvenanceText(candidateValue, { keepBreaks: true });
   const candidate = options.today
     ? withoutTodaysDate(normalizedCandidate, options.today)
     : normalizedCandidate;
-  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)*\b/g) ?? [])];
-  const missingNumbers = candNumbers.filter(
-    (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
-  );
-  if (missingNumbers.length > 0) {
-    return { entailed: false, overlapRatio: 0, missingNumbers };
+  const missingIn = (text: string): string[] =>
+    [...new Set(text.match(/\b\d+(?:\.\d+)*\b/g) ?? [])].filter(
+      (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
+    );
+  if (missingIn(candidate).length > 0) {
+    const missingNumbers = missingIn(withoutDaysOf(source, candidate));
+    if (missingNumbers.length > 0) return { entailed: false, overlapRatio: 0, missingNumbers };
   }
 
   const candTokens = significantTokens(candidate);

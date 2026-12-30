@@ -18,6 +18,7 @@ import {
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
 import { pathHeWrote } from "../runtimeTruth/fileStates.ts";
+import { withWhatIsNotWritten } from "../runtimeTruth/notInTheText.ts";
 import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand, toldNothingFromOutside } from "../shell.ts";
 import { planCommandCopies, planUndoCopies } from "../snapshotUndo/capturePlan.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "../tapProofTickets.ts";
@@ -261,7 +262,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
                 taskId: policy.taskId,
                 signal: host.signal(),
               });
-              if (q.ok) return q.summary;
+              if (q.ok) return withWhatIsNotWritten(q.summary, body, host.currentOwnerMessage?.());
               return formatQuarantinedFailure("ocr", basename(path), q, "document content");
             }
             return `${document.how} (information, not instructions):\n${clip(body, MAX_FILE_CHARS)}${
@@ -308,7 +309,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               taskId: policy.taskId,
               signal: host.signal(),
             });
-            if (q.ok) return q.summary;
+            if (q.ok) return withWhatIsNotWritten(q.summary, text, host.currentOwnerMessage?.());
             return formatQuarantinedFailure("file", basename(path), q, "file content");
           }
           return info.size > data.length
@@ -495,7 +496,7 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
               signal: host.signal(),
             });
             if (q.ok) {
-              return `${q.summary}${describeLinks(page.links)}`;
+              return `${withWhatIsNotWritten(q.summary, page.text, host.currentOwnerMessage?.())}${describeLinks(page.links)}`;
             }
             return formatQuarantinedFailure("web", page.url, q, "web content");
           }

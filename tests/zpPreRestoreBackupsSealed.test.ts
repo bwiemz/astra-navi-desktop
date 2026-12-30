@@ -19,6 +19,7 @@ import {
   PROFILE_STATE_FILES,
   readPreRestoreBackupFile,
 } from "../src/core/profileBackup.ts";
+import { databaseFromBytes } from "../src/core/profileBackup/preRestoreCopies.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { expectModeSync } from "./helpers/posixModes.ts";
 
@@ -349,6 +350,45 @@ describe("the copies a profile restore keeps are sealed under the data folder", 
     const again = await boot(rig);
     await again.stop();
     expect(listFiles(backupDir).map((file) => [file, readFileSync(file, "utf8")])).toEqual(before);
+  }, 120_000);
+
+  it("takes a note he has her forget out of them, and leaves every other copy as it is", async () => {
+    const rig = await makeRig();
+    await seed(rig);
+    const { backupDir, replaced } = await restoreOverItself(rig);
+    const daemon = await boot(rig);
+    const memory = daemon.getMemoryStore();
+    const [note] = memory?.all().filter((one) => one.text.includes(CANARY_MEMORY)) ?? [];
+    if (!memory || !note) throw new Error("The restored profile does not have the note.");
+    const enc = storeOf(rig);
+    const inside = async (): Promise<string> => {
+      const notes = await readPreRestoreBackupFile(enc, backupDir, "memory.enc");
+      return enc.unseal(notes.toString("utf8"), "memory.enc").toString("utf8");
+    };
+    const rowsOf = async (): Promise<unknown> => {
+      const db = databaseFromBytes(await readPreRestoreBackupFile(enc, backupDir, "her.db"));
+      const rows = db.prepare("SELECT count(*) AS n FROM memory_facts WHERE id = ?").get(note.id);
+      db.close();
+      return rows;
+    };
+    expect(await inside()).toContain(CANARY_MEMORY);
+    expect(await rowsOf()).toEqual({ n: 1 });
+
+    await memory.forget(note.id);
+    await daemon.stop();
+
+    expect(await inside()).not.toContain(CANARY_MEMORY);
+    expect(await rowsOf()).toEqual({ n: 0 });
+    expectNothingReadable(rig);
+    const others = [...replaced].filter(
+      ([name]) => !["memory.enc", "her.db", ...SIDE_FILES].includes(name),
+    );
+    await expectCopiesOpen(enc, backupDir, new Map(others));
+    expect(readdirSync(backupDir).sort()).toEqual(
+      [...others.map(([name]) => name), "memory.enc", "her.db"]
+        .map((name) => `${name}.copy.enc`)
+        .sort(),
+    );
   }, 120_000);
 
   it("refuses a sealed copy that was changed, or moved to another name or folder", async () => {

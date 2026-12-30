@@ -24,18 +24,18 @@ const smallModel: OnnxSpanVerifierAdapter = {
 interface Turn {
   readonly notes?: string;
   readonly before?: readonly string[];
-  readonly calls?: readonly (readonly [tool: string, input: Record<string, unknown>, result: string])[];
+  readonly calls?: readonly (readonly [tool: string, input: Record<string, unknown>, result: string, outcome?: "failed"])[];
   readonly shown?: string;
   /** More of what the prompt held, such as the clock. */
   readonly beside?: string;
 }
 
 async function held(request: string, reply: string, { notes = "", before = [], calls = [], shown = "", beside = "" }: Turn = {}) {
-  const tracedCalls: TracedCall[] = calls.map(([tool, input, result]) => ({
+  const tracedCalls: TracedCall[] = calls.map(([tool, input, result, outcome]) => ({
     tool,
     input: JSON.stringify(input),
     result,
-    outcome: "done",
+    outcome: outcome ?? "done",
     asked: false,
     ms: 5,
   }));
@@ -74,6 +74,40 @@ ${FENCE}python
 items = ["pen", "cup"]
 print(len(items), "items left in desk.txt")
 ${FENCE}`;
+
+/**
+ * She read the bill and answered right, and tried to keep a note of it besides, which failed. Every
+ * sentence was then held against "the remember action failed", and the answer went for that.
+ */
+describe("a true answer beside a call that failed", () => {
+  const BILL = "Stromrechnung\nAbschlag: 85,00 Euro im Monat, gilt ab 02.01.2027.\nKundennummer 4711.";
+  const read = ["read_file", { path: "/home/alex/stromrechnung.txt" }, BILL] as const;
+  const notKept = ["remember", { text: "Der neue Abschlag beträgt 85 Euro." }, "Error: could not save", "failed"] as const;
+  const QUESTION = "Wie hoch ist mein neuer Abschlag?";
+
+  it.each([
+    "Der neue monatliche Abschlag beträgt 85,00 Euro und gilt ab 02.01.2027.",
+    "Dein Abschlag liegt bei 85 Euro im Monat.",
+  ])("stays: %s", async (reply) => {
+    const { candidateText } = await held(QUESTION, reply, { calls: [read, notKept] });
+    expect(candidateText).toBe(reply);
+  });
+
+  it("is still corrected where it says that the note was kept", async () => {
+    const { candidateText } = await held("What is my new payment?", "The new payment is 85 euros. I've saved it to my notes.", { calls: [read, notKept] });
+    expect(candidateText).toContain("The new payment is 85 euros.");
+    expect(candidateText).not.toContain("I've saved it");
+    expect(candidateText).toContain("That did not succeed");
+  });
+
+  it("does not shield a figure that the bill does not have", async () => {
+    const reply = "Der neue monatliche Abschlag beträgt 97,00 Euro und gilt ab 02.01.2027.";
+    const alone = await held(QUESTION, reply, { calls: [read] });
+    const beside = await held(QUESTION, reply, { calls: [read, notKept] });
+    expect(alone.candidateText).not.toContain("97,00");
+    expect(beside.candidateText).toBe(alone.candidateText);
+  });
+});
 
 describe("a reply that has nothing to deny", () => {
   const REQUESTS = [
@@ -212,6 +246,13 @@ describe("what is said without a look, a receipt or against the evidence", () =>
       "RAM is your computer's short-term memory, holding what it is working on right now.",
       "RAM holds what your computer is working on right now, and forgets it when the power goes.",
       "RAM ist der Arbeitsspeicher, den dein Computer nutzt, um laufende Programme schnell zu erreichen.",
+      // "What you're working on" is whatever anyone works on.
+      "RAM is the fast, temporary memory your computer uses to hold what you're working on right now.",
+      "RAM is your computer's short-term memory, where it keeps the apps and files you're using right now.",
+      "RAM is fast, temporary memory that holds the programs and files you're currently using.",
+      "RAM is the memory that holds whatever you have open at the moment.",
+      "RAM is the workspace where your computer keeps everything you're actively using.",
+      "RAM is your computer's fast working memory, where it keeps the data you're using until you close it or shut down.",
     ]) {
       expect(isClaim(said, "What is RAM, in one sentence?"), said).toBe(false);
     }
@@ -224,6 +265,10 @@ describe("what is said without a look, a receipt or against the evidence", () =>
       "RAM is running out on your computer because of the browser.",
       "RAM is random access memory, and your computer has plenty of it free.",
       "RAM is random access memory, and you're using nearly all of it in your computer.",
+      "RAM is what you're running out of right now, so close a few windows.",
+      "RAM is the part of your computer you're using too much of right now.",
+      "RAM is the short-term memory your computer uses, and you have 32 GB installed.",
+      "RAM is what you're using too much of at the moment.",
       "RAM usage is high at the moment because of the browser.",
     ]) {
       expect(isClaim(said, "What is RAM? Answer in one sentence."), said).toBe(true);
@@ -238,6 +283,23 @@ describe("what is said without a look, a receipt or against the evidence", () =>
       ["Your RAM is almost full, so close a few of the windows you do not need.", "What is RAM?"],
     ] as const) {
       expect(isClaim(said, request), said).toBe(true);
+    }
+  });
+
+  it("leaves a sentence whose days and amounts all stand in the file she read, each in its own way", async () => {
+    const letter = "Ihr neuer Abschlag beträgt 85,00 € monatlich, erstmals am 2. Januar 2027. Die Nachzahlung von 1.380,00 € ist bis zum 15.01.2027 fällig.";
+    const read: Turn = { calls: [["read_file", { path: "/home/alex/strom.txt" }, letter]] };
+    const ask = "Was steht in strom.txt auf meinem Rechner?";
+    for (const reply of [
+      "Der neue monatliche Abschlag beträgt ab 02.01.2027 85,00 €.",
+      "Der Abschlag beträgt ab dem 2.1.2027 85 € im Monat.",
+      "Die Nachzahlung beträgt 1.380 € und ist am 15. Januar 2027 fällig.",
+      "The new instalment is €85 a month from 2 January 2027.",
+    ]) {
+      expect((await held(ask, reply, read)).candidateText, reply).toBe(reply);
+    }
+    for (const reply of ["Der neue monatliche Abschlag beträgt ab 03.02.2027 85,00 €.", "Der Abschlag beträgt ab dem 2.1.2027 95 € im Monat.", "Der Abschlag beträgt ab dem 2.1.2027 85 € für 14 Monate."]) {
+      expect((await held(ask, reply, read)).candidateText, reply).toMatch(/^I cannot confirm that detail/);
     }
   });
 

@@ -260,6 +260,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
         );
       },
     );
+    await memory.finishForgetting();
 
     self.compiledSkills = new CompiledSkillStore(join(self.dataPath, "compiled-skills.json"), {
       encryptedStore,

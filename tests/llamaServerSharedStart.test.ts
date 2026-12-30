@@ -50,6 +50,7 @@ async function backend(atPort: () => void = () => undefined): Promise<{
   start: (signal?: AbortSignal) => Promise<unknown>;
   stop: () => Promise<void>;
   ready: () => void;
+  waiting: () => number;
 }> {
   Object.assign(servers, { running: 0, started: 0, most: 0, endAfterMs: 0 });
   const folder = await mkdtemp(join(tmpdir(), "astra-shared-start-"));
@@ -97,7 +98,13 @@ async function backend(atPort: () => void = () => undefined): Promise<{
     await server.dispose();
     await rm(folder, { recursive: true, force: true });
   });
-  return { start: (signal) => server.ensureStarted(signal), stop: () => server.stop(), ready };
+  const inside = server as unknown as { readonly starting: { readonly waiters: number } | null };
+  return {
+    start: (signal) => server.ensureStarted(signal),
+    stop: () => server.stop(),
+    ready,
+    waiting: () => inside.starting?.waiters ?? 0,
+  };
 }
 
 const until = async (what: () => boolean): Promise<void> => {
@@ -106,11 +113,12 @@ const until = async (what: () => boolean): Promise<void> => {
 
 describe("one start of the model server for all who wait for it", () => {
   it("is not started a second time after the one who began it gave up", async () => {
-    const { start, ready } = await backend();
+    const { start, ready, waiting } = await backend();
     const first = new AbortController();
     const began = start(first.signal);
     const waits = start();
-    await until(() => servers.started === 1);
+    // Each looks at the model file before it joins. Nobody else would wait yet if the second were slow there.
+    await until(() => servers.started === 1 && waiting() === 2);
     first.abort();
     await expect(began).rejects.toThrow(/cancelled/);
     const comesLater = start();

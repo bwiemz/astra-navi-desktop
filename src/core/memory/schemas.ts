@@ -619,6 +619,23 @@ export interface LeftoverImport {
   edges: BiTemporalEdge[];
 }
 
+/** What a forget took out of her notes, for the copies a profile restore kept of them. */
+export interface ForgottenNotes {
+  readonly gone: readonly Memory[];
+  /**
+   * He had these notes forgotten themselves, not a message that some of them were made of: the
+   * same words under another id go as well, and what was set aside for one of them.
+   */
+  readonly outright?: boolean;
+  /** Notes in whose place another stands, by id: the same one as it is now, or what he typed. */
+  readonly now?: ReadonlyMap<string, Memory>;
+}
+
+export interface ForgetOptions {
+  /** She tidies up by herself: he did not ask for it, and a copy from before a restore keeps it. */
+  readonly byHerself?: boolean;
+}
+
 /** A set-aside note made current again in memory, with the rows its store copy still needs. */
 export interface ReopenedNote {
   memory: Memory;
@@ -736,6 +753,8 @@ export interface MemoryStoreContext {
   graphDb(): HerStore | null;
   persist(): Promise<void>;
   syncToStore(): void;
+  /** Before the notes are saved: what older copies of them are to lose too (`purgeBackups` does it). */
+  forgetInCopies(what: ForgottenNotes): Promise<void>;
   purgeBackups(): Promise<void>;
   releaseOrphanedHolds(): Promise<void>;
   save(input: SaveInput): Promise<{ memory: Memory; merged: boolean }>;
@@ -767,5 +786,5 @@ export interface MemoryStoreContext {
     options?: { at?: string },
   ): Promise<string[]>;
   holdConflictingGuess(input: SaveInput, conflictsWithId: string): Promise<Memory>;
-  forgetIds(ids: readonly string[]): Promise<number>;
+  forgetIds(ids: readonly string[], options?: ForgetOptions): Promise<number>;
 }

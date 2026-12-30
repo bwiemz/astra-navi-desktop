@@ -16,18 +16,17 @@ import {
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { KeyUnavailableError } from "./encryptedStore.ts";
 import {
-  opensAs,
-  PRE_RESTORE_PURPOSE,
-  PRE_RESTORE_UNDER_DATA_KEY_SUFFIX,
-} from "./profileBackup/cryptoAndFiles.ts";
-import { readPreRestoreBackupFile } from "./profileBackup.ts";
+  databaseFromBytes,
+  dropPreRestoreCopy,
+  openPreRestoreCopy,
+  preRestoreCopies,
+} from "./profileBackup/preRestoreCopies.ts";
 import {
   copiesSetAside,
   isTransientSealedReadError,
   openCopySetAside,
   RetryWhenFree,
 } from "./sealedFile.ts";
-import { PRE_RESTORE_SEALED_SUFFIX } from "./snapshotVault.ts";
 import type { HerStore } from "./store.ts";
 import { listPreMigrationBackups } from "./storeMigration.ts";
 import { EVERYTHING, type Erased, type WordsDropped, type WordsKept } from "./wordsKept.ts";
@@ -93,9 +92,8 @@ function bytesHold(bytes: Buffer, enc: EncryptedStore | null, erased: Erased): b
   if (bytes.subarray(0, SQLITE_MAGIC.length).toString("latin1") !== SQLITE_MAGIC) {
     return wordsInText(bytes.toString("utf8")).some((text) => erased.holds(text));
   }
-  const db = new DatabaseSync(":memory:");
+  const db = databaseFromBytes(bytes);
   try {
-    db.deserialize(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     return databaseHolds(db, enc, erased);
   } finally {
     db.close();
@@ -104,14 +102,6 @@ function bytesHold(bytes: Buffer, enc: EncryptedStore | null, erased: Erased): b
 
 /** The word of a file or table name under which the lists know it. */
 const stemOf = (name: string): string => name.replace(/\.enc$/, "");
-
-/** The file a copy in a restore's folder is of; null for anything else there. */
-function nameKeptOf(copy: string): string | null {
-  const suffix = [PRE_RESTORE_SEALED_SUFFIX, PRE_RESTORE_UNDER_DATA_KEY_SUFFIX].find((end) =>
-    copy.endsWith(end),
-  );
-  return suffix ? copy.slice(0, -suffix.length) : null;
-}
 
 async function namesIn(folder: string): Promise<string[]> {
   try {
@@ -147,7 +137,12 @@ export function olderCopies(
   store: () => EncryptedStore | null,
   fromTalkOnly = false,
 ): WordsKept {
-  type Copy = { file: string; of?: string; read: () => Promise<Buffer | null> };
+  type Copy = {
+    file: string;
+    of?: string;
+    read: () => Promise<Buffer | null>;
+    drop?: () => Promise<void>;
+  };
   const copies = async (enc: EncryptedStore | null): Promise<Copy[]> => {
     const names = await namesIn(dataDir);
     const found: Copy[] = listPreMigrationBackups(dataDir).map((name) => ({
@@ -174,53 +169,46 @@ export function olderCopies(
       }
     }
     if (!enc) return found;
-    for (const restore of await namesIn(join(dataDir, PRE_RESTORE_PURPOSE))) {
-      const folder = join(dataDir, PRE_RESTORE_PURPOSE, restore);
-      for (const kept of await namesIn(folder)) {
-        const name = nameKeptOf(kept);
-        if (name === null || !isErasedFile(name, fromTalkOnly)) continue;
-        found.push({
-          file: join(folder, kept),
-          of: name,
-          read: async () => {
-            const bytes = await readPreRestoreBackupFile(enc, folder, name);
-            // Kept as it was: a sealed file of hers is still sealed inside.
-            return name.endsWith(".enc") ? opensAs(enc, bytes, name) : bytes;
-          },
-        });
-      }
+    for (const copy of await preRestoreCopies(dataDir)) {
+      if (!isErasedFile(copy.name, fromTalkOnly)) continue;
+      found.push({
+        file: copy.file,
+        of: copy.name,
+        read: async () => (await openPreRestoreCopy(enc, copy))?.contents ?? null,
+        drop: () => dropPreRestoreCopy(copy),
+      });
     }
     return found;
   };
-  const holding = async (erased: Erased): Promise<{ gone: string[]; unopened: number }> => {
+  const holding = async (erased: Erased): Promise<{ gone: Copy[]; unopened: number }> => {
     // Older than any message there is a time for.
     if (erased.since !== undefined) return { gone: [], unopened: 0 };
     const enc = store();
-    const gone: string[] = [];
+    const gone: Copy[] = [];
     let unopened = 0;
-    for (const { file, of, read } of await copies(enc)) {
-      const notes = fromTalkOnly && of === NOTES_FILE;
-      let bytes: Buffer | null;
+    for (const copy of await copies(enc)) {
+      const notes = fromTalkOnly && copy.of === NOTES_FILE;
+      // Null for one that does not open: it may hold it.
+      let holds: boolean | null;
       try {
-        bytes = await read();
+        const bytes = await copy.read();
+        if (bytes === null) holds = null;
+        else if (notes) holds = LINE_OF_TALK.test(bytes.toString("utf8"));
+        else holds = bytesHold(bytes, enc, erased);
       } catch (error) {
         if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) throw error;
-        bytes = null;
+        holds = null;
       }
-      if (bytes === null) {
-        if (erased.everything && !notes) gone.push(file);
-        else unopened += 1;
-      } else if (notes ? LINE_OF_TALK.test(bytes.toString("utf8")) : bytesHold(bytes, enc, erased)) {
-        gone.push(file);
-      }
+      if (holds ?? (erased.everything && !notes)) gone.push(copy);
+      else if (holds === null) unopened += 1;
     }
     return { gone, unopened };
   };
   return {
-    find: async (erased) => (await holding(erased)).gone.map((file) => basename(file)),
+    find: async (erased) => (await holding(erased)).gone.map(({ file }) => basename(file)),
     drop: async (erased) => {
       const { gone, unopened } = await holding(erased);
-      for (const file of gone) await rm(file, { force: true });
+      for (const { file, drop } of gone) await (drop?.() ?? rm(file, { force: true }));
       return { dropped: gone.length, ...(unopened > 0 ? { unopened } : {}) };
     },
   };

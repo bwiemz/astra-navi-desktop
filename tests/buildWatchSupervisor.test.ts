@@ -662,6 +662,9 @@ describe("BuildWatchSupervisor", () => {
   it("reads an editor build through the real log watcher by default", async () => {
     const h = await harness({ deps: { watchEditorLogs: undefined, pollIntervalMs: 20 } });
     const orbit = await makeProject(h.root, "Orbit");
+    // A log as old as the checkout of the branch is taken for one of the branch before.
+    const minuteAgo = new Date(Date.now() - 60_000);
+    await utimes(join(orbit.projectDir, ".git", "HEAD"), minuteAgo, minuteAgo);
     await h.sup.start();
     const id = await startWatching(h, orbit);
 

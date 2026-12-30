@@ -440,6 +440,24 @@ export function issueRfc9901SdJwt(input: {
   };
 }
 
+/**
+ * What the clock, a digest or chance put in a presentation: "4829" turns up in it now and then
+ * without being his. Left out only where it stands, and only in the form it has there.
+ */
+const BY_CHANCE_IN_JWT =
+  /"(?:iat|exp)":\d{10}(?!\d)|"(?:sd_hash|x|y)":"[\w-]{43}"|"_sd":\[(?:"[\w-]{43}",?)*\]|"nonce":"[\w-]{8,}"|"sub":"did:key:astra:[0-9a-f]{24}"/g;
+const SALT_OF_DISCLOSURE = /^\["[\w-]{22}"/;
+/** 64 bytes, as both ES256 and EdDSA sign. */
+const SIGNATURE = /^[\w-]{86}$/;
+
+/** What can be read in a segment of a presentation. One that is not JSON is read as it stands, too. */
+function readableIn(segment: string): string {
+  const decoded = decodeBase64UrlStrict(segment)?.toString("utf8") ?? "";
+  if (decoded.startsWith("{")) return decoded.replace(BY_CHANCE_IN_JWT, "");
+  if (decoded.startsWith("[")) return decoded.replace(SALT_OF_DISCLOSURE, "[");
+  return `${segment}\n${decoded}`;
+}
+
 export function auditSdJwtWireLeakage(
   presentation: string,
   allClaims: Readonly<Record<string, unknown>>,
@@ -447,24 +465,10 @@ export function auditSdJwtWireLeakage(
 ): Rfc9901WireLeakAudit {
   const revealedSet = new Set(revealedClaimNames);
   const parts = presentation.split("~");
-  const decodedBlobs: string[] = [presentation];
-
-  const issuerSegs = (parts[0] ?? "").split(".");
-  for (let i = 0; i < 2; i += 1) {
-    const buf = decodeBase64UrlStrict(issuerSegs[i] ?? "");
-    if (buf) decodedBlobs.push(buf.toString("utf8"));
-  }
-  for (const disc of parts.slice(1, -1)) {
-    const buf = decodeBase64UrlStrict(disc);
-    if (buf) decodedBlobs.push(buf.toString("utf8"));
-  }
-  const kbSegs = (parts[parts.length - 1] ?? "").split(".");
-  for (let i = 0; i < 2; i += 1) {
-    const buf = decodeBase64UrlStrict(kbSegs[i] ?? "");
-    if (buf) decodedBlobs.push(buf.toString("utf8"));
-  }
-
-  const combined = decodedBlobs.join("\n");
+  const combined = parts
+    .flatMap((part) => part.split(".").filter((text, at) => at !== 2 || !SIGNATURE.test(text)))
+    .map(readableIn)
+    .join("\n");
   const revealedValueStrings = new Set<string>();
   for (const name of revealedSet) {
     const rv = allClaims[name];

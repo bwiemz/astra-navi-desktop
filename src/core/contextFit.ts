@@ -14,6 +14,7 @@ import {
   foldChatHistorySubTrajectories,
   foldWireSubTrajectories,
 } from "./contextFolding.ts";
+import { inPlaceOf, shortExchange } from "./lastExchange.ts";
 import { FilesLeftOut, takeFileList, type TalkFiles } from "./talkFiles.ts";
 
 /**
@@ -131,6 +132,28 @@ function shortenEarlierCall(call: ChatModelFunctionCall): boolean {
 }
 
 /**
+ * Where to cut `text` so that at most `most` stays: after a line, a sentence or a word, whichever
+ * of these the last fifth has. "costs 9" of "costs 920" is a figure nobody gave. After a figure
+ * comes what it counts, and "7." may be the number of a point or "am 2." half a date, so it
+ * does not end there if it can end before.
+ */
+function cleanCut(text: string, most: number): number {
+  const least = Math.floor(most * 0.8);
+  const line = text.lastIndexOf("\n", most);
+  if (line >= least) return line;
+  let word = -1;
+  let space = -1;
+  for (let at = most; at >= least && at > 0; at -= 1) {
+    const isSpace = text[at] === " ";
+    const isAfterFigure = /\d[.,:]?$/.test(text.slice(Math.max(0, at - 2), at));
+    if (text[at - 1] === "。" || (isSpace && !isAfterFigure && /[.!?]/.test(text[at - 1] ?? ""))) return at;
+    if (isSpace && !isAfterFigure && word === -1) word = at;
+    if (isSpace && space === -1) space = at;
+  }
+  return [word, space].find((at) => at !== -1) ?? most;
+}
+
+/**
  * The longest start of `text` that still fits, at least `LEAST_KEEP_CHARS`, found by halving.
  * `fitsWith` is told the text to try; the last text tried that fits is left in place.
  */
@@ -145,7 +168,7 @@ function cutToFit(text: string, fitsWith: (candidate: string) => boolean): void 
     if (fitsWith(keeping(middle))) low = middle;
     else high = middle - 1;
   }
-  fitsWith(keeping(low));
+  if (!fitsWith(keeping(cleanCut(text, low)))) fitsWith(keeping(low));
 }
 
 /**
@@ -202,6 +225,22 @@ export function fitChatHistory(
   while (lastUser() > first) {
     let end = first + 1;
     while (end < lastUser() && history[end]?.type !== "user") end += 1;
+    if (end === lastUser() && hasAnswer(history.slice(first, end))) {
+      // "How much is that together?" is on what she just answered. The text she read for it can go.
+      for (const call of history.slice(first, end).flatMap((item) => calls(item))) {
+        call.result = inPlaceOf(asText(call.result), call.name);
+      }
+      if (fits()) return list ? withNotice(first) : history;
+      const hers = history.slice(first, end).findLast((item) => item.type === "model");
+      const answer = hers?.response.findLastIndex((part) => typeof part === "string" && part.trim() !== "") ?? -1;
+      if (hers && answer !== -1) {
+        cutToFit(asText(hers.response[answer]), (candidate) => {
+          hers.response[answer] = candidate;
+          return fits();
+        });
+      }
+      if (fits()) return list ? withNotice(first) : history;
+    }
     history.splice(first, end - first);
     files = files.and(whole.slice(gone, gone + end - first));
     gone += end - first;
@@ -247,6 +286,9 @@ export function fitChatHistory(
   }
   return history;
 }
+
+const hasAnswer = (exchange: readonly ChatHistoryItem[]): boolean =>
+  exchange.some((item) => item.type === "model" && item.response.some((part) => typeof part === "string" && part.trim() !== ""));
 
 /** The strategy given to the local sessions, in place of the library's own. */
 const fitStrategy: NonNullable<LlamaChatSessionContextShiftOptions["strategy"]> = (request) => {
@@ -641,6 +683,8 @@ function filesInNotes(text: string): TalkFiles {
   return takeFileList(text.slice(text.indexOf("\n") + 1)).list;
 }
 
+const noticeTokens = (turns: number, list: string): number => estimateTextTokens(leftOutNotice(turns, list)) + 2;
+
 function textOf(message: WireContextMessage | undefined): string {
   return typeof message?.content === "string" ? message.content : "";
 }
@@ -846,6 +890,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
 
   let droppedMessages = 0;
   let shortenedMessages = 0;
+  /** 1 once only the last call of the exchange before this one is left. */
+  let shortTurns = 0;
   const lastExchangeStart = (): number => {
     for (let i = lastUserIdx() - 1; i > first; i -= 1) if (wire[i]?.role === "user") return i;
     return first;
@@ -928,6 +974,38 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
         if (tokens <= budget) break;
         const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
         if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
+        // "How much is that together?" is on what she just answered. The text she read for it can go.
+        // Room that is only kept free for his next words does not cost it either.
+        const short = shortExchange(wire.slice(first, curLastUser));
+        const ways = [
+          { exchange: short?.all ?? wire.slice(first, curLastUser), turns: 0, names: list },
+          ...(short?.last ? [withoutOldest().list, ""].map((names) => ({ exchange: short.last ?? [], turns: 1, names })) : []),
+        ];
+        const fitsSo = ({ exchange, turns, names }: (typeof ways)[number]): boolean => {
+          const notice = droppedTurns + turns > 0 ? noticeTokens(droppedTurns + turns, names) : 0;
+          return count([...wire.slice(0, first), ...exchange, ...wire.slice(curLastUser)], tools) + notice <= most;
+        };
+        let way = ways.find(fitsSo);
+        const [shortest] = ways.slice(-1);
+        const answer = way || !shortest ? -1 : shortest.exchange.findLastIndex((m) => m.role === "assistant" && textOf(m).trim() !== "");
+        // "Ten points with all it says on them": as much of a long answer as there is room for.
+        if (shortest && answer !== -1) {
+          cutToFit(textOf(shortest.exchange[answer]), (content) => {
+            const shorter = { ...shortest, exchange: shortest.exchange.map((m, at) => (at === answer ? { ...m, content } : m)) };
+            const isFitting = fitsSo(shorter);
+            if (isFitting) way = shorter;
+            return isFitting;
+          });
+        }
+        if (way) {
+          wire.splice(first, curLastUser - first, ...way.exchange);
+          list = way.names;
+          shortTurns = way.turns;
+          trimmed = true;
+          budget = most;
+          tokens = size();
+          break;
+        }
       }
       const instead = withoutOldest();
       const without =
@@ -958,8 +1036,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   }
   // What he says now goes before the names of old files.
   if (list && !fits()) list = "";
-  if (droppedTurns > 0) {
-    const notice = leftOutNotice(droppedTurns, list);
+  if (droppedTurns + shortTurns > 0) {
+    const notice = leftOutNotice(droppedTurns + shortTurns, list);
     list = "";
     const firstMsg = wire[first];
     if (firstMsg && firstMsg.role === "user") {

@@ -20,6 +20,7 @@ import { APPROVAL_BUDGET_PAUSE_MESSAGE } from "../riskRules.ts";
 import { saveOfferLine, shouldOfferSave } from "../savedTasks.ts";
 import { asksAfterEarlierFiles } from "../runtimeTruth/earlierFiles.ts";
 import { noteOfFailedLookUp } from "../runtimeTruth/failedLookUps.ts";
+import { noteOnWhatIsNotInTheText } from "../runtimeTruth/notInTheText.ts";
 import { withNote } from "../runtimeTruth/replyCut.ts";
 import { classifyError } from "../selfRepair/signature.ts";
 import {
@@ -254,12 +255,18 @@ export async function runFollowThroughAndRecoveriesPhase(
     ctx.honestNote ??
     (signal.aborted || isSaidLater || wrapUp || isNonCorrectionEvent || ctx.conformalAbstained
       ? null
-      : noteOfFailedLookUp(
+      : (noteOfFailedLookUp(
           [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
           brain.replyText,
           brain.requestOwnWords || ctx.effectiveMessageText,
           deps.config.value.language,
-        ));
+        ) ??
+        noteOnWhatIsNotInTheText(brain.replyText, {
+          history: deps.engine.getHistory(),
+          instructions: () => brain.instructions(ctx.activeLocality ?? undefined),
+          request: brain.requestOwnWords || ctx.effectiveMessageText,
+          language: deps.config.value.language,
+        })));
   if (honestNote !== null && !signal.aborted && !isSaidLater) {
     // Through her own stream, so that he hears what he sees.
     brain.moodStream.addToEnded(withNote(brain.replyText, honestNote).slice(brain.replyText.length));

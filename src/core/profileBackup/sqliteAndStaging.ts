@@ -73,10 +73,11 @@ export async function readConsolidatedHerDb(sourceDataDir: string): Promise<Buff
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  if (!walBytes) {
-    return dbBytes;
-  }
+  return walBytes ? await withWriteAheadLog(dbBytes, walBytes) : dbBytes;
+}
 
+/** The bytes of her database with what stands in its write-ahead log put into it. */
+export async function withWriteAheadLog(dbBytes: Buffer, walBytes: Buffer): Promise<Buffer> {
   const stageDir = await mkdtemp(join(tmpdir(), "astra-bkp-wal-"));
   let tmpDb: DatabaseSync | null = null;
   try {

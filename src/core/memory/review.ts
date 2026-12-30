@@ -25,6 +25,7 @@ import {
   SET_ASIDE_KEEP_MS,
   setAsideExpired,
   type BiTemporalEdge,
+  type ForgetOptions,
   type Memory,
   type MemoryKind,
   type MemoryStoreContext,
@@ -620,7 +621,7 @@ export async function purgeExpiredSetAsideMutation(
     )
     .map((m) => m.id);
   if (due.length === 0) return [];
-  await ctx.forgetIds(due);
+  await ctx.forgetIds(due, { byHerself: true });
   return due;
 }
 
@@ -729,7 +730,11 @@ export async function releaseOrphanedHoldsMutation(ctx: MemoryStoreContext): Pro
   if (changed) await ctx.persist();
 }
 
-export async function forgetMemoryMutation(ctx: MemoryStoreContext, id: string): Promise<boolean> {
+export async function forgetMemoryMutation(
+  ctx: MemoryStoreContext,
+  id: string,
+  { byHerself = false }: ForgetOptions = {},
+): Promise<boolean> {
   ctx.assertWritable();
   if (ctx.rules.some((r) => r.id === id)) {
     throw new MemoryContractError(
@@ -746,6 +751,7 @@ export async function forgetMemoryMutation(ctx: MemoryStoreContext, id: string):
   recordDreamingTombstonesInDb(ctx.db, forgotten, "owner-forgot");
   deleteFactsFromDb(ctx, dropped);
   dropFromReviews(ctx.memories, dropped);
+  if (!byHerself) await ctx.forgetInCopies({ gone: forgotten, outright: true });
   await ctx.releaseOrphanedHolds();
   await ctx.persist();
   await ctx.purgeBackups();
@@ -755,6 +761,7 @@ export async function forgetMemoryMutation(ctx: MemoryStoreContext, id: string):
 export async function forgetIdsMutation(
   ctx: MemoryStoreContext,
   ids: readonly string[],
+  { byHerself = false }: ForgetOptions = {},
 ): Promise<number> {
   ctx.assertWritable();
   if (ids.length === 0) return 0;
@@ -777,6 +784,7 @@ export async function forgetIdsMutation(
     recordDreamingTombstonesInDb(ctx.db, forgotten, "owner-forgot");
     deleteFactsFromDb(ctx, dropped);
     dropFromReviews(ctx.memories, dropped);
+    if (!byHerself) await ctx.forgetInCopies({ gone: forgotten, outright: true });
     await ctx.releaseOrphanedHolds();
     await ctx.persist();
     await ctx.purgeBackups();
@@ -971,6 +979,7 @@ export async function purgeForErasureCascadeMutation(
     removedMemories > 0 || purgeIds.length > 0 || purgedEdgeIds.length > 0 || ctx.unsaved;
   if (fileChanges) {
     dropFromReviews(ctx.memories, purgeIds);
+    await ctx.forgetInCopies({ gone: plan.matchedMemories });
     await ctx.persist();
   }
   const { gone, trimmed } = plan.turns;
@@ -1059,6 +1068,8 @@ export async function forgetCreatedSinceMutation(
   const changedIds: string[] = [];
   const unseenIds: string[] = [];
   const typedByHim: Memory[] = [];
+  /** What stands in the place of a note now, by its id. */
+  const now = new Map<string, Memory>();
   for (const mem of ctx.memories) {
     const steps = mem.kind === "skill" ? mem.points.length : 0;
     const { left, his } = withoutWhatWasMade(mem, cutoff, untilMs);
@@ -1069,6 +1080,7 @@ export async function forgetCreatedSinceMutation(
     else if (left === "less") changedIds.push(mem.id);
     else if (left === "unseen") unseenIds.push(mem.id);
     if (his) typedByHim.push(his);
+    if (his || left === "less") now.set(mem.id, his ?? mem);
   }
   if (removedIds.length + changedIds.length + unseenIds.length === 0) {
     // An earlier try took them out of memory and could not save that.
@@ -1082,6 +1094,8 @@ export async function forgetCreatedSinceMutation(
     ...restoreSetAsideByCut(ctx, drop, cutoff),
     ...restoreSupersededBy(ctx, drop),
   ];
+  for (const { memory } of reopened) now.set(memory.id, memory);
+  const gone = ctx.memories.filter((m) => drop.has(m.id));
   ctx.memories = [...ctx.memories.filter((m) => !drop.has(m.id)), ...typedByHim];
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
   dropFromReviews(ctx.memories, removedIds);
@@ -1091,6 +1105,7 @@ export async function forgetCreatedSinceMutation(
     changed: [...(ctx.unsavedForget?.changed ?? []), ...written],
     reopened: [...(ctx.unsavedForget?.reopened ?? []), ...reopened],
   };
+  await ctx.forgetInCopies({ gone, now });
   await saveForgotten(ctx);
   return [...removedIds, ...changedIds];
 }

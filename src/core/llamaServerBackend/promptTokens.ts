@@ -20,6 +20,8 @@ const AROUND_A_REQUEST = 32;
 const ASK_ABOVE_CHARS = 24;
 /** Texts remembered; a long conversation has a few hundred. */
 const MAX_TEXTS = 2_000;
+/** A tool list that is larger or smaller by no more than this, estimated, is as good as counted. */
+const NEAR_TOKENS = 1_000;
 /** Fixed parts remembered: the conversation's, and those of a few other kinds of request. */
 const MAX_BASES = 4;
 const ASK_AT_ONCE = 8;
@@ -35,6 +37,11 @@ export type CountText = (text: string, signal?: AbortSignal) => Promise<number |
 interface Base {
   readonly total: number;
   readonly messages: readonly WireMessage[];
+}
+
+/** One that it took, with what the instructions and the tools of it come to. */
+interface CountedBase extends Base {
+  readonly fixed: { readonly tokens: number; readonly estimated: number; readonly besides: number };
 }
 
 function digest(text: string): string {
@@ -83,7 +90,9 @@ function keyOf(message: WireMessage): string {
  */
 export class PromptTokens {
   private readonly ask: CountText;
-  private readonly bases = new Map<string, Base>();
+  private readonly bases = new Map<string, CountedBase>();
+  /** What was made out of a counted one for a tool list that differs a little; null for none. */
+  private readonly nearBases = new Map<string, Base | null>();
   private readonly texts = new Map<string, number>();
   /** Tokens per character of the long texts counted, by how they begin. */
   private readonly density = new Map<string, number>();
@@ -104,12 +113,18 @@ export class PromptTokens {
   note(messages: readonly WireMessage[], tools: readonly unknown[], total: number): boolean {
     // A picture or a recording is counted by the server alone, and is gone from the next request.
     if (total <= 0 || messages.some((message) => Array.isArray(message.content))) return false;
-    remember(this.bases, this.fixedKey(messages, tools), { total, messages }, MAX_BASES);
+    const key = this.fixedKey(messages, tools);
     const instructions = instructionsOf(messages);
-    const fixed = this.count(instructions, tools);
-    const besides = total - fixed;
-    if (tools.length > 0 && fixed > 0 && besides <= (this.fixedPart?.besides ?? Infinity)) {
-      this.fixedPart = { scale: fixed / estimateWireTokens(instructions, tools), besides };
+    const estimated = estimateWireTokens(instructions, tools);
+    const tokens = this.countFrom({ total, messages }, instructions);
+    const besides = total - tokens;
+    // The less stands besides them, the less can be off.
+    const before = this.bases.get(key)?.fixed;
+    const fixed = before && before.besides < besides ? before : { tokens, estimated, besides };
+    remember(this.bases, key, { total, messages, fixed }, MAX_BASES);
+    this.nearBases.clear();
+    if (tools.length > 0 && tokens > 0 && besides <= (this.fixedPart?.besides ?? Infinity)) {
+      this.fixedPart = { scale: tokens / estimated, besides };
     }
     return true;
   }
@@ -119,11 +134,15 @@ export class PromptTokens {
     for (const [key, { messages }] of this.bases) {
       if (messages.some((message) => [...textsOf(message)].some(holds))) this.bases.delete(key);
     }
+    this.nearBases.clear();
   }
 
   /** What a request comes to, as well as that is known. */
   count(messages: readonly WireMessage[], tools: readonly unknown[]): number {
-    const base = this.baseOf(messages, tools);
+    return this.countFrom(this.baseOf(messages, tools), messages);
+  }
+
+  private countFrom(base: Base, messages: readonly WireMessage[]): number {
     const { added, gone } = this.against(base, messages);
     const sum = (list: readonly WireMessage[]): number =>
       list.reduce((tokens, message) => tokens + this.messageTokens(message), 0);
@@ -134,6 +153,31 @@ export class PromptTokens {
   fixed(messages: readonly WireMessage[], tools: readonly unknown[]): number | null {
     if (!this.bases.has(this.fixedKey(messages, tools))) return null;
     return this.count(instructionsOf(messages), tools);
+  }
+
+  /**
+   * True once the server has counted these instructions and tools, or the same with a tool or two
+   * more or fewer: one more is on offer in the middle of a talk, which is no reason to cut it.
+   */
+  knows(messages: readonly WireMessage[], tools: readonly unknown[]): boolean {
+    const key = this.fixedKey(messages, tools);
+    return this.bases.has(key) || this.nearBaseOf(key, messages, tools) !== null;
+  }
+
+  private nearBaseOf(key: string, messages: readonly WireMessage[], tools: readonly unknown[]): Base | null {
+    const held = this.nearBases.get(key);
+    if (held !== undefined) return held;
+    const instructions = instructionsOf(messages);
+    const sameInstructions = key.slice(key.indexOf("\0"));
+    const estimated = tools.length > 0 ? estimateWireTokens(instructions, tools) : 0;
+    const [, near] =
+      [...this.bases].findLast(
+        ([one, base]) =>
+          tools.length > 0 && !one.startsWith("\0") && one.endsWith(sameInstructions) && Math.abs(base.fixed.estimated - estimated) <= NEAR_TOKENS,
+      ) ?? [];
+    const made = near ? { total: (estimated / near.fixed.estimated) * near.fixed.tokens, messages: instructions } : null;
+    remember(this.nearBases, key, made, MAX_BASES);
+    return made;
   }
 
   /**
@@ -213,7 +257,8 @@ export class PromptTokens {
 
   /** The last request with these instructions and tools; before one, what just those may come to. */
   private baseOf(messages: readonly WireMessage[], tools: readonly unknown[]): Base {
-    const known = this.bases.get(this.fixedKey(messages, tools));
+    const key = this.fixedKey(messages, tools);
+    const known = this.bases.get(key) ?? this.nearBaseOf(key, messages, tools);
     if (known) return known;
     const instructions = instructionsOf(messages);
     const scale = tools.length > 0 ? (this.fixedPart?.scale ?? 1) : 1;

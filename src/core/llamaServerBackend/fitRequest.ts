@@ -76,7 +76,7 @@ export async function fitRequest(
   const { contextTokens, replyTokens = DEFAULT_REPLY_TOKENS, spare = 0 } = limits;
   const counted =
     (await promptTokens.prepare(messages, tools, mostOfRequest(limits, false) - spare, signal)) &&
-    promptTokens.fixed(messages, tools) !== null;
+    promptTokens.knows(messages, tools);
   const most = mostOfRequest(limits, counted);
   const mostForTurn = counted
     ? Math.max(most, contextTokens - replyShare(limits, FOR_REPLY.beforeHisWordsAreCut))

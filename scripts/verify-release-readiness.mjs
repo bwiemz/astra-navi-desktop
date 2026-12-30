@@ -65,6 +65,8 @@ const IGNORED_SEALED_FILE_CONSTANTS = new Set([
   "manifest.enc",
   // Pre-restore backup copy suffix inside pre-restore-backups/.
   ".copy.enc",
+  // Stored beside those copies (`pre-restore-backups/`), only until a forget is through.
+  "forget-in-copies.enc",
 ]);
 
 /**

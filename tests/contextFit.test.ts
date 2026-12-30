@@ -284,11 +284,13 @@ describe("fitting a local conversation into the window when tools are on offer",
     expect(result).toBe(
       `${huge.slice(0, kept)}\n…[${huge.length - kept} more characters cut to fit the context window]`,
     );
-    // As much as fits: one character more would not.
+    // It ends with a whole line, and one line more would not fit.
+    expect(huge[kept]).toBe("\n");
+    const nextEnd = huge.indexOf("\n", kept + 1);
     const oneMore = structuredClone(fitted);
     const grown = callsIn(oneMore.at(-1))[0];
     if (grown)
-      grown.result = `${huge.slice(0, kept + 1)}\n…[${huge.length - kept - 1} more characters cut to fit the context window]`;
+      grown.result = `${huge.slice(0, nextEnd)}\n…[${huge.length - nextEnd} more characters cut to fit the context window]`;
     expect(tokens(oneMore, TOOLS)).toBeGreaterThan(maxTokensCount);
   });
 

@@ -461,6 +461,53 @@ describe("Phase v8.0 Track 2: W3C WebAuthn L3 prf + Hardware Presence Auth & RFC
           expect(wire).not.toContain(forbidden);
         }
 
+        // Digits that a digest, a key, a time, a salt or a signature has by chance are not his.
+        const [issued = "", shown = "", binding = ""] = wire.split("~");
+        const read = (part: string): Record<string, unknown> =>
+          JSON.parse(
+            Buffer.from(part.split(".")[1] ?? part, "base64url").toString("utf8"),
+          ) as Record<string, unknown>;
+        const { _sd: digests, cnf, iat, exp, sub } = read(issued);
+        const { x } = (cnf as { jwk: { x: string } }).jwk;
+        const { sd_hash: hash, nonce: once } = read(binding);
+        const byChance = {
+          digest: (digests as string[])[3]?.slice(7, 11),
+          key: x.slice(20, 24),
+          from: String(iat).slice(2, 6),
+          until: String(exp).slice(5, 9),
+          subject: String(sub).slice(-7, -3),
+          salt: String(read(shown)[0]).slice(4, 8),
+          hash: String(hash).slice(-4),
+          once: String(once).slice(0, 4),
+          signature: issued.slice(-30, -26),
+          signed: binding.slice(-4),
+          encoded: issued.slice(60, 64),
+        };
+        expect(auditSdJwtWireLeakage(wire, byChance, [])).toEqual({
+          clean: true,
+          leakedClaimNames: [],
+          leakedValues: [],
+        });
+        // The same digits are, wherever words of his can be.
+        const b64 = (value: unknown): string =>
+          Buffer.from(JSON.stringify(value)).toString("base64url");
+        const [head = "", , signature = ""] = issued.split(".");
+        const payload = read(issued);
+        for (const [where, leaking] of Object.entries({
+          "a disclosure": `${issued}~${b64(["c2FsdHNhbHRzYWx0c2FsdA", "pin", "7391"])}~${binding}`,
+          "beside the salt": `${issued}~${b64(["7391", "tier", "gold"])}~${binding}`,
+          "the issuer's part": `${head}.${b64({ ...payload, note: "of 7391" })}.${signature}~~${binding}`,
+          "a field that has a time": `${head}.${b64({ ...payload, iat: "7391" })}.${signature}~~${binding}`,
+          "a field that has a digest": `${head}.${b64({ ...payload, _sd: ["7391"] })}.${signature}~~${binding}`,
+          "the subject": `${head}.${b64({ ...payload, sub: "did:key:7391" })}.${signature}~~${binding}`,
+          "the header": `${b64({ alg: "ES256", kid: "7391" })}.${b64(payload)}.${signature}~~${binding}`,
+          "a part as it stands": `${issued}~7391~${binding}`,
+          "the place of a signature": `${head}.${b64(payload)}.7391~~${binding}`,
+        })) {
+          const audit = auditSdJwtWireLeakage(leaking, { ssn_last4: "7391" }, []);
+          expect(audit.leakedValues, where).toEqual(["ssn_last4"]);
+        }
+
         // Valid RFC 9901 verification passes
         const ok = verifyRfc9901SdJwt({
           presentation: wire,
