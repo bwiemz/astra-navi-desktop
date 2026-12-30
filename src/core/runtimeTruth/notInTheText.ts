@@ -610,6 +610,11 @@ function heldBy(history: readonly ChatHistoryItem[]): { readonly read: string[];
   return { read, rest, isReadNow, before: his.length > 1 ? before.join("\n") : "" };
 }
 
+/** The files and pages she read for his last messages. */
+export function readLately(history: readonly ChatHistoryItem[]): string {
+  return heldBy(history).read.join("\n");
+}
+
 /** The sentence below an answer that gives a date or a sum which what she read does not have. */
 export function noteOnWhatIsNotInTheText(
   reply: string,

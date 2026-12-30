@@ -545,7 +545,7 @@ export function synthesizeCompletionFromReceipts(
 
   const unverifiedStatements: string[] = [];
   if (failedSummary) {
-    unverifiedStatements.push(whatFailed(failedReceipts, lines));
+    unverifiedStatements.push(whatFailed(failedReceipts, lines, true));
   }
   if (options.unverifiedClaims && options.unverifiedClaims.length > 0) {
     for (const claim of options.unverifiedClaims) {

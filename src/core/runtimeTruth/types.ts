@@ -317,6 +317,9 @@ export interface GuardLines {
   declined: string;
   /** A rule of his or of hers stopped all that did not run. */
   refused: string;
+  /** The same two after a line on what was done, so that it is not what the "no" seems to be about. */
+  declinedRest: string;
+  refusedRest: string;
   /** Every receipt was a dry-run simulation. */
   dryRunOnly: string;
   /** Tools ran, but none of them backs what she said. */

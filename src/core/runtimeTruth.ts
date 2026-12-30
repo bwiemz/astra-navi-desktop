@@ -201,7 +201,10 @@ export interface SpanCheckOptions {
   shownBefore?: string;
   /** The files of the talk before this turn. */
   earlierFiles?: TalkFiles;
-  /** What the calls that worked brought her to read. Asked for only when a sentence is about to go. */
+  /**
+   * What the calls that worked brought her to read, and without a call what she read for his last
+   * messages. Asked for only when a sentence is about to go.
+   */
   read?: () => string;
 }
 
@@ -872,6 +875,8 @@ export class CpuSpanVerifier {
         if (said === "told") continue;
         isDeniedByWhatSheRead = said === "denied" && item.kind !== "action_claim";
       }
+      // Nothing said just now speaks of it: what the small model denied it by is on something else.
+      if (flagged && receipts.length === 0 && mayDeny?.lines === "" && (await whatSheRead.says(trimmedSent)) === "told") continue;
       if (flagged) {
         const detail =
           typeof scored.contradiction === "number"

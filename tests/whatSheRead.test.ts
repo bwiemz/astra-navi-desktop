@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildToolReceiptsFromCalls, CpuSpanVerifier, type OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
+import { buildToolReceiptsFromCalls, CpuSpanVerifier, synthesizeCompletionFromReceipts, type OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
 import { WhatSheRead, whatWasRead } from "../src/core/runtimeTruth/whatSheRead.ts";
-import { verifyHeldStreamCandidate } from "../src/core/streamTruthGate.ts";
+import { FORM_SPOKEN, FORM_TYPED } from "../src/core/persona.ts";
+import { readLately } from "../src/core/runtimeTruth/notInTheText.ts";
+import { buildStreamTruthEvidence, verifyEmittedStreamTail, verifyHeldStreamCandidate } from "../src/core/streamTruthGate.ts";
 import { clipForTrace, type TracedCall } from "../src/core/trace.ts";
 
 /**
@@ -128,5 +130,92 @@ describe("the texts the calls brought", () => {
     const began = performance.now();
     await read.says(`The crane was removed, ${"so you could go there, ".repeat(400)}or not.`);
     expect(performance.now() - began).toBeLessThan(2_000);
+  });
+});
+
+/** Asked again about a file, she answered from the talk, and the answer was held against the app's own notes to her. */
+describe("a later answer on what she read, without a call", () => {
+  const NEWS = "Rowing club news\nThe boathouse is closed from Dec 20 to Jan 6.\nThe boat Heron was repaired.\nThe yearly fee of 60 euros is due by Jan 31.";
+  const TOLD = "The file shows that the boathouse is closed from Dec 20 to Jan 6, and the yearly fee of 60 euros is due by Jan 31.";
+  const talk = [
+    { type: "user" as const, text: `Read ~/clubnews.txt.\n${FORM_TYPED}` },
+    { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: { path: "~/clubnews.txt" }, result: NEWS }, "It is the news of the rowing club."] },
+    { type: "user" as const, text: "What is in clubnews.txt?" },
+  ];
+  /** Denies all that is not in the text word for word, as the real model did with a text on something else. */
+  const strict: OnnxSpanVerifierAdapter = {
+    id: "denies-what-is-not-there",
+    scoreEntailment: async (claim, premise) => {
+      const scored = await model.scoreEntailment(claim, premise);
+      return scored.score >= 0.5 ? scored : { entailed: false, score: 0, contradiction: 0.85 };
+    },
+  };
+  const later = async (reply: string, readBefore: () => string, evidenceText = "What is in clubnews.txt?\nPlease be quick."): Promise<string> => {
+    const { candidateText } = await verifyHeldStreamCandidate({
+      candidateText: reply,
+      preFlushVerifier: new CpuSpanVerifier({ onnxAdapter: strict }),
+      activeOnnxVerifier: strict,
+      tracedCalls: [],
+      turnReceipts: [],
+      priorReadReceipts: [],
+      evidenceText,
+      readBefore,
+      userMessage: "What is in clubnews.txt?",
+      hisMessages: ["What is in clubnews.txt?"],
+      language: "en",
+      hadPreToolText: false,
+      existingReplyText: "",
+    });
+    return candidateText;
+  };
+
+  it("is not held against the lines that tell her how to answer", () => {
+    const evidence = buildStreamTruthEvidence({
+      baseTurnEvidence: `What is in it?\n${FORM_TYPED}\n${FORM_SPOKEN}\n[tone] User's voice sounded hurried — answer briskly.\n[rapport] You two know each other well.\nThe fee is 60 euros.`,
+      userMessage: "What is in it?",
+    });
+    expect(evidence).toBe("What is in it?\nThe fee is 60 euros.");
+  });
+
+  it("stays when the text she read before says so, and goes when nothing does", async () => {
+    expect(await later(TOLD, () => readLately(talk))).toBe(TOLD);
+    expect(await later(TOLD, () => "")).toBe("I cannot confirm that detail, so please do not rely on it.");
+    expect(await later(TOLD.replace("60", "80"), () => readLately(talk))).toContain("cannot confirm");
+  });
+
+  it("goes by what he says now where that speaks of the same", async () => {
+    const now = "What is in clubnews.txt?\nMy yearly fee is 75 euros now, due by Jan 31.";
+    expect(await later(TOLD, () => readLately(talk), now)).toContain("cannot confirm");
+  });
+
+  it("reads the text only for a sentence that would go, also when the words are out already", async () => {
+    let asked = 0;
+    const readBefore = (): string => ((asked += 1), readLately(talk));
+    expect(await later("Good morning, Captain.", readBefore)).toBe("Good morning, Captain.");
+    expect(asked).toBe(0);
+    const out = { replyText: TOLD, preFlushVerifier: new CpuSpanVerifier({ onnxAdapter: strict }), activeOnnxVerifier: strict, priorReadReceipts: [], evidenceText: "Please be quick.", request: "What is in clubnews.txt?" };
+    expect((await verifyEmittedStreamTail({ ...out, readBefore })).preFlushGuarded).toBe(false);
+    expect(asked).toBe(1);
+    expect((await verifyEmittedStreamTail(out)).preFlushGuarded).toBe(true);
+  });
+
+  it("has nothing of a read that failed, or that is long ago", () => {
+    expect(readLately(talk)).toContain("yearly fee");
+    const failed = [...talk.slice(0, 1), { type: "model" as const, response: [{ type: "functionCall" as const, name: "read_file", params: {}, result: "The user said no." }] }];
+    expect(readLately(failed)).toBe("");
+    const others = Array.from({ length: 3 }, (_, at) => ({ type: "user" as const, text: `Something else ${at}` }));
+    expect(readLately([...talk.slice(0, 2), ...others])).toBe("");
+  });
+});
+
+describe("his no to one of several steps", () => {
+  it("does not sound as if it had been to the one that was done", async () => {
+    const reply = "The shop is closed on Monday. The summary is saved in summary.txt.";
+    const said = await shown(reply, [READ, NOT_SAVED], `${SHOP}, and save a summary.`);
+    expect(said).not.toContain("is saved in");
+    expect(said).not.toContain("You said no to that");
+    const { text } = synthesizeCompletionFromReceipts(buildToolReceiptsFromCalls([READ, NOT_SAVED]));
+    expect(text).toMatch(/^What I did: read .*opening\.txt\. You said no to the rest, so I did not do it\.$/);
+    expect(synthesizeCompletionFromReceipts(buildToolReceiptsFromCalls([NOT_SAVED])).text).toBe("You said no to that, so I did not do it.");
   });
 });
