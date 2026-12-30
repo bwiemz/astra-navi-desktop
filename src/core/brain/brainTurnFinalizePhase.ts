@@ -920,7 +920,7 @@ export function cleanupTurnFinallyPhase(
   brain.currentTurnIsEvent = false;
   brain.conformalEvaluatedInTurn = false;
   brain.activeTurnApprovalBudgetPaused = false;
-  brain.turnEphemeralToolOutputs.length = 0;
+  if (!brain.backlog.some((waiting) => waiting.correction === true)) brain.turnEphemeralToolOutputs.length = 0;
   brain.turnProbeClient = null;
   if (brain.moodStream.isHoldingForVerification() || brain.moodStream.isSentenceGateArmed()) {
     brain.moodStream.discardHold();

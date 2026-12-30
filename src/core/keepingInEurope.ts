@@ -53,22 +53,48 @@ const KEPT_FR = "notée?s?|retenue?s?|mémorisée?s?|enregistrée?s?";
 const KEPT_ES = "anotad[oa]s?|apuntad[oa]s?|guardad[oa]s?|memorizad[oa]s?|registrad[oa]s?";
 const KEEPS_ES = "anoto|apunto|guardo|memorizo|anotaré|apuntaré|guardaré|memorizaré|recordaré";
 
+/** She is asked to speak of herself by name: "Astra merkt sich das" is the more common form. */
+const ASTRA = String.raw`astra(?:\s+navi)?`;
+const IT_DE = "(?:es|das|dies)";
+/** "Ich habe es notiert, falls du es brauchst": it is done, whatever comes after it. */
+const SAYS_IT_IS_DONE: RegExp = anyOf(
+  word(String.raw`hab(?:e|['’]?s)?\s+(?:ich\s+|es\s+|das\s+|mir\s+)?${FEW}(?<!\p{L})(?:${KEPT_DE})`),
+  word(String.raw`${ASTRA}\s+hat\b${FEW}(?<!\p{L})(?:${KEPT_DE})`),
+  word(String.raw`hat\s+(?:(?:sich|${IT_DE})\s+)?${ASTRA}\b${FEW}(?<!\p{L})(?:${KEPT_DE})`),
+  word(String.raw`j['’]ai\s+(?:bien\s+|tout\s+)?(?:${KEPT_FR})`),
+  word(String.raw`je\s+(?:l['’]ai|les\s+ai)\s+(?:bien\s+)?(?:${KEPT_FR})`),
+  word(String.raw`${ASTRA}\s+(?:l['’]a|les\s+a|a)\s+(?:bien\s+|tout\s+)?(?:${KEPT_FR})`),
+  word(String.raw`(?:he|(?:${ASTRA}|lo|la|los|las)\s+ha)\s+(?:bien\s+)?(?:${KEPT_ES})`),
+);
+
 const SAYS: RegExp = anyOf(
   word(String.raw`merke?\s+(?:ich\s+)?(?:(?:es|das|dies|sie|ihn)\s+)?mir`),
   word(String.raw`ich\s+notiere|notiere\s+ich`),
-  word(String.raw`hab(?:e|['’]?s)?\s+(?:ich\s+|es\s+|das\s+|mir\s+)?${FEW}(?<!\p{L})(?:${KEPT_DE})`),
+  word(String.raw`${ASTRA}\s+merkt\s+(?:${IT_DE}\s+)?sich|merkt\s+(?:(?:sich|${IT_DE})\s+){0,2}${ASTRA}`),
+  word(String.raw`${ASTRA}\s+(?:notiert|vermerkt|speichert|behält)\s+(?:sich\s+)?(?:${IT_DE}|dir|deine?n?)`),
+  word(String.raw`${ASTRA}\s+hält\s+${IT_DE}\b${FEW}(?<!\p{L})fest`),
+  word(String.raw`${ASTRA}\s+wird\b${FEW}\b(?:merken|notieren|speichern|behalten|festhalten)`),
   word(String.raw`werde?\b${FEW}\b(?:merken|notieren|speichern|behalten|festhalten)`),
   word(String.raw`(?:ist|sind|wurde|wird)\s+(?:jetzt\s+|nun\s+|hiermit\s+)?(?:${KEPT_DE})`),
   String.raw`^\W*${word(KEPT_DE)}`,
   word(String.raw`je\s+(?:l['’]|le\s+|la\s+|les\s+)?(?:retiens|note|mémorise|retiendrai|noterai)`),
-  word(String.raw`j['’]ai\s+(?:bien\s+|tout\s+)?(?:${KEPT_FR})`),
-  word(String.raw`je\s+(?:l['’]ai|les\s+ai)\s+(?:bien\s+)?(?:${KEPT_FR})`),
+  word(String.raw`${ASTRA}\s+(?:l['’]|le\s+|la\s+|les\s+)(?:retient|note|mémorise|enregistre)`),
+  word(String.raw`${ASTRA}\s+(?:retient|note|mémorise|enregistre)\s+(?:bien\s+)?(?:ça|cela|ceci|que|ton|ta|tes|votre|vos)`),
+  word(String.raw`${ASTRA}\s+(?:l['’]|le\s+|la\s+|les\s+)?(?:retiendra|notera|mémorisera)`),
+  word(String.raw`${ASTRA}\s+s['’]en\s+souviendra`),
+  word(String.raw`${ASTRA}\s+va\s+(?:le\s+|la\s+|s['’]en\s+|bien\s+)?(?:retenir|noter|mémoriser|souvenir)`),
+  word(String.raw`(?:je\s+prends|${ASTRA}\s+prend)\s+(?:bonne\s+|bien\s+)?note`),
   word(String.raw`je\s+m['’]en\s+souviendrai`),
   word(String.raw`je\s+vais\s+(?:le\s+|la\s+|m['’]en\s+|bien\s+)?(?:retenir|noter|mémoriser|souvenir)`),
   word(String.raw`c['’]est\s+(?:bien\s+)?(?:${KEPT_FR})`),
   String.raw`^\W*(?:bien\s+)?${word(KEPT_FR)}`,
   word(String.raw`(?:lo|la|los|las|esto|eso)\s+(?:${KEEPS_ES})`),
-  word(String.raw`(?:he|queda|quedó|está)\s+(?:bien\s+)?(?:${KEPT_ES})`),
+  word(String.raw`${ASTRA}\s+(?:lo|la|los|las|esto|eso)\s+(?:anota|apunta|guarda|memoriza|recuerda)`),
+  word(String.raw`${ASTRA}\s+(?:anota|apunta|guarda|memoriza)\s+(?:esto|eso|que|tu|tus)`),
+  word(String.raw`${ASTRA}\s+(?:lo\s+|la\s+)?(?:anotará|apuntará|guardará|memorizará|recordará)`),
+  word(String.raw`${ASTRA}\s+va\s+a\s+(?:recordar|anotar|apuntar|guardar|memorizar)(?:lo|la)?`),
+  word(String.raw`(?:tomo|${ASTRA}\s+toma)\s+(?:buena\s+)?nota`),
+  word(String.raw`(?:queda|quedó|está)\s+(?:bien\s+)?(?:${KEPT_ES})`),
   word(String.raw`voy\s+a\s+(?:recordar|anotar|apuntar|guardar|memorizar)(?:lo|la)?`),
   String.raw`^\W*${word(KEPT_ES)}`,
 );
@@ -94,10 +120,12 @@ export function asksToKeepInEurope(sentence: string): boolean {
 
 /** Whether a sentence of hers says that she kept it, or will. */
 export function saysSheKeptInEurope(sentence: string): boolean {
-  return (
-    !/\?\s*$/.test(sentence) &&
-    !ONLY_IF.test(sentence) &&
-    !ELSEWHERE.test(sentence) &&
-    sentence.split(CLAUSES).some((clause) => SAYS.test(clause) && !NOT_DONE.test(clause))
-  );
+  if (/\?\s*$/.test(sentence) || ELSEWHERE.test(sentence)) return false;
+  const clauses = sentence.split(CLAUSES);
+  const firstIf = clauses.findIndex((clause) => ONLY_IF.test(clause));
+  return clauses.some((clause, at) => {
+    if (NOT_DONE.test(clause)) return false;
+    if (SAYS_IT_IS_DONE.test(clause)) return firstIf === -1 || at < firstIf;
+    return firstIf === -1 && SAYS.test(clause);
+  });
 }

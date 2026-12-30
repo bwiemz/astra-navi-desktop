@@ -1657,6 +1657,13 @@ export function describeRecalled(recalled: readonly Recalled[], userAddress?: st
     .join("\n");
 }
 
+/**
+ * After the notes to a plain question. It said "Saved note already answers this": to a question none
+ * of them answered, she replied from notes that had only a word in common with it.
+ */
+export const ANSWER_FROM_NOTES =
+  "(If a saved note above answers this, reply directly from it without running commands.)";
+
 const PURE_FACT_QUESTION_RE = /(?:\?\s*$|^\s*(?:which|what|who|where|how|do you remember)\b)/i;
 const ACTION_VERB_IN_QUESTION_RE =
   /\b(?:run|execute|install|delete|remove|open|start|restart|stop|make|create|convert|change|update|set)\b/i;
@@ -1677,6 +1684,6 @@ export function describeRecalledForTurn(
         (h.memory.kind === "fact" || h.memory.kind === "project") && h.age?.outdated === undefined,
     );
   return isPureFactQuestion
-    ? `${described}\n(Saved note already answers this — reply directly from the note without running commands.)`
+    ? `${described}\n${ANSWER_FROM_NOTES}`
     : described;
 }

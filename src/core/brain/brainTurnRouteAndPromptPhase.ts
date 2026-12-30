@@ -360,7 +360,8 @@ export async function assembleToolsAndPromptPhase(
   const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
   ctx.effectiveMaxToolSteps = effectiveMaxToolSteps;
   brain.currentTurnMessageText = ctx.effectiveMessageText;
-  brain.turnEphemeralToolOutputs.length = 0;
+  // Her second go at his request may keep, or tell of, what she read in the first.
+  if (!message.correction) brain.turnEphemeralToolOutputs.length = 0;
   brain.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
   brain.turnProbeClient = null;
   brain.lastStepTelemetries = [];

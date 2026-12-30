@@ -828,7 +828,7 @@ export class Brain implements BrainTurnRuntime {
       requestOwnWords: this.requestOwnWords,
       recentUserItems: this.recentUserItems(),
       turnMarks: this.turnMarksSent ? this.turnMarks : null,
-      tracedCalls: this.tracedCalls,
+      tracedCalls: [...(this.currentMessage?.earlierCalls ?? []), ...this.tracedCalls],
       turnEphemeralToolOutputs: this.turnEphemeralToolOutputs,
       forMemoryWrite: options.forMemoryWrite === true,
     });

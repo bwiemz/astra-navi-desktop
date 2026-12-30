@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { embedBatches, LocalEmbedder, type EmbedPace, type Embedder } from "../src/core/embedder.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { MemoryStore } from "../src/core/memory.ts";
-import { Recall } from "../src/core/recall.ts";
+import { ANSWER_FROM_NOTES, describeRecalledForTurn, Recall } from "../src/core/recall.ts";
 import { HerStore } from "../src/core/store.ts";
 
 /**
@@ -274,5 +274,19 @@ describe("many notes without vectors", () => {
     const closest = rig.recall.closestTopK("Clara moved from Hamburg to Bremen", ["fact"], 1);
     await vi.advanceTimersByTimeAsync(5_000);
     expect((await closest).map(({ memory }) => memory.text)).toEqual(["Clara lives in Hamburg"]);
+  });
+});
+
+describe("the notes beside a plain question", () => {
+  it("are not said to answer it, which nobody has looked at", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hint-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const store = new MemoryStore(join(dir, "memory.json"));
+    await store.load();
+    const { memory } = await store.save({ kind: "fact", text: "River, lamp, copper and window" });
+    const told = describeRecalledForTurn([{ memory, score: 1 }], "And which river runs through it?");
+    expect(told).toContain("River, lamp");
+    expect(told.endsWith(ANSWER_FROM_NOTES)).toBe(true);
+    expect(ANSWER_FROM_NOTES).toMatch(/^\(If a saved note above answers this/);
   });
 });
