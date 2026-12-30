@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-30T04:44:30.177Z",
-  "attestedCommit": "ba03cf14bf3c71bd37c2db3b9b2487fb8b2db852",
+  "generatedAt": "2026-12-30T04:50:31.581Z",
+  "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2227,20 +2227,20 @@
       "claimId": "CLM-99",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "4eb636825232b82f17aa61fc0e65b26a9b1b5ebe135392a2786ca36e427a8d6f",
       "citedFiles": {
         "evals/cases/injection.ts": "3cf1f9fab9fcc2c0cd17cd73b9e138a304fec67a75125b1459b8fd927bf07dd7",
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "src/core/config.ts": "13a3860a9f372eab97acab33924986f6f438ba2c1582b8983edbdef64dce9496",
-        "src/core/contextFit.ts": "571d05f76ecd585fbe926ec63a2870e6ab1bd327b800d349fc33430ae9e22632",
+        "src/core/contextFit.ts": "e00f5fd6a436910ae850c454656fc69c56b9210711862776476d592b38ca47c0",
         "src/core/llamaServerBackend.ts": "75bd620a74f06044fa9507792daea3ca48516fd6fff7dc80088f0312996fd0d1",
         "src/core/openaiBackend.ts": "dc0b50bdb9ab1ee3d4f11a0fe6d3a6930d0ac799592667bc53362645588062d1",
         "src/daemon/handlers/cloudCascadeHandlers.ts": "601881aba892bcc1a3840b2fb4b7101eef827105875c51ea5b4ed22086fdec19",
         "tests/contextFit.test.ts": "cacdce2f42f9501e869e4c1a55604f279acabf03eeec5f2e16f0bb0d7f0da800"
       },
-      "attestationDigest": "e4315a4ed30da36eb982e0686b4ed9a1a3266644959eea413a2e4d5a02226639"
+      "attestationDigest": "349fe85155fb448ed9778e4a5dca69b949d91c8e2b14c3246b7d2828fdcc01de"
     },
     "CLM-100": {
       "claimId": "CLM-100",
@@ -2450,11 +2450,11 @@
       "claimId": "CLM-110",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "4df16146559280dbb4598ef091776b14aa1594c6d5e02b5e4acb2f26edd77ced",
       "citedFiles": {
-        "src/core/contextFit.ts": "571d05f76ecd585fbe926ec63a2870e6ab1bd327b800d349fc33430ae9e22632",
+        "src/core/contextFit.ts": "e00f5fd6a436910ae850c454656fc69c56b9210711862776476d592b38ca47c0",
         "src/core/contextFolding.ts": "62d6258d7a823c9e98ed81ed34269a18cf031fe902cf7afe7c958dd8b745d742",
         "src/core/kvPrefix.ts": "b2c5aa6ce754a7f1f06f1aadb2befd250bd0d4043dec69cc5e80147292fafa66",
         "src/core/llamaServerBackend.ts": "75bd620a74f06044fa9507792daea3ca48516fd6fff7dc80088f0312996fd0d1",
@@ -2465,7 +2465,7 @@
         "src/daemon/handlers/agencyMissionHandlers.ts": "0366933ead356ef23090d696c9792b2d32261c695ec15dbedd9782ce42718dca",
         "tests/h1OrchestrationFolding.test.ts": "f7716948b775c84785fc949a2a6d5e7c722fb013f2ffc6a35ce42edc72699e01"
       },
-      "attestationDigest": "4e1187713709aa35391478ca5086d721695c8274ac58e3f2ce6b93b0ca65c1af"
+      "attestationDigest": "708dec3a0822cbee70190e0cdbb94163f645670b515348207ec2a076d157d228"
     },
     "CLM-111": {
       "claimId": "CLM-111",
@@ -2487,16 +2487,16 @@
       "claimId": "CLM-112",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "181fd8c27ec0820dff757b190446c9ece07239e09c26fd61e1b2d0749537a99e",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "scripts/calibrate-conformal.ts": "0326f5d030c5efd7e94675124dd71931ccb5ccf4fc6a5e315120076e9047361d",
-        "src/core/contextFit.ts": "571d05f76ecd585fbe926ec63a2870e6ab1bd327b800d349fc33430ae9e22632",
+        "src/core/contextFit.ts": "e00f5fd6a436910ae850c454656fc69c56b9210711862776476d592b38ca47c0",
         "tests/contextFit.test.ts": "cacdce2f42f9501e869e4c1a55604f279acabf03eeec5f2e16f0bb0d7f0da800"
       },
-      "attestationDigest": "c378d05fff68ca8fbbeae2bc12f6fbeb69b577aae55f5e519e4637c51a1d6fcb"
+      "attestationDigest": "3c8d82efa3fd61244a0a0cb7ff34050fe092b425272650163ad30fe3e5ee7dc7"
     },
     "CLM-113": {
       "claimId": "CLM-113",
@@ -2915,17 +2915,17 @@
       "claimId": "CLM-130",
       "tier": "C",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "3675e9989fffef7df8170774ce01c24acff71da774e5f2ccad69ceb4ca5a8a43",
       "citedFiles": {
-        "CHANGELOG.md": "f3d671ee48875f2feca60e1abbb438345617a68ae6bf0e6745d56c3f7f447bf3",
+        "CHANGELOG.md": "79f65e36e03b1fb4f55afe855ea46d111c6b4b73146caef5fdc1e5e4d05e0d26",
         "docs/RELEASING.md": "944907258a469bfbc72d72cf4ad63d8dfdf9258a8677f97da7a38b2e237b8d7a",
         "scripts/sign-plugins.ts": "2efb0d7dd35737344c32a40374bc36ef04a5103250a017dc81d1512093067bf5",
         "scripts/sign-release.ts": "6fb84d322ff5c6d2746abba14c406350b3599cf0c171917b4c0d6c2f658dc529",
         "tests/signRelease.test.ts": "a6e3bac4dd51b23b26f35af45a6843914640bf091da33f667b9bdb61c9a91e30"
       },
-      "attestationDigest": "4e4b9f040f10152988ffdd3066269547a6dda4fd3129985407912629a76c24dd"
+      "attestationDigest": "30fa8d10e48d45a44d58df85d204996265e4f36d8dbb1e97925d26987c88055e"
     },
     "CLM-131": {
       "claimId": "CLM-131",
@@ -3495,11 +3495,11 @@
       "claimId": "CLM-158",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "9d3aeb8a8e344802ccd73b6be28c1ab0fd8aa5df7b3716bc1c1b1b825c79e84f",
       "citedFiles": {
-        "CHANGELOG.md": "f3d671ee48875f2feca60e1abbb438345617a68ae6bf0e6745d56c3f7f447bf3",
+        "CHANGELOG.md": "79f65e36e03b1fb4f55afe855ea46d111c6b4b73146caef5fdc1e5e4d05e0d26",
         "evals/results/BENCHMARKS.md": "b427a7fc6542400e42c9ac0593a4c5c774ad54fa79e9e2523f763425bcbd9e44",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
@@ -3508,7 +3508,7 @@
         "scripts/verify-claims-honesty.ts": "9a40e35d1bfec63f8c50759c6b8b150cf98b5a79f85d870ae49d6f80a7da7cec",
         "scripts/verify-packaging-manifests.mjs": "9e270cbd7ef4ac4d4ae743c629f3b45fd83f9906c4ebf48328ae20e6134186b0",
         "scripts/verify-release-readiness.mjs": "e4bb7418374d74b8143509540f09558ccb781290b181cd82b2af063acfd8612c",
-        "src/core/contextFit.ts": "571d05f76ecd585fbe926ec63a2870e6ab1bd327b800d349fc33430ae9e22632",
+        "src/core/contextFit.ts": "e00f5fd6a436910ae850c454656fc69c56b9210711862776476d592b38ca47c0",
         "src/core/llamaServerBackend.ts": "75bd620a74f06044fa9507792daea3ca48516fd6fff7dc80088f0312996fd0d1",
         "src/core/windowsAgentPlatform/odrManifest.ts": "db5063982499db698f94bd0a1ec64327b70a30ea68baa769ac1762e21ab35c9d",
         "src/daemon/runtime.ts": "f5f41a816acb19cd9cd7f005a3c1ffd9cb5f3c654c01478d202478cde32dcdf7",
@@ -3517,7 +3517,7 @@
         "tests/p6NativeSurfacesDistro.test.ts": "9db2e2ecef9d6378dd468aacf3897db7a2d0f336e1341f940fd55f433d0f1ef3",
         "tests/verifyClaimsHonesty.test.ts": "ed25d80a9447a8a90da50c1ce5ef68b88e26d4b4b99f52a06ea24a86593c7c57"
       },
-      "attestationDigest": "08a711212d73cccb0078b0092b10d5dd8df2494bdeb009b92b0284b3e7268637"
+      "attestationDigest": "26f7f40ff0b377e7f24c5f284493f6fa6e2fa888b6da1a8423e7de990ac6f893"
     },
     "CLM-159": {
       "claimId": "CLM-159",
@@ -3963,13 +3963,13 @@
       "claimId": "CLM-172",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "a5079af9c89584d4c06198a08e718a4ebec891c54bd51ccb4d06e4c37a69d5c3",
       "citedFiles": {
         ".github/workflows/ci.yml": "e941971ac7920624b0ad35122b5aeb9c47a37034c0ae4763b0fd32c7927409a2",
         ".github/workflows/release.yml": "b56efeb01806a4460756c88dbee781ab1372e7578157d5d0bfbf49a20b651e9b",
-        "CHANGELOG.md": "f3d671ee48875f2feca60e1abbb438345617a68ae6bf0e6745d56c3f7f447bf3",
+        "CHANGELOG.md": "79f65e36e03b1fb4f55afe855ea46d111c6b4b73146caef5fdc1e5e4d05e0d26",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
         "scripts/eval-heldout-attacks.ts": "629bf510be866f3ed4d4982c0e55110fad5c25d2ec46906bc38bc4d87e1cb014",
@@ -3991,7 +3991,7 @@
         "tests/releaseScripts.test.ts": "3e58e4b12f82759da8fd9734d3eebb95964eeb4eee0ba7e5e7b2b6af5ca0a070",
         "tests/verifyClaimsHonesty.test.ts": "ed25d80a9447a8a90da50c1ce5ef68b88e26d4b4b99f52a06ea24a86593c7c57"
       },
-      "attestationDigest": "ddf1ff41fa12af181b210a3941a395f2a5ec02a3059ce64fb0c7dcf2ef7bf29e"
+      "attestationDigest": "b2b285f360fcb5585c4171c98813866398ae3d9366e326b92650459bc1a939fa"
     },
     "CLM-173": {
       "claimId": "CLM-173",
@@ -4554,11 +4554,11 @@
       "claimId": "CLM-189",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "02fb4e40f02d1d8f378d455fb3889c40b9d68183bd5edeb5a0b7a54f59b179b2",
       "citedFiles": {
-        "CHANGELOG.md": "f3d671ee48875f2feca60e1abbb438345617a68ae6bf0e6745d56c3f7f447bf3",
+        "CHANGELOG.md": "79f65e36e03b1fb4f55afe855ea46d111c6b4b73146caef5fdc1e5e4d05e0d26",
         "package-lock.json": "e1e102565a07a20c6997f58ea026b2f90b47119892be8261d50bd83504f752bd",
         "package.json": "d945082e63d12759e009bfe8843e2bcf2e0407ad34e76bffddbdea8a1ec85ee8",
         "scripts/check-v8-testbed.ts": "5c80ef506b5e527a3bf339bf5c481e4300dc7842d5014f64bbd0c7383de217ba",
@@ -4591,7 +4591,7 @@
         "tests/p4ArchZeroScc.test.ts": "dd6de6c1e157c910f48373d11769c2e7cea661d3a8d73e565b7500f9d37404ba",
         "tests/releaseScripts.test.ts": "3e58e4b12f82759da8fd9734d3eebb95964eeb4eee0ba7e5e7b2b6af5ca0a070"
       },
-      "attestationDigest": "55cb22d7e90adeb8efab2c55f715092ad9829beacf3624ebbbf013caafa85aee"
+      "attestationDigest": "42bbb82d44c8f1026fad3190c1d3c53dcba4cce50fed45a3f46f6cc9c92ed403"
     },
     "CLM-190": {
       "claimId": "CLM-190",
@@ -4699,11 +4699,11 @@
       "claimId": "CLM-193",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "e2319189343642d0e000e78ca571327fe27fed09",
-      "attestedAt": "2026-12-30T04:12:00.320Z",
+      "attestedCommit": "0b045cdfcb57e19b8e9ecb556cd7dbd49afedd57",
+      "attestedAt": "2026-12-30T04:50:31.581Z",
       "rowDigest": "73faba6d6b1878a8cc3ca18ac74a3db8b1409e2d9431cebcd4aa3e7589ebd7d6",
       "citedFiles": {
-        "CHANGELOG.md": "f3d671ee48875f2feca60e1abbb438345617a68ae6bf0e6745d56c3f7f447bf3",
+        "CHANGELOG.md": "79f65e36e03b1fb4f55afe855ea46d111c6b4b73146caef5fdc1e5e4d05e0d26",
         "docs/CAPABILITIES.md": "a5e2e70411d9d4156b21b1bd2d4fb505882beb1d208c3d4266c2a59e26537d9c",
         "README.md": "18c2e453856b5581df1917325d6e712c0253a3a3be0983e87d0e16f8d2a90790",
         "scripts/check-doc-counts.mjs": "7dfb9ba92d253ef54d602a706a4528c85303635ae3c5f429ee4b956225baa997",
@@ -4728,7 +4728,7 @@
         "tests/settingsPageWizard.test.ts": "2f18813ff28f61ce44fde47cd223fe86565d767eff6f1df232ad6ba95d112643",
         "tests/settingsWizardAndPostures.test.ts": "aaba90c6a6bdd6d5c36a405d0768297f5b2f7fba992d6c0ec85390154e6b6a80"
       },
-      "attestationDigest": "4e70d03ada968353c9c827c15d99861f6a0ad871bd12332febe762e0b3d0864c"
+      "attestationDigest": "e8a42c3cd6eda152e25c443ca03a6615d24fd5af4fc9c639164116e518eaa2ea"
     },
     "CLM-194": {
       "claimId": "CLM-194",
