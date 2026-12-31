@@ -752,8 +752,16 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
     // A shared machine's cores are not equally fast from one minute to the next. Every run is a
     // process of its own, and an import that is too heavy is slow in each.
     let parsed = await importOnce();
-    for (let run = 1; run < 3 && parsed.cpuMs >= 1_000; run += 1) parsed = await importOnce();
-    expect(parsed.cpuMs, `${parsed.elapsedMs.toFixed(0)} ms on the wall clock`).toBeLessThan(1_000);
+    const cpuOfRuns = [first.cpuMs, parsed.cpuMs];
+    for (let run = 1; run < 3 && parsed.cpuMs >= 1_000; run += 1) {
+      parsed = await importOnce();
+      cpuOfRuns.push(parsed.cpuMs);
+    }
+    // Printed on success too: how near the limit a machine is shows before it is reached.
+    const [translating, ...timed] = cpuOfRuns.map((ms) => ms.toFixed(0));
+    const times = `${timed.join(", ")} ms of CPU (${translating} ms with the translation), ${parsed.elapsedMs.toFixed(0)} ms on the wall clock`;
+    console.info(`[boot] imports took ${times}`);
+    expect(parsed.cpuMs, times).toBeLessThan(1_000);
     for (const seen of [first, parsed]) {
       expect(seen.forbidden).toEqual([]);
       // The CPU budget above is the real check: it holds on a busy machine. Main-thread CPU does
