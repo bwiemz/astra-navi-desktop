@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -14,6 +16,7 @@ import { olderCopies } from "../src/core/erasurePlaces.ts";
 import { erasedHolding } from "../src/core/erasureLiveSurfaces.ts";
 import { FORGET_IN_COPIES_FILE } from "../src/core/memory/notesInCopies.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
+import { MEMORY_OS_SEALED_FILE, MemoryOsStore, type MemoryOsState } from "../src/core/memoryOs.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { writeSealedPreRestoreCopy } from "../src/core/profileBackup/cryptoAndFiles.ts";
 import {
@@ -24,7 +27,9 @@ import {
 } from "../src/core/profileBackup/preRestoreCopies.ts";
 import { ensureLocalCopyKey, localCopySealer } from "../src/core/snapshotVault.ts";
 import { HerStore } from "../src/core/store.ts";
+import { windowsSystemProgram } from "../src/core/windowsPrograms.ts";
 import { EVERYTHING } from "../src/core/wordsKept.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { judgeFile } from "./helpers/zpDataDir.ts";
 
 /**
@@ -56,6 +61,26 @@ vi.mock("../src/core/noFollowOpen.ts", async (original) => {
         : real.openNoFollow(file, ...rest),
   };
 });
+
+/** Has another program keep `file` open on this Windows, and returns how it lets go of it. */
+async function heldOpen(file: string, shared: "None" | "Read"): Promise<() => Promise<void>> {
+  const script =
+    `$f = [IO.File]::Open($env:HELD_FILE, "Open", "Read", "${shared}"); ` +
+    `[Console]::Out.WriteLine("held"); [void][Console]::In.ReadLine(); $f.Close()`;
+  const holder = spawn(
+    windowsSystemProgram("powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    { env: { ...process.env, HELD_FILE: file }, stdio: ["pipe", "pipe", "inherit"] },
+  );
+  const ended = once(holder, "exit");
+  cleanups.push(() => holder.kill());
+  const [told] = (await Promise.race([once(holder.stdout, "data"), ended])) as [unknown];
+  if (!String(told).includes("held")) throw new Error(`Nothing holds ${file}: ${String(told)}`);
+  return async () => {
+    holder.stdin.end("\n");
+    await ended;
+  };
+}
 
 const embedder = {
   embed: (texts: string[]) => Promise.resolve(texts.map(() => Float32Array.from([1, 0]))),
@@ -105,7 +130,8 @@ async function restore(rig: Rig, folder = FOLDER): Promise<void> {
   await mkdir(join(root, folder), { recursive: true });
   ensureLocalCopyKey(rig.enc);
   const sealer = localCopySealer(rig.enc, "pre-restore-backups", root);
-  for (const name of ["her.db", "memory.enc"]) {
+  for (const name of ["her.db", "memory.enc", MEMORY_OS_SEALED_FILE]) {
+    if (!existsSync(join(rig.dir, name))) continue;
     const bytes = readFileSync(join(rig.dir, name));
     await writeSealedPreRestoreCopy(sealer, join(root, folder), name, bytes);
   }
@@ -325,6 +351,43 @@ describe("a forgotten note and the copies from before a restore", () => {
     },
   );
 
+  // The two above only pretend. Here Windows itself refuses to read the file, or to replace it.
+  it.runIf(process.platform === "win32").each([
+    ["memory.enc", "None"],
+    ["memory.enc", "Read"],
+    ["her.db", "None"],
+    ["her.db", "Read"],
+  ] as const)(
+    "goes once another program lets go of the copy of %s (sharing: %s)",
+    async (name, shared) => {
+      const rig = await newRig();
+      const goes = await fact(rig.memory, "He is allergic to peanuts");
+      const stays = await fact(rig.memory, "His sister is called Clara");
+      await restore(rig);
+      const letGo = await heldOpen(
+        join(rig.dir, "pre-restore-backups", FOLDER, `${name}.copy.enc`),
+        shared,
+      );
+
+      expect(await rig.memory.forget(goes.id)).toBe(true);
+
+      expect(rig.memory.all().map((note) => note.id)).toEqual([stays.id]);
+      expect(warned.join()).toContain("is not out of every older copy yet");
+      expect(existsSync(leftFile(rig))).toBe(true);
+      await letGo();
+      const held = await copied(rig);
+      expect(name === "her.db" ? held.rows["memory_facts"] : held.notes).toHaveLength(2);
+
+      rig.db.close();
+      const next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+      expect((await copied(next)).rows["memory_facts"]).toEqual([stays.id]);
+      expect(existsSync(leftFile(next))).toBe(false);
+    },
+    testLimit(60_000),
+  );
+
   it("goes with the next forget when the copy was busy, and only once", async () => {
     const rig = await newRig();
     const one = await fact(rig.memory, "He is allergic to peanuts");
@@ -387,6 +450,62 @@ describe("a forgotten note and the copies from before a restore", () => {
     expect(await textsIn(next)).toEqual([]);
   });
 
+  describe("when she ended before her own notes were saved without it", () => {
+    const own = ({ memory }: Rig): string[] => memory.allHistory().map((note) => note.text);
+    async function endedInTheMiddle(): Promise<Rig> {
+      const rig = await newRig();
+      const older = await fact(rig.memory, "He is allergic to nuts");
+      await rig.memory.update(older.id, "He is allergic to peanuts", { ownerConfirmed: true });
+      await fact(rig.memory, "His sister is called Clara");
+      await restore(rig);
+      const save = vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValue(new Error("ended"));
+      const { id } = rig.memory.all().find((note) => note.text.includes("peanuts")) ?? older;
+      await expect(rig.memory.forget(id)).rejects.toThrow("ended");
+      save.mockRestore();
+      rig.db.close();
+      return rig;
+    }
+
+    it("is gone from both after the next start, and stays gone", async () => {
+      let next = await open(await endedInTheMiddle());
+      expect(own(next)).toContain("He is allergic to peanuts");
+      await next.memory.finishForgetting();
+      for (const texts of [own(next), await textsIn(next)]) {
+        expect(texts).toEqual(["His sister is called Clara"]);
+      }
+      expect((await copied(next)).rows["memory_facts"]).toHaveLength(1);
+      expect(existsSync(leftFile(next))).toBe(false);
+      next.db.close();
+      next = await open(next);
+      expect(own(next)).toEqual(["His sister is called Clara"]);
+    });
+
+    it("stays with her when he put a backup with it back meanwhile", async () => {
+      const rig = await endedInTheMiddle();
+      await rig.enc.writeEncrypted("memory.enc", await rig.enc.readEncrypted("memory.enc"));
+      const next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(own(next)).toContain("He is allergic to peanuts");
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+      expect(existsSync(leftFile(next))).toBe(false);
+    });
+
+    it("is tried again at the start after that while her notes can't be saved", async () => {
+      const rig = await endedInTheMiddle();
+      let next = await open(rig);
+      const save = vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValue(new Error("EBUSY"));
+      await next.memory.finishForgetting();
+      save.mockRestore();
+      expect(warned.join()).toContain("a note he had her forget can't be taken out yet");
+      expect(existsSync(leftFile(next))).toBe(true);
+      next.db.close();
+      next = await open(rig);
+      await next.memory.finishForgetting();
+      expect(own(next)).toEqual(["His sister is called Clara"]);
+      expect(await textsIn(next)).toEqual(["His sister is called Clara"]);
+    });
+  });
+
   it("forgets her own note although a copy is damaged, and says so once", async () => {
     const rig = await newRig();
     const one = await fact(rig.memory, "He is allergic to peanuts");
@@ -427,6 +546,95 @@ describe("a forgotten note and the copies from before a restore", () => {
     const goes = await fact(rig.memory, "He is allergic to peanuts");
     await rig.memory.forget(goes.id);
     expect(readdirSync(rig.dir).filter((name) => /restore|snapshot|copies/.test(name))).toEqual([]);
+  });
+});
+
+describe("her layered memory in the copies", () => {
+  /** Her notes mirrored there, and a brief of them as a dream writes it. */
+  async function mirrored(rig: Rig, quoted: readonly Memory[], ids = quoted.map(({ id }) => id)) {
+    const memoryOs = new MemoryOsStore({ encryptedStore: rig.enc });
+    await memoryOs.syncFromMemoryStore(rig.memory);
+    const brief = quoted.map((note) => `- (fact) ${note.text} [OWNER:told]`).join("\n");
+    await memoryOs.upsertPrecomputedCoreBrief(brief, undefined, ids);
+  }
+  const memoryOsIn = async (rig: Rig, folder = FOLDER): Promise<MemoryOsState> =>
+    JSON.parse(
+      (await copyOf(rig, MEMORY_OS_SEALED_FILE, folder)).toString("utf8"),
+    ) as MemoryOsState;
+
+  it("loses a forgotten note and the brief that tells it, and nothing else", async () => {
+    const rig = await newRig();
+    const goes = await fact(rig.memory, "He is allergic to peanuts");
+    const stays = await fact(rig.memory, "His sister is called Clara");
+    const skill = (await rig.memory.save({ kind: "skill", text: "Bake without peanuts" })).memory;
+    await mirrored(rig, [stays, goes]);
+    await restore(rig);
+    const before = await memoryOsIn(rig);
+    expect(before.episodicEvents).toHaveLength(2);
+    expect(JSON.stringify(before.coreWorking)).toContain("allergic to peanuts");
+
+    await rig.memory.forget(goes.id);
+    const after = await memoryOsIn(rig);
+    expect(after.episodicEvents).toEqual(
+      before.episodicEvents.filter(({ id }) => id === `mem-${stays.id}`),
+    );
+    expect(after.coreWorking.facts).toEqual([]);
+    expect(after.proceduralSkills).toEqual(before.proceduralSkills);
+
+    await rig.memory.forget(skill.id);
+    expect(JSON.stringify(await memoryOsIn(rig))).not.toContain("peanuts");
+    expect(existsSync(leftFile(rig))).toBe(false);
+    expect(warned).toEqual([]);
+  });
+
+  it("loses it under another id, and a brief that does not say what it is made of", async () => {
+    const rig = await newRig();
+    const older = await fact(rig.memory, "He is allergic to peanuts");
+    const stays = await fact(rig.memory, "His sister is called Clara");
+    await mirrored(rig, [older], []);
+    await restore(rig);
+    await rig.memory.forget(older.id);
+    const again = await fact(rig.memory, "He is allergic to peanuts");
+    await mirrored(rig, [stays]);
+    const folder = `r-${"b".repeat(32)}`;
+    await restore(rig, folder);
+    expect(JSON.stringify(await memoryOsIn(rig))).not.toContain("peanuts");
+    const { coreWorking } = await memoryOsIn(rig, folder);
+
+    await rig.memory.forget(again.id);
+    const after = await memoryOsIn(rig, folder);
+    expect(after.episodicEvents.map(({ id }) => id)).toEqual([`mem-${stays.id}`]);
+    // Made of a note she still has.
+    expect(after.coreWorking).toEqual(coreWorking);
+  });
+
+  it("is not written again for a note it does not have", async () => {
+    const rig = await newRig();
+    await mirrored(rig, [await fact(rig.memory, "His sister is called Clara")]);
+    await restore(rig);
+    const file = join(
+      ...[rig.dir, "pre-restore-backups", FOLDER, `${MEMORY_OS_SEALED_FILE}.copy.enc`],
+    );
+    const bytes = readFileSync(file, "utf8");
+    await rig.memory.forget((await fact(rig.memory, "He plays the cello")).id);
+    expect(readFileSync(file, "utf8")).toBe(bytes);
+  });
+
+  it("is left as it is and said once when it does not open, and the rest still goes", async () => {
+    const rig = await newRig();
+    const goes = await fact(rig.memory, "He is allergic to peanuts");
+    const next = await fact(rig.memory, "He plays the cello");
+    await mirrored(rig, [goes]);
+    writeFileSync(
+      join(rig.dir, MEMORY_OS_SEALED_FILE),
+      JSON.stringify(rig.enc.seal('{"schemaVersion":9}', MEMORY_OS_SEALED_FILE)),
+    );
+    await restore(rig);
+    await rig.memory.forget(goes.id);
+    await rig.memory.forget(next.id);
+    expect(await textsIn(rig)).toEqual([]);
+    expect(warned.filter((text) => text.includes(MEMORY_OS_SEALED_FILE))).toHaveLength(1);
+    expect(existsSync(leftFile(rig))).toBe(false);
   });
 });
 

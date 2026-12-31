@@ -572,6 +572,8 @@ export function onlyLooked(receipt: VerifiedToolReceipt): boolean {
   return kinds.length > 0 && kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
 }
 
+export const onlyReadAndWorked = (receipt: VerifiedToolReceipt): boolean => worked(receipt) && onlyLooked(receipt);
+
 /**
  * `clause` is where the claim was made. A call of the claimed kind backs it, and so do calls whose
  * own words say all that its sentence tells of: "I restarted Jellyfin and updated it" is not backed
@@ -860,10 +862,13 @@ export function failuresOf(failed: readonly VerifiedToolReceipt[]): string {
   return failed.map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`).join("; ");
 }
 
-/** What he is told of the calls that came to nothing. His own "no" is no failure of a tool. */
-export function whatFailed(failed: readonly VerifiedToolReceipt[], lines: GuardLines): string {
-  if (failed.every((r) => r.callOutcome === "declined")) return lines.declined;
-  if (failed.every((r) => r.callOutcome === "declined" || r.callOutcome === "refused")) return lines.refused;
+/**
+ * What he is told of the calls that came to nothing. His own "no" is no failure of a tool.
+ * `isTheRest`: it stands after a line on what was done.
+ */
+export function whatFailed(failed: readonly VerifiedToolReceipt[], lines: GuardLines, isTheRest = false): string {
+  if (failed.every((r) => r.callOutcome === "declined")) return isTheRest ? lines.declinedRest : lines.declined;
+  if (failed.every((r) => r.callOutcome === "declined" || r.callOutcome === "refused")) return isTheRest ? lines.refusedRest : lines.refused;
   return lines.failed(failuresOf(failed));
 }
 
@@ -872,6 +877,8 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
     failed: (failures) => `That did not succeed — the tool check reported a failure (${failures}).`,
     declined: "You said no to that, so I did not do it.",
     refused: "That is not allowed here, so I did not do it.",
+    declinedRest: "You said no to the rest, so I did not do it.",
+    refusedRest: "The rest is not allowed here, so I did not do it.",
     dryRunOnly: "Nothing was actually changed — that ran in dry-run simulation mode only.",
     unmatched: (claimed, executed) =>
       `I cannot confirm that completion (${claimed}) — no verified execution receipt matched it (executed: ${executed}).`,
@@ -885,6 +892,8 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
       `それは成功しませんでした。ツールの確認で失敗が報告されています（${failures}）。`,
     declined: "許可がなかったので、それは実行していません。",
     refused: "ここでは許可されていない操作なので、それは実行していません。",
+    declinedRest: "ほかの操作は許可がなかったので、実行していません。",
+    refusedRest: "ほかの操作はここでは許可されていないので、実行していません。",
     dryRunOnly:
       "実際には何も変更されていません。ドライラン（シミュレーション）モードで実行されただけです。",
     unmatched: (claimed, executed) =>
@@ -898,6 +907,8 @@ export const GUARD_LINES: Record<LanguageCode, GuardLines> = {
     failed: (failures) => `操作没有成功——工具检查报告了失败（${failures}）。`,
     declined: "你没有同意，所以我没有执行。",
     refused: "这里不允许这样做，所以我没有执行。",
+    declinedRest: "其余的操作你没有同意，所以我没有执行。",
+    refusedRest: "其余的操作在这里不被允许，所以我没有执行。",
     dryRunOnly: "实际上没有做任何更改——这只是在模拟运行（dry-run）模式下执行的。",
     unmatched: (claimed, executed) =>
       `我无法确认这项操作（${claimed}）已完成——没有与之匹配的已验证执行记录（已执行：${executed}）。`,

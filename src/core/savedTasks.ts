@@ -4,6 +4,7 @@ import { join, posix, win32 } from "node:path";
 import { TOOLS } from "./permissions.ts";
 import type { SavedTaskJournal } from "./savedTaskJournal.ts";
 import { computeWorkflowDigest, type WorkflowSpec } from "./workflowRecorder.ts";
+import { languageOfMessage } from "./writtenIn.ts";
 
 /** The marker a saved task carries (the schema lives with the workflow spec). */
 export type SavedTaskMarker = NonNullable<WorkflowSpec["savedTask"]>;
@@ -203,13 +204,25 @@ export function shouldOfferSave(journal: SavedTaskJournal): boolean {
 }
 
 /** Her offer, in the language the conversation is in. */
-export const SAVE_OFFER_LINES: Readonly<Record<"en" | "ja" | "zh", string>> = {
+export const SAVE_OFFER_LINES: Readonly<
+  Record<"en" | "ja" | "zh" | "de" | "fr" | "es", string>
+> = {
   en: "Did I get that right? If so, I can save it so next time it's one step.",
   ja: "これで合っていましたか？よければ保存して、次からはワンステップでできるようにします。",
   zh: "我做得对吗？如果对，我可以把它保存下来，下次一步就能完成。",
+  de: "Hat das so gepasst? Dann kann ich es speichern, und beim nächsten Mal ist es ein einziger Schritt.",
+  fr: "Est-ce que c'était bien ça ? Si oui, je peux l'enregistrer, et la prochaine fois ce sera fait en une étape.",
+  es: "¿Lo he hecho bien? Si es así, puedo guardarlo para que la próxima vez sea un solo paso.",
 };
 
-/** The offer for a conversation language code; English for any she has no line for. */
-export function saveOfferLine(language: string): string {
-  return language === "ja" || language === "zh" ? SAVE_OFFER_LINES[language] : SAVE_OFFER_LINES.en;
+/**
+ * The offer for the language she is set to. Set to English, she answers in the language he writes
+ * in, so her reply tells which it is. English for any she has no line for.
+ */
+export function saveOfferLine(language: string, reply = ""): string {
+  if (language === "ja" || language === "zh") return SAVE_OFFER_LINES[language];
+  const written = languageOfMessage(reply, "en");
+  return written !== null && written in SAVE_OFFER_LINES
+    ? SAVE_OFFER_LINES[written as keyof typeof SAVE_OFFER_LINES]
+    : SAVE_OFFER_LINES.en;
 }

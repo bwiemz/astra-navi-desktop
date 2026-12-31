@@ -14,9 +14,10 @@
  *   consistency checking, and withheld cleanly if rejected or contradicted.
  */
 
-import type { CharacterPersonaOverride } from "./persona.ts";
+import { FORM_MARK, type CharacterPersonaOverride } from "./persona.ts";
 import { enforceOutcomeSpeechHonesty, OutcomeLedger } from "./characterState.ts";
 import { onlySaysSheWill } from "./claims.ts";
+import { RAPPORT_MARK } from "./companionState.ts";
 import type { EnvironmentFacts } from "./environment.ts";
 import { evaluateAiChaperoneReply } from "./evidenceStancePolicy.ts";
 import type { LanguageCode } from "./languages.ts";
@@ -37,7 +38,10 @@ import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
-import { backedByItsWords, GUARD_LINES, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { backedByItsWords, GUARD_LINES, onlyReadAndWorked, withoutGuardLines } from "./runtimeTruth/receiptMatching.ts";
+import { saysItIsSaved } from "./runtimeTruth/savedAfterAll.ts";
+import { saysHeDeclinedReading } from "./runtimeTruth/whatHeDeclined.ts";
+import { whatWasRead, type ReadText } from "./runtimeTruth/whatSheRead.ts";
 import { replyWithout, withNote } from "./runtimeTruth/replyCut.ts";
 import type { TalkFiles } from "./talkFiles.ts";
 import type { TracedCall } from "./trace.ts";
@@ -50,6 +54,7 @@ import {
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
 } from "./voice/speechText.ts";
+import { TONE_MARK } from "./voice/expressiveAudio.ts";
 
 const SPEC_NEGATED_OR_HYPOTHETICAL_PREFIX_RE =
   /(?:\b(?:not|isn't|aren't|doesn't\s+have|don't\s+have|didn't\s+have|never\s+had|instead\s+of|rather\s+than|if\s+you\s+had|upgrade\s+to|upgrading\s+to|up\s+to|max(?:imum)?|min(?:imum)?|supports?\s+up\s+to|requires?|needs?|recommended|compared\s+to|versus|vs\.?|faster\s+than|slower\s+than|like\s+an?))\s+(?:about\s+|around\s+|roughly\s+|at\s+least\s+|an?\s+|the\s+)?$/i;
@@ -397,6 +402,9 @@ export function turnReferencesLocalMachineSpecs(
   return false;
 }
 
+/** Lines of the app that tell her how to answer. They say nothing that an answer could be held against. */
+const ON_HER_MANNER = [FORM_MARK, RAPPORT_MARK, TONE_MARK];
+
 /**
  * Assembles verified turn evidence for pre-emission truth verification (`CpuSpanVerifier` +
  * deterministic spec checker) from turn messages, sent marks, tool outputs, non-tainted owner
@@ -421,7 +429,7 @@ export function buildStreamTruthEvidence(input: StreamTruthEvidenceInput): strin
 
   if (input.baseTurnEvidence.trim()) {
     for (const line of input.baseTurnEvidence.split(/\r?\n+/)) {
-      pushLine(line);
+      if (!ON_HER_MANNER.some((mark) => line.startsWith(mark))) pushLine(line);
     }
   }
 
@@ -537,7 +545,8 @@ export function shouldHoldSentenceForTruthVerification(
   if (options.hasAsyncVerifier && isZeroToolActionCandidateSentence(sentence)) {
     return true;
   }
-  return false;
+  // "The summary is saved.": he may have said no to it before.
+  return saysItIsSaved(sentence) || saysHeDeclinedReading(sentence);
 }
 
 export interface StreamPreEmitGateOptions {
@@ -607,6 +616,10 @@ export interface HeldStreamVerificationInput {
   readonly turnReceipts: readonly VerifiedToolReceipt[];
   readonly priorReadReceipts: readonly VerifiedToolReceipt[];
   readonly evidenceText: string;
+  /** What the calls answered, whole where the trace has only the beginning of it. */
+  readonly readTexts?: readonly ReadText[];
+  /** The files and pages she read for his last messages. Asked for only when a sentence is about to go. */
+  readonly readBefore?: () => string;
   readonly userMessage: string;
   readonly language: LanguageCode;
   readonly hadPreToolText: boolean;
@@ -722,7 +735,9 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
     }
   }
+  let read: string | undefined;
   const spanOptions = {
+    read: () => (read ??= whatWasRead(input.tracedCalls, input.readTexts)),
     request: input.userMessage,
     shownBefore,
     evidence: evidenceForVerify,
@@ -744,7 +759,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
       backed: (clause) =>
         backedByItsWords(clause, effectiveTurnReceipts) ||
         (input.earlierFiles !== undefined &&
-          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true })),
+          isSoInTheList(clause, { files: input.earlierFiles, request: input.userMessage, evidence: evidenceForVerify, hasLooked: true, hasDoneMore: !effectiveTurnReceipts.every(onlyReadAndWorked) })),
     });
     const spanCheck = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, spanOptions)
@@ -775,6 +790,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
                   : {}),
                 ...(spanCheck.preservedPrefix ? { preservedPrefix: spanCheck.preservedPrefix } : {}),
                 shownBefore,
+                ...(input.earlierFiles ? { earlierFiles: input.earlierFiles } : {}),
               }).text
             : spanCheck.guardedReply;
         if (replacementReply) {
@@ -809,6 +825,7 @@ async function verifyCandidate(input: HeldStreamVerificationInput): Promise<Held
     const zeroSpan = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, [], evidenceForVerify, {
           ...spanOptions,
+          ...(input.readBefore ? { read: input.readBefore } : {}),
           priorReadReceipts: input.priorReadReceipts,
         })
       : input.preFlushVerifier.verifySync(fullCandidateForContext, [], {
@@ -887,6 +904,7 @@ export async function verifyEmittedStreamTail(input: {
   readonly request?: string;
   readonly hisMessages?: readonly string[];
   readonly earlierFiles?: TalkFiles;
+  readonly readBefore?: () => string;
 }): Promise<EmittedTailVerificationResult> {
   if (input.replyText.trim().length === 0) {
     return {
@@ -897,8 +915,8 @@ export async function verifyEmittedStreamTail(input: {
       verifierCalls: 0,
     };
   }
-  const { priorReadReceipts, request, hisMessages, earlierFiles } = input;
-  const spanOptions = { priorReadReceipts, request, hisMessages, earlierFiles };
+  const { priorReadReceipts, request, hisMessages, earlierFiles, readBefore: read } = input;
+  const spanOptions = { priorReadReceipts, request, hisMessages, earlierFiles, read };
   const zeroSpan = input.activeOnnxVerifier
     ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, spanOptions)
     : input.preFlushVerifier.verifySync(input.replyText, [], spanOptions);

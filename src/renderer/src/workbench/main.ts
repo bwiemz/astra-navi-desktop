@@ -108,7 +108,8 @@ const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-
 const mainEl = panelMap.missions.parentElement;
 
 const bridge = window.workbench;
-let activeTab: WorkbenchTab = "missions";
+const FIRST_TAB: WorkbenchTab = "missions";
+let activeTab: WorkbenchTab = FIRST_TAB;
 let lastMc: MissionControlM4Snapshot | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
 let lastPolicy: PolicyComposerSnapshot | null = null;
@@ -804,7 +805,9 @@ for (const btn of navButtons) {
   });
 }
 
-bridge.onSelectTab((tab) => {
+bridge.onSelectTab((tab, opening) => {
+  // He chose a page while the window was still loading: it stays.
+  if (opening && activeTab !== FIRST_TAB) return;
   selectTab(tab);
   void refresh();
 });

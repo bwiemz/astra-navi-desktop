@@ -1,4 +1,12 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -118,6 +126,8 @@ async function say(daemon: AstraDaemon, text: string): Promise<void> {
   brain.send(text);
   await brain.whenIdle();
   await brain.saveChain;
+  // Her journal is saved beside the reply, which does not wait for it.
+  await daemon.getLearner()?.flush();
 }
 
 const storesOf = (daemon: AstraDaemon): WordStores =>
@@ -397,6 +407,30 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       const again = await start(rig);
       expect(Object.values(await countIn(again, GONE)).every((count) => count === 0)).toBe(true);
       expect((await countIn(again, STAYS))["reminders"]).toBe(stood["reminders"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "counts the saved conversation before her first turn after a start, and only once after it",
+    async () => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, `I have a job interview with ${GONE} tomorrow`);
+      await daemon.stop();
+      const again = await start(rig);
+      const counted = async (): Promise<number> => {
+        const { counts } = (await rpc(again, "memory.erasureCascadePreview", {
+          matchTokens: [GONE],
+        })) as { counts: { conversationExchanges: number } };
+        return counts.conversationExchanges;
+      };
+      expect(await counted()).toBe(1);
+      await say(again, "Good morning.");
+      const inHers = present(again.getBrain()).previewConversationErasure([GONE]).count;
+      expect(inHers).toBeGreaterThan(0);
+      expect(await counted()).toBe(inHers);
+      await erase(again, GONE);
+      expect(await counted()).toBe(0);
     },
     testLimit(60_000),
   );
@@ -810,6 +844,37 @@ describe("'forget that last message' that she could not finish before she closed
       );
       expect(history).toContain("boil an egg");
       expect(history).not.toContain(GONE);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "is finished at her next start when she ended in the middle of it",
+    async () => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, FIRST);
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, LAST);
+      await daemon.getTraceFile().whenWritten();
+      // Everything as it is on the disk when the conversation is done and her journal is next.
+      const then = `${rig.dataDir}-then`;
+      const learner = present(daemon.getLearner());
+      const { forgetTurns } = learner;
+      vi.spyOn(learner, "forgetTurns").mockImplementation((...args) => {
+        cpSync(rig.dataDir, then, { recursive: true });
+        return forgetTurns.apply(learner, args);
+      });
+      expect(await present(daemon.getBrain()).forgetLastTurn()).toMatchObject({ removed: true });
+      expect(existsSync(join(rig.dataDir, NOTED))).toBe(false);
+      await daemon.stop();
+      await rm(rig.dataDir, { recursive: true });
+      renameSync(then, rig.dataDir);
+      expect((await whereOnDisk(rig, GONE)).files).toContain("journal");
+
+      const again = await start(rig);
+      expect(await whereOnDisk(rig, GONE)).toEqual({ files: [], tables: [] });
+      expect(existsSync(join(rig.dataDir, NOTED))).toBe(false);
+      expect(said(again)).toEqual([FIRST]);
     },
     testLimit(60_000),
   );
@@ -1479,4 +1544,36 @@ describe("PlaceEraser", () => {
     await eraser({ outbox }).erase(EVERYTHING);
     expect(all).toEqual([]);
   });
+});
+
+describe("a note he has her forget after she dreamt of it", () => {
+  it(
+    "is nowhere on the disk any more, word for word",
+    async () => {
+      const { rig, daemon } = await rigged();
+      const memory = present(daemon.getMemoryStore());
+      const texts = ["He is allergic to Quillonuts", "His sister is called Clara", "He sails"];
+      for (const text of texts) await memory.save({ kind: "fact", text });
+      // Each its own numbers: she takes notes with the same ones for one.
+      const { embedder } = daemon.getRecall() as unknown as {
+        embedder: { embed(all: string[]): Promise<Float32Array[]> };
+      };
+      embedder.embed = (all) =>
+        Promise.resolve(
+          all.map((text) => Float32Array.from(texts, (own) => (text.includes(own) ? 1 : 0.4))),
+        );
+      const report = await present(daemon.getMemoryDreamer()).dream({
+        ...{ enabled: true, localOnly: true, inferenceLocalityLeavesMachine: false },
+        ...{ userAway: true, gameActive: false },
+      });
+      expect(report).toMatchObject({ ran: true, tier1BriefPrecomputed: true, mergedGroups: [] });
+      expect((await whereOnDisk(rig, "Quillonuts")).files.sort()).toEqual(["memory", "memory-os"]);
+
+      const [goes] = memory.all().filter(({ text }) => text.includes("Quillonuts"));
+      expect(await memory.forget(present(goes).id)).toBe(true);
+      expect(await whereOnDisk(rig, "Quillonuts")).toEqual({ files: [], tables: [] });
+      expect((await whereOnDisk(rig, "Clara")).files).toContain("memory");
+    },
+    testLimit(60_000),
+  );
 });

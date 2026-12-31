@@ -132,6 +132,7 @@ import {
   stageRotationFiles,
 } from "./encryptedStore/rotationCommit.ts";
 import {
+  applyStoreRotationSnapshotInParts,
   applyStoreRotationSnapshotToStore,
   captureStoreRotationSnapshot,
   collectRotationPendingEntries,
@@ -1576,7 +1577,10 @@ export class EncryptedStore {
 
         for (const snap of storeSnapshots) {
           mutatedStores.push(snap);
-          applyStoreRotationSnapshotToStore(snap, memoriesById, this);
+          // Her own copy, opened above for this alone (the copy a backup is made from, for one).
+          if (snap.store === tempStore) {
+            await applyStoreRotationSnapshotInParts(snap, memoriesById, this);
+          } else applyStoreRotationSnapshotToStore(snap, memoriesById, this);
           snap.store.vacuum({ strict: true });
         }
         crashPointForTests("key-change:after-her-db");

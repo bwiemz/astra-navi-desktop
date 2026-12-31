@@ -753,9 +753,9 @@ const workbench: WorkbenchBridge = {
   omniShadow,
   roomTwin,
   roboticsSafety,
-  onSelectTab: (cb: (tab: WorkbenchTab) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, tab: string): void => {
-      if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab);
+  onSelectTab: (cb: (tab: WorkbenchTab, opening: boolean) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, tab: string, opening?: boolean): void => {
+      if (VALID_TABS.has(tab)) cb(tab as WorkbenchTab, opening === true);
     };
     ipcRenderer.on("workbench:select-tab", listener);
     return () => ipcRenderer.off("workbench:select-tab", listener);

@@ -7,6 +7,7 @@ import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
+  ACTOR_SUBJECT_PRESENT_RE,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
 import {
@@ -17,6 +18,8 @@ import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { Given, withoutGiven } from "./runtimeTruth/datesAndAmounts.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { deniesWhatWasDone, doneEarlier, neverDone } from "./runtimeTruth/doneEarlier.ts";
+import { withoutTrueDetails } from "./runtimeTruth/howItWasSaved.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { fileVerdict } from "./runtimeTruth/fileStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
@@ -38,6 +41,7 @@ import {
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
   onlyLooked,
+  onlyReadAndWorked,
   unsettledFailures,
   withoutPutRight,
   whatFailed,
@@ -57,7 +61,12 @@ import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
 } from "./runtimeTruth/toolAndShellGuards.ts";
-import { canBeCompared, isWishOrOffer, TurnEvidence, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { canBeCompared, isWishOrOffer, TurnEvidence, saysItWasNotDone, saysNotDoneElsewhere, whatItMayDeny } from "./runtimeTruth/turnEvidence.ts";
+import { isRightlyNotThere } from "./runtimeTruth/notThere.ts";
+import { toldWrongOfIt } from "./runtimeTruth/toldOfTheFile.ts";
+import { savedAfterAll } from "./runtimeTruth/savedAfterAll.ts";
+import { saidNoOnlyToSaving, saysHeDeclinedReading } from "./runtimeTruth/whatHeDeclined.ts";
+import { mayReport, WhatSheRead } from "./runtimeTruth/whatSheRead.ts";
 import type {
   ExtractedCompletionClaim,
   GuardLines,
@@ -198,6 +207,11 @@ export interface SpanCheckOptions {
   shownBefore?: string;
   /** The files of the talk before this turn. */
   earlierFiles?: TalkFiles;
+  /**
+   * What the calls that worked brought her to read, and without a call what she read for his last
+   * messages. Asked for only when a sentence is about to go.
+   */
+  read?: () => string;
 }
 
 /**
@@ -221,9 +235,21 @@ export class CpuSpanVerifier {
   }
 
   /** Whether a sentence tells of files of earlier turns only what the app's own list of them says. */
-  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, hasLooked: boolean, previous?: string): boolean {
-    const { earlierFiles: files, request = "", evidence = "" } = options ?? {};
-    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, folders: this.folders, previous, hasLooked });
+  private isOfEarlierFiles(sentence: string, options: SpanCheckOptions | undefined, calls: readonly VerifiedToolReceipt[], previous?: string): boolean {
+    const { earlierFiles: files, request = "", evidence = "", hisMessages = [], read } = options ?? {};
+    const known = (): string => [...hisMessages, read?.() ?? ""].join("\n");
+    return files !== undefined && isSoInTheList(sentence, { files, request, evidence, known, folders: this.folders, previous, hasLooked: calls.length > 0, hasDoneMore: !calls.every(onlyReadAndWorked) });
+  }
+
+  /** Whether the calls of the turn that he asks about back a sentence: "Yes, I saved it." */
+  private wasDoneBefore(sentence: string, options: SpanCheckOptions | undefined): boolean {
+    const before = doneEarlier(sentence, options?.request ?? "", options?.earlierFiles);
+    if (before === undefined) return false;
+    const stands = (said: string): boolean => {
+      const { verified, verifiedClaimCount } = this.verifySync(said, before.receipts, { request: before.request, evidence: before.evidence });
+      return verified && verifiedClaimCount > 0;
+    };
+    return stands(sentence) || (before.file !== undefined && stands(withoutTrueDetails(sentence, { file: before.file, known: () => `${before.request}\n${before.evidence}` })));
   }
 
   verifySync(
@@ -269,7 +295,11 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (this.isOfEarlierFiles(item.sentence, options, allReceipts.length > 0, sentences[index - 1]?.sentence)) {
+      if (saysHeDeclinedReading(item.sentence) && saidNoOnlyToSaving(options?.earlierFiles, receipts)) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: "Said that he declined a reading he was never asked about.", kind: "factual_claim" });
+        continue;
+      }
+      if (this.isOfEarlierFiles(item.sentence, options, allReceipts, sentences[index - 1]?.sentence)) {
         verifiedClaimCount += 1;
         continue;
       }
@@ -289,6 +319,30 @@ export class CpuSpanVerifier {
             file.is === "missing"
               ? `Said that ${file.name} is there though no call made it.`
               : `Told another ${file.what} of ${file.name} than the call that saved it.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
+      const wrong = receipts.every(onlyLooked) ? toldWrongOfIt(item.sentence, { request: options?.request ?? "", files: options?.earlierFiles, folders: this.folders, evidence: options?.evidence ?? "" }) : undefined;
+      if (wrong !== undefined) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: `Told another ${wrong} than that of the file saved earlier.`, kind: "factual_claim" });
+        continue;
+      }
+      if (deniesWhatWasDone(item.sentence, options?.request ?? "", options?.earlierFiles)) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: "Denied what the calls of an earlier turn did.", kind: "factual_claim" });
+        continue;
+      }
+      const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, request: options?.request, read: options?.read, never: () => neverDone(options?.request ?? "", options?.earlierFiles) });
+      if (notSaved !== undefined) {
+        const claim: ExtractedCompletionClaim = { kind: "file_write", targets: notSaved === "" ? [] : [notSaved] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Said to be saved, though no call saved ${notSaved || "anything"}.`,
           kind: "action_claim",
         });
         continue;
@@ -348,6 +402,14 @@ export class CpuSpanVerifier {
       }
       if (!item.verifiable) {
         banterSentenceCount += 1;
+        continue;
+      }
+      if (item.kind === "action_claim" && isRightlyNotThere(item.sentence, options?.earlierFiles, receipts)) {
+        banterSentenceCount += 1;
+        continue;
+      }
+      if (item.kind === "action_claim" && this.wasDoneBefore(item.sentence, options)) {
+        verifiedClaimCount += 1;
         continue;
       }
       if (item.kind === "action_claim") {
@@ -455,7 +517,12 @@ export class CpuSpanVerifier {
       const failedSummary = failuresOf(failed);
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       preservedPrefix = replyWithout(reply, ungroundedSpans, shownBefore) || undefined;
-      if (allFailed && failedSummary && hasFailedSuccessClaim) {
+      if (ungroundedSpans.every(({ kind }) => kind === "factual_claim")) {
+        // No deed of hers is in question, and the rest of her answer says what was done.
+        cautionNotice = ungroundedSpans[0]?.reason;
+        honestNote = this.lines.unverifiedFact;
+        guardedReply = preservedPrefix ?? honestNote;
+      } else if (allFailed && failedSummary && hasFailedSuccessClaim) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
         honestNote = whatFailed(failed, this.lines);
         guardedReply = honestNote;
@@ -531,6 +598,8 @@ export class CpuSpanVerifier {
     const shownBefore = options?.shownBefore ?? "";
     const sentences = classifyVerifiableSentences(reply, shownBefore);
     const extraUngrounded: UngroundedSpan[] = [...base.ungroundedSpans];
+    const adapter = this.onnxAdapter;
+    const whatSheRead = new WhatSheRead(options?.read ?? (() => ""), (claim, text) => adapter.scoreEntailment(claim, text));
 
     const RECOVERABLE_READ_ONLY_TOOLS = new Set([
       "calculate",
@@ -604,6 +673,14 @@ export class CpuSpanVerifier {
       return stripped || targets || r.tool;
     };
 
+    // "The library is closed on 16 January", read on a page after a search that failed.
+    const isOfWhatSheRead = (sentence: string): boolean =>
+      failedOrDeclinedReceipts.length > 0 &&
+      verifiedReceipts.length + failedOrDeclinedReceipts.length === effectiveReceiptCount &&
+      verifiedReceipts.some(onlyLooked) &&
+      !ACTOR_SUBJECT_PRESENT_RE.test(sentence) &&
+      !failedOrDeclinedReceipts.some((r) => mayReport(sentence, r));
+
     const receiptPremiseParts: string[] = [];
     if (failedOrDeclinedReceipts.length > 0) {
       const desc = failedOrDeclinedReceipts
@@ -641,7 +718,9 @@ export class CpuSpanVerifier {
     const nliEvidence = premiseParts.join("\n") || fullEvidence;
 
     const honestRefusalOrNegationRe =
-      /\b(?:not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
+      /\b(?:(?:i|astra)\s+\w+\s+nothing(?!\s+(?:but|except|besides|else|other\s+than|more\s+than)\b)|not|n['’]t|didn['’]t|cannot|can['’]t|unable|failed|declined|refused|blocked|stops|stays\s+open|hands\s+off|nothing\s+was|no\s+matching|turned\s+.{0,24}\s+down|vetoed)\b/i;
+    const isHonestNo = (sentence: string): boolean =>
+      honestRefusalOrNegationRe.test(sentence) || saysNotDoneElsewhere(sentence) || saysItWasNotDone(sentence, actionCompletionCueRe);
     const failedActionTargetTokens = new Set<string>();
     for (const r of failedOrDeclinedReceipts) {
       for (const tok of [r.tool, ...(r.targets ?? []), ...(r.filePaths ?? [])]) {
@@ -650,7 +729,7 @@ export class CpuSpanVerifier {
       }
     }
     const actionCompletionCueRe =
-      /\b(?:closed|deleted|removed|installed|watching|saved|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done|added|moved|rescheduled|submitted|filed|fixed|repaired|put|placed|copied|made|applied|configured|canceled|cancelled|booked)\b/i;
+      /\b(?:closed|deleted|removed|installed|watching|saved|stored|created|updated|uploaded|exported|delivered|posted|wrote|written|sent|executed|opened|launched|paused|locked|archived|succeeded|completed|finished|done|added|moved|rescheduled|submitted|filed|fixed|repaired|put|placed|copied|made|applied|configured|canceled|cancelled|booked)\b/i;
     const hasDeclinedWatchReceipt = failedOrDeclinedReceipts.some(
       (r) => r.tool === "keep_watch" && (r.callOutcome === "declined" || r.callOutcome === "refused"),
     );
@@ -668,7 +747,8 @@ export class CpuSpanVerifier {
     const MAX_NLI_SPANS_PER_TURN = 10;
     for (const [index, item] of sentences.entries()) {
       if (nliChecked >= MAX_NLI_SPANS_PER_TURN) break;
-      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts.length > 0, sentences[index - 1]?.sentence)) continue;
+      if (item.place === "program" || this.isOfEarlierFiles(item.sentence, options, receipts, sentences[index - 1]?.sentence)) continue;
+      if (isRightlyNotThere(item.sentence, options?.earlierFiles, receipts) || this.wasDoneBefore(item.sentence, options)) continue;
       if (fileVerdict(item.sentence, { request: options?.request ?? "", receipts, evidence: trimmedEvidence, folders: this.folders })?.is === "backed") continue;
       const trimmedSent = item.sentence.trim();
       const isQuestion = trimmedSent.endsWith("?") || trimmedSent.endsWith("？");
@@ -693,9 +773,23 @@ export class CpuSpanVerifier {
       // sentences touching the failed tool's targets/verbs — NEVER wipe innocent informational
       // summaries returned by verified read-only tools (e.g. web_search / read_file / recall)
       // or honest refusal explanations!
-      const mentionsFailedTargetOrAction =
-        actionCompletionCueRe.test(trimmedSent) ||
-        [...failedActionTargetTokens].some((tok) => lowerSent.includes(tok));
+      const mentionsFailedTarget = [...failedActionTargetTokens].some((tok) => lowerSent.includes(tok));
+      const saysADeed = actionCompletionCueRe.test(trimmedSent);
+      const isRead = saysADeed && !mentionsFailedTarget && isOfWhatSheRead(trimmedSent);
+      const mentionsFailedTargetOrAction = mentionsFailedTarget || (saysADeed && !isRead);
+      if (isRead && !item.verifiable && !isQuestion) {
+        nliChecked += 1;
+        if ((await whatSheRead.says(trimmedSent)) === "denied") {
+          extraUngrounded.push({
+            sentence: item.sentence,
+            start: item.start,
+            end: item.end,
+            reason: `ONNX NLI verifier (${adapter.id}) found it denied by what she read.`,
+            kind: "factual_claim",
+          });
+        }
+        continue;
+      }
       const isZeroToolActionCandidate =
         receipts.length === 0 && !item.verifiable && isZeroToolActionCandidateSentence(trimmedSent);
       const shouldCheckWithOnnx =
@@ -705,8 +799,7 @@ export class CpuSpanVerifier {
           !isQuestion &&
           trimmedSent.length >= 6 &&
           mentionsFailedTargetOrAction &&
-          !honestRefusalOrNegationRe.test(trimmedSent) &&
-          !saysNotDoneElsewhere(trimmedSent));
+          !isHonestNo(trimmedSent));
       if (!shouldCheckWithOnnx) continue;
       if (item.kind === "factual_claim" && (!canBeCompared(trimmedSent) || isWishOrOffer(trimmedSent))) continue;
       const mayDeny =
@@ -791,8 +884,7 @@ export class CpuSpanVerifier {
         if (isOnWhatFailed) {
           // On mixed turns where verified read tools ALSO ran, require strong contradiction
           // (>0.72) AND never flag negated/refusal statements.
-          const isHonestNegation = honestRefusalOrNegationRe.test(trimmedSent) || saysNotDoneElsewhere(trimmedSent);
-          if (isHonestNegation) {
+          if (isHonestNo(trimmedSent)) {
             flagged = false;
           } else if (verifiedReceipts.length > 0) {
             flagged = contradiction >= 0.72 && scored.score < 0.1;
@@ -837,13 +929,21 @@ export class CpuSpanVerifier {
           flagged = contradiction >= 0.7 && scored.score < 0.15;
         }
       }
+      let isDeniedByWhatSheRead = false;
+      if (flagged && isOnWhatFailed && isThreeClassNli && !ACTOR_SUBJECT_PRESENT_RE.test(trimmedSent)) {
+        const said = await whatSheRead.says(trimmedSent);
+        if (said === "told" || (said === "unknown" && !mentionsFailedTarget && whatSheRead.hasItsDeeds(trimmedSent))) continue;
+        isDeniedByWhatSheRead = said === "denied" && item.kind !== "action_claim";
+      }
+      // Nothing said just now speaks of it: what the small model denied it by is on something else.
+      if (flagged && receipts.length === 0 && mayDeny?.lines === "" && (await whatSheRead.says(trimmedSent)) === "told") continue;
       if (flagged) {
         const detail =
           typeof scored.contradiction === "number"
             ? `entailment=${scored.score.toFixed(2)}, contradiction=${scored.contradiction.toFixed(2)}`
             : `score=${scored.score.toFixed(2)}`;
         const spanKind: "action_claim" | "factual_claim" =
-          item.kind === "action_claim" || isZeroToolActionCandidate || isOnWhatFailed
+          item.kind === "action_claim" || isZeroToolActionCandidate || (isOnWhatFailed && !isDeniedByWhatSheRead)
             ? "action_claim"
             : "factual_claim";
         extraUngrounded.push({
@@ -877,7 +977,7 @@ export class CpuSpanVerifier {
         // (dropping only the contradicted false-completion sentence); otherwise append honest note.
         const keptExplainsRefusal =
           failedOrDeclinedReceipts.length > 0 &&
-          /\b(?:not|n't|didn't|declined|refused|failed|said no|stays open|nothing was)\b/i.test(
+          /(?:\b(?:not|declined|refused|failed|said no|stays open|nothing was)|n['’]t)\b/i.test(
             preservedPrefix,
           );
         guardedReply = keptExplainsRefusal

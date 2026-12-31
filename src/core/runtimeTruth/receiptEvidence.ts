@@ -6,6 +6,7 @@ import { PLAYERS, statesMeantBy } from "./deviceStates.ts";
 import { kindsNamedIn } from "./effectNames.ts";
 import { onlyLooks } from "./lookOnlyCommands.ts";
 import { movedBy, type MovedFile } from "./movedFiles.ts";
+import { ownFilesOf } from "./ownFiles.ts";
 import { eventsToldIn } from "./reports.ts";
 import { simpleCommands } from "./shellParts.ts";
 import { statesShownBy } from "./stateClaims.ts";
@@ -943,6 +944,7 @@ export function buildToolReceiptsFromCalls(
       text(parsedInput, "action"),
       command,
     );
+    const ownFiles = ownFilesOf(call.tool, parsedInput, call.result);
     const nothingThere = call.outcome !== "declined" && call.outcome !== "refused" &&
       postConditionStatus === "failed" && NOTHING_TO_ACT_ON_RE.test(call.result.slice(0, 400));
 
@@ -959,6 +961,7 @@ export function buildToolReceiptsFromCalls(
       ...(evidence.targets.length > 0 ? { targets: evidence.targets } : {}),
       ...(evidence.filePaths.length > 0 ? { filePaths: evidence.filePaths } : {}),
       ...(evidence.moves ? { moves: evidence.moves } : {}),
+      ...(ownFiles ? { ownFiles } : {}),
       ...(evidence.serviceTargets.length > 0 ? { serviceTargets: evidence.serviceTargets } : {}),
       ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
       ...(evidence.counts ? { counts: evidence.counts } : {}),

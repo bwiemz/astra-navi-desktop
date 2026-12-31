@@ -354,8 +354,8 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     if (wbWindow && !wbWindow.isDestroyed() && pageReady) wbWindow.webContents.send(channel);
   }
 
-  function sendTab(win: BrowserWindow, tab: WorkbenchTab): void {
-    win.webContents.send("workbench:select-tab", tab);
+  function sendTab(win: BrowserWindow, tab: WorkbenchTab, opening = false): void {
+    win.webContents.send("workbench:select-tab", tab, opening);
   }
 
   function open(tab?: WorkbenchTab): void {
@@ -387,7 +387,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
     win.once("ready-to-show", () => win.show());
     win.webContents.once("did-finish-load", () => {
       pageReady = true;
-      if (!win.isDestroyed()) sendTab(win, currentTab);
+      if (!win.isDestroyed()) sendTab(win, currentTab, true);
     });
     win.on("closed", () => {
       if (wbWindow === win) {

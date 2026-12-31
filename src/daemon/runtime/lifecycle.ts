@@ -778,6 +778,8 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
     self.startAbandon?.abort();
     // Commands her background checks started (the battery's PowerShell, say) end now.
     self.untilStopped.abort();
+    // Thousands of notes can still be waiting for their vectors: the next start goes on with them.
+    self.recall?.stop();
     // Her hands first, at once: nothing acts on the desktop while the rest closes, and their
     // worker (win_hands.ps1 -Serve on Windows, a PowerShell) is let go however long the rest
     // takes. Last in the closing below, a closing that ran past its time on a busy Windows PC

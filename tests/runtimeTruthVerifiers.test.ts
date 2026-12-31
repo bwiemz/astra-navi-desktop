@@ -436,6 +436,25 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     for (const note of refused) expect(verifyMemoryWriteEntailment(note, said).missingNumbers, note).not.toEqual([]);
     expect(verifyMemoryWriteEntailment("New payment of 95 euros from 02.01.2027", said).missingNumbers).toEqual(["95"]);
     // A month and a day that the turn has only apart are no day of it.
+    // On a real computer the reader wrote "85.00" and "02.01.2027", and her French note was refused twice.
+    const read = "The new monthly advance payment is 85.00 €. The first new advance payment is due on 02.01.2027. It was 1,234.50 € in all, for 1,400 kWh on 2026-12-05.";
+    for (const note of [
+      "Facture électricité - nouvelle mensualité 85,00 € à partir du 02.01.2027.",
+      "Facture électricité - nouvelle mensualité 85,00 € à partir du 02/01/2027",
+      "Nouvelle mensualité de 85 € à partir du 2 janvier 2027",
+      "In all 1.234,50 €",
+      "In all 1 234,50 € for 1400 kWh",
+      "85,0 € from 2027-01-02",
+    ]) expect(verifyMemoryWriteEntailment(note, read).missingNumbers, note).toEqual([]);
+    for (const [note, missing] of [
+      ["Nouvelle mensualité 85,50 € à partir du 02/01/2027", ["50"]],
+      ["Nouvelle mensualité 85,00 € à partir du 02/01/2028", ["2028"]],
+      ["Nouvelle mensualité 85,00 € à partir du 03/01/2027", ["03", "01", "2027"]],
+      ["In all 1,23 €", ["23"]],
+      ["In all 12.345 €", ["12.345"]],
+      ["For 7 people", ["7"]],
+      ["For 5 people", ["5"]],
+    ] as const) expect(verifyMemoryWriteEntailment(note, read).missingNumbers, note).toEqual(missing);
     expect(verifyMemoryWriteEntailment("Dentist on 2027-05-24", "The dentist in May 2027. The 24th is free.").missingNumbers).not.toEqual([]);
   });
 

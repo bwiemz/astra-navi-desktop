@@ -135,7 +135,7 @@ export const WORD_PLACES = {
     databases: [String.raw`visual-episodic\.db`],
   },
   olderCopies: {
-    name: "older copies of all this, deleted whole",
+    name: "older copies of all this, deleted or written again without it",
     files: [String.raw`pre-migration\..+`],
   },
 } as const satisfies Record<string, WordPlace>;

@@ -816,6 +816,57 @@ describe("Phase v6.4 Track 2: Real Multi-Process Pinned-mTLS AAIF A2A Personal F
   );
 
   it(
+    "lets a longer step on another computer run to its end, and keeps one cancelled as its answer comes",
+    async () => {
+      let asTheAnswerComes: (() => unknown) | null = null;
+      const orchestrator = new A2aFleetOrchestrator({
+        now: () => {
+          const act = asTheAnswerComes;
+          asTheAnswerComes = null;
+          act?.();
+          return Date.now();
+        },
+      });
+      activeOrchestrators.push(orchestrator);
+      const worker = await spawnWorkerNode({ nodeId: "worker-long", orchestrator });
+      const { card, certSha256 } = worker;
+      expect(orchestrator.enrollNode({ card, expectedCertSha256: certSha256 }).ok).toBe(true);
+      const start = async (missionId: string): Promise<void> => {
+        const { ok } = orchestrator.dispatchMission({
+          missionId,
+          title: "A longer step",
+          nodes: [
+            {
+              id: `${missionId}-step`,
+              title: "Compute",
+              targetNodeId: "worker-long",
+              skill: "fleet.long_running_job",
+              accessClass: "read_only",
+              taskScopedPayload: { durationMs: 1_000 },
+            },
+          ],
+        });
+        expect(ok).toBe(true);
+        await worker.waitForStepStarted(`${missionId}-step`);
+      };
+      await start("runs");
+      const done = await orchestrator.waitForMissionSettledOrAwaitingApproval("runs");
+      expect(done?.steps[0]).toMatchObject({
+        status: "completed",
+        outputSummary: "Long running job finished.",
+      });
+
+      await start("cancelled");
+      asTheAnswerComes = () => orchestrator.abortMission("cancelled");
+      await vi.waitFor(() => expect(asTheAnswerComes).toBeNull(), 10_000);
+      await new Promise((later) => setTimeout(later, 100));
+      const cancelled = await orchestrator.waitForMissionSettledOrAwaitingApproval("cancelled");
+      expect(cancelled).toMatchObject({ status: "cancelled", steps: [{ status: "cancelled" }] });
+    },
+    testLimit(45_000),
+  );
+
+  it(
     "recovers cleanly from mid-flight SIGKILL of a remote Worker OS process, cancels downstream DAG edges, and leaves 0 orphan child processes (ESRCH)",
     async () => {
       const orchestrator = new A2aFleetOrchestrator();

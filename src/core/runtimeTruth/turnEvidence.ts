@@ -235,6 +235,19 @@ export function saysNotDoneElsewhere(sentence: string): boolean {
   return NOT_DONE_ELSEWHERE_RE.test(sentence.slice(0, MAX_READ));
 }
 
+/**
+ * "The summary wasn't saved, Captain.": each deed of the sentence has its "n't" close before it.
+ * "I saved it, don't worry" and "It isn't lost, I saved it" say the opposite.
+ */
+export function saysItWasNotDone(sentence: string, deed: RegExp): boolean {
+  const clauses = sentence.slice(0, MAX_READ).split(/[,;:()\u2013\u2014]|\b(?:but|and|so|since|because|as|then|though)\b/i).filter((clause) => deed.test(clause));
+  const isDenied = (clause: string): boolean => {
+    const [, after] = /n['’]t((?:\s+[\p{L}'’]+){1,4})/iu.exec(clause) ?? [];
+    return after !== undefined && deed.test(after) && !deed.test(clause.slice(0, clause.search(/n['’]t/i)));
+  };
+  return clauses.length > 0 && clauses.every(isDenied);
+}
+
 /** The model that compares a sentence with the evidence reads no Japanese and no Chinese: it finds
  * none of the false ones there, and cuts a true one now and then. */
 export function canBeCompared(sentence: string): boolean {

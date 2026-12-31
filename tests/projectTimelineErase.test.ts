@@ -96,6 +96,17 @@ describe("erasing a project in the Workbench", () => {
     expect(her.asks()).toBeNull();
   });
 
+  it("asks on the page he sees when it is drawn anew while the numbers are counted", async () => {
+    const her = page();
+    const pressed = her.press("pg-erase-project-btn");
+    her.draw();
+    await pressed;
+    expect(her.asks()).toContain("aetherfall");
+    await her.press("pg-erase-confirm-btn");
+    expect(her.erased).toEqual(["aetherfall"]);
+    expect(her.asks()).toBeNull();
+  });
+
   it("asks again when more would go by now than the question says", async () => {
     const her = page();
     await her.press("pg-erase-project-btn");

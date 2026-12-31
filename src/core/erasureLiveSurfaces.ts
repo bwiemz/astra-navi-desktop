@@ -52,6 +52,8 @@ export interface OwnerWordsPurgeResult extends LiveSurfacePurgeResult {
 }
 
 export interface BrainErasureSurface {
+  /** False before her first turn: the saved conversation is only in its file then. */
+  hasSavedConversation?(): boolean;
   previewConversationErasure(matchTokens: readonly string[]): LiveSurfacePreview;
   purgeConversationForErasure(matchTokens: readonly string[]): Promise<OwnerWordsPurgeResult>;
 }
@@ -611,10 +613,17 @@ export async function previewLiveErasureSurfaces(
     };
   }
   // In the order of the erase, and like there with the words of what goes before.
-  const conv = surfaces.brain
-    ? surfaces.brain.previewConversationErasure(matcher.tokens)
-    : (await eraseFromSealedConversation(surfaces, matcher, false)).preview;
-  const said = conv.erasedTexts ?? [];
+  const { brain } = surfaces;
+  const live = brain?.previewConversationErasure(matcher.tokens);
+  const saved =
+    brain?.hasSavedConversation?.() === false || !brain
+      ? (await eraseFromSealedConversation(surfaces, matcher, false)).preview
+      : undefined;
+  const conv = {
+    count: (saved?.count ?? 0) + (live?.count ?? 0),
+    excerpts: [...(saved?.excerpts ?? []), ...(live?.excerpts ?? [])],
+  };
+  const said = [...(saved?.erasedTexts ?? []), ...(live?.erasedTexts ?? [])];
   const journal = surfaces.learner
     ? surfaces.learner.previewJournalErasure(matcher.tokens, said)
     : (await eraseFromSealedJournal(surfaces, matcher, false, said)).preview;

@@ -38,6 +38,7 @@ import {
   toIsoTimestamp,
   tokenizeMemoryText,
 } from "./memoryOs/helpers.ts";
+import { CORE_BRIEF_KEY } from "./memoryOs/noteMirror.ts";
 import {
   attachBidirectionalLink,
   buildInspectionSnapshot,
@@ -1162,24 +1163,31 @@ export class MemoryOsStore {
     return this.sqliteIndex.searchAssociative(query, queryVector, options);
   }
 
-  /** Stores a precomputed Tier-1 Core working brief during idle dreaming (`0 ms` interactive read). */
-  upsertPrecomputedCoreBrief(briefText: string, at?: string): Promise<CoreWorkingFact> {
+  /**
+   * Stores a precomputed Tier-1 Core working brief during idle dreaming (`0 ms` interactive read).
+   * `madeOf` names the notes it quotes: it goes with the first of them that does.
+   */
+  upsertPrecomputedCoreBrief(
+    briefText: string,
+    at?: string,
+    madeOf: readonly string[] = [],
+  ): Promise<CoreWorkingFact> {
     return this.runSerialized(async () => {
       const state = await this.ensureLoadedInternal();
       const nowIso = toIsoTimestamp(at, this.nowMs());
       const cleanBrief = withoutSecrets(briefText).trim().slice(0, 3800);
       const existingIdx = state.coreWorking.facts.findIndex(
-        (f) => f.key === "tier1_precomputed_brief" && f.compartmentId === DEFAULT_COMPARTMENT_ID,
+        (f) => f.key === CORE_BRIEF_KEY && f.compartmentId === DEFAULT_COMPARTMENT_ID,
       );
       const existing = existingIdx >= 0 ? state.coreWorking.facts[existingIdx] : undefined;
       const fact: CoreWorkingFact = {
         id: existing?.id ?? `core-brief-${randomUUID().slice(0, 8)}`,
-        key: "tier1_precomputed_brief",
+        key: CORE_BRIEF_KEY,
         value: cleanBrief,
         priority: 95,
         pinned: true,
         compartmentId: DEFAULT_COMPARTMENT_ID,
-        provenanceParents: existing?.provenanceParents ?? [],
+        provenanceParents: [...madeOf],
         createdAt: existing?.createdAt ?? nowIso,
         updatedAt: nowIso,
       };
@@ -1197,7 +1205,7 @@ export class MemoryOsStore {
   getPrecomputedCoreBrief(): string | null {
     if (!this.state) return null;
     const found = this.state.coreWorking.facts.find(
-      (f) => f.key === "tier1_precomputed_brief" && f.compartmentId === DEFAULT_COMPARTMENT_ID,
+      (f) => f.key === CORE_BRIEF_KEY && f.compartmentId === DEFAULT_COMPARTMENT_ID,
     );
     return found?.value ?? null;
   }

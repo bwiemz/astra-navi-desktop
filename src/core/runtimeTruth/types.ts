@@ -1,6 +1,8 @@
 import type { LanguageCode } from "../languages.ts";
+import type { TalkFiles } from "../talkFiles.ts";
 import type { TracedCall } from "../trace.ts";
 import type { MovedFile } from "./movedFiles.ts";
+import type { OwnFiles } from "./ownFiles.ts";
 
 // ─── 1. Closed-World Tool & MCP Resolver Types ──────────────────────────────────
 
@@ -131,6 +133,8 @@ export interface VerifiedToolReceipt {
   filePaths?: string[];
   /** Set where a command did nothing but move, rename or copy files: `filePaths` holds the new places too. */
   moves?: readonly MovedFile[];
+  /** The files the call itself was for, where that is known: `filePaths` also has those its answer names. */
+  ownFiles?: OwnFiles;
   /** Normalized service names acted upon by this call (`P0-1`). */
   serviceTargets?: string[];
   /** Normalized recipients (emails, display names, handles, channels) verified on send calls (`P0-1`). */
@@ -316,6 +320,9 @@ export interface GuardLines {
   declined: string;
   /** A rule of his or of hers stopped all that did not run. */
   refused: string;
+  /** The same two after a line on what was done, so that it is not what the "no" seems to be about. */
+  declinedRest: string;
+  refusedRest: string;
   /** Every receipt was a dry-run simulation. */
   dryRunOnly: string;
   /** Tools ran, but none of them backs what she said. */
@@ -340,6 +347,8 @@ export interface SynthesizedCompletionOptions {
   preservedPrefix?: string;
   /** What he sees of the reply already, before `preservedPrefix`. */
   shownBefore?: string;
+  /** The files of the talk so far: of one saved earlier it is not said that it was not written. */
+  earlierFiles?: TalkFiles;
 }
 
 export interface SynthesizedCompletionResult {

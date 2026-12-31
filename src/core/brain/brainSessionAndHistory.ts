@@ -755,6 +755,12 @@ function buildConversationEnvelopePayload(brain: BrainTurnRuntime): string {
   return JSON.stringify(envelope);
 }
 
+/** Whether hers has the saved conversation in it, or takes its place: before, that is a file only. */
+export function hasSavedConversation(brain: BrainTurnRuntime): boolean {
+  const { recoveredGeneration, replaceAfterTransientGeneration } = getRecoveryState(brain);
+  return [recoveredGeneration, replaceAfterTransientGeneration].includes(brain.conversationsStarted);
+}
+
 /** Previews whole-term matches inside the live conversation history without mutating. */
 export function previewBrainConversationErasure(
   brain: BrainTurnRuntime,

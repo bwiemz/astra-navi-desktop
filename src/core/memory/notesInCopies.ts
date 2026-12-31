@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { rm, stat } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { lazySchema } from "../../shared/lazySchema.ts";
 import { assertDataDirWritable } from "../dataDirFreeze.ts";
 import { KeyUnavailableError, type EncryptedStore } from "../encryptedStore.ts";
+import { notesMirroredIn, parseMemoryOs, takeNotesOutOf } from "../memoryOs/noteMirror.ts";
 import {
   MAX_SEALED_COPY_BYTES,
   readRegularFileBounded,
@@ -40,6 +41,8 @@ interface Forgotten {
   readonly history: boolean;
   /** Notes in whose place another stands, by id: the same one as it is now, or what he typed. */
   readonly now: Readonly<Record<string, string>>;
+  /** Digest of the file of her own notes, which still had them: it changes when that is saved. */
+  readonly before?: string | undefined;
 }
 const FileSchema = lazySchema(() =>
   z.object({
@@ -50,6 +53,7 @@ const FileSchema = lazySchema(() =>
         marks: z.array(z.string()),
         history: z.boolean(),
         now: z.record(z.string(), z.string()),
+        before: z.string().optional(),
       }),
     ),
   }),
@@ -110,8 +114,9 @@ function takeOut(
   return [...changed];
 }
 
-const areApart = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
-  ![...a].some((id) => b.has(id));
+/** Whether `held` is known to have none of `ids`. */
+const areApart = (ids: ReadonlySet<string>, held: ReadonlySet<string> | null): boolean =>
+  held !== null && ![...ids].some((id) => held.has(id));
 
 /** Where a copy of her database has something of a note, and by which column it is found. */
 const NOTE_ROWS: readonly { table: string; column: string }[] = [
@@ -160,17 +165,53 @@ function withoutRowsOf(db: DatabaseSync, enc: EncryptedStore, ids: ReadonlySet<s
   return Buffer.from(image.buffer, image.byteOffset, image.byteLength);
 }
 
+/** What was found in a copy that has her notes by their ids. */
+interface Looked {
+  /** The notes it has something of; null when it does not say. */
+  readonly held: ReadonlySet<string> | null;
+  /** What it holds without any of `ids`; null when it had nothing of them. */
+  readonly without: Buffer | null;
+}
+
+type Look = (contents: Buffer, enc: EncryptedStore, ids: ReadonlySet<string>) => Looked;
+
+const lookIntoDatabase: Look = (contents, enc, ids) => {
+  const db = databaseFromBytes(contents);
+  try {
+    const held = noteIdsIn(db, enc);
+    return { held, without: areApart(ids, held) ? null : withoutRowsOf(db, enc, ids) };
+  } finally {
+    db.close();
+  }
+};
+
+const lookIntoMemoryOs: Look = (contents, _enc, ids) => {
+  const state = parseMemoryOs(contents);
+  const held = notesMirroredIn(state);
+  if (areApart(ids, held)) return { held, without: null };
+  takeNotesOutOf(state, ids);
+  return { held, without: Buffer.from(`${JSON.stringify(state)}\n`, "utf8") };
+};
+
+/** The copies beside that of her notes which have them too, told apart by their ids alone. */
+const BY_IDS: ReadonlyMap<string, Look> = new Map([
+  ["her.db", lookIntoDatabase],
+  ["memory-os.enc", lookIntoMemoryOs],
+]);
+
 export interface NotesInCopiesOptions {
   readonly dataDir: () => string;
   readonly encryptedStore: () => EncryptedStore | null;
+  /** The file of her own notes. */
+  readonly ownNotes: () => string;
   /** The note of that id as it is now. */
   readonly current: (id: string) => Memory | undefined;
 }
 
 /**
  * Takes a note he has her forget out of the copies a profile restore kept of what it replaced
- * (`pre-restore-backups/`): out of her notes there, her database, and what her journal told of
- * it. Everything else in a copy stays.
+ * (`pre-restore-backups/`): out of her notes there, her database, her layered memory, and what
+ * her journal told of it. Everything else in a copy stays.
  *
  * What is to go is written down before her own notes are saved without it, so neither a crash
  * nor a copy that is busy ends it: the next forget, or the next start, goes on.
@@ -183,8 +224,8 @@ export class NotesInCopies {
   private isOnDisk = false;
   private work: Promise<void> = Promise.resolve();
   private readonly told = new Set<string>();
-  /** Which notes a copy of her database has, by its file: each is large, and most hold none of it. */
-  private readonly known = new Map<string, { stamp: string; ids: ReadonlySet<string> }>();
+  /** Which notes such a copy has (`BY_IDS`), by its file: each is large, and most hold none of it. */
+  private readonly known = new Map<string, { stamp: string; held: Looked["held"] }>();
 
   constructor(options: NotesInCopiesOptions) {
     this.options = options;
@@ -204,8 +245,32 @@ export class NotesInCopies {
       marks: outright ? [...new Set(gone.map(markOf))].filter((mark) => !said.has(mark)) : [],
       history: outright,
       now: Object.fromEntries([...(now ?? [])].map(([id, note]) => [id, note.id])),
+      before: outright ? await this.ownNotesAsTheyAre() : undefined,
     });
     await this.next(() => this.keep(enc));
+  }
+
+  /**
+   * The notes he had her forget as she was closed in the middle of it: that is written down, and
+   * the file of her own notes is still the one that has them. One he put back since is another.
+   */
+  async cutShort(): Promise<string[]> {
+    const enc = this.options.encryptedStore();
+    if (!enc || !existsSync(join(this.root(), FORGET_IN_COPIES_FILE))) return [];
+    let ids: string[] = [];
+    await this.next(async () => {
+      await this.readLeft(enc);
+      const own = await this.ownNotesAsTheyAre();
+      ids = this.forgotten
+        .filter(({ before }) => own !== undefined && before === own)
+        .flatMap((one) => one.ids);
+    });
+    return ids;
+  }
+
+  private async ownNotesAsTheyAre(): Promise<string | undefined> {
+    const contents = await readFile(this.options.ownNotes()).catch(() => null);
+    return contents ? createHash("sha256").update(contents).digest("hex") : undefined;
   }
 
   /** Takes out what was written down, now or by an earlier run. What is busy is left for later. */
@@ -266,25 +331,22 @@ export class NotesInCopies {
       });
       if (write) writeNotes.push(write);
     }
-    for (const copy of copies.filter(({ name }) => name === "her.db")) {
+    for (const copy of copies) {
+      const look = BY_IDS.get(copy.name);
+      if (!look) continue;
       const { size, mtimeMs } = await stat(copy.file);
       const known = this.known.get(copy.file);
       const isSame = known?.stamp === `${size}:${mtimeMs}`;
-      if (isSame && areApart(ids, known.ids)) continue;
+      if (isSame && areApart(ids, known.held)) continue;
       const write = await this.change(copy, enc, (contents) => {
-        const db = databaseFromBytes(contents);
-        try {
-          const has = noteIdsIn(db, enc);
-          this.known.set(copy.file, { stamp: `${size}:${mtimeMs}`, ids: has });
-          return areApart(ids, has) ? null : withoutRowsOf(db, enc, ids);
-        } finally {
-          db.close();
-        }
+        const { held, without } = look(contents, enc, ids);
+        this.known.set(copy.file, { stamp: `${size}:${mtimeMs}`, held });
+        return without;
       });
       await write?.();
     }
-    // Her notes last: only they say under which other ids her database has the same words, which
-    // the next try has to know as well while that is busy.
+    // Her notes last: only they say under which other ids the others have the same words, which
+    // the next try has to know as well while one of those is busy.
     for (const write of writeNotes) await write();
   }
 

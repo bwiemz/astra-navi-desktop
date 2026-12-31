@@ -9,6 +9,8 @@
  * ("want me to install it?") and things the user did themselves.
  */
 
+import { asksToKeepInEurope, saysSheKeptInEurope } from "./keepingInEurope.ts";
+
 /** Persona names this assistant goes by (current Astra / Astra Navi and legacy AI-chan). */
 const NAVI_NAME = String.raw`(?:astra(?:\s+navi)?|ai-chan)`;
 
@@ -944,11 +946,12 @@ const WRITES_ELSEWHERE = new RegExp(
 );
 const ASKS_TO_KEEP_OTHER_LANGUAGES =
   /^(?:请|請|帮我|幫我|麻烦|麻煩)?(?:记住|記住|记下|記下|记一下|記一下)|(?:覚えて|覚えといて|覚えておいて|メモして|メモしといて|メモしておいて|記録して)(?:ください|下さい|くれ|ね|よ|ほしい|欲しい)?(?:[。.!！]?$|[、，,：:])|[，,、：:]\s*(?:请|請|帮我|幫我)?(?:记住|記住|记下来?|記下來?|记一下|記一下)(?:这个|這個|这件事|這件事|这一点|這一點|一下|哦|啊|呀)?[。.!！]?$|忘れないで(?:ね|よ|ください|下さい|くれ|ほしい|欲しい)?[。.!！]?$|^(?:请|請)?(?:别|別|不要)忘(?:了|记|記)/;
-/** "Don't forget…" is the "don't" that asks. */
-const DONT_FORGET = /^\W*(?:please |pls )?(?:don'?t|do not) forget\b/i;
+/** "Don't forget…" and "No olvides…" are the "don't" that asks. */
+const DONT_FORGET = /^\W*(?:(?:please |pls )?(?:don'?t|do not) forget|no (?:te )?olvides)\b/i;
 const DONT_FORGET_OTHER_LANGUAGES = /^(?:请|請)?(?:别|別|不要)忘(?:了|记|記)/;
 
 function asksToKeepIn(sentence: string): boolean {
+  if (asksToKeepInEurope(sentence)) return true;
   const question = /\?\s*$/.test(sentence);
   if ((question ? ASKS_TO_MIND_POLITELY : ASKS_TO_MIND).test(sentence)) return true;
   if ((question ? ASKS_TO_WRITE_POLITELY : ASKS_TO_WRITE).test(sentence)) {
@@ -1169,10 +1172,12 @@ function claimingSentences(reply: string): string[] {
 
 /** True when the reply says, as a plain fact or a promise, that she kept the thing or will. */
 export function saysSheKeptIt(reply: string): boolean {
-  return claimingSentences(reply).some(
-    (sentence) =>
-      SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence) ||
-      SAYS_SHE_KEPT.some((pattern) => pattern.test(sentence)),
+  return (
+    claimingSentences(reply).some(
+      (sentence) =>
+        SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence) ||
+        SAYS_SHE_KEPT.some((pattern) => pattern.test(sentence)),
+    ) || sentencesOf(reply).some(saysSheKeptInEurope)
   );
 }
 

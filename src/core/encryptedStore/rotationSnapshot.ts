@@ -347,13 +347,46 @@ export function captureStoreRotationSnapshot(
   };
 }
 
+/** Rows sealed again before a private copy lets the rest of the app have a turn. */
+const ROWS_A_PART = 50;
+
 /** Re-seals all rows and FTS5 blindToken indexes from `snap` inside one SQLite transaction. */
 export function applyStoreRotationSnapshotToStore(
   snap: StoreRotationSnapshot,
   memoriesById: Map<string, Memory>,
   ops: EncryptedStore,
 ): void {
+  snap.store.together(() => {
+    const parts = sealRowsAgain(snap, memoriesById, ops);
+    while (parts.next().done !== true);
+  });
+}
+
+/**
+ * The same, with a pause after every few rows, so the window does not stand still while a large
+ * backup is made. Only for a database nobody else has open here: whatever wrote to it during a
+ * pause would be part of this transaction.
+ */
+export async function applyStoreRotationSnapshotInParts(
+  snap: StoreRotationSnapshot,
+  memoriesById: Map<string, Memory>,
+  ops: EncryptedStore,
+): Promise<void> {
+  await snap.store.togetherInParts(sealRowsAgain(snap, memoriesById, ops));
+}
+
+/** The work of both, in parts: it yields between them, always with whole rows written. */
+function* sealRowsAgain(
+  snap: StoreRotationSnapshot,
+  memoriesById: Map<string, Memory>,
+  ops: EncryptedStore,
+): Generator<void, void, void> {
   const { store } = snap;
+  let rows = 0;
+  const partIsFull = (): boolean => {
+    rows += 1;
+    return rows % ROWS_A_PART === 0;
+  };
   const hasTurnWords = store.hasTable("turn_words");
   const hasMemoryWords = store.hasTable("memory_words");
   const hasMemoryTrigrams = store.hasTable("memory_trigrams");
@@ -361,184 +394,199 @@ export function applyStoreRotationSnapshotToStore(
   const hasConnectorWords = store.hasTable("connector_words");
 
   const contextByEpId = new Map(snap.episodeContexts.map((c) => [c.episodeId, c]));
+  // The same words come again and again: each is digested once.
+  const blinded = new Map<string, string>();
+  const blind = (word: string): string => {
+    const known = blinded.get(word) ?? ops.blindToken(word);
+    blinded.set(word, known);
+    return known;
+  };
 
-  store.together(() => {
-    if (snap.extra) applyExtraColumns(store, ops, snap.extra);
-    for (const turn of snap.turns) {
-      store.run(
-        "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
-        ops.sealField(turn.said, turnFieldContext(turn.id, "said")),
-        ops.sealField(turn.reply, turnFieldContext(turn.id, "reply")),
-        turn.id,
-      );
-      if (hasTurnWords) {
-        store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
-        const fts = tokenize(`${turn.said} ${turn.reply}`)
-          .map((t) => ops.blindToken(t))
-          .filter(Boolean)
-          .join(" ");
-        if (fts) {
-          store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", turn.id, fts);
-        }
+  if (snap.extra) applyExtraColumns(store, ops, snap.extra);
+  yield;
+  for (const turn of snap.turns) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE turns SET said = ?, reply = ? WHERE id = ?",
+      ops.sealField(turn.said, turnFieldContext(turn.id, "said")),
+      ops.sealField(turn.reply, turnFieldContext(turn.id, "reply")),
+      turn.id,
+    );
+    if (hasTurnWords) {
+      store.run("DELETE FROM turn_words WHERE rowid = ?", turn.id);
+      const fts = tokenize(`${turn.said} ${turn.reply}`)
+        .map(blind)
+        .filter(Boolean)
+        .join(" ");
+      if (fts) {
+        store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", turn.id, fts);
       }
     }
+  }
 
-    const factIds = snap.facts.map((fact) => fact.id);
-    if (hasMemoryWords) store.deleteRowsOf("memory_words", "id", factIds);
-    if (hasMemoryTrigrams) store.deleteRowsOf("memory_trigrams", "id", factIds);
-    for (const fact of snap.facts) {
-      store.run(
-        "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
-        fact.subject ? ops.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
-        fact.field ? ops.sealField(fact.field, `fact:${fact.id}:field`) : "",
-        fact.value ? ops.sealField(fact.value, `fact:${fact.id}:value`) : "",
-        ops.sealField(fact.text, `fact:${fact.id}:text`),
-        fact.quarantineReason
-          ? ops.sealField(fact.quarantineReason, `fact:${fact.id}:quarantine_reason`)
-          : fact.quarantineReason,
-        fact.id,
-      );
-      if (hasMemoryWords && fact.active) {
-        const memObj = memoriesById.get(fact.id);
-        const rawText = memObj
-          ? searchableText(memObj)
-          : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
-        const fts = tokenize(rawText)
-          .map((t) => ops.blindToken(t))
-          .filter(Boolean)
-          .join(" ");
-        if (fts) {
-          store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
-        }
+  const factIds = snap.facts.map((fact) => fact.id);
+  if (hasMemoryWords) store.deleteRowsOf("memory_words", "id", factIds);
+  if (hasMemoryTrigrams) store.deleteRowsOf("memory_trigrams", "id", factIds);
+  for (const fact of snap.facts) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
+      fact.subject ? ops.sealField(fact.subject, `fact:${fact.id}:subject`) : "",
+      fact.field ? ops.sealField(fact.field, `fact:${fact.id}:field`) : "",
+      fact.value ? ops.sealField(fact.value, `fact:${fact.id}:value`) : "",
+      ops.sealField(fact.text, `fact:${fact.id}:text`),
+      fact.quarantineReason
+        ? ops.sealField(fact.quarantineReason, `fact:${fact.id}:quarantine_reason`)
+        : fact.quarantineReason,
+      fact.id,
+    );
+    if (hasMemoryWords && fact.active) {
+      const memObj = memoriesById.get(fact.id);
+      const rawText = memObj
+        ? searchableText(memObj)
+        : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
+      const fts = tokenize(rawText)
+        .map(blind)
+        .filter(Boolean)
+        .join(" ");
+      if (fts) {
+        store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
       }
     }
+  }
 
-    for (const edge of snap.edges) {
-      store.run(
-        "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
-        ops.sealField(edge.sourceEntity, `edge:${edge.id}:source`),
-        ops.sealField(edge.relation, `edge:${edge.id}:relation`),
-        ops.sealField(edge.targetEntity, `edge:${edge.id}:target`),
-        edge.namespace ? ops.sealField(edge.namespace, `edge:${edge.id}:namespace`) : "",
-        edge.id,
-      );
-    }
+  for (const edge of snap.edges) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE memory_edges SET source_entity = ?, relation = ?, target_entity = ?, namespace = ? WHERE id = ?",
+      ops.sealField(edge.sourceEntity, `edge:${edge.id}:source`),
+      ops.sealField(edge.relation, `edge:${edge.id}:relation`),
+      ops.sealField(edge.targetEntity, `edge:${edge.id}:target`),
+      edge.namespace ? ops.sealField(edge.namespace, `edge:${edge.id}:namespace`) : "",
+      edge.id,
+    );
+  }
 
-    for (const rule of snap.ownerRules) {
-      store.run(
-        "UPDATE owner_rules SET text = ? WHERE id = ?",
-        ops.sealField(rule.text, `owner_rule:${rule.id}:text`),
-        rule.id,
-      );
-    }
+  for (const rule of snap.ownerRules) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE owner_rules SET text = ? WHERE id = ?",
+      ops.sealField(rule.text, `owner_rule:${rule.id}:text`),
+      rule.id,
+    );
+  }
 
-    for (const ctx of snap.episodeContexts) {
-      store.run(
-        `UPDATE episode_contexts
-         SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
-             transcript_excerpt = ?, url = ?
-         WHERE episode_id = ?`,
-        ctx.windowTitle ? ops.sealField(ctx.windowTitle, `ep:${ctx.episodeId}:window_title`) : "",
-        ctx.fileUri ? ops.sealField(ctx.fileUri, `ep:${ctx.episodeId}:file_uri`) : "",
-        ctx.calendarEvent
-          ? ops.sealField(ctx.calendarEvent, `ep:${ctx.episodeId}:calendar_event`)
-          : "",
-        ops.sealField(ctx.participantsJson, `ep:${ctx.episodeId}:participants`),
-        ctx.transcriptExcerpt
-          ? ops.sealField(ctx.transcriptExcerpt, `ep:${ctx.episodeId}:transcript`)
-          : "",
-        ctx.url ? ops.sealField(ctx.url, `ep:${ctx.episodeId}:url`) : "",
-        ctx.episodeId,
-      );
-    }
+  for (const ctx of snap.episodeContexts) {
+    if (partIsFull()) yield;
+    store.run(
+      `UPDATE episode_contexts
+       SET window_title = ?, file_uri = ?, calendar_event = ?, participants_json = ?,
+           transcript_excerpt = ?, url = ?
+       WHERE episode_id = ?`,
+      ctx.windowTitle ? ops.sealField(ctx.windowTitle, `ep:${ctx.episodeId}:window_title`) : "",
+      ctx.fileUri ? ops.sealField(ctx.fileUri, `ep:${ctx.episodeId}:file_uri`) : "",
+      ctx.calendarEvent
+        ? ops.sealField(ctx.calendarEvent, `ep:${ctx.episodeId}:calendar_event`)
+        : "",
+      ops.sealField(ctx.participantsJson, `ep:${ctx.episodeId}:participants`),
+      ctx.transcriptExcerpt
+        ? ops.sealField(ctx.transcriptExcerpt, `ep:${ctx.episodeId}:transcript`)
+        : "",
+      ctx.url ? ops.sealField(ctx.url, `ep:${ctx.episodeId}:url`) : "",
+      ctx.episodeId,
+    );
+  }
 
+  if (hasEpisodeWords) {
+    store.deleteRowsOf(
+      "episode_words",
+      "episode_id",
+      snap.episodes.map((ep) => ep.id),
+    );
+  }
+  for (const ep of snap.episodes) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE episodes SET summary = ? WHERE id = ?",
+      ops.sealField(ep.summary, `ep:${ep.id}:summary`),
+      ep.id,
+    );
     if (hasEpisodeWords) {
-      store.deleteRowsOf(
-        "episode_words",
-        "episode_id",
-        snap.episodes.map((ep) => ep.id),
-      );
-    }
-    for (const ep of snap.episodes) {
-      store.run(
-        "UPDATE episodes SET summary = ? WHERE id = ?",
-        ops.sealField(ep.summary, `ep:${ep.id}:summary`),
-        ep.id,
-      );
-      if (hasEpisodeWords) {
-        const ctx = contextByEpId.get(ep.id);
-        const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
-        const rawText = [
-          ep.summary,
-          ep.activeApp,
-          weekdayToken(ep.at),
-          ctx?.windowTitle ?? "",
-          ctx?.fileUri ?? "",
-          ctx?.calendarEvent ?? "",
-          ...participants,
-          ctx?.transcriptExcerpt ?? "",
-          ctx?.url ?? "",
-        ]
-          .filter(Boolean)
-          .join(" ");
-        const words = tokenize(rawText)
-          .map((t) => ops.blindToken(t))
-          .filter(Boolean)
-          .join(" ");
-        if (words) {
-          store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, words);
-        }
+      const ctx = contextByEpId.get(ep.id);
+      const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
+      const rawText = [
+        ep.summary,
+        ep.activeApp,
+        weekdayToken(ep.at),
+        ctx?.windowTitle ?? "",
+        ctx?.fileUri ?? "",
+        ctx?.calendarEvent ?? "",
+        ...participants,
+        ctx?.transcriptExcerpt ?? "",
+        ctx?.url ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const words = tokenize(rawText)
+        .map(blind)
+        .filter(Boolean)
+        .join(" ");
+      if (words) {
+        store.run("INSERT INTO episode_words (episode_id, words) VALUES (?, ?)", ep.id, words);
       }
     }
+  }
 
+  if (hasConnectorWords) {
+    store.deleteRowsOf(
+      "connector_words",
+      "id",
+      snap.connectorItems.map((item) => item.id),
+    );
+  }
+  for (const item of snap.connectorItems) {
+    if (partIsFull()) yield;
+    store.run(
+      `UPDATE connector_items
+       SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
+       WHERE id = ?`,
+      ops.sealField(item.sourceUri, `conn:${item.id}:source_uri`),
+      item.title ? ops.sealField(item.title, `conn:${item.id}:title`) : "",
+      ops.sealField(item.text, `conn:${item.id}:text`),
+      ops.sealField(item.tagsJson, `conn:${item.id}:tags`),
+      ops.sealField(item.metadataJson, `conn:${item.id}:metadata`),
+      item.id,
+    );
     if (hasConnectorWords) {
-      store.deleteRowsOf(
-        "connector_words",
-        "id",
-        snap.connectorItems.map((item) => item.id),
-      );
-    }
-    for (const item of snap.connectorItems) {
-      store.run(
-        `UPDATE connector_items
-         SET source_uri = ?, title = ?, text = ?, tags_json = ?, metadata_json = ?
-         WHERE id = ?`,
-        ops.sealField(item.sourceUri, `conn:${item.id}:source_uri`),
-        item.title ? ops.sealField(item.title, `conn:${item.id}:title`) : "",
-        ops.sealField(item.text, `conn:${item.id}:text`),
-        ops.sealField(item.tagsJson, `conn:${item.id}:tags`),
-        ops.sealField(item.metadataJson, `conn:${item.id}:metadata`),
-        item.id,
-      );
-      if (hasConnectorWords) {
-        const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
-        const words = tokenize(rawForIndex)
-          .map((t) => ops.blindToken(t))
-          .filter(Boolean)
-          .join(" ");
-        if (words) {
-          store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, words);
-        }
+      const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
+      const words = tokenize(rawForIndex)
+        .map(blind)
+        .filter(Boolean)
+        .join(" ");
+      if (words) {
+        store.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", item.id, words);
       }
     }
+  }
 
-    for (const st of snap.screenTimeline) {
-      store.run(
-        "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
-        ops.sealField(st.app, `st:${st.id}:app`),
-        st.title ? ops.sealField(st.title, `st:${st.id}:title`) : "",
-        st.url ? ops.sealField(st.url, `st:${st.id}:url`) : "",
-        st.path ? ops.sealField(st.path, `st:${st.id}:path`) : "",
-        st.id,
-      );
-    }
+  for (const st of snap.screenTimeline) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE screen_timeline SET app = ?, title = ?, url = ?, path = ? WHERE id = ?",
+      ops.sealField(st.app, `st:${st.id}:app`),
+      st.title ? ops.sealField(st.title, `st:${st.id}:title`) : "",
+      st.url ? ops.sealField(st.url, `st:${st.id}:url`) : "",
+      st.path ? ops.sealField(st.path, `st:${st.id}:path`) : "",
+      st.id,
+    );
+  }
 
-    for (const act of snap.actions) {
-      store.run(
-        "UPDATE actions SET detail = ? WHERE id = ?",
-        ops.sealField(act.detail, `action:${act.id}:detail`),
-        act.id,
-      );
-    }
-  });
+  for (const act of snap.actions) {
+    if (partIsFull()) yield;
+    store.run(
+      "UPDATE actions SET detail = ? WHERE id = ?",
+      ops.sealField(act.detail, `action:${act.id}:detail`),
+      act.id,
+    );
+  }
 }

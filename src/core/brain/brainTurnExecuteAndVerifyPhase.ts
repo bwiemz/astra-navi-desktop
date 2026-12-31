@@ -30,6 +30,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
 import { goingOnAfter } from "../runtimeTruth/replyCut.ts";
+import { readLately } from "../runtimeTruth/notInTheText.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
 import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
@@ -713,6 +714,7 @@ export async function verifyAndCommitReplyPhase(
   if (brain.moodStream.isSentenceGateArmed()) {
     brain.moodStream.finalizeSentenceGate();
   }
+  const readBefore = (): string => readLately(brain.deps.engine.getHistory?.() ?? []);
 
   if (brain.moodStream.isHoldingForVerification()) {
     const held = brain.moodStream.drainHeld();
@@ -742,6 +744,8 @@ export async function verifyAndCommitReplyPhase(
         ],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
+        readTexts: brain.turnEphemeralToolOutputs,
+        readBefore,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
         ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
@@ -902,6 +906,7 @@ export async function verifyAndCommitReplyPhase(
         request: brain.requestOwnWords || ctx.effectiveMessageText,
         hisMessages: [brain.turnOwnerWords(), ctx.effectiveMessageText],
         ...(ctx.earlierFiles ? { earlierFiles: ctx.earlierFiles } : {}),
+        readBefore,
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;

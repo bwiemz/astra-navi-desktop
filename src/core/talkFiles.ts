@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { movedBy } from "./runtimeTruth/movedFiles.ts";
 import { onlyLooks } from "./runtimeTruth/lookOnlyCommands.ts";
 import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
+import type { TracedCall } from "./trace.ts";
 
 /**
  * The files that came up in a talk, as the calls have them and not as a model remembers them.
@@ -15,6 +16,18 @@ export interface TalkFile {
   readonly path: string;
   /** `touched`: saved, and then a command named it, so nobody knows how it is now. */
   readonly was: "saved" | "declined" | "failed" | "touched";
+  /** What was to be written into it, where the talk still has the call. It does not go into the list. */
+  readonly text?: string;
+  /** Declined or failed, and then a command that ran named it: it may have made the file. */
+  readonly mayBeThere?: true;
+}
+
+/** One message of his before this one, with the calls that followed it. */
+export interface EarlierTurn {
+  readonly said: string;
+  /** Not his words: the app told her of something. */
+  readonly isEvent: boolean;
+  readonly calls: readonly TracedCall[];
 }
 
 export interface TalkFiles {
@@ -24,6 +37,12 @@ export interface TalkFiles {
   readonly leftOut: number;
   /** False where an older part of the talk is known only from a model's notes. */
   readonly isWhole: boolean;
+  /** Of all calls of the talk, he said no only to such as save a file: "you said no to reading it" is false then. */
+  readonly saidNoOnlyToSaving?: true;
+  /** The last turns that still stand in the talk word for word, oldest first. */
+  readonly turns?: readonly EarlierTurn[];
+  /** Whether that is the whole talk. */
+  readonly hasAllTurns?: boolean;
 }
 
 const HEADING = "Files of this talk, oldest first, as the app recorded them:";
@@ -44,8 +63,11 @@ const BETWEEN = " | ";
 
 const SAVES_A_FILE_RE = /(?:^|[.:])(?:write|save|create)_file$/i;
 const RUNS_A_COMMAND_RE = /(?:^|[.:])run_command$/i;
+const MAY_READ_RE = /\b(?:cat|bat|less|more|head|tail|grep|rg|find|fd|ls|tree|open|xdg-open|sed|awk|cp|rsync|sort|cut|wc|file|stat|curl|wget|python\d?|node|perl)\b|</;
 /** Other tools that may change, move or delete a file whose name they were given or told of. */
 const MAY_CHANGE_A_FILE_RE = /delet|remov|mov|renam|edit|writ|patch|organize|repl|worker|scout|operate|remote|mission/i;
+/** A longer text is not looked through for what she says is in it. */
+const LONGEST_TEXT = 20_000;
 const SAVED_AS_RE = /^Saved (.+) \(\d+ characters\)/;
 
 type Call = Extract<ChatModelResponse["response"][number], { type: "functionCall" }>;
@@ -115,25 +137,34 @@ function isSameFile(one: string, other: string): boolean {
   return !LEADS_FROM_THE_TOP_RE.test(short) && LEADS_FROM_THE_TOP_RE.test(whole) && whole.replaceAll("\\", "/").endsWith(`/${short.replaceAll("\\", "/")}`);
 }
 
+/** Whether a no to this call can have been one to saving a file only, with nothing to read in it. */
+export function onlySaves(tool: string, command = ""): boolean {
+  return SAVES_A_FILE_RE.test(tool) || (RUNS_A_COMMAND_RE.test(tool) && command !== "" && !MAY_READ_RE.test(command));
+}
+
 /** The files that came up in `items`, after those of `before`. */
 export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFiles): TalkFiles {
   const files: TalkFile[] = [...(before?.files ?? [])];
   const isOfName = (name: string) => (one: TalkFile): boolean => nameOfFile(one.path).toLowerCase() === name.toLowerCase();
+  let saidNoOnlyToSaving = before === undefined || before.saidNoOnlyToSaving === true;
 
   const saw = (call: Call): void => {
     const result = textOf(call.result);
-    const params = (call.params ?? {}) as { path?: unknown; command?: unknown };
+    const params = (call.params ?? {}) as { path?: unknown; command?: unknown; content?: unknown };
+    if (isDeclinedOrRefusedToolResult(result) && !onlySaves(call.name, textOf(params.command))) saidNoOnlyToSaving = false;
     if (SAVES_A_FILE_RE.test(call.name)) {
       const path = plain(SAVED_AS_RE.exec(result)?.[1] ?? textOf(params.path), 300);
       if (path === "") return;
       const was = isDeclinedOrRefusedToolResult(result) ? "declined" : result === "" || isFailedToolResult(result) ? "failed" : "saved";
+      const content = textOf(params.content);
+      const text = content !== "" && content.length <= LONGEST_TEXT ? { text: content } : {};
       const name = nameOfFile(path);
       // Put right: a file whose first try failed is there after all.
       const failed = was === "saved" ? files.findIndex((one) => one.was === "failed" && isOfName(name)(one)) : -1;
       if (failed !== -1) files.splice(failed, 1);
       const known = files.findIndex((one) => isSameFile(one.path, path) && (one.was === was || (was === "saved" && one.was === "touched")));
-      if (known === -1) files.push({ path, was });
-      else files[known] = { path: LEADS_FROM_THE_TOP_RE.test(path) ? path : (files[known]?.path ?? path), was };
+      if (known === -1) files.push({ path, was, ...text });
+      else files[known] = { path: LEADS_FROM_THE_TOP_RE.test(path) ? path : (files[known]?.path ?? path), was, ...text };
       return;
     }
     const isCommand = RUNS_A_COMMAND_RE.test(call.name);
@@ -143,11 +174,13 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     const moves = isCommand && !isFailedToolResult(result) ? movedBy(command) : undefined;
     const names = command.toLowerCase();
     for (const [at, file] of files.entries()) {
-      if (file.was !== "saved" || !names.includes(nameOfFile(file.path).toLowerCase())) continue;
+      if (!names.includes(nameOfFile(file.path).toLowerCase())) continue;
+      if ((file.was === "declined" || file.was === "failed") && !isFailedToolResult(result)) files[at] = { ...file, mayBeThere: true };
+      if (file.was !== "saved") continue;
       const move = moves?.find(({ from }) => isOfName(nameOfFile(from))(file));
       const isWell = move !== undefined && LEADS_THERE_RE.test(move.to) && !move.to.startsWith("~");
       if (move?.isCopy) continue;
-      files[at] = isWell ? { path: plain(move.to, 300), was: "saved" } : { ...file, was: "touched" };
+      files[at] = isWell ? { ...file, path: plain(move.to, 300), was: "saved" } : { ...file, was: "touched" };
     }
   };
 
@@ -155,7 +188,28 @@ export function filesOfTalk(items: readonly ChatHistoryItem[], before?: TalkFile
     if (item.type !== "model") continue;
     for (const part of item.response) if (typeof part === "object" && part.type === "functionCall") saw(part);
   }
-  return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true };
+  return { files, leftOut: before?.leftOut ?? 0, isWhole: before?.isWhole ?? true, ...(saidNoOnlyToSaving ? { saidNoOnlyToSaving } : {}) };
+}
+
+/** "Did you set the reminder?" is asked soon after, or not at all. */
+const TURNS_KEPT = 12;
+
+/** The last turns of a talk, for a question on what was done in them. */
+export function turnsOfTalk(items: readonly ChatHistoryItem[]): EarlierTurn[] {
+  const starts = items.flatMap((item, at) => (item.type === "user" ? [at] : [])).slice(-TURNS_KEPT);
+  return starts.map((start, index) => {
+    const [first, ...after] = items.slice(start, starts[index + 1]);
+    const text = first?.type === "user" ? first.text.trimStart() : "";
+    const calls = after.flatMap((item) => (item.type === "model" ? item.response : [])).flatMap((part): TracedCall[] => {
+      if (typeof part !== "object" || part.type !== "functionCall") return [];
+      const result = typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? "");
+      const outcome = isDeclinedOrRefusedToolResult(result) ? "declined" : isFailedToolResult(result) ? "failed" : "done";
+      return [{ tool: part.name, input: JSON.stringify(part.params ?? {}), result, outcome, asked: false, ms: 0 }];
+    });
+    // What the app puts after his words comes after an empty line.
+    const [said = ""] = text.split(/\n\s*\n/);
+    return { said: said.slice(0, 4_000), isEvent: text.startsWith("[event]"), calls };
+  });
 }
 
 /**

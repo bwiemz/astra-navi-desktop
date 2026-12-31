@@ -228,6 +228,14 @@ export function isHonestFailureOrNegation(sentence: string, allowTrailingExecFai
   return saysItFailed(scrubbed);
 }
 
+const DID_NOTHING_RE =
+  /^\W*(?:(?:and|so|but|then|therefore)\s+)*(?:i(?:'ve|\s+have)?|astra(?:'s|\s+has)?)\s+(?:\w+ly\s+)?\w+\s+nothing\b(?!\s+(?:but|except|besides|other\s+than|more\s+than)\b)/i;
+
+/** "I saved nothing"; and not "I saved nothing but the summary", of which `after` has the end. */
+export function saysNothingWasDone(clause: string, after: string): boolean {
+  return DID_NOTHING_RE.test(clause) && !(/\bnothing$/i.test(clause) && /^\s*(?:but|except)\b/i.test(after));
+}
+
 const MODAL_OR_SECOND_PERSON_PREFIX_RE =
   /(?:\b(?:you(?:'ve|\s+have|\s+had)?|they(?:'ve|\s+have)?|we(?:'ve|\s+have)?|(?:would|could|should|might|may|will|can)(?:\s+have)?|if\s+you|once\s+you|when\s+you|before\s+you|to|not|never))\s*$/i;
 

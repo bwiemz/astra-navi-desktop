@@ -610,16 +610,17 @@ export async function createPinnedMtlsA2aWorkerServer(
           }
 
           const abortCtrl = new AbortController();
+          // Of the answer: the request itself closes as soon as it was read.
           const onClose = (): void => abortCtrl.abort();
-          req.once("close", onClose);
+          res.once("close", onClose);
           void options
             .onExecute(envelope, abortCtrl.signal)
             .then((result) => {
-              req.off("close", onClose);
+              res.off("close", onClose);
               sendJson(res, result.ok ? 200 : 422, result as unknown as Record<string, unknown>);
             })
             .catch((err: unknown) => {
-              req.off("close", onClose);
+              res.off("close", onClose);
               sendJson(res, 500, {
                 ok: false,
                 outputSummary: "",
@@ -1914,6 +1915,15 @@ export class A2aFleetOrchestrator {
     const finishedAtMs = this.now();
     step.finishedAtMs = finishedAtMs;
     step.durationMs = finishedAtMs - (step.startedAtMs ?? finishedAtMs);
+
+    if (mission.abortController.signal.aborted) {
+      // Cancelled just as the answer came: it stays cancelled, whatever the answer says.
+      step.status = "cancelled";
+      step.error ??= "Mission aborted.";
+      recomputeMissionStatus(mission, finishedAtMs);
+      this.touchAndNotify();
+      return;
+    }
 
     const body = resp.body as Partial<FleetWorkerExecutionResult>;
     if (resp.status !== 200 || body.ok !== true) {

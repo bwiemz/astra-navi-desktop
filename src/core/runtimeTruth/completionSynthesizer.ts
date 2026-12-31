@@ -1,4 +1,6 @@
+import { wasDoneEarlier } from "./doneEarlier.ts";
 import type { LanguageCode } from "../languages.ts";
+import type { TalkFiles } from "../talkFiles.ts";
 import { doingOfState } from "./deviceStates.ts";
 import { moveInWords } from "./movedFiles.ts";
 import {
@@ -44,6 +46,8 @@ function asWritten(path: string, receipt: VerifiedToolReceipt): string {
   return at === -1 ? path : answer.slice(at, at + path.length);
 }
 
+const isFileKind = (kind: ReceiptActionKind): kind is "file_write" | "file_delete" | "file_read" => kind === "file_write" || kind === "file_delete" || kind === "file_read";
+
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
   const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other" && k !== "unknown");
@@ -81,17 +85,23 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     const group = all.filter((r) => !moved.includes(r));
     if (group.length === 0) continue;
 
-    if (kind === "file_write" || kind === "file_delete" || kind === "file_read") {
+    if (isFileKind(kind)) {
       const verb = kind === "file_delete" ? "deleted" : kind === "file_read" ? "read" : "saved";
       const paths: string[] = [];
-      for (const r of group) {
+      const known = group.filter((r) => r.ownFiles === undefined || r.ownFiles[kind] !== undefined);
+      if (known.length === 0) continue;
+      for (const r of known) {
+        if (r.ownFiles !== undefined) {
+          paths.push(...(r.ownFiles[kind] ?? []).filter((path) => !paths.includes(path)));
+          continue;
+        }
         const { fullPaths, bareBasenames } = inferReceiptFilePaths(r);
         for (const p of fullPaths.length > 0 ? fullPaths : bareBasenames) {
           const written = asWritten(p, r);
           if (!paths.includes(written)) paths.push(written);
         }
       }
-      const distinctCount = countDistinctVerifiedEntities(group, kind);
+      const distinctCount = countDistinctVerifiedEntities(known, kind);
       const count = Math.max(distinctCount, paths.length, 1);
       const unit = count === 1 ? "file" : "files";
       clauses.push(
@@ -286,6 +296,9 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
     const tools = [...new Set(group.map((r) => r.tool))];
     clauses.push(`ran ${tools.join(", ")}`);
   }
+  // Which files a command changed cannot always be told. Then it says no more than that it ran.
+  const untold = verified.filter((r) => r.moves === undefined && r.ownFiles !== undefined && primarySummaryKindsForReceipt(r).every((kind) => isFileKind(kind) && r.ownFiles?.[kind] === undefined));
+  if (untold.length > 0) clauses.push(`ran command (${[...new Set(untold.map((r) => r.tool))].join(", ")})`);
 
   return clauses;
 }
@@ -301,10 +314,20 @@ export function formatVerifiedReceiptSummary(
   return synthesizeVerifiedActionClauses(receipts).join("; ");
 }
 
+/** "I did not write ~/documents/packing.txt." was said of a file saved two messages before. */
+function isSavedEarlier(target: string, earlier: TalkFiles | undefined): boolean {
+  const said = target.toLowerCase().replaceAll("\\", "/").replace(/^~/, "");
+  return (earlier?.files ?? []).some(({ path, was }) => {
+    const real = path.toLowerCase().replaceAll("\\", "/");
+    return (was === "saved" || was === "touched") && (real === said || real.endsWith(said.startsWith("/") ? said : `/${said}`));
+  });
+}
+
 function formatSingleUnverifiedClaimDenial(
   claim: ExtractedCompletionClaim,
   receipts: readonly VerifiedToolReceipt[],
   language: LanguageCode,
+  earlierFiles: TalkFiles | undefined,
 ): string {
   const label = formatClaimLabel(claim);
   if (language === "ja") {
@@ -350,7 +373,12 @@ function formatSingleUnverifiedClaimDenial(
     const verb = claim.kind === "file_delete" ? "delete" : claim.kind === "file_read" ? "read" : "write";
     const gerund = claim.kind === "file_delete" ? "deleting" : claim.kind === "file_read" ? "reading" : "saving";
     if (claim.targets.length > 0) {
-      return `I did not ${verb} ${joinNaturalList(claim.targets)}.`;
+      const wasSaved = (target: string): boolean => verb === "write" && isSavedEarlier(target, earlierFiles);
+      const [before, never] = [claim.targets.filter(wasSaved), claim.targets.filter((target) => !wasSaved(target))];
+      return [
+        ...(never.length > 0 ? [`I did not ${verb} ${joinNaturalList(never)}.`] : []),
+        ...(before.length > 0 ? [`I did not write ${joinNaturalList(before)} just now, only earlier in this talk.`] : []),
+      ].join(" ");
     }
     if (claim.expectedCounts && claim.expectedCounts.length > 0) {
       const c = claim.expectedCounts[0];
@@ -368,6 +396,7 @@ function formatSingleUnverifiedClaimDenial(
     if (claim.directories && claim.directories.length > 0) {
       return `I did not ${verb} files in ${joinNaturalList(claim.directories)}.`;
     }
+    if (claim.kind === "file_write" && (earlierFiles?.files ?? []).some(({ was }) => was === "saved" || was === "touched")) return "I did not write a file just now.";
     return `I did not ${verb} that file.`;
   }
 
@@ -398,7 +427,7 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm sending at least ${claim.minReceiptCount} messages (only ${verifiedCount} verified).`;
     }
-    return "I did not send that message.";
+    return wasDoneEarlier("message_send", earlierFiles) ? "I did not send a message just now." : "I did not send that message.";
   }
 
   if (claim.kind === "deploy") {
@@ -417,7 +446,7 @@ function formatSingleUnverifiedClaimDenial(
     return "I did not run a build.";
   }
   if (claim.kind === "reminder_create") {
-    return "I did not create a reminder.";
+    return wasDoneEarlier("reminder_create", earlierFiles) ? "I did not create a reminder just now." : "I did not create a reminder.";
   }
   if (claim.kind === "reminder_cancel") {
     return `I did not cancel that ${claim.targets[0] ?? "reminder"}.`;
@@ -447,7 +476,7 @@ function formatSingleUnverifiedClaimDenial(
       );
       return `I cannot confirm saving at least ${claim.minReceiptCount} notes (only ${verifiedCount} verified).`;
     }
-    return "I did not save that note.";
+    return wasDoneEarlier("note_save", earlierFiles) ? "I did not save a note just now." : "I did not save that note.";
   }
   if (claim.kind === "note_delete") {
     return "I did not delete that note.";
@@ -529,11 +558,11 @@ export function synthesizeCompletionFromReceipts(
 
   const unverifiedStatements: string[] = [];
   if (failedSummary) {
-    unverifiedStatements.push(whatFailed(failedReceipts, lines));
+    unverifiedStatements.push(whatFailed(failedReceipts, lines, true));
   }
   if (options.unverifiedClaims && options.unverifiedClaims.length > 0) {
     for (const claim of options.unverifiedClaims) {
-      const denial = formatSingleUnverifiedClaimDenial(claim, receipts, language);
+      const denial = formatSingleUnverifiedClaimDenial(claim, receipts, language, options.earlierFiles);
       if (!unverifiedStatements.includes(denial)) {
         unverifiedStatements.push(denial);
       }

@@ -30,10 +30,13 @@ import {
   type EpistemicDecisionRecorder,
   type PolicyScorer,
 } from "./epistemicPolicySeam.ts";
+import type { LanguageCode } from "./languages.ts";
+import { ownerWordsOf } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { detectClaimWithoutRememberSave, splitAssertionClauses } from "./runtimeTruth.ts";
 import { describeWrongSums, sumsIn } from "./sums.ts";
 import type { TracedCheck } from "./trace.ts";
+import { answerInHisLanguage } from "./writtenIn.ts";
 
 /**
  * Follow-through: what is done about a reply whose words have nothing behind them.
@@ -74,6 +77,8 @@ export const CLAIM_THRESHOLD = 0.35;
 
 const CORRECTION =
   "Your last reply told Captain something was done, but you did not call the tool for it, so nothing actually happened. Put it right now: call the tool that does it (tools are allowed for this message). If you cannot, tell Captain plainly that it has not been done.";
+const NOT_WANTED_CORRECTION =
+  "Your last reply told Captain something was done, but you did not call the tool for it, so nothing actually happened. Captain did not ask for it either, so do not do it now. Tell Captain plainly that it has not been done.";
 const NOT_ASKED_CORRECTION =
   "Your last reply told Captain that Captain declined this, but this time nothing was put to Captain: that no belonged to an earlier request. Captain asks for it anew. Do it now: call the tool that does it (tools are allowed for this message), and Captain is asked where a yes is needed. If you cannot do it, say plainly why.";
 const LOOKUP_CORRECTION =
@@ -161,6 +166,8 @@ export interface FinishedReply {
   repairDeclined?: readonly string[];
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
+  /** The language she is set to. A second go is asked for in the language he wrote in. */
+  language?: LanguageCode;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
   handsOff?: boolean;
   /** Her notes on the subject were handed to her with the message. */
@@ -168,10 +175,14 @@ export interface FinishedReply {
   /** Whether any saved notes exist in long-term memory (e.g. in the system prompt). */
   hasSavedNotes?: boolean;
   /**
-   * He asks after files of earlier turns, which the app keeps a list of: "saved" and "created" then
-   * tell of those turns. Sent back to "call the tool that does it", she would do it all again.
+   * He asks after files or deeds of earlier turns, or her claim tells of one that was done: "saved" and
+   * "set" then speak of those turns. Sent back to "call the tool that does it", she would do it all again.
    */
-  asksAfterEarlierFiles?: boolean;
+  tellsOfBefore?: boolean;
+  /** He asked for nothing to be done: then a claim of hers is no reason to do it after all. */
+  wantsNothing?: boolean;
+  /** The files that earlier turns saved, for the case that she is sent back all the same. */
+  savedBefore?: readonly string[];
   /** The line about what is on screen that went with the message; "" when none did. */
   onScreen: string;
   /** How many of her replies ago a tool was last used. */
@@ -273,6 +284,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
+  // Her second go is asked for in English: without this a small model answers in English too.
+  const inHisLanguage =
+    turn.language && !message.event
+      ? answerInHisLanguage(ownerWordsOf(message.text), turn.language)
+      : "";
   const again = (
     found: FollowUp["found"],
     text: string,
@@ -285,7 +301,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       found,
       did: "again",
       correction: {
-        text: adapted + spokenToo,
+        text: adapted + spokenToo + inHisLanguage,
         lookup,
         ...(keep ? { keep: true } : {}),
         ...(hintTool ? { hintTool } : {}),
@@ -403,7 +419,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       turn.actionsRun === 0 &&
       (!message.event || message.correction === true) &&
       (happeningNow ||
-        (turn.asksAfterEarlierFiles !== true &&
+        (turn.tellsOfBefore !== true &&
           (claimsAction || (asked && (flatClaim || unmatchedReadOnlyActionClaim)))))) ||
     falseSaved;
   let falseClaim = false;
@@ -469,7 +485,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
             : hintTool
               ? ` The tool for this is ${hintTool}: call it before you write anything.`
               : "";
-        again("claimed", CORRECTION + callHint, false, false, hintTool);
+        // With no wish in his message, "do it now" may be taken for the file of two messages ago.
+        const saved = asked ? [] : (turn.savedBefore ?? []).slice(-5);
+        const stands = saved.length > 0 ? ` What you saved earlier in this talk is there, so do not write it again: ${saved.join(", ")}.` : "";
+        if (turn.wantsNothing === true && !asked && hintTool === undefined) again("claimed", NOT_WANTED_CORRECTION + stands, false);
+        else again("claimed", CORRECTION + callHint + stands, false, false, hintTool);
       }
     }
   }

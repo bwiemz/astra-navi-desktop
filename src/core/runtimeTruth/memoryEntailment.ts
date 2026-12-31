@@ -179,18 +179,38 @@ function withoutTodaysDate(text: string, today: Date): string {
     );
 }
 
+/** "1.234,50", "1,234.50" and "1 234" in groups of three, else "85,00" and "85.5"; the group is the mark. */
+const NUMBER_RE = /(?<![\d.,])(?:\d{1,3}([.,' \u2009\u202f])\d{3}(?:\1\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)*)(?![\d]|[.,]\d)/g;
+const IN_GROUPS_RE = /^\d{1,3}(?:([.,' \u2009\u202f])\d{3})(?:\1\d{3})*(?:[.,]\d{1,2})?$/;
+
+/** What a number comes to, whichever sign stands before its cents; undefined for "02.01.2027" and the "01" of a date. */
+function valueOf(written: string): number | undefined {
+  const mark = IN_GROUPS_RE.exec(written)?.[1];
+  const plain = mark === undefined ? written : written.replaceAll(mark, "");
+  return /^(?:0|[1-9]\d*)(?:[.,]\d{1,2})?$/.test(plain) ? Number(plain.replace(",", ".")) : undefined;
+}
+
+/** `text` without each number that `source` has in another writing: "85,00" is its "85.00". */
+function withoutNumbersOf(source: string, text: string): string {
+  const given = new Set([...source.matchAll(NUMBER_RE)].flatMap(([written]) => valueOf(written) ?? []));
+  return text.replace(NUMBER_RE, (written) => (given.has(valueOf(written) ?? Number.NaN) ? " " : written));
+}
+
 /**
  * `text` with each day that `source` gives in another writing taken out: "02.01.2027" and 2027-01-02 are
- * its "2 January 2027". The month and the day have to stand there together, and the year stays in, so it
- * still has to be in the source itself.
+ * its "2 January 2027". The month and the day have to stand there together. A year that is not the one
+ * beside them stays in, so it still has to be in the source itself.
  */
 function withoutDaysOf(source: string, text: string): string {
   const said = datesIn(text).filter(({ days }) => days.some(([, day]) => day !== undefined));
   if (said.length === 0) return text;
-  const given = new Set(datesIn(source).flatMap(({ days }) => days.map(([month, day]) => `${month}-${day}`)));
-  return said
-    .filter(({ days }) => days.some(([month, day]) => day !== undefined && given.has(`${month}-${day}`)))
-    .reduce((rest, { said: written, year }) => rest.replace(written, year === undefined ? " " : ` ${year} `), text);
+  const given = datesIn(source).flatMap(({ days, year }) => days.map(([month, day]) => ({ on: `${month}-${day}`, year })));
+  return said.reduce((rest, { said: written, days, year }) => {
+    const same = given.filter(({ on }) => days.some(([month, day]) => day !== undefined && on === `${month}-${day}`));
+    if (same.length === 0) return rest;
+    const isKnown = year === undefined || same.some((one) => one.year === year);
+    return rest.replace(written, isKnown ? " " : ` ${year} `);
+  }, text);
 }
 
 /**
@@ -218,7 +238,7 @@ export function verifyMemoryWriteEntailment(
       (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
     );
   if (missingIn(candidate).length > 0) {
-    const missingNumbers = missingIn(withoutDaysOf(source, candidate));
+    const missingNumbers = missingIn(withoutNumbersOf(source, withoutDaysOf(source, candidate)));
     if (missingNumbers.length > 0) return { entailed: false, overlapRatio: 0, missingNumbers };
   }
 

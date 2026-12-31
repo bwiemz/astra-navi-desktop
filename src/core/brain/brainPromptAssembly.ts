@@ -24,6 +24,7 @@ import { convertFunctionsToOpenAiTools, type OpenAiToolSpec } from "../openaiBac
 import type { PolicyContext } from "../permissions.ts";
 import { EVENT_MARK, FORM_MARK, NOTES_MARK } from "../persona.ts";
 import {
+  ANSWER_FROM_NOTES,
   describeRecalled,
   describeRecalledForTurn,
   filterSupersededMemories,
@@ -673,7 +674,7 @@ export async function buildTurnNotesHelper(ctx: {
           );
         sections.push(
           isPureFactQuestion
-            ? `${describeRecalled(lexicalHits, userAddress)}\n(Saved note already answers this — reply directly from the note without running commands.)`
+            ? `${describeRecalled(lexicalHits, userAddress)}\n${ANSWER_FROM_NOTES}`
             : describeRecalled(lexicalHits, userAddress),
         );
         for (const { memory: item } of lexicalHits) {

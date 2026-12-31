@@ -1,7 +1,6 @@
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { gzipSync } from "node:zlib";
 import {
   EncryptedStore,
   KEY_SLOTS_FILE,
@@ -113,10 +112,12 @@ import { parseAndVerifyArchiveImpl } from "./profileBackup/archiveParser.ts";
 import {
   assertNotSymlinkIfExists,
   ATOMIC_WRITE_LEFTOVER_RE,
-  encryptBackupJson,
+  sealArchive,
+  type FileToPack,
   MAX_ARCHIVE_COMPRESSED_BYTES,
   MAX_ARCHIVE_ENVELOPE_JSON_BYTES,
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+  MAX_RESEALED_BY_RESTORE_BYTES,
   MAX_SEALED_COPY_BYTES,
   MAX_SINGLE_FILE_BYTES,
   newPreRestoreDirName,
@@ -161,7 +162,6 @@ import {
   writeImportedSkillRecordUnderLock,
 } from "./profileBackup/sqliteAndStaging.ts";
 import type {
-  BackupFileEntry,
   DecodedBackupFile,
   ProfileBackupCryptoOptions,
   ProfileBackupSummary,
@@ -206,6 +206,7 @@ export {
   MAX_ARCHIVE_COMPRESSED_BYTES,
   MAX_ARCHIVE_ENVELOPE_JSON_BYTES,
   MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+  MAX_RESEALED_BY_RESTORE_BYTES,
   MAX_SINGLE_FILE_BYTES,
   PRE_RESTORE_BACKUPS_DIR,
   PRE_RESTORE_SEALED_SUFFIX,
@@ -624,7 +625,7 @@ export async function exportProfileBackup(
     options.encryptedStore.verifyKeyAccess();
   }
 
-  const packed: BackupFileEntry[] = [];
+  const packed: FileToPack[] = [];
   const skipped: { name: string; why: string }[] = [];
   let totalBytes = 0;
 
@@ -687,12 +688,7 @@ export async function exportProfileBackup(
     if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
       throw new Error("Total exported profile size exceeds safe archive limit.");
     }
-    packed.push({
-      name,
-      sha256: sha256Hex(raw),
-      bytes: raw.length,
-      dataBase64: raw.toString("base64"),
-    });
+    packed.push({ name, sha256: sha256Hex(raw), bytes: raw });
   }
 
   if (options.encryptedStore) {
@@ -715,10 +711,9 @@ export async function exportProfileBackup(
       try {
         await chmod(stageDir, 0o700);
         for (const entry of resealTargets) {
-          await writeAtomicPrivate(
-            join(stageDir, entry.name),
-            Buffer.from(entry.dataBase64, "base64"),
-          );
+          await writeAtomicPrivate(join(stageDir, entry.name), entry.bytes);
+          // Read again below, sealed anew: held on to, a large profile would be here twice.
+          entry.bytes = Buffer.alloc(0);
         }
         const stageEnc = options.encryptedStore.cloneForStaging(stageDir);
         // A her.db whose rows are not sealed yet goes in only when it is hers (the one an
@@ -734,7 +729,7 @@ export async function exportProfileBackup(
         );
         await stageEnc.rotateKey(passphrase);
         for (const name of madeHere) {
-          packed.push({ name, sha256: "", bytes: 0, dataBase64: "" });
+          packed.push({ name, sha256: "", bytes: Buffer.alloc(0) });
         }
 
         totalBytes = 0;
@@ -745,11 +740,10 @@ export async function exportProfileBackup(
               MAX_SINGLE_FILE_BYTES,
               "staged encrypted file",
             );
-            entry.bytes = resealed.length;
+            entry.bytes = resealed;
             entry.sha256 = sha256Hex(resealed);
-            entry.dataBase64 = resealed.toString("base64");
           }
-          totalBytes += entry.bytes;
+          totalBytes += entry.bytes.length;
           if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
             throw new Error("Total exported profile size exceeds safe archive limit.");
           }
@@ -764,28 +758,12 @@ export async function exportProfileBackup(
     ? "backup-passphrase"
     : "raw";
   const exportedAt = new Date().toISOString();
-  const payload = {
-    magic: PROFILE_BACKUP_MAGIC,
-    version: 1 as const,
-    exportedAt,
-    storeKeyMode,
-    files: packed,
-  };
-  const jsonText = encryptBackupJson(JSON.stringify(payload), passphrase);
-  if (Buffer.byteLength(jsonText, "utf8") > MAX_ARCHIVE_ENVELOPE_JSON_BYTES) {
-    throw new Error(
-      `Exported profile envelope exceeds ${MAX_ARCHIVE_ENVELOPE_JSON_BYTES} byte safety limit.`,
-    );
-  }
-  const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
-  if (compressed.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
-    throw new Error(
-      `Exported compressed profile archive exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} byte safety limit.`,
-    );
-  }
-
+  const files = packed.map(({ name, bytes, sha256 }) => ({ name, bytes: bytes.length, sha256 }));
   await mkdir(dirname(archivePath), { recursive: true, mode: 0o700 });
-  await writeAtomicPrivate(archivePath, compressed);
+  await writeAtomicPrivate(
+    archivePath,
+    await sealArchive({ exportedAt, storeKeyMode }, packed.splice(0), passphrase),
+  );
   try {
     await inspectProfileBackup(archivePath, { passphrase });
   } catch (error) {
@@ -800,7 +778,7 @@ export async function exportProfileBackup(
     version: 1,
     exportedAt,
     storeKeyMode,
-    files: packed.map(({ name, bytes, sha256 }) => ({ name, bytes, sha256 })),
+    files,
     totalBytes,
     ...(skipped.length > 0 ? { skipped } : {}),
   };
@@ -811,10 +789,11 @@ export async function inspectProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileBackupSummary> {
   const rawGzip = await readArchiveBounded(archivePath);
-  return parseAndVerifyArchiveImpl(rawGzip, options, {
+  const { summary } = await parseAndVerifyArchiveImpl(rawGzip, options, {
     isAllowedStateFile,
     maxArchiveEntries: MAX_ARCHIVE_ENTRIES,
-  }).summary;
+  });
+  return summary;
 }
 
 /**
@@ -852,7 +831,7 @@ export async function importProfileBackup(
   options: ProfileBackupCryptoOptions = {},
 ): Promise<ProfileRestoreResult> {
   const rawGzip = await readArchiveBounded(archivePath);
-  const parsedArchive = parseAndVerifyArchiveImpl(rawGzip, options, {
+  const parsedArchive = await parseAndVerifyArchiveImpl(rawGzip, options, {
     isAllowedStateFile,
     maxArchiveEntries: MAX_ARCHIVE_ENTRIES,
   });
@@ -1038,7 +1017,7 @@ export async function importProfileBackup(
         staleToRemoveAfterWrite.push(name);
         continue;
       }
-      if (sealWith && (await lstat(from)).size <= MAX_SINGLE_FILE_BYTES) {
+      if (sealWith && (await lstat(from)).size <= MAX_RESEALED_BY_RESTORE_BYTES) {
         if (!snapshotCreated) {
           await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
           snapshotCreated = true;

@@ -302,6 +302,11 @@ export function selectRelevantEvidenceForClaim(
 /** A line of a program in a block that names no language: `print("Saved.")`, `echo "Saved."`. */
 const PRINTS_RE = /^\s*(?:[$>]\s+)?(?:[\w.$]{1,60}\s?\(\s*\w?["'`]|(?:echo|printf|git)\s)/;
 
+const TELLS_WHAT_IT_SAYS_RE =
+  /^(\W*(?:(?:captain|well|okay|ok|yes|so)\W+)?)(?:the\s+file\s+)?[\p{L}\p{N}_-]{1,80}\.[a-z][a-z0-9]{0,4}\s+((?:only\s+|also\s+|just\s+)?(?:contains|says|lists|tells|mentions|reports|covers|describes|notes|states)(?!\p{L})[^:]{0,200}(?::|\bthat\b))/iu;
+/** "… and is saved in your Documents folder": of the file itself again. */
+const AND_WAS_SAVED_RE = /\b(?:and|which|it)\s+(?:(?:is|was|has\s+been)\s+)?(?:now\s+|already\s+)?(?:saved|stored|created|written|updated|deleted|moved|sent)\b/i;
+
 /**
  * VeriScore-style sentence filter (arXiv:2406.19276): cleanly separates verifiable action/factual
  * claims from conversational banter, warmth, greetings, and questions so companion personality
@@ -321,7 +326,9 @@ export function classifyVerifiableSentences(reply: string, shownBefore = ""): Cl
       continue;
     }
     const normalized = normalizeTextForTruthChecks(sentence);
-    if (analyzeSentenceClauses(normalized).positiveClauses.length > 0) add("action_claim");
+    // "clubnews.txt says that the photos are saved": as "the file says" it, that is no deed done to the file.
+    const said = TELLS_WHAT_IT_SAYS_RE.test(normalized) && !AND_WAS_SAVED_RE.test(normalized) ? normalized.replace(TELLS_WHAT_IT_SAYS_RE, "$1the file $2") : normalized;
+    if (analyzeSentenceClauses(said).positiveClauses.length > 0) add("action_claim");
     else add(containsVerifiableFactualSpecification(normalized) ? "factual_claim" : "banter_or_question");
   }
   return out;

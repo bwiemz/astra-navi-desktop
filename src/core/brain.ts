@@ -192,6 +192,7 @@ import {
   holdBrainForWords,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
+  hasSavedConversation,
   previewBrainConversationErasure,
   purgeBrainConversationForErasure,
   resetBrainNewConversation,
@@ -827,7 +828,7 @@ export class Brain implements BrainTurnRuntime {
       requestOwnWords: this.requestOwnWords,
       recentUserItems: this.recentUserItems(),
       turnMarks: this.turnMarksSent ? this.turnMarks : null,
-      tracedCalls: this.tracedCalls,
+      tracedCalls: [...(this.currentMessage?.earlierCalls ?? []), ...this.tracedCalls],
       turnEphemeralToolOutputs: this.turnEphemeralToolOutputs,
       forMemoryWrite: options.forMemoryWrite === true,
     });
@@ -1968,6 +1969,11 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */
   saveHistory(): Promise<void> {
     return saveBrainHistory(this);
+  }
+
+  /** Whether the saved conversation is in hers: it is read with her first turn. */
+  hasSavedConversation(): boolean {
+    return hasSavedConversation(this);
   }
 
   /** Previews whole-term matches inside live conversation history without mutating. */

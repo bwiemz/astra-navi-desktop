@@ -600,7 +600,9 @@ export type OwnedRowsTable =
   | "memory_words"
   | "memory_trigrams"
   | "connector_words"
-  | "episode_words";
+  | "episode_words"
+  | "entity_edges"
+  | "synonymy_edges";
 
 /**
  * Another program (the app, the background service or the `astra` command) held her.db for
@@ -1092,6 +1094,30 @@ export class HerStore {
         }
       } catch {
         // ignore rollback error if SQLite already rolled back
+      }
+      throw error;
+    } finally {
+      this.txDepth = Math.max(0, this.txDepth - 1);
+    }
+  }
+
+  /**
+   * `together` for work done in parts, with a turn for the rest of the app between them. Only for
+   * a file that nothing else here has open: what another caller wrote through this store meanwhile
+   * would be kept or taken back with it.
+   */
+  async togetherInParts(parts: Iterator<void, void, void>): Promise<void> {
+    if (this.txDepth > 0) throw new Error("Work in parts cannot start inside other work.");
+    this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth += 1;
+    try {
+      while (parts.next().done !== true) await new Promise<void>((next) => setImmediate(next));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // SQLite has taken it back by itself.
       }
       throw error;
     } finally {
