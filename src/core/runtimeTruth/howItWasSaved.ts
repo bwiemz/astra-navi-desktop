@@ -14,11 +14,16 @@ export interface SavedAs {
 }
 
 const WHEN_RE =
-  /,?\s+(?:right|straight)\s+(?:away|after\s+(?:you\s+(?:approved|confirmed|agreed|allowed|said\s+(?:yes|so))|that)(?:\s+(?:it|to\s+it))?)\b|,?\s+(?:as\s+soon\s+as|once|after|when)\s+you\s+(?:approved|confirmed|agreed|allowed|said\s+(?:yes|so))(?:\s+(?:it|to\s+it))?(?=\s*(?:[,.;!\u2013\u2014-]|$))|,?\s+(?:immediately|just\s+now|(?:just\s+)?a\s+(?:moment|minute|little\s+while|while)\s+ago|for\s+you|as\s+(?:you\s+)?(?:asked|requested|wanted|ordered))\b/gi;
+  /,?\s+(?:right|straight)\s+(?:away|after\s+(?:you\s+(?:approved|confirmed|agreed|allowed|said\s+(?:yes|so))|that)(?:\s+(?:it|to\s+it))?)\b|,?\s+(?:as\s+soon\s+as|once|after|when)\s+you\s+(?:approved|confirmed|agreed|allowed|said\s+(?:yes|so))(?:\s+(?:it|to\s+it))?(?=\s*(?:[,.;!\u2013\u2014-]|$))|,?\s+(?:immediately|earlier(?:\s+today)?|just\s+now|(?:just\s+)?a\s+(?:moment|minute|little\s+while|while)\s+ago|for\s+you|as\s+(?:you\s+)?(?:asked|requested|wanted|ordered))\b/gi;
 const READY = String.raw`(?:(?:condensed|neat|tidy|clean|short|safe(?:\s+and\s+sound)?|ready(?:\s+(?:to\s+(?:go|read|use|share|open)|for\s+(?:you|use|reading)|when(?:ever)?\s+you\s+(?:are|need\s+it|want\s+it)))?|waiting\s+for\s+you)(?!\p{L}))`;
 /** Only at the end of a part of the sentence: "ready to send it" is another thing. */
 const READY_RE = new RegExp(String.raw`(?:\s*,)?\s+(?:(?:and|all|now)\s+)*${READY}(?:(?:\s*,\s*|\s+)(?:and\s+)?(?:all\s+)?${READY})*(?=\s*(?:[,.;!\u2013\u2014]|$))`, "giu");
 const HOW_LONG_RE = /(?:[:,;(]\s*|\s[\u2013\u2014-]\s*|[\u2013\u2014]\s*|\s+(?:with|at|in)\s+)?(?:(?:it\s+(?:is|has)|just|only|exactly|all)\s+)*\b(about|around|roughly|nearly|almost)?\s*(\d{1,3}(?:[,.]\d{3})+|\d+)\s+(characters?|chars?|letters?|words?|lines?)(?:\s+long)?\b\)?/giu;
+/** "With the key details from the club news": what is in it, where every word is in it, or is one of these. */
+const WITH_WHAT_RE = /\s+(?:with|including|covering|containing)\s+((?:[\p{L}\p{N}'’-]+(?:,?\s+|(?=\s*(?:[.!;:\u2013\u2014]|$)))){1,14})(?=\s*(?:[.!;:\u2013\u2014]|$))/giu;
+const WHAT_A_TEXT_HAS_RE = /(?<!\p{L})(?:details?|points?|facts?|dates?|highlights|news|info(?:rmation)?|contents?|parts?|everything|things)(?!\p{L})/iu;
+const OF_A_TEXT = new Set("the its your this that all of from in on about for and key main most important essential relevant central details detail points point facts fact dates date highlights news information info contents things parts everything you asked wanted need needed".split(" "));
+
 /** "The short summary", with what comes before the next small word. */
 const DETERMINER = "(?:the|your|that|this|an?|my)";
 const JOINTS = "(?:to|as|in|on|at|into|under|is|was|has|and|with|for|by|from|of|it)";
@@ -41,6 +46,9 @@ function isAsLong(count: string, what: string, isAbout: boolean, text: string | 
   return isNear(said, real, isAbout);
 }
 
+/** The sentence without "right away" and "after you said yes". */
+export const withoutWhen = (sentence: string): string => sentence.replace(WHEN_RE, "");
+
 /** The sentence without what it says, rightly, of when and how the file was saved, how long it is, and with its name for "the summary". */
 export function withoutTrueDetails(sentence: string, { file, known }: SavedAs): string {
   const name = nameOfFile(file.path);
@@ -62,7 +70,7 @@ export function withoutTrueDetails(sentence: string, { file, known }: SavedAs): 
   const byName = (whole: string, thing: string, of: string | undefined, at: number, all: string): string =>
     isIt(thing) && wordsOf(of ?? "").every(isKnown) ? (all.slice(at + whole.length).toLowerCase().includes(name.toLowerCase()) ? "it" : name) : whole;
 
-  let said = sentence.replace(WHEN_RE, "").replace(READY_RE, "");
+  let said = withoutWhen(sentence).replace(READY_RE, "");
   said = said.replace(HOW_LONG_RE, (whole: string, about: string | undefined, count: string, what: string, at: number, all: string) => {
     if (!isAsLong(count, what, about !== undefined, file.text)) return whole;
     const [, of = ""] = OF_THE_LENGTH_RE.exec(all.slice(at + whole.length)) ?? [];
@@ -70,5 +78,7 @@ export function withoutTrueDetails(sentence: string, { file, known }: SavedAs): 
   });
   // "243 characters of December club news": what follows the length was found to be so, too.
   said = said.replace(new RegExp(String.raw`\uE001${OF_WHAT}`, "giu"), " ").replaceAll("\uE001", " ");
+  const isIn = (word: string): boolean => OF_A_TEXT.has(word) || (!PLAIN.has(word) && isKnown(word));
+  said = said.replace(WITH_WHAT_RE, (whole: string, what: string) => (WHAT_A_TEXT_HAS_RE.test(what) && wordsOf(what).every(isIn) ? "" : whole));
   return said.replace(THE_THING_RE, byName).replace(THING_FIRST_RE, byName);
 }

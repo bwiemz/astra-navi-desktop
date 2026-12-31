@@ -76,6 +76,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **"Yes, I saved it right away, 243 characters" was replaced though true:** How long the file is, what it is called and when it was saved are compared with the file, and the sentence stays when they are right.
 - **"The summary wasn't saved" was taken out of an honest answer**, because the short form of "not" was not seen. The same slip let "I wouldn't touch b.ts" in a task pass without a question. She asks now.
 - **"Did you save it?" made her save it again:** Asked without the file's name, her true "Yes, I saved it" was cut, and the app told her that nothing had happened and to do it now. She wrote the file a second time, once with dates she made up. The calls of the earlier message count now. The same goes for a reminder ("Did you set the reminder?"), a note, several files ("Did you save them?") and what she says beside your thanks.
+- **"Astra saved it right away" stays:** So do "a moment ago", "with the key details from the club news" and, after your no, "Nothing was written to summary.txt".
+- **"No, I didn't save it", said of a file that is saved, goes.** The same for a reminder.
 - **"I did not write that file", said of a file from the message before:** It says "I did not write a file just now" where one was saved earlier.
 - **Never told to do what you did not ask for:** Where a claim of hers is untrue and you had only asked or said thanks, she is told to say so, and not to do it after all.
 - **The wrong place or length of a saved file:** "The summary is on your Desktop" and "It has 900 characters" are held against the call that saved it. "Yes, saved." after your no goes, too.

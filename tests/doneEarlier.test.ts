@@ -8,7 +8,7 @@ import { filesSoFar, summaryItems } from "../src/core/compaction.ts";
 import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
 import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtimeTruth.ts";
 import { synthesizeCompletionFromReceipts } from "../src/core/runtimeTruth/completionSynthesizer.ts";
-import { asksForNoDeed, doneEarlier } from "../src/core/runtimeTruth/doneEarlier.ts";
+import { asksForNoDeed, deniesWhatWasDone, doneEarlier } from "../src/core/runtimeTruth/doneEarlier.ts";
 import { toldWrongOfIt } from "../src/core/runtimeTruth/toldOfTheFile.ts";
 import { turnsOfTalk } from "../src/core/talkFiles.ts";
 import type { TracedCall } from "../src/core/trace.ts";
@@ -142,6 +142,68 @@ describe("a question on the file of the message before", () => {
   });
 });
 
+describe("what she says beside it", () => {
+  it.each([
+    `Yes, Captain! Astra has already saved the summary to ${PATH} with the key details from the club news.`,
+    "Yes, Astra saved it with the key details.",
+    `Yes, Astra saved the summary to ${PATH} with the boathouse dates and the boat Heron.`,
+    "Astra saved it right away.",
+    "Astra saved it right after you said yes.",
+    "Yes, I saved it a moment ago.",
+    "Yes, Astra saved it earlier.",
+    "Yes, it's saved in your Documents folder.",
+  ])("stays where it is so: %s", async (reply) => {
+    for (const request of QUESTIONS.slice(0, 5)) {
+      expect(stands(reply, request, DONE), request).toBe(true);
+      expect(await toldAfter(reply, request, DONE), request).toBe("");
+      expect(stands(reply, request, REFUSED), request).toBe(false);
+    }
+  });
+
+  it.each([
+    "Yes, it's saved in your Downloads folder.",
+    "Yes, it's saved on your Desktop.",
+    `Yes, Astra saved the summary to ${PATH} with a copy for Rosa.`,
+    "Yes, Astra saved it with a backup copy.",
+  ])("does not where it is not: %s", (reply) => {
+    for (const request of QUESTIONS.slice(0, 5)) expect(stands(reply, request, DONE), request).toBe(false);
+  });
+});
+
+describe("a no", () => {
+  const NOES = ["No, Captain. Astra didn't save it.", "The summary is not saved.", "I haven't saved it yet.", "No, it isn't saved yet.", "I did not save summary.txt."];
+
+  it.each(NOES)("is false after the save, and true after his no: %s", async (reply) => {
+    for (const request of QUESTIONS.slice(0, 5)) {
+      expect(stands(reply, request, DONE), request).toBe(false);
+      expect(await toldAfter(reply, request, DONE), request).not.toContain("Put it right now");
+      expect(stands(reply, request, REFUSED), request).toBe(true);
+    }
+  });
+
+  it("may be of something else", () => {
+    for (const reply of ["I did not save the photos.", "I did not save it on your Desktop.", "The recipe is not saved.", "I did not save it a second time."]) expect(stands(reply, "Did you save it?", DONE), reply).toBe(true);
+    // He wants a second one: that one is not there.
+    expect(stands("I haven't saved it yet.", "Save a copy as b.txt, please.", DONE)).toBe(true);
+  });
+
+  it("is held against the file that he names", () => {
+    const two = turn("Save a.txt and b.txt.", ["write_file", { path: "~/a.txt", content: "x" }, "Saved ~/a.txt (1 characters)"], ["write_file", { path: "~/b.txt", content: "x" }, NO]);
+    expect(stands("No, I did not save it.", "Did you save b.txt?", two)).toBe(true);
+    expect(stands("No, I did not save b.txt.", "Did you save them?", two)).toBe(true);
+    expect(stands("No, I did not save it.", "Did you save a.txt?", two)).toBe(false);
+  });
+
+  it("that nothing was written stands after his no, also in the same message", () => {
+    const declined: TracedCall = { tool: "write_file", input: JSON.stringify({ path: PATH, content: TEXT }), result: NO, outcome: "declined", asked: true, ms: 1 };
+    for (const reply of ["Nothing was written to summary.txt.", "Nothing was saved to summary.txt.", "Captain declined saving the summary. Nothing was written to summary.txt."]) {
+      expect(stands(reply, "Is the summary there?", REFUSED), reply).toBe(true);
+      expect(stands(reply, WISH, [], [declined]), reply).toBe(true);
+      expect(stands(reply, "Did you save it?", DONE), reply).toBe(false);
+    }
+  });
+});
+
 describe("two files of one message", () => {
   const file = (name: string, isNo = false): Call => ["write_file", { path: `~/Documents/${name}`, content: "x" }, isNo ? NO : `Saved ~/Documents/${name} (1 characters)`];
   it.each(["Did you save them?", "Did you save both?", "Are they saved?"])("are both saved, or not: %s", (request) => {
@@ -159,6 +221,7 @@ describe("a reminder and a note of before", () => {
   it.each(["Did you set the reminder?", "Did you set it?", "Is the reminder set?"])("is not set a second time: %s", async (request) => {
     for (const reply of ["Yes, Astra set it for 5 pm.", "Yes, the reminder is set for 5 pm.", "Yes, I set the reminder."]) {
       expect(stands(reply, request, REMINDER), reply).toBe(true);
+      expect(stands("No, Captain. Astra didn't set a reminder.", request, REMINDER)).toBe(false);
       expect(await toldAfter(reply, request, REMINDER), reply).toBe("");
       // Also with a file saved in between.
       expect(await toldAfter(reply, "Did you set the reminder?", [...REMINDER, ...DONE]), reply).toBe("");
@@ -264,11 +327,12 @@ describe("in the whole app", () => {
 it("reads a long text in little time", () => {
   const files = filesSoFar(DONE);
   const began = performance.now();
-  for (const part of ["is the ", "it is ", "thanks ", "ok, ", "yes, ", "it's 9", "the summary has ", "saved, ", "about 900 ", "1,000", "tu l'as ", "ist es ", "a.b.", "set ", "both "]) {
+  for (const part of ["is the ", "it is ", "thanks ", "ok, ", "yes, ", "it's 9", "the summary has ", "saved, ", "about 900 ", "1,000", "tu l'as ", "ist es ", "a.b.", "set ", "both ", "no, ", "i didn't save the ", "it was not ", "saved it with the key ", "nothing was "]) {
     for (const text of [part.repeat(3_000), `${part.repeat(3_000)}?`]) {
       asksForNoDeed(text);
       doneEarlier(text, "Did you save it?", files);
       doneEarlier("Yes, saved.", text, files);
+      deniesWhatWasDone(text, "Did you save it?", files);
       toldWrongOfIt(text, { request: "Did you save it?", files, evidence: "" });
       toldWrongOfIt("It has 900 characters on your desktop.", { request: text, files, evidence: "" });
     }

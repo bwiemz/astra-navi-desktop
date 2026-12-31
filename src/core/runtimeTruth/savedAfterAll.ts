@@ -33,7 +33,7 @@ const SAID_RES: readonly RegExp[] = [
   // "Yes, the short summary of it is saved."
   new RegExp(String.raw`(?<!\p{L})${DETERMINER}\s+${THING}\s+${IS}\s+${BY_THE_WAY}${SAVED}`, "giu"),
   // "Summary saved.", "Done, Captain. Summary is saved."
-  new RegExp(String.raw`^\W*(?:(?:yes|done|ok|okay|captain|ja|oui|sí)\W+){0,3}(?!(?:i|we|you|astra|navi|captain|yes)(?!\p{L}))([\p{L}\p{N}_-]+(?:\s+file)?)\s+(?:${IS}\s+)?${BY_THE_WAY}${SAVED}`, "giu"),
+  new RegExp(String.raw`^\W*(?:(?:yes|done|ok|okay|captain|ja|oui|sí)\W+){0,3}(?!(?:i|we|you|astra|navi|captain|yes)(?!\p{L}))([\p{L}\p{N}_-]+(?:\s+file)?)(?:'s)?\s+(?:${IS}\s+)?${BY_THE_WAY}${SAVED}`, "giu"),
   // "I saved the summary for you.", "J'ai enregistré le résumé."
   new RegExp(String.raw`(?<!\p{L})(?:i|we|astra|j|he|ha)(?:['\s]ve|\s+have|\s+has|\s+did|['\s]ai|\s+a|\s+ha)?\s+${BY_THE_WAY}${SAVED}\s+(?:${DETERMINER}\s+)?${THING_TO_THE_END}`, "giu"),
   // "Ich habe die Zusammenfassung gespeichert."
@@ -71,7 +71,7 @@ const NOT_THAT_RE =
 /** "Closed until 6 January" is a date, and no condition. */
 const UNTIL_A_DAY_RE = /(?<!\p{L})(?:until|till|before|bis|hasta)\s+(?:(?:the|den|zum|el)\s+)?\d/giu;
 const IN_HER_NOTES_RE = /\b(?:in|to|as)\s+(?:an?\s+|the\s+)?(?:(?:my|her|our|this|astra's|ship's)\s+)?(?:own\s+)?(?:notes?|memory|chat|talk|conversation|log|calendar|reminders?)\b/i;
-const OF_WHAT_RE = /\s+(?:of|from|for|about|with|in|on|to|as|von|für|mit|de|du|des|del|pour|para)\s+/i;
+const OF_WHAT_RE = /\s+(?:of|from|for|about|with|in|on|to|as|von|für|mit|de|du|des|del|pour|para)(?:\s+|$)/i;
 const BEGINS_WITH_IT_RE = new RegExp(String.raw`^${DETERMINER}\s`, "iu");
 const UP_TO_THE_LAST_RE = new RegExp(String.raw`^.*(?<!\p{L})${DETERMINER}\s+`, "iu");
 

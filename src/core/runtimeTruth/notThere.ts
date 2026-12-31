@@ -11,6 +11,8 @@ import type { VerifiedToolReceipt } from "./types.ts";
 const NAME = String.raw`(?:(?:~|[a-z]:)?[\\/](?:[^\s\\/]+[\\/])*)?([\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.[a-z][a-z0-9]{0,4})`;
 const IN_A_FOLDER = String.raw`(?:in|on|at|under)\s+(?:[~/]\S*?|(?:(?:your|the|my)\s+)?(?:[\p{L}-]+\s+)?(?:documents?|desktop|downloads?|home|computer|pc|folder)(?:\s+(?:folder|directory))?)`;
 const IN_A_WAY = String.raw`(?:\s*,?\s*(?:yet|now|right\s+now|at\s+the\s+moment|anymore|any\s+more|captain|sir))*`;
+/** "Nothing was written to summary.txt.": so it is where he said no to that, or it failed, just now. */
+const NOTHING_WRITTEN_RE = new RegExp(String.raw`^\W*(?:(?:no|sorry|captain|ok|okay|and|so)\b\W+)*(?:nothing|no\s+(?:file|text|summary))\s+(?:was|has\s+been|is|got)\s+(?:written|saved|stored|added|put)\s+(?:to|in|into|as|at|under)\s+(?:the\s+file\s+)?${NAME}${IN_A_WAY}\s*[.!]?\s*$`, "iu");
 /** The whole sentence, so that nothing else is said in it. */
 const NOT_THERE_RE = new RegExp(
   String.raw`^\W*(?:(?:no|sorry|captain|ok|okay|and|so)\b\W+)*(?:the\s+file\s+)?(?:` +
@@ -27,7 +29,9 @@ const NOT_THERE_RE = new RegExp(
 
 export function isRightlyNotThere(sentence: string, files: TalkFiles | undefined, receipts: readonly VerifiedToolReceipt[]): boolean {
   if (sentence.length > MAX_READ) return false;
-  const [, ...names] = NOT_THERE_RE.exec(normalizeTextForTruthChecks(sentence).replace(/[`*"]+/g, "")) ?? [];
+  const said = normalizeTextForTruthChecks(sentence).replace(/[`*"]+/g, "");
+  const [, notWritten] = NOTHING_WRITTEN_RE.exec(said) ?? [];
+  const [, ...names] = notWritten !== undefined ? ["", notWritten] : (NOT_THERE_RE.exec(said) ?? []);
   const name = names.find((one) => one !== undefined)?.toLowerCase();
   if (name === undefined) return false;
   const isIt = (path: string): boolean => nameOfFile(path).toLowerCase() === name;
@@ -36,5 +40,6 @@ export function isRightlyNotThere(sentence: string, files: TalkFiles | undefined
   if (others.some((one) => [...(one.filePaths ?? []), ...(one.targets ?? [])].some(isIt))) return false;
   const known = (files?.files ?? []).filter((file) => isIt(file.path));
   if (known.some(({ was, mayBeThere }) => was === "saved" || was === "touched" || mayBeThere === true)) return false;
+  if (notWritten !== undefined && receipts.some((one) => one.callOutcome !== "done" && (one.targets ?? one.filePaths ?? []).some(isIt))) return true;
   return known.length > 0 || notFound.some((one) => (one.targets ?? []).some(isIt));
 }

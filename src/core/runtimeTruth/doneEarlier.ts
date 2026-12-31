@@ -3,11 +3,12 @@ import { type EarlierTurn, nameOfFile, type TalkFile, type TalkFiles } from "../
 import { normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { onlyAsksAboutBefore } from "./earlierFiles.ts";
 import { MAX_READ, namesIn, WANTS_IT_MADE_RE } from "./fileStates.ts";
+import { withoutWhen } from "./howItWasSaved.ts";
 import { buildToolReceiptsFromCalls } from "./receiptEvidence.ts";
 import { inferReceiptActionKinds, onlyLooked } from "./receiptMatching.ts";
 import { isSaidOf } from "./savedAfterAll.ts";
 import type { ReceiptActionKind, VerifiedToolReceipt } from "./types.ts";
-import { asksIfItIsThere, isSortOfText, thingAskedAbout } from "./whatHeAsksAbout.ts";
+import { asksIfItIsThere, DETERMINER, isSortOfText, isWordForAFile, THING, thingAskedAbout, wordsOf } from "./whatHeAsksAbout.ts";
 
 /**
  * "Did you save it, and how long is it?", one message after she saved the summary. The turn itself
@@ -83,12 +84,12 @@ function turnMeant(text: string, { turns = [], hasAllTurns }: TalkFiles): Earlie
 }
 
 /** Said of a deed that came on top: the calls of before are no proof of that. */
-const ONCE_MORE_RE = /(?<!\p{L})(?:again|once\s+more|anew|twice|(?:two|three)\s+times|second\s+time|another|nochmals?|noch\s+einmal|erneut|zweimal|encore|de\s+nouveau|deux\s+fois|otra\s+vez|de\s+nuevo|dos\s+veces)(?!\p{L})/iu;
+const ONCE_MORE_RE = /(?<!\p{L})(?:again|once\s+more|anew|twice|(?:two|three)\s+times|second\s+time|another|with\s+an?\s+(?:\p{L}+\s+)?(?:copy|backup|duplicate)|nochmals?|noch\s+einmal|erneut|zweimal|encore|de\s+nouveau|deux\s+fois|otra\s+vez|de\s+nuevo|dos\s+veces)(?!\p{L})/iu;
 
 /** "I saved the recipe", said of a summary: it is no word for any file of that turn. */
 function isOfItsFiles(sentence: string, request: string, turn: EarlierTurn): boolean {
   const saved = deedsOf(turn).filter((one) => isDone(one) && inferReceiptActionKinds(one).includes("file_write")).flatMap((one) => one.targets ?? []);
-  return saved.length === 0 || saved.some((path) => isSaidOf(sentence, path, `${request} ${turn.said}`));
+  return saved.length === 0 || saved.some((path) => isSaidOf(withoutWhen(sentence), path, `${request} ${turn.said}`));
 }
 
 export interface DoneEarlier {
@@ -96,6 +97,8 @@ export interface DoneEarlier {
   /** What he had asked for then. */
   readonly request: string;
   readonly evidence: string;
+  /** The one file that was saved then. */
+  readonly file?: TalkFile | undefined;
 }
 
 const ALL_OF_THEM_RE = /(?<!\p{L})(?:them|they|both|all|everything|each|beide[ns]?|alle[ns]?|les\s+(?:deux|ai)|tous|toutes|los|las|ambos|todos?)(?!\p{L})/iu;
@@ -115,7 +118,7 @@ export function doneEarlier(sentence: string, request: string, files: TalkFiles 
   if (!files?.turns?.length || ONCE_MORE_RE.test(sentence) || !asksForNoDeed(request)) return undefined;
   const turn = turnMeant(asksOnlyWhatWas(request) ? request : sentence, files);
   if (typeof turn !== "object" || !deedsOf(turn).some(isDone) || !areWhatItTells(normalizeTextForTruthChecks(sentence), turn) || !isOfItsFiles(sentence, request, turn)) return undefined;
-  return { receipts: receiptsOf(turn), request: turn.said, evidence: turn.calls.map(({ input, result }) => `${input}\n${result}`).join("\n") };
+  return { receipts: receiptsOf(turn), request: turn.said, evidence: turn.calls.map(({ input, result }) => `${input}\n${result}`).join("\n"), file: fileMeant(sentence, request, files) };
 }
 
 /**
@@ -127,6 +130,39 @@ export function asksAfterEarlierDeed(request: string, files: TalkFiles | undefin
   const turn = turnMeant(request, files);
   return typeof turn === "object" && deedsOf(turn).some((one) => isDone(one) || wasDeclined(one));
 }
+
+const YET = String.raw`(?:\s*,?\s*(?:yet|so\s+far|now|for\s+you|captain|sir|at\s+all))*`;
+const WHAT = String.raw`(it|that|them|(?:${DETERMINER}\s+|any\s+)${THING}|\S+\.\p{L}\w{0,4})`;
+const NOT = String.raw`(?:n't|\s+not|\s+never)`;
+/** "No, Captain. I didn't save it.", "The summary is not saved yet.": the whole sentence. */
+const DENIES_RE = new RegExp(
+  String.raw`^\W*(?:(?:no|nope|sorry|captain|well|actually|and|but)\b\W+)*(?:(?:i|we|astra)\s+(?:did|have|has|had)${NOT}\s+(?:(?:yet|actually)\s+)?(?:saved?|stored?|written|write|created?|made|make|set|kept|keep)\s+${WHAT}|${WHAT}\s*(?:'s|is|was|has|have|are|were)${NOT}\s+(?:(?:yet|been|actually)\s+)*(?:saved|stored|written|created|made|set|kept)|nothing\s+(?:was|has\s+been|is|got)\s+(?:saved|stored|written|set|kept)(?:\s+(?:to|in|into|as)\s+(?:the\s+file\s+)?(\S+\.\p{L}\w{0,4}))?)${YET}\s*[.!]?\s*$`,
+  "iu",
+);
+
+/** Whether a sentence says that a deed was not done which the talk's calls show: he only asked whether it was. */
+export function deniesWhatWasDone(sentence: string, request: string, files: TalkFiles | undefined): boolean {
+  if (!files?.turns?.length || sentence.length > MAX_READ || !asksOnlyWhatWas(request)) return false;
+  const said = normalizeTextForTruthChecks(sentence).replace(/[`*"]+/g, "");
+  const [whole, ...groups] = DENIES_RE.exec(said) ?? [];
+  // "Nothing was saved." is said of what he asks about.
+  const what = (groups.find((group) => group !== undefined) ?? "it").toLowerCase();
+  const turn = turnMeant(request, files);
+  if (whole === undefined || typeof turn !== "object") return false;
+  const deeds = deedsOf(turn);
+  if (!DEEDS.some(({ verb, kinds }) => verb.test(said) && hasKind(turn, kinds))) return false;
+  // Of two files, one may not be there: then he or she has to say which.
+  const isNamed = what.includes(".") || namesIn(normalizeTextForTruthChecks(request)).length > 0;
+  if (!isNamed && !deeds.every(isDone)) return false;
+  const file = fileMeant(what.includes(".") ? what : "", request, files);
+  if (file === undefined && hasKind(turn, ["file_write"])) return false;
+  return what.includes(".") || isSaidToBeIt(what, `${file === undefined ? "" : nameOfFile(file.path)} ${request} ${turn.said}`);
+}
+/** "It", or words that are in his question, or that any such thing is called. */
+const isSaidToBeIt = (what: string, asked: string): boolean => {
+  const known = new Set(wordsOf(asked));
+  return /^(?:it|that|them)$/.test(what) || wordsOf(what).slice(1).every((word) => known.has(word) || isWordForAFile(word) || DEEDS.some(({ thing }) => thing.test(word)));
+};
 
 /** Whether he asks after something that he had wished for, and that was never so much as tried. */
 export const wishedForEarlier = (request: string, files: TalkFiles): boolean => asksOnlyWhatWas(request) && turnMeant(request, files) === "none";

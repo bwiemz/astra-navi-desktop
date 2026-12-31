@@ -18,7 +18,8 @@ import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { Given, withoutGiven } from "./runtimeTruth/datesAndAmounts.ts";
 import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
-import { doneEarlier, neverDone } from "./runtimeTruth/doneEarlier.ts";
+import { deniesWhatWasDone, doneEarlier, neverDone } from "./runtimeTruth/doneEarlier.ts";
+import { withoutTrueDetails } from "./runtimeTruth/howItWasSaved.ts";
 import { isSoInTheList } from "./runtimeTruth/earlierFiles.ts";
 import { fileVerdict } from "./runtimeTruth/fileStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
@@ -244,8 +245,11 @@ export class CpuSpanVerifier {
   private wasDoneBefore(sentence: string, options: SpanCheckOptions | undefined): boolean {
     const before = doneEarlier(sentence, options?.request ?? "", options?.earlierFiles);
     if (before === undefined) return false;
-    const { verified, verifiedClaimCount } = this.verifySync(sentence, before.receipts, { request: before.request, evidence: before.evidence });
-    return verified && verifiedClaimCount > 0;
+    const stands = (said: string): boolean => {
+      const { verified, verifiedClaimCount } = this.verifySync(said, before.receipts, { request: before.request, evidence: before.evidence });
+      return verified && verifiedClaimCount > 0;
+    };
+    return stands(sentence) || (before.file !== undefined && stands(withoutTrueDetails(sentence, { file: before.file, known: () => `${before.request}\n${before.evidence}` })));
   }
 
   verifySync(
@@ -324,6 +328,10 @@ export class CpuSpanVerifier {
         ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: `Told another ${wrong} than that of the file saved earlier.`, kind: "factual_claim" });
         continue;
       }
+      if (deniesWhatWasDone(item.sentence, options?.request ?? "", options?.earlierFiles)) {
+        ungroundedSpans.push({ sentence: item.sentence, start: item.start, end: item.end, reason: "Denied what the calls of an earlier turn did.", kind: "factual_claim" });
+        continue;
+      }
       const notSaved = savedAfterAll(item.sentence, { files: options?.earlierFiles, receipts, request: options?.request, read: options?.read, never: () => neverDone(options?.request ?? "", options?.earlierFiles) });
       if (notSaved !== undefined) {
         const claim: ExtractedCompletionClaim = { kind: "file_write", targets: notSaved === "" ? [] : [notSaved] };
@@ -393,6 +401,10 @@ export class CpuSpanVerifier {
         continue;
       }
       if (!item.verifiable) {
+        banterSentenceCount += 1;
+        continue;
+      }
+      if (item.kind === "action_claim" && isRightlyNotThere(item.sentence, options?.earlierFiles, receipts)) {
         banterSentenceCount += 1;
         continue;
       }
