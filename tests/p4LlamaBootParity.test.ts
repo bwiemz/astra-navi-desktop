@@ -690,11 +690,11 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
       "./voice/listener.ts",
     );
 
-    // Live isolated Node child process proves zero eager loads and <1.5s / <300 MiB RSS cold import.
-    // The time is the CPU the child's main thread spent on the imports (stripping, compiling and
-    // running the modules, which an eager heavy import adds to), not the wall clock: that also
-    // counts the time the child waits for a core, and read 2.1 s on a Windows PC under the full
-    // run. One thread's CPU time is never more than the wall clock's over the same span.
+    // Live isolated Node child process proves zero eager loads and <1.0s / <300 MiB RSS import.
+    // The time is the CPU the child's main thread spent on the imports (loading and running the
+    // modules, which an eager heavy import adds to), not the wall clock: that also counts the time
+    // the child waits for a core, and read 2.1 s on a Windows PC under the full run. One thread's
+    // CPU time is never more than the wall clock's over the same span.
     const script = `
       import module from "node:module";
       const forbidden = [];
@@ -724,11 +724,22 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
       const rssMiB = process.memoryUsage().rss / (1024 * 1024);
       console.log(JSON.stringify({ forbidden, elapsedMs, cpuMs, rssMiB }));
     `;
+    // Node turns each TypeScript file into JavaScript before it runs it. The app is shipped as one
+    // JavaScript file and never does that, and yet it was two thirds of the time measured here: it
+    // grew with every new file until a slow Windows runner stood at the limit (1,500 ms) in all
+    // three tries. The first run therefore leaves its translation in a folder of this test's own,
+    // and the time counts from the next run on, which finds it there.
+    const compiled = await makeTempDir("astra-boot-compiled-");
     const importOnce = async () => {
       const { stdout } = await execFileAsync(
         process.execPath,
         ["--input-type=module", "-e", script],
-        { cwd: ROOT, timeout: 15_000, encoding: "utf8" },
+        {
+          cwd: ROOT,
+          timeout: 15_000,
+          encoding: "utf8",
+          env: { ...process.env, NODE_COMPILE_CACHE: compiled },
+        },
       );
       return JSON.parse(stdout.trim()) as {
         forbidden: string[];
@@ -737,18 +748,28 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
         rssMiB: number;
       };
     };
-    // A shared machine's cores are not equally fast from one minute to the next: a Windows runner
-    // once read 1,609 ms where the runs before and after it passed. Every run is a process of its
-    // own, so none is warmer than another, and an import that is too heavy is slow in each.
+    const first = await importOnce();
+    // A shared machine's cores are not equally fast from one minute to the next. Every run is a
+    // process of its own, and an import that is too heavy is slow in each.
     let parsed = await importOnce();
-    for (let run = 1; run < 3 && parsed.cpuMs >= 1_500; run += 1) parsed = await importOnce();
-    expect(parsed.forbidden).toEqual([]);
-    expect(parsed.cpuMs, `${parsed.elapsedMs.toFixed(0)} ms on the wall clock`).toBeLessThan(1_500);
-    // The CPU budget above is the real check: it holds on a busy machine. Main-thread CPU does
-    // not see an import made slow by waiting (disk, a native library loading, a worker), so the
-    // wall clock gets a loose ceiling too, well above the 2.1 s a fully loaded 8 GB PC took.
-    expect(parsed.elapsedMs, `${parsed.cpuMs.toFixed(0)} ms of CPU`).toBeLessThan(5_000);
-    expect(parsed.rssMiB).toBeLessThan(300);
+    const cpuOfRuns = [first.cpuMs, parsed.cpuMs];
+    for (let run = 1; run < 3 && parsed.cpuMs >= 1_000; run += 1) {
+      parsed = await importOnce();
+      cpuOfRuns.push(parsed.cpuMs);
+    }
+    // Printed on success too: how near the limit a machine is shows before it is reached.
+    const [translating, ...timed] = cpuOfRuns.map((ms) => ms.toFixed(0));
+    const times = `${timed.join(", ")} ms of CPU (${translating} ms with the translation), ${parsed.elapsedMs.toFixed(0)} ms on the wall clock`;
+    console.info(`[boot] imports took ${times}`);
+    expect(parsed.cpuMs, times).toBeLessThan(1_000);
+    for (const seen of [first, parsed]) {
+      expect(seen.forbidden).toEqual([]);
+      // The CPU budget above is the real check: it holds on a busy machine. Main-thread CPU does
+      // not see an import made slow by waiting (disk, a native library loading, a worker), so the
+      // wall clock gets a loose ceiling too, well above the 2.1 s a fully loaded 8 GB PC took.
+      expect(seen.elapsedMs, `${seen.cpuMs.toFixed(0)} ms of CPU`).toBeLessThan(5_000);
+      expect(seen.rssMiB).toBeLessThan(300);
+    }
   });
 });
 

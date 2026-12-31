@@ -523,7 +523,7 @@ describe("release asset, legal, community & workflow completeness", () => {
     ).toContain("Fixes.");
     // Without a tag, the latest released section is used.
     const latest = extractReleaseNotes({ changelogText: changelog });
-    expect(latest.matchedSection).toBe("1.0.0-beta.7");
+    expect(latest.matchedSection).toBe("1.0.0-beta.8");
     expect(latest.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
 
     // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.

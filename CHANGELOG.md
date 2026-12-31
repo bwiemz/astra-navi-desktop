@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.8] - 2026-12-31
+
+Eighth public beta. The desktop app, the phone page and the Android, iPhone and watch apps have a new look and say in plain words what they do. Replies come sooner and the app needs less memory. What Astra says she did is compared with what she really did, dates and amounts with the text she read, and a note you forget also goes from the copies kept beside it.
+
+### Upgrade Notes for Beta 7 Users
+
+- **Desktop:** Settings tells you that this version is there, but does not install it. Download it from this release page and install it over the old one. On `v1.0.0-beta.6` the check in Settings does not find new betas, so download this version by hand.
+- **Android app from GitHub:** It installs over the one of `v1.0.0-beta.7`. An app of `v1.0.0-beta.6` or older has to be uninstalled once before, because it was signed with another key, and paired again.
+- **Phone and watch:** Update both. An older phone app cannot pass on what you say to the new watch app. To talk to her from a watch, allow it once on your phone: the watch shows a code, and you type it under *Your watch*.
+- **Settings and Workbench:** What was technical in Settings stands under **Advanced**, and the expert tools of the Workbench under **Lab**. The search in Settings (Ctrl+K) finds every setting, also by its old technical words.
+
 ### Changed
 
 - **Settings:** Seven everyday pages (Astra, Voice, Brain & speed, Memory, Phone & devices, Privacy & safety, Updates & backup) in plain words, and everything technical under **Advanced**. Nothing was taken away. A page is built when it is first opened, and the search (Ctrl+K) finds every setting, also on pages that were not opened yet, by plain and by technical words. What needs attention (a download, safe mode, damaged files, locked memories, an unsaved recovery key) stands in one place above every page.

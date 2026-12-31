@@ -48,6 +48,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.0-beta.8" date="2026-12-31" type="development">
+      <description>
+        <p>New look and plain words for the desktop app, the phone page and the Android, iPhone and watch apps, faster replies with less memory, answers that are checked against what she really did and read, forgetting that reaches every copy, and many repairs.</p>
+      </description>
+    </release>
     <release version="1.0.0-beta.7" date="2026-12-23" type="development">
       <description>
         <p>Public beta 7 shipping Roadmap v9 (white-box probes, Verus vHarness microkernel, seL4 edge supervisor, Qwen 4 35B and Muse Glimmer 1.5 catalog presets, and inference acceleration), the full modular architecture split, two-key TUF timestamp manifest renewal, Google Play API 36 Android App Bundle publishing with complete telemetry disclosure, fixed beta update discovery, and broad desktop/cluster/worker/reminder/CI reliability hardening. Beta 6 desktop users should install beta 7 manually once to pick up prerelease update discovery; sideloaded GitHub Android APK users upgrading from beta 6 should uninstall once to switch to the fresh RSA-4096 signing line.</p>
